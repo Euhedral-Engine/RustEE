@@ -9,11 +9,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::physical::{CompactBoundedState, CompactOffer};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::PhysicalReader;
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::live::PhysicalWriter;
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
+use crate::queues::consumer_claim::teardown::FreeRoles;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
@@ -28,46 +24,32 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     /// writer's end, once each.
     ///
     /// # Safety
-    /// The caller is the exclusive destructor. The writer is the idle producer right and the reader is the unparked
-    /// unclaimed one (or its parking receipt), both withdrawn from the free role flags; `view` is the view the
-    /// destructor holds after every handle's release.
+    /// The caller is the exclusive destructor. `producer` and `consumer` are the two role flags of this queue
+    /// taken apart, both free when last written, and `view` includes both their last writes (the view the
+    /// destructor holds after every handle's release). The idle reader holds no parking receipt: a claimed
+    /// front is not handled here.
     #[allow(
         dead_code,
         reason = "the checked bounded destructor dispatch is composed separately"
     )]
     #[verus_spec(owned =>
-        with Tracked(writer): Tracked<PhysicalWriter>, Tracked(reader): Tracked<Option<PhysicalReader>>,
-            Tracked(receipt): Tracked<Option<ParkedReceipt>>, Tracked(view): Tracked<ViewSeen>,
-            Tracked(offer): Tracked<&CompactOffer<T>>
+        with Tracked(producer): Tracked<FreeRoles>, Tracked(consumer): Tracked<FreeRoles>,
+            Tracked(view): Tracked<ViewSeen>, Tracked(offer): Tracked<&CompactOffer<T>>
         requires
             !old(self).without_bounded_protocol(),
             old(self).compact_bounded_protocol().matches_core(old(self)),
-            writer.id() == old(self).compact_bounded_protocol().writer_id(), !writer@.reserved,
-            reader matches Some(r) ==> r.id() == old(self).compact_bounded_protocol().reader_id() && !r@.claimed() && !r@.parked,
-            receipt matches Some(c) ==> {
-                &&& reader.is_none()
-                &&& c.id() == old(self).compact_bounded_protocol().reader_parking_id()
-                &&& c.mark() matches Some(m) && m.reader == old(self).compact_bounded_protocol().reader_id() && !m.progress.claimed()
-            },
-            receipt.is_none() ==> reader.is_some(),
+            !producer.locked(), !consumer.locked(),
+            producer.visible_in(view@), consumer.visible_in(view@),
+            producer.has_writer(), producer.writer_id() == old(self).compact_bounded_protocol().writer_id(),
+            consumer.has_idle_reader(), consumer.reader_id() == old(self).compact_bounded_protocol().reader_id(),
             old(self).initial_allocation_view() matches Some(initial) && view@.contains(initial),
-            view@.contains(writer@.seen),
             offer.registry() == old(self).compact_bounded_protocol().registry_id(),
-            (match receipt {
-                Some(c) => c.mark().unwrap().progress.ticket,
-                None => reader.unwrap()@.ticket,
-            }) <= offer.ticket() < writer@.end,
-            view@.contains(match receipt {
-                Some(c) => c.mark().unwrap().progress.seen,
-                None => reader.unwrap()@.seen,
-            }),
+            consumer.first() <= offer.ticket() < producer.writer_end(),
         ensures
             owned.terminal_ready(),
             owned.slot_values() == old(self).compact_bounded_protocol().slot_values(),
-            forall |t: int| #[trigger] owned.terminal_items().contains_key(t) <==> (match receipt {
-                Some(c) => c.mark().unwrap().progress.ticket,
-                None => reader.unwrap()@.ticket,
-            }) <= t < writer@.end,
+            forall |t: int| #[trigger] owned.terminal_items().contains_key(t)
+                <==> consumer.first() <= t < producer.writer_end(),
             owned.terminal_items().contains_key(offer.ticket()),
             owned.terminal_items()[offer.ticket()] == offer.item(),
         opens_invariants [old(self).compact_bounded_protocol().namespace()]
@@ -82,7 +64,9 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
         let _protocol = self.take_bounded_protocol();
         proof_decl! {
             let tracked protocol = _protocol.get();
-            let tracked quiescent = protocol.quiesce(writer, reader, receipt);
+            let tracked writer = producer.into_writer(view);
+            let tracked reader = consumer.into_reader(view);
+            let tracked quiescent = protocol.quiesce(writer, Some(reader), None);
         }
         // SAFETY: The exclusive destructor owns the original allocation and no loan is live.
         let mut owned = unsafe {

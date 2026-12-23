@@ -21,7 +21,7 @@ use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
 
-mod teardown;
+pub(in crate::queues) mod teardown;
 
 verus! {
 

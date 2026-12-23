@@ -121,18 +121,32 @@ something the proof derives. An exclusive read of the role flag cannot supply
 the view instead: the weak-memory atomic has no exclusive read, because no
 rule of the underlying model has the premise it would need.
 
-Still assumed by the caller:
-- Both role flags are free when the Core is dropped, and the writer and the
-  unparked reader are the ones the flags hold. A live handle holds an `Arc`, so
-  the Core is not dropped while one exists, and a leaked handle leaks the Core;
-  neither is a fact in the proof. A queue with a multi role has no enrolled
-  reader or writer in the flag, so the same premise has to be stated for the
-  multi-role state when that path is wired.
-- The way to take the writer and the reader out of the flags needs an accessor
-  on the flag's claim state, which that file owns; the proof takes them as
-  inputs.
-- The consumer flag's claim state matches the parked receipt (supplied with the
-  slot front), and the final view's provenance (the last `Arc` drop's acquire).
+`teardown_bounded` takes the two role flags as `FreeRoles`, which
+`QueueClaim::withdraw_free_roles` (in `queues/consumer_claim/teardown.rs`)
+returns: the flag's shared invariant is taken out (the flag is no longer
+`ready()`), opened, and its parked writer and reader come back with whether a
+handle still held the flag and the view of the last write. The conversions to
+the physical writer and reader need the destructor's view to include the flag's
+last write (and, for the startup case, the construction-time view).
+
+Still assumed by the caller (open premises, stated as `requires`, never as
+assumptions):
+- Both flags are free: `!producer.locked()` and `!consumer.locked()`, and the
+  final view contains each flag's last write (`visible_in`). Informally: when
+  the last `Arc` drops, every handle that held one has released its flag and
+  the dropping thread sees it. That is the owner's statement, not a fact in the
+  proof; a leaked handle leaks the Core. The writer and reader the flags hold
+  must be the protocol's (`writer_id`, `reader_id` equalities), which is the
+  link between the flags' enrollment and the protocol.
+- A queue with a multi role has no enrolled reader or writer in the flag
+  (`reader_head` and `writer_head` are `None` and the enrollment is empty), so
+  `withdraw_free_roles` yields no role for it and there is no bounded protocol
+  to quiesce. Such a Core takes the plain path (nothing was ever published
+  through a bounded protocol) and `teardown_bounded` does not apply.
+- The way to reach the two `QueueClaim`s from `&mut Core` needs a wrapper in
+  `role_access.rs`, which this change does not edit; until it exists the
+  accessor has no production caller.
+- The final view's provenance (the last `Arc` drop's acquire).
 - A front the reader still holds claimed at the last drop (peek, drop the
   handle, drop the queue) is not covered: `quiesce` takes an unclaimed reader.
   The claimed cell would count as ticket first minus one, with its item from

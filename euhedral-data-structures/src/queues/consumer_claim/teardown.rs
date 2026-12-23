@@ -13,6 +13,12 @@ use super::claim_namespace;
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::parked_reader_matches;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::PhysicalReader;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::live::PhysicalWriter;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 
 verus! {
@@ -29,16 +35,24 @@ pub(in crate::queues) tracked struct FreeRoles {
     ghost latest: ThreadView,
     ghost startup: Option<ThreadView>,
     ghost parking: Option<Loc>,
+    ghost flag: Loc,
 }
 
 impl FreeRoles {
     #[verifier::type_invariant]
     closed spec fn covered(&self) -> bool {
-        &&& self.writer matches Some(w) ==> self.reaches(w.thread_view())
-        &&& self.reader matches Some(r) ==> self.reaches(match r.1.1 {
-            Some(receipt) => receipt.thread_view(),
-            None => r.1.0@.seen,
-        })
+        &&& self.writer matches Some(w) ==> {
+            &&& self.reaches(w.thread_view())
+            &&& w.value().valid()
+            &&& w.thread_view().contains(w.value().required_view())
+        }
+        &&& self.reader matches Some(r) ==> {
+            &&& parked_reader_matches(r, self.flag, self.parking)
+            &&& self.reaches(match r.1.1 {
+                Some(receipt) => receipt.thread_view(),
+                None => r.1.0@.seen,
+            })
+        }
     }
 
     closed spec fn reaches(&self, seen: ThreadView) -> bool {
@@ -56,31 +70,67 @@ impl FreeRoles {
 
     pub(in crate::queues) closed spec fn startup(&self) -> Option<ThreadView> { self.startup }
 
+    /// The id of the writer the flag holds.
+    pub(in crate::queues) closed spec fn writer_id(&self) -> Loc { self.writer.unwrap().value().writer().id() }
+
+    /// The id of the reader the flag holds.
+    pub(in crate::queues) closed spec fn reader_id(&self) -> Loc { self.reader.unwrap().1.0.id() }
+
+    /// The flag holds an idle writer.
+    pub(in crate::queues) closed spec fn has_writer(&self) -> bool { self.writer.is_some() }
+
+    /// The flag holds an unparked, unclaimed reader that no parking receipt stands for.
+    pub(in crate::queues) closed spec fn has_idle_reader(&self) -> bool {
+        self.reader matches Some(r) && r.1.1.is_none()
+    }
+
+    /// The end of the idle writer's window.
+    pub(in crate::queues) closed spec fn writer_end(&self) -> int { self.writer.unwrap().value().writer()@.end as int }
+
+    /// The first ticket still in the queue, which the idle reader is at.
+    pub(in crate::queues) closed spec fn first(&self) -> int { self.reader.unwrap().1.0@.ticket as int }
+
     /// `view` includes the flag's last write and the construction-time view its roles were parked under.
     pub(in crate::queues) closed spec fn visible_in(&self, view: ThreadView) -> bool {
         &&& view.contains(self.latest)
         &&& self.startup matches Some(s) ==> view.contains(s)
     }
 
-    pub(in crate::queues) proof fn writer_visible(tracked &self, view: ThreadView)
-        requires self.visible_in(view), self.writer().is_some(),
-        ensures view.contains(self.writer().unwrap().thread_view()),
+    /// The idle writer, for a destructor whose view includes the flag's last write.
+    pub(in crate::queues) proof fn into_writer(tracked self, tracked view: ViewSeen) -> (tracked out: PhysicalWriter)
+        requires self.visible_in(view@), self.has_writer(),
+        ensures
+            out.id() == self.writer_id(), !out@.reserved, view@.contains(out@.seen), out@.end == self.writer_end(),
     {
-        use_type_invariant(self);
+        use_type_invariant(&self);
+        let tracked w = self.writer.tracked_unwrap();
+        let ghost seen = w.value().writer()@.seen;
+        ThreadView::contains_trans(view@, w.thread_view(), w.value().required_view());
+        if self.latest.contains(w.thread_view()) {
+            ThreadView::contains_trans(view@, self.latest, w.thread_view());
+        } else {
+            ThreadView::contains_trans(view@, self.startup.unwrap(), w.thread_view());
+        }
+        ThreadView::contains_trans(view@, w.value().required_view(), seen);
+        let tracked state = w.into_inner(view);
+        let tracked (writer, _entry) = state.into_parts();
+        writer
     }
 
-    pub(in crate::queues) proof fn reader_visible(tracked &self, view: ThreadView)
-        requires self.visible_in(view), self.reader() matches Some(r) && r.1.1.is_none(),
-        ensures view.contains(self.reader().unwrap().1.0@.seen),
+    /// The idle reader, for a destructor whose view includes the flag's last write.
+    pub(in crate::queues) proof fn into_reader(tracked self, tracked view: ViewSeen) -> (tracked out: PhysicalReader)
+        requires self.visible_in(view@), self.has_idle_reader(),
+        ensures
+            out.id() == self.reader_id(), !out@.claimed(), !out@.parked, view@.contains(out@.seen), out@.ticket == self.first(),
     {
-        use_type_invariant(self);
-    }
-
-    pub(in crate::queues) proof fn into_roles(tracked self)
-        -> (tracked roles: (Option<ViewAt<WriterState>>, Option<ParkedReader>))
-        ensures roles.0 == self.writer(), roles.1 == self.reader(),
-    {
-        (self.writer, self.reader)
+        use_type_invariant(&self);
+        let tracked (_head, (reader, _receipt)) = self.reader.tracked_unwrap();
+        if self.latest.contains(reader@.seen) {
+            ThreadView::contains_trans(view@, self.latest, reader@.seen);
+        } else {
+            ThreadView::contains_trans(view@, self.startup.unwrap(), reader@.seen);
+        }
+        reader
     }
 }
 
@@ -138,7 +188,7 @@ impl QueueClaim {
                 enrolled.agree(&witness.token);
             }
             let ghost startup = if key.4.is_some() { Some(key.4.unwrap().1) } else { None };
-            roles = FreeRoles { writer, reader, locked, latest: view, startup, parking: parking_id };
+            roles = FreeRoles { writer, reader, locked, latest: view, startup, parking: parking_id, flag: key.1 };
         }
         Tracked(roles)
     }
