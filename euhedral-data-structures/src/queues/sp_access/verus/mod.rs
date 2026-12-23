@@ -6,6 +6,7 @@ mod entry;
 mod history;
 mod multi_producer;
 mod single_producer;
+mod specifications;
 
 pub(in crate::queues) use consumer::{
     BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadParts, HeadRight, HeadSample,

@@ -190,6 +190,55 @@ impl QueueWord {
         value
     }
 
+    /// Refuse a bounded reservation as full: the observed tail and head writes, taken at the
+    /// loop's view, are exactly the window apart. A different distance is another producer's
+    /// progress and the loop samples again.
+    #[inline(always)]
+    #[allow(dead_code, reason = "called by the producer loop once it is ported")]
+    #[verus_spec(full =>
+        with Tracked(tail): Tracked<&AtomicPointsTo<i64>>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,
+            Tracked(progress): Tracked<&MpTailHistory>, Tracked(epochs): Tracked<&MpEpochHistory>,
+            Tracked(head): Tracked<&HeadRight>, Tracked(view): Tracked<&ViewSeen>,
+            Ghost(tail_read): Ghost<TicketEvidence>, Ghost(head_read): Ghost<TicketEvidence>,
+            Ghost(words): Ghost<MpQueueWords>, Ghost(window_int): Ghost<int>
+        requires
+            self.loc() == tail.loc(), self.loc() == words.tail(),
+            head.word().loc() == words.head(),
+            words.bounded(), 0 < window, window == words.window(), window_int == window as int,
+            producer_state(*progress, *tail, *epochs, *epoch, *head, window_int, view@),
+            tail_read.recorded(*tail, view@), head_read.recorded(head.word(), view@),
+            progress.positions().contains_key(tail_read.observation().stamp),
+            head.positions().contains_key(head_read.observation().stamp),
+            used == unsigned_ticket_distance(tail_read.observation().ticket,
+                head_read.observation().ticket),
+            used >= window as u64,
+            used == window as u64 ==> head.positions()[head_read.observation().stamp]
+                - progress.positions()[tail_read.observation().stamp] < TICKET_PERIOD - window,
+        ensures
+            full == (used == window as u64),
+            full ==> window <= progress.positions()[tail_read.observation().stamp]
+                - head.positions()[head_read.observation().stamp],
+            full && progress.positions()[tail_read.observation().stamp]
+                - head.positions()[head_read.observation().stamp] < TICKET_PERIOD
+                ==> progress.positions()[tail_read.observation().stamp]
+                    - head.positions()[head_read.observation().stamp] == window,
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn mp_refuse_full(&self, used: u64, window: i64) -> bool {
+        proof! {
+            producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window_int, view@);
+        }
+        let full = {
+            proof_with! { Ghost(tail_read), Ghost(head_read), Ghost(*tail), Ghost(*progress),
+            Ghost(*head), Ghost(view@), Ghost(words),
+            Ghost((progress.positions()[tail_read.observation().stamp],
+                head.positions()[head_read.observation().stamp])) }
+            self.mp_bounded_full(used, window)
+        };
+        full
+    }
+
     /// Renew the epoch from a sampled head: the state holds with the renewed epoch history on
     /// a win, and with the later view on a loss. A renewal that reads an
     /// older epoch fits above every later epoch write because the sampled head is covered by a
