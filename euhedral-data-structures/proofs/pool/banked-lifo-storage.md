@@ -127,7 +127,18 @@ Success returns the epoch started with that charge, the view entering
 the successful scan, and the accumulated observations. Verus checks
 each entry and its revision order. The [source audit](../../../docs/verus/trust-checks.md)
 pins the loop and return so the caller receives every recorded miss.
-The enclosing push still needs to connect its actual charge to this call.
-A proof of system-wide progress also requires the record allocation census
+The [first push into an empty cohort](../../src/pool/banked_lifo/cohort_push/first.rs)
+obtains that charge from the reserved actor before requesting a record.
+A record miss restores the idle pin right immediately. A successful
+claim starts the epoch and writes the reserved link and record. Releasing
+the initial epoch pin restores the actor's charge before the head
+comparison. A winning comparison installs the reserved slot as the tip
+with the exact link write marking the end of the chain. A losing comparison
+returns the link, actor and idle pin right. If the decrement reaches zero,
+the rejected record returns to the bitmap. Otherwise raw pins cover the
+record at that decrement. Their holders can release them immediately.
+
+The enclosing push loop still needs to connect these outcomes across
+retries. System-wide progress also requires the record allocation census
 and a progress argument across the enclosing retries.
 [Startup registrations](../../src/pool/banked_lifo/verus/startup.rs)

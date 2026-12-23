@@ -83,14 +83,7 @@ impl BankedLifo {
             let expected = head.fast.tagged.current();
             let (available, id) = self.encoding.unpack(expected);
             if expected == self.empty() {
-                let Some(proposed) = self.try_allocate_record(1) else {
-                    continue;
-                };
-                let epoch = self.new_epoch();
-                node.store(END);
-                self.write_record(proposed, slot, epoch, 1, NO_DEBT);
-                self.release_epoch(epoch);
-                if self.settle_push(head, expected, 1, proposed) {
+                if self.try_first_push(head, node, slot, expected) {
                     return;
                 }
                 continue;
