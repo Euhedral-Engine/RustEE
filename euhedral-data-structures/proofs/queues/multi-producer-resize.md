@@ -241,13 +241,20 @@ The queue-level proof still needs to establish these properties.
   slot at the frozen ticket and that chunk's successor cell. While a new
   pointer is staged, the tail is frozen. The reopening Release update
   carries the new chunk's initialization and floor to the next generation.
-  The [checked schedule](../../tests/unit/queues/core/mp_custody.rs)
-  starts with the actual queue words, borrows the chunk after one
-  successful claim, rejects a stale claim, freezes and stages the next
-  pointer, then borrows the predecessor again with the winning ticket.
-  The ledger keeps only historical identities. The schedule keeps the
-  initial lease live separately. The reservation loop still needs to
-  derive that lifetime from the winner's outstanding FIFO positions.
+  The ledger keeps only historical identities.
+- **A paused winner.** Given the matching physical FIFO state and
+  credit for its next slot, `claim_slot` checks that the winning
+  interval covers that position and the slot belongs to the selected
+  generation. It takes the vacant cell and its
+  [share of the allocation](../../src/queues/verus/growing_physical/shares.rs).
+  The [checked MP schedule](../../tests/unit/queues/core/mp_custody.rs)
+  starts from the real two-slot tagged allocation and queue words.
+  A successful tail CAS grants the first position. A stale CAS fails.
+  The tail freezes and the producer pointer changes while the first
+  claimant still holds its slot. The winning ticket and the same share
+  authorize a raw borrow before and after that change. The second
+  borrow precedes LINK publication and reopening in this schedule.
+  [Retirement at LINK](chunk-reuse.md) is a separate consumer proof.
 
 ## Premises of the reservation loop
 
@@ -264,8 +271,16 @@ The reopening Release carries that store's message, independent of
 whether the consumer has acquired LINK.
 
 The [reservation loop](../../src/queues/core.rs) still needs to supply
-the resize inputs and tie the selected generation to the lifetime of
-every outstanding grant. An uncommitted trial used stand-ins for
+the resize inputs and confer the slot rights at each winning update,
+including the first grant in the successor. Staging currently transfers
+the whole successor lease. Concurrent producer access needs the slot
+shares before the consumer follows LINK. The shared publication proof
+must also return the writer's share through the slot's Release message
+after its last borrow. Public unbounded offer success on normal return
+and FIFO by reservation across chunks remain open. No termination or
+global fullness premise is needed for those guarantees.
+
+An uncommitted trial used stand-ins for
 allocation and LINK and assumed two counter bounds. It provides no
 verification of the native loop.
 

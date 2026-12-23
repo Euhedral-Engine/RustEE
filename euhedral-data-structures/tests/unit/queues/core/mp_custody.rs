@@ -3,6 +3,8 @@
 //! cannot win once another producer has moved the tail.
 
 use crate::queues::chunk::Chunk;
+use crate::queues::chunk::empty_slots::tagged_initialization_matches;
+use crate::queues::chunk::linked_handoff::first_life;
 use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw};
 use crate::queues::core::ProducerState;
 use crate::queues::core_config::Config;
@@ -10,6 +12,7 @@ use crate::queues::queue_utils::{INCREMENT, RESIZING, rounded_power_of_two};
 use crate::queues::sp_access::QueueWord;
 use crate::queues::sp_access::verus::multi_producer::producer_state_start;
 use crate::queues::sp_access::verus::{ChunkGenerations, ResizeSample, producer_state_valid};
+use crate::queues::verus::growing_physical::life::PosState;
 use crate::queues::verus::sp_credit::{represents, sees_latest};
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
@@ -35,10 +38,11 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         assert(0i64 & RESIZING == 0) by (compute);
         assert(2i64 & RESIZING == 0) by (compute);
         let tracked mut entry;
+        let tracked slots;
         let tracked entry_seen;
     }
     let first_chunk = {
-        proof_with! { => (Tracked(entry), Tracked(entry_seen), _, _, _, _) }
+        proof_with! { => (Tracked(entry), Tracked(entry_seen), Tracked(slots), _, _, _) }
         Chunk::<u64>::new(2)
     };
     proof_decl! {
@@ -79,11 +83,14 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         assert(words.head() == head_word.loc());
         producer_state_valid(progress, tail, epochs, epoch, head, words.window() as int, seen@);
         // Every producer starts from the queue's publication, which carries the first chunk.
-        let tracked mut seen = seen.join(ready).join(chunk_seen);
+        let tracked mut seen = seen.join(ready).join(chunk_seen).join(slots.1);
+        let ghost original = lease;
+        tagged_initialization_matches(original.chunk_value().slot_values(), slots);
+        let tracked (mut life, Ghost(key), consumer) = first_life(slots, &mut seen, lease);
         let ghost base = seen@;
         assert(tail.hist().value(initial.tail_stamp) == 0);
         let tracked mut ledger = ChunkGenerations::start(
-            chunk_word, tail, chunk_stamp, initial.tail_stamp, pointer, chunk_seen@, base, &lease,
+            chunk_word, tail, chunk_stamp, initial.tail_stamp, pointer, chunk_seen@, base, consumer.borrow(),
         );
         assert(ledger.tail() == words.tail() && words.tail() == tail.loc() && words.epoch() == epoch.loc());
         let ghost first_tail;
@@ -150,7 +157,12 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         let tracked winner = reservation.tracked_unwrap();
         assert(ledger.has_tail(winner.interval().1));
         assert(ledger.generation_at(winner.interval().1) == read.timestamp);
-        let tracked held = ledger.borrow_for_claim(&winner, &lease, read.timestamp);
+        life.first_round_seen();
+        let tracked (right, cell, permission) = ledger.claim_slot(
+            &winner, read.timestamp, &mut life, key, consumer.id(), seen,
+        );
+        assert(winner.interval().2 == 2 * right.position && winner.interval().3 == 2 * right.position + 2);
+        let tracked held = ledger.borrow_for_claim(&winner, &right, &permission, read.timestamp);
         assert(ledger.identity(read.timestamp).binds(sampled));
         assert(seen@.contains(ledger.identity(read.timestamp).initialized_at()));
     }
@@ -266,7 +278,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         assert(ledger.has_tail(winner.interval().1));
         assert(ledger.generation_at(winner.interval().1) == read.timestamp);
         assert(ledger.knows(read.timestamp));
-        assert(ledger.identity(read.timestamp) == lease);
+        assert(ledger.identity(read.timestamp) == original);
         let ghost before_write = chunk_word;
         let ghost write_from = resize_seen@;
         let ghost wrote;
@@ -299,10 +311,20 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         assert(ledger.has_tail(winner.interval().1));
         assert(ledger.knows(read.timestamp));
         assert(ledger.generation_at(winner.interval().1) == read.timestamp);
-        assert(ledger.identity(read.timestamp) == lease);
-        let tracked prior = ledger.borrow_for_claim(&winner, &lease, read.timestamp);
+        assert(ledger.identity(read.timestamp) == original);
+        life.first_round_seen();
+        let tracked (next, link_slot) = life.claim(resize_seen@);
+        let tracked frozen_slot = life.freeze(next);
+        assert(frozen_slot.position == 1);
+        assert(life.consumed == 0);
+        use_type_invariant(&right);
+        life.right_state(&right.ticket, &right.mark);
+        assert(life.state(right.position) == PosState::Claimed);
+        assert(!life.vacant.contains_key(0));
+        assert(winner.interval().2 == 2 * right.position);
+        let tracked prior = ledger.borrow_for_claim(&winner, &right, &permission, read.timestamp);
     }
-    // SAFETY: The original lease is still live and the sampled pointer belongs to the winning claim.
+    // SAFETY: The outstanding slot still owns its share of the sampled allocation.
     let retained = verus_exec_expr! { unsafe {
         borrow_raw(sampled, Tracked(prior), Tracked(&seen))
     } };

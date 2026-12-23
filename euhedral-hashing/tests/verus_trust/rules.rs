@@ -80,6 +80,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::raw_ptr::ptrs_mut_eq_sized",
     "vstd::resource::Loc",
     "vstd::resource::frac::FracGhost",
+    "vstd::resource::frac_opt::Frac",
     "vstd::resource::ghost_var::GhostVar",
     "vstd::resource::ghost_var::GhostVarAuth",
     "vstd::seq_lib::group_seq_properties",

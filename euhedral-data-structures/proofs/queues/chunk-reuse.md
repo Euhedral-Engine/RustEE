@@ -79,10 +79,18 @@ starts with a matching Acquire read of LINK at the reader's position.
 Given the physical chunk state and a view covering the other slots' EMPTY
 writes, it recovers every other vacant payload with its latest EMPTY tag.
 It leaves the LINK tag and its uninitialized payload separate for the clear.
-The [two-slot fixture](../../tests/unit/queues/chunk/growing_boundary.rs)
+Each vacancy and publication carries its slot's share of the allocation.
+The LINK record and all other vacancies yield exactly the shares needed
+to restore the lease together with the consumer's share. This uses only
+the predecessor's slots.
+
+The [two-slot single-producer fixture](../../tests/unit/queues/chunk/growing_boundary.rs)
 publishes LINK while the first item is unread, takes and clears that item,
-then follows LINK at the same logical head. This checked schedule owns both
-roles. The concurrent growing slot loop still needs to supply these rights.
+then follows LINK at the same logical head. One branch holds the first
+slot of the successor across return of the predecessor and borrows the
+successor through that slot afterward. This claim starts after following
+LINK. The schedule owns both roles and does not establish concurrent MP
+admission. The growing slot loop still needs to supply these rights.
 
 The [cold consumer handoff](../../src/queues/core/assembly/growing_handoff.rs)
 borrows the original predecessor while following its acquired LINK.
