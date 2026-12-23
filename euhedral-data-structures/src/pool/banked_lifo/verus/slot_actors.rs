@@ -13,6 +13,8 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     Instance,
     actors,
     raw_rights,
+    direct_rights,
+    suspended,
     raw_lanes,
     enrolled,
     parked,
@@ -122,6 +124,10 @@ tokenized_state_machine! {
             pub actors: Map<nat, ActorPhase>,
             #[sharding(map)]
             pub raw_rights: Map<nat, Option<RawLane>>,
+            #[sharding(set)]
+            pub direct_rights: Set<nat>,
+            #[sharding(set)]
+            pub suspended: Set<nat>,
             #[sharding(variable)]
             pub parked: Map<nat, nat>,
             #[sharding(variable)]
@@ -143,9 +149,22 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn active_pin_roles(&self) -> bool {
-            &&& self.raw_rights.dom() == self.actors.dom()
+            &&& self.raw_rights.dom() == self.actors.dom().difference(self.suspended)
             &&& forall|actor: nat| #[trigger] self.raw_rights.dom().contains(actor) ==>
                 self.raw_rights[actor].is_some() ==> self.actors[actor].can_hold_pin()
+        }
+
+        #[invariant]
+        pub fn direct_roles(&self) -> bool {
+            &&& self.suspended.subset_of(self.actors.dom())
+            &&& self.direct_rights.subset_of(self.actors.dom())
+            &&& forall|actor: nat| #[trigger] self.actors.dom().contains(actor) ==> {
+                &&& self.suspended.contains(actor) ==> (self.actors[actor] is Reserved)
+                &&& self.direct_rights.contains(actor) == match self.actors[actor] {
+                    ActorPhase::Enrolled(key) | ActorPhase::Direct(key) => matches!(key.member, MemberId::Pop(_)),
+                    _ => self.suspended.contains(actor),
+                }
+            }
         }
 
         #[invariant]
@@ -200,6 +219,8 @@ tokenized_state_machine! {
                 init actors = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| ActorPhase::Outside(actor as u32));
                 init raw_rights = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| None);
                 init raw_lanes = Map::empty();
+                init direct_rights = Set::empty();
+                init suspended = Set::empty();
             }
         }
 
@@ -245,6 +266,7 @@ tokenized_state_machine! {
                 update parked = pre.parked.remove(actor);
                 add actors += [actor => ActorPhase::for_member(member)];
                 update enrolled = pre.enrolled.insert(actor, member);
+                add direct_rights += set { actor };
             }
         }
 
@@ -288,6 +310,8 @@ tokenized_state_machine! {
         transition! {
             checkout(actor: nat, member: MemberKey, slot: u32) {
                 require(slot < pre.capacity);
+                require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
+                remove direct_rights -= set { actor };
                 remove actors -= [actor => ActorPhase::Direct(member)];
                 add actors += [actor => ActorPhase::Returning(slot)];
             }
@@ -296,6 +320,17 @@ tokenized_state_machine! {
         transition! {
             checkout_enrolled(actor: nat, member: MemberKey, slot: u32) {
                 require(slot < pre.capacity);
+                require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
+                remove direct_rights -= set { actor };
+                remove actors -= [actor => ActorPhase::for_member(member)];
+                add actors += [actor => ActorPhase::Returning(slot)];
+                update enrolled = pre.enrolled.remove(actor);
+            }
+        }
+
+        transition! {
+            checkout_drain(actor: nat, member: MemberKey, slot: u32) {
+                require(slot < pre.capacity && member.member == MemberId::Drain);
                 remove actors -= [actor => ActorPhase::for_member(member)];
                 add actors += [actor => ActorPhase::Returning(slot)];
                 update enrolled = pre.enrolled.remove(actor);
@@ -324,6 +359,23 @@ tokenized_state_machine! {
                 have raw_rights >= [actor => None];
                 remove actors -= [actor => ActorPhase::Returning(slot)];
                 add actors += [actor => ActorPhase::Outside(slot)];
+            }
+        }
+
+        transition! {
+            suspend_pin(actor: nat, slot: u32) {
+                have actors >= [actor => ActorPhase::Reserved(slot)];
+                remove raw_rights -= [actor => None];
+                add suspended += set { actor };
+                add direct_rights += set { actor };
+            }
+        }
+
+        transition! {
+            resume_pin(actor: nat) {
+                remove suspended -= set { actor };
+                remove direct_rights -= set { actor };
+                add raw_rights += [actor => None];
             }
         }
 
@@ -410,6 +462,25 @@ tokenized_state_machine! {
             }
         }
 
+        #[inductive(suspend_pin)]
+        fn suspend_pin_inductive(pre: Self, post: Self, actor: nat, slot: u32) {
+            assert(post.raw_rights.dom() =~= post.actors.dom().difference(post.suspended));
+            assert(!pre.raw_lanes.dom().contains(actor));
+            assert(post.raw_lanes.dom().subset_of(post.raw_rights.dom()));
+        }
+
+        #[inductive(resume_pin)]
+        fn resume_pin_inductive(pre: Self, post: Self, actor: nat) {
+            assert(post.raw_rights.dom() =~= post.actors.dom().difference(post.suspended));
+            assert(!pre.raw_lanes.dom().contains(actor));
+            assert(post.raw_lanes.dom().subset_of(post.raw_rights.dom()));
+        }
+
+        #[inductive(checkout_drain)]
+        fn checkout_drain_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
         #[inductive(start_raw_pin)]
         fn start_raw_pin_inductive(pre: Self, post: Self, actor: nat, phase: ActorPhase, lane: RawLane) {
             assert(post.raw_rights.dom() =~= pre.raw_rights.dom());
@@ -443,6 +514,7 @@ tokenized_state_machine! {
 
         #[inductive(new)]
         fn new_inductive(post: Self, capacity: u32, head_count: nat) {
+            assert(post.raw_rights.dom() =~= post.actors.dom().difference(post.suspended));
             assert(post.parked.values().is_empty());
             assert forall|head: nat| #[trigger] post.heads.dom().contains(head) implies {
                 &&& post.heads[head] == HeadRosterValue::unbound()
@@ -573,6 +645,8 @@ tokenized_state_machine! {
 verus! {
 
 pub(in crate::pool) type SlotActor = slot_actors::actors;
+pub(in crate::pool::banked_lifo) type DirectRight = slot_actors::direct_rights;
+pub(in crate::pool::banked_lifo) type SuspendedPin = slot_actors::suspended;
 pub(in crate::pool) type RawActorRight = slot_actors::raw_rights;
 pub(in crate::pool::banked_lifo) type EnrolledActors = slot_actors::enrolled;
 pub(in crate::pool::banked_lifo) type RawLaneCensus = slot_actors::raw_lanes;

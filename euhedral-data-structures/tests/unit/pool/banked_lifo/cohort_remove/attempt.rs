@@ -10,11 +10,11 @@ use super::trusted::backings::{
     BackingPred, MemberId, MemberKey, MemberMode, RecordSupport, UnitRow,
 };
 use super::trusted::debt_calls::DebtCommitted;
-use super::trusted::epoch_charges::epoch_charges;
 use super::trusted::epoch_refs::EpochLifetime;
 use super::trusted::pending::BackedPop;
 use super::trusted::refs_model::{ReferenceUnits, carries_raw};
 use super::trusted::root_records::{CohortRemoval, registered_epoch};
+use super::trusted::slot_actors::DirectRight;
 use super::trusted::tags::{CohortReady, MarkObservation};
 use super::trusted::{
     ActorPhase, BankedReady, CohortRoots, LinkOwner, RawActorRight, SlotActor,
@@ -150,9 +150,11 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
         Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
         Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
         Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
-        Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>, Ghost(link_ns): Ghost<int>
+        Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>,
+        Tracked(direct): Tracked<DirectRight>, Ghost(link_ns): Ghost<int>
         -> returning: Tracked<(Option<SlotActor>, Option<LinkOwner>)>
     requires
+        direct.instance_id() == sponsor.instance_id() && direct.element() == sponsor.key(),
         head.uses(pool, link_ns), pool.record_allocation_shape(), pool.owns_debt_registry(),
         pool.epoch_storage_started(*ready), pool.free_records.started(ready.record_registration().0),
         available > 0 && pool.encoding.valid(available, id),
@@ -251,7 +253,7 @@ pub(in crate::pool::banked_lifo) fn first_loop_removal(
             let tracked moved;
             open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                 BackingPred::opened(backing.constant(), &registered);
-                moved = BackingPred::checkout_enrolled(&mut registered, catalog, enrolled, &settled, key, result.unwrap());
+                moved = BackingPred::checkout_enrolled(&mut registered, catalog, enrolled, &settled, key, result.unwrap(), Some(direct));
             });
             returning = Some(moved);
         }
@@ -267,7 +269,7 @@ pub(in crate::pool::banked_lifo) fn first_loop_removal(
     with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
         Tracked(mark): Tracked<&MarkObservation>, Tracked(cohort): Tracked<&CohortReady>,
         Tracked(member): Tracked<BackedPop>, Tracked(sponsor): Tracked<SlotActor>,
-        Tracked(idle): Tracked<RawActorRight>, Tracked(charge): Tracked<epoch_charges::slots>,
+        Tracked(idle): Tracked<RawActorRight>, Tracked(reserved): Tracked<DirectRight>,
         Ghost(link_ns): Ghost<int> -> attempt: Tracked<Option<CohortRemoval>>
     requires
         head.uses(pool, link_ns), head.record_operations_ready(pool, *ready),
@@ -286,8 +288,8 @@ pub(in crate::pool::banked_lifo) fn first_loop_removal(
         epoch != FIRST_EPOCH, pool.record_at(record), record < pool.records@.len(), member.1.value().record().is_some(),
         member.1.value().record().unwrap().acquired(pool.records@[record as int].ref_count(), old(view)@, 1),
         member.1.value().record().unwrap().ordinary(),
-        charge.instance_id() == pool.backing_budget(),
-        pool.records@.len() <= charge.element() < pool.epochs@.len(),
+        reserved.instance_id() == pool.slot_actor_id(), reserved.element() == sponsor.key(),
+        sponsor.key() < pool.capacity(),
         {
             let publication = member.1.value().record().unwrap().publication.value();
             let selected = EpochRegistration::from_record(publication);
@@ -329,6 +331,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         pool.record_startup_namespaces(*ready, record);
         pool.epoch_allocation_range(*ready);
         let tracked epochs = ready.borrow_epochs();
+        let tracked charge = pool.take_epoch_charge(ready, reserved, create_open_invariant_credit());
         pool.confirm_direct_pop_charge(*ready, epoch, handle.key().epoch, Some(charge));
         let tracked retained;
     }

@@ -156,7 +156,7 @@ impl BankedLifo {
     ) -> Result<Self, StorageError> {
         proof_decl! {
             let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
-            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), Tracked(parked), Tracked(enrolled), Tracked(heads), Tracked(raw_census)) =
+            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), _, _, Tracked(parked), Tracked(enrolled), Tracked(heads), Tracked(raw_census)) =
                 SlotActorCatalog::new(capacity, head_count);
             let tracked backing = BackingPred::initialize(budget.id(), super::super::trusted::startup::backing_namespace(record_ns, epoch_ns),
                 catalog.clone(), raw_census, enrolled);

@@ -30,7 +30,7 @@ use super::trusted::ActorPhase;
 #[cfg(verus_keep_ghost)]
 use super::trusted::cohort_actors::CohortActorEdit;
 #[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::{HeadActors, RosterInvariant, actors_accounted};
+use super::trusted::slot_actors::{DirectRight, HeadActors, RosterInvariant, actors_accounted};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tagged_actors::SlotActors;
 
@@ -45,7 +45,7 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(claimed =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(prior): Ghost<(u32, usize)>,
-            Tracked(authority): Tracked<&RosterInvariant> -> receipt: Tracked<(CohortCas, Option<BackedPop>, Option<SlotActors>)>
+            Tracked(authority): Tracked<&RosterInvariant> -> receipt: Tracked<(CohortCas, Option<BackedPop>, Option<SlotActors>, Option<DirectRight>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
             head.fast.uses_roster(*authority), authority.namespace() != self.backing_namespace(),
@@ -95,6 +95,8 @@ impl BankedLifo {
                     &&& {
                         let (actor, idle) = receipt@.2.unwrap();
                         let catalog = self.slot_actor_id();
+                        &&& receipt@.3.is_some() && receipt@.3.unwrap().instance_id() == catalog
+                        &&& receipt@.3.unwrap().element() == actor.key()
                         &&& actor.key() < self.capacity()
                         &&& actor.instance_id() == catalog
                         &&& actor.value() == ActorPhase::for_member(member.key())
@@ -154,7 +156,7 @@ impl BankedLifo {
                     changed.4.unwrap(), prior.0 as nat);
             }
             let tracked member = if changed.4.is_some() { changed.4.tracked_unwrap().pop } else { None };
-            let tracked observed = (changed.0, member, changed.8.member);
+            let tracked observed = (changed.0, member, changed.8.member, changed.8.direct);
         }
         proof_with! { |= Tracked(observed) }
         result.is_ok()
