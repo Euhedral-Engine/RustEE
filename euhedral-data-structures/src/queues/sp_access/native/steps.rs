@@ -3,13 +3,18 @@
 //! closed producer state so the loop does not repeat the native postcondition.
 
 use super::QueueWord;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::{Chunk, SlotStorage};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::super::verus::{
-    HeadRight, MpEpochHistory, MpQueueWords, MpTailHistory, TicketEvidence, TicketObservation,
-    producer_state, producer_state_valid, renewal_won, state_later, tail_loaded,
+    ChunkGenerations, HeadRight, MpEpochHistory, MpQueueWords, MpTailHistory, TailReservation,
+    TicketEvidence, TicketObservation, claim_ticket_unfrozen, claim_won, producer_state,
+    producer_state_valid, renewal_won, state_later, tail_loaded,
 };
+#[cfg(verus_keep_ghost)]
+use crate::queues::queue_utils::{INCREMENT, RESIZING};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::TICKET_PERIOD;
 #[cfg(verus_keep_ghost)]
@@ -19,11 +24,17 @@ use crate::queues::verus::ticket_period::unsigned_ticket_distance;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::UpdateData;
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::update_success;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use std::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
 use vstd::wrapping::i64_specs::wrapping_add;
+#[cfg(verus_keep_ghost)]
+use vstd::wrapping::i64_specs::wrapping_sub;
 
 verus! {
 broadcast use group_view_history;
@@ -162,4 +173,145 @@ impl QueueWord {
         proof_with! { |= (Ghost(renewal), Ghost(event)) }
         (next, result)
     }
+
+    /// Claim `count` places from the tail: on a win the state holds with the extended tail
+    /// history and the claimed interval is returned; on a loss it holds at the later view.
+    #[inline(always)]
+    #[allow(dead_code, reason = "called by the producer loop once it is ported")]
+    #[verus_spec(result =>
+        with Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,
+            Tracked(progress): Tracked<&mut MpTailHistory>, Tracked(epochs): Tracked<&MpEpochHistory>,
+            Tracked(head): Tracked<&HeadRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(tail_read): Ghost<TicketEvidence>, Ghost(credit): Ghost<TicketEvidence>,
+            Ghost(words): Ghost<MpQueueWords>, Ghost(window): Ghost<int>, Ghost(wanted): Ghost<i64>
+            -> observed: (Tracked<Option<TailReservation>>, Ghost<UpdateData>)
+        requires
+            self.loc() == old(tail).loc(), self.loc() == words.tail(), epoch.loc() == words.epoch(),
+            producer_state(*old(progress), *old(tail), *epochs, *epoch, *head, window, old(view)@),
+            tail_read.recorded(*old(tail), old(view)@), credit.recorded(*epoch, old(view)@),
+            old(progress).positions().contains_key(tail_read.observation().stamp),
+            epochs.positions().contains_key(credit.observation().stamp),
+            current == tail_read.observation().ticket, current & RESIZING == 0,
+            old(progress).before_recurrence(tail_read.observation().stamp),
+            0 < window, window == words.window(),
+            represents(current, old(progress).positions()[tail_read.observation().stamp]),
+            represents(credit.observation().ticket, epochs.positions()[credit.observation().stamp]),
+            old(progress).positions()[tail_read.observation().stamp] % 2 == 0,
+            epochs.positions()[credit.observation().stamp] % 2 == 0,
+            0 < wanted, wanted % 2 == 0, SINGLE ==> wanted == INCREMENT,
+            if SINGLE {
+                count == INCREMENT
+            } else {
+                let room = wrapping_sub(credit.observation().ticket, current);
+                0 < room && count == if wanted < room { wanted } else { room }
+            },
+            old(tail).hist().is_max_timestamp(tail_read.observation().stamp)
+                ==> 0 < epochs.positions()[credit.observation().stamp]
+                    - old(progress).positions()[tail_read.observation().stamp] <= window,
+        ensures
+            final(view)@.contains(old(view)@),
+            observed.0@.is_some() == result.is_ok(),
+            match result {
+                Ok(previous) => {
+                    &&& previous == current
+                    &&& observed.1@.load_timestamp == tail_read.observation().stamp
+                    &&& old(tail).hist().is_max_timestamp(observed.1@.load_timestamp)
+                    &&& old(progress).tip() == observed.1@.load_timestamp
+                    &&& final(progress).tip() == observed.1@.load_timestamp + 1
+                    &&& 0 < count <= wanted
+                    &&& count % 2 == 0
+                    &&& observed.0@.unwrap().interval() == (self.loc(),
+                        observed.1@.load_timestamp + 1,
+                        old(progress).positions()[tail_read.observation().stamp],
+                        old(progress).positions()[tail_read.observation().stamp] + count)
+                    &&& update_success(*old(tail), *final(tail), old(view)@, final(view)@,
+                        current, wrapping_add(current, count), Ordering::AcqRel, observed.1@)
+                    &&& producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
+                        window, final(view)@)
+                },
+                Err(_) => producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
+                    window, final(view)@),
+            },
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn mp_claim_won<const SINGLE: bool>(
+        &self,
+        current: i64,
+        count: i64,
+    ) -> Result<i64, i64> {
+        proof_decl! {
+            let ghost positions = (progress.positions()[tail_read.observation().stamp],
+                epochs.positions()[credit.observation().stamp]);
+            let ghost before = view@;
+            let ghost tails_before = *progress;
+            let ghost tail_before = *tail;
+            let tracked reservation;
+            let ghost event;
+            producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window, before);
+        }
+        let result = {
+            proof_with! { Tracked(&mut *tail), Tracked(epoch), Tracked(&mut *progress),
+            Tracked(epochs), Tracked(&mut *view), Ghost(tail_read), Ghost(credit),
+            Ghost(words), Ghost(positions), Ghost(wanted) => (Tracked(reservation), Ghost(event)) }
+            self.mp_claim::<SINGLE>(current, count)
+        };
+        proof! {
+            if result.is_ok() {
+                claim_ticket_unfrozen(current, count);
+                claim_won(tails_before, tail_before, *epochs, *epoch, *head, window, *progress,
+                    *tail, before, view@, current, wrapping_add(current, count), event, credit,
+                    positions.0 + count);
+            } else {
+                state_later(*progress, *tail, *epochs, *epoch, *head, window, before, view@);
+            }
+        }
+        proof_with! { |= (Tracked(reservation), Ghost(event)) }
+        result
+    }
 }
+
+verus! {
+
+/// After a won claim the ledger still holds the sampled chunk's lease, bound to that chunk.
+#[allow(dead_code, reason = "called by the producer loop once it is ported")]
+pub(in crate::queues) proof fn claim_ledger<T, S: SlotStorage<T>>(
+    tracked ledger: &mut ChunkGenerations<T, S>, chunk_word: AtomicPointsTo<*mut Chunk<T, S>>,
+    tail_before: AtomicPointsTo<i64>, tail_after: AtomicPointsTo<i64>, prior_view: ThreadView,
+    after_view: ThreadView, before_chunk_read: ThreadView, chunk_stamp: nat,
+    chunk: *mut Chunk<T, S>, tail_read: TicketEvidence, tail_value: i64, count: i64,
+    event: UpdateData,
+)
+    requires
+        old(ledger).valid(chunk_word, tail_before),
+        update_success(tail_before, tail_after, prior_view, after_view, tail_value,
+            wrapping_add(tail_value, count), Ordering::AcqRel, event),
+        tail_before.hist().is_max_timestamp(tail_read.observation().stamp),
+        event.load_timestamp == tail_read.observation().stamp,
+        tail_before.hist().value(tail_read.observation().stamp) & RESIZING == 0,
+        before_chunk_read.contains(tail_before.hist().thread_view(tail_read.observation().stamp)),
+        before_chunk_read.contains(old(ledger).base()),
+        chunk_word.hist().get_value(chunk_stamp) == Some(chunk),
+        chunk_word.get_timestamp(before_chunk_read) matches Some(floor) ==> floor <= chunk_stamp,
+    ensures
+        final(ledger).valid(chunk_word, tail_after),
+        final(ledger).tail() == old(ledger).tail(), final(ledger).chunk() == old(ledger).chunk(),
+        final(ledger).slots() == old(ledger).slots(), final(ledger).base() == old(ledger).base(),
+        final(ledger).staged().is_none(),
+        exists|s: nat| final(ledger).holds(final(ledger).generation_at(s))
+            && final(ledger).lease(final(ledger).generation_at(s)).binds(chunk),
+{
+    let stamp = tail_read.observation().stamp;
+    ledger.sampled_generation(chunk_word, tail_before, stamp, before_chunk_read, chunk_stamp, chunk);
+    let ghost before = *ledger;
+    let ghost g = ledger.generation_at(stamp);
+    ledger.advance(chunk_word, tail_before, tail_after, prior_view, after_view, tail_value,
+        wrapping_add(tail_value, count), event);
+    assert(before.holds(g));
+    assert(ledger.holds(g));
+    assert(ledger.lease(g) == before.lease(g));
+    assert(before.lease(g).binds(chunk));
+    assert(ledger.generation_at(ledger.tip()) == g);
+}
+
+} // verus!
