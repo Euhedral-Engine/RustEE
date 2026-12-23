@@ -181,11 +181,33 @@ impl ReaderLease {
         ensures
             lease.physical() == self.physical(), lease.stamp() == self.stamp(),
             lease.flag() == self.flag(), lease.head() == self.head(), lease.parking_id() == self.parking_id(),
-            lease.parking_receipt() == idle,
+            lease.parking_receipt() == idle, lease.held_idle_valid(),
             lease.matches(self.flag(), self.stamp()) == self.matches(self.flag(), self.stamp()),
             lease.required_view() == self.required_view(),
     {
         Self { head: self.head, flag: self.flag, stamp: self.stamp, parking_id: self.parking_id, reader: self.reader, parking: idle }
+    }
+
+    /// A lease whose reader is lent out keeps only an idle parking receipt.
+    pub(in crate::queues) open spec fn held_idle_valid(&self) -> bool {
+        &&& self.physical()@.loaned()
+        &&& self.parking_receipt() matches Some(receipt) ==> {
+            &&& receipt.mark().is_none()
+            &&& Some(receipt.id()) == self.parking_id()
+        }
+    }
+
+    /// Opens a lease whose reader is lent out, so the reader can be advanced again.
+    pub(in crate::queues) proof fn into_held(tracked self, flag: Loc, stamp: nat)
+        -> (tracked out: (Ghost<CellId>, PhysicalReader, Option<ParkingReceipt>))
+        requires self.matches(flag, stamp), self.held_idle_valid(),
+        ensures
+            out.0@ == self.head(), out.1 == self.physical(), out.2 == self.parking_receipt(),
+            out.2 matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == self.parking_id(),
+            out.1@.loaned(), !out.1@.parked, out.1@.seen == self.required_view(),
+            self.flag() == flag, self.stamp() == stamp,
+    {
+        (Ghost(self.head), self.reader, self.parking)
     }
 
     pub(in crate::queues) closed spec fn parking_id(&self) -> Option<Loc> { self.parking_id }

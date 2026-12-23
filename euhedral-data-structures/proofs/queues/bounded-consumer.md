@@ -146,9 +146,14 @@ that restores it: it repeats the front's Acquire, restores the word, and
 consumes exactly that front, ending with the reader at the next ticket and no
 claim or loan. With no held front it claims as before.
 
-No public path calls these yet. `repeat_compact_front` has no caller, the held
-arm of the compact poll is reached only with no held front, and the consumer's
-own drop does not yet restore the word of a front it still holds. The growing
+`Consumer::peek_again_bounded` is the caller of `repeat_compact_front`. It
+opens the loaned reader lease with `ReaderLease::into_held`, repeats the
+selection, and closes the lease again with the same reader progress, parking
+receipt and held front; the item it returns is the held front's item. The lease
+keeps `held_idle_valid`: its reader is loaned and any parking receipt is idle.
+
+The held arm of the compact poll is still reached only with no held front, and
+the consumer's own drop does not yet restore the word of a front it still holds. The growing
 slot loop is not covered.
 
 The slot loop's contract needs the slot's key to match the protocol and the

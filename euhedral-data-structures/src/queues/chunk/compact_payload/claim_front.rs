@@ -125,7 +125,6 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     ///
     /// The caller owns the sole consumer of this stationary compact bounded allocation.
     #[inline(always)]
-    #[allow(dead_code, reason = "no receiver peeks a held front a second time yet")]
     #[verus_spec(slot =>
         with Tracked(role): Tracked<&RoleRight>, Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&HeldCompactFront<T>>
