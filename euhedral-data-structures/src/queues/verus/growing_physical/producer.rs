@@ -63,12 +63,14 @@ impl<R, E, V> Life<R, E, V> {
             old(self).end - old(self).consumed < old(self).key.slots(),
             producer.contains(old(self).next_seen()),
         ensures
+            final(self).reader@.taken == old(self).reader@.taken,
+            final(self).instance == old(self).instance,
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
             final(self).frozen.is_none(), final(self).link_view == old(self).link_view,
             final(self).floor == old(self).floor, final(self).vacated == old(self).vacated,
             final(self).end == old(self).end + 1,
             final(self).records == old(self).records, final(self).links == old(self).links,
-            final(self).taken == old(self).taken, final(self).shelved == old(self).shelved,
+            final(self).shelved == old(self).shelved,
             final(self).points == old(self).points, final(self).empties == old(self).empties,
             final(self).messages == old(self).messages,
             final(self).vacant == old(self).vacant.remove(old(self).key.index(old(self).end)),
@@ -78,6 +80,7 @@ impl<R, E, V> Life<R, E, V> {
             out.0.mark@.seen == old(self).next_seen(), out.0.mark@.granted == producer,
             (old(self).key.vacant)(old(self).key.index(old(self).end), out.1, out.0.mark@.seen),
             final(self).marks[out.0.position].id() == out.0.mark.id(),
+            final(self).marks[out.0.position]@ == out.0.mark@,
             final(self).state(out.0.position) == PosState::Claimed,
             final(self).tickets[out.0.position] == out.0.ticket,
             out.0.ticket.instance_id() == old(self).key.registry,
@@ -118,36 +121,41 @@ impl<R, E, V> Life<R, E, V> {
     /// Publishes an item at a claimed position: the Release store of the slot's word that the
     /// record is about, at a view that contains the one the slot was last cleared at.
     pub(in crate::queues) proof fn publish(
-        tracked &mut self, tracked right: SlotRight, tracked record: R, tracked point: AtomicPointsTo<V>,
+        tracked &mut self, before: Life<R, E, V>, tracked right: SlotRight, tracked record: R, tracked point: AtomicPointsTo<V>,
         word: V, store: StoreData, start: ThreadView, after: ThreadView,
     )
         requires
-            old(self).valid(), right.ticket.instance_id() == old(self).key.registry,
-            word == old(self).key.full, store.order == Ordering::Release,
+            before.valid(),
+            old(self).without_word(before, before.key.index(right.position)), right.ticket.instance_id() == before.key.registry,
+            (before.key.full)(word), store.order == Ordering::Release,
             start.contains(right.mark@.seen), start.contains(right.mark@.granted),
-            old(self).points.contains_key(old(self).key.index(right.position)),
-            store_release(old(self).points[old(self).key.index(right.position)], point, start, after, word,
+            before.points.contains_key(before.key.index(right.position)),
+            store_release(before.points[before.key.index(right.position)], point, start, after, word,
                 store.timestamp, store.message_view),
-            (old(self).key.records)(old(self).key.index(right.position), record, point,
+            (before.key.records)(before.key.index(right.position), record, point,
                 FrontMessage { stamp: store.timestamp, word, message: store.message_view }),
         ensures
-            final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
-            final(self).end == old(self).end, final(self).frozen == old(self).frozen,
-            final(self).floor == old(self).floor, final(self).vacated == old(self).vacated,
-            final(self).link_view == old(self).link_view, final(self).vacant == old(self).vacant,
-            final(self).links == old(self).links, final(self).taken == old(self).taken,
-            final(self).empties == old(self).empties,
-            final(self).records == old(self).records.insert(right.position, record),
-            final(self).points == old(self).points.insert(old(self).key.index(right.position), point),
-            final(self).messages == old(self).messages.insert(old(self).key.index(right.position),
+            final(self).reader@.taken == before.reader@.taken,
+            final(self).instance == before.instance,
+            final(self).valid(), final(self).key == before.key, final(self).consumed == before.consumed,
+            final(self).end == before.end, final(self).frozen == before.frozen,
+            final(self).floor == before.floor, final(self).vacated == before.vacated,
+            final(self).link_view == before.link_view, final(self).vacant == before.vacant,
+            final(self).links == before.links,
+            final(self).empties == before.empties,
+            final(self).records == before.records.insert(right.position, record),
+            final(self).points == before.points.insert(before.key.index(right.position), point),
+            final(self).messages == before.messages.insert(before.key.index(right.position),
                 Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
-            final(self).marks.dom() == old(self).marks.dom(),
-            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
-            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
-                #[trigger] final(self).marks[p] == old(self).marks[p],
+            final(self).marks.dom() == before.marks.dom(),
+            forall |p: int| before.marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == before.marks[p].id(),
+            forall |p: int| before.marks.contains_key(p) && p != right.position ==>
+                #[trigger] final(self).marks[p] == before.marks[p],
             final(self).state(right.position) == PosState::Published,
             final(self).stamp(right.position) == store.timestamp,
             store.message_view.contains(right.mark@.granted),
+            final(self).marks[right.position]@.seen == before.marks[right.position]@.seen,
+            final(self).marks[right.position]@.granted == before.marks[right.position]@.granted,
     {
         use_type_invariant(&right);
         let ghost position = right.position;
@@ -158,18 +166,21 @@ impl<R, E, V> Life<R, E, V> {
         self.key.index_is_mod(position);
         assert(slot < self.key.slots());
         assert(self.empties.contains_key(slot) && self.vacated.contains_key(slot));
+        before.slot_words(slot);
+        point.get_timestamp_loc(before.points[slot], self.floor);
+        assert(seen_at(point, self.floor, self.empties[slot]));
         assert(self.state(position) is Claimed);
         assert(self.message(position) is None);
         assert(self.messages[slot] == None::<FrontMessage<V>>);
-        assert(front_history(self.points[slot], self.empties[slot], self.key.empty, None));
+        assert(front_history(before.points[slot], self.empties[slot], self.key.empty, None));
         assert(self.marks[position]@.seen == self.vacated[slot].seen);
         let ghost seen = right.mark@.seen;
         let ghost granted = right.mark@.granted;
         let ghost full = FrontMessage { stamp: store.timestamp, word, message: store.message_view };
-        self.points[slot].get_timestamp_monotonic(start, seen);
-        assert(seen_at(self.points[slot], seen, self.empties[slot]));
-        assert(seen_at(self.points[slot], start, self.empties[slot]));
-        release_into_empty(self.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
+        before.points[slot].get_timestamp_monotonic(start, seen);
+        assert(seen_at(before.points[slot], seen, self.empties[slot]));
+        assert(seen_at(before.points[slot], start, self.empties[slot]));
+        release_into_empty(before.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
         let tracked SlotRight { mark, .. } = right;
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = mark;
@@ -177,7 +188,6 @@ impl<R, E, V> Life<R, E, V> {
         self.marks.tracked_insert(position, auth);
         self.shelved.tracked_insert(position, var);
         self.records.tracked_insert(position, record);
-        let tracked _stale = self.points.tracked_remove(slot);
         self.points.tracked_insert(slot, point);
         self.messages = self.messages.insert(slot, Some(full));
         assert(self.marks[position]@.granted == granted);
@@ -193,12 +203,14 @@ impl<R, E, V> Life<R, E, V> {
             old(self).valid(), right.ticket.instance_id() == old(self).key.registry,
             old(self).frozen.is_none(), right.position == old(self).end - 1,
         ensures
+            final(self).reader@.taken == old(self).reader@.taken,
+            final(self).instance == old(self).instance,
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
             final(self).end == old(self).end, final(self).frozen == Some(right.position),
             final(self).link_view == old(self).link_view, final(self).floor == old(self).floor,
             final(self).vacated == old(self).vacated, final(self).vacant == old(self).vacant,
             final(self).records == old(self).records, final(self).links == old(self).links,
-            final(self).taken == old(self).taken, final(self).points == old(self).points,
+            final(self).points == old(self).points,
             final(self).empties == old(self).empties, final(self).messages == old(self).messages,
             final(self).marks.dom() == old(self).marks.dom(),
             forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
@@ -208,6 +220,8 @@ impl<R, E, V> Life<R, E, V> {
             link.mark@.granted == right.mark@.granted,
             link.ticket.instance_id() == old(self).key.registry,
             final(self).state(link.position) == PosState::Freezing,
+            final(self).marks[right.position]@.seen == old(self).marks[right.position]@.seen,
+            final(self).marks[right.position]@.granted == old(self).marks[right.position]@.granted,
     {
         use_type_invariant(&right);
         let ghost position = right.position;
@@ -226,36 +240,41 @@ impl<R, E, V> Life<R, E, V> {
 
     /// Stores LINK: the Release store of the slot's word ends the life.
     pub(in crate::queues) proof fn link(
-        tracked &mut self, tracked right: LinkRight, tracked record: R, tracked point: AtomicPointsTo<V>,
+        tracked &mut self, before: Life<R, E, V>, tracked right: LinkRight, tracked record: R, tracked point: AtomicPointsTo<V>,
         word: V, store: StoreData, start: ThreadView, after: ThreadView,
     )
         requires
-            old(self).valid(), right.ticket.instance_id() == old(self).key.registry,
-            word == old(self).key.link, store.order == Ordering::Release,
+            before.valid(),
+            old(self).without_word(before, before.key.index(right.position)), right.ticket.instance_id() == before.key.registry,
+            word == before.key.link, store.order == Ordering::Release,
             start.contains(right.mark@.seen), start.contains(right.mark@.granted),
-            old(self).points.contains_key(old(self).key.index(right.position)),
-            store_release(old(self).points[old(self).key.index(right.position)], point, start, after, word,
+            before.points.contains_key(before.key.index(right.position)),
+            store_release(before.points[before.key.index(right.position)], point, start, after, word,
                 store.timestamp, store.message_view),
-            (old(self).key.link_records)(old(self).key.index(right.position), record, point,
+            (before.key.link_records)(before.key.index(right.position), record, point,
                 FrontMessage { stamp: store.timestamp, word, message: store.message_view }),
         ensures
-            final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
-            final(self).end == old(self).end, final(self).frozen == old(self).frozen,
-            final(self).floor == old(self).floor, final(self).vacated == old(self).vacated,
-            final(self).vacant == old(self).vacant, final(self).records == old(self).records,
-            final(self).taken == old(self).taken, final(self).empties == old(self).empties,
-            final(self).links == old(self).links.insert(right.position, record),
-            final(self).points == old(self).points.insert(old(self).key.index(right.position), point),
-            final(self).messages == old(self).messages.insert(old(self).key.index(right.position),
+            final(self).reader@.taken == before.reader@.taken,
+            final(self).instance == before.instance,
+            final(self).valid(), final(self).key == before.key, final(self).consumed == before.consumed,
+            final(self).end == before.end, final(self).frozen == before.frozen,
+            final(self).floor == before.floor, final(self).vacated == before.vacated,
+            final(self).vacant == before.vacant, final(self).records == before.records,
+            final(self).empties == before.empties,
+            final(self).links == before.links.insert(right.position, record),
+            final(self).points == before.points.insert(before.key.index(right.position), point),
+            final(self).messages == before.messages.insert(before.key.index(right.position),
                 Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
             final(self).link_view == Some(store.message_view),
-            final(self).marks.dom() == old(self).marks.dom(),
-            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
-            forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
-                #[trigger] final(self).marks[p] == old(self).marks[p],
+            final(self).marks.dom() == before.marks.dom(),
+            forall |p: int| before.marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == before.marks[p].id(),
+            forall |p: int| before.marks.contains_key(p) && p != right.position ==>
+                #[trigger] final(self).marks[p] == before.marks[p],
             final(self).state(right.position) == PosState::Linked,
             final(self).stamp(right.position) == store.timestamp,
             store.message_view.contains(right.mark@.granted),
+            final(self).marks[right.position]@.seen == before.marks[right.position]@.seen,
+            final(self).marks[right.position]@.granted == before.marks[right.position]@.granted,
     {
         use_type_invariant(&right);
         let ghost position = right.position;
@@ -266,18 +285,21 @@ impl<R, E, V> Life<R, E, V> {
         self.key.index_is_mod(position);
         assert(slot < self.key.slots());
         assert(self.empties.contains_key(slot) && self.vacated.contains_key(slot));
+        before.slot_words(slot);
+        point.get_timestamp_loc(before.points[slot], self.floor);
+        assert(seen_at(point, self.floor, self.empties[slot]));
         assert(self.state(position) is Freezing);
         assert(self.frozen == Some(position));
         assert(self.message(position) is None);
         assert(self.messages[slot] == None::<FrontMessage<V>>);
-        assert(front_history(self.points[slot], self.empties[slot], self.key.empty, None));
+        assert(front_history(before.points[slot], self.empties[slot], self.key.empty, None));
         let ghost seen = right.mark@.seen;
         let ghost granted = right.mark@.granted;
         let ghost full = FrontMessage { stamp: store.timestamp, word, message: store.message_view };
-        self.points[slot].get_timestamp_monotonic(start, seen);
-        assert(seen_at(self.points[slot], seen, self.empties[slot]));
-        assert(seen_at(self.points[slot], start, self.empties[slot]));
-        release_into_empty(self.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
+        before.points[slot].get_timestamp_monotonic(start, seen);
+        assert(seen_at(before.points[slot], seen, self.empties[slot]));
+        assert(seen_at(before.points[slot], start, self.empties[slot]));
+        release_into_empty(before.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
         let tracked LinkRight { mark, .. } = right;
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = mark;
@@ -285,7 +307,6 @@ impl<R, E, V> Life<R, E, V> {
         self.marks.tracked_insert(position, auth);
         self.shelved.tracked_insert(position, var);
         self.links.tracked_insert(position, record);
-        let tracked _stale = self.points.tracked_remove(slot);
         self.points.tracked_insert(slot, point);
         self.messages = self.messages.insert(slot, Some(full));
         self.link_view = Some(store.message_view);

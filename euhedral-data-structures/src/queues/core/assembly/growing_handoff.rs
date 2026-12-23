@@ -94,12 +94,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             exists|tag_after: AtomicPointsTo<S::MarkerWord>, next_after: AtomicPointsTo<*mut Chunk<T, S>>| {
                 &&& store_relaxed(tag, tag_after, handoff.1@.followed.after(), handoff.1@.before_reset,
                     S::link_vacancy(), handoff.1@.tag_clear.timestamp, handoff.1@.tag_clear.message_view)
-                &&& tag_after.loc() == tag.loc()
+                &&& #[trigger] tag_after.loc() == tag.loc()
                 &&& tag_after.hist().get_value(handoff.1@.tag_clear.timestamp) == Some(S::link_vacancy())
                 &&& sees_latest(tag_after, final(view)@, handoff.1@.tag_clear.timestamp)
                 &&& store_relaxed(next_word, next_after, handoff.1@.before_reset, handoff.1@.after_reset,
                     ptr::null_mut::<Chunk<T, S>>(), handoff.1@.reset.timestamp, handoff.1@.reset.message_view)
-                &&& next_after.loc() == next_word.loc()
+                &&& #[trigger] next_after.loc() == next_word.loc()
                 &&& next_after.hist().get_value(handoff.1@.reset.timestamp) == Some(ptr::null_mut::<Chunk<T, S>>())
                 &&& sees_latest(next_after, final(view)@, handoff.1@.reset.timestamp)
             },

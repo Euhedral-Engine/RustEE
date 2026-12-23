@@ -3,6 +3,7 @@
 
 pub(in crate::queues) mod consumer;
 pub(in crate::queues) mod life;
+pub(in crate::queues) mod parts;
 pub(in crate::queues) mod producer;
 mod ring;
 pub(in crate::queues) mod tickets;

@@ -24,11 +24,12 @@ broadcast use {group_thread_view_axioms, group_view_history};
 
 impl<R, E, V> Life<R, E, V> {
     /// What the consumer's variable says is what the life holds.
-    pub(in crate::queues) proof fn agree_reader(tracked &self, tracked reader: &GhostVar<Reader<R>>)
-        requires self.valid(), reader.id() == self.key.reader,
+    pub(in crate::queues) proof fn agree_reader(tracked &self, tracked reader: &GhostVar<Reader<R, E>>)
+        requires self.rights_valid(), reader.id() == self.key.reader,
         ensures
             reader@.consumed == self.consumed, reader@.floor == self.floor, reader@.hold == self.hold(),
             reader@.lent is Some <==> reader@.hold is Loaned,
+            reader@ == self.reader@,
     {
         self.reader.agree(reader);
     }
@@ -36,7 +37,7 @@ impl<R, E, V> Life<R, E, V> {
     /// An Acquire load of the front slot at a view that contains the consumer's floor: when the slot
     /// holds no message, the load reads the vacant word.
     pub(in crate::queues) proof fn poll_empty(
-        tracked &self, tracked reader: &GhostVar<Reader<R>>, load: LoadData, start: ThreadView,
+        tracked &self, tracked reader: &GhostVar<Reader<R, E>>, load: LoadData, start: ThreadView,
         after: ThreadView, observed: V,
     )
         requires
@@ -62,20 +63,22 @@ impl<R, E, V> Life<R, E, V> {
     /// Lends the published record at the consumed position to the consumer that read its word with
     /// an Acquire load: the stamp, the message and the record are the life's, not the caller's.
     pub(in crate::queues) proof fn lend(
-        tracked &mut self, tracked reader: &mut GhostVar<Reader<R>>, load: LoadData, start: ThreadView,
+        tracked &mut self, tracked reader: &mut GhostVar<Reader<R, E>>, load: LoadData, start: ThreadView,
         after: ThreadView, observed: V,
     ) -> (tracked out: R)
         requires
             old(self).valid(), old(reader).id() == old(self).key.reader, old(reader)@.hold == Hold::Free,
             start.contains(old(reader)@.floor), load.order == Ordering::Acquire,
-            observed == old(self).key.full,
+            (old(self).key.full)(observed),
             load_acquire(old(self).points[old(self).key.index(old(reader)@.consumed)], start, after, observed,
                 load.timestamp, load.message_view),
         ensures
+            final(self).reader@.taken == old(self).reader@.taken,
+            final(self).instance == old(self).instance,
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
             final(self).end == old(self).end, final(self).frozen == old(self).frozen,
             final(self).link_view == old(self).link_view, final(self).vacated == old(self).vacated,
-            final(self).links == old(self).links, final(self).taken == old(self).taken,
+            final(self).links == old(self).links,
             final(self).vacant == old(self).vacant, final(self).points == old(self).points,
             final(self).empties == old(self).empties, final(self).messages == old(self).messages,
             final(self).records == old(self).records.remove(old(self).consumed),
@@ -87,13 +90,15 @@ impl<R, E, V> Life<R, E, V> {
             old(self).state(old(self).consumed) == PosState::Published,
             after.contains(old(self).marks[old(self).consumed]@.granted),
             final(self).state(old(self).consumed) == PosState::Loaned,
-            final(self).reader@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Loaned, lent: Some(out) }),
-            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Loaned, lent: Some(out) }),
+            final(self).reader@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Loaned, taken: None::<E>, lent: Some(out) }),
+            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Loaned, taken: None::<E>, lent: Some(out) }),
             old(self).message(old(self).consumed) matches Some(full) && load.timestamp == full.stamp
                 && observed == full.word && after.contains(full.message),
             out == old(self).records[old(self).consumed],
             (old(self).key.records)(old(self).key.index(old(self).consumed), out,
                 old(self).points[old(self).key.index(old(self).consumed)], old(self).message(old(self).consumed).unwrap()),
+            final(self).marks[old(self).consumed]@.seen == old(self).marks[old(self).consumed]@.seen,
+            final(self).marks[old(self).consumed]@.granted == old(self).marks[old(self).consumed]@.granted,
     {
         self.agree_reader(reader);
         let ghost position = self.consumed;
@@ -129,19 +134,21 @@ impl<R, E, V> Life<R, E, V> {
         self.marks.tracked_insert(position, auth);
         self.shelved.tracked_insert(position, var);
         self.floor = after;
-        self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Loaned, lent: Some(record) });
+        self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Loaned, taken: None::<E>, lent: Some(record) });
         record
     }
     /// Gives the lent record back unchanged: the item stays published at the same position.
-    pub(in crate::queues) proof fn give_back(tracked &mut self, tracked reader: &mut GhostVar<Reader<R>>, tracked record: R)
+    pub(in crate::queues) proof fn give_back(tracked &mut self, tracked reader: &mut GhostVar<Reader<R, E>>, tracked record: R)
         requires
             old(self).valid(), old(reader).id() == old(self).key.reader, old(reader)@.hold == Hold::Loaned,
             Some(record) == old(reader)@.lent,
         ensures
+            final(self).reader@.taken == old(self).reader@.taken,
+            final(self).instance == old(self).instance,
             final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
             final(self).end == old(self).end, final(self).frozen == old(self).frozen,
             final(self).link_view == old(self).link_view, final(self).vacated == old(self).vacated,
-            final(self).links == old(self).links, final(self).taken == old(self).taken,
+            final(self).links == old(self).links,
             final(self).vacant == old(self).vacant, final(self).points == old(self).points,
             final(self).empties == old(self).empties, final(self).messages == old(self).messages,
             final(self).floor == old(self).floor,
@@ -152,12 +159,16 @@ impl<R, E, V> Life<R, E, V> {
                 #[trigger] final(self).marks[p] == old(self).marks[p],
             final(self).state(old(self).consumed) == PosState::Published,
             final(self).stamp(old(self).consumed) == old(self).stamp(old(self).consumed),
-            final(self).reader@ == (Reader { consumed: old(self).consumed, floor: old(self).floor, hold: Hold::Free, lent: None::<R> }),
-            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: old(self).consumed, floor: old(self).floor, hold: Hold::Free, lent: None::<R> }),
+            final(self).reader@ == (Reader { consumed: old(self).consumed, floor: old(self).floor, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: old(self).consumed, floor: old(self).floor, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(self).marks[old(self).consumed]@.seen == old(self).marks[old(self).consumed]@.seen,
+            final(self).marks[old(self).consumed]@.granted == old(self).marks[old(self).consumed]@.granted,
     {
         self.agree_reader(reader);
         let ghost position = self.consumed;
         assert(self.marks.contains_key(position) && self.state(position) is Loaned);
+        let ghost slot = self.key.index(position);
+        assert((self.key.records)(slot, record, self.points[slot], self.message(position).unwrap()));
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = self.shelved.tracked_remove(position);
         let ghost mark = auth@;
@@ -165,38 +176,47 @@ impl<R, E, V> Life<R, E, V> {
         self.marks.tracked_insert(position, auth);
         self.shelved.tracked_insert(position, var);
         self.records.tracked_insert(position, record);
-        self.reader.update(reader, Reader { consumed: position, floor: self.floor, hold: Hold::Free, lent: None });
+        self.reader.update(reader, Reader { consumed: position, floor: self.floor, hold: Hold::Free, taken: None::<E>, lent: None });
+        assert(self.rights_valid());
+        assert(self.records_valid());
+        assert(self.words_valid());
+        assert(self.vacancies_valid());
     }
 
     /// Takes the loaned item out: the word is cleared with the Relaxed store the consumer made and the
     /// consumer keeps the position and the vacant right until it retires or publishes again.
     pub(in crate::queues) proof fn take(
-        tracked &mut self, tracked reader: &mut GhostVar<Reader<R>>, tracked vacancy: E,
-        tracked point: AtomicPointsTo<V>, clear: StoreData, start: ThreadView, after: ThreadView,
-    )
+        tracked &mut self, before: Life<R, E, V>, tracked reader: &mut GhostVar<Reader<R, E>>, tracked vacancy: E,
+        tracked point: AtomicPointsTo<V>, clear: StoreData, start: ThreadView, cleared: ThreadView, after: ThreadView,
+    ) -> (tracked held: E)
         requires
-            old(self).valid(), old(reader).id() == old(self).key.reader, old(reader)@.hold == Hold::Loaned,
-            start.contains(old(reader)@.floor), clear.order == Ordering::Relaxed,
-            store_relaxed(old(self).points[old(self).key.index(old(reader)@.consumed)], point, start, after,
-                old(self).key.empty, clear.timestamp, clear.message_view),
-            (old(self).key.vacant)(old(self).key.index(old(reader)@.consumed), vacancy, after),
+            before.valid(),
+            old(self).without_word(before, before.key.index(before.consumed)), old(reader).id() == before.key.reader, old(reader)@.hold == Hold::Loaned,
+            start.contains(old(reader)@.floor), clear.order == Ordering::Relaxed, after.contains(cleared),
+            store_relaxed(before.points[before.key.index(old(reader)@.consumed)], point, start, cleared,
+                before.key.empty, clear.timestamp, clear.message_view),
+            (before.key.vacant)(before.key.index(old(reader)@.consumed), vacancy, after),
         ensures
-            final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
-            final(self).end == old(self).end, final(self).frozen == old(self).frozen,
-            final(self).link_view == old(self).link_view, final(self).vacated == old(self).vacated,
-            final(self).links == old(self).links, final(self).records == old(self).records,
-            final(self).vacant == old(self).vacant, final(self).floor == after,
-            final(self).taken == old(self).taken.insert(old(self).consumed, vacancy),
-            final(self).points == old(self).points.insert(old(self).key.index(old(self).consumed), point),
-            final(self).empties == old(self).empties.insert(old(self).key.index(old(self).consumed), clear.timestamp),
-            final(self).messages == old(self).messages.insert(old(self).key.index(old(self).consumed), None),
-            final(self).marks.dom() == old(self).marks.dom(),
-            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
-            forall |p: int| old(self).marks.contains_key(p) && p != old(self).consumed ==>
-                #[trigger] final(self).marks[p] == old(self).marks[p],
-            final(self).state(old(self).consumed) == PosState::Taken,
-            final(self).reader@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Taken, lent: None::<R> }),
-            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Taken, lent: None::<R> }),
+            final(self).reader@.taken == Some(vacancy),
+            held == vacancy,
+            final(self).instance == before.instance,
+            final(self).valid(), final(self).key == before.key, final(self).consumed == before.consumed,
+            final(self).end == before.end, final(self).frozen == before.frozen,
+            final(self).link_view == before.link_view, final(self).vacated == before.vacated,
+            final(self).links == before.links, final(self).records == before.records,
+            final(self).vacant == before.vacant, final(self).floor == after,
+            final(self).points == before.points.insert(before.key.index(before.consumed), point),
+            final(self).empties == before.empties.insert(before.key.index(before.consumed), clear.timestamp),
+            final(self).messages == before.messages.insert(before.key.index(before.consumed), None),
+            final(self).marks.dom() == before.marks.dom(),
+            forall |p: int| before.marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == before.marks[p].id(),
+            forall |p: int| before.marks.contains_key(p) && p != before.consumed ==>
+                #[trigger] final(self).marks[p] == before.marks[p],
+            final(self).state(before.consumed) == PosState::Taken,
+            final(self).reader@ == (Reader { consumed: before.consumed, floor: after, hold: Hold::Taken, taken: Some(vacancy), lent: None::<R> }),
+            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: before.consumed, floor: after, hold: Hold::Taken, taken: Some(vacancy), lent: None::<R> }),
+            final(self).marks[before.consumed]@.seen == before.marks[before.consumed]@.seen,
+            final(self).marks[before.consumed]@.granted == before.marks[before.consumed]@.granted,
     {
         self.agree_reader(reader);
         let ghost position = self.consumed;
@@ -206,33 +226,34 @@ impl<R, E, V> Life<R, E, V> {
         assert(self.marks.contains_key(position) && self.state(position) is Loaned);
         assert(self.live(position));
         let ghost full = self.message(position).unwrap();
-        self.slot_words(slot);
-        self.points[slot].get_timestamp_monotonic(start, self.floor);
-        assert(seen_at(self.points[slot], start, full.stamp));
+        before.slot_words(slot);
+        before.points[slot].get_timestamp_monotonic(start, self.floor);
+        assert(seen_at(before.points[slot], start, full.stamp));
         assert(self.messages[slot] == Some(full));
-        assert(self.points[slot].hist().is_max_timestamp(full.stamp));
-        assert(self.points[slot].get_timestamp(start).unwrap() < clear.timestamp);
+        assert(before.points[slot].hist().is_max_timestamp(full.stamp));
+        assert(before.points[slot].get_timestamp(start).unwrap() < clear.timestamp);
         assert(point.hist().is_max_timestamp(clear.timestamp)) by {
             assert(point.hist().contains_timestamp(clear.timestamp));
             assert forall |ts: nat| #[trigger] point.hist().contains_timestamp(ts) implies ts <= clear.timestamp by {
                 if ts != clear.timestamp {
-                    assert(self.points[slot].hist().contains_timestamp(ts));
+                    assert(before.points[slot].hist().contains_timestamp(ts));
                     assert(ts <= full.stamp);
                 }
             }
         }
-        record_retirement(self.points[slot], point, full.stamp, self.key.empty, clear);
+        record_retirement(before.points[slot], point, full.stamp, self.key.empty, clear);
         let ghost old_floor = self.floor;
-        let ghost old_points = self.points;
+        let ghost old_points = before.points;
         let ghost slots = self.key.slots();
+        point.get_timestamp_monotonic(after, cleared);
         assert(after.contains(start));
         ThreadView::contains_trans(after, start, old_floor);
         assert forall |i: usize| i < slots && i != slot implies seen_at(#[trigger] old_points[i], after, self.empties[i]) by {
-            self.slot_words(i);
+            before.slot_words(i);
             old_points[i].get_timestamp_monotonic(after, old_floor);
         }
         assert forall |i: usize| i < slots implies after.contains(#[trigger] self.vacated[i].seen) by {
-            self.slot_words(i);
+            before.slot_words(i);
             ThreadView::contains_trans(after, old_floor, self.vacated[i].seen);
         }
         let tracked mut auth = self.marks.tracked_remove(position);
@@ -241,34 +262,35 @@ impl<R, E, V> Life<R, E, V> {
         auth.update(&mut var, Mark { state: PosState::Taken, ..mark });
         self.marks.tracked_insert(position, auth);
         self.shelved.tracked_insert(position, var);
-        self.taken.tracked_insert(position, vacancy);
-        let tracked _stale = self.points.tracked_remove(slot);
         self.points.tracked_insert(slot, point);
         self.empties = self.empties.insert(slot, clear.timestamp);
         self.messages = self.messages.insert(slot, None);
         self.floor = after;
         assert(seen_at(point, after, clear.timestamp));
-        self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Taken, lent: None });
+        self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Taken, taken: Some(vacancy), lent: None });
         assert(self.rights_valid());
         assert(self.records_valid());
         assert(self.words_valid());
         assert(self.vacancies_valid());
+        vacancy
     }
 
     /// Retires the taken position: the slot is vacant again at the view of the clear.
-    pub(in crate::queues) proof fn retire(tracked &mut self, tracked reader: &mut GhostVar<Reader<R>>)
+    pub(in crate::queues) proof fn retire(tracked &mut self, tracked reader: &mut GhostVar<Reader<R, E>>, tracked vacancy: E)
         requires
             old(self).valid(), old(reader).id() == old(self).key.reader, old(reader)@.hold == Hold::Taken,
+            old(reader)@.taken == Some(vacancy),
         ensures
+            final(self).reader@.taken == None,
+            final(self).instance == old(self).instance,
             final(self).valid(), final(self).key == old(self).key,
             final(self).consumed == old(self).consumed + 1, final(self).end == old(self).end,
             final(self).frozen == old(self).frozen, final(self).floor == old(self).floor,
             final(self).link_view == old(self).link_view, final(self).records == old(self).records,
             final(self).links == old(self).links, final(self).points == old(self).points,
             final(self).empties == old(self).empties, final(self).messages == old(self).messages,
-            final(self).taken == old(self).taken.remove(old(self).consumed),
             final(self).vacant == old(self).vacant.insert(old(self).key.index(old(self).consumed),
-                old(self).taken[old(self).consumed]),
+                vacancy),
             final(self).vacated == old(self).vacated.insert(old(self).key.index(old(self).consumed),
                 Vacated { ticket: old(self).consumed, seen: old(self).floor }),
             final(self).marks.dom() == old(self).marks.dom(),
@@ -276,8 +298,10 @@ impl<R, E, V> Life<R, E, V> {
             forall |p: int| old(self).marks.contains_key(p) && p != old(self).consumed ==>
                 #[trigger] final(self).marks[p] == old(self).marks[p],
             final(self).state(old(self).consumed) == PosState::Retired,
-            final(self).reader@ == (Reader { consumed: old(self).consumed + 1, floor: old(self).floor, hold: Hold::Free, lent: None::<R> }),
-            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: old(self).consumed + 1, floor: old(self).floor, hold: Hold::Free, lent: None::<R> }),
+            final(self).reader@ == (Reader { consumed: old(self).consumed + 1, floor: old(self).floor, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: old(self).consumed + 1, floor: old(self).floor, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(self).marks[old(self).consumed]@.seen == old(self).marks[old(self).consumed]@.seen,
+            final(self).marks[old(self).consumed]@.granted == old(self).marks[old(self).consumed]@.granted,
     {
         self.agree_reader(reader);
         let ghost position = self.consumed;
@@ -285,7 +309,6 @@ impl<R, E, V> Life<R, E, V> {
         let ghost slot = self.key.index(position);
         self.key.index_is_mod(position);
         assert(self.marks.contains_key(position) && self.state(position) is Taken);
-        assert(self.taken.contains_key(position));
         assert(self.message(position) is None);
         assert(self.frozen != Some(position));
         self.slot_words(slot);
@@ -297,11 +320,10 @@ impl<R, E, V> Life<R, E, V> {
         let ghost mark = auth@;
         auth.update(&mut var, Mark { state: PosState::Retired, ..mark });
         self.marks.tracked_insert(position, auth);
-        let tracked vacancy = self.taken.tracked_remove(position);
         self.vacant.tracked_insert(slot, vacancy);
         self.vacated = self.vacated.insert(slot, Vacated { ticket: position, seen: floor });
         self.consumed = position + 1;
-        self.reader.update(reader, Reader { consumed: position + 1, floor, hold: Hold::Free, lent: None });
+        self.reader.update(reader, Reader { consumed: position + 1, floor, hold: Hold::Free, taken: None::<E>, lent: None });
         assert(self.key.sound());
         assert(self.key.first <= self.consumed <= self.end);
         assert(self.end - self.consumed <= slots);
@@ -362,37 +384,42 @@ impl<R, E, V> Life<R, E, V> {
     }
 
     /// Publishes the taken item again with a new record and a new Release store, at the same position.
+    /// The payload take stores EMPTY with Relaxed before the refused item is published again, so the
+    /// operation starts from Taken.
     pub(in crate::queues) proof fn republish(
-        tracked &mut self, tracked reader: &mut GhostVar<Reader<R>>, tracked record: R,
+        tracked &mut self, before: Life<R, E, V>, tracked reader: &mut GhostVar<Reader<R, E>>, tracked record: R,
         tracked point: AtomicPointsTo<V>, word: V, store: StoreData, start: ThreadView, after: ThreadView,
-    ) -> (tracked vacancy: E)
+    )
         requires
-            old(self).valid(), old(reader).id() == old(self).key.reader, old(reader)@.hold == Hold::Taken,
-            start.contains(old(reader)@.floor), word == old(self).key.full, store.order == Ordering::Release,
-            store_release(old(self).points[old(self).key.index(old(reader)@.consumed)], point, start, after, word,
+            before.valid(),
+            old(self).without_word(before, before.key.index(before.consumed)), old(reader).id() == before.key.reader, old(reader)@.hold == Hold::Taken,
+            start.contains(old(reader)@.floor), (before.key.full)(word), store.order == Ordering::Release,
+            store_release(before.points[before.key.index(old(reader)@.consumed)], point, start, after, word,
                 store.timestamp, store.message_view),
-            (old(self).key.records)(old(self).key.index(old(reader)@.consumed), record, point,
+            (before.key.records)(before.key.index(old(reader)@.consumed), record, point,
                 FrontMessage { stamp: store.timestamp, word, message: store.message_view }),
         ensures
-            final(self).valid(), final(self).key == old(self).key, final(self).consumed == old(self).consumed,
-            final(self).end == old(self).end, final(self).frozen == old(self).frozen,
-            final(self).link_view == old(self).link_view, final(self).vacated == old(self).vacated,
-            final(self).links == old(self).links, final(self).vacant == old(self).vacant,
-            final(self).empties == old(self).empties, final(self).floor == after,
-            final(self).taken == old(self).taken.remove(old(self).consumed),
-            final(self).records == old(self).records.insert(old(self).consumed, record),
-            final(self).points == old(self).points.insert(old(self).key.index(old(self).consumed), point),
-            final(self).messages == old(self).messages.insert(old(self).key.index(old(self).consumed),
+            final(self).reader@.taken == None,
+            final(self).instance == before.instance,
+            final(self).valid(), final(self).key == before.key, final(self).consumed == before.consumed,
+            final(self).end == before.end, final(self).frozen == before.frozen,
+            final(self).link_view == before.link_view, final(self).vacated == before.vacated,
+            final(self).links == before.links, final(self).vacant == before.vacant,
+            final(self).empties == before.empties, final(self).floor == after,
+            final(self).records == before.records.insert(before.consumed, record),
+            final(self).points == before.points.insert(before.key.index(before.consumed), point),
+            final(self).messages == before.messages.insert(before.key.index(before.consumed),
                 Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
-            final(self).marks.dom() == old(self).marks.dom(),
-            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
-            forall |p: int| old(self).marks.contains_key(p) && p != old(self).consumed ==>
-                #[trigger] final(self).marks[p] == old(self).marks[p],
-            final(self).state(old(self).consumed) == PosState::Published,
-            final(self).stamp(old(self).consumed) == store.timestamp,
-            (old(self).key.vacant)(old(self).key.index(old(self).consumed), vacancy, old(self).floor),
-            final(self).reader@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Free, lent: None::<R> }),
-            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Free, lent: None::<R> }),
+            final(self).marks.dom() == before.marks.dom(),
+            forall |p: int| before.marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == before.marks[p].id(),
+            forall |p: int| before.marks.contains_key(p) && p != before.consumed ==>
+                #[trigger] final(self).marks[p] == before.marks[p],
+            final(self).state(before.consumed) == PosState::Published,
+            final(self).stamp(before.consumed) == store.timestamp,
+            final(self).reader@ == (Reader { consumed: before.consumed, floor: after, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(reader).id() == old(reader).id(), final(reader)@ == (Reader { consumed: before.consumed, floor: after, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(self).marks[before.consumed]@.seen == before.marks[before.consumed]@.seen,
+            final(self).marks[before.consumed]@.granted == before.marks[before.consumed]@.granted,
     {
         self.agree_reader(reader);
         let ghost position = self.consumed;
@@ -401,13 +428,13 @@ impl<R, E, V> Life<R, E, V> {
         assert(slot < self.key.slots());
         assert(self.marks.contains_key(position) && self.state(position) is Taken);
         assert(self.live(position));
-        self.slot_words(slot);
+        before.slot_words(slot);
         assert(self.message(position) is None);
         assert(self.messages[slot] == None::<FrontMessage<V>>);
-        assert(front_history(self.points[slot], self.empties[slot], self.key.empty, None));
-        self.points[slot].get_timestamp_monotonic(start, self.floor);
-        assert(seen_at(self.points[slot], start, self.empties[slot]));
-        release_into_empty(self.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
+        assert(front_history(before.points[slot], self.empties[slot], self.key.empty, None));
+        before.points[slot].get_timestamp_monotonic(start, self.floor);
+        assert(seen_at(before.points[slot], start, self.empties[slot]));
+        release_into_empty(before.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
         let ghost full = FrontMessage { stamp: store.timestamp, word, message: store.message_view };
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = self.shelved.tracked_remove(position);
@@ -416,21 +443,16 @@ impl<R, E, V> Life<R, E, V> {
         self.marks.tracked_insert(position, auth);
         self.shelved.tracked_insert(position, var);
         self.records.tracked_insert(position, record);
-        assert(self.taken.contains_key(position));
-        assert((self.key.vacant)(slot, self.taken[position], self.floor));
-        let tracked vacancy = self.taken.tracked_remove(position);
-        let tracked _stale = self.points.tracked_remove(slot);
         self.points.tracked_insert(slot, point);
         self.messages = self.messages.insert(slot, Some(full));
         self.floor = after;
-        self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Free, lent: None });
-        vacancy
+        self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Free, taken: None::<E>, lent: None });
     }
 
     /// The consumer read LINK at its own position with an Acquire load. Every other slot is vacant:
     /// the claim line closed at LINK and the consumer retired everything before it.
     pub(in crate::queues) proof fn read_link(
-        tracked self, tracked reader: &GhostVar<Reader<R>>, load: LoadData, start: ThreadView,
+        tracked self, tracked reader: &GhostVar<Reader<R, E>>, load: LoadData, start: ThreadView,
         after: ThreadView, observed: V,
     ) -> (tracked handoff: Handoff<R, E, V>)
         requires

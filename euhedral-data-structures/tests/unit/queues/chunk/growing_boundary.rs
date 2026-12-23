@@ -33,6 +33,8 @@ mod compact_link;
 mod follow;
 mod producer_progress;
 mod recycler_view;
+mod refusal;
+mod slot_custody;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
