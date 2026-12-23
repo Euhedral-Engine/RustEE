@@ -217,11 +217,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         Some(unsafe { self.sp_grow(tail, waiting_for_entry) })
     }
 
-    /// Starts a successor chunk once the producer has entered its current one.
+    /// Checks for pending consumer entry, renews credit if possible, or links a successor.
     ///
     /// # Safety
     ///
-    /// The sole producer has exhausted the epoch at `tail`, and `waiting_for_entry` is its cache.
+    /// The growing queue's sole producer has exhausted the epoch at `tail`.
+    /// If its `waiting_for_entry` cache is clear, renewal must already have failed.
     #[cold]
     #[inline(never)]
     unsafe fn sp_grow(&self, tail: i64, waiting_for_entry: &mut bool) -> i64 {
