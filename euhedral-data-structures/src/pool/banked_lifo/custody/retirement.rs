@@ -9,7 +9,7 @@ use super::super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::RawActorRight;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::backings::{BackingPred, SettledRow, UnitRow, same_record_units};
+use super::super::trusted::backings::{BackingPred, SettledRow, UnitRow};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
@@ -75,7 +75,7 @@ impl BankedLifo {
                 &&& row.unwrap().registry() == self.backing_id() && row.unwrap().well_formed()
                 &&& row.unwrap().unit().is_some() ==> {
                     &&& held.is_some() && payment.is_none()
-                    &&& same_record_units(row.unwrap().unit().unwrap(), held.unwrap())
+                    &&& row.unwrap().included_in(held.unwrap())
                 }
             },
             release_units(held, payment).is_some() == (id != FIRST_EPOCH),
@@ -197,10 +197,11 @@ impl BankedLifo {
             let ghost units = release_units(held, payment).unwrap();
             let tracked catalog = if actor.is_some() { Some(self.slot_actor_catalog()) } else { None };
             let ghost subject = ((units.publication.instance_id(), units.birth), units.publication.value());
+            let tracked member = if counted.is_some() { Some(counted.tracked_borrow()) } else { None };
             let tracked released;
         }
         let before = {
-            proof_with! { Tracked(&mut *vs), Tracked(held), Tracked(self.backing.borrow()), Tracked(catalog), Ghost(actor), Tracked(unspent), Tracked(payment) => Tracked(released) }
+            proof_with! { Tracked(&mut *vs), Tracked(held), Tracked(self.backing.borrow()), Tracked(catalog), Ghost(actor), Tracked(unspent), Tracked(payment), Tracked(member) => Tracked(released) }
             record.count().release(refs)
         };
         debug_assert!(before >= refs);
@@ -255,10 +256,12 @@ impl BankedLifo {
                     let tracked credit = create_open_invariant_credit();
                     let tracked backing = self.backing.borrow();
                     let tracked row = counted.tracked_unwrap();
+                    row.unit().unwrap().project_occupation();
+                    let tracked count = released.7.tracked_unwrap();
                     let tracked done;
                     open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                         BackingPred::opened(backing.constant(), &registered);
-                        done = BackingPred::settle_returned(&mut registered, row, units, &returned.1);
+                        done = BackingPred::settle_returned(&mut registered, row, count, &returned.1);
                     });
                     Some(done)
                 } else { settled };
@@ -279,10 +282,11 @@ impl BankedLifo {
                 let tracked credit = create_open_invariant_credit();
                 let tracked backing = self.backing.borrow();
                 let tracked row = counted.tracked_unwrap();
+                let tracked count = released.7.tracked_unwrap();
                 let tracked done;
                 open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                     BackingPred::opened(backing.constant(), &registered);
-                    done = BackingPred::settle_decremented(&mut registered, row, units, before, refs);
+                    done = BackingPred::settle_decremented(&mut registered, row, count);
                 });
                 Some(done)
             } else { settled };

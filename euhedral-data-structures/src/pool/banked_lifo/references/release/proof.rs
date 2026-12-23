@@ -3,4 +3,6 @@
 
 mod verus;
 
-pub(in crate::pool::banked_lifo) use verus::{DebtCountRelease, PredecessorPayment};
+pub(in crate::pool::banked_lifo) use verus::{
+    DebtCountRelease, MemberDecrement, PredecessorPayment,
+};

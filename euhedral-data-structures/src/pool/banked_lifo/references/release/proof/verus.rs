@@ -1,8 +1,9 @@
 // verus: proven
 //! Ownership of the actual references moved from the swap to the decrement.
 
+use crate::pool::banked_lifo::references::ReferenceCount;
 use crate::pool::banked_lifo::trusted::backings::{
-    BackingLedger, BackingPred, BackingState, FirstPosition, FirstPositionKind,
+    BackingLedger, BackingPred, BackingState, FirstPosition, FirstPositionKind, MemberKey, UnitRow,
 };
 use crate::pool::banked_lifo::trusted::debt_calls::{
     DebtCommitted, DebtCustody, DebtKey, DebtPayment, DebtState, PayingDebt, paid_matches,
@@ -114,6 +115,38 @@ impl DebtCustody {
             None
         };
         (checkout, returned)
+    }
+}
+
+/// Only the physical count release can certify a member's units. A winning
+/// removal consumes both the member's units and the rest of the old root.
+pub(in crate::pool::banked_lifo) tracked struct MemberDecrement {
+    ghost key: MemberKey,
+    ghost departing: bool,
+    ghost unit: ReferenceUnits,
+    ghost decrement: RecordDecrement,
+}
+
+impl MemberDecrement {
+    pub closed spec fn decrement(self) -> RecordDecrement { self.decrement }
+
+    pub closed spec fn covers(self, key: MemberKey, unit: ReferenceUnits, departing: bool) -> bool {
+        self.key == key && self.unit == unit && self.departing == departing
+    }
+
+    pub(in crate::pool::banked_lifo::references::release) proof fn capture(
+        tracked row: &UnitRow, held: ReferenceUnits, decrement: RecordDecrement,
+        count: &ReferenceCount, amount: u64, entered: ThreadView,
+    ) -> (tracked issued: Self)
+        requires
+            row.included_in(held), held.acquired(count, entered, amount),
+            decrement.witnessed(count, amount, entered),
+            decrement.subject == ((held.publication.instance_id(), held.birth), held.publication.value()),
+        ensures
+            issued.covers(row.key(), row.unit().unwrap(), row.departing.is_some()),
+            issued.decrement() == decrement,
+    {
+        Self { key: row.key(), departing: row.departing.is_some(), unit: row.unit().unwrap(), decrement }
     }
 }
 
