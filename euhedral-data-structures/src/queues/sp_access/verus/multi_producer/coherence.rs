@@ -199,38 +199,129 @@ pub(in crate::queues) proof fn epoch_append_keeps(
     };
 }
 
-/// A stamp read at or after the view's floor is within one period of the tip when the floor is.
-pub(in crate::queues) proof fn tail_read_before_recurrence(
-    tails: MpTailHistory, tail: AtomicPointsTo<i64>, view: ThreadView, stamp: nat,
-)
-    requires
-        tails.valid(tail), tail.hist().contains_timestamp(stamp),
-        tail.get_timestamp(view) matches Some(floor) && tails.before_recurrence(floor) && floor <= stamp,
-    ensures tails.before_recurrence(stamp),
-{
-    let floor = tail.get_timestamp(view).unwrap();
-    tails.positions_cover(tail);
-    assert(tails.positions().contains_key(stamp));
-    if floor < stamp {
-        assert(tails.positions()[floor] < tails.positions()[stamp]);
-    }
+/// Every stamp a load from this view may read is within one period of the latest tail write.
+///
+/// A load reads the view's floor for the word or a later write. The oldest write it can read
+/// is therefore a recorded stamp no later than the floor, and that stamp is within a period.
+pub(in crate::queues) open spec fn tail_no_wrap(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, view: ThreadView,
+) -> bool {
+    exists |oldest: nat| #![trigger tails.before_recurrence(oldest)]
+        tails.before_recurrence(oldest) && match tail.get_timestamp(view) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        }
 }
 
 /// The same for the epoch history.
-pub(in crate::queues) proof fn epoch_read_before_recurrence(
-    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView, stamp: nat,
+pub(in crate::queues) open spec fn epoch_no_wrap(
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView,
+) -> bool {
+    exists |oldest: nat| #![trigger epochs.before_recurrence(oldest)]
+        epochs.before_recurrence(oldest) && match epoch.get_timestamp(view) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        }
+}
+
+/// A tail stamp loaded from a view that has not wrapped is within one period of the tip.
+pub(in crate::queues) proof fn tail_load_before_recurrence(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, before: ThreadView, after: ThreadView, stamp: nat,
+)
+    requires
+        tails.valid(tail), tail.hist().contains_timestamp(stamp),
+        tail_no_wrap(tails, tail, before), load_timestamp_in_view(tail, before, after, stamp),
+    ensures tails.before_recurrence(stamp),
+{
+    tails.positions_cover(tail);
+    let oldest = choose |oldest: nat| #![trigger tails.before_recurrence(oldest)]
+        tails.before_recurrence(oldest) && match tail.get_timestamp(before) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        };
+    assert(oldest <= stamp);
+    assert(tails.positions().contains_key(stamp));
+    if oldest < stamp {
+        assert(tails.positions()[oldest] < tails.positions()[stamp]);
+    }
+}
+
+/// An epoch stamp loaded from a view that has not wrapped is within one period of the tip.
+pub(in crate::queues) proof fn epoch_load_before_recurrence(
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, before: ThreadView, after: ThreadView, stamp: nat,
 )
     requires
         epochs.valid(epoch), epoch.hist().contains_timestamp(stamp),
-        epoch.get_timestamp(view) matches Some(floor) && epochs.before_recurrence(floor) && floor <= stamp,
+        epoch_no_wrap(epochs, epoch, before), load_timestamp_in_view(epoch, before, after, stamp),
     ensures epochs.before_recurrence(stamp),
 {
-    let floor = epoch.get_timestamp(view).unwrap();
     epochs.positions_cover(epoch);
+    let oldest = choose |oldest: nat| #![trigger epochs.before_recurrence(oldest)]
+        epochs.before_recurrence(oldest) && match epoch.get_timestamp(before) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        };
+    assert(oldest <= stamp);
     assert(epochs.positions().contains_key(stamp));
-    if floor < stamp {
-        assert(epochs.positions()[floor] <= epochs.positions()[stamp]);
+    if oldest < stamp {
+        assert(epochs.positions()[oldest] <= epochs.positions()[stamp]);
     }
+}
+
+/// A later view keeps the guarantee while the history has not grown.
+pub(in crate::queues) proof fn tail_no_wrap_later(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, before: ThreadView, after: ThreadView,
+)
+    requires tail_no_wrap(tails, tail, before), after.contains(before),
+    ensures tail_no_wrap(tails, tail, after),
+{
+    tail.get_timestamp_monotonic(after, before);
+    let oldest = choose |oldest: nat| #![trigger tails.before_recurrence(oldest)]
+        tails.before_recurrence(oldest) && match tail.get_timestamp(before) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        };
+    assert(tails.before_recurrence(oldest));
+}
+
+/// A later view keeps the guarantee while the history has not grown.
+pub(in crate::queues) proof fn epoch_no_wrap_later(
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, before: ThreadView, after: ThreadView,
+)
+    requires epoch_no_wrap(epochs, epoch, before), after.contains(before),
+    ensures epoch_no_wrap(epochs, epoch, after),
+{
+    epoch.get_timestamp_monotonic(after, before);
+    let oldest = choose |oldest: nat| #![trigger epochs.before_recurrence(oldest)]
+        epochs.before_recurrence(oldest) && match epoch.get_timestamp(before) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        };
+    assert(epochs.before_recurrence(oldest));
+}
+
+/// A view that sees the latest write has not wrapped.
+pub(in crate::queues) proof fn tail_no_wrap_latest(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, view: ThreadView,
+)
+    requires
+        tails.valid(tail), tail.get_timestamp(view) matches Some(floor) && floor == tails.tip(),
+    ensures tail_no_wrap(tails, tail, view),
+{
+    tails.positions_cover(tail);
+    assert(tails.before_recurrence(tails.tip()));
+}
+
+/// A view that sees the latest write has not wrapped.
+pub(in crate::queues) proof fn epoch_no_wrap_latest(
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView,
+)
+    requires
+        epochs.valid(epoch), epoch.get_timestamp(view) matches Some(floor) && floor == epochs.tip(),
+    ensures epoch_no_wrap(epochs, epoch, view),
+{
+    epochs.positions_cover(epoch);
+    assert(epochs.before_recurrence(epochs.tip()));
 }
 
 } // verus!

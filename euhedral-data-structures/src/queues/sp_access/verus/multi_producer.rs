@@ -13,6 +13,10 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
+pub(in crate::queues) use coherence::{
+    epoch_load_before_recurrence, epoch_no_wrap, epoch_no_wrap_later, epoch_no_wrap_latest,
+    tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_later, tail_no_wrap_latest,
+};
 pub(in crate::queues) use custody::ChunkGenerations;
 
 use super::{MpEpochHistory, MpTailHistory, ProducerTickets, ticket_fields};
