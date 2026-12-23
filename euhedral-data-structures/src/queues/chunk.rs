@@ -121,6 +121,8 @@ pub trait SlotStorage<T>: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn new_empty() -> Self;
 
+    /// Observes the slot through the same single Acquire a consumer uses. Only the slot protocol
+    /// tests call it; consumers select through `Core::sc_slot`.
     #[doc(hidden)]
     fn state(&self) -> u8;
 

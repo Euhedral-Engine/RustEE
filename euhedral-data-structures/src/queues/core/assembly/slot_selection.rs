@@ -117,6 +117,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 impl<T, S: SlotStorage<T>> Core<T, S> {
     /// Returns the first published slot, following LINK while growing.
     ///
+    /// The proof covers bounded queues at the published head only; LINK following is not proven.
+    ///
     /// # Safety
     ///
     /// The caller owns the sole consumer cursor and identifies the current absolute head.
@@ -148,6 +150,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         result
     }
 
+    /// Follows the observed LINK to the next chunk of a growing queue.
+    ///
+    /// Bounded only: LINK is not proven here. The contract is `requires false`, so a proven
+    /// caller reaches this function only from code Verus shows dead, and the growing successor
+    /// step is checked by the unverified native callers alone.
     #[cold]
     #[inline(always)]
     #[verus_spec(requires false, opens_invariants any)]

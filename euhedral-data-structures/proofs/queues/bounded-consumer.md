@@ -111,11 +111,13 @@ The bounded clients exercise `poll_bounded_checked`. The public loop
 still needs to carry the same slot custody through its native poll path.
 
 The [public peek](../../src/queues/queue/spsc.rs) calls `Core::sc_peek`.
-The shared native search still needs the checked receiver custody and
-the growing LINK transition. A repeated peek must sample the
-advertised head and acquire the same slot. Poll and role handback
-need the word restored before proceeding with an active front. The
-checked first-peek adapter supplies the receiver lifetime for this join.
+The checked first-peek adapter installs the receiver custody for a
+selection at the published head, and the slot loop proves that selection
+for bounded queues only: its LINK follower states `requires false`, so the
+growing successor step is not proven. A repeated peek must sample the
+advertised head and acquire the same slot, and a poll after a peek must
+restore the word first. The selection contract covers only a reader at the
+published head until those are proven.
 
 Final cleanup requires the returned reader and visibility of the
 remaining items in the same allocation.

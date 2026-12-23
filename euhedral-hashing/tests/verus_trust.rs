@@ -726,6 +726,31 @@ fn a_proven_file_takes_nothing_unchecked() {
 }
 
 #[test]
+fn only_the_bounded_link_follower_may_require_false() {
+    assert!(names(
+        &proven_file("#[verus_spec(requires false)]\nfn f() {}\n"),
+        "unreachable scope"
+    ));
+    let path = "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs";
+    let check_scope = |body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let follower = "#[verus_spec(requires false, opens_invariants any)]\nunsafe fn follow_selected_link() {}\n";
+    assert!(!names(&check_scope(follower), "unreachable scope"));
+    let other = follower.replace("follow_selected_link", "sc_slot");
+    assert!(names(&check_scope(&other), "unreachable scope"));
+}
+
+#[test]
 fn only_the_owned_write_transition_can_name_its_final_mutable_argument() {
     let path = "euhedral-data-structures/src/sync/owned.rs";
     let check_owned = |path: &str, body: &str| {
@@ -2413,6 +2438,18 @@ fn the_public_slot_dispatch_preserves_its_single_acquire() {
             "chunk/slot_link/bounded_consumer.rs",
             "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
             "{ self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "{ core::sync::atomic::fence(Ordering::SeqCst); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "{ self.atomic.fetch_add(0, Ordering::Acquire); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
             "bounded slot state must read its selected word once with Acquire",
         ),
     ];

@@ -227,6 +227,17 @@ pub(super) fn proven_problems(
                 "unchecked code",
                 format!("`{name}` makes Verus take code unchecked; it belongs in a trusted file"),
             );
+        } else if name == "requires"
+            && text(at + 1) == "false"
+            && !allows_unreachable_scope(path, tokens, at)
+        {
+            add(
+                at,
+                "unreachable scope",
+                "`requires false` lets a function be called only from dead code; only the bounded LINK follower \
+                 in slot selection may state it"
+                    .to_owned(),
+            );
         } else if name.starts_with("assume") || name.starts_with("admit") {
             add(
                 at,
@@ -1847,7 +1858,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 let calls = body
                     .windows(2)
                     .filter(|pair| {
-                        matches!(
+                        (matches!(
                             pair[0].text.as_str(),
                             "load"
                                 | "load_with"
@@ -1857,7 +1868,15 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                                 | "swap_with"
                                 | "compare_exchange"
                                 | "compare_exchange_weak"
-                        ) && pair[1].text == "("
+                                | "compare_and_swap"
+                                | "fence"
+                                | "compiler_fence"
+                                | "load_acquire"
+                                | "load_relaxed"
+                                | "store_release"
+                                | "store_relaxed"
+                        ) || pair[0].text.starts_with("fetch_"))
+                            && pair[1].text == "("
                     })
                     .count();
                 calls != 1
@@ -2794,6 +2813,15 @@ fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
 }
 
 /// Each CAS retry can lose to another writer or fail spuriously.
+/// The one function whose contract is `requires false`: the growing LINK follower that bounded callers cannot reach.
+fn allows_unreachable_scope(path: &str, tokens: &[Token], at: usize) -> bool {
+    path == "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs"
+        && tokens[at..]
+            .windows(2)
+            .find(|pair| pair[0].text == "fn")
+            .is_some_and(|pair| pair[1].text == "follow_selected_link")
+}
+
 fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     const ATTRIBUTE: &[&str] = &[
         "#",
