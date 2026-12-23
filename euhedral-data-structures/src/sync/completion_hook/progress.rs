@@ -11,7 +11,8 @@ use super::progress_journal::{CompletedCalls, TraceJournal, copy_call, save_call
 use super::progress_machine::{CompletionProgress, advances};
 pub(super) use super::{
     Call, FirstClaim, FirstFireReceipt, FirstGate, Invoked, MaybeRan, Offer, Pending, Placed,
-    RecordedCall, RegistrationDecision, RegistrationStart, Runs, Submission,
+    Publication, PublishPermit, RecordedCall, RegistrationDecision, RegistrationStart, Runs,
+    Submission,
 };
 use super::{Phase, ProgressInstance, ProgressInvariant, ProgressSeed, ProtocolKey};
 #[cfg(verus_keep_ghost)]
@@ -21,6 +22,8 @@ use crate::sync::claim_cell::slot_occupancy::{SlotOccupancy, SlotSide};
 use crate::sync::claim_cell::{
     RecordedSite, ReleaseRegistry, ReleaseSite, SlotRegistry, SlotToken,
 };
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::full_fence::{Event, EventKind, execution};
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
 #[cfg(verus_keep_ghost)]
@@ -138,6 +141,21 @@ impl Progress {
         self.inv@.constant().1
     }
 
+    pub open spec fn published(&self, write: Publication, operation: nat, first: bool) -> bool {
+        &&& write.instance_id() == self.id()
+        &&& write.key() == operation
+        &&& write.value().occurred()
+        &&& write.value().execution() == execution()
+        &&& match write.value().kind() {
+            EventKind::Write { location, timestamp, seq_cst } => {
+                &&& location == self.key().publication.loc()
+                &&& seq_cst
+                &&& if first { timestamp == self.key().initial + 1 } else { self.key().initial + 1 < timestamp }
+            },
+            _ => false,
+        }
+    }
+
     pub closed spec fn namespace(&self) -> int {
         self.inv@.namespace()
     }
@@ -183,7 +201,7 @@ impl Progress {
         let tracked (
             Tracked(instance), Tracked(next), Tracked(active), Tracked(active_ids), Tracked(completed), _, _,
             _, Tracked(hands), Tracked(stored), _, Tracked(awaiting), Tracked(outcomes), _, _, _,
-            _, Tracked(gate), _, _, _, _, _,
+            _, Tracked(gate), _, _, _, _, _, _, _,
         ) = CompletionProgress::Instance::empty();
         let tracked journal: TraceJournal = Map::tracked_empty();
         let tracked (Tracked(sites), Tracked(issued), _, _) = ReleaseSites::Instance::initialize();
@@ -213,13 +231,40 @@ impl Progress {
         (Self { instance: Tracked(instance), sites: Tracked(sites), occupancy: Tracked(occupancy), inv: Tracked(inv) }, Tracked(gate))
     }
 
-    pub(super) proof fn claim_first(tracked &self, tracked ticket: &Pending, tracked gate: FirstGate) -> (tracked claim: FirstClaim)
+    /// A firing operation spends its only permit on the write returned by its swap.
+    pub(super) proof fn record_publication(
+        tracked &self,
+        tracked ticket: &Pending,
+        tracked permit: PublishPermit,
+        write: Event,
+        tracked gate: Option<FirstGate>,
+        tracked previous: Option<FirstClaim>,
+    ) -> (tracked recorded: (FirstClaim, Publication))
         requires
             self.wf(), self.owns(*ticket), ticket.element().1 == Phase::Publishing,
-            gate.instance_id() == self.id(),
-        ensures claim.instance_id() == self.id(), claim.value() == ticket.element().0,
+            permit.instance_id() == self.id(), permit.element() == ticket.element().0,
+            gate.is_some() != previous.is_some(),
+            gate.is_some() ==> gate.unwrap().instance_id() == self.id(),
+            previous.is_some() ==> previous.unwrap().instance_id() == self.id(),
+        ensures
+            recorded.0.instance_id() == self.id(),
+            (recorded.0.value() == ticket.element().0) == gate.is_some(),
+            recorded.1.instance_id() == self.id(),
+            recorded.1.key() == ticket.element().0,
+            recorded.1.value() == write,
     {
-        self.instance.borrow().claim_first(ticket.element().0, &ticket.phase, gate)
+        if gate.is_some() {
+            let tracked (Tracked(claim), Tracked(publication)) = self.instance.borrow().claim_first(
+                ticket.element().0, write, &ticket.phase, gate.tracked_unwrap(), permit,
+            );
+            (claim, publication)
+        } else {
+            let tracked claim = previous.tracked_unwrap();
+            let tracked publication = self.instance.borrow().publish_later(
+                ticket.element().0, write, claim.value(), &ticket.phase, &claim, permit,
+            );
+            (claim, publication)
+        }
     }
 
     /// Two first-fire receipts of one hook cannot both exist: they name the same operation, and a
@@ -231,6 +276,15 @@ impl Progress {
     {
         self.instance.borrow().first_receipts_agree(first.element(), second.element(), &*first, second);
         first.unique(second);
+    }
+
+    pub(super) proof fn first_receipt_matches_claim(
+        tracked &self, tracked first: &FirstFireReceipt, tracked claim: &FirstClaim,
+    )
+        requires self.wf(), first.instance_id() == self.id(), claim.instance_id() == self.id(),
+        ensures first.element() == claim.value(),
+    {
+        self.instance.borrow().first_receipt_matches_claim(first.element(), claim.value(), first, claim);
     }
 
     /// No finished operation ran the callback of a refused registration.
@@ -399,7 +453,7 @@ impl Progress {
     }
 
     #[inline]
-    pub(super) fn begin_fire(&self, Tracked(call): Tracked<&mut Call>) -> ((operation, site): (Tracked<Pending>, Tracked<RecordedSite>))
+    pub(super) fn begin_fire(&self, Tracked(call): Tracked<&mut Call>) -> ((operation, site, permit): (Tracked<Pending>, Tracked<RecordedSite>, Tracked<PublishPermit>))
         requires self.wf(), self.call_is(*old(call), CallState::idle()),
         ensures
             self.call_is(*final(call), CallState::busy(operation@.element().0)),
@@ -407,25 +461,28 @@ impl Progress {
             operation@.ran().is_empty(),
             operation@.visit@.is_some(),
             site@.instance_id() == self.registry(), site@.element() == (operation@.element().0, None),
+            permit@.instance_id() == self.id(), permit@.element() == operation@.element().0,
         opens_invariants [self.namespace()]
         no_unwind
     {
         let tracked operation;
         let tracked unused;
+        let tracked permit;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 let tracked idle = self.take_call(call);
                 let tracked visit = self.enter(&state.0.0.0, &state.0.1.0, &state.0.1.1, &mut state.1.1.1);
-                let tracked (Tracked(busy), Tracked(phase), Tracked(held), Tracked(ran)) = self.instance.borrow().begin_fire(
+                let tracked (Tracked(busy), Tracked(phase), Tracked(held), Tracked(ran), Tracked(right)) = self.instance.borrow().begin_fire(
                     &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0,
                 );
                 *call = busy;
                 operation = Pending { phase, held, ran, visit: Tracked(visit) };
+                permit = right;
                 let tracked site = self.sites.borrow().open(&mut state.1.0.1);
                 unused = self.sites.borrow().record(site.element(), None, site);
             }
         });
-        (Tracked(operation), Tracked(unused))
+        (Tracked(operation), Tracked(unused), Tracked(permit))
     }
 
     #[inline]
@@ -716,6 +773,7 @@ impl Progress {
         Tracked(call): Tracked<&mut Call>,
         Tracked(ticket): Tracked<Pending>,
         Tracked(receipt): Tracked<RecordedCall>,
+        Tracked(publication): Tracked<Option<&Publication>>,
         Tracked(registration): Tracked<Option<ReturningRegistration>>,
         Tracked(claim): Tracked<Option<FirstClaim>>,
     ) -> ((decision, fire, runs): FinishedOperation)
@@ -723,6 +781,11 @@ impl Progress {
             ticket.visit@.is_some(),
             self.call_is(*old(call), CallState::busy(ticket.element().0)),
             receipt.valid(self.key(), self.registry(), ticket.element().0),
+            receipt.fire.is_some() == publication.is_some(),
+            publication.is_some() ==> {
+                &&& self.published(*publication.unwrap(), ticket.element().0, receipt.first_fire())
+                &&& publication.unwrap().value() == receipt.fire.unwrap().publication
+            },
             receipt.first_fire() ==> {
                 &&& claim.is_some()
                 &&& claim.unwrap().instance_id() == self.id()
@@ -815,6 +878,7 @@ impl Progress {
                 journal.tracked_insert(id, save_call(receipt));
                 assert(journal.dom() =~= state.0.1.1.value().dom());
                 assert(saved_contents(journal[id]) == recorded);
+                assert(publication.is_some() ==> saved_contents(journal[id]).fire.unwrap().publication == publication.unwrap().value());
                 assert forall|operation: nat| #[trigger] journal.dom().contains(operation)
                     implies {
                         let call = saved_contents(journal[operation]);

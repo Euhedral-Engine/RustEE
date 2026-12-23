@@ -66,7 +66,41 @@ every submission has resolved. The proof excludes a final registration
 release using its recorded recheck and uses tracked ownership to rule out a
 remaining callback elsewhere.
 
-## What a caller can derive
+## What the fire result proves
+
+On a normal return from the generic `Hook::fire`, the caller gets the
+sequentially consistent write from that call's swap on this hook. The
+timestamp is relative to the initial false write on the same allocation.
+
+- `true` means this call wrote at the initial timestamp plus one. Its
+  unique first-fire receipt names this operation.
+- `false` means this call wrote at a strictly later timestamp. It ran no
+  callback and carries the first publisher's claim. That claim names a
+  different operation, which may still be running.
+
+The operation starts with one publication permit. The swap spends it to
+record the event under that operation's id in the hook's ledger. The
+returned publication token, the journal entry and the operation's `Runs`
+all use that id. The journal records the same event the caller gets.
+These guarantees need no terminal observation or other thread's receipt.
+
+Every normal fire returns a tracked view that includes its publication.
+A caller can start with no previous view. To prove what happens on a
+repeat, the caller passes the returned view to the next generic fire on
+the same hook. The swap must read at least the timestamp in that view
+and write at the next timestamp after its read. Its write is therefore
+strictly later than the previous call's write, so it returns false. No
+other caller has to finish in between.
+
+The [verified client](../../tests/unit/sync/completion_hook/publication.rs)
+constructs a hook and makes both calls. It proves that they have distinct
+writes and operation ids. When the first call won, the repeat names that
+call as the winner. When both calls lost, they name the same third
+operation as the winner, even if it has yet to return. The shared-reference
+contract supplies no exclusive right to publish first, so the client
+cannot prove that its initial call wins solely from construction.
+
+## What a caller can derive about delivery
 
 The promise: a callback that a registration accepts runs exactly once, on
 whichever call finds it, and a refused callback comes back unrun. That it runs
@@ -118,11 +152,6 @@ What the pieces say:
   then sees the hook fired. In that case it may run the callback it found.
 - An accepted registration is accounted for. It either ran its own callback
   (the id and value it offered), or its own id was placed in the slot.
-- "Already fired" is a fact. A `fire` that returns false returns the claim of
-  the first publication and its own write: the sequentially consistent swap on
-  the hook's publication location, at a timestamp after the first
-  publication's. A first-fire receipt is unique: `Progress::one_first_fire`
-  shows that two cannot exist for one hook.
 - A run is recorded where the runner is called. `Progress::deliver` calls the
   runner it was given on the entry it was given, and it is the only user of
   the private step that records a run. The step requires the postcondition of
@@ -146,8 +175,11 @@ What the pieces say:
 
 ## Hypotheses the caller still supplies
 
-- The calls return normally. A call that panics or never returns hands out no
-  tokens, and its operation stays active.
+The generic caller passes a well-formed hook, as returned by construction,
+and a runner whose precondition holds for every callback. The publication
+and delivery contracts cover normal returns. For the terminal delivery
+guarantee the caller also needs the following evidence.
+
 - No operation is active at the cut. The cut ties `active` and `completed` to
   the operations started, but a caller holding only its own receipts cannot
   show that no other thread is inside `register` or `fire`.
@@ -170,11 +202,11 @@ What the pieces say:
   callback type is `Box<dyn FnOnce() + Send>`, which Verus cannot see (a dyn
   with two traits), so no verified function can wrap them without a trusted
   body. A proven caller reaches the guarantees through the generic `Hook`
-  with a runner it can prove, not through the public type. The native public
-  functions are the reviewed boundary: they pass `|callback| callback()` and
-  drop the receipts.
-- `Hook::fire` does not state that a call returning true wrote the first
-  publication. It returns the first-fire receipt of its operation. Only a call
-  that returns false exports its write.
+  with a runner it can prove. The native wrappers pass `|callback| callback()`
+  and return the generic decision or Boolean while dropping the receipts.
+  The boxed fire supplies no previous view. The view and the publication
+  evidence are erased in native builds.
+  Native tests exercise the first and repeated returns, callback identity,
+  reentrancy, panic propagation and racing calls.
 - The Rust guard lifetime and the boxed dispatch are part of the reviewed
   boundary.

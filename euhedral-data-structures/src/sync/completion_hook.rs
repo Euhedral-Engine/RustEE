@@ -19,6 +19,9 @@ mod fired;
 #[cfg(not(loom))]
 mod progress;
 #[cfg(not(loom))]
+#[path = "../../tests/unit/sync/completion_hook/publication.rs"]
+mod publication;
+#[cfg(not(loom))]
 mod registration;
 mod slot;
 
@@ -43,8 +46,8 @@ use progress_journal::TraceReceipt as RecordedCall;
 #[cfg(verus_keep_ghost)]
 use progress_machine::{
     Call, CallState, FirstClaim, FirstFireReceipt, FirstGate, Instance as ProgressInstance,
-    Invoked, MaybeRan, Offer, Pending, Phase, Placed, ProgressInvariant, ProgressSeed, Ran,
-    RegistrationDecision, RegistrationStart, Runs, Submission,
+    Invoked, MaybeRan, Offer, Pending, Phase, Placed, ProgressInvariant, ProgressSeed, Publication,
+    PublishPermit, Ran, RegistrationDecision, RegistrationStart, Runs, Submission,
 };
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
@@ -66,6 +69,10 @@ type RegistrationDecision = ();
 type FirstFireReceipt = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type FirstGate = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type PublishPermit = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Publication = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type FirstClaim = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -276,7 +283,9 @@ impl CompletionHook {
     pub fn fire(&self) -> bool {
         #[cfg(not(loom))]
         {
-            self.protocol.fire(|callback| callback()).0
+            self.protocol
+                .fire(|callback| callback(), verus_exec_expr! { Tracked(None) })
+                .0
         }
         #[cfg(loom)]
         {
