@@ -355,6 +355,7 @@ pub(super) ghost struct Delivery {
     pub id: nat,
     pub no_pending: bool,
     pub free_slot: bool,
+    pub fired_at_register: bool,
     pub outcome: Option<bool>,
     pub ran: (Option<nat>, Option<nat>, Option<nat>),
 }
@@ -386,25 +387,34 @@ pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T), G: FnOnce(T)>(
         result.is_err() ==> result.unwrap_err() == offered,
         !(first && again),
         delivery@.runs_of(delivery@.id) <= 1,
-        result.is_err() ==> delivery@.ran.0 != Some(delivery@.id),
+        result.is_err() ==> delivery@.runs_of(delivery@.id) == 0,
+        delivery@.ran.0.is_some() ==> delivery@.fired_at_register,
+        delivery@.ran.1.is_some() ==> first,
+        delivery@.ran.2.is_some() ==> again,
         first && delivery@.no_pending && delivery@.free_slot ==> delivery@.outcome == Some(result.is_ok()),
     opens_invariants any
 {
-    let (result, Tracked(decision), _, _ran_register, Tracked(run_register)) = hook.register(offered, register_runner);
+    let (result, Tracked(decision), Tracked(seen), _ran_register, Tracked(run_register)) = hook.register(offered, register_runner);
     let (first, _ran_first, Tracked(mut receipt), Tracked(run_first), _) = hook.fire(fire_runner);
     let (again, _ran_again, Tracked(second_receipt), Tracked(run_again), _) = hook.fire(second_runner);
     let ghost id = decision.element().0;
-    let _progress = hook.fired.progress();
     proof {
+        hook.fired.protocol_key_agrees();
         if receipt.is_some() && second_receipt.is_some() {
             let tracked mut one = receipt.tracked_unwrap();
-            _progress.one_first_fire(&mut one, second_receipt.tracked_borrow());
+            hook.fired.tracked_ledger().one_first_fire(&mut one, second_receipt.tracked_borrow());
             receipt = Some(one);
         }
     }
     let tracked run_register = distinct_runs(run_register, &run_first);
     let tracked run_register = distinct_runs(run_register, &run_again);
     let tracked run_first = distinct_runs(run_first, &run_again);
+    proof {
+        let tracked progress = hook.fired.tracked_ledger();
+        refused_run_absent(progress, &decision, &run_register);
+        refused_run_absent(progress, &decision, &run_first);
+        refused_run_absent(progress, &decision, &run_again);
+    }
     let ghost ran = (
         if _ran_register@.is_some() { Some(_ran_register@.unwrap().1) } else { None },
         if _ran_first@.is_some() { Some(_ran_first@.unwrap().1) } else { None },
@@ -416,8 +426,21 @@ pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T), G: FnOnce(T)>(
     );
     let ghost observed = if cut.outcomes.dom().contains(id) { Some(cut.outcomes[id]) } else { None };
     (result, first, again, Ghost(Delivery {
-        id, no_pending: cut.active.is_empty(), free_slot: cut.payload.is_some(), outcome: observed, ran,
+        id, no_pending: cut.active.is_empty(), free_slot: cut.payload.is_some(),
+        fired_at_register: seen.fired(hook.fired.ledger().id()), outcome: observed, ran,
     }))
+}
+
+proof fn refused_run_absent(tracked progress: &Progress, tracked decision: &RegistrationDecision, tracked run: &Option<Invoked>)
+    requires
+        progress.wf(), decision.instance_id() == progress.id(),
+        run.is_some() ==> run.unwrap().instance_id() == progress.id(),
+    ensures
+        !decision.element().1 && run.is_some() ==> run.unwrap().element() != decision.element().0,
+{
+    if !decision.element().1 && run.is_some() && run.unwrap().element() == decision.element().0 {
+        progress.refused_was_not_run(decision, run.tracked_borrow());
+    }
 }
 
 proof fn distinct_runs(tracked first: Option<Invoked>, tracked second: &Option<Invoked>) -> (tracked kept: Option<Invoked>)

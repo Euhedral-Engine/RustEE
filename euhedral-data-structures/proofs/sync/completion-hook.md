@@ -105,14 +105,21 @@ contracts. A "proven caller" can only be inside this module: `Hook` is
   samples the terminal cut with no operation active and the slot observed free,
   derives that the accepted callback's recorded outcome is "ran" (the machine
   records a run exactly when an `Invoked` token exists). Of the three calls
-  it makes, at most one runs a given callback, and the refusing registration
-  never runs its own callback. Two fires cannot both be first.
+  it makes, at most one runs a given callback. If the registration is refused,
+  none of the three calls runs its callback: the refusal and a run record
+  opposite outcomes for one operation, and the machine rules out both. A run
+  by the registration call comes with evidence that the hook had fired; a run
+  by a fire call implies that call was the first fire. Two fires cannot both be
+  first.
 
 ## Hypotheses the caller still supplies
 
 - No operation is active at the cut. The cut ties `active` and `completed` to
   the operations started, but a caller holding only its own receipts cannot
   show that no other thread is inside `register` or `fire`.
+- The terminal outcome is stated for the first fire's receipt. A caller whose
+  fires were both not first has no receipt to present and derives nothing
+  about the outcome from the cut.
 - The slot is observed free (the cut holds its payload). A claim is held only
   inside an operation, so this follows from the first hypothesis in the
   running code, but the claim cell does not record which operation holds a

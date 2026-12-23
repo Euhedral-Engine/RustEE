@@ -147,6 +147,17 @@ impl Progress {
         first.unique(second);
     }
 
+    /// A refused registration never has its callback run: the refusal and the run record opposite
+    /// outcomes for the same operation.
+    pub(super) proof fn refused_was_not_run(tracked &self, tracked decision: &RegistrationDecision, tracked run: &Invoked)
+        requires
+            self.wf(), decision.instance_id() == self.id(), run.instance_id() == self.id(),
+            !decision.element().1, decision.element().0 == run.element(),
+        ensures false,
+    {
+        self.instance.borrow().refused_never_ran(run.element(), decision, run);
+    }
+
     #[inline]
     pub(super) fn observe_occupied(
         &self,

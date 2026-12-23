@@ -300,6 +300,14 @@ tokenized_state_machine!(CompletionProgress {
         }
     }
 
+    property! {
+        refused_never_ran(id: nat) {
+            have decisions >= set { (id, false) };
+            have invoked >= set { id };
+            assert false;
+        }
+    }
+
     #[invariant]
     pub fn first_claim_follows_gate(&self) -> bool {
         self.first_gate.is_some() == self.first_claim.is_none()
