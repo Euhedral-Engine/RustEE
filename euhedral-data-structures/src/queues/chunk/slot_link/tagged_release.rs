@@ -31,11 +31,12 @@ use crate::queues::verus::bounded_spsc::RearReservation;
 use crate::queues::verus::front_history::FrontMessage;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::published_latest;
-use euhedral_weak_memory::atomic_weak::StoreData;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, StoreData};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::atomic_weak::{group_view_history, store_release};
+use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use vstd::cell::CellId;
 
 #[cfg(verus_keep_ghost)]
@@ -74,6 +75,28 @@ impl TaggedRelease {
 }
 
 } // verus!
+
+verus! {
+
+impl ByteTag {
+    #[verifier::atomic]
+    #[inline(always)]
+    pub(in crate::queues::chunk) fn publish_tag(
+        &self, Tracked(point): Tracked<&mut AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> (written: Tracked<TaggedRelease>)
+        requires self.loc() == old(point).loc(),
+        ensures written@.records(*final(point)), written@.word() == FULL,
+            store_release(*old(point), *final(point), old(view)@, final(view)@, FULL,
+                written@.receipt().timestamp, written@.receipt().message_view),
+        opens_invariants none
+        no_unwind
+    {
+        let Ghost(receipt) = self.atomic.store(FULL, Ordering::Release, Tracked(view), Tracked(point));
+        Tracked(TaggedRelease { location: self.loc(), word: FULL, receipt })
+    }
+}
+
+}
 
 #[verus_verify]
 impl ByteTag {

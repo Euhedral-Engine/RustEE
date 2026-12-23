@@ -2184,8 +2184,8 @@ fn a_bounded_tagged_slot_initializes_before_releasing_full() {
     for (file, original, replacement, expected) in [
         (
             "slot_link/tagged_release.rs",
-            "self.atomic.store(FULL, Ordering::Release",
-            "self.atomic.store(FULL, Ordering::Relaxed",
+            "self.atomic.store(FULL, Ordering::Release, Tracked(view), Tracked(&mut point))",
+            "self.atomic.store(FULL, Ordering::Relaxed, Tracked(view), Tracked(&mut point))",
             "bounded tagged slot must publish FULL once with Release",
         ),
         (
@@ -2844,7 +2844,7 @@ fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
         ),
         (
             "chunk/tagged_payload.rs",
-            "self.state.store(FULL, Ordering::Release);",
+            "self.state.publish_tag(Tracked(tag), Tracked(view))",
             "self.state.store(FULL, Ordering::Relaxed);",
             "tagged payload storage: publish_payload",
         ),

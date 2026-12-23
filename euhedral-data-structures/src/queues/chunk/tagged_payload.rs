@@ -268,11 +268,12 @@ impl<T> TaggedSlot<T> {
         proof_decl! {
             let tracked (live, written) = ViewAt::new_incl(permission, *view);
             *view = written;
-            let ghost release;
         }
-        {
-            proof_with! { Tracked(tag), Tracked(view) => Ghost(release) }
-            self.state.store(FULL, Ordering::Release);
+        let _seal = verus_exec_expr! { self.state.publish_tag(Tracked(tag), Tracked(view)) };
+        proof_decl! {
+            let tracked seal = _seal.get();
+            let ghost release = seal.receipt();
+            seal.recorded_message(*tag);
         }
         proof! {
             broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
@@ -281,7 +282,7 @@ impl<T> TaggedSlot<T> {
             assert(tag.hist().get(release.timestamp) == Some((FULL, release.message_view)));
         }
         proof_decl! {
-            let tracked published = PublishedValue { value: live, release, tag: self.state.loc() };
+            let tracked published = PublishedValue::from_tag_release(self, *tag, live, seal);
         }
         proof_with! { |= Tracked(published) }
         ()

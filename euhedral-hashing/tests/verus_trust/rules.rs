@@ -216,11 +216,7 @@ pub(super) fn proven_problems(
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
     let mut problems = atomic_effect_problems(path, tokens);
-    let head_release_attribute = if path == head_release::SOURCE {
-        head_release::attribute(tokens)
-    } else {
-        None
-    };
+    let release_attribute = head_release::attribute(path, tokens);
     if path == "euhedral-data-structures/src/sync/waiters/registrations.rs"
         && !single_wake_entry(tokens)
     {
@@ -258,7 +254,7 @@ pub(super) fn proven_problems(
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
                 });
-            let head_release = attribute == "atomic" && head_release_attribute == Some(at);
+            let release = attribute == "atomic" && release_attribute == Some(at);
             let link_atomic = attribute == "atomic"
                 && path == LINK_SOURCE
                 && LINK_ATOMICS
@@ -270,7 +266,7 @@ pub(super) fn proven_problems(
                 && !cas_retry
                 && !guarded_retry
                 && !prophetic
-                && !head_release
+                && !release
             {
                 add(
                     at,
@@ -1282,8 +1278,14 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.push((1, "bounded head must sample once with Relaxed".to_owned()));
     }
 
+    if path == head_release::TAG_SOURCE && head_release::attribute(path, tokens).is_none() {
+        problems.push((
+            1,
+            "queue tag store must be one checked FULL Release".to_owned(),
+        ));
+    }
     if path == head_release::SOURCE {
-        if head_release::attribute(tokens).is_none() {
+        if head_release::attribute(path, tokens).is_none() {
             problems.push((1, "queue head store must be one checked Release".to_owned()));
         }
         if !one_word_effect(
@@ -1716,7 +1718,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ("take", "verus_exec_expr! { self.cell.take(Tracked(permission)) }"),
                 ("borrow", "verus_exec_expr! { self.cell.borrow(Tracked(permission)) }"),
                 ("initialize_payload", "let state = { ByteTag::new(EMPTY) }; let payload = { TaggedPayload::empty() }; Self { state, value: payload, }"),
-                ("publish_payload", "{ self.value.put(value); } { self.state.store(FULL, Ordering::Release); } proof! {
+                ("publish_payload", "{ self.value.put(value); } let _seal = verus_exec_expr! { self.state.publish_tag(Tracked(tag), Tracked(view)) }; proof! {
                     broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
                     before.get_timestamp_monotonic(live.thread_view(), starting_view);
                     published_latest(before, *tag, live.thread_view(), view@, FULL, empty_stamp, release);
@@ -3102,7 +3104,7 @@ fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
         .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
 }
 
-fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+pub(super) fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     let start = unique_item_start(tokens, head)?;
     let mut at = 0;
     let mut attributed = false;
