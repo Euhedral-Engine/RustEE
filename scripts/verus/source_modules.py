@@ -23,7 +23,7 @@ PROOF_CFG = {
 }
 
 
-def source_tokens(text):
+def source_tokens(text, offsets=None):
     """Read tokens without treating comments or literal contents as declarations."""
     at = 0
     text = text.removeprefix("\ufeff")
@@ -39,6 +39,8 @@ def source_tokens(text):
                 depth += 1 if delimiter[0] == "/*" else -1
                 at = delimiter.end()
         elif not token.startswith("//"):
+            if offsets is not None:
+                offsets.append(match.start())
             yield token
 
 
@@ -150,7 +152,7 @@ def macro_head(tokens, at, stop):
     return None
 
 
-def scope_items(tokens, ends, start, stop):
+def scope_items(tokens, ends, start, stop, macro_starts=None):
     """Yield named declarations, imports, and macro items without entering other groups."""
     at, attributes = start, []
     item_start, statement = True, False
@@ -195,6 +197,8 @@ def scope_items(tokens, ends, start, stop):
         elif item_start and (macro := macro_head(tokens, at, stop)):
             name, opening = macro
             end = ends[opening]
+            if macro_starts is not None:
+                macro_starts[opening + 1] = at
             yield "macro", name, attributes, (opening + 1, end)
             at = end + 1
         if at == previous:

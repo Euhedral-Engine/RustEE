@@ -32,10 +32,12 @@ fn the_tagged_item_and_its_vacant_value_cell_survive_the_exact_clear<T>(item: T)
         let ghost stamp = published.receipt().timestamp;
         let ghost read;
     }
-    let observed = {
-        proof_with! { Tracked(&tag), Tracked(&mut view), Tracked(None) => (_, Ghost(read)) }
-        slot.state.observe_link::<()>()
+    let (observed, (_, observed_load)) = verus_exec_expr! {
+        slot.state.observe_link::<()>(Tracked(&tag), Tracked(&mut view), Tracked(None))
     };
+    proof! {
+        read = observed_load@;
+    }
     proof_decl! {
         published.recorded_tag(&slot, tag);
         assert(tag.hist().contains_timestamp(read.timestamp));

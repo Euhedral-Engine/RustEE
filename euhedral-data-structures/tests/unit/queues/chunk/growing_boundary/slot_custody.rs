@@ -87,10 +87,13 @@ fn a_tagged_slot_republishes_the_sink_return<T>(
         let tracked handoff;
         let ghost load;
     }
-    let observed = {
-        proof_with! { Tracked(point), Tracked(&mut view), Tracked(None) => (Tracked(handoff), Ghost(load)) }
-        slot.state.observe_link::<u8>()
+    let (observed, (token, observed_load)) = verus_exec_expr! {
+        slot.state.observe_link::<u8>(Tracked(point), Tracked(&mut view), Tracked(None))
     };
+    proof! {
+        handoff = token.get();
+        load = observed_load@;
+    }
     proof_decl! {
         assert(observed == FULL);
         let tracked record = life.lend(&mut reader, load, start, view@, observed);
@@ -139,10 +142,13 @@ fn a_tagged_slot_republishes_the_sink_return<T>(
             let tracked handoff;
             let ghost load;
         }
-        let observed = {
-            proof_with! { Tracked(point), Tracked(&mut view), Tracked(None) => (Tracked(handoff), Ghost(load)) }
-            slot.state.observe_link::<u8>()
+        let (observed, (token, observed_load)) = verus_exec_expr! {
+            slot.state.observe_link::<u8>(Tracked(point), Tracked(&mut view), Tracked(None))
         };
+        proof! {
+            handoff = token.get();
+            load = observed_load@;
+        }
         proof_decl! {
             assert(observed == FULL);
             let tracked record = life.lend(&mut reader, load, start, view@, observed);

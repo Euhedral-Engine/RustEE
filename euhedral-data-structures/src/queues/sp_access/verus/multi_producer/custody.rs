@@ -7,6 +7,7 @@
 //! the matching live lease.
 
 use crate::queues::verus::growing_physical::life::{Life, LifeKey, PosState, SlotRight};
+use crate::queues::verus::growing_physical::loan;
 use crate::queues::verus::growing_physical::shares::{Guarded, guarded_key, remaining};
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, UpdateData, group_view_history, store_insert_history, store_relaxed,
@@ -626,7 +627,8 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
         ensures
             final(life).valid(), final(life).key == old(life).key, final(life).instance == old(life).instance,
             final(life).consumed == old(life).consumed, final(life).end == old(life).end + 1, final(life).frozen.is_none(),
-            final(life).points == old(life).points, final(life).vacated == old(life).vacated,
+            final(life).points == old(life).points, final(life).empties == old(life).empties,
+            final(life).vacated == old(life).vacated,
             final(life).vacant == old(life).vacant.remove(key.index(old(life).end)),
             out.0.issued_for(*winner, stamp),
             out.0.right().position == old(life).end, out.0.right().ticket.instance_id() == key.registry,
@@ -636,9 +638,12 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
             final(life).state(out.0.right().position) == PosState::Claimed,
     {
         let tracked (right, (payload, guard)) = life.claim(seen@);
-        ThreadView::contains_trans(seen@, right.mark@.seen, guard.thread_view());
+        ThreadView::contains_trans(seen@, right.mark@.seen, guard.0.thread_view());
         let tracked grant = SlotGrant {
-            right, share: guard.into_inner(seen), winner: *winner, generation: stamp,
+            right,
+            share: loan::receive(guard, seen),
+            winner: *winner,
+            generation: stamp,
         };
         (grant, payload)
     }

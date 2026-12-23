@@ -2799,7 +2799,12 @@ fn the_public_slot_dispatch_preserves_its_single_acquire() {
         let source = sources.iter().find(|source| source.path == path).unwrap();
         assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
         let sites = source.text.match_indices(original).collect::<Vec<_>>();
-        assert_eq!(sites.len(), 2);
+        let expected = if file == "chunk/slot_link/bounded_consumer.rs" {
+            1
+        } else {
+            2
+        };
+        assert_eq!(sites.len(), expected);
         for (position, _) in sites {
             let mut mutant = source.text.clone();
             mutant.replace_range(position..position + original.len(), replacement);

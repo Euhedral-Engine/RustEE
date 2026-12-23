@@ -103,7 +103,7 @@ impl ByteTag {
                     assert(live.0.1.0[index].0.loc() == key.window.cells[index as int]);
                 }
                 let tracked (point, _) = live.0.1.0.tracked_borrow(index);
-                let (raw, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));
+                let (raw, (_, Ghost(read))) = self.observe_link::<()>(Tracked(point), Tracked(view), Tracked(None));
                 observed = raw;
                 proof {
                     let tracked (next, transferred, Ghost(load), claim) =
