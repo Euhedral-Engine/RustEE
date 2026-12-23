@@ -2,12 +2,13 @@
 //! Claims the advertised compact front and lends the exact word to the receiver.
 
 use super::{CompactPointer, PointerSlot};
-use crate::queues::chunk::boxed_storage::CompactReadParts;
 use crate::queues::core::Core;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::{CompactPublication, HeldCompactFront};
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::front_selection::compact_selection_facts;
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
@@ -72,49 +73,39 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             let ghost index = shared.constant().index(reader@.ticket);
             let ghost start = view@;
             let ghost head;
+            let tracked observation;
+            compact_selection_facts(shared, protocol.slot_values());
         }
         // SAFETY: The original chunk is stationary while this consumer holds its cursor.
         let (slot, _) = unsafe {
-            proof_with! { Ghost(binding), Tracked(shared), Tracked(role), Tracked(&*reader), Tracked(&mut *view) => (_, Ghost(head)) }
-            self.bounded_front_slot::<CompactReadParts<T>, (), *mut u8>()
+            proof_with! {
+                Ghost(binding), Tracked(shared), Tracked(role), Tracked(&mut *reader), Tracked(&mut *view),
+                Tracked(None), Ghost(None) => (_, Ghost(head), Tracked(observation))
+            }
+            self.select_bounded_front()
         };
         proof_decl! {
-            slot.bounded_word_is_tag();
-            ThreadView::contains_trans(view@, start, reader@.seen);
-            let ghost before_claim = view@;
-            let tracked owned;
-            let tracked claim;
-            let ghost acquire;
-        }
-        let raw = {
-            proof_with! { Tracked(shared), Tracked(&mut *reader), Tracked(&mut *view) => (Tracked(owned), Ghost(acquire), Tracked(claim)) }
-            slot.ptr.claim_bounded::<CompactReadParts<T>, ()>()
-        };
-        proof_decl! {
-            ThreadView::contains_trans(view@, before_claim, start);
-            let tracked front;
-        }
-        let slot = if raw.addr() == 0 {
-            proof! { front = None; }
-            None
-        } else {
-            proof_decl! {
+            let tracked (owned, Ghost(acquire), claim) = observation;
+            ThreadView::contains_trans(view@, acquire.before, start);
+            let tracked front = if slot.is_some() {
                 let tracked packed = owned.tracked_unwrap();
                 let tracked claim = claim.tracked_unwrap();
+                let ghost selected = slot.unwrap();
+                selected.bounded_word_is_tag();
                 let tracked published = CompactPublication::unpack_recorded(
                     protocol.slot_values(), index, packed, acquire.point, acquire.publication.unwrap());
-                let tracked readable = published.access(slot, acquire.point, *view);
+                let tracked readable = published.access(selected, acquire.point, *view);
                 let tracked word = withdraw_current(shared, credit, reader);
                 assert(word.cell().0 == acquire.point);
-                // Reconstruct the exact first receipt from the same history.
                 assert(word.message() == acquire.publication.unwrap());
-                let tracked captured = HeldCompactFront::pack(word, readable, claim, slot, *reader, view@);
+                let tracked captured = HeldCompactFront::pack(word, readable, claim, selected, *reader, view@);
                 captured.bind_read(acquire);
-                captured.bind_core(self, *reader, slot, acquire);
-                front = Some(captured);
-            }
-            Some(slot)
-        };
+                captured.bind_core(self, *reader, selected, acquire);
+                Some(captured)
+            } else {
+                None
+            };
+        }
         proof_with! { |= (Tracked(front), Ghost(BoundedFrontRead { head, slot: acquire })) }
         slot
     }

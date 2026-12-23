@@ -119,5 +119,14 @@ advertised head and acquire the same slot, and a poll after a peek must
 restore the word first. The selection contract covers only a reader at the
 published head until those are proven.
 
+The slot loop's contract needs the slot's key to match the protocol and the
+window cells to equal the link-location view of the slots.
+`compact_selection_facts` and `tagged_selection_facts` derive both from the
+vacancy and payload word facts. The first compact peek uses the compact
+lemma through `Core::select_bounded_front`, which samples the head, checks
+the ring index and calls the slot loop. The tagged lemma has no checked
+client yet, and the first poll of either representation still reaches the
+slot through `bounded_front_slot` rather than `select_bounded_front`.
+
 Final cleanup requires the returned reader and visibility of the
 remaining items in the same allocation.

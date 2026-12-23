@@ -11,14 +11,18 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 
 use super::boxed_storage::{CompactReadParts, TaggedReadParts, TaggedVacancy};
-pub(in crate::queues) use super::boxed_storage::{SelectionInvariant, SlotObservation};
+pub(in crate::queues) use super::boxed_storage::{
+    PriorFront, RetainedPoint, SelectionInvariant, SlotObservation,
+};
 #[cfg(verus_keep_ghost)]
 use super::compact_allocation::compact_payload_word;
 #[cfg(verus_keep_ghost)]
 use super::tagged_allocation::tagged_payload_word;
 use crate::queues::consumer_reader::PhysicalReader;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::{PhysicalKey, ReaderProgress};
+use crate::queues::core::assembly::activation::physical::physical_cells;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::{FrontClaim, PhysicalKey, ReaderProgress};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::{Objective, ViewSeen};
@@ -32,16 +36,16 @@ verus! {
 pub struct SelectionKey(());
 
 pub(in crate::queues) open spec fn selection_completed<S: FrontWord>(
-    cell: CellId, shared: &SelectionInvariant<S>, prior: ReaderProgress, reader: PhysicalReader,
-    start: ThreadView, after: ThreadView, state: u8, evidence: SlotObservation<S>,
+    cell: CellId, shared: &SelectionInvariant<S>, previous: PriorFront<S>, prior: ReaderProgress,
+    reader: PhysicalReader, start: ThreadView, after: ThreadView, state: u8, evidence: SlotObservation<S>,
 ) -> bool {
     let read = evidence.1@;
     let key = shared.constant();
-    &&& read.at(cell, prior.ticket, key.index(prior.ticket), key.vacancy, start, after)
+    &&& read.at(cell, prior.published, key.index(prior.published), key.vacancy, start, after)
     &&& read.follows_vacancy_floor(prior.seen)
     &&& state == if read.publication.is_some() { FULL } else { EMPTY }
-    &&& evidence.0.is_some() == read.publication.is_some()
-    &&& evidence.2.is_some() == read.publication.is_some()
+    &&& evidence.0.is_some() == (previous.is_none() && read.publication.is_some())
+    &&& evidence.2.is_some() == (previous.is_none() && read.publication.is_some())
     &&& evidence.2 matches Some(claim) ==> {
         &&& Some(claim.registry()) == key.registry
         &&& claim.record().ticket == read.ticket
@@ -53,15 +57,28 @@ pub(in crate::queues) open spec fn selection_completed<S: FrontWord>(
     &&& reader.id() == key.reader
     &&& reader@.published == prior.published
     &&& reader@.seen == prior.seen
-    &&& !reader@.parked &&& !reader@.loaned()
+    &&& !reader@.parked
     &&& after.contains(start)
-    &&& if state == EMPTY {
-        reader@ == prior
-    } else {
-        &&& reader@.ticket == prior.ticket + 1
-        &&& reader@.claim matches Some(claim)
-            && claim.slot == read.point.loc() && claim.stamp == read.read.timestamp
-            && claim.history == (key.claim_history)(read.point)
+    &&& match previous {
+        None => {
+            &&& !reader@.loaned()
+            &&& if state == EMPTY {
+                reader@ == prior
+            } else {
+                &&& reader@.ticket == prior.ticket + 1
+                &&& reader@.claim matches Some(claim)
+                    && claim.slot == read.point.loc() && claim.stamp == read.read.timestamp
+                    && claim.history == (key.claim_history)(read.point)
+            }
+        },
+        Some(front) => {
+            &&& state == FULL
+            &&& reader@ == prior
+            &&& read.point == front.point
+            &&& read.publication == front.publication
+            &&& read.read.timestamp == front.read.timestamp
+            &&& read.read.message_view == front.read.message_view
+        },
     }
 }
 
@@ -71,16 +88,42 @@ pub(in crate::queues) closed spec fn selection_key_matches<S: FrontWord>(
     S::matches_key(shared.constant())
 }
 
+/// The reader either sits at the published head or holds the same front it already observed.
+pub(in crate::queues) open spec fn front_repeat_ready<S: FrontWord>(
+    key: PhysicalKey<S::Record, S::Vacancy, S::MarkerWord>, cell: CellId, reader: PhysicalReader,
+    view: ThreadView, retained: RetainedPoint<'_, S>, previous: PriorFront<S>,
+) -> bool {
+    &&& previous.is_some() == retained.is_some()
+    &&& match previous {
+        None => reader@.at_published_head(),
+        Some(prior) => {
+            &&& S::retains_front()
+            &&& reader@.loaned()
+            &&& reader@.claim == Some(FrontClaim {
+                slot: cell, stamp: prior.read.timestamp, history: (key.claim_history)(prior.point),
+            })
+            &&& prior.at(cell, reader@.published, key.index(reader@.published), key.vacancy, prior.before, prior.after)
+            &&& prior.publication.is_some()
+            &&& prior.follows_vacancy_floor(reader@.seen)
+            &&& *retained.unwrap() == prior.point
+            &&& view.contains(prior.after)
+            &&& (key.payload)(prior.word)
+        },
+    }
+}
+
 pub(in crate::queues) open spec fn selection_ready<S: FrontWord>(
     slot: &S, shared: &SelectionInvariant<S>, reader: PhysicalReader, view: ThreadView,
+    retained: RetainedPoint<'_, S>, previous: PriorFront<S>,
 ) -> bool {
     let key = shared.constant();
     &&& selection_key_matches::<S>(shared)
     &&& reader.id() == key.reader
-    &&& reader@.at_published_head() &&& !reader@.parked
+    &&& !reader@.parked
     &&& view.contains(reader@.seen)
-    &&& key.index(reader@.ticket) < key.window.cells.len()
-    &&& slot.link_location() == key.window.cells[key.index(reader@.ticket) as int]
+    &&& key.index(reader@.published) < key.window.cells.len()
+    &&& slot.link_location() == key.window.cells[key.index(reader@.published) as int]
+    &&& front_repeat_ready::<S>(key, slot.link_location(), reader, view, retained, previous)
 }
 
 pub(in crate::queues) trait FrontWord: LinkWord {
@@ -88,16 +131,20 @@ pub(in crate::queues) trait FrontWord: LinkWord {
     type Vacancy: Objective;
 
     spec fn matches_key(key: PhysicalKey<Self::Record, Self::Vacancy, Self::MarkerWord>) -> bool;
+
+    /// Whether a receiver can hold the selected front across repeated selections.
+    spec fn retains_front() -> bool;
 }
 
 pub(in crate::queues) trait FrontSelection: FrontWord {
-    fn select_front(
+    fn select_front<'a>(
         slot: &Self, key: SelectionKey,
         Tracked(shared): Tracked<&SelectionInvariant<Self>>,
         Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(retained): Tracked<RetainedPoint<'a, Self>>, Ghost(previous): Ghost<PriorFront<Self>>,
     ) -> (result: (u8, Tracked<SlotObservation<Self>>))
-        requires selection_ready(slot, shared, *old(reader), old(view)@),
-        ensures selection_completed::<Self>(slot.link_location(), shared, old(reader)@, *final(reader),
+        requires selection_ready(slot, shared, *old(reader), old(view)@, retained, previous),
+        ensures selection_completed::<Self>(slot.link_location(), shared, previous, old(reader)@, *final(reader),
             old(view)@, final(view)@, result.0, result.1@),
         opens_invariants [shared.namespace()]
         no_unwind;
@@ -110,6 +157,8 @@ impl<T> FrontWord for TaggedSlot<T> {
     closed spec fn matches_key(key: PhysicalKey<Self::Record, Self::Vacancy, Self::MarkerWord>) -> bool {
         key.vacancy == EMPTY && key.payload == tagged_payload_word()
     }
+
+    closed spec fn retains_front() -> bool { false }
 }
 
 impl<T: CompactPointer> FrontWord for PointerSlot<T> {
@@ -119,6 +168,52 @@ impl<T: CompactPointer> FrontWord for PointerSlot<T> {
     closed spec fn matches_key(key: PhysicalKey<Self::Record, Self::Vacancy, Self::MarkerWord>) -> bool {
         key.vacancy == core::ptr::null_mut::<u8>() && key.payload == compact_payload_word()
     }
+
+    closed spec fn retains_front() -> bool { true }
+}
+
+/// The compact protocol's shared key is the key its slot selection expects, and its window
+/// cells are the selected slots' own words.
+pub(in crate::queues) proof fn compact_selection_facts<T: CompactPointer>(
+    shared: &SelectionInvariant<PointerSlot<T>>, slots: Seq<PointerSlot<T>>,
+)
+    requires
+        shared.constant().vacancy == core::ptr::null_mut::<u8>(),
+        shared.constant().payload == compact_payload_word(),
+        shared.constant().window.cells == physical_cells(slots, |slot: PointerSlot<T>| slot.bounded_word()),
+    ensures
+        selection_key_matches::<PointerSlot<T>>(shared),
+        shared.constant().window.cells == physical_cells(slots, |slot: PointerSlot<T>| slot.link_location()),
+{
+    assert forall |i: int| 0 <= i < slots.len()
+        implies #[trigger] slots[i].link_location() == slots[i].bounded_word() by {
+        slots[i].bounded_word_is_tag();
+        super::link_clear::expose_compact_link_words(&slots[i], core::ptr::null_mut());
+    };
+    assert(physical_cells(slots, |slot: PointerSlot<T>| slot.link_location())
+        =~= physical_cells(slots, |slot: PointerSlot<T>| slot.bounded_word()));
+}
+
+/// The tagged protocol's shared key is the key its slot selection expects, and its window
+/// cells are the selected slots' own words.
+pub(in crate::queues) proof fn tagged_selection_facts<T>(
+    shared: &SelectionInvariant<TaggedSlot<T>>, slots: Seq<TaggedSlot<T>>,
+)
+    requires
+        shared.constant().vacancy == EMPTY,
+        shared.constant().payload == tagged_payload_word(),
+        shared.constant().window.cells == physical_cells(slots, |slot: TaggedSlot<T>| slot.bounded_word()),
+    ensures
+        selection_key_matches::<TaggedSlot<T>>(shared),
+        shared.constant().window.cells == physical_cells(slots, |slot: TaggedSlot<T>| slot.link_location()),
+{
+    assert forall |i: int| 0 <= i < slots.len()
+        implies #[trigger] slots[i].link_location() == slots[i].bounded_word() by {
+        slots[i].bounded_word_is_tag();
+        super::link_clear::expose_tagged_link_words(&slots[i], EMPTY);
+    };
+    assert(physical_cells(slots, |slot: TaggedSlot<T>| slot.link_location())
+        =~= physical_cells(slots, |slot: TaggedSlot<T>| slot.bounded_word()));
 }
 
 } // verus!
@@ -126,17 +221,21 @@ impl<T: CompactPointer> FrontWord for PointerSlot<T> {
 #[verus_verify]
 impl<T> FrontSelection for TaggedSlot<T> {
     #[inline(always)]
-    fn select_front(
+    fn select_front<'a>(
         slot: &Self,
         _key: SelectionKey,
         _shared: Tracked<&SelectionInvariant<Self>>,
         _reader: Tracked<&mut PhysicalReader>,
         _view: Tracked<&mut ViewSeen>,
+        _retained: Tracked<RetainedPoint<'a, Self>>,
+        _previous: Ghost<PriorFront<Self>>,
     ) -> (u8, Tracked<SlotObservation<Self>>) {
         proof_decl! {
             let tracked shared = _shared.get();
             let tracked reader = _reader.get();
             let tracked view = _view.get();
+            let tracked retained = _retained.get();
+            let ghost previous = _previous@;
             let tracked owned;
             let ghost read;
             let tracked claim;
@@ -154,24 +253,31 @@ impl<T> FrontSelection for TaggedSlot<T> {
 #[verus_verify]
 impl<T: CompactPointer> FrontSelection for PointerSlot<T> {
     #[inline(always)]
-    fn select_front(
+    fn select_front<'a>(
         slot: &Self,
         _key: SelectionKey,
         _shared: Tracked<&SelectionInvariant<Self>>,
         _reader: Tracked<&mut PhysicalReader>,
         _view: Tracked<&mut ViewSeen>,
+        _retained: Tracked<RetainedPoint<'a, Self>>,
+        _previous: Ghost<PriorFront<Self>>,
     ) -> (u8, Tracked<SlotObservation<Self>>) {
         proof_decl! {
             let tracked shared = _shared.get();
             let tracked reader = _reader.get();
             let tracked view = _view.get();
+            let tracked retained = _retained.get();
+            let ghost previous = _previous@;
             let tracked owned;
             let ghost read;
             let tracked claim;
         }
         proof_decl! { super::link_clear::expose_compact_link_words(slot, core::ptr::null_mut()); }
         let raw = {
-            proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => (Tracked(owned), Ghost(read), Tracked(claim)) }
+            proof_with! {
+                Tracked(shared), Tracked(reader), Tracked(view), Tracked(retained), Ghost(previous)
+                    => (Tracked(owned), Ghost(read), Tracked(claim))
+            }
             slot.ptr.claim_bounded::<CompactReadParts<T>, ()>()
         };
         let state = compact_slot_state(raw.addr());
@@ -184,15 +290,18 @@ impl<T: CompactPointer> FrontSelection for PointerSlot<T> {
 #[inline(always)]
 #[verus_spec(state =>
     with Tracked(shared): Tracked<&SelectionInvariant<S>>, Tracked(reader): Tracked<&mut PhysicalReader>,
-        Tracked(view): Tracked<&mut ViewSeen> -> observed: Tracked<SlotObservation<S>>
-    requires selection_ready(slot, shared, *old(reader), old(view)@),
-    ensures selection_completed::<S>(slot.link_location(), shared, old(reader)@, *final(reader), old(view)@, final(view)@, state, observed@),
+        Tracked(view): Tracked<&mut ViewSeen>, Tracked(retained): Tracked<RetainedPoint<'_, S>>,
+        Ghost(previous): Ghost<PriorFront<S>> -> observed: Tracked<SlotObservation<S>>
+    requires selection_ready(slot, shared, *old(reader), old(view)@, retained, previous),
+    ensures selection_completed::<S>(slot.link_location(), shared, previous, old(reader)@, *final(reader),
+        old(view)@, final(view)@, state, observed@),
     opens_invariants [shared.namespace()]
     no_unwind
 )]
 pub(in crate::queues) fn observe<S: FrontSelection>(slot: &S) -> u8 {
     let (state, _observation) = verus_exec_expr! {
-        S::select_front(slot, SelectionKey(()), Tracked(shared), Tracked(reader), Tracked(view))
+        S::select_front(slot, SelectionKey(()), Tracked(shared), Tracked(reader), Tracked(view),
+            Tracked(retained), Ghost(previous))
     };
     proof_with! { |= _observation }
     state

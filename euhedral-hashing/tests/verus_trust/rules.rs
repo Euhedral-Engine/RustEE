@@ -1754,19 +1754,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     "sc_slot",
                     "let (result, _observed) = verus_exec_expr! { unsafe { self.sc_slot_loop(
                         head, Ghost(binding), Tracked(shared), Tracked(role), Tracked(reader), Tracked(view),
-                        Ghost(prior), Ghost(start),
+                        Tracked(retained), Ghost(previous), Ghost(prior), Ghost(start),
                     ) } }; result",
                 ),
                 (
                     "sc_slot_loop",
                     "loop invariant *reader == prior, view@ == start,
-                        lookup_ready(self, head, binding, shared, role, prior, start), decreases 0nat, {
+                        lookup_ready(self, head, binding, shared, role, prior, start, retained, previous), decreases 0nat, {
                         let (chunk_ptr, slot, state, receipt) = unsafe { Self::observe_head_slot(
                             self, head, Ghost(binding), Tracked(shared), Tracked(role), Tracked(&mut *reader), Tracked(&mut *view),
+                            Tracked(retained), Ghost(previous),
                         ) };
                         proof {
                             assert(selection_completed::<S>(shared.constant().window.cells[self.slot_index(head)], shared,
-                                prior@, *reader, start, view@, state, receipt@));
+                                previous, prior@, *reader, start, view@, state, receipt@));
                             assert(state == FULL || state == crate::queues::queue_utils::EMPTY);
                         }
                         match state {
@@ -1831,7 +1832,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             &[(
                 "observe",
                 "let (state, _observation) = verus_exec_expr! {
-                    S::select_front(slot, SelectionKey(()), Tracked(shared), Tracked(reader), Tracked(view))
+                    S::select_front(slot, SelectionKey(()), Tracked(shared), Tracked(reader), Tracked(view),
+                        Tracked(retained), Ghost(previous))
                 }; state",
             )],
             "shared queue slot observation",

@@ -120,7 +120,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             let ghost acquire;
         }
         let observed = {
-            proof_with! { Tracked(shared), Tracked(reader), Tracked(view) => (Tracked(owned), Ghost(acquire), Tracked(claimed)) }
+            proof_with! { Tracked(shared), Tracked(reader), Tracked(view), Tracked(None), Ghost(None) => (Tracked(owned), Ghost(acquire), Tracked(claimed)) }
             self.ptr.claim_bounded::<CompactReadParts<T>, ()>()
         };
         proof_decl! { let ghost receipts; }
