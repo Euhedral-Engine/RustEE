@@ -8,6 +8,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::WriterLease;
 use super::WriterState;
+use super::consumer_claim::teardown::FreeRoles;
 use super::consumer_claim::{Claim, QueueClaim};
 #[cfg(verus_keep_ghost)]
 use super::consumer_claim::{FlagRefused, FlagReleased};
@@ -17,6 +18,8 @@ use super::consumer_reader::{PhysicalReader, ReaderEnrollment};
 
 #[cfg(verus_keep_ghost)]
 use super::consumer_claim::claim_namespace;
+#[cfg(verus_keep_ghost)]
+use super::consumer_claim::teardown::withdrawn;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, StoreData, UpdateData};
 #[cfg(verus_keep_ghost)]
@@ -283,6 +286,32 @@ impl RoleFlags {
         self.producer.0.prepare_free_writer(Tracked(initial))
     }
 
+
+    pub(super) closed spec fn producer_claim(&self) -> QueueClaim { self.producer.0 }
+
+    pub(super) closed spec fn consumer_claim(&self) -> QueueClaim { self.consumer.0 }
+
+    /// Takes both flags apart at exclusive cleanup and returns the roles each held, the producer's first.
+    #[inline(always)]
+    #[allow(dead_code, reason = "the bounded destructor composes this at the Core")]
+    pub(super) fn withdraw_free_roles(
+        &mut self, Tracked(producer): Tracked<Option<&ReaderEnrollment>>, Tracked(consumer): Tracked<Option<&ReaderEnrollment>>,
+    ) -> (roles: (Tracked<FreeRoles>, Tracked<FreeRoles>))
+        requires
+            old(self).producer_flag().ready(), old(self).consumer_flag().ready(), old(self).producer_flag().writer_role(),
+            producer matches Some(e) ==> e.id() == old(self).producer_flag().enrollment_id() && e@.is_some(),
+            consumer matches Some(e) ==> e.id() == old(self).consumer_flag().enrollment_id() && e@.is_some(),
+        ensures
+            withdrawn(old(self).producer_claim(), final(self).producer_claim(), producer, roles.0@),
+            withdrawn(old(self).consumer_claim(), final(self).consumer_claim(), consumer, roles.1@),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(&*self); }
+        let first = self.producer.0.withdraw_free_roles(Tracked(producer));
+        let second = self.consumer.0.withdraw_free_roles(Tracked(consumer));
+        (first, second)
+    }
 }
 
 /// A strong checkout that reads the latest free Release succeeds.

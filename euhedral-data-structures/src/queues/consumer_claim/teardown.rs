@@ -152,6 +152,37 @@ impl FreeRoles {
     }
 }
 
+/// What `withdraw_free_roles` leaves: the flag taken apart, its identity kept and the roles it parked.
+pub(in crate::queues) open spec fn withdrawn(
+    before: QueueClaim, after: QueueClaim, enrollment: Option<&ReaderEnrollment>, roles: FreeRoles,
+) -> bool {
+    &&& !after.ready()
+    &&& after.loc() == before.loc()
+    &&& after.id() == before.id()
+    &&& after.reader_head() == before.reader_head()
+    &&& after.writer_head() == before.writer_head()
+    &&& after.enrollment_id() == before.enrollment_id()
+    &&& roles.startup() == before.initial_reader_view()
+    &&& roles.holds_writer_role() == (enrollment is Some && before.writer_role())
+    &&& roles.holds_reader_role() == (enrollment is Some && before.reader_role())
+    &&& (!before.writer_role() || roles.locked()) ==> roles.writer().is_none()
+    &&& (!before.reader_role() || roles.locked()) ==> roles.reader().is_none()
+    &&& (enrollment is Some && !roles.locked()) ==> {
+        &&& before.writer_role() ==> roles.writer().is_some()
+        &&& before.reader_role() ==> roles.reader().is_some()
+    }
+    &&& roles.writer() matches Some(w) ==> {
+        &&& w.value().valid()
+        &&& before.writer_head() == Some(w.value().head())
+        &&& enrollment matches Some(e) ==> e@ == Some(w.value().writer().id())
+    }
+    &&& roles.reader() matches Some(r) ==> {
+        &&& before.reader_head() == Some(r.0.0@)
+        &&& parked_reader_matches(r, before.id(), roles.parking())
+        &&& enrollment matches Some(e) ==> e@ == Some(r.1.0.id()) && e.parking_id() == roles.parking()
+    }
+}
+
 impl QueueClaim {
     /// Takes the flag apart at exclusive cleanup and returns what it held.
     ///
@@ -167,30 +198,7 @@ impl QueueClaim {
             old(self).ready(),
             enrollment matches Some(e) ==> e.id() == old(self).enrollment_id() && e@.is_some(),
         ensures
-            !final(self).ready(),
-            final(self).loc() == old(self).loc(), final(self).id() == old(self).id(),
-            final(self).reader_head() == old(self).reader_head(),
-            final(self).writer_head() == old(self).writer_head(),
-            final(self).enrollment_id() == old(self).enrollment_id(),
-            roles@.startup() == old(self).initial_reader_view(),
-            roles@.holds_writer_role() == (enrollment is Some && old(self).writer_role()),
-            roles@.holds_reader_role() == (enrollment is Some && old(self).reader_role()),
-            !old(self).writer_role() || roles@.locked() ==> roles@.writer().is_none(),
-            !old(self).reader_role() || roles@.locked() ==> roles@.reader().is_none(),
-            enrollment is Some && !roles@.locked() ==> {
-                &&& old(self).writer_role() ==> roles@.writer().is_some()
-                &&& old(self).reader_role() ==> roles@.reader().is_some()
-            },
-            roles@.writer() matches Some(w) ==> {
-                &&& w.value().valid()
-                &&& old(self).writer_head() == Some(w.value().head())
-                &&& enrollment matches Some(e) ==> e@ == Some(w.value().writer().id())
-            },
-            roles@.reader() matches Some(r) ==> {
-                &&& old(self).reader_head() == Some(r.0.0@)
-                &&& parked_reader_matches(r, old(self).id(), roles@.parking())
-                &&& enrollment matches Some(e) ==> e@ == Some(r.1.0.id()) && e.parking_id() == roles@.parking()
-            },
+            withdrawn(*old(self), *final(self), enrollment, roles@),
         opens_invariants [claim_namespace()]
         no_unwind
     {
