@@ -162,7 +162,7 @@ The queue-level proof still needs to establish these properties.
   through its relaxed chunk read, and the chunk is initialized in the
   reader's view. A resizer's chunk write while the tail is frozen lies
   above every earlier chunk write. A sampler that read before another
-  producer moved the tail cannot win. The [production caller](../../tests/unit/queues/core/mp_custody.rs)
+  producer moved the tail cannot win. The [schedule](../../tests/unit/queues/core/mp_custody.rs)
   runs the winning path through the native claim and the raw chunk borrow,
   and the freeze and chunk write through the native freeze and chunk
   store. It is a single-thread schedule with fixed counters: it shows the
