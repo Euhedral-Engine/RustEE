@@ -1143,6 +1143,41 @@ fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
     at == start && !attributed && item_body_matches(tokens, start + head.len() - 1, body)
 }
 
+fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+    let start = unique_item_start(tokens, head)?;
+    let mut at = 0;
+    let mut attributed = false;
+    while at < start {
+        let rest = &tokens[at..];
+        let matches = |prefix: &[&str]| {
+            rest.iter()
+                .take(prefix.len())
+                .map(|token| token.text.as_str())
+                .eq(prefix.iter().copied())
+        };
+        if matches(&["#", "!", "["]) {
+            if rest
+                .get(3)
+                .is_some_and(|name| matches!(name.text.as_str(), "cfg" | "cfg_attr"))
+            {
+                return None;
+            }
+            at = close_of(tokens, at + 2) + 1;
+        } else if matches(&["#", "["]) {
+            attributed = true;
+            at = close_of(tokens, at + 1) + 1;
+        } else {
+            attributed = false;
+            at = if matches!(tokens[at].text.as_str(), "(" | "[" | "{") {
+                close_of(tokens, at) + 1
+            } else {
+                at + 1
+            };
+        }
+    }
+    (at == start && !attributed).then_some(start)
+}
+
 fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
     let head = super::tokens::tokens(head);
     let start = unique_item_start(tokens, &head)?;
