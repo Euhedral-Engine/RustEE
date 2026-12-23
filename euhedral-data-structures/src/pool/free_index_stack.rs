@@ -14,7 +14,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
@@ -47,6 +47,8 @@ use crate::atomics::verus::padding::padded_inner;
 
 use super::EMPTY_INDEX;
 #[cfg(verus_keep_ghost)]
+use super::banked_lifo::dispatch::witnessed_push;
+#[cfg(verus_keep_ghost)]
 pub use super::banked_lifo::trusted::AvailabilityObservation;
 #[cfg(verus_keep_ghost)]
 use super::banked_lifo::trusted::{ActorPhase, SlotActorCatalog, owns_write};
@@ -58,10 +60,12 @@ use super::trusted::{
     FreeIndexBitmapKey, FreeIndexBitmapOwners as Owners, FreeIndexBitmapState,
     FreeIndexBitmapView as ViewSeen,
 };
+#[cfg(verus_keep_ghost)]
+pub use bitmap::FreeIndexPush;
 
 verus! {
 
-broadcast use group_view_history;
+broadcast use {group_view_history, group_thread_view_axioms};
 
 /// Error returned when [`FreeIndexStack::new_full`] or [`FreeIndexStack::new_empty`] receives a
 /// capacity above [`FreeIndexStack::MAX_CAPACITY`] or cannot reserve the required storage.
@@ -85,6 +89,35 @@ pub struct FreeIndexStack {
 }
 
 impl FreeIndexStack {
+    pub closed spec fn push_ready(&self, namespace: int, startup: FreeIndexStackInitial, view: ThreadView) -> bool {
+        &&& self.wf(namespace)
+        &&& self.identity() == startup.identity()
+        &&& self.lifo.storage_ready(startup.lifo)
+        &&& self.record_operations_ready(startup)
+        &&& padded_inner(self.head).inline_visible(startup.headed)
+        &&& view.contains(startup.headed)
+    }
+
+    /// The caller can use the shared constructor receipt after acquiring its view.
+    pub proof fn carry_push_ready(
+        &self, namespace: int, startup: FreeIndexStackInitial, created: ThreadView, acquired: ThreadView,
+    )
+        requires self.push_ready(namespace, startup, created), acquired.contains(created),
+        ensures self.push_ready(namespace, startup, acquired),
+    {}
+
+    pub closed spec fn pushed(
+        &self, idx: u32, accepted: bool, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPush,
+    ) -> bool {
+        &&& self.witnessed_return(idx, accepted, invoked, receipt.checked, receipt.bitmap)
+        &&& accepted == receipt.publication.is_some()
+        &&& if accepted {
+            let (reserved, pushed) = receipt.publication.unwrap();
+            &&& owns_write(self.link_directory(), idx as nat, reserved.0, receipt.bitmap.unwrap().event.load_message_view)
+            &&& witnessed_push(pushed, &self.lifo, &padded_inner(self.head), idx, reserved, receipt.checked, returned)
+        } else { receipt.checked == returned }
+    }
+
     /// Largest logical index count supported by the stack.
     pub const MAX_CAPACITY: u32 = EMPTY_INDEX - 1;
 
@@ -276,6 +309,7 @@ impl FreeIndexStack {
         &&& BankedLifo::storage_fits(capacity)
         &&& self.lifo.storage_ready(startup.lifo)
         &&& self.record_operations_ready(startup)
+        &&& self.push_ready(namespace, startup, view)
         &&& self.actor_startup(namespace, full, startup, view)
         &&& word_count(capacity as nat) * size_of::<Word>() as nat <= isize::MAX as nat
         &&& view.contains(startup.headed)
@@ -308,6 +342,7 @@ impl FreeIndexStack {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
                 &&& result.unwrap().record_operations_ready(publication@.1.unwrap())
+                &&& result.unwrap().push_ready(namespace, publication@.1.unwrap(), publication@.0@)
                 &&& publication@.1.unwrap().keeps_initial_slot_actors() == true
                 &&& result.unwrap().actor_startup(namespace, true, publication@.1.unwrap(), publication@.0@)
             },
@@ -346,6 +381,7 @@ impl FreeIndexStack {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
                 &&& result.unwrap().record_operations_ready(publication@.1.unwrap())
+                &&& result.unwrap().push_ready(namespace, publication@.1.unwrap(), publication@.0@)
                 &&& publication@.1.unwrap().keeps_initial_slot_actors() == false
                 &&& result.unwrap().actor_startup(namespace, false, publication@.1.unwrap(), publication@.0@)
             },
@@ -995,6 +1031,57 @@ impl FreeIndexStack {
         self.in_use.words[word].checkout(bit);
         proof_with! { |= Ghost(mutation) }
         ()
+    }
+
+    /// Returns `idx` to the stack.
+    ///
+    /// Returns `true` if this call reserved a checked-out index and published it. A concurrent
+    /// [`pop`](Self::pop) may already have removed it by the time this call returns.
+    /// An out-of-range or already returned index gives `false` and leaves the stack unchanged.
+    #[inline]
+    #[verus_spec(accepted =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(start): Tracked<&FreeIndexStackInitial>
+            -> receipt: Ghost<FreeIndexPush<'a>>
+        requires self.push_ready(namespace, *start, old(view)@),
+        ensures
+            final(view)@.contains(old(view)@), self.push_ready(namespace, *start, final(view)@),
+            self.pushed(idx, accepted, old(view)@, final(view)@, receipt@),
+            accepted ==> idx < self.slots(),
+            receipt@.checked_out() == if idx < self.slots() { Some(accepted) } else { None },
+            receipt@.installed() == if accepted { Some(idx) } else { None },
+    )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof retains the successful push observation"
+    )]
+    pub fn push<'a>(&'a self, idx: u32) -> bool {
+        proof_decl! { let tracked reserved; }
+        let accepted = {
+            proof_with! { Ghost(namespace), Tracked(&mut *view) => Tracked(reserved) }
+            self.try_return(idx)
+        };
+        proof_decl! { let ghost checked = view@; let ghost bitmap = reserved.1@; }
+        if !accepted {
+            return {
+                proof_decl! { let ghost failed = FreeIndexPush { bitmap, checked, publication: None }; }
+                proof! { failed.project(); }
+                proof_with! { |= Ghost(failed) }
+                false
+            };
+        }
+        let head = padded_get(&self.head);
+        proof_decl! {
+            let tracked held = reserved.0.tracked_unwrap();
+            let ghost input = held;
+            let ghost publication;
+        }
+        proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links), Ghost(start.headed),
+        Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(held) => Ghost(publication) }
+        self.lifo.push(head, idx);
+        proof_decl! { let ghost result = FreeIndexPush { bitmap, checked, publication: Some((input, publication)) }; }
+        proof! { result.project(); }
+        proof_with! { |= Ghost(result) }
+        true
     }
 
     #[inline]

@@ -283,12 +283,23 @@ impl LifoHead {
         ensures self.inline_namespaces() == (self.initial_epoch.namespace(), self.initial_epoch.ref_count().namespace()),
     {}
 
+    pub(in crate::pool) closed spec fn inline_visible(&self, view: ThreadView) -> bool {
+        self.initial_epoch.initial_seen(view)
+    }
+
+    pub(super) proof fn carry_inline(&self, initial: ThreadView, view: ThreadView)
+        requires self.inline_visible(initial), view.contains(initial),
+        ensures self.initial_epoch.initial_seen(view),
+    {
+        self.initial_epoch.forward_initial(initial, view);
+    }
+
     pub(in crate::pool) proof fn project_started_cohort_namespace(
         &self, lifo: &BankedLifo, view: ThreadView, owners: Map<nat, LinkOwner>,
         link_ns: int, head_ns: (int, int, int), epoch_ns: (int, int), full: bool,
     )
         requires self.started(lifo, view, owners, link_ns, head_ns, epoch_ns, full),
-        ensures self.cohort_namespace() == head_ns.0, self.inline_namespaces() == epoch_ns,
+        ensures self.cohort_namespace() == head_ns.0, self.inline_namespaces() == epoch_ns, self.inline_visible(view),
     {}
 
     pub(in crate::pool) closed spec fn started(
