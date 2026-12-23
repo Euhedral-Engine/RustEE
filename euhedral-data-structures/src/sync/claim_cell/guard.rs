@@ -1,12 +1,14 @@
 // verus: proven
 //! Binds the claim token to the Rust guard and consumes it through the native release.
 
-use super::SlotToken;
 use super::flag::{ClaimFlag, FlagRelease};
+#[cfg(verus_keep_ghost)]
+use super::slot_occupancy::SlotSide;
 use super::{
     ClaimCell, ClaimGuard, ClaimPayload, FailedRead, IsThread, RecordedSite, ReleaseOwner,
     ReleaseSite, ReleasedMessage,
 };
+use super::{SlotToken, Visit};
 use core::marker::PhantomData;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicHistory;
@@ -18,6 +20,8 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::modes::tracked_swap;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
@@ -28,8 +32,19 @@ type StandaloneRelease = (Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked
 type FencedRelease = (Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>, Tracked<Option<RecordedSite>>);
 
 impl<T> ClaimCell<T> {
-    pub closed spec fn wf(&self) -> bool {
+    /// The cell's own proof state fits together.
+    pub closed spec fn intact(&self) -> bool {
         self.claimed.wf() && self.claimed.payload() == self.value.id()
+    }
+
+    /// Intact, and anyone may claim it: no occupant owner asks for a visit.
+    pub open(in crate::sync) spec fn wf(&self) -> bool {
+        self.intact() && self.occupant_owner().is_none()
+    }
+
+    pub(in crate::sync) open spec fn lends(&self, visit: Option<SlotToken>) -> bool {
+        &&& visit.is_some() == self.occupant_owner().is_some()
+        &&& visit.is_some() ==> visit.unwrap().holds_visit(self.occupant_owner().unwrap())
     }
 
     pub closed spec fn namespace(&self) -> int {
@@ -42,7 +57,7 @@ impl<T> ClaimCell<T> {
 
     pub(in crate::sync) proof fn proof_state(tracked &self)
         -> (tracked state: (&super::FlagInvariant<T>, &super::Instance))
-        requires self.wf(),
+        requires self.intact(),
         ensures
             state.0.namespace() == self.namespace(),
             state.0.constant().0 == self.location(),
@@ -94,7 +109,7 @@ impl<T> ClaimCell<T> {
         attempt: Event,
     ) -> ((history, current): (AtomicHistory<bool>, (nat, bool)))
         requires
-            self.wf(),
+            self.intact(),
             self.witnesses_failure(*witness, attempt),
         ensures
             history.get_value(witness.element()) == Some(true),
@@ -178,9 +193,10 @@ impl<T> ClaimCell<T> {
         Ghost(identity): Ghost<spec_fn(T) -> Option<nat>>,
     ) -> (cell: Self)
         requires predicate(value), release(value, None),
-            occupancy@.is_some() ==> occupancy@.unwrap().value() == identity(value),
+            occupancy@.is_some() ==> occupancy@.unwrap().holds_slot(occupancy@.unwrap().instance_id())
+                && occupancy@.unwrap().value() == identity(value),
         ensures
-            cell.wf(),
+            cell.intact(),
             cell.namespace() == namespace,
             cell.registry() == registry,
             cell.occupant_owner() == if occupancy@.is_some() { Some(occupancy@.unwrap().instance_id()) } else { None },
@@ -194,6 +210,38 @@ impl<T> ClaimCell<T> {
         Self { claimed, value }
     }
 
+    /// What an attempt to claim this slot returned, from the view before it to the view after it.
+    pub(in crate::sync) open spec fn claim_outcome(
+        &self,
+        (guard, attempt, thread, failed): (Option<ClaimGuard<'_, T>>, Event, IsThread, Option<FailedRead>),
+        before: ThreadView,
+        after: ThreadView,
+    ) -> bool {
+        &&& guard.is_some() ==> {
+            &&& guard.unwrap().cell() == self
+            &&& guard.unwrap().active()
+            &&& self.valid(*guard.unwrap().payload_value())
+            &&& guard.unwrap().custody_matches()
+            &&& guard.unwrap().ready(after)
+            &&& guard.unwrap().claim_view().contains(after)
+            &&& attempt.kind() == (EventKind::Write {
+                location: self.location(), timestamp: guard.unwrap().claim_timestamp(), seq_cst: true,
+            })
+            &&& self.timestamp(before).is_some()
+                ==> self.timestamp(before).unwrap() < guard.unwrap().claim_timestamp()
+        }
+        &&& after.contains(before)
+        &&& guard.is_none() == failed.is_some()
+        &&& failed.is_some() ==> self.witnesses_failure(failed.unwrap(), attempt)
+        &&& guard.is_none() ==> match attempt.kind() {
+            EventKind::FailedCas { location, .. } => location == self.location(),
+            _ => false,
+        }
+        &&& attempt.occurred()
+        &&& attempt.execution() == execution()
+        &&& attempt.thread() == thread@
+    }
+
     #[inline]
     pub(in crate::sync) fn try_claim_event<'a>(
         &'a self,
@@ -202,36 +250,38 @@ impl<T> ClaimCell<T> {
     ) -> ((guard, attempt, thread, failed): ClaimAttempt<'a, T>)
         requires self.wf(),
         ensures
-            guard.is_some() ==> {
-                &&& guard.unwrap().cell() == self
-                &&& guard.unwrap().active()
-                &&& self.valid(*guard.unwrap().payload_value())
-                &&& guard.unwrap().custody_matches()
-                &&& guard.unwrap().ready(final(view)@)
-                &&& guard.unwrap().claim_view().contains(final(view)@)
-                &&& attempt@.kind() == (EventKind::Write {
-                    location: self.location(), timestamp: guard.unwrap().claim_timestamp(), seq_cst: true,
-                })
-                &&& self.timestamp(old(view)@).is_some()
-                    ==> self.timestamp(old(view)@).unwrap() < guard.unwrap().claim_timestamp()
-            },
-            final(view)@.contains(old(view)@),
-            guard.is_none() == failed@.is_some(),
-            failed@.is_some() ==> self.witnesses_failure(failed@.unwrap(), attempt@),
-            guard.is_none() ==> match attempt@.kind() {
-                EventKind::FailedCas { location, .. } => location == self.location(),
-                _ => false,
-            },
-            attempt@.occurred(),
-            attempt@.execution() == execution(),
-            attempt@.thread() == thread@@,
+            self.claim_outcome((guard, attempt@, thread@, failed@), old(view)@, final(view)@),
             final(order).last() == Some(attempt@),
             old(order).last().is_some() && old(order).last().unwrap().thread() == attempt@.thread()
                 ==> sequenced_before(old(order).last().unwrap(), attempt@),
         opens_invariants [self.namespace()]
         no_unwind
     {
-        let (claimed, token, attempt, thread, failed, occupancy) = self.claimed.claim(order, Tracked(view));
+        let tracked mut visit: Visit;
+        proof { visit = Tracked(None); }
+        self.try_claim_visiting(order, Tracked(view), Tracked(&mut visit))
+    }
+
+    /// As [`try_claim_event`](Self::try_claim_event), for a slot that has an occupant owner: a claim
+    /// leaves the caller's visit in the slot until the guard is released.
+    #[inline]
+    pub(in crate::sync) fn try_claim_visiting<'a>(
+        &'a self,
+        order: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(visit): Tracked<&mut Visit>,
+    ) -> ((guard, attempt, thread, failed): ClaimAttempt<'a, T>)
+        requires self.intact(), self.lends(old(visit)@),
+        ensures
+            final(visit)@ == if guard.is_some() { None } else { old(visit)@ },
+            self.claim_outcome((guard, attempt@, thread@, failed@), old(view)@, final(view)@),
+            final(order).last() == Some(attempt@),
+            old(order).last().is_some() && old(order).last().unwrap().thread() == attempt@.thread()
+                ==> sequenced_before(old(order).last().unwrap(), attempt@),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let (claimed, token, attempt, thread, failed, occupancy) = self.claimed.claim(order, Tracked(view), Tracked(visit));
         if claimed {
             (Some(ClaimGuard { cell: self, marker: PhantomData, token, occupancy }), attempt, thread, failed)
         } else {
@@ -246,12 +296,12 @@ impl<T> ClaimGuard<'_, T> {
     }
 
     pub(in crate::sync) closed spec fn active(&self) -> bool {
-        &&& self.cell.wf()
+        &&& self.cell.intact()
         &&& self.token@.is_some()
         &&& self.cell.claimed.owns(self.token@.unwrap().0)
         &&& self.token@.unwrap().1.id() == self.cell.value.id()
         &&& self.occupancy@.is_some() == self.cell.occupant_owner().is_some()
-        &&& self.occupancy@.is_some() ==> Some(self.occupancy@.unwrap().instance_id()) == self.cell.occupant_owner()
+        &&& self.occupancy@.is_some() ==> self.occupancy@.unwrap().holds_slot(self.cell.occupant_owner().unwrap())
     }
 
     pub(in crate::sync) closed spec fn occupancy(&self) -> Option<SlotToken> {
@@ -266,7 +316,7 @@ impl<T> ClaimGuard<'_, T> {
         requires self.active(),
         ensures
             self.occupancy().is_some() == self.cell().occupant_owner().is_some(),
-            self.occupancy().is_some() ==> Some(self.occupancy().unwrap().instance_id()) == self.cell().occupant_owner(),
+            self.occupancy().is_some() ==> self.occupancy().unwrap().holds_slot(self.cell().occupant_owner().unwrap()),
     {}
 
     #[inline]
@@ -277,7 +327,7 @@ impl<T> ClaimGuard<'_, T> {
             final(self).payload_value() == old(self).payload_value(),
             final(self).claim_timestamp() == old(self).claim_timestamp(),
             final(self).claim_view() == old(self).claim_view(),
-            final(self).active() == (Some(final(tracker@).instance_id()) == old(self).cell().occupant_owner()),
+            final(self).active() == final(tracker@).holds_slot(old(self).cell().occupant_owner().unwrap()),
             final(self).occupancy().is_some(),
             *tracker@ == old(self).occupancy().unwrap(),
             *final(tracker@) == final(self).occupancy().unwrap(),
@@ -416,6 +466,7 @@ impl<T> ClaimGuard<'_, T> {
             old(self).cell().valid_site(owner, site@), old(self).custody_matches(),
         ensures
             final(self).token@.is_none(),
+            final(self).cell().lends(final(self).occupancy()),
             final(view)@.contains(old(view)@),
             old(self).cell().witnesses_release(message@, unlock@),
             old(self).claim_timestamp() < message@.element().stamp,
@@ -444,13 +495,8 @@ impl<T> ClaimGuard<'_, T> {
         opens_invariants [old(self).cell().namespace()]
         no_unwind
     {
-        let tracked (held, payload) = self.token.borrow_mut().tracked_take();
-        let tracked occupancy = if self.occupancy@.is_some() {
-            Some(self.occupancy.borrow_mut().tracked_take())
-        } else {
-            None
-        };
-        self.cell.claimed.release(order, Tracked(view), Tracked(held), Tracked(payload), Ghost(owner), (site, Tracked(occupancy)))
+        let tracked custody = self.token.borrow_mut().tracked_take();
+        self.cell.claimed.release(order, Tracked(view), Tracked(custody), Ghost(owner), site, Tracked(&mut self.occupancy))
     }
 
     #[inline]
@@ -459,11 +505,13 @@ impl<T> ClaimGuard<'_, T> {
         order: &mut LocalOrder,
         Tracked(view): Tracked<ViewSeen>,
         Ghost(owner): Ghost<ReleaseOwner>,
+        Tracked(visit): Tracked<&mut Visit>,
     ) -> ((write, message): (Ghost<Event>, Tracked<ReleasedMessage>))
         requires self.active(), self.ready(view@), self.cell().valid(*self.payload_value()),
             self.cell().valid_release(*self.payload_value(), Some(owner)), !owner.is_registration(),
             self.custody_matches(),
         ensures
+            self.cell().lends(final(visit)@),
             self.cell().witnesses_release(message@, write@),
             self.claim_timestamp() < message@.element().stamp,
             message@.element().owner == owner,
@@ -474,6 +522,7 @@ impl<T> ClaimGuard<'_, T> {
     {
         let tracked mut view = view;
         let (write, _, message, _) = self.release_inner_with_view(order, Tracked(&mut view), Ghost(owner), Tracked(None));
+        proof { tracked_swap(visit.borrow_mut(), self.occupancy.borrow_mut()); }
         self.finish_release();
         (write, message)
     }
@@ -507,7 +556,9 @@ impl<T> ClaimGuard<'_, T> {
         no_unwind
     {
         let view = self.use_view();
-        let (unlock, fence, thread, view, message, _) = self.release_seq_cst_with_view(order, view, Ghost(ReleaseOwner::standalone()), Tracked(None));
+        let tracked mut visit: Visit;
+        proof { visit = Tracked(None); }
+        let (unlock, fence, thread, view, message, _) = self.release_seq_cst_with_view(order, view, Ghost(ReleaseOwner::standalone()), Tracked(None), Tracked(&mut visit));
         (unlock, fence, thread, view, message)
     }
 
@@ -518,12 +569,14 @@ impl<T> ClaimGuard<'_, T> {
         Tracked(initial_view): Tracked<ViewSeen>,
         Ghost(owner): Ghost<ReleaseOwner>,
         site: Tracked<Option<ReleaseSite>>,
+        Tracked(visit): Tracked<&mut Visit>,
     )
         -> ((unlock, fence, thread, view, message, recorded): FencedRelease)
         requires self.active(), self.ready(initial_view@), self.cell().valid(*self.payload_value()),
             self.cell().valid_release(*self.payload_value(), Some(owner)),
             self.cell().valid_site(owner, site@), self.custody_matches(),
         ensures
+            self.cell().lends(final(visit)@),
             view@@.contains(initial_view@),
             self.cell().witnesses_release(message@, unlock@),
             message@.element().owner == owner,
@@ -562,6 +615,7 @@ impl<T> ClaimGuard<'_, T> {
             _releasing.get().agrees(_fencing.get());
             self.cell.claimed.timestamp_monotone(released_at, current_view@);
         }
+        proof { tracked_swap(visit.borrow_mut(), self.occupancy.borrow_mut()); }
         self.finish_release();
         (unlock, barrier, _fencing, Tracked(current_view), message, recorded)
     }

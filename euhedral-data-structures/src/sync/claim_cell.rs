@@ -19,11 +19,13 @@ use vstd::prelude::*;
 #[path = "claim_cell/verus/slot_occupancy.rs"]
 pub(super) mod slot_occupancy;
 #[cfg(verus_keep_ghost)]
-pub(super) use slot_occupancy::{SlotRegistry, SlotToken};
+pub(super) use slot_occupancy::{SlotRegistry, SlotToken, Visit};
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 pub(super) type SlotRegistry = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 pub(super) type SlotToken = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+pub(super) type Visit = ();
 
 #[cfg(verus_keep_ghost)]
 #[path = "claim_cell/verus/release_site.rs"]

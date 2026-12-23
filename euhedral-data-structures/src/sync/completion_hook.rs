@@ -42,21 +42,38 @@ mod progress_machine;
 use progress_journal::TraceReceipt as RecordedCall;
 #[cfg(verus_keep_ghost)]
 use progress_machine::{
-    FirstFireReceipt, Instance as ProgressInstance, Pending, Phase, ProgressInvariant,
-    ProgressSeed, RegistrationDecision, RegistrationStart, Submission,
+    Call, CallState, FirstClaim, FirstFireReceipt, FirstGate, Instance as ProgressInstance,
+    Invoked, MaybeRan, Offer, Pending, Phase, Placed, ProgressInvariant, ProgressSeed, Ran,
+    RegistrationDecision, RegistrationStart, Runs, Submission,
 };
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Call = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Pending = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Submission = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Offer<T> = std::marker::PhantomData<T>;
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type MaybeRan<T> = std::marker::PhantomData<T>;
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type RegistrationStart = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type RegistrationDecision = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type FirstFireReceipt = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type FirstGate = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type FirstClaim = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Placed = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Invoked = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Runs = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type RecordedCall = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -80,8 +97,15 @@ type FireInvariant = euhedral_weak_memory::invariant::ObjectiveInvariant<
     (
         euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
         vstd::prelude::nat,
+        vstd::tokens::InstanceId,
     ),
-    euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
+    (
+        euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
+        (
+            Option<progress_machine::FirstGate>,
+            Option<progress_machine::FirstClaim>,
+        ),
+    ),
     fired_history::FirePredicate,
 >;
 #[cfg(loom)]
@@ -105,7 +129,7 @@ impl HookOrder {
 #[cfg(loom)]
 type StoredCallback = Callback;
 #[cfg(all(not(loom), test))]
-type StoredCallback = registration::Entry<Callback>;
+type StoredCallback = progress::Entry<Callback>;
 
 /// What a [`CompletionHook`] runs.
 pub type Callback = Box<dyn FnOnce() + Send>;
@@ -183,10 +207,10 @@ impl CompletionHook {
         callback: StoredCallback,
         order: &mut HookOrder,
         view: Tracked<ViewSeen>,
-        ticket: Tracked<Pending>,
+        (mut call, ticket): (Tracked<Call>, Tracked<Pending>),
         (site, started): (Tracked<ReleaseSite>, Tracked<RegistrationStart>),
     ) -> Result<(), Callback> {
-        let (result, callback, _, ticket, trace, recorded) = registration::finish(
+        let (result, callback, _, ticket, trace, recorded, _, fire_claim) = registration::finish(
             &self.protocol.fired,
             &self.protocol.slot,
             slot,
@@ -197,11 +221,12 @@ impl CompletionHook {
         );
         registration::finish_registration(
             self.protocol.fired.progress(),
+            registration::lend_call(&mut call),
             ticket,
             result,
             callback,
             registration::with_recheck(trace),
-            (recorded, started),
+            (recorded, started, registration::claim_ref(&fire_claim)),
             |callback| callback(),
         )
         .0
@@ -217,15 +242,20 @@ impl CompletionHook {
     ) -> Result<(), Callback> {
         #[cfg(not(loom))]
         {
-            let (ticket, submission, site, started) =
-                registration::start_registration(&self.protocol.fired);
-            let offered = registration::Entry::new(callback, submission);
+            let mut call = self.protocol.fired.progress().open_call();
+            let (ticket, submission, offer, site, started) = registration::start_registration(
+                &self.protocol.fired,
+                registration::lend_call(&mut call),
+                registration::ghost_of(&callback),
+            );
+            let offered = progress::Entry::new(callback, submission, offer);
             self.register_with_view(
                 slot,
                 offered,
                 order,
+                // Assumed: a fresh view token; the native test entry has no caller view to pass on.
                 Tracked::assume_new(),
-                ticket,
+                (call, ticket),
                 (site, started),
             )
         }
@@ -264,6 +294,7 @@ impl CompletionHook {
     fn load_fired(&self, _order: &mut HookOrder) -> bool {
         #[cfg(not(loom))]
         {
+            // Assumed: a fresh view token; this test-only read has no caller view to pass on.
             self.protocol.fired.recheck(_order, Tracked::assume_new()).0
         }
         #[cfg(loom)]
