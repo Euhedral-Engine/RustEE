@@ -8,6 +8,7 @@ euhedral-data-structures/src/cleanup.rs PanicDisposal objective
 euhedral-data-structures/src/cleanup.rs QuietDrop objective
 euhedral-data-structures/src/cleanup/native.rs PanicPayload objective
 euhedral-data-structures/src/cleanup/native.rs VecDropRange objective
+euhedral-data-structures/src/cleanup/receipt.rs Dropped objective
 euhedral-data-structures/src/collections/intrusive_list.rs LinkProjection objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochStartPublication objective
@@ -280,6 +281,7 @@ euhedral-data-structures/src/sync/mailbox/head.rs DropReady objective
 euhedral-data-structures/src/sync/mailbox/head.rs Ticket objective
 euhedral-data-structures/src/sync/mailbox/verus/history.rs Exchange objective
 euhedral-data-structures/src/sync/owned/verus/permission.rs OwnedPermission objective
+euhedral-data-structures/src/sync/take_all/raw.rs FreshLink objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs EpochPublication objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs HeadVersion objective
 euhedral-data-structures/src/sync/take_all/verus/head_state.rs HeadFacts objective
