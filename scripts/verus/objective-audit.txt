@@ -57,6 +57,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberKey ob
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberMode objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberSupport objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RecordSupport objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs CompletedBacking objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RootKey objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochIdentity objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective
