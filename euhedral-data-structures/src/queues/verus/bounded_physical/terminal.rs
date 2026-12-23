@@ -114,6 +114,86 @@ pub(in crate::queues) proof fn prepare_terminal<R: Objective, E: Objective, V>(
     state
 }
 
+/// Prepares the owned contents when the reader still holds its claim on the ticket before its first, given back
+/// to the shared custody with no loan out. The claimed ticket's payload right is held outside the window, so
+/// the caller supplies it, together with the fact that it is the right the cell's publication records.
+pub(in crate::queues) proof fn prepare_terminal_claimed<R: Objective, E: Objective, V>(
+    key: PhysicalKey<R, E, V>, tracked parts: PhysicalParts<R, E, V>,
+    tracked reader: PhysicalReader, seen: ThreadView, tracked right: R,
+) -> (tracked state: TerminalParts<R, E, V>)
+    requires
+        PhysicalInterval::inv(key, parts),
+        Window::from_parts(parts.0).reservation().is_none(),
+        reader.id() == key.reader, reader@.claimed(), !reader@.loaned(),
+        seen.contains(key.initial), seen.contains(reader@.seen),
+        forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
+            ==> seen.contains(parts.1.1.0@[i].1.message),
+        ({
+            let index = key.index(reader@.ticket - 1);
+            (key.records)(index, right, parts.1.0[index].0, parts.1.1.0@[index].1)
+        }),
+    ensures
+        terminal_valid(key, state, seen), state.0 == parts.1.0,
+        state.1 == Window::from_parts(parts.0).rights.insert(
+            reader@.ticket - 1, (right, Ghost(parts.1.1.0@[key.index(reader@.ticket - 1)].1.stamp))),
+        state.2 == parts.1.1.1.1,
+        state.3@.0 == parts.1.1.0@,
+{
+    physical_parts_valid(key, parts);
+    let tracked (words, (cells, (Ghost(publication), ((authority, loan), empty)))) = parts;
+    authority.agree(&reader);
+    let tracked window = Window::unpack(words, key.window);
+    let ghost prior = window;
+    let ghost claimed = reader@.ticket - 1;
+    let ghost claimed_index = key.index(claimed);
+    let ghost vacancy_floor = |i: usize| if prior.retired.contains_key(i as int) {
+        cells[i].1@.1
+    } else {
+        key.initial
+    };
+    let ghost stamp = publication[claimed_index].1.stamp;
+    let tracked mut rights = window.rights;
+    rights.tracked_insert(claimed, (right, Ghost(stamp)));
+    let tracked state = (cells, rights, empty, Ghost((publication, vacancy_floor)));
+    assert forall |i: usize| state.0.contains_key(i) implies {
+        let (point, vacant) = #[trigger] state.0[i];
+        &&& i < key.window.cells.len()
+        &&& point.loc() == key.window.cells[i as int]
+        &&& if publication.contains_key(i) {
+            let (ticket, full) = publication[i];
+            &&& key.index(ticket) == i
+            &&& state.1.contains_key(ticket)
+            &&& state.1[ticket].1@ == full.stamp
+            &&& point.hist().is_max_timestamp(full.stamp)
+            &&& point.hist().get(full.stamp) == Some((full.word, full.message))
+            &&& (key.payload)(full.word)
+            &&& full.word != key.vacancy
+            &&& (key.records)(i, state.1[ticket].0, point, full)
+            &&& seen.contains(full.message)
+        } else {
+            &&& point.hist().is_max_timestamp(vacant@.0)
+            &&& point.hist().get_value(vacant@.0) == Some(key.vacancy)
+            &&& state.2.contains_key(i)
+            &&& (key.vacant)(i, state.2[i], vacancy_floor(i))
+            &&& seen.contains(vacancy_floor(i))
+        }
+    } by {
+        assert(cell_valid(key, i, cells[i], current(publication, i), reader@.seen));
+        if publication.contains_key(i) {
+            assert(agrees_with_window(key, prior, cells, publication, i));
+            if publication[i].0 != claimed {
+                assert(prior.first() <= publication[i].0 < prior.end());
+                assert(prior.rights.contains_key(publication[i].0));
+            } else {
+                assert(i == claimed_index);
+            }
+        } else {
+            assert(empty.contains_key(i));
+        }
+    };
+    state
+}
+
 /// Takes one original word permission together with its only payload or vacancy right.
 pub(in crate::queues) proof fn take_terminal<R, E, V>(
     key: PhysicalKey<R, E, V>, tracked state: TerminalParts<R, E, V>, index: usize, seen: ThreadView,
