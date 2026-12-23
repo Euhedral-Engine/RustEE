@@ -4,12 +4,11 @@
 use super::{Consumer, Core, Multi, Producer, Queue, Role, Single, SlotStorage};
 #[cfg(verus_keep_ghost)]
 use super::{multi_permits_shared_ownership, single_requires_exclusive_ownership};
+use crate::queues::consumer_claim::FlagRefused;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::arc_adoption::Unpublished;
 #[cfg(verus_keep_ghost)]
-use crate::queues::{
-    WriterLease, consumer_claim::FlagRefused, consumer_reader::ReaderLease, role_access::RoleRight,
-};
+use crate::queues::{WriterLease, consumer_reader::ReaderLease, role_access::RoleRight};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -359,10 +358,70 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 }
 
+type FirstProducer<T, P, S> = (Option<Producer<T, P, S>>, Tracked<Option<FlagRefused>>);
+type FirstConsumer<T, C, S> = (Option<Consumer<T, C, S>>, Tracked<Option<FlagRefused>>);
+
+#[verus_verify]
+impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
+    /// `try_issue_producer` for a thread that has seen nothing, with the refusal returned as a
+    /// plain value so that code outside the attribute style can read it.
+    #[inline(always)]
+    #[verus_spec(out =>
+        requires self.producer_checkout_ready(ThreadView::empty()),
+        ensures
+            P::MULTI ==> out.0.is_some(),
+            out.0 matches Some(handle) ==> handle.arc() == self.arc(),
+            out.0.is_none() ==> (out.1@ matches Some(refusal)
+                && refusal.flag() == self.arc().role_fields().producer_flag().id()
+                && refusal.cell() == self.arc().role_fields().producer_flag().loc()),
+    )]
+    pub(in crate::queues) fn first_producer_checkout(&self) -> FirstProducer<T, P, S> {
+        proof_decl! {
+            let tracked mut view = ViewSeen::new();
+            let tracked refused: Option<FlagRefused>;
+        }
+        let taken = {
+            proof_with! { Tracked(&mut view) => Tracked(refused) }
+            self.try_issue_producer()
+        };
+        (taken, verus_exec_expr! { Tracked(refused) })
+    }
+
+    /// `try_issue_consumer` for a thread that has seen nothing, with the refusal returned as a
+    /// plain value so that code outside the attribute style can read it.
+    #[inline(always)]
+    #[verus_spec(out =>
+        requires self.consumer_checkout_ready(ThreadView::empty()),
+        ensures
+            C::MULTI ==> out.0.is_some(),
+            out.0 matches Some(handle) ==> handle.arc() == self.arc(),
+            out.0.is_none() ==> (out.1@ matches Some(refusal)
+                && refusal.flag() == self.arc().role_fields().consumer_flag().id()
+                && refusal.cell() == self.arc().role_fields().consumer_flag().loc()),
+    )]
+    pub(in crate::queues) fn first_consumer_checkout(&self) -> FirstConsumer<T, C, S> {
+        proof_decl! {
+            let tracked mut view = ViewSeen::new();
+            let tracked refused: Option<FlagRefused>;
+        }
+        let taken = {
+            proof_with! { Tracked(&mut view) => Tracked(refused) }
+            self.try_issue_consumer()
+        };
+        (taken, verus_exec_expr! { Tracked(refused) })
+    }
+}
+
 #[verus_verify]
 impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
     /// Creates a producer handle.
     pub fn producer(&self) -> Producer<T, Multi, S> {
+        self.issue_producer()
+    }
+
+    #[inline(always)]
+    #[verus_spec(handle => ensures handle.arc() == self.arc())]
+    pub(in crate::queues) fn issue_producer(&self) -> Producer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
         proof_with! { Tracked(None), Tracked(None) }
         self.producer_handle()
@@ -373,6 +432,12 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
 impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     /// Creates a consumer handle.
     pub fn consumer(&self) -> Consumer<T, Multi, S> {
+        self.issue_consumer()
+    }
+
+    #[inline(always)]
+    #[verus_spec(handle => ensures handle.arc() == self.arc())]
+    pub(in crate::queues) fn issue_consumer(&self) -> Consumer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
         proof_with! { Tracked(None), Tracked(None) }
         self.consumer_handle()

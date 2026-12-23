@@ -6,11 +6,11 @@ use super::super::chunk::sealed::Sealed as SlotSealed;
 use super::super::partition_traversal::PartitionEvent;
 #[cfg(verus_keep_ghost)]
 use super::super::queue::consumer_claims::attempted_claims;
-use super::super::queue::consumer_claims::{ClearObservation, clear_all, singleton};
+use super::super::queue::consumer_claims::{ClearObservation, clear_all};
 #[cfg(verus_keep_ghost)]
 use super::drains::callbacks_ready;
 #[cfg(verus_keep_ghost)]
-use super::layout::DispatchIssuer;
+use super::layout::{DispatchIssuer, queue_parameters};
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::atomics::thread_random;
 use vstd::prelude::*;
@@ -350,88 +350,6 @@ pub(super) fn offer_multi<T, S: SlotStorage<T>>(
     (result, Ghost((selected, supplied, result)))
 }
 
-pub uninterp spec fn producer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
-    producer: Producer<T, P, S>,
-) -> Queue<T, P, C, S>;
-
-pub uninterp spec fn consumer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
-    consumer: Consumer<T, C, S>,
-) -> Queue<T, P, C, S>;
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_producer<T, P: Role, C: Role, S: SlotStorage<T>>(
-    queue: &Queue<T, P, C, S>,
-) -> (producer: Option<Producer<T, P, S>>)
-    ensures
-        producer.is_some() ==> producer_queue(producer.unwrap()) == *queue,
-{
-    queue.try_issue_producer()
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_consumer<T, P: Role, C: Role, S: SlotStorage<T>>(
-    queue: &Queue<T, P, C, S>,
-) -> (consumer: Option<Consumer<T, C, S>>)
-    ensures
-        consumer.is_some() ==> consumer_queue(consumer.unwrap()) == *queue,
-{
-    queue.try_issue_consumer()
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_multi_producer<T, C: Role, S: SlotStorage<T>>(
-    queue: &Queue<T, Multi, C, S>,
-) -> (producer: Producer<T, Multi, S>)
-    ensures producer_queue(producer) == *queue,
-{
-    queue.producer()
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_multi_consumer<T, P: Role, S: SlotStorage<T>>(
-    queue: &Queue<T, P, Multi, S>,
-) -> (consumer: Consumer<T, Multi, S>)
-    ensures consumer_queue(consumer) == *queue,
-{
-    queue.consumer()
-}
-
-pub uninterp spec fn queue_parameters<T, P: Role, C: Role, S: SlotStorage<T>>(
-    queue: Queue<T, P, C, S>,
-) -> (usize, usize);
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
-    chunk_size: usize, max_pooled_chunks: usize, _prior: Ghost<Seq<Queue<T, P, C, S>>>,
-) -> (queue: Queue<T, P, C, S>)
-    ensures
-        queue_parameters(queue) == (chunk_size, max_pooled_chunks),
-        !_prior@.contains(queue),
-{
-    Queue::with_pool(chunk_size, max_pooled_chunks)
-}
-
-type InitialPartition<T, P, C, S> = (Queue<T, P, C, S>, Producer<T, P, S>, Consumer<T, C, S>);
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_queue_with_handles<T, P: Role, C: Role, S: SlotStorage<T>>(
-    chunk_size: usize, max_pooled_chunks: usize, _prior: Ghost<Seq<Queue<T, P, C, S>>>,
-) -> ((queue, producer, consumer): InitialPartition<T, P, C, S>)
-    ensures
-        queue_parameters(queue) == (chunk_size, max_pooled_chunks),
-        !_prior@.contains(queue),
-        producer_queue(producer) == queue,
-        consumer_queue(consumer) == queue,
-{
-    Queue::with_pool_and_handles(chunk_size, max_pooled_chunks)
-}
-
 type QueueSample<R, Q> = (R, Ghost<(Q, R)>);
 
 #[verifier::external_body]
@@ -590,9 +508,7 @@ pub(super) fn clear_multi<T, S: SlotStorage<T>>(
         final(history).events() == old(history).events().push(Dispatch::Clear(*consumer, cleared)),
         observation@ == *consumer,
 {
-    let consumers = singleton(consumer);
-    let tracked permit = ClearPermit { _consumers: consumers@ };
-    let (cleared, _) = clear_all(consumers, Tracked(permit));
+    let (cleared, _observed, _receipt) = consumer.clear_single_evidence();
     proof { history.append(Dispatch::Clear(*consumer, cleared)); }
     (cleared, Ghost(*consumer))
 }

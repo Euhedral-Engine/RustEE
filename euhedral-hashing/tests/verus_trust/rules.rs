@@ -707,7 +707,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             ),
             (
                 "clear_shared",
-                "let (cleared, Ghost(claims)) = consumer.clear_single_observed();
+                "let (cleared, Ghost(claims), Tracked(_receipt)) = consumer.clear_single_evidence();
                 (cleared, Ghost(SharedClear { queue: consumer_id(*consumer), attempts: claims.0,
                     discarded: claims.1, released: claims.2, }))",
             ),

@@ -92,16 +92,21 @@ same slots. The concurrent queue still owns FIFO within
 each partition, each delivery's identity, the callback's observed result and
 state, and role release.
 A single-role queue-wide checkout takes each partition's role in order and
-drops the acquired prefix on the first refusal. The proof does not yet show
-that a refusal came from a taken flag: the checkout wrappers in the concurrent
-dependency return only the handle, and the queue's issue operation that does
-return a refusal receipt requires the flag to be ready and the caller's view
-to cover its startup. The queue constructor proves both for every view, but
-the trusted partition constructor that wraps it states only the queue's
-parameters and that it is new, so the partitioned queue holds neither fact.
-Closing this needs the constructor and the two checkout wrappers to promise
-more, which changes trusted contracts; the handle-to-queue link is itself an
-uninterpreted promise of those wrappers.
+drops the acquired prefix on the first refusal. Each partition is built by the
+proven queue constructors, which promise that its role flags are ready for a
+thread that has seen nothing; the partition table keeps that as an invariant, so
+every checkout calls the queue's checked issue operation. When a partition
+refuses, the checkout returns that operation's refusal, and the queue-wide
+checkout reports the index of the partition and the producer or consumer flag
+it refused. A handle belongs to a queue when it shares the queue's core, which
+is a definition and not a promise of the wrappers. The partitions' stored
+parameters are the ring's slot count (the chunk size rounded up, at least two)
+and the recycler's pool limit; the table's `has_parameters` states exactly
+those. Two partitions never share a queue because the first-chunk custody that
+each constructor returns is exclusive and names the queue's head cell; the
+table holds the earlier partitions' custody while it builds the next.
+Rolling back the acquired prefix on a refusal is still not proven; the
+[partitioned queue tests](../../tests/partitioned_queues.rs) cover it.
 A multi-consumer clear takes its claim through a checked operation that
 returns the refusal of the claim flag, and the claim flag's initial state is
 part of the shared Core's invariant. The single-queue clear returns the drain

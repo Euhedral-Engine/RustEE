@@ -5,7 +5,7 @@
 use super::chunk::{PointerSlot, SlotStorage, TaggedSlot};
 use super::queue::{Consumer, Multi, Producer, Queue, Role, Single};
 pub use drains::PartitionedConsumer;
-pub use layout::PartitionedQueue;
+pub use layout::{PartitionRefusal, PartitionedQueue};
 pub use producers::PartitionedProducer;
 pub use trusted::DispatchHistory;
 pub(super) use trusted::{CallbackHistory, ClearPermit};

@@ -204,7 +204,7 @@ pub(super) fn clear_shared<T>(consumer: &Consumer<T, Multi>)
         !cleared ==> observed@.discarded.len() == 0 && observed@.released.len() == 0,
     opens_invariants any
 {
-    let (cleared, Ghost(claims)) = consumer.clear_single_observed();
+    let (cleared, Ghost(claims), Tracked(_receipt)) = consumer.clear_single_evidence();
     (cleared, Ghost(SharedClear {
         queue: consumer_id(*consumer), attempts: claims.0, discarded: claims.1, released: claims.2,
     }))

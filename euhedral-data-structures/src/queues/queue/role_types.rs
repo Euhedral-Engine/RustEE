@@ -112,6 +112,34 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     front: Tracked<Option<ReceiverFront<S>>>,
 }
 
+/// The queue a producer belongs to: the one sharing its core.
+pub closed spec fn producer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
+    producer: Producer<T, P, S>,
+) -> Queue<T, P, C, S> {
+    Queue { core: producer.core, roles: PhantomData }
+}
+
+/// The queue a consumer belongs to: the one sharing its core.
+pub closed spec fn consumer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
+    consumer: Consumer<T, C, S>,
+) -> Queue<T, P, C, S> {
+    Queue { core: consumer.core, roles: PhantomData }
+}
+
+pub(in crate::queues) proof fn producer_sharing_core<T, P: Role, C: Role, S: SlotStorage<T>>(
+    queue: Queue<T, P, C, S>, producer: Producer<T, P, S>,
+)
+    requires producer.arc() == queue.arc(),
+    ensures producer_queue::<T, P, C, S>(producer) == queue,
+{}
+
+pub(in crate::queues) proof fn consumer_sharing_core<T, P: Role, C: Role, S: SlotStorage<T>>(
+    queue: Queue<T, P, C, S>, consumer: Consumer<T, C, S>,
+)
+    requires consumer.arc() == queue.arc(),
+    ensures consumer_queue::<T, P, C, S>(consumer) == queue,
+{}
+
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 

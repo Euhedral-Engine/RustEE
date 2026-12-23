@@ -176,6 +176,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& owner.binds(self.head_chunk_id(), self.tail_chunk_loc(), first.pointer(), first.slot_values())
     }
 
+    pub(in crate::queues) proof fn first_owner_head(&self, first: FirstChunkBinding<T, S>, owner: InitialChunk<T, S>)
+        requires self.growing_first_chunk_matches(first, owner),
+        ensures owner.head_cell() == self.head_chunk_id(),
+    {
+        owner.bound_head(self.head_chunk_id(), self.tail_chunk_loc(), first.pointer(), first.slot_values());
+    }
+
     pub(in crate::queues) closed spec fn retains_first_chunk(
         &self, pointer: *mut Chunk<T, S>, slots: Seq<S>,
     ) -> bool {
@@ -351,6 +358,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             initial_entry_matches(core, roles.6@, roles.8@),
             roles.7@.entry_location() == roles.8@.0.word().loc(),
             core.starts_recycler(max_pooled_chunks, roles.9@),
+            core.ring_layout().slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
     )]
     pub(in crate::queues) fn new(

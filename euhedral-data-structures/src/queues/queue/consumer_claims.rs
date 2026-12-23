@@ -229,10 +229,10 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
 }
 
 pub(in crate::queues) type ClearObservation<P> = (Seq<ClaimAttempt<P>>, Seq<P>, Seq<P>);
+type ClearResult<T, S> = (bool, Ghost<ClearObservation<Consumer<T, Multi, S>>>);
 type ClearReceived<T, S> = (
     bool, Ghost<ClearObservation<Consumer<T, Multi, S>>>, Tracked<ClearReceipt<T, S>>,
 );
-type ClearResult<T, S> = (bool, Ghost<ClearObservation<Consumer<T, Multi, S>>>);
 
 #[inline]
 pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
@@ -318,7 +318,7 @@ fn clear_with_evidence<T, S: SlotStorage<T>>(
 
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     #[inline]
-    fn clear_single_evidence(&self) -> ((cleared, observed, receipt): ClearReceived<T, S>)
+    pub(crate) fn clear_single_evidence(&self) -> ((cleared, observed, receipt): ClearReceived<T, S>)
         ensures
             observed@.0 == seq![(*self, cleared)],
             cleared ==> observed@.1 == seq![*self] && observed@.2 == seq![*self],
@@ -331,19 +331,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         let tracked receipt = ClearReceipt { drained, refused };
         proof { assert(consumers@ =~= seq![*self]); }
         (cleared, observed, Tracked(receipt))
-    }
-
-    #[inline]
-    pub(crate) fn clear_single_observed(&self)
-        -> ((cleared, observed): ClearResult<T, S>)
-        ensures
-            observed@.0 == seq![(*self, cleared)],
-            cleared ==> observed@.1 == seq![*self] && observed@.2 == seq![*self],
-            !cleared ==> observed@.1.len() == 0 && observed@.2.len() == 0,
-    {
-        let consumers = singleton(self);
-        let tracked permit = ClearPermit::for_consumer(*self);
-        clear_all(consumers, Tracked(permit))
     }
 }
 
