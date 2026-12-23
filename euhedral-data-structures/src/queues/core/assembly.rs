@@ -47,8 +47,12 @@ use vstd::prelude::*;
 pub(in crate::queues) use super::storage::PointsTo as HeadChunkPointsTo;
 #[cfg(verus_keep_ghost)]
 use super::storage::PointsTo;
+use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
+use crate::queues::consumer_claim::{ConsumerRight, FlagRefused};
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::{RoleRight, initialized_for};
 #[cfg(verus_keep_ghost)]
@@ -58,6 +62,8 @@ use crate::queues::verus::chunk_reuse::{capacity_fits, capacity_limit};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::CellId;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
 
 /// Written only occasionally: the pool at chunk boundaries, the role flags when a handle is made, and
 /// the statistics. Kept off the hot lines so that traffic never invalidates them.
@@ -128,7 +134,32 @@ pub(in crate::queues) type FirstChunkSlots<T, S> =
 impl<T, S: SlotStorage<T>> Core<T, S> {
     #[verifier::type_invariant]
     closed spec fn consumer_flag_owns_head(&self) -> bool {
-        self.role_fields().consumer_flag().reader_head() == Some(self.head_counter().loc())
+        &&& self.role_fields().consumer_flag().reader_head() == Some(self.head_counter().loc())
+        &&& !padded_inner(self.mc_lock).reader_role() && !padded_inner(self.mc_lock).writer_role()
+        &&& padded_inner(self.mc_lock).namespace() == claim_namespace()
+        &&& padded_inner(self.mc_lock).ready() && padded_inner(self.mc_lock).initial_reader_view().is_none()
+    }
+
+    /// The identity of the multi-consumer claim flag.
+    pub(in crate::queues) closed spec fn claim_flag(&self) -> Loc { padded_inner(self.mc_lock).id() }
+
+    /// The atomic cell of the multi-consumer claim flag.
+    pub(in crate::queues) closed spec fn claim_cell(&self) -> CellId { padded_inner(self.mc_lock).loc() }
+
+    /// Takes the multi-consumer claim, or returns the refusal of the claim flag's load.
+    #[inline(always)]
+    pub(in crate::queues) fn try_take_claim(&self)
+        -> ((acquired, right, refused): (bool, Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>))
+        ensures
+            acquired == right@.is_some(),
+            acquired ==> belongs_to(right@.unwrap(), self.claim_flag()),
+            !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.claim_flag()
+                && refusal.cell() == self.claim_cell()),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        padded_get(&self.mc_lock).try_take()
     }
 
     spec fn configuration(&self) -> Config { padded_inner(self.config) }
@@ -567,6 +598,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(next_ready): Tracked<ViewSeen>, Ghost(next_stamp): Ghost<nat>
             -> initial: (Tracked<PointsTo<bool>>, Tracked<FirstChunkSlots<T, S>>, Tracked<Unpublished>, Tracked<Option<InitialChunk<T, S>>>)
         requires
+            claim_state.0.ready(), !claim_state.0.reader_role(), !claim_state.0.writer_role(),
+            claim_state.0.initial_reader_view().is_none(), claim_state.0.namespace() == claim_namespace(),
             lease.binds(first),
             roles.consumer_flag().reader_head() == Some(tickets.1.loc()),
             first == lease.pointer(),
@@ -610,9 +643,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         first: *mut Chunk<T, S>,
         tickets: (QueueWord, QueueWord, QueueWord),
         roles: RoleFlags,
-        (claim, allocated): (QueueClaim, AtomicUsize),
+        claim_state: (QueueClaim, AtomicUsize),
     ) -> Self {
         let (tail, head, epoch) = tickets;
+        let (claim, allocated) = claim_state;
         proof_decl! {
             let tracked head_initial;
             let tracked tail_initial;

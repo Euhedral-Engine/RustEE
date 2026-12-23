@@ -183,7 +183,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             live.is_some() ==> result.is_none(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
-                && refusal.flag() == self.arc().role_fields().producer_flag().id()),
+                && refusal.flag() == self.arc().role_fields().producer_flag().id()
+                && refusal.cell() == self.arc().role_fields().producer_flag().loc()),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& self.producer_here(&handle)
@@ -235,7 +236,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             live.is_some() ==> result.is_none(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
-                && refusal.flag() == self.arc().role_fields().consumer_flag().id()),
+                && refusal.flag() == self.arc().role_fields().consumer_flag().id()
+                && refusal.cell() == self.arc().role_fields().consumer_flag().loc()),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& self.consumer_here(&handle)
@@ -291,7 +293,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             P::MULTI ==> result.is_some(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
-                && refusal.flag() == self.arc().role_fields().producer_flag().id()),
+                && refusal.flag() == self.arc().role_fields().producer_flag().id()
+                && refusal.cell() == self.arc().role_fields().producer_flag().loc()),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& if P::MULTI { handle.carried().is_none() } else {
@@ -327,7 +330,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             C::MULTI ==> result.is_some(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
-                && refusal.flag() == self.arc().role_fields().consumer_flag().id()),
+                && refusal.flag() == self.arc().role_fields().consumer_flag().id()
+                && refusal.cell() == self.arc().role_fields().consumer_flag().loc()),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& if C::MULTI { handle.carried().is_none() && handle.carried_reader().is_none() } else {

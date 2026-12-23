@@ -96,10 +96,16 @@ drops the acquired prefix on the first refusal. The proof does not yet show
 that a refusal came from a taken flag: the checkout wrappers in the concurrent
 dependency return only the handle, and the queue's issue operation that does
 return a refusal receipt requires the flag to be ready and the caller's view
-to cover its startup. Nothing proven about a queue built by the dependency
-gives either fact, and the queue-wide operation holds no view. A multi-consumer
-clear takes a claim with a native acquisition that likewise leaves out the
-preconditions of the claim's take and returns no evidence of a refusal.
+to cover its startup. The queue constructor proves both for every view, but
+the trusted partition constructor that wraps it states only the queue's
+parameters and that it is new, so the partitioned queue holds neither fact.
+Closing this needs the constructor and the two checkout wrappers to promise
+more, which changes trusted contracts; the handle-to-queue link is itself an
+uninterpreted promise of those wrappers.
+A multi-consumer clear takes its claim through a checked operation that
+returns the refusal of the claim flag, and the claim flag's initial state is
+part of the shared Core's invariant. The single-queue clear returns the drain
+progress when it cleared and that refusal when it did not.
 Those operations and partial acquisition rollback remain covered by the
 [partitioned queue tests](../../tests/partitioned_queues.rs) pending the concurrent
 queue proofs.

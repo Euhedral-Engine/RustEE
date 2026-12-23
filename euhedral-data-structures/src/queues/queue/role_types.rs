@@ -10,6 +10,9 @@ mod role_drop;
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
 use crate::queues::chunk::ReceiverFront;
+use crate::queues::consumer_claim::{ConsumerRight, FlagRefused};
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
@@ -268,6 +271,21 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     proof fn bind_arc(&self)
         ensures self.arc() == self.core,
     {}
+
+    /// Takes the queue's multi-consumer claim, or returns the refusal of the claim flag.
+    #[inline(always)]
+    pub(in crate::queues) fn try_take_claim(&self)
+        -> ((acquired, right, refused): (bool, Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>))
+        ensures
+            acquired == right@.is_some(),
+            acquired ==> belongs_to(right@.unwrap(), self.arc().claim_flag()),
+            !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.arc().claim_flag()
+                && refusal.cell() == self.arc().claim_cell()),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    {
+        self.core.try_take_claim()
+    }
 
 
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }

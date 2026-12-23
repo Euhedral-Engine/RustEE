@@ -359,7 +359,7 @@ impl RoleFlag {
             acquired_role.1@.1.get(acquired_role.1@.0.load_timestamp)
                 == Some((!acquired, acquired_role.1@.0.load_message_view)),
             acquired ==> acquired_role.4@.is_none(),
-            !acquired ==> (acquired_role.4@ matches Some(refusal) && refusal.flag() == self.id()
+            !acquired ==> (acquired_role.4@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()
                 && refusal.load() == acquired_role.1@.0 && refusal.history() == acquired_role.1@.1),
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]

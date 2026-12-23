@@ -138,11 +138,13 @@ impl<'a> ConsumerLock<'a> {
         self.cell.namespace()
     }
 
+    pub(super) closed spec fn flag_cell(&self) -> CellId { self.cell.loc() }
+
     #[inline(always)]
     pub(super) fn take_right(&mut self) -> (right: Tracked<ConsumerRight>)
         requires old(self).active(),
         ensures
-            belongs_to(right@, old(self).id()),
+            belongs_to(right@, old(self).id()), final(self).flag_cell() == old(self).flag_cell(),
             final(self).id() == old(self).id(),
             final(self).namespace() == old(self).namespace(),
             !final(self).active(),
@@ -158,7 +160,7 @@ impl<'a> ConsumerLock<'a> {
         requires old(self).active(),
         ensures
             !final(self).active(),
-            released@.flag() == old(self).id(),
+            released@.flag() == old(self).id(), released@.cell() == old(self).flag_cell(),
             final(self).id() == old(self).id(),
         opens_invariants [old(self).namespace()]
         no_unwind
@@ -409,7 +411,7 @@ impl QueueClaim {
         no_unwind
     {
         proof { use_type_invariant(self); }
-        let (acquired, right) = self.try_take();
+        let (acquired, right, _) = self.try_take();
         if acquired {
             Some(ConsumerLock { cell: self, right })
         } else {
@@ -418,29 +420,31 @@ impl QueueClaim {
     }
 
     #[inline(always)]
-    pub(super) fn try_take(&self) -> ((acquired, right): (bool, Tracked<Option<ConsumerRight>>))
+    pub(super) fn try_take(&self)
+        -> ((acquired, right, refused): (bool, Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>))
         requires !self.reader_role(), !self.writer_role(), self.ready(), self.initial_reader_view().is_none(),
         ensures
             acquired == right@.is_some(),
             acquired ==> belongs_to(right@.unwrap(), self.id()),
+            !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()),
         opens_invariants [self.namespace()]
         no_unwind
     {
         proof { use_type_invariant(self); }
         let tracked mut view = ViewSeen::new();
-        let (acquired, Tracked(claim), _, Tracked(_reader), Tracked(_writer), _) = self.try_acquire(Tracked(&mut view), Tracked(None), Tracked(None));
+        let (acquired, Tracked(claim), _, Tracked(_reader), Tracked(_writer), Tracked(refused)) = self.try_acquire(Tracked(&mut view), Tracked(None), Tracked(None));
         let tracked right = if acquired {
             Some((claim.tracked_unwrap(), view))
         } else {
             None
         };
-        (acquired, Tracked(right))
+        (acquired, Tracked(right), Tracked(refused))
     }
 
     #[inline(always)]
     pub(super) fn release_right(&self, Tracked(right): Tracked<ConsumerRight>) -> (released: Tracked<FlagReleased>)
         requires belongs_to(right, self.id()), self.ready(),
-        ensures released@.flag() == self.id(), released@.store().timestamp > right.0@.0,
+        ensures released@.flag() == self.id(), released@.cell() == self.loc(), released@.store().timestamp > right.0@.0,
         opens_invariants [self.namespace()]
         no_unwind
     {
@@ -502,7 +506,7 @@ impl QueueClaim {
                 &&& final(view)@.contains(reader.required_view())
             },
             out.0 ==> out.5@.is_none(),
-            !out.0 ==> (out.5@ matches Some(refusal) && refusal.flag() == self.id()
+            !out.0 ==> (out.5@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()
                 && refusal.load() == out.2@.0 && refusal.history() == out.2@.1),
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
