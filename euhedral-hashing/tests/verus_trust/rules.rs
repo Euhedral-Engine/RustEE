@@ -10,6 +10,7 @@
 //!
 //! A trusted file may hold anything.
 
+use super::sha256::sha256;
 use super::tokens::{Token, is_ident_start};
 
 /// The `verifier::` attributes allowed in every proven file.
@@ -461,7 +462,12 @@ fn exact_atomic_callback_loop(body: &[Token], expected: &[Token]) -> bool {
         })
 }
 
-fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+/// Verus contracts can contain braces before the final no_unwind clause.
+fn method_bounds(
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<(usize, usize, usize)> {
     let mut declarations = tokens
         .windows(2)
         .enumerate()
@@ -470,8 +476,27 @@ fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
     if declarations.next().is_some() {
         return None;
     }
-    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
-    let end = close_of(tokens, open);
+    let open = (head + 2..tokens.len()).find(|&at| {
+        tokens[at].text == "{" && before_brace.is_none_or(|before| tokens[at - 1].text == before)
+    })?;
+    Some((head, open, close_of(tokens, open)))
+}
+
+pub(super) fn method_sha(
+    lines: &[&str],
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<String> {
+    let (head, _, end) = method_bounds(tokens, method, before_brace)?;
+    let source = lines
+        .get(tokens[head].line - 1..tokens[end].line)?
+        .join("\n");
+    Some(sha256(source.as_bytes()))
+}
+
+fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+    let (_, open, end) = method_bounds(tokens, method, None)?;
     tokens.get(open + 1..end)
 }
 
@@ -1127,6 +1152,41 @@ fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
     at == start && !attributed && item_body_matches(tokens, start + head.len() - 1, body)
 }
 
+fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+    let start = unique_item_start(tokens, head)?;
+    let mut at = 0;
+    let mut attributed = false;
+    while at < start {
+        let rest = &tokens[at..];
+        let matches = |prefix: &[&str]| {
+            rest.iter()
+                .take(prefix.len())
+                .map(|token| token.text.as_str())
+                .eq(prefix.iter().copied())
+        };
+        if matches(&["#", "!", "["]) {
+            if rest
+                .get(3)
+                .is_some_and(|name| matches!(name.text.as_str(), "cfg" | "cfg_attr"))
+            {
+                return None;
+            }
+            at = close_of(tokens, at + 2) + 1;
+        } else if matches(&["#", "["]) {
+            attributed = true;
+            at = close_of(tokens, at + 1) + 1;
+        } else {
+            attributed = false;
+            at = if matches!(tokens[at].text.as_str(), "(" | "[" | "{") {
+                close_of(tokens, at) + 1
+            } else {
+                at + 1
+            };
+        }
+    }
+    (at == start && !attributed).then_some(start)
+}
+
 fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
     let head = super::tokens::tokens(head);
     let start = unique_item_start(tokens, &head)?;
@@ -1220,8 +1280,42 @@ const DETACHED_POP: &str = "euhedral-data-structures/src/pool/banked_lifo/cohort
 const SIZE_CLASS_SETTLE: &str = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
 const RECORD_PIN: &str = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
 const METADATA_BITMAP: &str = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
+pub(super) const EPOCH_ALLOCATION: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs";
+
+/// Only the native allocation retry may omit a termination bound. Keep the inner scan bounded.
+fn epoch_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(super) fn new_epoch(&self) -> usize {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "new_epoch", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let retry = super::tokens::tokens(
+        "held = reservation; floor = Some(revision); misses = misses.push(progress@); } }",
+    );
+    let resume = unique_item_start(body, &retry)?;
+    (resume + retry.len() == body.len()
+        && owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && unique_item_start(body, &super::tokens::tokens("self.try_allocate_epoch()")).is_some()
+        && unique_item_start(body, &super::tokens::tokens("self.resume_epoch_scan(")).is_some()
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 1
+        && body.iter().filter(|token| token.text == "loop").count() == 1)
+        .then_some((attribute, open + 1..end))
+}
 
 fn allows_pool_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path == EPOCH_ALLOCATION {
+        return epoch_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
     let owner = match path {
         "euhedral-data-structures/src/pool/banked_lifo/banks.rs" => "FastHead",
         METADATA_BITMAP => "FreeIds",
@@ -1294,6 +1388,10 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
         .take(10)
         .map(|token| token.text.as_str())
         .collect();
+    if path == EPOCH_ALLOCATION {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && epoch_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
     let methods: &[&str] = match path {
         "euhedral-data-structures/src/pool/banked_lifo/banks.rs"
             if suffix.starts_with(&[")", ")", "]", "loop", "{"])
