@@ -265,56 +265,55 @@ pub type ReleaseRight = backings::releases;
 pub type SettledBacking = backings::settled;
 
 /// The ledger row whose unit one release gives back.
-pub tracked enum UnitRow {
-    Completed(ReleaseRight),
-    Departing(MemberHandle),
+pub tracked struct UnitRow {
+    pub tracked release: Option<ReleaseRight>,
+    pub tracked departing: Option<MemberHandle>,
 }
 
 impl UnitRow {
+    pub open spec fn well_formed(self) -> bool {
+        &&& self.release.is_some() != self.departing.is_some()
+        &&& self.departing.is_some() ==> self.departing.unwrap().value().departing()
+    }
+
     pub open spec fn registry(self) -> InstanceId {
-        match self {
-            Self::Completed(right) => right.instance_id(),
-            Self::Departing(member) => member.instance_id(),
-        }
+        if self.release.is_some() { self.release.unwrap().instance_id() } else { self.departing.unwrap().instance_id() }
     }
 
     pub open spec fn unit(self) -> Option<ReferenceUnits> {
-        match self {
-            Self::Completed(right) => right.value(),
-            Self::Departing(member) => member.value().unit(),
-        }
-    }
-
-    pub open spec fn well_formed(self) -> bool {
-        self matches Self::Departing(member) ==> member.value().departing()
+        if self.release.is_some() { self.release.unwrap().value() } else { self.departing.unwrap().value().unit() }
     }
 
     pub(in crate::pool::banked_lifo) proof fn completed(tracked right: Option<ReleaseRight>) -> (tracked row: Option<Self>)
         ensures
             row.is_some() == right.is_some(),
-            right.is_some() ==> row == Some(Self::Completed(right.unwrap())),
+            right.is_some() ==> row == Some(Self { release: right, departing: None }),
     {
-        if right.is_some() { Some(Self::Completed(right.tracked_unwrap())) } else { None }
+        if right.is_some() { Some(Self { release: right, departing: None }) } else { None }
     }
 }
 
 /// The row after its unit is accounted for.
-pub tracked enum SettledRow {
-    Completed(SettledBacking),
-    Direct(MemberHandle),
+pub tracked struct SettledRow {
+    pub tracked settled: Option<SettledBacking>,
+    pub tracked direct: Option<MemberHandle>,
 }
 
 impl SettledRow {
     pub open spec fn settles(self, row: UnitRow) -> bool {
-        match (row, self) {
-            (UnitRow::Completed(right), Self::Completed(settled)) => {
-                settled.instance_id() == right.instance_id() && settled.element() == right.key()
-            },
-            (UnitRow::Departing(before), Self::Direct(after)) => {
-                &&& after.instance_id() == before.instance_id() && after.key() == before.key()
-                &&& before.value() matches MemberMode::Departing(_, charge) && after.value() == MemberMode::Direct(charge)
-            },
-            _ => false,
+        &&& row.well_formed()
+        &&& self.settled.is_some() == row.release.is_some()
+        &&& self.direct.is_some() == row.departing.is_some()
+        &&& self.settled.is_some() ==> {
+            let right = row.release.unwrap();
+            let settled = self.settled.unwrap();
+            settled.instance_id() == right.instance_id() && settled.element() == right.key()
+        }
+        &&& self.direct.is_some() ==> {
+            let before = row.departing.unwrap();
+            let after = self.direct.unwrap();
+            &&& after.instance_id() == before.instance_id() && after.key() == before.key()
+            &&& before.value() matches MemberMode::Departing(_, charge) && after.value() == MemberMode::Direct(charge)
         }
     }
 
@@ -322,17 +321,14 @@ impl SettledRow {
         -> (tracked settled: Option<SettledBacking>)
         requires
             row.is_some() == right.is_some(),
-            right.is_some() ==> row.unwrap().settles(UnitRow::Completed(right.unwrap())),
+            right.is_some() ==> row.unwrap().settles(UnitRow { release: right, departing: None }),
         ensures
             settled.is_some() == right.is_some(),
             right.is_some() ==> settled.unwrap().instance_id() == right.unwrap().instance_id()
                 && settled.unwrap().element() == right.unwrap().key(),
     {
         if row.is_some() {
-            match row.tracked_unwrap() {
-                SettledRow::Completed(settled) => Some(settled),
-                SettledRow::Direct(_) => proof_from_false(),
-            }
+            row.tracked_unwrap().settled
         } else { None }
     }
 }
