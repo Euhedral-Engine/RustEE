@@ -62,6 +62,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             out@.0.receipt.instance_id() == self.credit_id(),
             out@.0.receipt.element().0 == rights.next_id(),
             out@.0.receipt.element().2.returned_slot == Some(idx as nat),
+            out@.0.publication.instance_id() == self.credit_id(),
+            out@.0.publication.element().0 == idx,
+            out@.0.publication.element().1.1.contains(old(view)@),
             final(view)@.contains(old(view)@),
         no_unwind
     )]
@@ -85,7 +88,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 => Tracked(returned)
         }
         self.return_next_slot(idx);
-        proof_decl! { ThreadView::contains_trans(view@, after, before); }
+        proof_decl! {
+            ThreadView::contains_trans(view@, after, before);
+            ThreadView::contains_trans(returned.0.publication.element().1.1, after, before);
+        }
         proof_with! { |= Tracked(returned) }
         value
     }
@@ -117,6 +123,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             out@.3.receipt.instance_id() == self.credit_id(),
             out@.3.receipt.element().0 == rights.next_id(),
             out@.3.receipt.element().2.returned_slot == Some(chain.order[0] as nat),
+            out@.3.publication.instance_id() == self.credit_id(),
+            out@.3.publication.element().0 == chain.order[0],
+            out@.3.publication.element().1.1.contains(old(view)@),
         no_unwind
     )]
     pub(super) fn walk_step(&self, next: &mut u32) -> u64 {
@@ -165,6 +174,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let tracked (returned, spent) = both;
             ThreadView::contains_trans(after_succ, after_read, before_read);
             ThreadView::contains_trans(view@, after_succ, before_read);
+            ThreadView::contains_trans(returned.publication.element().1.1, after_succ, before_read);
         }
         proof_with! { |= Tracked((rest, actors, spent, returned)) }
         value

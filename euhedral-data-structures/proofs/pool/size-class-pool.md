@@ -114,7 +114,7 @@ an operation is delayed.
 
 ## Paired custody
 
-The [pair chain model](../src/pool/size_class_pool/proof/verus/custody.rs)
+The [pair chain model](../../src/pool/size_class_pool/proof/verus/custody.rs)
 holds the published value lease and the link permission of one index as a
 single pair, one pair for each index of a stack or detached chain. Both
 parts are held at the chain's view, and the link's successor is the next
@@ -125,7 +125,7 @@ chain no longer holds that index. Detaching moves the whole chain, in
 order, and leaves the stack empty. No step splits a pair or yields it
 twice.
 
-The [pop and drain proofs](../src/pool/size_class_pool/settle.rs) take the
+The [pop and drain proofs](../../src/pool/size_class_pool/settle.rs) take the
 pair and its returning actor from the class stack. A pop reads the value
 recorded in the pair's lease, then returns the slot with the next preissued
 right. One drain step takes the top pair of the detached chain, reads its
@@ -134,9 +134,7 @@ the slot, in that order. The callback runs after the step, so the cursor
 already names the next pair when the callback runs. Each step returns the
 receipt for the slot it popped, and the remaining chain keeps its other pairs.
 Plain pop and drain call these proofs in place of the same operations in the
-same order. The loop that repeats the step is plain code: Verus loop
-invariants in a checked file need the audited loop attribute form, which the
-trust rules allow only for the files they name.
+same order. The loop that repeats the drain step is not yet proven.
 
 The class stack's functions are not yet proven, and a proven function
 cannot call them. The model therefore states what it needs from them:
