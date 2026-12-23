@@ -187,6 +187,37 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
             restored.ticket() == reader@.published,
         opens_invariants [canonical::parking_namespace()]
     {
+        Self::retire_current(core, protocol, credit, reader, receipt, seen)
+    }
+
+    /// The front a parked reader still claims, for a queue that ends with the reader parked: the
+    /// same steps as the resume, with no role. The caller's view contains what the reader saw when it
+    /// parked, which is where the free flag's last write left it. The front names the reader's
+    /// ticket (the cell is ticket `published`), the registry and the claim of that ticket's
+    /// publication, so `agrees_with` ties it to the enqueued item; the readable right is kept in it.
+    pub(in crate::queues::chunk) proof fn retire_current(
+        core: &Core<T, PointerSlot<T>>, tracked protocol: &CompactBoundedState<T>,
+        tracked credit: OpenInvariantCredit, tracked reader: &PhysicalReader,
+        tracked receipt: &mut ParkingReceipt, tracked seen: ViewSeen,
+    ) -> (tracked restored: RestoredCompactFront<T>)
+        requires
+            !core.without_bounded_protocol(), *protocol == core.compact_bounded_protocol(),
+            protocol.matches_core(core),
+            old(receipt).id() == protocol.parking_identity(),
+            old(receipt).matches_reader(*reader, core.role_fields().consumer_flag().id()),
+            !reader@.loaned(),
+            seen@.contains(reader@.seen),
+        ensures
+            final(receipt).id() == old(receipt).id(), final(receipt).mark().is_none(),
+            ({
+                let index = protocol.shared_key().index(reader@.published);
+                &&& index < protocol.slot_values().len()
+                &&& restored.keeps(&protocol.slot_values()[index as int], protocol, *reader)
+            }),
+            restored.visible(seen@), Some(restored.registry()) == protocol.shared_key().registry,
+            restored.ticket() == reader@.published,
+        opens_invariants [canonical::parking_namespace()]
+    {
         let tracked parking = protocol.borrow_parking(core);
         let tracked front = canonical::take(parking, credit, receipt);
         let point = match front.front.history {
