@@ -18,7 +18,7 @@ use super::trusted::ActorPhase;
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, owns_write, top};
 #[cfg(verus_keep_ghost)]
-use super::trusted::gate_model::{Closure, SwitchAttempt, all_settled, push_settled};
+use super::trusted::gate_model::{Closure, SwitchAttempt, all_settled, push_settled, within_call};
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::{LinkOwner, SeenLink, TaggedPop};
 #[cfg(verus_keep_ghost)]
@@ -65,7 +65,8 @@ impl FastHead {
         requires self.wf(),
         ensures
             final(vs)@.contains(old(vs)@),
-            all_settled(receipt@.1@, self.tagged.loc(), self.tagged.history_id()),
+            all_settled(receipt@.1@, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc()),
+            within_call(receipt@.1@, old(vs)@, final(vs)@),
             match out {
                 Ok((word, reader)) => self.ready_for_pop(&reader, word, receipt@.0)
                     && self.tagged.observes(word, receipt@.0, final(vs)@),
@@ -93,7 +94,8 @@ impl FastHead {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant self.wf(), in_range(expected, self.capacity()),
                 initial == old(vs)@, vs@.contains(initial), vs@.contains(selector_view),
-                all_settled(attempts, self.tagged.loc(), self.tagged.history_id()),
+                all_settled(attempts, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc()),
+                within_call(attempts, initial, vs@),
                 self.tagged.observes(expected, selector, selector_view),
         ))]
         'attempt: loop {
@@ -111,8 +113,8 @@ impl FastHead {
                 proof_with! { Tracked(&mut *vs) => Tracked(switch) }
                 self.change_bank(expected);
                 proof! {
-                    let attempt = SwitchAttempt { from, invoked: called, returned: vs@, switch };
-                    push_settled(attempts, attempt, self.tagged.loc(), self.tagged.history_id());
+                    let attempt = SwitchAttempt { from, direct: false, invoked: called, returned: vs@, switch };
+                    push_settled(attempts, attempt, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc(), initial, vs@);
                     attempts = attempts.push(attempt);
                 }
                 proof_decl! { let tracked observed; }
@@ -135,7 +137,8 @@ impl FastHead {
                     self.wf(),
                     initial == old(vs)@,
                     vs@.contains(initial),
-                    all_settled(attempts, self.tagged.loc(), self.tagged.history_id()),
+                    all_settled(attempts, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc()),
+                    within_call(attempts, initial, vs@),
                     in_range(expected, self.capacity()),
                     current_tag == tag(expected) && current_tag < FROZEN,
                     bank == current_tag & 1,
@@ -159,8 +162,8 @@ impl FastHead {
                     proof_with! { Tracked(&mut *vs) => Tracked(switch) }
                     self.use_fallback(expected);
                     proof! {
-                        let attempt = SwitchAttempt { from, invoked: called, returned: vs@, switch };
-                        push_settled(attempts, attempt, self.tagged.loc(), self.tagged.history_id());
+                        let attempt = SwitchAttempt { from, direct: true, invoked: called, returned: vs@, switch };
+                        push_settled(attempts, attempt, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc(), initial, vs@);
                         attempts = attempts.push(attempt);
                     }
                     proof_decl! { let tracked observed; }
@@ -437,7 +440,8 @@ impl FastHead {
         requires self.wf(),
         ensures
             final(vs)@.contains(old(vs)@),
-            all_settled(receipt@.1@, self.tagged.loc(), self.tagged.history_id()),
+            all_settled(receipt@.1@, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc()),
+            within_call(receipt@.1@, old(vs)@, final(vs)@),
             match out {
                 Ok(word) => tag(word) < FROZEN && in_range(word, self.capacity()),
                 Err(word) => tag(word) == COHORT && in_range(word, self.capacity()),
@@ -465,7 +469,8 @@ impl FastHead {
                 self.wf(),
                 initial == old(vs)@,
                 vs@.contains(initial),
-                all_settled(attempts, self.tagged.loc(), self.tagged.history_id()),
+                all_settled(attempts, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc()),
+                within_call(attempts, initial, vs@),
                 in_range(word, self.capacity()), self.tagged.observes(word, selector, vs@),
         ))]
         loop {
@@ -487,8 +492,8 @@ impl FastHead {
             proof_with! { Tracked(&mut *vs) => Tracked(switch) }
             self.change_bank(word);
             proof! {
-                let attempt = SwitchAttempt { from, invoked: called, returned: vs@, switch };
-                push_settled(attempts, attempt, self.tagged.loc(), self.tagged.history_id());
+                let attempt = SwitchAttempt { from, direct: false, invoked: called, returned: vs@, switch };
+                push_settled(attempts, attempt, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc(), initial, vs@);
                 attempts = attempts.push(attempt);
             }
             proof_decl! { let tracked sample; }

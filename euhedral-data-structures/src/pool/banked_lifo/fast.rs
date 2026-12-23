@@ -215,30 +215,8 @@ impl FastHead {
             switch@.replaced(self.tagged.loc(), self.tagged.history_id(), frozen, old(vs)@, final(vs)@),
             switch@.ordered(),
             switch@.published_generation(),
-            switch@.won.is_some() ==> {
-                let word = switch@.won.unwrap().published.element().1.word;
-                &&& word as u32 == frozen as u32
-                &&& (tag(word) == COHORT || tag(word) < 2)
-                &&& tag(word) < 2 ==> switch@.at_gate(self.banks[tag(word) as int].loc(), old(vs)@, final(vs)@)
-            },
-            switch@.earlier_refusal.is_some() ==> {
-                &&& switch@.earlier_refusal.unwrap().during(self.banks[0].loc(), old(vs)@, final(vs)@)
-                &&& switch@.earlier_refusal.unwrap().word != CLOSED
-            },
-            switch@.fell_back() ==> {
-                &&& switch@.earlier_refusal.is_some()
-                &&& switch@.refused.is_some()
-                &&& switch@.refused.unwrap().during(self.banks[1].loc(), old(vs)@, final(vs)@)
-                &&& switch@.refused.unwrap().word != CLOSED
-            },
-            !switch@.fell_back() ==> {
-                &&& switch@.reopening.is_some()
-                &&& if switch@.earlier_refusal.is_some() {
-                    switch@.at_gate(self.banks[1].loc(), old(vs)@, final(vs)@)
-                } else {
-                    switch@.at_gate(self.banks[0].loc(), old(vs)@, final(vs)@)
-                }
-            },
+            switch@.won.is_some() ==> switch@.won.unwrap().published.element().1.word as u32 == frozen as u32,
+            switch@.banked(self.banks[0].loc(), self.banks[1].loc(), old(vs)@, final(vs)@),
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
     )]

@@ -513,6 +513,7 @@ impl BankSwitch {
     pub(in crate::pool::banked_lifo) open spec fn ordered(self) -> bool {
         self.closed.is_some() ==> self.reopening.is_some()
             && self.closed.unwrap().entered.contains(self.reopening.unwrap().exited)
+            && self.closed.unwrap().generation == self.reopening.unwrap().generation
     }
 
     /// A head word published for a reopened bank carries the generation that was reopened.
@@ -525,6 +526,36 @@ impl BankSwitch {
     pub(in crate::pool::banked_lifo) open spec fn fell_back(self) -> bool {
         ||| self.won.is_some() && tag(self.won.unwrap().published.element().1.word) == COHORT
         ||| self.lost.is_some() && self.closed.is_none()
+    }
+
+    /// What `change_bank` says about the banks `bank0` and `bank1`: the tag that won, the refusals that
+    /// preceded the fallback, and the reopening of the bank it claimed.
+    pub(in crate::pool::banked_lifo) open spec fn banked(
+        self, bank0: CellId, bank1: CellId, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& self.won.is_some() ==> {
+            let word = self.won.unwrap().published.element().1.word;
+            &&& tag(word) == COHORT || tag(word) < 2
+            &&& tag(word) < 2 ==> self.at_gate(if tag(word) == 0 { bank0 } else { bank1 }, invoked, returned)
+        }
+        &&& self.earlier_refusal.is_some() ==> {
+            &&& self.earlier_refusal.unwrap().during(bank0, invoked, returned)
+            &&& self.earlier_refusal.unwrap().word != CLOSED
+        }
+        &&& self.fell_back() ==> {
+            &&& self.earlier_refusal.is_some()
+            &&& self.refused.is_some()
+            &&& self.refused.unwrap().during(bank1, invoked, returned)
+            &&& self.refused.unwrap().word != CLOSED
+        }
+        &&& !self.fell_back() ==> {
+            &&& self.reopening.is_some()
+            &&& if self.earlier_refusal.is_some() {
+                self.at_gate(bank1, invoked, returned)
+            } else {
+                self.at_gate(bank0, invoked, returned)
+            }
+        }
     }
 
     /// The same statement about a longer interval that contains the one it was made about.
@@ -566,38 +597,76 @@ impl BankSwitch {
     }
 }
 
-/// One call of `change_bank` or `use_fallback` on the head word `from`, with the views around it.
+/// One call of `change_bank` (or, when `direct`, of `use_fallback`) on the head word `from`, with the views
+/// around it.
 pub(in crate::pool::banked_lifo) ghost struct SwitchAttempt {
     pub from: u64,
+    pub direct: bool,
     pub invoked: ThreadView,
     pub returned: ThreadView,
     pub switch: BankSwitch,
 }
 
 impl SwitchAttempt {
-    /// The attempt replaced the head word `from` or found another word there, in order.
-    pub(in crate::pool::banked_lifo) open spec fn settled(self, head: CellId, history: InstanceId) -> bool {
+    /// The attempt replaced the head word `from` or found another word there, in order, and carries the
+    /// facts its function states.
+    pub(in crate::pool::banked_lifo) open spec fn settled(
+        self, head: CellId, history: InstanceId, bank0: CellId, bank1: CellId,
+    ) -> bool {
         &&& self.switch.replaced(head, history, self.from, self.invoked, self.returned)
         &&& self.switch.ordered()
         &&& self.switch.published_generation()
+        &&& if self.direct {
+            &&& self.switch.reopening.is_none() && self.switch.earlier_refusal.is_none()
+            &&& self.switch.closed.is_none() && self.switch.refused.is_none()
+            &&& self.switch.won.is_some() ==> tag(self.switch.won.unwrap().published.element().1.word) == COHORT
+        } else {
+            self.switch.banked(bank0, bank1, self.invoked, self.returned)
+        }
     }
 }
 
 /// Every attempt in the sequence is settled on the head.
 pub(in crate::pool::banked_lifo) open spec fn all_settled(
-    attempts: Seq<SwitchAttempt>, head: CellId, history: InstanceId,
+    attempts: Seq<SwitchAttempt>, head: CellId, history: InstanceId, bank0: CellId, bank1: CellId,
 ) -> bool {
-    forall|i: int| 0 <= i < attempts.len() ==> #[trigger] attempts[i].settled(head, history)
+    forall|i: int| 0 <= i < attempts.len() ==> #[trigger] attempts[i].settled(head, history, bank0, bank1)
+}
+
+/// Every attempt in the sequence began after `entry` and ended by `exit`.
+pub(in crate::pool::banked_lifo) open spec fn within_call(
+    attempts: Seq<SwitchAttempt>, entry: ThreadView, exit: ThreadView,
+) -> bool {
+    forall|i: int| 0 <= i < attempts.len() ==> {
+        &&& (#[trigger] attempts[i]).invoked.contains(entry)
+        &&& exit.contains(attempts[i].returned)
+    }
 }
 
 pub(in crate::pool::banked_lifo) proof fn push_settled(
     attempts: Seq<SwitchAttempt>, attempt: SwitchAttempt, head: CellId, history: InstanceId,
+    bank0: CellId, bank1: CellId, entry: ThreadView, exit: ThreadView,
 )
-    requires all_settled(attempts, head, history), attempt.settled(head, history),
-    ensures all_settled(attempts.push(attempt), head, history),
+    requires
+        all_settled(attempts, head, history, bank0, bank1), attempt.settled(head, history, bank0, bank1),
+        within_call(attempts, entry, exit),
+        attempt.invoked.contains(entry), exit.contains(attempt.returned),
+    ensures
+        all_settled(attempts.push(attempt), head, history, bank0, bank1),
+        within_call(attempts.push(attempt), entry, exit),
 {
     let pushed = attempts.push(attempt);
-    assert forall|i: int| 0 <= i < pushed.len() implies #[trigger] pushed[i].settled(head, history) by {
+    assert forall|i: int| 0 <= i < pushed.len() implies #[trigger] pushed[i].settled(head, history, bank0, bank1) by {
+        if i < attempts.len() {
+            assert(pushed[i] == attempts[i]);
+        } else {
+            assert(pushed[i] == attempt);
+        }
+    }
+    assert forall|i: int| 0 <= i < pushed.len() implies {
+        &&& (#[trigger] pushed[i]).invoked.contains(entry)
+        &&& exit.contains(pushed[i].returned)
+    } by {
         if i < attempts.len() {
             assert(pushed[i] == attempts[i]);
         } else {
