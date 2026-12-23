@@ -391,6 +391,7 @@ impl FiredFlag {
             !already ==> claim@.value() == ticket@.element().0,
             self.ledger().owns(ticket@),
             ticket@.callbacks().is_empty(),
+            ticket@.ran().is_empty(),
             recorded@.instance_id() == self.ledger().registry(),
             recorded@.element() == (ticket@.element().0, None),
             ticket@.element().1 == if already { Phase::Publishing } else { Phase::Claiming },
@@ -398,7 +399,8 @@ impl FiredFlag {
             publication@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
             already ==> guard.is_none() && attempted@.is_none() && failed@.is_none(),
             already ==> match publication@.kind() {
-                EventKind::Write { timestamp, .. } => self.initial() + 1 < timestamp,
+                EventKind::Write { location, timestamp, seq_cst } =>
+                    location == self.loc() && seq_cst && self.initial() + 1 < timestamp,
                 _ => false,
             },
             !already ==> {
@@ -478,6 +480,7 @@ impl FiredFlag {
             self.ledger().owns(pending@),
             pending@.element().0 == ticket@.element().0,
             pending@.callbacks() == ticket@.callbacks(),
+            pending@.ran() == ticket@.ran(),
             pending@.element().1 == if fired { Phase::Retrying } else { Phase::Rechecking },
             slot.witnesses_release(message@, unlock@),
             message@.element().owner == ReleaseOwner::registration(ticket@.element().0),

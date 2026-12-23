@@ -7,7 +7,7 @@ use super::{
     fired::FiredFlag,
     progress::{
         FirstClaim, FirstFireReceipt, Invoked, Pending, Placed, Progress, RegistrationDecision,
-        RegistrationStart, Submission,
+        RegistrationStart, Runs, Submission,
     },
     slot,
 };
@@ -44,10 +44,17 @@ type PreparedFire<T> = (
 type Installed<T> = (Result<(), Entry<T>>, Tracked<Pending>, Tracked<Option<Placed>>);
 type Invocation<T> = Ghost<Option<(T, nat)>>;
 type FireResult<T> = (
-    bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<Option<Invoked>>, Tracked<Option<Already>>,
+    bool, Invocation<T>, Tracked<Option<FirstFireReceipt>>, Tracked<Option<Invoked>>, Tracked<Option<Already>>, Tracked<Runs>,
 );
-type Registered<T> = (Result<(), T>, Invocation<T>, Tracked<RegistrationDecision>, Tracked<Option<Invoked>>);
-type Registering<T> = (Result<(), T>, Tracked<RegistrationDecision>, Tracked<Evidence>, Invocation<T>, Tracked<Option<Invoked>>);
+type Registered<T> = (Result<(), T>, Invocation<T>, Tracked<RegistrationDecision>, Tracked<Option<Invoked>>, Tracked<Runs>);
+type CheckedRuns = (Option<Invoked>, Option<Invoked>, Option<Invoked>);
+type CheckedDelivery<T> = (
+    Result<(), T>, bool, bool, Ghost<Delivery>, Tracked<RegistrationDecision>, Tracked<CheckedRuns>,
+    Tracked<Option<FirstFireReceipt>>,
+);
+type Registering<T> = (
+    Result<(), T>, Tracked<RegistrationDecision>, Tracked<Evidence>, Invocation<T>, Tracked<Option<Invoked>>, Tracked<Runs>,
+);
 
 #[allow(dead_code, reason = "the trace is erased in native builds")]
 pub tracked struct DrainRelease {
@@ -69,7 +76,11 @@ impl FireTrace {
         &&& self.publication.occurred()
         &&& self.publication.execution() == execution()
         &&& match self.publication.kind() {
-            EventKind::Write { timestamp, .. } => key.initial + 1 < timestamp,
+            EventKind::Write { location, timestamp, seq_cst } => {
+                &&& location == key.publication.loc()
+                &&& seq_cst
+                &&& key.initial + 1 < timestamp
+            },
             _ => false,
         }
     }
@@ -257,7 +268,7 @@ impl<T> Hook<T> {
 
     #[inline]
     pub(super) fn register<C: FnOnce(T)>(&self, offered: T, runner: C)
-        -> ((result, decision, evidence, called, invoked): Registering<T>)
+        -> ((result, decision, evidence, called, invoked, runs): Registering<T>)
         requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
             result.is_err() ==> result.unwrap_err() == offered,
@@ -278,6 +289,9 @@ impl<T> Hook<T> {
                 &&& invoked@.unwrap().element() == called@.unwrap().1
                 &&& evidence@.fired(self.fired.ledger().id())
             },
+            runs@.instance_id() == self.fired.ledger().id(),
+            runs@.key() == decision@.element().0,
+            runs@.value() == if called@.is_some() { Set::empty().insert(called@.unwrap().1) } else { Set::empty() },
         opens_invariants any
     {
         let mut order = LocalOrder::begin();
@@ -290,7 +304,7 @@ impl<T> Hook<T> {
             assert(self.slot.valid(None));
         }
         let tracked evidence;
-        let (result, called, completed, invoked) = match decision {
+        let (result, called, completed, invoked, runs) = match decision {
             Registration::Run => {
                 proof { evidence = begun; }
                 finish_registration(
@@ -318,11 +332,11 @@ impl<T> Hook<T> {
                 )
             }
         };
-        (result, completed, Tracked(evidence), called, invoked)
+        (result, completed, Tracked(evidence), called, invoked, runs)
     }
 
     #[inline]
-    pub(super) fn fire<C: FnOnce(T)>(&self, runner: C) -> ((first, called, receipt, invoked, already): FireResult<T>)
+    pub(super) fn fire<C: FnOnce(T)>(&self, runner: C) -> ((first, called, receipt, invoked, already, runs): FireResult<T>)
         requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
             called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
@@ -336,6 +350,9 @@ impl<T> Hook<T> {
                 &&& invoked@.unwrap().instance_id() == self.fired.ledger().id()
                 &&& invoked@.unwrap().element() == called@.unwrap().1
             },
+            runs@.instance_id() == self.fired.ledger().id(),
+            runs@.value() == if called@.is_some() { Set::empty().insert(called@.unwrap().1) } else { Set::empty() },
+            receipt@.is_some() ==> receipt@.unwrap().element() == runs@.key(),
         opens_invariants any
     {
         let mut order = LocalOrder::begin();
@@ -377,7 +394,7 @@ pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T), G: FnOnce(T)>(
     second_runner: G,
     Tracked(slot_credit): Tracked<OpenInvariantCredit>,
     Tracked(ledger_credit): Tracked<OpenInvariantCredit>,
-) -> ((result, first, again, delivery): (Result<(), T>, bool, bool, Ghost<Delivery>))
+) -> ((result, first, again, delivery, decision, runs, receipt): CheckedDelivery<T>)
     requires
         hook.wf(),
         forall|callback: T| #[trigger] call_requires(register_runner, (callback,)),
@@ -385,6 +402,25 @@ pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T), G: FnOnce(T)>(
         forall|callback: T| #[trigger] call_requires(second_runner, (callback,)),
     ensures
         result.is_err() ==> result.unwrap_err() == offered,
+        decision@.instance_id() == hook.fired.ledger().id(),
+        decision@.element() == (delivery@.id, result.is_ok()),
+        runs@.0.is_some() == delivery@.ran.0.is_some(),
+        runs@.1.is_some() == delivery@.ran.1.is_some(),
+        runs@.2.is_some() == delivery@.ran.2.is_some(),
+        runs@.0.is_some() ==> {
+            &&& runs@.0.unwrap().instance_id() == hook.fired.ledger().id()
+            &&& Some(runs@.0.unwrap().element()) == delivery@.ran.0
+        },
+        runs@.1.is_some() ==> {
+            &&& runs@.1.unwrap().instance_id() == hook.fired.ledger().id()
+            &&& Some(runs@.1.unwrap().element()) == delivery@.ran.1
+        },
+        runs@.2.is_some() ==> {
+            &&& runs@.2.unwrap().instance_id() == hook.fired.ledger().id()
+            &&& Some(runs@.2.unwrap().element()) == delivery@.ran.2
+        },
+        receipt@.is_some() == first,
+        receipt@.is_some() ==> receipt@.unwrap().instance_id() == hook.fired.ledger().id(),
         !(first && again),
         delivery@.runs_of(delivery@.id) <= 1,
         result.is_err() ==> delivery@.runs_of(delivery@.id) == 0,
@@ -394,9 +430,9 @@ pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T), G: FnOnce(T)>(
         first && delivery@.no_pending && delivery@.free_slot ==> delivery@.outcome == Some(result.is_ok()),
     opens_invariants any
 {
-    let (result, Tracked(decision), Tracked(seen), _ran_register, Tracked(run_register)) = hook.register(offered, register_runner);
-    let (first, _ran_first, Tracked(mut receipt), Tracked(run_first), _) = hook.fire(fire_runner);
-    let (again, _ran_again, Tracked(second_receipt), Tracked(run_again), _) = hook.fire(second_runner);
+    let (result, Tracked(decision), Tracked(seen), _ran_register, Tracked(run_register), _) = hook.register(offered, register_runner);
+    let (first, _ran_first, Tracked(mut receipt), Tracked(run_first), _, _) = hook.fire(fire_runner);
+    let (again, _ran_again, Tracked(second_receipt), Tracked(run_again), _, _) = hook.fire(second_runner);
     let ghost id = decision.element().0;
     proof {
         hook.fired.protocol_key_agrees();
@@ -425,10 +461,11 @@ pub(super) fn check_delivery<T, C: FnOnce(T), F: FnOnce(T), G: FnOnce(T)>(
         &hook.fired, &hook.slot, slot_credit, ledger_credit, Some(&decision), receipt_ref,
     );
     let ghost observed = if cut.outcomes.dom().contains(id) { Some(cut.outcomes[id]) } else { None };
+    let tracked runs = (run_register, run_first, run_again);
     (result, first, again, Ghost(Delivery {
         id, no_pending: cut.active.is_empty(), free_slot: cut.payload.is_some(),
         fired_at_register: seen.fired(hook.fired.ledger().id()), outcome: observed, ran,
-    }))
+    }), Tracked(decision), Tracked(runs), Tracked(receipt))
 }
 
 proof fn refused_run_absent(tracked progress: &Progress, tracked decision: &RegistrationDecision, tracked run: &Option<Invoked>)
@@ -481,6 +518,7 @@ pub(super) fn begin<'a, T>(
         fired.ledger().owns_submission(submission@),
         submission@.element() == ticket@.element().0,
         ticket@.callbacks() == Set::empty().insert(submission@.element()),
+        ticket@.ran().is_empty(),
         site@.wf(),
         site@.instance.id() == fired.ledger().registry(),
         site@.site.element() == ticket@.element().0,
@@ -553,6 +591,7 @@ pub(super) fn install<T>(
             Ok(()) => {
                 &&& old(guard).payload_value().is_none() && *final(guard).payload_value() == Some(offered)
                 &&& pending@.callbacks() == ticket@.callbacks().remove(offered.permit().element())
+                &&& pending@.ran() == ticket@.ran()
                 &&& occupant@.is_some()
                 &&& occupant@.unwrap().instance_id() == progress.id()
                 &&& occupant@.unwrap().element() == offered.permit().element()
@@ -560,6 +599,7 @@ pub(super) fn install<T>(
             Err(refused) => {
                 &&& refused == offered && *old(guard).payload_value() == *final(guard).payload_value()
                 &&& pending@.callbacks() == ticket@.callbacks()
+                &&& pending@.ran() == ticket@.ran()
                 &&& old(guard).payload_value().is_some()
                 &&& occupant@.is_some()
                 &&& occupant@.unwrap().instance_id() == progress.id()
@@ -616,6 +656,7 @@ pub(super) fn take_and_release<T>(
         taken == *guard.payload_value(),
         progress.owns(pending@), pending@.element() == ticket@.element(),
         pending@.callbacks() =~= ticket@.callbacks().union(callback_set(taken)),
+        pending@.ran() == ticket@.ran(),
         taken.is_some() ==> !ticket@.callbacks().contains(taken.unwrap().permit().element()),
         guard.cell().valid(taken),
         guard.cell().witnesses_release(message@, write@),
@@ -665,6 +706,7 @@ pub(super) fn take_after_fire<T>(
         taken == *guard.payload_value(),
         progress.owns(pending@), pending@.element() == ticket@.element(),
         pending@.callbacks() =~= ticket@.callbacks().union(callback_set(taken)),
+        pending@.ran() == ticket@.ran(),
         taken.is_some() ==> !ticket@.callbacks().contains(taken.unwrap().permit().element()),
         guard.cell().valid(taken),
         guard.cell().witnesses_release(message@, write@),
@@ -699,6 +741,7 @@ pub(super) fn prepare_fire<T>(
         !first ==> callback.is_none(),
         slot.valid(callback),
         pending@.callbacks() =~= callback_set(callback),
+        pending@.ran().is_empty(),
         first == trace@.first,
         recorded@.instance_id() == fired.ledger().registry(),
         recorded@.element() == (pending@.element().0, None),
@@ -752,6 +795,7 @@ pub(super) fn start_registration(fired: &FiredFlag)
         fired.ledger().owns_submission(submission@),
         submission@.element() == ticket@.element().0,
         ticket@.callbacks() == Set::empty().insert(submission@.element()),
+        ticket@.ran().is_empty(),
         site@.wf(),
         site@.instance.id() == fired.ledger().registry(),
         site@.site.element() == ticket@.element().0,
@@ -803,6 +847,7 @@ pub(super) fn finish<'a, T>(
         slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
         forall|item: Option<Entry<T>>| #[trigger] slot.payload_identity(item) == callback_id(item),
         ticket@.callbacks() == Set::empty().insert(offered.permit().element()),
+        ticket@.ran().is_empty(),
         guard.cell() == slot,
         guard.ready(view@),
         slot.valid(*guard.payload_value()),
@@ -822,6 +867,7 @@ pub(super) fn finish<'a, T>(
         } else {
             Set::empty()
         }),
+        pending@.ran().is_empty(),
         callback.is_some() && result.is_err() ==> callback.unwrap().permit().element() != offered.permit().element(),
         trace@.valid(fired.ledger().key()),
         trace@.unlocked.element().owner.operation == ticket@.element().0,
@@ -905,6 +951,7 @@ pub(super) fn deliver<R, T, C: FnOnce(T)>(
         progress.owns(completed@),
         completed@.element() == (ticket@.element().0, Phase::Returning),
         completed@.callbacks() =~= ticket@.callbacks().difference(callback_set(pending)),
+        completed@.ran() == ticket@.ran().union(callback_set(pending)),
         called@ == identity(pending),
         called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
         receipt@.is_some() == pending.is_some(),
@@ -980,7 +1027,7 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
     Tracked(recheck): Tracked<Option<RecheckTrace>>,
     release: (Tracked<RecordedSite>, Tracked<RegistrationStart>, Tracked<&Option<FirstClaim>>),
     runner: C,
-) -> ((returned, called, decision, invoked): Registered<T>)
+) -> ((returned, called, decision, invoked, runs): Registered<T>)
     requires
         progress.wf(),
         progress.owns(ticket@),
@@ -989,6 +1036,7 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
         ticket@.callbacks() =~= callback_set(pending).union(if result.is_err() {
             Set::empty().insert(result.unwrap_err().permit().element())
         } else { Set::empty() }),
+        ticket@.ran().is_empty(),
         pending.is_some() && result.is_err() ==> pending.unwrap().permit().element() != result.unwrap_err().permit().element(),
         release.0@.instance_id() == progress.registry(),
         release.0@.element() == (ticket@.element().0, if recheck.is_some() {
@@ -1023,6 +1071,9 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
             &&& invoked@.unwrap().instance_id() == progress.id()
             &&& invoked@.unwrap().element() == called@.unwrap().1
         },
+        runs@.instance_id() == progress.id(),
+        runs@.key() == ticket@.element().0,
+        runs@.value() == if called@.is_some() { Set::empty().insert(called@.unwrap().1) } else { Set::empty() },
     opens_invariants any
 {
     let Tracked(site) = release.0;
@@ -1043,9 +1094,9 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
         }
     };
     let tracked receipt = RecordedCall { id: ticket@.element().0, fire: None, site, recheck };
-    let (Tracked(decision), _) = progress.finish(ticket, Tracked(receipt), Tracked(Some((started, refused))), Tracked(None));
+    let (Tracked(decision), _, runs) = progress.finish(ticket, Tracked(receipt), Tracked(Some((started, refused))), Tracked(None));
     let tracked decision = decision.tracked_unwrap();
-    (returned, called, Tracked(decision), invoked)
+    (returned, called, Tracked(decision), invoked, runs)
 }
 
 #[inline]
@@ -1059,7 +1110,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
     Tracked(site): Tracked<RecordedSite>,
     Tracked(claim): Tracked<FirstClaim>,
     runner: C,
-) -> ((result, called, completed, invoked, already): FireResult<T>)
+) -> ((result, called, completed, invoked, already, runs): FireResult<T>)
     requires
         progress.wf(),
         progress.owns(ticket@),
@@ -1067,6 +1118,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
         first ==> claim.value() == ticket@.element().0,
         !first ==> pending.is_none() && fire.later_write(progress.key()),
         ticket@.callbacks() =~= callback_set(pending),
+        ticket@.ran().is_empty(),
         fire.valid(progress.key()),
         first == fire.first,
         site.instance_id() == progress.registry(),
@@ -1093,6 +1145,9 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
             &&& invoked@.unwrap().instance_id() == progress.id()
             &&& invoked@.unwrap().element() == called@.unwrap().1
         },
+        runs@.instance_id() == progress.id(),
+        runs@.value() == if called@.is_some() { Set::empty().insert(called@.unwrap().1) } else { Set::empty() },
+        completed@.is_some() ==> completed@.unwrap().element() == runs@.key(),
     opens_invariants any
 {
     let tracked shown = Some(claim);
@@ -1110,8 +1165,8 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
             already = Some(Already { claim: shown.tracked_unwrap(), publication });
         }
     }
-    let (_, completed) = progress.finish(ticket, Tracked(receipt), Tracked(None), Tracked(first_claim));
-    (result, called, completed, invoked, Tracked(already))
+    let (_, completed, runs) = progress.finish(ticket, Tracked(receipt), Tracked(None), Tracked(first_claim));
+    (result, called, completed, invoked, Tracked(already), runs)
 }
 
 /// Why a registration took the path it took. A registration that ran at once holds the first
@@ -1176,7 +1231,11 @@ impl Already {
         &&& self.publication.occurred()
         &&& self.publication.execution() == execution()
         &&& match self.publication.kind() {
-            EventKind::Write { timestamp, .. } => key.initial + 1 < timestamp,
+            EventKind::Write { location, timestamp, seq_cst } => {
+                &&& location == key.publication.loc()
+                &&& seq_cst
+                &&& key.initial + 1 < timestamp
+            },
             _ => false,
         }
     }

@@ -73,9 +73,11 @@ the first fire, on whichever call finds it, and a refused callback comes back
 unrun. These are the statements of the verified generic protocol
 (`Hook::register`, `Hook::fire`, `sample_terminal`); each is an `ensures` that
 a mutation of the body breaks. The caller that derives the target is
-`check_delivery`, which calls `register` and `fire` twice and reads only their
-contracts. A "proven caller" can only be inside this module: `Hook` is
-`pub(super)`, and the public `CompletionHook` hands out no receipts.
+`check_delivery`, which calls `register` and `fire` twice, returns the
+decision, the `Invoked` tokens and the first-fire receipt, and states its
+`ensures` over them and over the terminal cut. A "proven caller" can only be
+inside this module: `Hook` is `pub(super)`, and the public `CompletionHook`
+hands out no receipts.
 
 - A refusal has a reason. A refused registration returns its callback
   unchanged together with evidence of one of two things: the slot held another
@@ -86,16 +88,27 @@ contracts. A "proven caller" can only be inside this module: `Hook` is
   (the id and value it offered), or its own id was placed in the slot.
 - "Already fired" is a fact. A registration or recheck that reports fired
   carries a persistent claim to the one first publication. A `fire` that
-  reports an earlier fire returns that fire's claim and the later write it
-  read. A first-fire receipt is unique: two cannot exist for one hook.
-- An invocation is exported, and it needs a real call. The step that records an
-  invocation requires the postcondition of the runner call on the very entry
-  that was taken, the entry's own submission and the first fire's claim. So a
-  path that skips the runner, runs another value or runs before the first fire
-  cannot record one. The `Invoked` token is unique per callback: two for one
-  callback cannot exist, so a callback runs at most once. A call that is not
-  the first fire returns no callback and no invoked token. A registration that
-  returns an invoked token also returns the first fire's claim.
+  reports an earlier fire returns that fire's claim and its own write: the
+  sequentially consistent swap on the hook's publication location, at a
+  timestamp after the first publication's. A first-fire receipt is unique: two
+  cannot exist for one hook.
+- An invocation is exported, and the exported set must match the call. The
+  step that records an invocation requires the postcondition of the runner
+  call on the entry that was taken, the entry's own submission and the first
+  fire's claim. That step alone does not prove the runner is the operation's
+  own: it accepts any runner and any entry. What binds it is the per-operation
+  set of ids the machine ran. Each recorded invocation adds the callback's id
+  to that set, `finish` exports it as a persistent `Runs` token, and `register`
+  and `fire` ensure that its value is exactly the set of ids they return in
+  `called` (empty when `called` is none). A path that drops a taken callback,
+  runs it with a different runner and reports none, or invents an entry, makes
+  the exported set differ from `called` and fails the contract. A callback
+  cannot leave the machine without being recorded, because `finish` requires
+  no callback outstanding. The `Invoked` token is unique per callback: two for
+  one callback cannot exist, so a callback runs at most once. A call that is
+  not the first fire returns no callback and no invoked token. A registration
+  that returns an invoked token also returns the first fire's claim. A dropped
+  `Invoked` token fails the `invoked.is_some() == called.is_some()` clause.
 - The terminal cut is tied to the machine. Every operation id below
   `issued` is exactly one of `active` and `completed`. The decision and
   first-fire receipts a caller presents belong to completed operations. When
@@ -127,12 +140,16 @@ contracts. A "proven caller" can only be inside this module: `Hook` is
 
 ## What is not derived
 
-- Trusted boundary in `completion_hook.rs` (test-only, `// verus: trusted`): the
-  native test entry `register_claimed` and the test read `load_fired` assume a
-  fresh `ViewSeen` token, because they have no caller view to pass on; the hook
-  is built with an assumed ghost state. The first-fire claim that
-  `register_with_view` hands to `finish_registration` is the real one that
-  `finish` returns, not an assumed value.
+- Trusted boundary in `completion_hook.rs` (`// verus: trusted`). Production
+  code: `Hook::new(Ghost::assume_new())` builds the hook with an assumed ghost
+  slot namespace. It is harmless because the ghost value is erased in native
+  builds and the proof of `Hook::new` takes the namespace as a free
+  parameter, so the assumed value is never relied on beyond its being some
+  integer. Test-only code: the native test entry `register_claimed` and the
+  test read `load_fired` assume a fresh `ViewSeen` token, because they have no
+  caller view to pass on. The first-fire claim that `register_with_view` hands
+  to `finish_registration` is the real one that `finish` returns, not an
+  assumed value.
 
 - The public `CompletionHook::register` and `fire` hand out no receipts. Their
   callback type is `Box<dyn FnOnce() + Send>`, which Verus cannot see (a dyn
@@ -141,8 +158,8 @@ contracts. A "proven caller" can only be inside this module: `Hook` is
   with a runner it can prove, not through the public type. The native public
   functions are the reviewed boundary: they pass `|callback| callback()` and
   drop the receipts.
-- A call that reports "already fired" is shown to have read a later write than
-  the first publication, and one that does not is shown to have written the
+- A call that reports "already fired" is shown to have made a later write (its own
+  swap) than the first publication, and one that does not is shown to have written the
   first. The proof does not say which operation was first, beyond the
   first-fire claim every such call carries.
 - The Rust guard lifetime and the boxed dispatch are part of the reviewed

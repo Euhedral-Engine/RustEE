@@ -106,6 +106,12 @@ tokenized_state_machine!(CompletionProgress {
 
         #[sharding(set)]
         pub invoked: Set<nat>,
+
+        #[sharding(map)]
+        pub ran_by: Map<nat, Set<nat>>,
+
+        #[sharding(persistent_map)]
+        pub finished_runs: Map<nat, Set<nat>>,
     }
 
     init! {
@@ -128,6 +134,8 @@ tokenized_state_machine!(CompletionProgress {
             init first_claim = None;
             init placed = Set::empty();
             init invoked = Set::empty();
+            init ran_by = Map::empty();
+            init finished_runs = Map::empty();
         }
     }
 
@@ -137,6 +145,7 @@ tokenized_state_machine!(CompletionProgress {
             add callbacks += set { pre.next };
             add registrations (union)= set { pre.next };
             add hands += [pre.next => Set::empty().insert(pre.next)];
+            add ran_by += [pre.next => Set::empty()];
             update hand_contents = pre.hand_contents.insert(pre.next, Set::empty().insert(pre.next));
             update active = pre.active.insert((pre.next, Phase::Registering));
             update awaiting_callback = pre.awaiting_callback.insert(pre.next);
@@ -149,6 +158,7 @@ tokenized_state_machine!(CompletionProgress {
         begin_fire() {
             add pending += set { (pre.next, Phase::Publishing) };
             add hands += [pre.next => Set::empty()];
+            add ran_by += [pre.next => Set::empty()];
             update hand_contents = pre.hand_contents.insert(pre.next, Set::empty());
             update active = pre.active.insert((pre.next, Phase::Publishing));
             update active_ids = pre.active_ids.insert(pre.next);
@@ -187,7 +197,7 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     transition! {
-        invoke_callback(operation: nat, id: nat, held: Set<nat>, first: nat) {
+        invoke_callback(operation: nat, id: nat, held: Set<nat>, first: nat, runs: Set<nat>) {
             have first_claim >= Some(first);
             require held.contains(id);
             remove hands -= [operation => held];
@@ -197,6 +207,8 @@ tokenized_state_machine!(CompletionProgress {
             update awaiting_callback = pre.awaiting_callback.remove(id);
             update outcomes = pre.outcomes.insert(id, true);
             add invoked += set { id };
+            remove ran_by -= [operation => runs];
+            add ran_by += [operation => runs.insert(id)];
         }
     }
 
@@ -218,7 +230,7 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     transition! {
-        finish(id: nat) {
+        finish(id: nat, runs: Set<nat>) {
             remove pending -= set { (id, Phase::Returning) };
             remove hands -= [id => Set::empty()];
             update hand_contents = pre.hand_contents.remove(id);
@@ -226,11 +238,13 @@ tokenized_state_machine!(CompletionProgress {
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id, false);
+            remove ran_by -= [id => runs];
+            add finished_runs (union)= [id => runs];
         }
     }
 
     transition! {
-        finish_first_fire(id: nat) {
+        finish_first_fire(id: nat, runs: Set<nat>) {
             have first_claim >= Some(id);
             remove pending -= set { (id, Phase::Returning) };
             remove hands -= [id => Set::empty()];
@@ -239,12 +253,14 @@ tokenized_state_machine!(CompletionProgress {
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id, true);
+            remove ran_by -= [id => runs];
+            add finished_runs (union)= [id => runs];
             add first_fires += set { id };
         }
     }
 
     transition! {
-        finish_acceptance(id: nat) {
+        finish_acceptance(id: nat, runs: Set<nat>) {
             have registrations >= set { id };
             remove pending -= set { (id, Phase::Returning) };
             remove hands -= [id => Set::empty()];
@@ -253,12 +269,14 @@ tokenized_state_machine!(CompletionProgress {
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id, false);
+            remove ran_by -= [id => runs];
+            add finished_runs (union)= [id => runs];
             add decisions (union)= set { (id, true) };
         }
     }
 
     transition! {
-        finish_refusal(id: nat) {
+        finish_refusal(id: nat, runs: Set<nat>) {
             have registrations >= set { id };
             remove pending -= set { (id, Phase::Returning) };
             remove hands -= [id => Set::empty().insert(id)];
@@ -270,6 +288,8 @@ tokenized_state_machine!(CompletionProgress {
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id, false);
+            remove ran_by -= [id => runs];
+            add finished_runs (union)= [id => runs];
             add decisions (union)= set { (id, false) };
         }
     }
@@ -306,6 +326,16 @@ tokenized_state_machine!(CompletionProgress {
             have invoked >= set { id };
             assert false;
         }
+    }
+
+    #[invariant]
+    pub fn runs_belong_to_active_operations(&self) -> bool {
+        self.ran_by.dom() =~= self.active_ids
+    }
+
+    #[invariant]
+    pub fn finished_runs_are_completed(&self) -> bool {
+        forall|id: nat| #[trigger] self.finished_runs.dom().contains(id) ==> self.completed.dom().contains(id)
     }
 
     #[invariant]
@@ -463,7 +493,7 @@ tokenized_state_machine!(CompletionProgress {
 
     #[inductive(invoke_callback)]
     fn invoke_callback_inductive(
-        pre: Self, post: Self, operation: nat, id: nat, held: Set<nat>, first: nat,
+        pre: Self, post: Self, operation: nat, id: nat, held: Set<nat>, first: nat, runs: Set<nat>,
     ) {
         assert(pre.hand_contents.dom().contains(operation));
         assert(post.hand_contents.dom() =~= pre.hand_contents.dom());
@@ -504,16 +534,16 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     #[inductive(finish)]
-    fn finish_inductive(pre: Self, post: Self, id: nat) {}
+    fn finish_inductive(pre: Self, post: Self, id: nat, runs: Set<nat>) {}
 
     #[inductive(finish_first_fire)]
-    fn finish_first_fire_inductive(pre: Self, post: Self, id: nat) {}
+    fn finish_first_fire_inductive(pre: Self, post: Self, id: nat, runs: Set<nat>) {}
 
     #[inductive(finish_acceptance)]
-    fn finish_acceptance_inductive(pre: Self, post: Self, id: nat) {}
+    fn finish_acceptance_inductive(pre: Self, post: Self, id: nat, runs: Set<nat>) {}
 
     #[inductive(finish_refusal)]
-    fn finish_refusal_inductive(pre: Self, post: Self, id: nat) {
+    fn finish_refusal_inductive(pre: Self, post: Self, id: nat, runs: Set<nat>) {
         assert(pre.hand_contents.dom().contains(id));
         assert(pre.hand_contents[id] =~= Set::empty().insert(id));
         assert(pre.hand_contents[id].contains(id));
@@ -550,6 +580,7 @@ pub(super) type Instance = CompletionProgress::Instance;
 pub tracked struct Pending {
     pub tracked phase: CompletionProgress::pending,
     pub tracked held: CompletionProgress::hands,
+    pub tracked ran: CompletionProgress::ran_by,
 }
 
 impl Pending {
@@ -557,11 +588,14 @@ impl Pending {
 
     pub open spec fn wf(&self) -> bool {
         self.held.instance_id() == self.phase.instance_id() && self.held.key() == self.phase.element().0
+            && self.ran.instance_id() == self.phase.instance_id() && self.ran.key() == self.phase.element().0
     }
 
     pub open spec fn instance_id(&self) -> InstanceId { self.phase.instance_id() }
 
     pub open spec fn callbacks(&self) -> Set<nat> { self.held.value() }
+
+    pub open spec fn ran(&self) -> Set<nat> { self.ran.value() }
 }
 
 pub(super) type Submission = CompletionProgress::callbacks;
@@ -572,6 +606,7 @@ pub(super) type FirstGate = CompletionProgress::first_gate;
 pub(super) type FirstClaim = CompletionProgress::first_claim;
 pub(super) type Placed = CompletionProgress::placed;
 pub(super) type Invoked = CompletionProgress::invoked;
+pub(super) type Runs = CompletionProgress::finished_runs;
 type State = (
     ((CompletionProgress::next, CompletionProgress::active), (CompletionProgress::active_ids, CompletionProgress::completed)),
     (

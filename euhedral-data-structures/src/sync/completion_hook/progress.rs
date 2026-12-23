@@ -8,7 +8,7 @@ use super::progress_machine::{CompletionProgress, advances};
 use super::registration::Entry;
 pub(super) use super::{
     FirstClaim, FirstFireReceipt, FirstGate, Invoked, Pending, Placed, RecordedCall,
-    RegistrationDecision, RegistrationStart, Submission,
+    RegistrationDecision, RegistrationStart, Runs, Submission,
 };
 use super::{Phase, ProgressInstance, ProgressInvariant, ProgressSeed, ProtocolKey};
 #[cfg(verus_keep_ghost)]
@@ -33,7 +33,7 @@ verus! {
 
 type StartedRegistration = (Tracked<Pending>, Tracked<Submission>, Tracked<ReleaseSite>, Tracked<RegistrationStart>);
 type ReturningRegistration = (RegistrationStart, Option<Submission>);
-type FinishedOperation = (Tracked<Option<RegistrationDecision>>, Tracked<Option<FirstFireReceipt>>);
+type FinishedOperation = (Tracked<Option<RegistrationDecision>>, Tracked<Option<FirstFireReceipt>>, Tracked<Runs>);
 
 pub(super) struct Progress {
     #[allow(dead_code, reason = "operation identities and phases are erased")]
@@ -97,7 +97,7 @@ impl Progress {
         let tracked (
             Tracked(instance), Tracked(next), Tracked(active), Tracked(active_ids), Tracked(completed), _,
             _, Tracked(hands), Tracked(stored), _, Tracked(awaiting), Tracked(outcomes), _, _, _,
-            Tracked(gate), _, _, _,
+            Tracked(gate), _, _, _, _, _,
         ) = CompletionProgress::Instance::empty();
         let tracked journal: TraceJournal = Map::tracked_empty();
         let tracked (Tracked(sites), Tracked(issued), _, _) = ReleaseSites::Instance::initialize();
@@ -196,6 +196,7 @@ impl Progress {
             self.owns(operation@),
             operation@.element().1 == Phase::Registering,
             operation@.callbacks() == Set::empty().insert(operation@.element().0),
+            operation@.ran().is_empty(),
             self.owns_submission(submission@),
             submission@.element() == operation@.element().0,
             site@.wf(),
@@ -212,12 +213,12 @@ impl Progress {
         let tracked started;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
-                let tracked (Tracked(op), Tracked(hand), Tracked(item), Tracked(registration)) = self.instance.borrow().begin_registration(
+                let tracked (Tracked(op), Tracked(hand), Tracked(item), Tracked(registration), Tracked(ran)) = self.instance.borrow().begin_registration(
                     &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, &mut state.1.1.0.0, &mut state.1.0.0.0.0,
                 );
                 let tracked permit = self.sites.borrow().open(&mut state.1.0.1);
                 site = ReleaseSite { instance: self.sites.borrow().clone(), site: permit };
-                operation = Pending { phase: op, held: hand };
+                operation = Pending { phase: op, held: hand, ran };
                 submission = item;
                 started = registration;
             }
@@ -229,6 +230,7 @@ impl Progress {
     pub(super) fn begin_fire(&self) -> ((operation, site): (Tracked<Pending>, Tracked<RecordedSite>))
         requires self.wf(),
         ensures self.owns(operation@), operation@.element().1 == Phase::Publishing, operation@.callbacks().is_empty(),
+            operation@.ran().is_empty(),
             site@.instance_id() == self.registry(), site@.element() == (operation@.element().0, None),
         opens_invariants [self.namespace()]
         no_unwind
@@ -237,10 +239,10 @@ impl Progress {
         let tracked unused;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
-                let tracked (Tracked(phase), Tracked(held)) = self.instance.borrow().begin_fire(
+                let tracked (Tracked(phase), Tracked(held), Tracked(ran)) = self.instance.borrow().begin_fire(
                     &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, &mut state.1.1.0.0,
                 );
-                operation = Pending { phase, held };
+                operation = Pending { phase, held, ran };
                 let tracked site = self.sites.borrow().open(&mut state.1.0.1);
                 unused = self.sites.borrow().record(site.element(), None, site);
             }
@@ -269,6 +271,7 @@ impl Progress {
         ensures
             self.owns(remaining@), remaining@.element() == ticket.element(),
             remaining@.callbacks() == ticket.callbacks().remove(submission.element()),
+            remaining@.ran() == ticket.ran().insert(submission.element()),
             receipt@.instance_id() == self.id(), receipt@.element() == submission.element(),
         opens_invariants [self.namespace()]
         no_unwind
@@ -277,12 +280,12 @@ impl Progress {
         let tracked receipt;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
-                let tracked (Tracked(held), Tracked(invoked)) = self.instance.borrow().invoke_callback(
-                    ticket.element().0, submission.element(), ticket.callbacks(), claim.value(),
+                let tracked (Tracked(held), Tracked(invoked), Tracked(ran)) = self.instance.borrow().invoke_callback(
+                    ticket.element().0, submission.element(), ticket.callbacks(), claim.value(), ticket.ran(),
                     ticket.held, &mut state.1.1.0.0,
-                    submission, &mut state.1.0.0.0.0, &mut state.1.0.0.0.1, claim,
+                    submission, &mut state.1.0.0.0.0, &mut state.1.0.0.0.1, claim, ticket.ran,
                 );
-                remaining = Pending { phase: ticket.phase, held };
+                remaining = Pending { phase: ticket.phase, held, ran };
                 receipt = invoked;
             }
         });
@@ -306,6 +309,7 @@ impl Progress {
             final(slot).instance_id() == self.occupant_owner(),
             final(slot).value() == if occupant.is_some() { occupant } else { old(slot).value() },
             remaining@.callbacks() == if occupant.is_some() { ticket.callbacks().remove(occupant.unwrap()) } else { ticket.callbacks() },
+            remaining@.ran() == ticket.ran(),
         opens_invariants [self.namespace()]
         no_unwind
     {
@@ -319,7 +323,7 @@ impl Progress {
                         ticket.held, &mut state.1.1.0.0, &mut state.1.1.0.1,
                     );
                     self.occupancy.borrow().set(occupant, slot, &mut state.1.1.1);
-                    remaining = Pending { phase: ticket.phase, held };
+                    remaining = Pending { phase: ticket.phase, held, ran: ticket.ran };
                 } else {
                     remaining = ticket;
                 }
@@ -342,6 +346,7 @@ impl Progress {
             remaining@.callbacks() == if old(slot).value().is_some() {
                 ticket.callbacks().insert(old(slot).value().unwrap())
             } else { ticket.callbacks() },
+            remaining@.ran() == ticket.ran(),
         opens_invariants [self.namespace()]
         no_unwind
     {
@@ -355,7 +360,7 @@ impl Progress {
                         ticket.held, &mut state.1.1.0.0, &mut state.1.1.0.1,
                     );
                     self.occupancy.borrow().set(None, slot, &mut state.1.1.1);
-                    remaining = Pending { phase: ticket.phase, held };
+                    remaining = Pending { phase: ticket.phase, held, ran: ticket.ran };
                 } else {
                     remaining = ticket;
                 }
@@ -371,7 +376,7 @@ impl Progress {
         Ghost(phase): Ghost<Phase>,
     ) -> (advanced: Tracked<Pending>)
         requires self.wf(), self.owns(ticket), advances(ticket.element().1, phase),
-        ensures self.owns(advanced@), advanced@.element() == (ticket.element().0, phase), advanced@.callbacks() == ticket.callbacks(),
+        ensures self.owns(advanced@), advanced@.element() == (ticket.element().0, phase), advanced@.callbacks() == ticket.callbacks(), advanced@.ran() == ticket.ran(),
         opens_invariants [self.namespace()]
         no_unwind
     {
@@ -381,7 +386,7 @@ impl Progress {
                 let tracked next = self.instance.borrow().advance(
                     ticket.element().0, ticket.element().1, phase, &mut state.0.0.1, ticket.phase,
                 );
-                advanced = Pending { phase: next, held: ticket.held };
+                advanced = Pending { phase: next, held: ticket.held, ran: ticket.ran };
             }
         });
         Tracked(advanced)
@@ -508,7 +513,7 @@ impl Progress {
         Tracked(receipt): Tracked<RecordedCall>,
         Tracked(registration): Tracked<Option<ReturningRegistration>>,
         Tracked(claim): Tracked<Option<FirstClaim>>,
-    ) -> ((decision, fire): FinishedOperation)
+    ) -> ((decision, fire, runs): FinishedOperation)
         requires self.wf(), self.owns(ticket), ticket.element().1 == Phase::Returning,
             receipt.valid(self.key(), self.registry(), ticket.element().0),
             receipt.first_fire() ==> {
@@ -537,11 +542,14 @@ impl Progress {
                 &&& fire@.unwrap().instance_id() == self.id()
                 &&& fire@.unwrap().element() == ticket.element().0
             },
+            runs@.instance_id() == self.id(),
+            runs@.key() == ticket.element().0, runs@.value() == ticket.ran(),
         opens_invariants [self.namespace()]
         no_unwind
     {
         let tracked decision;
         let tracked fire;
+        let tracked runs;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
                 let id = ticket.element().0;
@@ -555,28 +563,35 @@ impl Progress {
                     if refused.is_some() {
                         let tracked refused = refused.tracked_unwrap();
                         let tracked rejected = self.instance.borrow().finish_refusal(
-                            id, &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1,
+                            id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1,
                             ticket.phase, ticket.held, &mut state.1.1.0.0, refused,
-                            &mut state.1.0.0.0.0, &mut state.1.0.0.0.1, &started,
+                            &mut state.1.0.0.0.0, &mut state.1.0.0.0.1, &started, ticket.ran,
                         );
-                        decision = Some(rejected);
+                        let tracked (Tracked(d), Tracked(r)) = rejected;
+                        decision = Some(d);
+                        runs = r;
                     } else {
                         let tracked accepted = self.instance.borrow().finish_acceptance(
-                            id, &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1,
-                            ticket.phase, ticket.held, &mut state.1.1.0.0, &started,
+                            id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1,
+                            ticket.phase, ticket.held, &mut state.1.1.0.0, &started, ticket.ran,
                         );
-                        decision = Some(accepted);
+                        let tracked (Tracked(d), Tracked(r)) = accepted;
+                        decision = Some(d);
+                        runs = r;
                     }
                 } else if first_fire {
                     let tracked completed = self.instance.borrow().finish_first_fire(
-                        id, &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket.phase, ticket.held, &mut state.1.1.0.0,
-                        claim.tracked_borrow(),
+                        id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket.phase, ticket.held, &mut state.1.1.0.0,
+                        claim.tracked_borrow(), ticket.ran,
                     );
-                    fire = Some(completed);
+                    let tracked (Tracked(d), Tracked(r)) = completed;
+                    fire = Some(d);
+                    runs = r;
                     decision = None;
                 } else {
-                    self.instance.borrow().finish(
-                        id, &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket.phase, ticket.held, &mut state.1.1.0.0,
+                    runs = self.instance.borrow().finish(
+                        id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket.phase, ticket.held, &mut state.1.1.0.0,
+                        ticket.ran,
                     );
                     decision = None;
                     fire = None;
@@ -599,7 +614,7 @@ impl Progress {
                 }
             }
         });
-        (Tracked(decision), Tracked(fire))
+        (Tracked(decision), Tracked(fire), Tracked(runs))
     }
 }
 
