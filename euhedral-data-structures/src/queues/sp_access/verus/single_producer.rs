@@ -150,6 +150,15 @@ impl ProducerTickets {
         &&& sees_latest(self.tail_word(), seen, self.positions().tail_stamp)
         &&& sees_latest(self.epoch_word(), seen, self.positions().epoch_stamp)
     }
+
+    /// The latest tail and epoch writes stay visible as the thread's view grows.
+    pub(in crate::queues) proof fn visible_later(self, earlier: ThreadView, later: ThreadView)
+        requires self.visible(earlier), later.contains(earlier),
+        ensures self.visible(later),
+    {
+        self.tail_word().get_timestamp_monotonic(later, earlier);
+        self.epoch_word().get_timestamp_monotonic(later, earlier);
+    }
 }
 
 pub(in crate::queues) ghost struct CreditRenewal {

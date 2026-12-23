@@ -217,8 +217,11 @@ mod weak_atomic_types {
                 #[trigger] self.get_timestamp(v) == #[trigger] other.get_timestamp(v),
         ;
 
+        /// Two points-to permissions held at once are for different locations. The check changes
+        /// nothing in `self`.
         pub axiom fn disjoint(tracked &mut self, tracked other: &Self)
             ensures
+                *final(self) == *old(self),
                 final(self).loc() != other.loc(),
         ;
     }

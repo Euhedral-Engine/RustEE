@@ -19,7 +19,6 @@ use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
 use super::vec_prefix::VecPrefixDrain;
 use crate::atomics::CachePadded;
-use crate::box_lease;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 pub(super) mod assembly;
@@ -109,19 +108,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             return 0;
         }
         (distance as u64) >> SHIFT
-    }
-
-    fn allocate_chunk<const CONSUMER_ENTERED: bool>(&self) -> *mut Chunk<T, S> {
-        let chunk = if let Some(chunk) = self.shared.pool.pop() {
-            if !CONSUMER_ENTERED {
-                chunk.consumer_entered.reset();
-            }
-            chunk
-        } else {
-            self.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
-            Chunk::with_consumer_entry(self.config.ring().len(), CONSUMER_ENTERED)
-        };
-        box_lease::into_raw(chunk).0
     }
 
     /// Ends `old` at the slot for `position` and continues in `next`.

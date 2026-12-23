@@ -143,3 +143,19 @@ Its caller must supply both idle rights and their covering view. Existing
 native tests exercise the zero limit, rounded capacity, FIFO order, and
 cleanup. The Loom model exercises concurrent custody transfer and
 publication visibility.
+
+Chunk allocation for a growing queue is proven in `core/assembly/chunk_allocation.rs`.
+Both forms return the pointer with a fresh lease, a chunk with exactly the ring's
+slot count, a view containing the lease's initialization, and a vacant-chunk
+packet: the recycled path from the pool's proven handoff, the fresh path from
+`Chunk::with_consumer_entry`, whose slots come from the same empty-slot
+initialization. The entered form leaves the entry marker as it is and requires
+an empty ticket state (every multi-producer chunk keeps that entry state). The
+other form restages the marker: it requires the producer's staged tickets and
+the active entry right, whose activation names the ticket state's current
+marker, and it derives that the recycled marker is a different word from the
+active one by holding both rights exclusively (the right-separation check keeps
+the first right's value). The unproven single-producer caller must supply the
+ticket state with `positions().head` at the head counter's word, and that active
+right. The weak-memory right-separation check now also ensures that the
+checked right is unchanged; it was already a ghost-only check.

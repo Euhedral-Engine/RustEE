@@ -1406,18 +1406,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
 
-        if !one_pool_item(
-            tokens,
-            "impl<T, S: SlotStorage<T>> Chunk<T, S> {",
-            "pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
-                 Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
-             } }",
-        ) {
-            problems.push((
-                1,
-                "chunk assembly must retain the original entered allocation path".to_owned(),
-            ));
-        }
         for (head, link, clear) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
@@ -2044,15 +2032,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.extend(required_effects(
             tokens,
             &[
-                (
-                    "allocate_chunk",
-                    "let chunk = if let Some(chunk) = self.shared.pool.pop() {
-                        if !CONSUMER_ENTERED { chunk.consumer_entered.reset(); } chunk
-                    } else {
-                        self.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
-                        Chunk::with_consumer_entry(self.config.ring().len(), CONSUMER_ENTERED)
-                    }; box_lease::into_raw(chunk).0",
-                ),
                 (
                     "link",
                     "let old = unsafe { &*old }; old.next.stage(next);

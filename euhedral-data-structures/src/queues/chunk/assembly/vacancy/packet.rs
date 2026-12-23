@@ -61,6 +61,24 @@ pub(in crate::queues) proof fn fresh_vacant_chunk<T, S: SlotStorage<T>>(
     packet.3.word().get_timestamp_monotonic(view, packet.3.reset_seen());
 }
 
+/// A packet whose entry marker was reset, or restarted, at a later view is still the packet of the
+/// same chunk.
+pub(in crate::queues) proof fn entry_changed<T, S: SlotStorage<T>>(
+    chunk: Chunk<T, S>, packet: VacantChunk<T, S>, entry: EntryRight, earlier: ThreadView,
+    current: ThreadView,
+)
+    requires
+        vacant_chunk(chunk, packet, earlier), current.contains(earlier),
+        entry.valid(), entry.entry().is_none(),
+        entry.word().loc() == chunk.entry_location(),
+        current.contains(entry.reset_seen()),
+    ensures vacant_chunk(chunk, (packet.0, packet.1, packet.2, entry), current),
+{
+    ThreadView::contains_trans(current, earlier, S::vacancy_view(packet.0));
+    packet.1.get_timestamp_monotonic(current, earlier);
+    entry.word().get_timestamp_monotonic(current, entry.reset_seen());
+}
+
 pub(in crate::queues) proof fn later_vacancy<T, S: SlotStorage<T>>(
     chunk: Chunk<T, S>, packet: VacantChunk<T, S>, earlier: ThreadView, current: ThreadView,
 )

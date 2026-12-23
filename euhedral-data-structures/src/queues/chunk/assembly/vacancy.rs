@@ -4,17 +4,13 @@
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues::chunk) mod packet;
 
-#[cfg(verus_keep_ghost)]
-use super::super::boxed_storage::VacantChunk;
 use super::{Chunk, SlotStorage};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt};
 #[cfg(verus_keep_ghost)]
-use packet::later_vacancy;
-#[cfg(verus_keep_ghost)]
-pub(in crate::queues) use packet::vacant_chunk;
+pub(in crate::queues) use packet::{VacantChunk, entry_changed, later_vacancy, vacant_chunk};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::prelude::*;

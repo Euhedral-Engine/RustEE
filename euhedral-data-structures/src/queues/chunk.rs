@@ -254,12 +254,6 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
     }
 }
 
-impl<T, S: SlotStorage<T>> Chunk<T, S> {
-    pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
-        Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
-    }
-}
-
 impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {
     fn drop(&mut self) {
         self.drop_slots();

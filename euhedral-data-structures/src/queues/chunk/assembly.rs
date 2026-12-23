@@ -6,6 +6,8 @@ mod recycling;
 mod retirement;
 pub(in crate::queues) mod vacancy;
 
+#[cfg(verus_keep_ghost)]
+use self::vacancy::packet::{fresh_vacant_chunk, vacant_chunk};
 use super::boxed_storage::VacantChunk;
 use super::{ChunkEntry, ChunkNext, Ring, SlotStorage, TaggedSlot, ring_length};
 use std::marker::PhantomData;
@@ -140,6 +142,61 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         first
     }
 
+    /// A fresh chunk whose entry marker starts entered or, with the producer's tickets, staged
+    /// for the producer that owns `head`. Every slot is vacant at the returned view.
+    #[verus_spec(result =>
+        with Tracked(tickets): Tracked<&mut Option<ProducerTickets>>, Ghost(start): Ghost<int>
+            -> fresh: (Tracked<VacantChunk<T, S>>, Tracked<ViewSeen>)
+        requires if entered { old(tickets).is_none() } else {
+            old(tickets).is_some() && old(tickets).unwrap().ready_to_stage(start)
+        },
+        ensures
+            (*result).slot_values().len() == len,
+            result.terminal_empty(), result.recycle_view().is_none(),
+            vacant_chunk(*result, fresh.0@, fresh.1@@),
+            fresh.0@.3.initial_entered() == entered,
+            fresh.0@.3.start() == start,
+            fresh.0@.3.entry().is_none(),
+            if entered {
+                &&& *final(tickets) == *old(tickets)
+                &&& fresh.0@.3.owner().is_none()
+            } else {
+                &&& final(tickets).is_some()
+                &&& final(tickets).unwrap().staged(old(tickets).unwrap(), fresh.0@.3.activation())
+                &&& fresh.0@.3.owner() == Some(old(tickets).unwrap().positions().head)
+            },
+    )]
+    pub(in crate::queues) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
+        proof_decl! {
+            let tracked initialization;
+            let tracked next_points;
+            let tracked next_view;
+            let ghost next_stamp;
+            let tracked entry;
+            let tracked entry_view;
+        }
+        let slots = {
+            proof_with! { => Tracked(initialization) }
+            super::empty_slots::boxed_empty::<S>(len)
+        };
+        let chunk = {
+            proof_with! { Tracked(tickets), Ghost(start) => (Tracked(next_points), Tracked(next_view), Ghost(next_stamp), Tracked(entry), Tracked(entry_view)) }
+            Self::assemble(slots, entered)
+        };
+        proof_decl! {
+            let tracked init_view = S::vacancy_seen(&initialization);
+            let tracked view = init_view.join(next_view).join(entry_view);
+            let tracked packet = (initialization, next_points, Ghost(next_stamp), entry);
+            ThreadView::join_contains(init_view@, next_view@);
+            ThreadView::join_contains(init_view@.join(next_view@), entry_view@);
+            ThreadView::contains_trans(view@, init_view@.join(next_view@), init_view@);
+            ThreadView::contains_trans(view@, init_view@.join(next_view@), next_view@);
+            fresh_vacant_chunk(*chunk, packet, view@, next_view@);
+        }
+        proof_with! { |= (Tracked(packet), Tracked(view)) }
+        chunk
+    }
+
     #[verus_spec(result =>
         with Tracked(tickets): Tracked<&mut Option<ProducerTickets>>, Ghost(start): Ghost<int>
             -> initial: (
@@ -160,6 +217,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
             initial.3@.initial_entered() == entered,
             initial.3@.start() == start,
             initial.3@.reset_seen() == initial.4@@,
+            initial.3@.word().get_timestamp(initial.4@@) == Some(initial.3@.reset()),
             initial.3@.entry().is_none(),
             if entered {
                 &&& *final(tickets) == *old(tickets)

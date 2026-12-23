@@ -98,6 +98,15 @@ impl EntryRight {
 }
 
 impl EntryRight {
+    /// Two entry rights held at once name different marker words.
+    pub(in crate::queues) proof fn separate(tracked &mut self, tracked other: &EntryRight)
+        ensures
+            *final(self) == *old(self),
+            final(self).word().loc() != other.word().loc(),
+    {
+        self.point.disjoint(&other.point);
+    }
+
     /// A chunk that starts entered is never reset or written, so it keeps no entry floor and its
     /// recorded start is only the position its next owner gives it.
     pub(in crate::queues) proof fn restart(tracked &mut self, start: int)

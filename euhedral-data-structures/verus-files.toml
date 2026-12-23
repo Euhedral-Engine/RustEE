@@ -265,6 +265,7 @@ proven = [
     "src/queues/core/assembly/bounded_protocol.rs",
     "src/queues/core/assembly/bounded_refresh.rs",
     "src/queues/core/assembly/bounded_retirement.rs",
+    "src/queues/core/assembly/chunk_allocation.rs",
     "src/queues/core/assembly/growing_handoff.rs",
     "src/queues/core/assembly/growing_handoff/receipts.rs",
     "src/queues/core/assembly/producer_credit.rs",
