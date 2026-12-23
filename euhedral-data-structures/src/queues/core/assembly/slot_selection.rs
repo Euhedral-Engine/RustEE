@@ -148,6 +148,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         result
     }
 
+    #[cold]
     #[inline(always)]
     #[verus_spec(requires false, opens_invariants any)]
     unsafe fn follow_selected_link(&self, chunk_ptr: *mut Chunk<T, S>, head: i64) {
