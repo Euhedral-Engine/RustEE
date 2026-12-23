@@ -133,8 +133,23 @@ For a compact queue a held front carries the Acquire that selected it and the
 reader's claim. `repeat_compact_front` selects it again through the same
 adapter, with the held point as the retained front, and proves that the second
 selection names the same slot and leaves the reader and the held front
-unchanged. The tagged adapter keeps no front. Restoring the held front on
-poll, and the public repeated peek, are not yet wired.
+unchanged. The second selection also yields an observation that matches the
+held front. The tagged adapter keeps no front or loan: its peek borrows, and a
+repeated tagged selection claims again.
+
+A held front is given back and taken again by two ghost transitions. `restore`
+returns its word to the shared custody through the front loan (the reader is
+no longer loaned, and keeps its claim), and `reissue` withdraws the word again
+for a later peek of the same front; the same-claim history ties the returned word
+to the same point. The compact poll takes an optional held front with the credit
+that restores it: it repeats the front's Acquire, restores the word, and
+consumes exactly that front, ending with the reader at the next ticket and no
+claim or loan. With no held front it claims as before.
+
+No public path calls these yet. `repeat_compact_front` has no caller, the held
+arm of the compact poll is reached only with no held front, and the consumer's
+own drop does not yet restore the word of a front it still holds. The growing
+slot loop is not covered.
 
 The slot loop's contract needs the slot's key to match the protocol and the
 window cells to equal the link-location view of the slots.

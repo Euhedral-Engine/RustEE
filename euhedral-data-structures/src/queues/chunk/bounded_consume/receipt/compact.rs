@@ -192,8 +192,8 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
         // SAFETY: This is the exact bounded front selected by the same exclusive consumer.
         let item = unsafe {
             proof_with! {
-                Tracked(protocol), Tracked(role), Tracked(reader), Tracked(view), Tracked(cursor), Ghost(sample)
-                    => (Ghost(events), Tracked(receipt))
+                Tracked(protocol), Tracked(role), Tracked(reader), Tracked(view), Tracked(cursor), Ghost(sample),
+                    Tracked(None), Tracked(None) => (Ghost(events), Tracked(receipt))
             }
             slot.poll_bounded_payload(core, head)
         };

@@ -125,7 +125,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     ///
     /// The caller owns the sole consumer of this stationary compact bounded allocation.
     #[inline(always)]
-    #[allow(dead_code, reason = "the compact receiver supplies the held front")]
+    #[allow(dead_code, reason = "no receiver peeks a held front a second time yet")]
     #[verus_spec(slot =>
         with Tracked(role): Tracked<&RoleRight>, Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&HeldCompactFront<T>>
@@ -142,6 +142,9 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             final(reader).id() == old(reader).id(), final(reader)@ == old(reader)@,
             final(view)@.contains(old(view)@),
             slot.is_some(),
+            held.observed(out@.slot),
+            out@.at(self.compact_bounded_protocol().window_key(), old(reader)@.published,
+                core::ptr::null_mut::<u8>(), old(reader)@.seen, old(view)@, final(view)@),
             slot matches Some(slot) ==> {
                 &&& held.matches(slot, *final(reader))
                 &&& held.visible(final(view)@)
@@ -182,6 +185,8 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             }
             if slot.is_some() {
                 held.visible_later(prior_view, view@);
+                held.same_progress(slot.unwrap(), protocol, prior, *reader);
+                held.observes_repeat(slot.unwrap(), protocol, *reader, acquire);
             }
         }
         proof_with! { |= Ghost(BoundedFrontRead { head, slot: acquire }) }

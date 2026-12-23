@@ -85,6 +85,7 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 &&& front.at_core(&*final(self).arc(), reader)
                 &&& front.registry() == final(self).arc().compact_bounded_protocol().registry_id()
                 &&& front.observed(observed@.slot)
+                &&& front.repeats(&final(self).arc().compact_bounded_protocol(), reader)
                 &&& !final(self).release_bound()
             },
         opens_invariants any

@@ -170,6 +170,17 @@ impl<T: CompactPointer> CompactPublication<T> {
         Self::unpack_physical(parts)
     }
 
+    /// What a recorded payload says about the published message.
+    pub(in crate::queues::chunk) proof fn records_message(
+        slots: Seq<PointerSlot<T>>, index: usize, parts: PublicationParts<T>,
+        point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>,
+    )
+        requires records(slots, index, parts, point, message),
+        ensures
+            parts.1@.value() == message.word, parts.1@.timestamp() == message.stamp,
+            parts.1@.message_view() == message.message,
+    {}
+
     pub(in crate::queues::chunk) proof fn pack_recorded(
         tracked self, slots: Seq<PointerSlot<T>>, index: usize, point: AtomicPointsTo<*mut u8>,
     ) -> (tracked parts: PublicationParts<T>)
