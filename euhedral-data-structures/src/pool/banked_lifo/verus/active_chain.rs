@@ -265,6 +265,7 @@ impl RootEdit {
             let ticket = self.ticket.unwrap();
             let link = self.link.unwrap();
             &&& proposal.is_some() && guarded
+            &&& !ticket.1.value().departing()
             &&& ticket.0.epoch() == old_epoch.identity
             &&& ticket.0.domain() == old_epoch.domain
             &&& ticket.0.instance() == old_epoch.pending
@@ -312,6 +313,7 @@ impl RootChain {
                 &&& edit.ticket.unwrap().0.instance() == prior_epoch.pending
                 &&& edit.ticket.unwrap().0.domain() == prior_epoch.domain
                 &&& edit.ticket.unwrap().1.instance_id() == registry
+                &&& !edit.ticket.unwrap().1.value().departing()
                 &&& edit.ticket.unwrap().1.key() == self.active.unwrap().pending.support_key(MemberId::Pop(edit.ticket.unwrap().0.id()))
                 &&& ChainEdit::Pop(edit.link.unwrap(), edit.read_view).valid(
                     prior_epoch.domain.0, caller, self.tip().0, next_slot, self.tip().1)
@@ -596,6 +598,7 @@ impl ActiveChain {
         requires self.observed(identity, domain, available, before), self.pending.cut().is_none(),
             self.pending.owns_pop(pop.0), available > 0, after.contains(before),
             self.pending.covered(registry), BackingPred::well_formed(*old(backing), registry),
+            !pop.1.value().departing(),
             pop.1.instance_id() == registry, pop.1.key() == self.pending.support_key(MemberId::Pop(pop.0.id())),
             ChainEdit::Pop(seen, observed).valid(domain.0, before, top(self.chain.order), next, self.chain.top_publication()),
         ensures

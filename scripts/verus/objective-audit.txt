@@ -59,6 +59,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberMode o
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberSupport objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RecordSupport objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs CompletedBacking objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs SettledRow objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs UnitRow objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RootKey objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochIdentity objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective
@@ -600,4 +602,7 @@ vstd/tokens.rs SetToken objective
 euhedral-data-structures/src/pool/size_class_pool/construction.rs HeadProgress objective
 euhedral-data-structures/src/pool/size_class_pool/construction.rs SizeClassPoolInitial objective
 euhedral-data-structures/src/pool/size_class_pool/construction.rs StartupNamespaces objective
+euhedral-data-structures/src/pool/size_class_pool/proof/verus/custody.rs PairChain objective
+euhedral-data-structures/src/pool/size_class_pool/proof/verus/custody.rs SlotPair objective
+euhedral-data-structures/src/pool/size_class_pool/proof/verus/custody.rs ValueChain objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs ReturnRights objective
