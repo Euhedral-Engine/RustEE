@@ -61,10 +61,10 @@ invariants together. A one-shot site token ties each native registration
 release to its normally completed receipt. A firing call that returns
 true carries a unique receipt for its completed journal entry. The
 terminal observation uses it to recover that call's publication and
-claim trace. If the observed slot is free and no operations are pending,
-the slot is empty and every submission has resolved. The proof excludes a
-final registration release using its recorded recheck and uses tracked
-ownership to rule out a remaining callback elsewhere.
+claim trace. If no operations are pending, the slot is free and empty, and
+every submission has resolved. The proof excludes a final registration
+release using its recorded recheck and uses tracked ownership to rule out a
+remaining callback elsewhere.
 
 ## What a caller can derive
 
@@ -78,12 +78,12 @@ returned for it, the receipt the first `Hook::fire` returned, and what any one
 and id in `called`, and the `Ran` token, which holds the `Offer` of that value.
 It gets the terminal cut and learns:
 
-- Accepted: if the cut has no active operation and sees the slot free, the cut
-  carries the `Runs` token of a finished operation that ran the callback. The
-  call the client passed is that operation exactly when it ran the offered
-  value under the offered id. Asking this of each call shows that one call ran
-  the callback, with the value that was offered, and no other did. This holds
-  also when the call that ran it is not the one that offered it.
+- Accepted: if the cut has no active operation, the cut carries the `Runs`
+  token of a finished operation that ran the callback. The call the client
+  passed is that operation exactly when it ran the offered value under the
+  offered id. Asking this of each call shows that one call ran the callback,
+  with the value that was offered, and no other did. This holds also when the
+  call that ran it is not the one that offered it.
 - Refused: the `Runs` the client passed does not contain the callback. This
   needs no cut.
 
@@ -129,11 +129,16 @@ What the pieces say:
 - The machine keeps every recorded run in the set of exactly one operation,
   active or finished. With no operation active, a callback whose outcome is
   "ran" is therefore in the `Runs` of a finished operation.
+- Only an active operation holds the claim. Beginning an operation hands it one
+  visit, a claim leaves the visit in the slot until the release returns it, and
+  finishing the operation takes the visit back. The slot's mirror counts the
+  visits, and the machine keeps that count equal to the number of active
+  operations.
 - The terminal cut is tied to the machine. Every operation id below `started`
   is in exactly one of `active` and `completed`. The decision and first-fire
   receipts a caller presents belong to completed operations. When `active` is
-  empty and the slot is seen free, the unresolved callbacks are exactly the one
-  the slot holds, or none. With the first fire's receipt there is none.
+  empty, the slot is free and the unresolved callbacks are exactly the one it
+  holds, or none. With the first fire's receipt there is none.
 
 ## Hypotheses the caller still supplies
 
@@ -145,10 +150,6 @@ What the pieces say:
 - A fire returned true, and the caller holds its receipt. A caller whose fires
   all returned false has no receipt to present and derives nothing about the
   accepted callback from the cut.
-- The slot is observed free (the cut holds its payload). The running code holds
-  a claim only inside an operation, but the claim cell does not record which
-  operation holds a claim, so the contract cannot derive this from the
-  hypothesis that no operation is active.
 
 ## What is not derived
 

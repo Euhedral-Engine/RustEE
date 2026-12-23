@@ -9,7 +9,7 @@
 use super::ProtocolKey;
 use super::progress_journal::{TraceJournal, saved_contents};
 use crate::sync::claim_cell::release_site::ReleaseSites;
-use crate::sync::claim_cell::slot_occupancy::SlotOccupancy;
+use crate::sync::claim_cell::slot_occupancy::{SlotOccupancy, Visit};
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -482,6 +482,13 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     property! {
+        returning_is_active(id: nat) {
+            have pending >= set { (id, Phase::Returning) };
+            assert pre.active_ids.contains(id);
+        }
+    }
+
+    property! {
         tracked_operations() {
             assert operations_tracked(pre.next, pre.active_ids, pre.completed);
         }
@@ -686,6 +693,8 @@ pub tracked struct Pending {
     pub tracked phase: CompletionProgress::pending,
     pub tracked held: CompletionProgress::hands,
     pub tracked ran: CompletionProgress::ran_by,
+    /// Lets the operation claim the slot. A claim leaves it in the slot, and finishing needs it back.
+    pub tracked visit: Visit,
 }
 
 impl Pending {
@@ -799,7 +808,7 @@ impl InvariantPredicate<(InstanceId, ProtocolKey, InstanceId, InstanceId), State
         &&& hands.instance_id() == id
         &&& stored.instance_id() == id
         &&& occupant.instance_id() == key.3
-        &&& occupant.value() == stored.value()
+        &&& occupant.value() == (stored.value(), active_ids.value().len())
         &&& issued.instance_id() == key.2
         &&& next.value() == issued.value()
         &&& next.instance_id() == id

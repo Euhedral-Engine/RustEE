@@ -14,6 +14,8 @@ use super::{
     },
     slot,
 };
+#[cfg(verus_keep_ghost)]
+use crate::sync::claim_cell::slot_occupancy::SlotSide;
 use crate::sync::claim_cell::{
     FailedRead, RecordedSite, ReleaseOwner, ReleaseSite, ReleasedMessage,
 };
@@ -194,7 +196,7 @@ pub(super) struct Hook<T> {
 impl<T> Hook<T> {
     pub(super) open spec fn wf(&self) -> bool {
         &&& self.fired.wf()
-        &&& self.slot.wf()
+        &&& self.slot.intact()
         &&& self.slot.registry() == Some(self.fired.ledger().registry())
         &&& self.slot.occupant_owner() == Some(self.fired.ledger().occupant_owner())
         &&& forall|value: Option<Entry<T>>| #[trigger] self.slot.payload_identity(value) == callback_id(value)
@@ -407,7 +409,8 @@ pub(super) fn begin<'a, T>(
     requires
         fired.ledger().call_is(*old(call), CallState::idle()),
         fired.wf(),
-        slot.wf(),
+        slot.intact(),
+        slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
         fired.ledger().key().names(slot),
     ensures
         fired.ledger().call_is(*final(call), CallState::busy(ticket@.element().0)),
@@ -422,6 +425,7 @@ pub(super) fn begin<'a, T>(
         site@.site.element() == ticket@.element().0,
         started@.instance_id() == fired.ledger().id(),
         started@.element() == ticket@.element().0,
+        ticket@.visit@.is_some() == !(decision is Held),
         match decision {
             Registration::Held(guard) =>
                 guard.active() && guard.cell() == slot && guard.ready(view@@) && slot.valid(*guard.payload_value()) && guard.custody_matches()
@@ -441,18 +445,26 @@ pub(super) fn begin<'a, T>(
         let tracked evidence = Evidence { claim: fire_claim, occupant: None, failed: None, attempt: None, read: None };
         return (Registration::Run, Tracked(view), ticket, submission, offer, site, started, Tracked(evidence));
     }
-    let (claim, Ghost(attempt), Tracked(claimed_by), Tracked(failed)) = slot.try_claim_event(order, Tracked(&mut view));
+    let Tracked(mut ticket) = ticket;
+    let ghost entered = ticket;
+    proof {
+        fired.protocol_key_agrees();
+        fired.ledger().visit_custody(entered, entered.visit);
+    }
+    let (claim, Ghost(attempt), Tracked(claimed_by), Tracked(failed)) =
+        slot.try_claim_visiting(order, Tracked(&mut view), Tracked(&mut ticket.visit));
+    proof { fired.ledger().visit_custody(entered, ticket.visit); }
     if let Some(guard) = claim {
         let tracked evidence = Evidence { claim: None, occupant: None, failed: None, attempt: None, read: None };
-        return (Registration::Held(guard), Tracked(view), ticket, submission, offer, site, started, Tracked(evidence));
+        return (Registration::Held(guard), Tracked(view), Tracked(ticket), submission, offer, site, started, Tracked(evidence));
     }
     let (already, Ghost(read), Tracked(read_by), Tracked(fire_claim)) = fired.recheck(order, Tracked(&mut view));
     if already {
-        let ticket = fired.progress().advance(ticket, Ghost(Phase::Invoking));
+        let ticket = fired.progress().advance(Tracked(ticket), Ghost(Phase::Invoking));
         let tracked evidence = Evidence { claim: fire_claim, occupant: None, failed: None, attempt: None, read: None };
         (Registration::Run, Tracked(view), ticket, submission, offer, site, started, Tracked(evidence))
     } else {
-        let ticket = fired.progress().advance(ticket, Ghost(Phase::Returning));
+        let ticket = fired.progress().advance(Tracked(ticket), Ghost(Phase::Returning));
         proof {
             fired.protocol_key_agrees();
             slot.failure_witness_identity(failed.unwrap(), attempt);
@@ -490,6 +502,7 @@ pub(super) fn install<T>(
                 &&& old(guard).payload_value().is_none() && *final(guard).payload_value() == Some(offered)
                 &&& pending@.callbacks() == ticket@.callbacks().remove(offered.permit().element())
                 &&& pending@.ran() == ticket@.ran()
+                &&& pending@.visit == ticket@.visit
                 &&& occupant@.is_some()
                 &&& occupant@.unwrap().instance_id() == progress.id()
                 &&& occupant@.unwrap().element() == offered.permit().element()
@@ -498,6 +511,7 @@ pub(super) fn install<T>(
                 &&& refused == offered && *old(guard).payload_value() == *final(guard).payload_value()
                 &&& pending@.callbacks() == ticket@.callbacks()
                 &&& pending@.ran() == ticket@.ran()
+                &&& pending@.visit == ticket@.visit
                 &&& old(guard).payload_value().is_some()
                 &&& occupant@.is_some()
                 &&& occupant@.unwrap().instance_id() == progress.id()
@@ -555,6 +569,7 @@ pub(super) fn take_and_release<T>(
         progress.owns(pending@), pending@.element() == ticket@.element(),
         pending@.callbacks() =~= ticket@.callbacks().union(callback_set(taken)),
         pending@.ran() == ticket@.ran(),
+        pending@.visit@.is_some(),
         taken.is_some() ==> !ticket@.callbacks().contains(taken.unwrap().permit().element()),
         guard.cell().valid(taken),
         guard.cell().witnesses_release(message@, write@),
@@ -571,10 +586,12 @@ pub(super) fn take_and_release<T>(
         assert(guard.occupancy().is_some());
         assert(guard.occupancy().unwrap().value() == callback_id(before));
     }
-    let pending = progress.take(ticket, guard.tracker());
+    let Tracked(mut pending) = progress.take(ticket, guard.tracker());
     assert(*guard.payload_value() == None);
-    let (write, message) = guard.release_with_view(order, Tracked(view), Ghost(owner));
-    (taken, write, message, pending)
+    let ghost holding = pending;
+    let (write, message) = guard.release_with_view(order, Tracked(view), Ghost(owner), Tracked(&mut pending.visit));
+    proof { progress.visit_custody(holding, pending.visit); }
+    (taken, write, message, Tracked(pending))
 }
 
 #[inline]
@@ -605,6 +622,7 @@ pub(super) fn take_after_fire<T>(
         progress.owns(pending@), pending@.element() == ticket@.element(),
         pending@.callbacks() =~= ticket@.callbacks().union(callback_set(taken)),
         pending@.ran() == ticket@.ran(),
+        pending@.visit@.is_some(),
         taken.is_some() ==> !ticket@.callbacks().contains(taken.unwrap().permit().element()),
         guard.cell().valid(taken),
         guard.cell().witnesses_release(message@, write@),
@@ -630,7 +648,7 @@ pub(super) fn prepare_fire<T>(
     order: &mut LocalOrder,
     Tracked(call): Tracked<&mut Call>,
 ) -> ((first, callback, pending, trace, recorded, claim): PreparedFire<T>)
-    requires fired.wf(), fired.ledger().call_is(*old(call), CallState::idle()), slot.wf(), fired.ledger().key().names(slot), slot.valid(None),
+    requires fired.wf(), fired.ledger().call_is(*old(call), CallState::idle()), slot.intact(), fired.ledger().key().names(slot), slot.valid(None),
         slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
         forall|item: Option<Entry<T>>| #[trigger] slot.payload_identity(item) == callback_id(item),
         forall|operation: nat| #[trigger] slot.valid_release(None, Some(ReleaseOwner::drain(operation))),
@@ -642,6 +660,7 @@ pub(super) fn prepare_fire<T>(
         slot.valid(callback),
         pending@.callbacks() =~= callback_set(callback),
         pending@.ran().is_empty(),
+        pending@.visit@.is_some(),
         first == trace@.first,
         recorded@.instance_id() == fired.ledger().registry(),
         recorded@.element() == (pending@.element().0, None),
@@ -698,6 +717,7 @@ pub(super) fn start_registration<T>(fired: &FiredFlag, Tracked(call): Tracked<&m
         offer@.names(fired.ledger().id(), submission@.element(), offered),
         ticket@.callbacks() == Set::empty().insert(submission@.element()),
         ticket@.ran().is_empty(),
+        ticket@.visit@.is_some(),
         site@.wf(),
         site@.instance.id() == fired.ledger().registry(),
         site@.site.element() == ticket@.element().0,
@@ -743,7 +763,7 @@ pub(super) fn finish<'a, T>(
 ) -> ((result, callback, rechecked, pending, trace, recorded, placed, fire_claim): PreparedRegistration<T>)
     requires
         fired.wf(),
-        slot.wf(),
+        slot.intact(),
         fired.ledger().key().names(slot),
         guard.active(), guard.custody_matches(),
         slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
@@ -770,6 +790,7 @@ pub(super) fn finish<'a, T>(
             Set::empty()
         }),
         pending@.ran().is_empty(),
+        pending@.visit@.is_some(),
         callback.is_some() && result.is_err() ==> callback.unwrap().permit().element() != offered.permit().element(),
         trace@.valid(fired.ledger().key()),
         trace@.unlocked.element().owner.operation == ticket@.element().0,
@@ -902,6 +923,7 @@ pub(super) fn finish_registration<T, C: FnOnce(T)>(
     requires
         progress.wf(),
         progress.owns(ticket@),
+        ticket@.visit@.is_some(),
         progress.call_is(*old(call), CallState::busy(ticket@.element().0)),
         release.1@.instance_id() == progress.id(),
         release.1@.element() == ticket@.element().0,
@@ -990,6 +1012,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
     requires
         progress.wf(),
         progress.owns(ticket@),
+        ticket@.visit@.is_some(),
         progress.call_is(*old(call), CallState::busy(ticket@.element().0)),
         claim.instance_id() == progress.id(),
         first ==> claim.value() == ticket@.element().0,

@@ -11,6 +11,7 @@ use crate::sync::claim_cell::ownership::{
     ReleaseData, claim_history, failure_precedes_free_tip, ordered_messages,
     release_still_in_history,
 };
+use crate::sync::claim_cell::slot_occupancy::SlotSide;
 use euhedral_weak_memory::atomic_weak::full_fence::{
     Event, EventKind, recheck_after_publication, retry_after_fence, sequenced_before,
 };
@@ -264,7 +265,7 @@ pub(super) proof fn sample_terminal<T>(
 ) -> (tracked cut: TerminalCut<Option<Entry<T>>>)
     requires
         fired.wf(),
-        slot.wf(),
+        slot.intact(),
         slot.registry() == Some(fired.ledger().registry()),
         slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
         forall|item: Option<Entry<T>>| #[trigger] slot.payload_identity(item)
@@ -290,12 +291,12 @@ pub(super) proof fn sample_terminal<T>(
         },
         cut.first_operation.is_some() == first.is_some(),
         first.is_some() ==> cut.first_operation == Some(first.unwrap().element()),
-        cut.active.is_empty() && cut.payload.is_some() ==> cut.unresolved == super::progress::callback_set(cut.payload.unwrap()),
-        cut.active.is_empty() && cut.first_operation.is_some() && cut.payload.is_some()
+        cut.active.is_empty() ==> cut.payload.is_some() && cut.unresolved == super::progress::callback_set(cut.payload.unwrap()),
+        cut.active.is_empty() && cut.first_operation.is_some()
             ==> cut.payload.unwrap().is_none() && cut.unresolved.is_empty(),
         cut.active.is_empty() && cut.first_operation.is_some() && cut.last.is_some()
             ==> !cut.last.unwrap().owner.is_registration(),
-        decision.is_some() && cut.active.is_empty() && cut.first_operation.is_some() && cut.payload.is_some() ==> {
+        decision.is_some() && cut.active.is_empty() && cut.first_operation.is_some() ==> {
             let (id, accepted) = decision.unwrap().element();
             &&& cut.outcomes.dom().contains(id)
             &&& cut.outcomes[id] == accepted
@@ -321,7 +322,6 @@ pub(super) proof fn sample_terminal<T>(
         let owner = if last.is_some() { last.unwrap().owner.operation } else { 0 };
         let tracked physical = if last_site.is_some() { Some(last_site.tracked_borrow()) } else { None };
         let tracked tracked_occupant = if occupant.is_some() { Some(occupant.tracked_borrow()) } else { None };
-        assert(occupant.is_some() ==> Some(occupant.unwrap().instance_id()) == slot.occupant_owner());
         let tracked operations = ledger.completed_at_cut(ledger_credit, owner, physical, tracked_occupant, decision, first);
         let registration_record = if operations.registrar.is_some() {
             Some(operations.registrar.unwrap().unlocked.element())
@@ -405,7 +405,7 @@ pub(super) proof fn accepted_ran_once_refused_never<T>(
     ensures
         !decision.element().1 ==> !returned.value().contains(decision.element().0),
         returned.value().contains(decision.element().0) ==> called == Some((offered, decision.element().0)),
-        decision.element().1 && cut.active.is_empty() && cut.payload.is_some() ==> {
+        decision.element().1 && cut.active.is_empty() ==> {
             &&& cut.run.is_some()
             &&& cut.run.unwrap().instance_id() == hook.fired.ledger().id()
             &&& cut.completed.contains(cut.run.unwrap().key())
