@@ -1014,45 +1014,61 @@ mod model {
 
 #[test]
 fn an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper() {
-    let queue = PartitionedSpscQueue::<u64>::with_partitions(2, 4);
-    let busy = queue.partition(1).unwrap();
-
-    let Some(producer) = busy.try_producer() else {
-        panic!("expected the second partition's producer");
-    };
-    assert!(queue.try_producer().is_none());
-    assert!(queue.partition(0).unwrap().try_producer().is_some());
-    drop(producer);
-
-    let Some(consumer) = busy.try_consumer() else {
-        panic!("expected the second partition's consumer");
-    };
-    assert!(queue.try_consumer().is_none());
-    assert!(queue.partition(0).unwrap().try_consumer().is_some());
-    drop(consumer);
-
-    assert!(queue.try_producer().is_some());
-    assert!(queue.try_consumer().is_some());
+    let queue = PartitionedSpscQueue::<u64>::with_partitions(4, 4);
+    for held in 0..queue.partitions() {
+        let busy = queue.partition(held).unwrap();
+        let producer = busy.try_producer().expect("the producer starts free");
+        let consumer = busy.try_consumer().expect("the consumer starts free");
+        assert!(queue.try_producer().is_none());
+        assert!(queue.try_consumer().is_none());
+        assert!(busy.try_producer().is_none());
+        assert!(busy.try_consumer().is_none());
+        for index in 0..held {
+            let earlier = queue.partition(index).unwrap();
+            assert!(
+                earlier.try_producer().is_some(),
+                "producer {index} before {held}"
+            );
+            assert!(
+                earlier.try_consumer().is_some(),
+                "consumer {index} before {held}"
+            );
+        }
+        drop(producer);
+        drop(consumer);
+        assert!(queue.try_producer().is_some());
+        assert!(queue.try_consumer().is_some());
+    }
 }
 
 #[test]
 fn clearing_contended_partitions_leaves_every_partition_intact() {
-    let (queue, producer, consumer) = PartitionedMpmcQueue::with_partitions_and_handles(2, 4);
-    assert_eq!(producer.offer_to(0, 7), Ok(()));
-    assert_eq!(producer.offer_to(1, 9), Ok(()));
+    let (queue, producer, consumer) = PartitionedMpmcQueue::with_partitions_and_handles(4, 4);
+    for index in 0..queue.partitions() {
+        assert_eq!(producer.offer_to(index, index), Ok(()));
+    }
 
-    assert_eq!(
-        consumer.peek_partition_with(1, |value| {
+    for held in 0..queue.partitions() {
+        let value = consumer.peek_partition_with(held, |value| {
             assert!(!consumer.clear());
-            assert!(!consumer.clear_partition(1));
-            assert_eq!(consumer.poll_partition(1), None);
+            assert!(!consumer.clear_partition(held));
+            assert_eq!(consumer.poll_partition(held), None);
+            for index in 0..held {
+                assert_eq!(
+                    consumer.peek_partition_with(index, |item| *item),
+                    Some(index)
+                );
+            }
             *value
-        }),
-        Some(9)
-    );
-
-    assert_eq!(consumer.peek_partition_with(0, |value| *value), Some(7));
-    assert_eq!(consumer.peek_partition_with(1, |value| *value), Some(9));
+        });
+        assert_eq!(value, Some(held));
+    }
+    for index in 0..queue.partitions() {
+        assert_eq!(
+            consumer.peek_partition_with(index, |item| *item),
+            Some(index)
+        );
+    }
     assert!(consumer.clear());
     assert!(queue.is_empty());
 }

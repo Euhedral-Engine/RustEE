@@ -471,7 +471,11 @@ impl QueueClaim {
     #[inline(always)]
     pub(super) fn release_right(&self, Tracked(right): Tracked<ConsumerRight>) -> (released: Tracked<FlagReleased>)
         requires belongs_to(right, self.id()), self.ready(),
-        ensures released@.flag() == self.id(), released@.cell() == self.loc(), released@.store().timestamp > right.0@.0,
+        ensures
+            released@.flag() == self.id(), released@.cell() == self.loc(),
+            released@.store().timestamp > right.0@.0,
+            released@.store().order == Ordering::Release,
+            released@.store().message_view.contains(right.1@),
         opens_invariants [self.namespace()]
         no_unwind
     {

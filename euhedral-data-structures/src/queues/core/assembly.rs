@@ -49,6 +49,8 @@ use recycler::RecyclerStart;
 #[cfg(verus_keep_ghost)]
 use std::ptr;
 use std::sync::atomic::AtomicUsize;
+#[cfg(verus_keep_ghost)]
+use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -58,7 +60,7 @@ use super::storage::PointsTo;
 use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
-use crate::queues::consumer_claim::{ConsumerRight, FlagRefused};
+use crate::queues::consumer_claim::{ConsumerRight, FlagRefused, FlagReleased};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 #[cfg(verus_keep_ghost)]
@@ -181,12 +183,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// Releases the multi-consumer claim taken from this core.
     #[inline(always)]
     pub(in crate::queues) fn release_claim_right(&self, Tracked(right): Tracked<ConsumerRight>)
+        -> (released: Tracked<FlagReleased>)
         requires belongs_to(right, self.claim_flag()),
+        ensures
+            released@.flag() == self.claim_flag(), released@.cell() == self.claim_cell(),
+            released@.store().timestamp > right.0@.0,
+            released@.store().order == Ordering::Release,
+            released@.store().message_view.contains(right.1@),
         opens_invariants [claim_namespace()]
         no_unwind
     {
         proof { use_type_invariant(self); }
-        let _ = padded_get(&self.mc_lock).release_right(Tracked(right));
+        padded_get(&self.mc_lock).release_right(Tracked(right))
     }
 
     pub(in crate::queues) closed spec fn configuration(&self) -> Config { padded_inner(self.config) }

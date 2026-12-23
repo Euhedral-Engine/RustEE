@@ -13,20 +13,18 @@ prefix before discarding any items and releases precisely the acquired
 claims on refusal or unwind. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
 still ties those rights to the native queue and invokes its discard.
 
-The public single-queue clear states what it observed: one claim attempt on
-that queue with the result it returned, and, when the claim was taken, the
-queue in both its acquired and its released claims. A refused clear lists no
-acquired or released claim. A clear that returns without trying the claim does
-not verify. The clear also returns a receipt that only the checked clear creates: the
-finished drain when it cleared, or the claim flag's refusal when it did not. The clear
-of a set of queues returns one in the same way, naming the queue it stopped at.
+A [clear receipt](../../src/queues/queue/consumer_claims.rs) records the
+completed drain or the claim flag that refused the attempt. Clearing a set
+of queues also identifies the partition where acquisition stopped. For
+each acquired claim the receipt retains a Release store on that same flag
+and atomic cell. Its timestamp follows acquisition and its message covers
+the view acquired with that claim. On refusal these stores cover exactly
+the acquired prefix. On success they cover every queue.
 
-Releasing a claim is verified. A claim carries a type invariant that ties its
-right to the claim flag of the consumer it was taken from, and the release
-passes that right to a small helper on the core. Three helpers stay outside
-the proof: the discard calls the native drain, which is unsafe and unverified;
-the one-element slice wraps `std::slice::from_ref`; and the empty-claims
-forget wraps `mem::forget`.
+The [checked release](../../src/queues/consumer_claim.rs) consumes the
+claim's right. The native drain under that claim, the one-element slice
+and the disposal of the empty guard remain trusted. The native Drop hook
+runs the checked release loop during unwinding.
 
 A receipt is a tracked value, and a tracked value may be dropped. A body that
 takes the claim, loses it, and then returns a second refusal in its place

@@ -10,7 +10,7 @@ mod role_drop;
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
 use crate::queues::chunk::ReceiverFront;
-use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused};
+use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused, FlagReleased};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 use crate::queues::consumer_reader::ReaderLease;
@@ -19,6 +19,8 @@ use crate::queues::role_access::RoleRight;
 use euhedral_weak_memory::thread_view::ThreadView;
 use std::marker::PhantomData;
 use std::sync::Arc;
+#[cfg(verus_keep_ghost)]
+use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 
 pub(super) mod sealed {
@@ -430,7 +432,13 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     /// Releases the multi-consumer claim taken from this queue.
     #[inline(always)]
     pub(in crate::queues) fn release_claim_right(&self, Tracked(right): Tracked<ConsumerRight>)
+        -> (released: Tracked<FlagReleased>)
         requires belongs_to(right, self.arc().claim_flag()),
+        ensures
+            released@.flag() == self.arc().claim_flag(), released@.cell() == self.arc().claim_cell(),
+            released@.store().timestamp > right.0@.0,
+            released@.store().order == Ordering::Release,
+            released@.store().message_view.contains(right.1@),
         opens_invariants [claim_namespace()]
         no_unwind
     {
