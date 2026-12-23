@@ -67,6 +67,7 @@ impl MpEpochHistory {
                 <==> self.positions().contains_key(stamp),
             point.hist().is_max_timestamp(self.tip()),
             self.positions().contains_key(self.tip()),
+            self.positions().contains_key(self.installed()),
             forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp)
                 || !(self.installed() <= stamp <= self.tip()),
             forall |stamp: nat| #[trigger] self.positions().contains_key(stamp)

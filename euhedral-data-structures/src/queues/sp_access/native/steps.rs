@@ -579,6 +579,7 @@ impl QueueWord {
             reveal(INCREMENT);
             assert(RESIZING == 1) by (compute_only);
             assert(epochs.positions()[epochs.tip()] <= claim.sample().logical_tail + window);
+            assert(progress.positions()[progress.tip()] == claim.sample().logical_tail + 1);
         }
         {
             proof_with! { Tracked(&mut *claim), Tracked(&mut *epoch), Tracked(&mut *epochs),
