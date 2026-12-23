@@ -109,7 +109,14 @@ built. A multi-producer queue never resets an entry marker, so its predicate
 requires the packet's marker to start entered, and the consumer shows that
 from its own predecessor right when it returns a chunk. A single-producer
 queue accepts any marker it may reset. The recorded start of an entered marker
-is only the position its next owner gives it, and a ghost step sets it. The
+is only the position its next owner gives it, and a ghost step sets it. The kind
+is fixed once, where the pool is built (`starts_recycler(P::MULTI, ..)`), and the
+producer-side pop takes it from that statement. The consumer's handoff contract
+says only that the pool's predicate equals `live_accepts` for some kind: the
+consumer does not know the producer type, and a caller cannot pick the kind,
+because the equation has to hold for the pool it already holds. If the consumer
+path later needs the kind itself, it must be carried in the recycler custody,
+not read from that existential. The
 consumer builds the packet when it retires the predecessor, and the pop hands the
 chunk out with the view it was sealed at, so the allocator can recover the
 packet for that exact chunk. The allocating caller that restages a recovered
