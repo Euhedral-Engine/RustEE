@@ -12,6 +12,7 @@ use euhedral_weak_memory::atomic_weak::{
 use euhedral_weak_memory::thread_view::ThreadView;
 use std::sync::atomic::Ordering;
 use vstd::prelude::*;
+use vstd::wrapping::i64_specs::wrapping_add;
 
 use super::coherence::{
     claim_keeps, coherent, epoch_append_keeps, epoch_load_before_recurrence, epoch_no_wrap,
@@ -24,7 +25,7 @@ use super::head_cover::{
     head_no_wrap_renewed, head_no_wrap_same_position,
 };
 use super::{MpEpochHistory, MpTailHistory};
-use crate::queues::queue_utils::RESIZING;
+use crate::queues::queue_utils::{INCREMENT, RESIZING};
 use crate::queues::sp_access::verus::{HeadRight, TicketEvidence};
 use crate::queues::verus::sp_credit::TICKET_PERIOD;
 
@@ -53,6 +54,33 @@ pub(in crate::queues) proof fn producer_state_valid(
     requires producer_state(tails, tail, epochs, epoch, head, window, view),
     ensures tails.valid(tail), epochs.valid(epoch), head.valid(),
 {
+}
+
+/// An even claim leaves the resizing bit of an unfrozen ticket clear.
+pub(in crate::queues) proof fn claim_ticket_unfrozen(current: i64, count: i64)
+    requires current & RESIZING == 0, count % 2 == 0,
+    ensures wrapping_add(current, count) & RESIZING == 0,
+{
+    reveal(RESIZING);
+    reveal(INCREMENT);
+    assert(RESIZING == 1) by (compute_only);
+    let sum = wrapping_add(current, count);
+    assert(sum == current + count || sum == current + count - 0x1_0000_0000_0000_0000
+        || sum == current + count + 0x1_0000_0000_0000_0000);
+    assert(sum & 1 == 0) by (bit_vector)
+        requires current & 1 == 0, count % 2 == 0,
+            sum == current + count || sum == current + count - 0x1_0000_0000_0000_0000
+                || sum == current + count + 0x1_0000_0000_0000_0000;
+}
+
+/// A freeze ticket carries the resizing bit.
+pub(in crate::queues) proof fn freeze_ticket_frozen(current: i64)
+    ensures (current | RESIZING) & RESIZING != 0,
+{
+    reveal(RESIZING);
+    reveal(INCREMENT);
+    assert(RESIZING == 1) by (compute_only);
+    assert((current | 1i64) & 1i64 != 0) by (bit_vector);
 }
 
 /// A load that changes no history only grows the view.
@@ -176,7 +204,7 @@ pub(in crate::queues) proof fn claim_won(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
     epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, after_tails: MpTailHistory,
     after: AtomicPointsTo<i64>, old_view: ThreadView, new_view: ThreadView, current: i64,
-    stored: i64, event: UpdateData, credit: TicketEvidence, position: int, written: TicketEvidence,
+    stored: i64, event: UpdateData, credit: TicketEvidence, position: int,
 )
     requires
         producer_state(tails, tail, epochs, epoch, head, window, old_view),
@@ -187,8 +215,6 @@ pub(in crate::queues) proof fn claim_won(
         stored & RESIZING == 0, position % 2 == 0,
         credit.recorded(epoch, old_view), epochs.positions().contains_key(credit.observation().stamp),
         position <= epochs.positions()[credit.observation().stamp],
-        written.observation().stamp == event.load_timestamp + 1,
-        written.recorded(after, new_view),
     ensures producer_state(after_tails, after, epochs, epoch, head, window, new_view),
 {
     claim_keeps(
