@@ -66,12 +66,48 @@ the slot is empty and every submission has resolved. The proof excludes a
 final registration release using its recorded recheck and uses tracked
 ownership to rule out a remaining callback elsewhere.
 
-The native API delegates to the same checked registration and firing
-functions. Its callback dispatcher invokes the supplied box when given
-ownership. A normal registration records the disposition of its exact
-submission. A refusal consumes that permit and returns the original
-callback. An acceptance can still be awaiting delivery. The checked
-terminal caller connects its registration and first-fire receipts to the
-simultaneous cut and recovers one normal invocation for that submission.
-The Rust guard lifetime and boxed dispatch are part of the reviewed
-boundary.
+## What a caller can derive
+
+These are the statements of the verified generic protocol (`Hook::register`,
+`Hook::fire`, `sample_terminal`). Each is an `ensures` that a mutation of the
+body breaks.
+
+- A refusal has a reason. A refused registration returns its callback
+  unchanged together with evidence of one of three things: the hook had fired
+  and the callback runs, so it is not refused; the slot held another callback
+  (its permit is the occupant); or the registration's claim failed and a
+  recheck then read the unfired initial value.
+- "Already fired" is a fact. A registration or recheck that reports fired
+  carries a persistent claim to the one first publication. All claims of one
+  hook agree on the same operation id, and only a call that swapped false
+  to true holds the first-fire receipt.
+- An invocation is exported. Each run of a callback returns an `Invoked`
+  token for the operation that owned it, only when a callback was taken. The
+  machine records the token in `invoked`, and `invoked` holds an id exactly
+  when its callback's outcome is recorded as run. A call that is not the first
+  fire returns no callback and no invoked token.
+- The terminal cut is tied to the machine. Every operation id below
+  `issued` is exactly one of `active` and `completed`. The decision and
+  first-fire receipts a caller presents belong to completed operations. When
+  `active` is empty, the unresolved callbacks are exactly the one the slot
+  holds, or none.
+- Hence a caller that holds the receipts of all operations it started, and
+  knows no other operation exists, derives that `active` is empty, and from
+  the recorded decision and the first fire that its accepted callback ran
+  exactly once.
+
+## What is not derived
+
+- The public `CompletionHook::register` and `fire` hand out no receipts. Their
+  callback type is `Box<dyn FnOnce() + Send>`, which Verus cannot see (a dyn
+  with two traits), so no verified function can wrap them without a trusted
+  body. A proven caller reaches the guarantees through the generic `Hook`
+  with a runner it can prove, not through the public type. The native public
+  functions are the reviewed boundary: they pass `|callback| callback()` and
+  drop the receipts.
+- Operation ids come from a per-hook counter, so two true fires are shown to
+  carry the same operation id only through the first-fire claim, not through
+  a global history of calls.
+- The Rust guard lifetime and the boxed dispatch are part of the reviewed
+  boundary. The checked client `check_delivery` is dead code that only
+  exercises the shapes of the generic functions.
