@@ -12,7 +12,10 @@ Explicit reservation grows that range, and cloning and clearing preserve
 it. Cloning relates each key to the source key at the same slot. The clone
 keeps heap order when cloning preserves key comparisons. The insertion proof uses the [vector capacity boundary](../../src/collections/vec_support.rs)
 to keep mutations within reserved storage. The proof assumes stable, lawful
-`Ord` and `PartialOrd` comparisons that return normally.
+`Ord` and `PartialOrd` comparisons that return normally. Every operation that
+reorders keys requires `lawful_key_order` and the key type's
+`models_rust_comparisons`. No verified code calls the heap, so the caller
+supplies both for its key type.
 The [heap ordering proof](../../src/collections/verus/indexed_heap.rs) checks the
 lookup table and order after each mutation. Rust tests exercise allocation
 reuse and the standard vector cleanup when a key destructor unwinds.
