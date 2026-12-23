@@ -1,0 +1,53 @@
+// verus: proven
+//! The packet that proves a detached chunk empty.
+
+use super::super::{Chunk, SlotStorage};
+use crate::queues::sp_access::verus::EntryRight;
+use crate::queues::verus::sp_credit::sees_latest;
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+use std::ptr;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+/// The latest EMPTY history and uninitialized payload of every slot, the null successor
+/// history and the original entry marker, with the stamp of the successor's null.
+pub(in crate::queues) type VacantChunk<T, S> = (
+    <S as crate::queues::chunk::sealed::Sealed>::Initialization,
+    AtomicPointsTo<*mut Chunk<T, S>>,
+    Ghost<nat>,
+    EntryRight,
+);
+
+/// The packet covers exactly the slots of `chunk` (`slots_vacant` is an iff on the index set),
+/// its null successor cell and its original entry marker, all latest at `view`.
+pub(in crate::queues) open spec fn vacant_chunk<T, S: SlotStorage<T>>(
+    chunk: Chunk<T, S>, packet: VacantChunk<T, S>, view: ThreadView,
+) -> bool {
+    &&& S::slots_vacant(chunk.slot_values(), packet.0)
+    &&& view.contains(S::vacancy_view(packet.0))
+    &&& packet.1.loc() == chunk.successor_location()
+    &&& packet.1.hist().get_value(packet.2@) == Some(ptr::null_mut::<Chunk<T, S>>())
+    &&& sees_latest(packet.1, view, packet.2@)
+    &&& packet.3.valid()
+    &&& packet.3.word().loc() == chunk.entry_location()
+    &&& view.contains(packet.3.reset_seen())
+    &&& sees_latest(packet.3.word(), view, packet.3.latest())
+}
+
+pub(in crate::queues) proof fn later_vacancy<T, S: SlotStorage<T>>(
+    chunk: Chunk<T, S>, packet: VacantChunk<T, S>, earlier: ThreadView, current: ThreadView,
+)
+    requires vacant_chunk(chunk, packet, earlier), current.contains(earlier),
+    ensures vacant_chunk(chunk, packet, current),
+{
+    ThreadView::contains_trans(current, earlier, S::vacancy_view(packet.0));
+    ThreadView::contains_trans(current, earlier, packet.3.reset_seen());
+    packet.1.get_timestamp_monotonic(current, earlier);
+    packet.3.word().get_timestamp_monotonic(current, earlier);
+}
+
+} // verus!

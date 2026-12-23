@@ -4,7 +4,9 @@
 mod indexing;
 mod recycling;
 mod retirement;
+pub(super) mod vacancy;
 
+use super::boxed_storage::VacantChunk;
 use super::{ChunkEntry, ChunkNext, Ring, SlotStorage, TaggedSlot, ring_length};
 use std::marker::PhantomData;
 #[cfg(verus_keep_ghost)]
@@ -19,7 +21,9 @@ use crate::queues::verus::chunk_reuse::capacity_fits;
 use crate::queues::verus::chunk_window::{PayloadPredicate, PayloadView, RingInvariant, SideRight};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
-use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::{ViewAt, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 
@@ -32,6 +36,8 @@ pub(crate) struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(crate) consumer_entered: ChunkEntry,
     #[allow(dead_code, reason = "the exclusive terminal packet is erased")]
     terminal: Tracked<Option<(S::Terminal, ViewSeen)>>,
+    #[allow(dead_code, reason = "the recycler's vacancy packet is erased")]
+    recycled: Tracked<Option<ViewAt<VacantChunk<T, S>>>>,
     _marker: PhantomData<T>,
 }
 
@@ -39,6 +45,13 @@ verus! {
 
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(in crate::queues) closed spec fn slot_values(&self) -> Seq<S> { self.slots@ }
+
+    pub(in crate::queues) closed spec fn recycle_view(&self) -> Option<ThreadView> {
+        match self.recycled@ {
+            Some(sealed) => Some(sealed.thread_view()),
+            None => None,
+        }
+    }
 
     pub(in crate::queues) closed spec fn terminal_empty(&self) -> bool {
         self.terminal@.is_none()
@@ -92,6 +105,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         )
         ensures
             (*result).slot_values().len() == len,
+            result.terminal_empty(), result.recycle_view().is_none(),
             (*result).successor_location() == entered.3@.loc(),
             entered.3@.hist().is_singleton(entered.5@, (ptr::null_mut::<Self>(), entered.4@@)),
             entered.3@.get_timestamp(entered.4@@) == Some(entered.5@),
@@ -137,7 +151,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         },
         ensures
             (*result).slot_values() == slots@,
-            result.terminal_empty(),
+            result.terminal_empty(), result.recycle_view().is_none(),
             (*result).successor_location() == initial.0@.loc(),
             initial.0@.hist().is_singleton(initial.2@, (ptr::null_mut::<Self>(), initial.1@@)),
             initial.0@.get_timestamp(initial.1@@) == Some(initial.2@),
@@ -178,6 +192,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
             next,
             consumer_entered,
             terminal: verus_exec_expr! { Tracked(None) },
+            recycled: verus_exec_expr! { Tracked(None) },
             _marker: PhantomData,
         })
     }
