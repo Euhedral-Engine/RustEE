@@ -335,6 +335,13 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
         &&& self.held_front().is_none()
+        &&& self.role_bound()
+        &&& self.carried_reader() matches Some(reader) ==> reader.ready_to_return()
+    }
+
+    /// The handle carries the right and the reader of its flag, whether or not the reader is
+    /// lent to a held front: `release_bound` adds that no front is held and the reader is home.
+    pub(in crate::queues) open spec fn role_bound(&self) -> bool {
         &&& self.arc().role_fields().consumer_flag().ready()
         &&& self.carried() matches Some(right)
         &&& right.matches(&self.arc().role_fields().consumer_flag())
@@ -342,7 +349,6 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         &&& self.carried_reader() matches Some(reader) ==> {
             &&& reader.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
             &&& reader.head() == self.arc().head_counter().loc()
-            &&& reader.ready_to_return()
             &&& reader.parking_id() == right.parking_id()
             &&& self.arc().role_fields().consumer_flag().initial_reader_view().is_none() && reader.parking_id().is_some()
                 ==> reader.parking_receipt().is_some()

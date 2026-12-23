@@ -57,7 +57,7 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 && lease.physical().id() == old(self).arc().compact_bounded_protocol().reader_id(),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
-            final(view)@.contains(old(view)@), final(self).accessible_at(final(view)@),
+            final(view)@.contains(old(view)@), final(self).accessible_at(final(view)@), final(self).role_bound(),
             ({
                 let prior = old(self).carried_reader().unwrap().physical();
                 observed@.at(old(self).arc().compact_bounded_protocol().window_key(), prior@.ticket,
@@ -180,17 +180,16 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 &&& front.repeats(&old(self).arc().compact_bounded_protocol(), old(self).carried_reader().unwrap().physical())
             },
             old(self).accessible_at(old(view)@),
-            old(self).carried() matches Some(right) && right.matches(&old(self).arc().role_fields().consumer_flag()),
+            old(self).role_bound(),
             !old(self).arc().without_bounded_protocol(),
             old(self).arc().compact_bounded_protocol().matches_core(&*old(self).arc()),
             old(self).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
             old(self).carried_reader() matches Some(lease) && lease.held_idle_valid()
-                && lease.physical().id() == old(self).arc().compact_bounded_protocol().reader_id()
-                && lease.matches(old(self).arc().role_fields().consumer_flag().id(), old(self).carried().unwrap().stamp()),
+                && lease.physical().id() == old(self).arc().compact_bounded_protocol().reader_id(),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
             final(view)@.contains(old(view)@), final(self).accessible_at(final(view)@),
-            final(self).held_front() == old(self).held_front(),
+            final(self).held_front() == old(self).held_front(), final(self).role_bound(),
             ({
                 let prior = old(self).carried_reader().unwrap().physical();
                 observed@.at(old(self).arc().compact_bounded_protocol().window_key(), prior@.published,

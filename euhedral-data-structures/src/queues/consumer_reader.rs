@@ -51,6 +51,11 @@ impl ReaderProgress {
     pub(in crate::queues) open spec fn at_published_head(self) -> bool {
         !self.claimed() && !self.loaned() && self.ticket == self.published
     }
+
+    /// The reader before its claim on the published front: the same progress with no claim or loan.
+    pub(in crate::queues) open spec fn unclaimed(self) -> ReaderProgress {
+        ReaderProgress { ticket: self.published, claim: None, loan_floor: None, ..self }
+    }
 }
 
 pub(in crate::queues) type PhysicalReader = GhostVar<ReaderProgress>;

@@ -7,7 +7,8 @@ use crate::queues::chunk::boxed_storage::CompactReadParts;
 use crate::queues::chunk::boxed_storage::bounded_poll_types::{
     CompactEnqueueEvidence, CompactPollEvidence,
 };
-use crate::queues::chunk::{CompactPointer, PointerSlot};
+use crate::queues::chunk::{CompactPointer, PointerSlot, ReceiverFront};
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -139,6 +140,16 @@ impl<T: CompactPointer> BoundedRead<T> for PointerSlot<T> {
 
     open spec fn vacancy() -> *mut u8 { core::ptr::null_mut() }
 
+    open spec fn held_ready(
+        core: &Core<T, Self>, front: HeldCompactFront<T>, reader: PhysicalReader, view: ThreadView,
+    ) -> bool {
+        &&& front.at_core(core, reader)
+        &&& front.repeats(&core.compact_bounded_protocol(), reader)
+        &&& front.visible(view)
+    }
+
+    open spec fn held_item(front: HeldCompactFront<T>) -> Option<T> { Some(front.item()) }
+
     closed spec fn result_matches(core: &Core<T, Self>, item: Option<T>, evidence: Self::Evidence) -> bool {
         let protocol = core.compact_bounded_protocol();
         let events = evidence.events;
@@ -166,6 +177,8 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
         _role: Tracked<&RoleRight>,
         _reader: Tracked<&mut PhysicalReader>,
         _view: Tracked<&mut ViewSeen>,
+        _held: Tracked<Option<ReceiverFront<Self>>>,
+        _credit: Tracked<Option<OpenInvariantCredit>>,
     ) -> ConsumeOutcome<T, Self> {
         let _protocol = verus_exec_expr! { core.borrow_compact_bounded_protocol() };
         proof_decl! {
@@ -174,11 +187,18 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
             let tracked role = _role.get();
             let tracked reader = _reader.get();
             let tracked view = _view.get();
+            let tracked held = _held.get();
+            let tracked credit = _credit.get();
             let ghost before = view@;
-            let ghost prior = reader@;
+            let ghost prior = reader@.unclaimed();
             let ghost binding = core.binding_for_slots(protocol.slot_values());
             let tracked cursor;
             let ghost sample;
+        }
+        proof! {
+            if let Some(front) = &held {
+                front.project_core(core, *reader);
+            }
         }
         // SAFETY: The consumer owns the published head of the stationary allocation.
         let (slot, head) = unsafe {
@@ -188,12 +208,17 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
             }
             core.bounded_front_slot::<CompactReadParts<T>, (), *mut u8>()
         };
+        proof! {
+            if let Some(front) = &held {
+                front.visible_later(before, view@);
+            }
+        }
         proof_decl! { let ghost events; let tracked receipt; }
         // SAFETY: This is the exact bounded front selected by the same exclusive consumer.
         let item = unsafe {
             proof_with! {
                 Tracked(protocol), Tracked(role), Tracked(reader), Tracked(view), Tracked(cursor), Ghost(sample),
-                    Tracked(None), Tracked(None) => (Ghost(events), Tracked(receipt))
+                    Tracked(held), Tracked(credit) => (Ghost(events), Tracked(receipt))
             }
             slot.poll_bounded_payload(core, head)
         };

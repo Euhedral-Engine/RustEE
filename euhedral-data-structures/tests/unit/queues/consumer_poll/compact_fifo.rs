@@ -81,7 +81,7 @@ fn the_ordered_compact_handle_poll_returns_the_offered_value<T: CompactPointer>(
     }
     // SAFETY: The consumer owns the enrolled reader of this same stationary queue.
     let result = unsafe {
-        proof_with! { Tracked(&mut view) => Tracked(evidence) }
+        proof_with! { Tracked(&mut view), Tracked(None) => Tracked(evidence) }
         consumer.poll_bounded_checked()
     };
     proof! {

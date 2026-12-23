@@ -118,7 +118,14 @@ claim side is still open: the flag's invariant does not yet store the receipt
 on release, so a winning claim cannot take it out and unpark the reader.
 
 The [public poll](../../src/queues/queue/spsc.rs) calls `Core::sc_poll`.
-The bounded clients exercise `poll_bounded_checked`. The public loop
+The bounded clients exercise `poll_bounded_checked`.
+When the handle holds a compact front from a peek, the same checked poll
+takes that front and its credit (ghost parameters only), repeats the front's
+Acquire and returns exactly the held item; the handle then holds no front and
+its lease is home again. `BoundedRead::held_ready` and `held_item` state this
+for each slot type: the tagged slot lends no front, so none is ready. A client
+peeks, peeks again, polls the held item and polls normally; the second poll
+reads the next ticket. The public loop
 still needs to carry the same slot custody through its native poll path.
 
 The [public peek](../../src/queues/queue/spsc.rs) calls `Core::sc_peek`.

@@ -3,11 +3,12 @@
 
 use super::super::{BoundedConsume, Core, PhysicalReader, RoleRight, ViewSeen};
 use super::{BoundedRead, ConsumeOutcome};
-use crate::queues::chunk::TaggedSlot;
 use crate::queues::chunk::boxed_storage::bounded_poll_types::{
     TaggedEnqueueEvidence, TaggedPollEvidence,
 };
 use crate::queues::chunk::boxed_storage::{TaggedReadParts, TaggedVacancy};
+use crate::queues::chunk::{ReceiverFront, TaggedSlot};
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -106,6 +107,13 @@ impl<T> BoundedRead<T> for TaggedSlot<T> {
 
     open spec fn vacancy() -> u8 { EMPTY }
 
+    /// The tagged storage lends no front, so no held front is ready.
+    open spec fn held_ready(core: &Core<T, Self>, front: (), reader: PhysicalReader, view: ThreadView) -> bool {
+        false
+    }
+
+    open spec fn held_item(front: ()) -> Option<T> { None }
+
     closed spec fn result_matches(core: &Core<T, Self>, item: Option<T>, evidence: Self::Evidence) -> bool {
         let protocol = core.tagged_bounded_protocol();
         let events = evidence.events;
@@ -132,6 +140,8 @@ impl<T> BoundedConsume<T> for TaggedSlot<T> {
         _role: Tracked<&RoleRight>,
         _reader: Tracked<&mut PhysicalReader>,
         _view: Tracked<&mut ViewSeen>,
+        _held: Tracked<Option<ReceiverFront<Self>>>,
+        _credit: Tracked<Option<OpenInvariantCredit>>,
     ) -> ConsumeOutcome<T, Self> {
         let _protocol = verus_exec_expr! { core.borrow_tagged_bounded_protocol() };
         proof_decl! {
@@ -141,7 +151,7 @@ impl<T> BoundedConsume<T> for TaggedSlot<T> {
             let tracked reader = _reader.get();
             let tracked view = _view.get();
             let ghost before = view@;
-            let ghost prior = reader@;
+            let ghost prior = reader@.unclaimed();
             let ghost binding = core.binding_for_slots(protocol.slot_values());
             let tracked cursor;
             let ghost sample;
