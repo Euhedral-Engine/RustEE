@@ -66,6 +66,48 @@ pub(in crate::queues) closed spec fn initialized_compact<T: CompactPointer>(
 }
 
 
+/// Every physical slot owns its latest null pointer word.
+pub(in crate::queues) closed spec fn vacant_compact<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, vacancy: CompactInitialization,
+) -> bool {
+    &&& forall |i: usize| #[trigger] vacancy.0.contains_key(i) <==> i < slots.len()
+    &&& forall |i: usize| i < slots.len() ==> {
+        let (point, clear) = #[trigger] vacancy.0[i];
+        &&& point.loc() == slots[i as int].ptr.loc()
+        &&& point.hist().get_value(clear@.0) == Some(ptr::null_mut::<u8>())
+        &&& sees_latest(point, clear@.1, clear@.0)
+        &&& vacancy.1@.contains(clear@.1)
+    }
+}
+
+pub(in crate::queues::chunk) proof fn initial_compact_vacancies<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, initial: CompactInitialization,
+)
+    requires initialized_compact(slots, initial.0, initial.1@),
+    ensures vacant_compact(slots, initial),
+{
+    assert forall |i: usize| i < slots.len() implies {
+        let (point, ready) = #[trigger] initial.0[i];
+        point.hist().get_value(ready@.0) == Some(ptr::null_mut::<u8>())
+    } by {
+        let (point, ready) = initial.0[i];
+        assert(point.hist().is_singleton(ready@.0, (ptr::null_mut::<u8>(), ready@.1)));
+    };
+}
+
+pub(in crate::queues::chunk) proof fn project_compact_vacancy<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, vacancy: CompactInitialization, index: usize,
+)
+    requires vacant_compact(slots, vacancy), index < slots.len(),
+    ensures
+        vacancy.0.contains_key(index),
+        vacancy.0[index].0.loc() == slots[index as int].bounded_word(),
+        vacancy.0[index].0.hist().get_value(vacancy.0[index].1@.0) == Some(ptr::null_mut::<u8>()),
+        sees_latest(vacancy.0[index].0, vacancy.1@, vacancy.0[index].1@.0),
+{
+    vacancy.0[index].0.get_timestamp_monotonic(vacancy.1@, vacancy.0[index].1@.1);
+}
+
 pub(in crate::queues::chunk) proof fn initialized_cell_matches<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, init: CompactInitialization, index: usize,
 )

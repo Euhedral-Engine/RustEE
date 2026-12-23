@@ -107,6 +107,14 @@ pub(in crate::queues) mod sealed {
 
         spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool;
 
+        spec fn slots_vacant(slots: Seq<Self>, vacancy: Self::Initialization) -> bool;
+
+        spec fn vacancy_view(vacancy: Self::Initialization) -> ThreadView;
+
+        proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization)
+            requires Self::slots_initialized(slots, initial),
+            ensures Self::slots_vacant(slots, initial);
+
         spec fn physical_cell(slot: Self) -> CellId;
 
         spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool;
@@ -250,6 +258,18 @@ impl<T> Sealed for TaggedSlot<T> {
         tagged_allocation::initialized_tagged(slots, initialization.0, initialization.1@)
     }
 
+    closed spec fn slots_vacant(slots: Seq<Self>, vacancy: Self::Initialization) -> bool {
+        tagged_allocation::vacant_tagged(slots, vacancy)
+    }
+
+    closed spec fn vacancy_view(vacancy: Self::Initialization) -> ThreadView {
+        vacancy.1@
+    }
+
+    proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
+        tagged_allocation::initial_tagged_vacancies(slots, initial);
+    }
+
     fn allocate_empty(
         len: usize,
         _key: AllocationKey,
@@ -322,6 +342,18 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
 
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
         compact_allocation::initialized_compact(slots, initialization.0, initialization.1@)
+    }
+
+    closed spec fn slots_vacant(slots: Seq<Self>, vacancy: Self::Initialization) -> bool {
+        compact_allocation::vacant_compact(slots, vacancy)
+    }
+
+    closed spec fn vacancy_view(vacancy: Self::Initialization) -> ThreadView {
+        vacancy.1@
+    }
+
+    proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
+        compact_allocation::initial_compact_vacancies(slots, initial);
     }
 
     fn allocate_empty(

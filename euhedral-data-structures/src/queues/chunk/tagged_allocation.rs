@@ -63,6 +63,52 @@ pub(in crate::queues) closed spec fn initialized_tagged<T>(
 
 
 
+/// Every physical slot owns its latest EMPTY word and its uninitialized payload.
+pub(in crate::queues) closed spec fn vacant_tagged<T>(
+    slots: Seq<TaggedSlot<T>>, vacancy: TaggedInitialization<T>,
+) -> bool {
+    &&& forall |i: usize| #[trigger] vacancy.0.contains_key(i) <==> i < slots.len()
+    &&& forall |i: usize| i < slots.len() ==> {
+        let (payload, point, clear) = #[trigger] vacancy.0[i];
+        let slot = slots[i as int];
+        &&& payload.id() == slot.value.id() && payload.is_uninit()
+        &&& point.loc() == slot.state.loc()
+        &&& point.hist().get_value(clear@.0) == Some(EMPTY)
+        &&& sees_latest(point, clear@.1, clear@.0)
+        &&& vacancy.1@.contains(clear@.1)
+    }
+}
+
+pub(in crate::queues::chunk) proof fn initial_tagged_vacancies<T>(
+    slots: Seq<TaggedSlot<T>>, initial: TaggedInitialization<T>,
+)
+    requires initialized_tagged(slots, initial.0, initial.1@),
+    ensures vacant_tagged(slots, initial),
+{
+    assert forall |i: usize| i < slots.len() implies {
+        let (_, point, ready) = #[trigger] initial.0[i];
+        point.hist().get_value(ready@.0) == Some(EMPTY)
+    } by {
+        let (_, point, ready) = initial.0[i];
+        assert(point.hist().is_singleton(ready@.0, (EMPTY, ready@.1)));
+    };
+}
+
+pub(in crate::queues::chunk) proof fn project_tagged_vacancy<T>(
+    slots: Seq<TaggedSlot<T>>, vacancy: TaggedInitialization<T>, index: usize,
+)
+    requires vacant_tagged(slots, vacancy), index < slots.len(),
+    ensures
+        vacancy.0.contains_key(index),
+        vacancy.0[index].0.id() == slots[index as int].value.id(),
+        vacancy.0[index].0.is_uninit(),
+        vacancy.0[index].1.loc() == slots[index as int].state.loc(),
+        vacancy.0[index].1.hist().get_value(vacancy.0[index].2@.0) == Some(EMPTY),
+        sees_latest(vacancy.0[index].1, vacancy.1@, vacancy.0[index].2@.0),
+{
+    vacancy.0[index].1.get_timestamp_monotonic(vacancy.1@, vacancy.0[index].2@.1);
+}
+
 pub(in crate::queues::chunk) proof fn project_initial_tag<T>(
     slots: Seq<TaggedSlot<T>>, initial: TaggedInitialization<T>, index: usize,
 )
