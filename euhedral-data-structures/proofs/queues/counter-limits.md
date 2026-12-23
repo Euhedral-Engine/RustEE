@@ -38,6 +38,21 @@ window, the CAS grants `H + window`, strictly above `E`. If the physical
 history permits only a failed CAS, there is no new grant and the head
 distance condition is unnecessary.
 
+## Observed head distance at a resize
+
+A resize installs an epoch at the frozen logical tail plus the window. The
+same condition applies to it: the installed epoch position must be at or
+ahead of the head write the producer observed by less than one full cycle,
+`L + W - H < P` for the frozen tail `L`, the window `W` and the observed
+head `H`. The proof states it in the form the renewal uses
+(`head_no_wrap`, evaluated on the history that holds the installed epoch
+as its latest write) and `install_won` takes it as the premise on the
+position it installs. It is not a new bound. The producer observed `H`
+before it froze the tail, and the covering tail write of that head lies at
+or below `L + 1`, so the premise asks only that the consumer progress
+this producer has yet to observe, together with the frozen tail's lead,
+stay under the cycle.
+
 ## Bounded refusal
 
 Let `T` and `H` be the logical positions of the actual tail and head
