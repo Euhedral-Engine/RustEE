@@ -19,6 +19,8 @@ mod labels;
 mod lists;
 #[path = "verus_trust/prefix_fill.rs"]
 mod prefix_fill;
+#[path = "verus_trust/role_checkout.rs"]
+mod role_checkout;
 #[path = "verus_trust/rules.rs"]
 mod rules;
 #[path = "verus_trust/sha256.rs"]
@@ -219,6 +221,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             }
         }
     }
+    problems.extend(role_checkout::problems(sources, &tokenized));
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
     problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
     let lists = labelled

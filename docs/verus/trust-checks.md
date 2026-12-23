@@ -89,6 +89,16 @@ generic argument list or a struct literal (`s == S { a: 1 }, false` and
 contradiction. It guards against honest mistakes. The
 live-vacancy work removes the exception when it proves the growing step.
 
+The [single-role checkout audit](../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
+checks the queue module mounts, implementation headers, receipt factory
+and method bodies along both checkout paths. The private fields make
+the whole receipt module a construction boundary. Before changing a pin,
+check the selected flag and the single strong Acquire compare-exchange
+with Relaxed failure, then trace its result and receipt to the public
+wrappers. Check method resolution through the shared Arc in both builds.
+The [role proof](../../euhedral-data-structures/proofs/queues/single-role-handles.md)
+explains which history facts Verus establishes independently.
+
 The queue's inline `QueueWord::release_head_word` performs one Release store.
 The source check permits `#[verifier::atomic]` on that exact leaf and
 requires both head publication paths to call it. Verus checks the body and

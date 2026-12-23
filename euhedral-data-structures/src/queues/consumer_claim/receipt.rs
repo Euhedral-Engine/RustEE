@@ -1,5 +1,5 @@
 // verus: proven
-//! Receipts of the claim flag's atomic steps. Only the steps' own contracts can mint one.
+//! Claim flag receipts. The checkout source audit ties each refusal to the actual failed CAS.
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::compact_payload::ParkingMark;

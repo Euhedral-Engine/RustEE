@@ -11,6 +11,7 @@
 //! A trusted file may hold anything.
 
 use super::head_release;
+use super::sha256::sha256;
 use super::tokens::{Token, is_ident_start};
 
 /// The `verifier::` attributes allowed in every proven file.
@@ -526,7 +527,12 @@ fn exact_atomic_callback_loop(body: &[Token], expected: &[Token]) -> bool {
         })
 }
 
-fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+/// Verus contracts can contain braces before the final no_unwind clause.
+fn method_bounds(
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<(usize, usize, usize)> {
     let mut declarations = tokens
         .windows(2)
         .enumerate()
@@ -535,8 +541,27 @@ fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
     if declarations.next().is_some() {
         return None;
     }
-    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
-    let end = close_of(tokens, open);
+    let open = (head + 2..tokens.len()).find(|&at| {
+        tokens[at].text == "{" && before_brace.is_none_or(|before| tokens[at - 1].text == before)
+    })?;
+    Some((head, open, close_of(tokens, open)))
+}
+
+pub(super) fn method_sha(
+    lines: &[&str],
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<String> {
+    let (head, _, end) = method_bounds(tokens, method, before_brace)?;
+    let source = lines
+        .get(tokens[head].line - 1..tokens[end].line)?
+        .join("\n");
+    Some(sha256(source.as_bytes()))
+}
+
+fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+    let (_, open, end) = method_bounds(tokens, method, None)?;
     tokens.get(open + 1..end)
 }
 
@@ -2744,7 +2769,7 @@ fn item_body_matches(tokens: &[Token], open: usize, expected: &str) -> bool {
         })
 }
 
-fn unconditional_private_module(tokens: &[Token], declaration: &str) -> bool {
+pub(super) fn unconditional_private_module(tokens: &[Token], declaration: &str) -> bool {
     let head = super::tokens::tokens(declaration);
     unconditional_item_start(tokens, &head).is_some_and(|start| {
         // A visibility prefix before `mod` must not hide an attribute on the declaration.
@@ -2802,7 +2827,7 @@ pub(super) fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'
     tokens.get(open + 1..=close_of(tokens, open))
 }
 
-fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+pub(super) fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     let mut declarations = tokens
         .windows(head.len())
         .enumerate()

@@ -18,13 +18,25 @@ publishes the caller's view. The [concurrent consumer claim](concurrent-consumer
 uses the same transitions for its operation-scoped guard.
 
 The flag proof creates a [receipt](../../src/queues/consumer_claim/receipt.rs)
-for each Release store and refused compare-exchange. Public `try_consumer`
-returns the refusal receipt in proof code on `None`. It binds the flag,
-cell and before and after views of this call to the failed strong update.
-A body that skips the attempt cannot supply it. The history alone cannot
-count attempts or exclude a body that first acquired a role and discarded
-its right. The single producer's public checkout does not yet expose
-a refusal receipt.
+for each Release store and refused compare-exchange. On `None`, public
+`try_consumer` returns a tracked refusal that identifies the flag, cell,
+observed held write and caller's before and after views. The role flag
+proves these history facts for both roles. The producer's acquisition
+helper only promises a refusal for the matching flag and cell.
+`try_producer` forwards its result and keeps the receipt private.
+A Relaxed load and constructed update metadata could satisfy the same
+failure relation. The relation alone cannot identify or count executed
+instructions.
+
+The [checkout source audit](../../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
+requires both public methods to forward one strong compare-exchange on
+the selected flag. It checks the role projections, the operation and its
+result, and the sole refusal construction from that operation's failure
+branch. The audit rejects a skipped or second attempt, extra receipt or
+substituted result in those bodies. It compares source with reviewed implementations.
+It relies on review for Rust name resolution and macro expansion and on
+the existing weak-memory primitive for the atomic operation. It does not
+prove partition traversal or automatic destructor dispatch.
 
 The outer queue has a separate erased permission for consumer checkout.
 Shared attempts borrow it. Exclusive access to the queue lets a caller
