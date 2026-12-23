@@ -341,6 +341,7 @@ proven = [
     "src/queues/verus/chunk_history.rs",
     "src/queues/verus/chunk_reuse.rs",
     "src/queues/verus/chunk_window.rs",
+    "src/queues/verus/entry_markers.rs",
     "src/queues/verus/front_history.rs",
     "src/queues/verus/front_history/poll.rs",
     "src/queues/verus/mod.rs",

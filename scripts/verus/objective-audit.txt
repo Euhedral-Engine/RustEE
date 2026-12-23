@@ -316,6 +316,10 @@ euhedral-data-structures/src/queues/verus/chunk_window.rs RingKey objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs SampleFrom objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Side objective
 euhedral-data-structures/src/queues/verus/chunk_window.rs Window objective
+euhedral-data-structures/src/queues/verus/entry_markers.rs ActiveClaim objective
+euhedral-data-structures/src/queues/verus/entry_markers.rs EntrySeen objective
+euhedral-data-structures/src/queues/verus/entry_markers.rs MarkerKey objective
+euhedral-data-structures/src/queues/verus/entry_markers.rs ReleasedClaim objective
 euhedral-data-structures/src/queues/verus/front_history.rs BoundedFrontRead objective
 euhedral-data-structures/src/queues/verus/front_history.rs FrontMessage objective
 euhedral-data-structures/src/queues/verus/front_history.rs FrontRead objective

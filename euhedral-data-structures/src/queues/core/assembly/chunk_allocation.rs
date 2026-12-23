@@ -15,8 +15,12 @@ use crate::queues::sp_access::verus::ProducerTickets;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::entry_markers::{ActiveClaim, MarkerInvariant, distinct};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use std::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -24,13 +28,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// A chunk to link after the current one, with the proof that every slot is vacant.
     ///
     /// A single-producer queue (`!CONSUMER_ENTERED`) resets the entry marker of a reused chunk for the
-    /// producer's tickets. The marker that is active now lives in a chunk the ring never accepts (the
-    /// producer's current chunk is not retired), so the two words differ: the caller states that, and no
-    /// right to the active marker crosses this call. A multi-producer queue keeps every marker entered and only moves its start.
+    /// producer's tickets. The active marker is in its chunk's shared invariant, because the consumer stores to
+    /// it; the call opens that invariant once and compares it with the candidate marker, which is exclusively
+    /// in the packet, so the two words differ. The producer's claim is only borrowed. A multi-producer queue
+    /// keeps every marker entered and only moves its start.
     #[verus_spec(pointer =>
         with Tracked(ring): Tracked<&RingInvariant<Chunk<T, S>>>,
             Tracked(take): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(tickets): Tracked<&mut Option<ProducerTickets>>,
+            Tracked(active): Tracked<Option<(&MarkerInvariant, &ActiveClaim, OpenInvariantCredit)>>,
             Ghost(mp): Ghost<bool>, Ghost(start): Ghost<int>
             -> allocated: (Tracked<ChunkLease<T, S>>, Tracked<VacantChunk<T, S>>)
         requires
@@ -46,8 +52,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& old(tickets).unwrap().ready_to_stage(start)
                 &&& old(tickets).unwrap().visible(old(view)@)
                 &&& old(tickets).unwrap().positions().head == self.head_counter().loc()
-                &&& forall |chunk: Chunk<T, S>| #[trigger] (ring.constant().accepts)(chunk)
-                    ==> chunk.entry_location() != old(tickets).unwrap().active().0
+                &&& active matches Some((marker, claim, _))
+                &&& claim.of(*marker)
+                &&& marker.constant().activation == old(tickets).unwrap().active()
             },
         ensures
             pointer.addr() != 0,
@@ -64,6 +71,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             if CONSUMER_ENTERED {
                 *final(tickets) == *old(tickets)
             } else {
+                &&& allocated.1@.3.word().loc() != old(tickets).unwrap().active().0
                 &&& final(tickets).is_some()
                 &&& final(tickets).unwrap().staged(old(tickets).unwrap(), allocated.1@.3.activation())
                 &&& allocated.1@.3.owner() == Some(old(tickets).unwrap().positions().head)
@@ -86,7 +94,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             padded_get(&self.shared).pool.pop()
         };
         proof_decl! {
-            let ghost kept = if popped.is_some() { Some(*popped.unwrap()) } else { None };
             let ghost after_pop = view@;
             ThreadView::contains_refl(after_pop);
         }
@@ -96,17 +103,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         )]
         let chunk = if popped.is_some() {
             let mut chunk = popped.unwrap();
-            proof_decl! { let ghost taken = *chunk; }
             {
                 proof_with! { Tracked(&*view), Ghost(mp), Ghost(len), Ghost(head) => Tracked(packet) }
                 chunk.recover_vacancy();
+            }
+            proof_decl! {
+                let ghost popped_lease = transfer.unwrap().1.lease;
+                assert(popped_lease.value().holds_vacancy(packet));
+                assert(chunk.same_cells(&popped_lease.value()));
             }
             if !CONSUMER_ENTERED {
                 proof_decl! {
                     let tracked live = tickets.tracked_borrow_mut();
                     live.visible_later(before, view@);
-                    assert((ring.constant().accepts)(kept.unwrap()));
-                    assert(taken == kept.unwrap());
+                    let tracked (marker, claim, credit) = active.tracked_unwrap();
+                    distinct(marker, claim, &mut packet.3, credit);
                     assert(packet.3.word().loc() == chunk.entry_location());
                     let ghost prior = packet;
                     let ghost prior_view = view@;
@@ -139,6 +150,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Chunk::with_consumer_entry(self.ring_config().len(), CONSUMER_ENTERED)
             };
             proof_decl! {
+                if !CONSUMER_ENTERED {
+                    let tracked (marker, claim, credit) = active.tracked_unwrap();
+                    distinct(marker, claim, &mut packet.3, credit);
+                }
                 ThreadView::join_contains(view@, fresh_view@);
                 later_vacancy(*fresh, packet, fresh_view@, view@.join(fresh_view@));
                 *view = view.join(fresh_view);

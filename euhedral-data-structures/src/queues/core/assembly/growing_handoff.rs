@@ -75,6 +75,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             handoff.0@ == staged.custody(), handoff.0@.binds(*final(pointer).value()),
             final(pointer).id() == self.head_chunk_id(),
             final(right).valid(), final(cursor).at(head), final(cursor).current_for(*final(right)),
+            final(cursor).position().logical() == old(cursor).position().logical(),
             final(right).word().loc() == self.head_counter().loc(),
             final(right).positions() == old(right).positions().insert(handoff.1@.head.timestamp, old(entry).start()),
             handoff.1@.head.order == Ordering::Release, final(right).tip() == handoff.1@.head.timestamp,

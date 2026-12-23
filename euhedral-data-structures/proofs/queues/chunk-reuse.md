@@ -125,31 +125,26 @@ allocator and `Core::link` in production is not built. The return and
 allocation roles must retain their side rights through handoff and final
 cleanup.
 
-The linked handoff fixture (`growing_boundary/linked_handoff.rs`) runs the real
-`allocate_chunk` for a single-producer queue, the real `Core::link`, the real
-acquire observation of the LINK word and the real `sc_advance_chunk`. The
-advance's whole readiness comes from those calls: the staged successor, the
-publication, the link handoff, the tag and successor words after the link, the
-vacant remainder and link cell, and the successor chunk's entry right (the one
-the allocator returned and `Core::link` named as the activation). The fixture
-runs the producer and the consumer on two views. The consumer's view grows only
-through its own head sample, the LINK acquire (whose message carries the
-producer's view) and the ring; it never shares the producer's. The consumer
-advances only on the read that returns LINK: it already sees the vacancy stamp,
-and the link adds the one write after it, so that read is the release.
+The linked handoff fixture (`growing_boundary/linked_handoff.rs`) runs one
+single-producer allocation and link, one consumer acquire of the LINK word,
+and, if that acquire reads LINK, the consumer's `sc_advance_chunk`. The
+producer and consumer keep separate views. The consumer already sees the
+vacancy stamp, and the link adds the only later write. Reading LINK therefore
+acquires the producer's release, including the successor's initialization
+and entry reset. The consumer installs the exact linked chunk, publishes
+the boundary and retires the predecessor. This changes the chunk pointer
+and the publication stamp while the logical head stays put. Only consuming
+a payload advances that head.
 
-Inputs the fixture takes, each stated as a requirement: the old chunk's lease,
-successor word and `SlotRight` (see the supplier below; the fixture still holds
-them across the link, which the slot ledger will end); the old chunk's own
-entry right and the consumer's head word, cursor, head chunk pointer and view
-of the head word; the recycler ring and its two side rights; the producer
-tickets; and that no chunk the ring accepts has the active entry marker. The
-allocator takes only that last fact, not the active marker's right. The queue-naming
-premises (head chunk id, head counter location, ring slot count) are
-requirements on those inputs, not a built queue. The raw chunk retirement
-fixture still takes the whole readiness as its own requirement. The native
-`follow_selected_link` caller stays vacuous until a proven consumer slot loop
-supplies the same inputs.
+The fixture starts with the predecessor lease, successor word, vacant
+`SlotRight`, entry right, exhausted producer tickets, consumer head word
+and cursor, head chunk pointer, and both sides of the recycler. It registers
+the active entry right, releases the producer's claim after linking and
+recovers that right at retirement. The slot and successor permissions span
+the call to link. A concurrent slot loop still has to transfer ownership at
+the release store and supply those permissions to the native consumer
+dispatch. This one step establishes neither credit exhaustion nor a full
+consumer loop.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is
@@ -163,21 +158,19 @@ native tests exercise the zero limit, rounded capacity, FIFO order, and
 cleanup. The Loom model exercises concurrent custody transfer and
 publication visibility.
 
-Chunk allocation for a growing queue is proven in `core/assembly/chunk_allocation.rs`.
-Both forms return the pointer with a fresh lease, a chunk with exactly the ring's
-slot count, a view containing the lease's initialization, and a vacant-chunk
-packet: the recycled path from the pool's proven handoff, the fresh path from
-`Chunk::with_consumer_entry`, whose slots come from the same empty-slot
-initialization. The entered form leaves the entry marker as it is and requires
-an empty ticket state (every multi-producer chunk keeps that entry state). The
-other form restages the marker: it requires the producer's staged tickets and
-that no chunk the ring accepts has the ticket state's active marker, so the
-recycled marker differs from the active one. No right to the active marker
-crosses the call, because the consumer may be entering that chunk while the
-producer allocates. The unproven single-producer caller must supply the ticket
-state with `positions().head` at the head counter's word. The weak-memory
-right-separation check also ensures that the checked right is unchanged; the
-allocator no longer calls it.
+A recycler hit gives the allocator exclusive ownership of the popped
+chunk and the view needed to recover that chunk's own vacancy. A miss
+permits fresh allocation. A full or disabled recycler drops a refused
+chunk. No particular retired chunk has to come back. Both allocation
+paths produce a live lease and a vacant packet for the queue's slot count.
+
+A single producer presents its exhausted tickets and borrows a claim on
+the active marker's location and reset stamp. An invariant holds the active
+entry right. On either allocation path, opening the invariant compares
+that right with the candidate's exclusive right and proves that the marker
+words differ. A reused marker can then be reset for a new activation. A
+multi-producer queue keeps every marker entered and uses no single-producer
+tickets.
 
 ### One right per slot
 
