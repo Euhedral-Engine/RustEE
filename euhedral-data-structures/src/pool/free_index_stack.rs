@@ -62,6 +62,8 @@ use super::trusted::{
 };
 #[cfg(verus_keep_ghost)]
 pub use bitmap::FreeIndexPush;
+#[cfg(verus_keep_ghost)]
+pub use bitmap::access::FreeIndexAccess;
 
 verus! {
 
@@ -92,6 +94,7 @@ impl FreeIndexStack {
     pub closed spec fn push_ready(&self, namespace: int, startup: FreeIndexStackInitial, view: ThreadView) -> bool {
         &&& self.wf(namespace)
         &&& self.identity() == startup.identity()
+        &&& self.in_use.registered(startup.access_id())
         &&& self.lifo.storage_ready(startup.lifo)
         &&& self.record_operations_ready(startup)
         &&& padded_inner(self.head).inline_visible(startup.headed)
@@ -214,10 +217,12 @@ impl FreeIndexStack {
 
     pub closed spec fn construction_result(
         result: Result<Self, FreeIndexStackCapacityError>, capacity: u32, full: bool, namespace: int,
-        initial_view: ThreadView, state: (ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>),
+        initial_view: ThreadView, state: (ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>),
     ) -> bool {
         &&& state.0@.contains(initial_view)
         &&& state.1.is_some() == result.is_ok()
+        &&& state.3.is_some() == result.is_ok()
+        &&& result.is_ok() ==> state.3.unwrap().starts(state.1.unwrap().access_id(), capacity, full)
         &&& state.2@ == Self::requests_storage(capacity)
         &&& match result {
             Ok(stack) => capacity <= Self::MAX_CAPACITY && stack.initialized(capacity, full, namespace, state.0@, state.1.unwrap()),
@@ -333,11 +338,13 @@ impl FreeIndexStack {
     /// the required storage cannot be reserved.
     #[verus_spec(result =>
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
-            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>)>
         ensures
             Self::construction_result(result, capacity, true, namespace, view@, publication@),
+            result.is_ok() ==> publication@.3.unwrap().starts(publication@.1.unwrap().access_id(), capacity, true),
             publication@.0@.contains(view@),
             publication@.1.is_some() == result.is_ok(),
+            publication@.3.is_some() == result.is_ok(),
             result.is_ok() ==> {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
@@ -372,11 +379,13 @@ impl FreeIndexStack {
     /// the required storage cannot be reserved.
     #[verus_spec(result =>
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
-            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>)>
         ensures
             Self::construction_result(result, capacity, false, namespace, view@, publication@),
+            result.is_ok() ==> publication@.3.unwrap().starts(publication@.1.unwrap().access_id(), capacity, false),
             publication@.0@.contains(view@),
             publication@.1.is_some() == result.is_ok(),
+            publication@.3.is_some() == result.is_ok(),
             result.is_ok() ==> {
                 &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
                 &&& result.unwrap().identity() == publication@.1.unwrap().identity()
@@ -402,7 +411,7 @@ impl FreeIndexStack {
 
     #[verus_spec(result =>
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
-            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>)>
         ensures Self::construction_result(result, capacity, full, namespace, view@, publication@),
             capacity == 0 ==> publication@.2@,
     )]
@@ -416,7 +425,7 @@ impl FreeIndexStack {
         };
         if capacity > Self::MAX_CAPACITY {
             return {
-                proof_with! { |= Tracked((view, None, Ghost(false))) }
+                proof_with! { |= Tracked((view, None, Ghost(false), None)) }
                 Err(rejected)
             };
         }
@@ -436,12 +445,14 @@ impl FreeIndexStack {
 
     #[verus_spec(result =>
         with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
-            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>)>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>)>
         requires capacity <= Self::MAX_CAPACITY,
         ensures publication@.0@.contains(view@),
             publication@.1.is_some() == result.is_ok(),
+            publication@.3.is_some() == result.is_ok(),
             publication@.2@ == Self::requests_storage(capacity),
             result.is_ok() ==> result.unwrap().initialized(capacity, full, namespace, publication@.0@, publication@.1.unwrap()),
+            result.is_ok() ==> publication@.3.unwrap().starts(publication@.1.unwrap().access_id(), capacity, full),
     )]
     #[allow(
         clippy::question_mark,
@@ -452,7 +463,7 @@ impl FreeIndexStack {
             Ok(len) => len,
             Err(_) => {
                 return {
-                    proof_with! { |= Tracked((view, None, Ghost(false))) }
+                    proof_with! { |= Tracked((view, None, Ghost(false), None)) }
                     Err(StorageError)
                 };
             }
@@ -460,7 +471,7 @@ impl FreeIndexStack {
         let words = words_for(len);
         if !BankedLifo::array_fits::<Word>(words) {
             return {
-                proof_with! { |= Tracked((view, None, Ghost(false))) }
+                proof_with! { |= Tracked((view, None, Ghost(false), None)) }
                 Err(StorageError)
             };
         }
@@ -475,7 +486,7 @@ impl FreeIndexStack {
         proof_decl! { let ghost storage_requested = true; }
         if lifo.is_err() {
             return {
-                proof_decl! { let tracked failed = (built.0, None::<FreeIndexStackInitial>, Ghost(storage_requested)); }
+                proof_decl! { let tracked failed = (built.0, None::<FreeIndexStackInitial>, Ghost(storage_requested), None::<FreeIndexAccess>); }
                 proof_with! { |= Tracked(failed) }
                 Err(StorageError)
             };
@@ -527,19 +538,21 @@ impl FreeIndexStack {
             proof_with! { Ghost(ns.bitmap), Ghost(directory), Ghost(catalog), Tracked(bitmap_owners), Tracked(headed.1) => Tracked(initialized) }
             Bitmap::allocate(capacity, len, words, full)
         };
+        proof_decl! { let tracked (initialized, rights) = initialized; }
         if in_use.is_err() {
             return {
-                proof_with! { |= Tracked((initialized, None, Ghost(storage_requested))) }
+                proof_with! { |= Tracked((initialized, None, Ghost(storage_requested), None)) }
                 Err(StorageError)
             };
         }
         let in_use = in_use.unwrap();
         proof_decl! {
+            let tracked access = rights.tracked_unwrap();
             let ghost head_rosters = rosters;
             let tracked actor_census = lifo.activate_actor_census(rosters, ns.actor_census);
             let tracked startup = FreeIndexStackInitial {
                 lifo: ready, owners: original, allocated, headed: head_view,
-                identity: padded_inner(head).selector_identity(),
+                identity: padded_inner(head).selector_identity(), bitmap: access.id(),
                 initial_actors: headed.2@, full, head_rosters, actor_census, bitmap_owners: installed,
             };
             startup.project_receipt();
@@ -554,7 +567,8 @@ impl FreeIndexStack {
             assert(stack.record_operations_ready(startup));
             assert(stack.actor_startup(namespace, full, startup, initialized@));
             assert(stack.initialized(capacity, full, namespace, initialized@, startup));
-            let tracked publication = (initialized, Some(startup), Ghost(storage_requested));
+            access.project_initial(capacity, full);
+            let tracked publication = (initialized, Some(startup), Ghost(storage_requested), Some(access));
         }
         proof_with! { |= Tracked(publication) }
         Ok(Self { head, lifo, in_use })
@@ -569,10 +583,12 @@ struct WordPred;
 
 impl InvariantPredicate<FreeIndexBitmapKey, FreeIndexBitmapState> for WordPred {
     closed spec fn inv(key: FreeIndexBitmapKey, state: FreeIndexBitmapState) -> bool {
-        let (point, owners) = state;
+        let (point, (owners, rights)) = state;
         let last = last_of(point, key.1);
         &&& point.loc() == key.0
         &&& owners.instance_id() == key.5
+        &&& rights.instance_id() == key.6.access && rights.key() == key.2
+        &&& rights.value() == point.hist().value(last)
         &&& contiguous(point.hist(), key.1, last)
         &&& point.hist().get(key.1) == Some((key.6.bits, key.6.view))
         &&& (last == key.1 ==> owners.value() == key.6.owners)
@@ -640,20 +656,22 @@ impl Word {
         Tracked(owners): Tracked<Owners>, Tracked(view): Tracked<ViewSeen>,
     ) -> ((result, initialized): (Self, Tracked<ViewSeen>))
         requires 0 < width <= 64,
-            initial_owners(owners, directory_and_catalog.0, directory_and_catalog.1, word, width as u32, full, view@),
+            owners.1.key() == word, owners.1.value() == initial_value(width as u32, full),
+            initial_owners(owners.0, directory_and_catalog.0, directory_and_catalog.1, word, width as u32, full, view@),
         ensures result.wf(), result.namespace() == namespace, result.word() == word,
             result.width() == width, result.directory() == directory_and_catalog.0,
             result.catalog() == directory_and_catalog.1,
-            result.initialized(full), result.initial().owners == owners,
+            result.initialized(full), result.initial().owners == owners.0, result.initial().access == owners.1.instance_id(),
             result.initial().view == initialized@@, initialized@@.contains(view@),
     {
+        let tracked (owners, rights) = owners;
         let ghost (directory, catalog) = directory_and_catalog;
         let bits = if full { 0 } else { u64::MAX >> (64 - width) };
         let (atomic, Tracked(point), Tracked(initial_view), Ghost(first)) =
             PAtomicWeakU64::new_incl(bits, Tracked(view));
         let tracked (Tracked(storage), Tracked(resident)) =
             bitmap_owners::Instance::initialize(owners, owners);
-        let ghost initialization = WordInitialization { point, bits, view: initial_view@, owners, full };
+        let ghost initialization = WordInitialization { point, bits, view: initial_view@, owners, full, access: rights.instance_id() };
         let ghost key = (atomic.loc(), first, word, width as u32, directory, storage.id(), initialization, catalog);
         proof {
             assert(contiguous(point.hist(), first, first));
@@ -662,7 +680,7 @@ impl Word {
             carry_word(owners, directory, catalog, word, width as u32, view@, initial_view@);
             assert(matches_word(owners, directory, catalog, word, width as u32, bits, initial_view@));
         }
-        let tracked invariant = WordInvariant::new(key, (point, resident), namespace);
+        let tracked invariant = WordInvariant::new(key, (point, (resident, rights)), namespace);
         (Self { atomic, invariant: Tracked(invariant), owners: Tracked(storage) }, Tracked(initial_view))
     }
 }
@@ -674,14 +692,16 @@ impl Word {
     #[inline]
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<SlotCustody>,
-            Tracked(catalog): Tracked<&SlotActorCatalog>
+            Tracked(catalog): Tracked<&SlotActorCatalog>, Tracked(access): Tracked<&mut FreeIndexAccess>
             -> mutation: Ghost<WordMutation>
         requires self.wf(), bit < self.width() <= 64,
+            old(access).valid(), old(access).id() == self.initial().access,
             catalog.id() == self.catalog(), index(self.word(), bit) < catalog.capacity(),
             slot_custody(owner, self.directory(), self.catalog(), index(self.word(), bit),
                 ActorPhase::Returning(index(self.word(), bit) as u32), old(view)@),
         ensures
             final(view)@.contains(old(view)@),
+            old(access).advanced(*final(access), self.word(), mutation@.observed, mutation@.observed | (1u64 << bit)),
             mutation@.bit == bit,
             !set_bit(mutation@.observed, bit),
             owns_write(self.directory(), index(self.word(), bit), owner.0, mutation@.event.store_message_view),
@@ -699,7 +719,7 @@ impl Word {
         proof_decl! { let ghost mutation; }
         verus_exec_expr! {{
             open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-                let tracked (mut point, mut owners) = state;
+                let tracked (mut point, (mut owners, rights)) = state;
                 let ghost before = point;
                 let (_old_bits, Ghost(event)) = self.atomic.fetch_or(mask, Ordering::Release, Tracked(view), Tracked(&mut point));
                 proof {
@@ -716,7 +736,8 @@ impl Word {
                     install_owner(self.owners.borrow(), &mut owners, (link, actor, raw), self.directory(), self.catalog(), self.word(), self.width(),
                         bit, _old_bits, event.load_message_view, event.store_message_view);
                     mutation = WordMutation { before, after: point, event, bit, observed: _old_bits };
-                    state = (point, owners);
+                    let tracked next = access.advance(rights, _old_bits | mask);
+                    state = (point, (owners, next));
                 }
             });
         }};
@@ -726,12 +747,14 @@ impl Word {
 
     #[inline]
     #[verus_spec(returned_bit =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>, Tracked(access): Tracked<&mut FreeIndexAccess>
             -> evidence: Tracked<(Option<SlotCustody>, Ghost<WordMutation>)>
         requires self.wf(), bit < self.width() <= 64,
+            old(access).valid(), old(access).id() == self.initial().access,
             catalog.id() == self.catalog(), index(self.word(), bit) < catalog.capacity(),
         ensures
             final(view)@.contains(old(view)@),
+            old(access).advanced(*final(access), self.word(), evidence@.1@.observed, evidence@.1@.observed & !(1u64 << bit)),
             evidence@.1@.bit == bit,
             returned_bit == set_bit(evidence@.1@.observed, bit),
             returned_bit == evidence@.0.is_some(),
@@ -753,7 +776,7 @@ impl Word {
         let old_bits = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-                let tracked (mut point, mut owners) = state;
+                let tracked (mut point, (mut owners, rights)) = state;
                 let ghost before = point;
                 let (old_bits, Ghost(event)) = self.atomic.fetch_and(!mask, Ordering::AcqRel, Tracked(view), Tracked(&mut point));
                 result = old_bits;
@@ -772,7 +795,8 @@ impl Word {
                         None
                     };
                     mutation = WordMutation { before, after: point, event, bit, observed: old_bits };
-                    state = (point, owners);
+                    let tracked next = access.advance(rights, old_bits & !mask);
+                    state = (point, (owners, next));
                 }
             });
             result
@@ -796,6 +820,10 @@ pub(super) struct Bitmap {
 }
 
 impl Bitmap {
+    closed spec fn registered(&self, id: InstanceId) -> bool {
+        forall|i: int| 0 <= i < self.words@.len() ==> #[trigger] self.words@[i].initial().access == id
+    }
+
     closed spec fn wf(&self, namespace: int, directory: LinkDirectory, catalog: InstanceId) -> bool {
         bitmap_wf(self.words@, self.capacity as nat, namespace, directory, catalog)
     }
@@ -862,13 +890,20 @@ impl Bitmap {
     #[verus_spec(result =>
     with Ghost(namespace): Ghost<int>, Ghost(directory): Ghost<LinkDirectory>, Ghost(catalog): Ghost<InstanceId>,
         Tracked(owners): Tracked<Map<nat, SlotCustody>>, Tracked(initial): Tracked<ViewSeen>
-        -> initialized: Tracked<ViewSeen>
+        -> initialized: Tracked<(ViewSeen, Option<FreeIndexAccess>)>
     requires words == word_count(len as nat), len == capacity,
         bitmap::pending_owners(owners, owners, directory, catalog, 0, len as nat, full, initial@),
-    ensures initialized@@.contains(initial@),
+    ensures initialized@.0@.contains(initial@),
+        initialized@.1.is_some() == result.is_ok(),
+        result.is_ok() ==> {
+            let access = initialized@.1.unwrap();
+            &&& access.valid() && access.private()
+            &&& result.unwrap().registered(access.id())
+            &&& access.words() == bitmap::access::initial_words(capacity as nat, full)
+        },
         result.is_ok() ==> result.unwrap().wf(namespace, directory, catalog)
             && result.unwrap().capacity == capacity
-            && result.unwrap().initialized(namespace, directory, catalog, full, owners, initialized@@),
+            && result.unwrap().initialized(namespace, directory, catalog, full, owners, initialized@.0@),
 )]
     #[allow(
         clippy::question_mark,
@@ -878,19 +913,30 @@ impl Bitmap {
         let mut in_use = Vec::new();
         if in_use.try_reserve_exact(words).is_err() {
             return {
-                proof_with! { |= Tracked(initial) }
+                proof_with! { |= Tracked((initial, None)) }
                 Err(StorageError)
             };
         }
         proof_decl! {
             let tracked mut view = initial;
             let tracked mut remaining = owners;
+            let ghost layout = bitmap::access::initial_words(len as nat, full);
+            let tracked (Tracked(instance), Tracked(rights), Tracked(private), Tracked(_shared)) =
+                bitmap::access::bitmap_access::Instance::initialize(layout);
+            let tracked access = FreeIndexAccess::start(instance, private);
+            let tracked mut tokens = rights;
+            range_set_properties(0, word_count(len as nat));
         }
         let mut word = 0;
         verus_exec_expr! {
             while word < words
                 invariant
                     words == word_count(len as nat), word <= words, in_use@.len() == word,
+                    access.valid(), access.private(), access.words() == bitmap::access::initial_words(len as nat, full),
+                    tokens.instance_id() == access.id(),
+                    forall|i: nat| word <= i < words ==> #[trigger] tokens.dom().contains(i),
+                    forall|i: nat| word <= i < words ==> #[trigger] tokens[i] == initial_value(word_width(len as nat, i), full),
+                    forall|i: int| 0 <= i < word ==> #[trigger] in_use@[i].initial().access == access.id(),
                     initialized_prefix(in_use@, len as nat, namespace, directory, catalog, full, owners, view@),
                     view@.contains(initial@),
                     bitmap::pending_owners(remaining, owners, directory, catalog, index(word as nat, 0), len as nat, full, initial@),
@@ -908,9 +954,10 @@ impl Bitmap {
                     &mut remaining, owners, directory, catalog, word as nat, len as nat, full, initial@, view@,
                 );
                 proof { assert(valid_bits == word_width(len as nat, word as nat)); }
+                let tracked right = tokens.remove(word as nat);
                 let (cell, Tracked(updated)) = Word::new(
                     valid_bits, full, Ghost(namespace), Ghost(word as nat), Ghost((directory, catalog)),
-                    Tracked(local), Tracked(view),
+                    Tracked((local, right)), Tracked(view),
                 );
                 in_use.push(cell);
                 proof {
@@ -919,6 +966,7 @@ impl Bitmap {
                         let entry = #[trigger] in_use@[i];
                         &&& entry.wf() && entry.word() == i && entry.width() == word_width(len as nat, i as nat)
                         &&& entry.namespace() == namespace && entry.directory() == directory && entry.catalog() == catalog
+                        &&& entry.initial().access == access.id()
                         &&& entry.initialized(full)
                         &&& indexed_owners(entry.initial().owners, owners, i as nat)
                         &&& view@.contains(entry.initial().view)
@@ -934,7 +982,7 @@ impl Bitmap {
                 word += 1;
             }
         };
-        proof_with! { |= Tracked(view) }
+        proof_with! { |= Tracked((view, Some(access))) }
         Ok(Self {
             words: in_use,
             capacity,
@@ -975,12 +1023,14 @@ impl FreeIndexStack {
     /// Publish the exact removed slot to the return bitmap before handing it to the caller.
     #[inline]
     #[verus_spec(result =>
-        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<SlotCustody>>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&mut FreeIndexAccess>, Tracked(held): Tracked<Option<SlotCustody>>
             -> receipt: Ghost<Option<WordMutation>>
-        requires self.wf(namespace), removed.is_some() == held.is_some(),
+        requires self.wf(namespace), old(access).valid(), self.in_use.registered(old(access).id()), removed.is_some() == held.is_some(),
             removed.is_some() ==> self.lifo.holds_slot(removed.unwrap(), held.unwrap(),
                 ActorPhase::Returning(removed.unwrap()), old(view)@),
         ensures result == removed, final(view)@.contains(old(view)@),
+            result.is_none() ==> *final(access) == *old(access),
+            result.is_some() ==> old(access).after_checkout(*final(access), result.unwrap(), self.slots()),
             receipt@.is_some() == result.is_some(),
             result.is_none() ==> final(view)@ == old(view)@,
             result.is_some() ==> {
@@ -992,7 +1042,7 @@ impl FreeIndexStack {
     fn finish_checkout(&self, removed: Option<u32>) -> Option<u32> {
         if let Some(idx) = removed {
             proof_decl! { let ghost mutation; }
-            proof_with! { Ghost(namespace), Tracked(view), Tracked(held.tracked_unwrap()) => Ghost(mutation) }
+            proof_with! { Ghost(namespace), Tracked(view), Tracked(access), Tracked(held.tracked_unwrap()) => Ghost(mutation) }
             self.check_out(idx);
             return {
                 proof_with! { |= Ghost(Some(mutation)) }
@@ -1005,12 +1055,13 @@ impl FreeIndexStack {
 
     #[inline]
     #[verus_spec(
-        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<SlotCustody>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&mut FreeIndexAccess>, Tracked(owner): Tracked<SlotCustody>
             -> mutation: Ghost<WordMutation>
-        requires self.wf(namespace), idx < self.slots(),
+        requires self.wf(namespace), old(access).valid(), self.in_use.registered(old(access).id()), idx < self.slots(),
             slot_custody(owner, self.link_directory(), self.slot_actor_id(), idx as nat,
                 ActorPhase::Returning(idx), old(view)@),
         ensures final(view)@.contains(old(view)@),
+            old(access).after_checkout(*final(access), idx, self.slots()),
             self.witnessed_checkout(idx, old(view)@, final(view)@, mutation@),
             owns_write(self.link_directory(), idx as nat, owner.0, mutation@.event.store_message_view),
         no_unwind
@@ -1025,10 +1076,16 @@ impl FreeIndexStack {
         proof! {
             bitmap::word_for_index(self.in_use.capacity as nat, idx, word, bit);
             assert(self.in_use.words@[word as int].word() == word);
+            assert(self.in_use.words@[word as int].initial().access == access.id());
         }
-        proof_decl! { let ghost mutation; let tracked catalog = self.lifo.slot_actor_catalog(); }
-        proof_with! { Tracked(view), Tracked(owner), Tracked(catalog) => Ghost(mutation) }
+        proof_decl! { let ghost mutation; let tracked catalog = self.lifo.slot_actor_catalog(); let ghost previous = *access; }
+        proof_with! { Tracked(view), Tracked(owner), Tracked(catalog), Tracked(&mut *access) => Ghost(mutation) }
         self.in_use.words[word].checkout(bit);
+        proof! {
+            if previous.private() {
+                previous.updated_index(*access, idx, mutation.observed, true);
+            }
+        }
         proof_with! { |= Ghost(mutation) }
         ()
     }
@@ -1040,12 +1097,14 @@ impl FreeIndexStack {
     /// An out-of-range or already returned index gives `false` and leaves the stack unchanged.
     #[inline]
     #[verus_spec(accepted =>
-        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(start): Tracked<&FreeIndexStackInitial>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&mut FreeIndexAccess>, Tracked(start): Tracked<&FreeIndexStackInitial>
             -> receipt: Ghost<FreeIndexPush<'a>>
         requires self.push_ready(namespace, *start, old(view)@),
+            old(access).valid(), old(access).id() == start.access_id(),
         ensures
             final(view)@.contains(old(view)@), self.push_ready(namespace, *start, final(view)@),
             self.pushed(idx, accepted, old(view)@, final(view)@, receipt@),
+            old(access).after_return(*final(access), idx, self.slots(), accepted),
             accepted ==> idx < self.slots(),
             receipt@.checked_out() == if idx < self.slots() { Some(accepted) } else { None },
             receipt@.installed() == if accepted { Some(idx) } else { None },
@@ -1057,7 +1116,7 @@ impl FreeIndexStack {
     pub fn push<'a>(&'a self, idx: u32) -> bool {
         proof_decl! { let tracked reserved; }
         let accepted = {
-            proof_with! { Ghost(namespace), Tracked(&mut *view) => Tracked(reserved) }
+            proof_with! { Ghost(namespace), Tracked(&mut *view), Tracked(access) => Tracked(reserved) }
             self.try_return(idx)
         };
         proof_decl! { let ghost checked = view@; let ghost bitmap = reserved.1@; }
@@ -1086,10 +1145,11 @@ impl FreeIndexStack {
 
     #[inline]
     #[verus_spec(returned_bit =>
-        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&mut FreeIndexAccess>
             -> evidence: Tracked<(Option<SlotCustody>, Ghost<Option<WordMutation>>)>
-        requires self.wf(namespace),
+        requires self.wf(namespace), old(access).valid(), self.in_use.registered(old(access).id()),
         ensures final(view)@.contains(old(view)@),
+            old(access).after_return(*final(access), idx, self.slots(), returned_bit),
             evidence@.0.is_some() == returned_bit,
             returned_bit ==> {
                 &&& self.lifo.holds_slot(idx, evidence@.0.unwrap(), ActorPhase::Reserved(idx), final(view)@)
@@ -1113,14 +1173,20 @@ impl FreeIndexStack {
         proof! {
             bitmap::word_for_index(self.in_use.capacity as nat, idx, word, bit);
             assert(self.in_use.words@[word as int].word() == word);
+            assert(self.in_use.words@[word as int].initial().access == access.id());
         }
-        proof_decl! { let tracked evidence; let tracked catalog = self.lifo.slot_actor_catalog(); }
+        proof_decl! { let tracked evidence; let tracked catalog = self.lifo.slot_actor_catalog(); let ghost previous = *access; }
         let returned_bit = {
-            proof_with! { Tracked(view), Tracked(catalog) => Tracked(evidence) }
+            proof_with! { Tracked(view), Tracked(catalog), Tracked(&mut *access) => Tracked(evidence) }
             self.in_use.words[word].try_return(bit)
         };
         proof_decl! { let tracked result; }
-        proof! { result = (evidence.0, Ghost(Some(evidence.1@))); }
+        proof! {
+            if previous.private() {
+                previous.updated_index(*access, idx, evidence.1@.observed, false);
+            }
+            result = (evidence.0, Ghost(Some(evidence.1@)));
+        }
         proof_with! { |= Tracked(result) }
         returned_bit
     }
