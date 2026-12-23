@@ -32,7 +32,6 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Summary | Migration / Details |
 |---|---|---|---|
-| 2026-12-22 | gpu | `fix` | Behavior | Continuations of different streams of a `RetirePool` may run at the same time on different workers; those of one stream still follow each other | [Details](docs/changelog/2026-12.md#continuations-of-different-streams-in-a-retirement-pool-run-in-parallel-euhedral-gpu-2026-12-22) |
 | 2026-12-21 | data-structures | Require stable compact pointer borrows and conversions | Preserve pointer storage and ownership during shared access. Ensure conversions return normally on valid inputs. [Details](docs/changelog/2026-12.md#require-stable-compactpointer-borrows-and-conversions-euhedral-data-structures-2026-12-21) |
 | 2026-12-21 | data-structures | Single queue roles refuse repeated checkout | Use `try_producer`, `try_consumer`, or a constructor that issues initial handles. [Details](docs/changelog/2026-12.md#refuse-repeated-single-queue-role-checkout-euhedral-data-structures-2026-12-21) |
 | 2026-12-20 | data-structures | Borrowed items must outlive `PlainQueue` destruction | Declare borrowed values before the queue so the queue drops first even during an unwind. [Details](docs/changelog/2026-12.md#complete-automatic-queue-and-pool-cleanup-after-item-panics-euhedral-data-structures-2026-12-20) |
@@ -146,6 +145,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-22 | gpu | `fix` | Behavior | Continuations of different streams of a `RetirePool` may run at the same time on different workers; those of one stream still follow each other | [Details](docs/changelog/2026-12.md#continuations-of-different-streams-in-a-retirement-pool-run-in-parallel-euhedral-gpu-2026-12-22) |
 | 2026-12-21 | data-structures | `breaking` | Breaking | Require stable compact pointer borrows and conversions | [Details](docs/changelog/2026-12.md#require-stable-compactpointer-borrows-and-conversions-euhedral-data-structures-2026-12-21) |
 | 2026-12-21 | data-structures | `fix` | None | Preserve FIFO across ticket recurrence in single-producer queues | [Details](docs/changelog/2026-12.md#preserve-single-producer-fifo-across-ticket-recurrence-euhedral-data-structures-2026-12-21) |
 | 2026-12-21 | data-structures | `breaking` | Breaking | Single queue roles refuse repeated checkout | [Details](docs/changelog/2026-12.md#refuse-repeated-single-queue-role-checkout-euhedral-data-structures-2026-12-21) |
