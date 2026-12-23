@@ -20,7 +20,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let (ring, take, give, seen) = start;
         &&& self.growing_recycler().ring_matches(ring)
         &&& self.growing_recycler().max_spec() == max
-        &&& ring.constant().accepts == live_accepts::<T, S>()
+        &&& ring.constant().accepts
+            == live_accepts::<T, S>(self.ring_layout().slots(), self.head_counter().loc())
         &&& ring.constant().required_view == live_required_view::<T, S>()
         &&& ring.namespace() == 1
         &&& ring.constant().head_owner == take.id()

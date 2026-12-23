@@ -2,7 +2,7 @@
 //! The return of a detached predecessor to its queue's recycler.
 
 #[cfg(verus_keep_ghost)]
-use super::vacancy::{live_accepts, live_required_view, packet::vacant_chunk};
+use super::vacancy::{entry_owned_by, live_accepts, live_required_view, packet::vacant_chunk};
 use super::{Chunk, ChunkPool, SlotStorage};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::boxed_storage::VacantChunk;
@@ -15,6 +15,8 @@ use crate::queues::verus::chunk_access::CellLease;
 use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -64,11 +66,12 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     #[inline]
     #[verus_spec(result =>
         with Tracked(invariant): Tracked<&RingInvariant<Chunk<T, S>>>,
-            Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(len): Ghost<usize>, Ghost(head): Ghost<CellId>
             -> transfer: Ghost<Option<(int, CellLease<Chunk<T, S>>)>>
         requires
             self.ring_matches(*invariant),
-            (invariant.constant().accepts) == (live_accepts::<T, S>()),
+            (invariant.constant().accepts) == (live_accepts::<T, S>(len, head)),
             (invariant.constant().required_view) == (live_required_view::<T, S>()),
             old(owner).id() == invariant.constant().head_owner, !old(owner)@.pending,
             old(view)@.contains(old(owner)@.view),
@@ -78,7 +81,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             result.is_some() <==> self.max_spec() > 0 && old(owner)@.position < final(owner)@.peer_position,
             transfer@.is_some() == result.is_some(),
             result matches Some(chunk) ==> {
-                &&& chunk.recycle_ready()
+                &&& chunk.recycle_ready_for(len, head)
                 &&& final(view)@.contains(chunk.recycle_view().unwrap())
             },
             transfer@ matches Some((ticket, lease)) ==> {
@@ -100,8 +103,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
         proof_decl! {
             if chunk.is_some() {
                 assert((invariant.constant().accepts)(*chunk.unwrap()));
-                assert(chunk.unwrap().recycle_ready());
-                chunk.unwrap().recycle_ready_has_view();
+                chunk.unwrap().recycle_ready_for_has_view(len, head);
                 assert(invariant.constant().covers_payload(*chunk.unwrap(), view@));
                 assert(view@.contains(chunk.unwrap().recycle_view().unwrap()));
             }
@@ -124,14 +126,16 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     #[verus_spec(
         with Tracked(custody): Tracked<ChunkLease<T, S>>, Tracked(vacancy): Tracked<VacantChunk<T, S>>,
             Tracked(invariant): Tracked<&RingInvariant<Chunk<T, S>>>,
-            Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(len): Ghost<usize>, Ghost(head): Ghost<CellId>
             -> transfer: Ghost<Option<(int, CellLease<Chunk<T, S>>)>>
         requires
             custody.binds(pointer), old(view)@.contains(custody.initialized_at()),
             custody.chunk_value().terminal_empty(), custody.chunk_value().recycle_view().is_none(),
             vacant_chunk(custody.chunk_value(), vacancy, old(view)@),
+            custody.chunk_value().slot_values().len() == len, entry_owned_by(vacancy, head),
             self.ring_matches(*invariant),
-            (invariant.constant().accepts) == (live_accepts::<T, S>()),
+            (invariant.constant().accepts) == (live_accepts::<T, S>(len, head)),
             (invariant.constant().required_view) == (live_required_view::<T, S>()),
             old(owner).id() == invariant.constant().tail_owner, !old(owner)@.pending,
             old(view)@.contains(old(owner)@.view),
@@ -148,6 +152,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
                 &&& lease.lease.value().same_cells(&custody.chunk_value())
                 &&& lease.lease.value().recycle_ready()
+                &&& lease.lease.value().recycle_ready_for(len, head)
                 &&& lease.lease.value().holds_vacancy(vacancy)
                 &&& lease.lease.pointer().addr() != 0
             },
@@ -160,11 +165,10 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
             verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
         proof_decl! { let ghost entered = view@; }
         {
-            proof_with! { Tracked(vacancy), Tracked(&mut *view) }
+            proof_with! { Tracked(vacancy), Tracked(&mut *view), Ghost(len), Ghost(head) }
             chunk.install_vacancy();
         }
         proof_decl! {
-            assert(chunk.recycle_ready());
             assert((invariant.constant().accepts)(*chunk));
             assert(chunk.recycle_view() == Some(view@));
             assert(invariant.constant().covers_payload(*chunk, view@)) by {

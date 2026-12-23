@@ -287,7 +287,8 @@ fn a_nonzero_recycler_has_the_original_policy_and_both_directions() {
         assert(core.starts_recycler(1, recycler));
         let tracked (ring, take, give, _) = recycler;
         let ghost key = ring.constant();
-        assert(key.accepts == live_accepts::<u64, TaggedSlot<u64>>());
+        assert(key.accepts == live_accepts::<u64, TaggedSlot<u64>>(
+            core.ring_layout().slots(), core.head_counter().loc()));
         assert(key.required_view == live_required_view::<u64, TaggedSlot<u64>>());
         assert(ring.namespace() == 1);
         assert(take@.allocating && !give@.allocating);

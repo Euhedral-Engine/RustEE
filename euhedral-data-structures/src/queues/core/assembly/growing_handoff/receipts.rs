@@ -138,11 +138,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& S::link_cell_vacant(predecessor.chunk_value().slot_values(), self.slot_index(head) as usize, cell)
         &&& view.contains(S::vacancy_view(rest))
         &&& own_entry.valid()
+        &&& own_entry.owner().is_none() || own_entry.owner() == Some(self.head_counter().loc())
         &&& own_entry.word().loc() == predecessor.chunk_value().entry_location()
         &&& view.contains(own_entry.reset_seen())
         &&& sees_latest(own_entry.word(), view, own_entry.latest())
         &&& self.growing_recycler().ring_matches(ring)
-        &&& ring.constant().accepts == live_accepts::<T, S>()
+        &&& ring.constant().accepts == live_accepts::<T, S>(self.ring_layout().slots(), self.head_counter().loc())
         &&& ring.constant().required_view == live_required_view::<T, S>()
         &&& return_side.id() == ring.constant().tail_owner
         &&& !return_side@.pending

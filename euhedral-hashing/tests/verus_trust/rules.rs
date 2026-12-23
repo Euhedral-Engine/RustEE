@@ -1373,7 +1373,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.extend(required_effects(
             pool,
             &[
-                ("pop", "self.ring.pop(self.max, self.ring_mask)"),
                 ("len", "self.ring.len(self.max)"),
             ],
             "chunk reuse dispatch",
@@ -1672,6 +1671,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             implementation,
             &[
                 ("push", "{ self.ring.push(self.max, self.ring_mask, chunk); } ()"),
+                ("pop", "let chunk = { self.ring.pop(self.max, self.ring_mask) }; chunk"),
                 ("return_retired",
                  "let mut chunk = verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
                   { chunk.install_vacancy(); } { self.push(chunk); } ()"),
