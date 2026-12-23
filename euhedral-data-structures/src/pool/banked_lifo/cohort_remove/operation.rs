@@ -12,7 +12,9 @@ use super::super::tagged::tag;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::active_chain::{EpochRegistration, RootEdit, root_epoch};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::backings::{ChargeRole, MemberId, MemberKey, MemberMode, RecordSupport};
+use super::super::trusted::backings::{
+    ChargeRole, MemberId, MemberKey, MemberMode, RecordSupport, same_record_units,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::chain::owns_write;
 #[cfg(verus_keep_ghost)]
@@ -483,9 +485,12 @@ impl BankedLifo {
                     pinned.unwrap().forward(counter.unwrap(), before_cas, view@, 1);
                     pinned
                 } else { admission };
+                assert(right.instance_id() == self.backing_id());
+                assert(right.value().is_some() ==> compared.2.is_some());
+                assert(right.value().is_some() ==> same_record_units(right.value().unwrap(), compared.2.unwrap()));
                 let tracked released;
             }
-            proof_with! { Tracked(view), Tracked(ready), Tracked(compared.2), Tracked(operation), Ghost(actor) => Tracked(released) }
+            proof_with! { Tracked(view), Tracked(ready), Tracked(compared.2), Tracked(operation), Ghost(actor), Tracked(Some(right)) => Tracked(released) }
             self.release_removed_record(id, available);
             proof_decl! {
                 let ghost owner = effect.owner.unwrap();

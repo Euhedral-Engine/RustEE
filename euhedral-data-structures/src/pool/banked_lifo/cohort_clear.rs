@@ -297,7 +297,7 @@ impl BankedLifo {
                 }
                 let tracked returned;
             }
-            proof_with! { Tracked(vs), Tracked(units), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(None)
+            proof_with! { Tracked(vs), Tracked(units), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(None), Tracked(None)
             => Tracked(returned) }
             self.release_record(id, 1);
             proof! {

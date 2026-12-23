@@ -3,6 +3,7 @@
 
 use super::super::UniqueElementToken;
 use super::super::epoch_refs::epoch_refs;
+use super::super::inventory::bitmap_inventory;
 use super::super::metadata::MetadataKey;
 use super::super::pending::{MemberIssue, MemberSpent, PendingModel};
 use super::super::refs_model::{CleanBirth, ReferenceUnits, ref_model};
@@ -14,7 +15,7 @@ use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
     CompletedBacking, MemberHandle, MemberKey, MemberMode, MemberSupport, MemberTicket,
     ReleaseRight, ReleasedBacking, RootHold, RootKey, SettledBacking, positive_units, released_for,
-    same_member_units,
+    same_member_units, same_record_units,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::InvariantPredicate;
@@ -501,7 +502,8 @@ impl BackingPred {
             Self::awaiting_spent(*final(state), member.instance_id(), member.element()),
             final(state).0 == old(state).0,
             discharged.0.instance_id() == member.element().pending, discharged.0.element() == member.element().member,
-            discharged.1.right.instance_id() == member.instance_id() && discharged.1.right.element() == handle.key(),
+            discharged.1.right.instance_id() == member.instance_id() && discharged.1.right.key() == handle.key(),
+            discharged.1.right.value() == discharged.1.units,
             discharged.1.units == handle.value().record(),
             released_for((discharged.1.units, discharged.1.permit, discharged.1.right), handle),
             discharged.1.permit.is_some() == old(state).1.0.value().members[member.element()].direct.is_some(),
@@ -538,34 +540,86 @@ impl BackingPred {
         tracked model: PendingModel,
     ) -> (tracked released: ReleasedBacking)
         requires
-            Self::awaiting_spent(*old(state), completed.right.instance_id(), completed.right.element()),
+            Self::awaiting_spent(*old(state), completed.right.instance_id(), completed.right.key()),
             completed.right.instance_id() == old(state).0.id(),
-            spent.instance_id() == completed.right.element().pending, spent.element() == completed.right.element().member,
-            model.id() == completed.right.element().pending,
+            spent.instance_id() == completed.right.key().pending, spent.element() == completed.right.key().member,
+            model.id() == completed.right.key().pending,
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             released.2 == completed.right, released.0 == completed.units, released.1 == completed.permit,
     {
-        let key = completed.right.element();
+        let key = completed.right.key();
         let tracked CompletedBacking { units, permit, right } = completed;
         state.0.join_spent(key, spent, model, &mut state.1.0, (spent, model));
         (units, permit, right)
     }
 
-    /// Settles a completed row once its units are accounted for, and yields the persistent proof.
-    pub(in crate::pool::banked_lifo) proof fn settle(
+    /// Settles a completed row and yields the persistent proof; the callers below say when that is allowed.
+    proof fn settle_row(
         tracked state: &mut BackingState, tracked right: ReleaseRight,
     ) -> (tracked settled: SettledBacking)
         requires Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
-            settled.instance_id() == old(state).0.id(), settled.element() == right.element(),
+            settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
             final(state).1.0.value().members == old(state).1.0.value().members,
-            final(state).1.0.value().released == old(state).1.0.value().released.remove(right.element()),
+            final(state).1.0.value().released == old(state).1.0.value().released.remove(right.key()),
     {
-        let key = right.element();
-        state.0.released_row(key, &state.1.0, &right);
-        state.0.settle(key, &mut state.1.0, right)
+        let key = right.key();
+        let ghost record = right.value();
+        state.0.released_row(key, record, &state.1.0, &right);
+        state.0.settle(key, record, &mut state.1.0, right)
+    }
+
+    /// A decrement that leaves units behind accounts for the row's unit: the rest are held, and
+    /// counted, elsewhere. `held` is the units the decrement consumed.
+    pub(in crate::pool::banked_lifo) proof fn settle_decremented(
+        tracked state: &mut BackingState, tracked right: ReleaseRight, held: ReferenceUnits, before: u64, refs: u64,
+    ) -> (tracked settled: SettledBacking)
+        requires
+            Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
+            right.value().is_some(), same_record_units(right.value().unwrap(), held),
+            before > refs,
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
+            final(state).1.0.value().members == old(state).1.0.value().members,
+            final(state).1.0.value().released == old(state).1.0.value().released.remove(right.key()),
+    {
+        Self::settle_row(state, right)
+    }
+
+    /// A final decrement accounts for the row's unit once the record's slot is returned, which the
+    /// bitmap receipt shows.
+    pub(in crate::pool::banked_lifo) proof fn settle_returned(
+        tracked state: &mut BackingState, tracked right: ReleaseRight, held: ReferenceUnits, tracked returned: &bitmap_inventory::samples,
+    ) -> (tracked settled: SettledBacking)
+        requires
+            Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
+            right.value().is_some(), same_record_units(right.value().unwrap(), held),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
+            final(state).1.0.value().members == old(state).1.0.value().members,
+            final(state).1.0.value().released == old(state).1.0.value().released.remove(right.key()),
+    {
+        Self::settle_row(state, right)
+    }
+
+    /// A row without a record holds no unit, so nothing charges it and it may settle at once.
+    pub(in crate::pool::banked_lifo) proof fn settle_inert(
+        tracked state: &mut BackingState, tracked right: ReleaseRight,
+    ) -> (tracked settled: SettledBacking)
+        requires
+            Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
+            right.value().is_none(),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
+            final(state).1.0.value().members == old(state).1.0.value().members,
+            final(state).1.0.value().released == old(state).1.0.value().released.remove(right.key()),
+    {
+        Self::settle_row(state, right)
     }
 
     /// A grant that only adds enrolled actors keeps every cover.

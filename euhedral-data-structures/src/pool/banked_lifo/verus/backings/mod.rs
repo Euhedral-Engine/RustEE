@@ -135,6 +135,12 @@ pub closed spec fn record_role(record: ReferenceUnits) -> ChargeRole {
     ChargeRole::Record(record.publication.value().binding.key, record.birth)
 }
 
+/// Both units are of one publication and birth, so they count in one record.
+pub(in crate::pool::banked_lifo) open spec fn same_record_units(first: ReferenceUnits, second: ReferenceUnits) -> bool {
+    first.publication.instance_id() == second.publication.instance_id()
+        && first.publication.value() == second.publication.value() && first.birth == second.birth
+}
+
 pub closed spec fn same_member_units(before: ReferenceUnits, after: ReferenceUnits) -> bool {
     &&& before.publication == after.publication && before.birth == after.birth
     &&& before.token.multiset().len() == after.token.multiset().len()
@@ -268,7 +274,8 @@ impl RecordSupport {
 }
 
 pub open spec fn released_for(released: ReleasedBacking, handle: MemberHandle) -> bool {
-    &&& released.2.instance_id() == handle.instance_id() && released.2.element() == handle.key()
+    &&& released.2.instance_id() == handle.instance_id() && released.2.key() == handle.key()
+    &&& released.2.value() == released.0
     &&& released.0 == handle.value().record()
     &&& match handle.value() {
         MemberMode::Record(_) => released.1.is_none(),
@@ -335,8 +342,8 @@ tokenized_state_machine! {
             pub members: Set<MemberKey>,
             #[sharding(map)]
             pub handles: Map<MemberKey, MemberMode>,
-            #[sharding(set)]
-            pub releases: Set<MemberKey>,
+            #[sharding(map)]
+            pub releases: Map<MemberKey, Option<ReferenceUnits>>,
             #[sharding(persistent_set)]
             pub settled: Set<MemberKey>,
             #[sharding(set)]
@@ -429,7 +436,7 @@ tokenized_state_machine! {
                 init members = Set::empty();
                 init handles = Map::empty();
                 init roots = Set::empty();
-                init releases = Set::empty();
+                init releases = Map::empty();
                 init settled = Set::empty();
                 init stored_spent = Map::empty();
                 init stored_charges = Map::empty();
@@ -450,7 +457,9 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn released_rows(&self) -> bool {
-            &&& self.releases == self.state.released.dom()
+            &&& self.releases.dom() == self.state.released.dom()
+            &&& forall|key: MemberKey| #[trigger] self.releases.dom().contains(key)
+                ==> self.releases[key] == self.state.released[key].record
             &&& self.state.released.dom().disjoint(self.state.members.dom())
             &&& self.stored_spent == self.state.spent
             &&& self.state.spent.dom().disjoint(self.state.members.dom())
@@ -772,7 +781,7 @@ tokenized_state_machine! {
                 remove handles -= [key => mode];
                 withdraw stored_members -= [key => pre.state.members[key]];
                 withdraw stored_issues -= [key => pre.state.issues[key]];
-                add releases += set { key };
+                add releases += [key => pre.state.members[key].record];
                 update state = BackingLedger { members: pre.state.members.remove(key),
                     issues: pre.state.issues.remove(key),
                     released: pre.state.released.insert(key, pre.state.members[key]), ..pre.state };
@@ -789,8 +798,8 @@ tokenized_state_machine! {
         }
 
         transition! {
-            settle(key: MemberKey) {
-                remove releases -= set { key };
+            settle(key: MemberKey, record: Option<ReferenceUnits>) {
+                remove releases -= [key => record];
                 require pre.state.spent.dom().contains(key);
                 add settled (union)= set { key };
                 update state = BackingLedger { released: pre.state.released.remove(key), ..pre.state };
@@ -805,9 +814,9 @@ tokenized_state_machine! {
         }
 
         property! {
-            released_row(key: MemberKey) {
-                have releases >= set { key };
-                assert(pre.state.released.dom().contains(key));
+            released_row(key: MemberKey, record: Option<ReferenceUnits>) {
+                have releases >= [key => record];
+                assert(pre.state.released.dom().contains(key) && pre.state.released[key].record == record);
             }
         }
 
@@ -1035,7 +1044,7 @@ tokenized_state_machine! {
         fn join_spent_inductive(pre: Self, post: Self, key: MemberKey, spent: MemberSpent, model: PendingModel) {}
 
         #[inductive(settle)]
-        fn settle_inductive(pre: Self, post: Self, key: MemberKey) {}
+        fn settle_inductive(pre: Self, post: Self, key: MemberKey, record: Option<ReferenceUnits>) {}
 
         #[inductive(enroll)]
         fn enroll_inductive(pre: Self, post: Self, key: MemberKey) {}
