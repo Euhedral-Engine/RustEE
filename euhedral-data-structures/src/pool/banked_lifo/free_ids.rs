@@ -10,7 +10,7 @@ use super::trusted::epoch_anchors::EpochAnchorNumber;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
-use super::trusted::id_model::{IdLease, IdRelease, has_bit, registered_anchor};
+use super::trusted::id_model::{IdLease, IdRelease, OccupationId, has_bit, registered_anchor};
 #[cfg(verus_keep_ghost)]
 use super::trusted::id_start::IdDirectory;
 #[cfg(verus_keep_ghost)]
@@ -184,6 +184,16 @@ impl FreeIds {
         &&& observed.snapshot.carries_older_occupations(earlier.value())
     }
 
+    /// An occupation that had ended by the floor is absent from every later sweep.
+    pub(super) proof fn vacancy_persists(earlier: bitmap_inventory::samples, observed: Revision, occupation: OccupationId)
+        requires
+            Self::follows_floor(earlier, observed), !Revision::of(earlier).has_occupation(occupation),
+            occupation.inventory == earlier.instance_id(),
+            earlier.key() == earlier.value().revision, occupation.birth <= earlier.key(),
+        ensures !observed.has_occupation(occupation),
+    {
+        assert(observed.has_occupation(occupation) ==> observed.snapshot.occupations.dom().contains(occupation.index));
+    }
 
     pub(super) proof fn inventory(tracked &self) -> (tracked inventory: &Inventory)
         requires self.wf(),

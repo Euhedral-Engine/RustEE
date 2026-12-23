@@ -580,7 +580,7 @@ impl EpochCount {
             acquired@.0.pin().unwrap().point == acquired@.1@.2,
             acquired@.2 == member.value().record().unwrap(), acquired@.2.acquired(_refs, final(vs)@, 1),
             acquired@.3.key() == member.key(), acquired@.3.instance_id() == member.instance_id(),
-            acquired@.3.value() == MemberMode::Direct(Some(acquired@.0.pin().unwrap().charge_key())),
+            acquired@.3.value() == MemberMode::Departing(acquired@.2, Some(acquired@.0.pin().unwrap().charge_key())),
             self.retained_by(acquired@.1@, old(vs)@, final(vs)@),
         opens_invariants [_refs.namespace(), self.namespace(), backing.namespace(), bitmap.namespace()]
         no_unwind

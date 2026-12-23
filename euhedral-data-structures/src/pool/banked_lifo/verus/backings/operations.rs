@@ -14,8 +14,8 @@ use super::super::slot_actors::{ActorPhase, RawActorRight, RawLane, SlotActor, S
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
     CompletedBacking, MemberHandle, MemberKey, MemberMode, MemberSupport, MemberTicket,
-    ReleaseRight, ReleasedBacking, RootHold, RootKey, SettledBacking, positive_units, released_for,
-    same_member_units, same_record_units,
+    ReleaseRight, ReleasedBacking, RootHold, RootKey, SettledBacking, SettledRow, UnitRow,
+    positive_units, released_for, same_member_units, same_record_units,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::InvariantPredicate;
@@ -69,13 +69,13 @@ impl BackingPred {
         exists|actor: nat| #[trigger] enrolled.dom().contains(actor) && enrolled[actor] == key
     }
 
-    /// Every live or completed row that holds a record has an enrolled actor under its key,
+    /// Every row that counts a unit has an enrolled actor under its key,
     /// except the key installed by the comparison in flight.
     pub open spec fn covered(state: BackingState) -> bool {
         let ledger = state.1.0.value();
         let enrolled = state.1.1.0.1.value();
         &&& forall|key: MemberKey| #[trigger] ledger.members.dom().contains(key)
-            && ledger.members[key].record.is_some() && ledger.entering != Some(key)
+            && ledger.unit_of(key).is_some() && ledger.entering != Some(key)
             ==> Self::enrolled_under(enrolled, key)
         &&& forall|key: MemberKey| #[trigger] ledger.released.dom().contains(key)
             && ledger.released[key].record.is_some() && ledger.entering != Some(key)
@@ -307,6 +307,14 @@ impl BackingPred {
         support.record.tracked_borrow()
     }
 
+    /// The ledger counts exactly the unit the handle names.
+    pub(in crate::pool::banked_lifo) proof fn counts_unit(tracked state: &BackingState, tracked member: &MemberHandle)
+        requires Self::well_formed(*state, member.instance_id()),
+        ensures state.1.0.value().unit_of(member.key()) == member.value().unit(),
+    {
+        state.0.current_handle(member.key(), member.value(), &state.1.0, member);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn same_record_membership(
         earlier: ReferenceUnits, later: ReferenceUnits, key: MetadataKey,
         before: ThreadView, after: ThreadView, amount: u64,
@@ -380,6 +388,7 @@ impl BackingPred {
         state.0.put_member_record(key, support, &mut state.1.0, support)
     }
 
+    /// Takes the record's unit out of the row, which counts it until its release is accounted for.
     pub(in crate::pool::banked_lifo) proof fn move_to_direct(
         tracked state: &mut BackingState, tracked member: MemberHandle, tracked permit: Option<ChargeTicket>,
     ) -> (tracked result: (ReferenceUnits, MemberHandle))
@@ -396,7 +405,7 @@ impl BackingPred {
             Self::well_formed(*final(state), member.instance_id()), final(state).0 == old(state).0,
             Some(result.0) == member.value().record(),
             result.1.instance_id() == member.instance_id(), result.1.key() == member.key(),
-            result.1.value() == MemberMode::Direct(if permit.is_some() { Some(permit.unwrap().key()) } else { None }),
+            result.1.value() == MemberMode::Departing(result.0, if permit.is_some() { Some(permit.unwrap().key()) } else { None }),
     {
         let key = member.key();
         state.0.current_handle(key, member.value(), &state.1.0, &member);
@@ -481,12 +490,12 @@ impl BackingPred {
         Self::finish_clean_lane(state, right, clean)
     }
 
-    /// Moves an enrolled actor whose member holds no record out of the counted members.
+    /// Moves an enrolled actor whose member counts no unit out of the counted members.
     pub(in crate::pool::banked_lifo) proof fn uncount(
         tracked state: &mut BackingState, tracked actor: SlotActor, tracked member: &MemberHandle,
     ) -> (tracked direct: SlotActor)
         requires
-            Self::well_formed(*old(state), member.instance_id()), member.value().record().is_none(),
+            Self::well_formed(*old(state), member.instance_id()), member.value().unit().is_none(),
             actor.instance_id() == old(state).0.catalog(), actor.value() == ActorPhase::for_member(member.key()),
         ensures
             Self::well_formed(*final(state), member.instance_id()), final(state).0 == old(state).0,
@@ -504,7 +513,7 @@ impl BackingPred {
             let ledger = state.1.0.value();
             let after = state.1.1.0.1.value();
             assert forall|key: MemberKey| #[trigger] ledger.members.dom().contains(key)
-                && ledger.members[key].record.is_some() && ledger.entering != Some(key)
+                && ledger.unit_of(key).is_some() && ledger.entering != Some(key)
                 implies Self::enrolled_under(after, key) by {
                 assert(key != member.key());
                 let witness = choose|a: nat| #[trigger] before.dom().contains(a) && before[a] == key;
@@ -526,7 +535,7 @@ impl BackingPred {
         tracked state: &mut BackingState, tracked member: MemberTicket, tracked handle: MemberHandle,
     ) -> (tracked discharged: (MemberIssue, CompletedBacking))
         requires
-            Self::well_formed(*old(state), member.instance_id()),
+            Self::well_formed(*old(state), member.instance_id()), !handle.value().departing(),
             handle.instance_id() == member.instance_id() && handle.key() == member.element(),
         ensures
             Self::awaiting_spent(*final(state), member.instance_id(), member.element()),
@@ -602,39 +611,57 @@ impl BackingPred {
         state.0.settle(key, record, &mut state.1.0, right)
     }
 
+    /// Settles the row whose unit was released: a completed row ends, a departing one counts nothing.
+    proof fn settle_unit(tracked state: &mut BackingState, tracked row: UnitRow) -> (tracked settled: SettledRow)
+        requires
+            Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            settled.settles(row), final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
+    {
+        match row {
+            UnitRow::Completed(right) => SettledRow::Completed(Self::settle_row(state, right)),
+            UnitRow::Departing(member) => {
+                let ghost mode = member.value();
+                state.0.current_handle(member.key(), mode, &state.1.0, &member);
+                match mode {
+                    MemberMode::Departing(unit, charge) =>
+                        SettledRow::Direct(state.0.depart(member.key(), unit, charge, &mut state.1.0, member)),
+                    _ => proof_from_false(),
+                }
+            },
+        }
+    }
+
     /// A decrement that leaves units behind accounts for the row's unit: the rest are held, and
     /// counted, elsewhere. `held` is the units the decrement consumed.
     pub(in crate::pool::banked_lifo) proof fn settle_decremented(
-        tracked state: &mut BackingState, tracked right: ReleaseRight, held: ReferenceUnits, before: u64, refs: u64,
-    ) -> (tracked settled: SettledBacking)
+        tracked state: &mut BackingState, tracked row: UnitRow, held: ReferenceUnits, before: u64, refs: u64,
+    ) -> (tracked settled: SettledRow)
         requires
-            Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
-            right.value().is_some(), same_record_units(right.value().unwrap(), held),
+            Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
+            row.unit().is_some(), same_record_units(row.unit().unwrap(), held),
             before > refs,
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
-            settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
-            final(state).1.0.value().members == old(state).1.0.value().members,
-            final(state).1.0.value().released == old(state).1.0.value().released.remove(right.key()),
+            settled.settles(row),
     {
-        Self::settle_row(state, right)
+        Self::settle_unit(state, row)
     }
 
     /// A final decrement accounts for the row's unit once the record's slot is returned, which the
     /// bitmap receipt shows.
     pub(in crate::pool::banked_lifo) proof fn settle_returned(
-        tracked state: &mut BackingState, tracked right: ReleaseRight, held: ReferenceUnits, tracked returned: &bitmap_inventory::samples,
-    ) -> (tracked settled: SettledBacking)
+        tracked state: &mut BackingState, tracked row: UnitRow, held: ReferenceUnits, tracked returned: &bitmap_inventory::samples,
+    ) -> (tracked settled: SettledRow)
         requires
-            Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
-            right.value().is_some(), same_record_units(right.value().unwrap(), held),
+            Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
+            row.unit().is_some(), same_record_units(row.unit().unwrap(), held),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
-            settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
-            final(state).1.0.value().members == old(state).1.0.value().members,
-            final(state).1.0.value().released == old(state).1.0.value().released.remove(right.key()),
+            settled.settles(row),
     {
-        Self::settle_row(state, right)
+        Self::settle_unit(state, row)
     }
 
     /// A row without a record holds no unit, so nothing charges it and it may settle at once.
@@ -673,7 +700,7 @@ impl BackingPred {
         assert(Self::accounts_rejected(after) == Self::accounts_rejected(before));
         assert(Self::covered(after)) by {
             assert forall|key: MemberKey| #[trigger] ledger.members.dom().contains(key)
-                && ledger.members[key].record.is_some() && ledger.entering != Some(key)
+                && ledger.unit_of(key).is_some() && ledger.entering != Some(key)
                 implies Self::enrolled_under(enrolled, key) by {
                 let witness = choose|a: nat| #[trigger] prior.dom().contains(a) && prior[a] == key;
                 assert(enrolled.dom().contains(witness) && enrolled[witness] == key);
@@ -727,7 +754,7 @@ impl BackingPred {
             let ledger = state.1.0.value();
             let after = state.1.1.0.1.value();
             assert forall|key: MemberKey| #[trigger] ledger.members.dom().contains(key)
-                && ledger.members[key].record.is_some() && ledger.entering != Some(key)
+                && ledger.unit_of(key).is_some() && ledger.entering != Some(key)
                 implies Self::enrolled_under(after, key) by {
                 assert(key != member);
                 let witness = choose|a: nat| #[trigger] before.dom().contains(a) && before[a] == key;

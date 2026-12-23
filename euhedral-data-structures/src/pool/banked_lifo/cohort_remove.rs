@@ -21,7 +21,8 @@ use super::trusted::LinkPublication;
 use super::trusted::SlotActor;
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{
-    BackingPred, RecordSupport, ReleaseRight, SettledBacking, same_record_units,
+    BackingPred, RecordSupport, ReleaseRight, SettledBacking, SettledRow, UnitRow,
+    same_record_units,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{ChainEdit, publication_in};
@@ -457,12 +458,14 @@ impl BankedLifo {
                 root.join(pin, count, view@, (available as u64 + 1) as u64, 1);
                 Some(root)
             } else { None };
+            let ghost completed = right;
+            let tracked row = UnitRow::completed(right);
             let tracked released;
         }
         let refs = available as u64 + 2;
-        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None), Tracked(None), Tracked(right) => Tracked(released) }
+        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None), Tracked(None), Tracked(row) => Tracked(released) }
         self.release_record(id, refs);
-        proof_decl! { let tracked returned = (released.0, released.1, released.7); }
+        proof_decl! { let tracked returned = (released.0, released.1, SettledRow::into_completed(released.7, completed)); }
         proof_with! { |= Tracked(returned) }
         ()
     }

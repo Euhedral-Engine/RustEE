@@ -1,11 +1,11 @@
 // verus: proven
-//! Counted memberships, live or completed and not yet settled, and raw lanes at one cohort RMW.
+//! Counted memberships, live, departing or completed and not yet settled, and raw lanes at one cohort RMW.
 
 use vstd::prelude::*;
 
 use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::backings::{
-    BackingPred, BackingState, MemberHandle, MemberKey, MemberSupport,
+    BackingPred, BackingState, MemberHandle, MemberKey,
 };
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
@@ -29,11 +29,11 @@ pub(in crate::pool::banked_lifo) ghost struct CountedMember {
 pub(in crate::pool::banked_lifo) ghost struct MemberCensus {
     members: Map<nat, CountedMember>,
     enrolled: Map<nat, MemberKey>,
-    ledger: Map<MemberKey, MemberSupport>,
+    ledger: Map<MemberKey, ReferenceUnits>,
     records: bitmap_inventory::samples,
 }
 
-/// A running holder's actor and its record-bearing member handle, with no raw right.
+/// A running holder's actor and the member handle whose row counts its unit, with no raw right.
 pub(in crate::pool::banked_lifo) tracked struct HeldMember<'a> {
     tracked actor: &'a SlotActor,
     tracked member: &'a MemberHandle,
@@ -49,7 +49,7 @@ impl<'a> HeldMember<'a> {
 
     pub(in crate::pool::banked_lifo) closed spec fn registered(self, backing: InstanceId, catalog: InstanceId) -> bool {
         &&& self.actor.instance_id() == catalog && self.member.instance_id() == backing
-        &&& self.member.value().record().is_some()
+        &&& self.member.value().unit().is_some()
         &&& self.actor.value() == ActorPhase::for_member(self.member.key())
     }
 
@@ -57,7 +57,7 @@ impl<'a> HeldMember<'a> {
         tracked actor: &'a SlotActor, tracked member: &'a MemberHandle, view: ThreadView,
     ) -> (tracked held: Self)
         requires
-            member.value().record().is_some(),
+            member.value().unit().is_some(),
             actor.value() == ActorPhase::for_member(member.key()),
         ensures
             held.actor() == *actor, held.member() == *member, held.view() == view,
@@ -66,9 +66,9 @@ impl<'a> HeldMember<'a> {
         Self { actor, member, view }
     }
 
-    /// The occupation the holder's ledger record names.
+    /// The occupation the holder's counted unit names.
     pub(in crate::pool::banked_lifo) closed spec fn occupation(self) -> OccupationId {
-        self.member.value().record().unwrap().occupation()
+        self.member.value().unit().unwrap().occupation()
     }
 }
 
@@ -77,22 +77,21 @@ impl MemberCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn enrolled(self) -> Map<nat, MemberKey> { self.enrolled }
 
-    pub(in crate::pool::banked_lifo) closed spec fn ledger(self) -> Map<MemberKey, MemberSupport> { self.ledger }
+    pub(in crate::pool::banked_lifo) closed spec fn ledger(self) -> Map<MemberKey, ReferenceUnits> { self.ledger }
 
     /// The ledger record of an enrolled actor whose occupation is live in the sample.
     pub(in crate::pool::banked_lifo) closed spec fn live_record(self, actor: nat) -> Option<ReferenceUnits> {
         if self.enrolled.dom().contains(actor) {
             let key = self.enrolled[actor];
-            if self.ledger.dom().contains(key) && self.ledger[key].record.is_some()
-                && Revision::of(self.records).has_occupation(self.ledger[key].record.unwrap().occupation())
-            { self.ledger[key].record } else { None }
+            if self.ledger.dom().contains(key) && Revision::of(self.records).has_occupation(self.ledger[key].occupation())
+            { Some(self.ledger[key]) } else { None }
         } else { None }
     }
 
     /// The holder is the enrolled actor of its key, and its record is live exactly when its occupation is.
     pub(in crate::pool::banked_lifo) closed spec fn holds(self, holder: HeldMember<'_>) -> bool {
         let actor = holder.actor().key();
-        let record = holder.member().value().record().unwrap();
+        let record = holder.member().value().unit().unwrap();
         &&& self.enrolled.get(actor) == Some(holder.member().key())
         &&& self.live_record(actor) == if Revision::of(self.records).has_occupation(record.occupation()) {
             Some(record) } else { None }
@@ -120,18 +119,20 @@ impl MemberCensus {
             BackingPred::well_formed(*backing, backing.0.id()),
             held.registered(backing.0.id(), catalog.id()), backing.0.catalog() == catalog.id(),
             self.enrolled() == backing.1.1.0.1.value(),
-            self.ledger() == backing.1.0.value().released.union_prefer_right(backing.1.0.value().members),
+            self.ledger() == backing.1.0.value().counted_units(),
         ensures
             self.holds(*held),
             !backing.1.1.1.value().dom().contains(held.actor().key()),
     {
-        let tracked record = BackingPred::member_record(backing, held.member);
+        BackingPred::counts_unit(backing, held.member);
+        assert(self.ledger().dom().contains(held.member.key()));
+        assert(self.ledger()[held.member.key()] == held.member.value().unit().unwrap());
         catalog.enrolled_at(held.actor.key(), held.member.key(), held.actor, &backing.1.1.0.1);
         catalog.lanes_uncounted_scope(&backing.1.1.0.1, &backing.1.1.1);
     }
 
-    /// `members` is exactly the enrolled actors whose ledger row, live or completed and not yet settled,
-    /// has a record live in the sample, named by that record.
+    /// `members` is exactly the enrolled actors whose ledger row, live, departing or completed and not yet settled,
+    /// counts a unit of an occupation live in the sample, named by that unit.
     pub(in crate::pool::banked_lifo) closed spec fn projects(
         self, records: bitmap_inventory::samples, capacity: u32, parked: Map<nat, nat>,
     ) -> bool {
@@ -160,23 +161,23 @@ impl MemberCensus {
         ensures
             sample.projects(*records, catalog.capacity(), parked.value()),
             sample.enrolled() == backing.1.1.0.1.value(),
-            sample.ledger() == backing.1.0.value().released.union_prefer_right(backing.1.0.value().members),
+            sample.ledger() == backing.1.0.value().counted_units(),
             sample.members().dom().disjoint(backing.1.1.1.value().dom()),
     {
         let tracked current = &backing.1.1.0.1;
         catalog.enrolled_scope(parked, current);
         catalog.lanes_uncounted_scope(current, &backing.1.1.1);
         let enrolled = current.value();
-        let support = backing.1.0.value().released.union_prefer_right(backing.1.0.value().members);
+        let ledger = backing.1.0.value().counted_units();
         let revision = Revision::of(*records);
         let live = enrolled.dom().filter(|actor: nat| {
             let key = enrolled[actor];
-            &&& support.dom().contains(key) && support[key].record.is_some()
-            &&& revision.has_occupation(support[key].record.unwrap().occupation())
+            &&& ledger.dom().contains(key)
+            &&& revision.has_occupation(ledger[key].occupation())
         });
         let members = Map::new(live, |actor: nat| {
             let key = enrolled[actor];
-            let units = support[key].record.unwrap();
+            let units = ledger[key];
             CountedMember { member: key, publication: (units.publication.instance_id(), units.birth), occupation: units.occupation() }
         });
         assert(members.dom().subset_of(enrolled.dom()));
@@ -184,7 +185,7 @@ impl MemberCensus {
             &&& members[actor].member == enrolled[actor]
             &&& revision.has_occupation(members[actor].occupation)
         } by { assert(live.contains(actor)); }
-        let sample = Self { members, enrolled, ledger: support, records: *records };
+        let sample = Self { members, enrolled, ledger, records: *records };
         assert forall|actor: nat| #[trigger] sample.members.dom().contains(actor) <==> sample.live_record(actor).is_some() by {
             if enrolled.dom().contains(actor) { assert(live.contains(actor) == sample.live_record(actor).is_some()); }
         }

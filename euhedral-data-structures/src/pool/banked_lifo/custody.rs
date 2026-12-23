@@ -52,6 +52,8 @@ use euhedral_weak_memory::atomic_weak::{
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -364,6 +366,28 @@ impl BankedLifo {
                 }
             }
         }
+    }
+
+    /// Lets an enrolled actor pin again. A departing member still counts its unit and is refused.
+    pub(super) proof fn uncount_released(
+        tracked &self, tracked actor: SlotActor, tracked member: &MemberHandle, tracked credit: OpenInvariantCredit,
+    ) -> (tracked direct: SlotActor)
+        requires
+            self.backing_catalog() == self.slot_actor_id(),
+            member.instance_id() == self.backing_id(), member.value().unit().is_none(),
+            actor.instance_id() == self.slot_actor_id(), actor.value() == ActorPhase::for_member(member.key()),
+        ensures
+            direct.instance_id() == actor.instance_id() && direct.key() == actor.key(),
+            direct.value() == ActorPhase::Direct(member.key()),
+        opens_invariants any
+    {
+        let tracked backing = self.allocator_backing();
+        let tracked direct;
+        open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+            BackingPred::opened(backing.constant(), &registered);
+            direct = BackingPred::uncount(&mut registered, actor, member);
+        });
+        direct
     }
 
     pub(super) proof fn allocator_debts(tracked &self) -> (tracked debts: &DebtInvariant)
@@ -953,12 +977,10 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(inline): Tracked<Option<&EpochLifetime>>,
             Tracked(member): Tracked<MemberHandle>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
-            Tracked(epochs): Tracked<Option<&IdStart::ready>>, Tracked(actor): Tracked<SlotActor>
-            -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle, SlotActor)>
+            Tracked(epochs): Tracked<Option<&IdStart::ready>>
+            -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle)>
         requires
             member.instance_id() == self.backing_id(), self.epoch_at(id, member.key().epoch),
-            self.backing_catalog() == self.slot_actor_id(),
-            actor.instance_id() == self.slot_actor_id(), actor.value() == ActorPhase::for_member(member.key()),
             self.epoch_charge(id, charge), inline.is_some() == (id == FIRST_EPOCH),
             id != FIRST_EPOCH ==> epochs.is_some() && self.free_epochs.started(*epochs.unwrap()),
             member.value().record().is_some() == (record != FIRST_EPOCH),
@@ -985,10 +1007,12 @@ impl BankedLifo {
             retained@.1 == member.value().record(),
             retained@.1.is_some() ==> retained@.1.unwrap().acquired(self.records@[record as int].ref_count(), final(vs)@, 1),
             retained@.2.key() == member.key(), retained@.2.instance_id() == member.instance_id(),
-            retained@.2.value() == MemberMode::Direct(if id == FIRST_EPOCH { None } else { Some(retained@.0.pin().unwrap().charge_key()) }),
+            // The row keeps counting the record's unit until its release settles it.
+            retained@.2.value() == {
+                let charge = if id == FIRST_EPOCH { None } else { Some(retained@.0.pin().unwrap().charge_key()) };
+                if record == FIRST_EPOCH { MemberMode::Direct(charge) } else { MemberMode::Departing(retained@.1.unwrap(), charge) }
+            },
             id != FIRST_EPOCH ==> retained@.0.pin().unwrap().permit.is_none(),
-            retained@.3.instance_id() == actor.instance_id() && retained@.3.key() == actor.key(),
-            retained@.3.value() == ActorPhase::Direct(member.key()),
         no_unwind
     )]
     #[allow(
@@ -999,9 +1023,6 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             proof_decl! {
                 let tracked credit = create_open_invariant_credit();
-                let tracked uncount_credit = create_open_invariant_credit();
-                let tracked kept;
-                let tracked direct;
                 let tracked retained;
             }
             proof! {
@@ -1011,16 +1032,11 @@ impl BankedLifo {
                     open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                         BackingPred::opened(backing.constant(), &registered);
                         let tracked (unit, promoted) = BackingPred::move_to_direct(&mut registered, member, None);
-                        kept = (inline, Some(unit), promoted);
+                        retained = (inline, Some(unit), promoted);
                     });
                 } else {
-                    kept = (inline, None, member);
+                    retained = (inline, None, member);
                 }
-                open_atomic_invariant_in_proof!(uncount_credit => backing.inner() => registered => {
-                    BackingPred::opened(backing.constant(), &registered);
-                    direct = BackingPred::uncount(&mut registered, actor, &kept.2);
-                });
-                retained = (kept.0, kept.1, kept.2, direct);
             }
             return {
                 proof_with! { |= Tracked(retained) }
@@ -1038,18 +1054,7 @@ impl BankedLifo {
         proof_with! { Tracked(vs), Tracked(member), Tracked(charge), Tracked(self.backing.borrow()),
         Tracked(bitmap), Tracked(epochs) => Tracked(retained) }
         epoch.count().retain_from_record(snapshot.count());
-        proof_decl! {
-            let tracked uncount_credit = create_open_invariant_credit();
-            let tracked direct;
-        }
-        proof! {
-            let tracked backing = self.backing.borrow();
-            open_atomic_invariant_in_proof!(uncount_credit => backing.inner() => registered => {
-                BackingPred::opened(backing.constant(), &registered);
-                direct = BackingPred::uncount(&mut registered, actor, &retained.3);
-            });
-        }
-        proof_decl! { let tracked lifetime = (retained.0, Some(retained.2), retained.3, direct); }
+        proof_decl! { let tracked lifetime = (retained.0, Some(retained.2), retained.3); }
         proof_with! { |= Tracked(lifetime) }
         ()
     }

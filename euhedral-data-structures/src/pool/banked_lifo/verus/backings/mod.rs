@@ -113,6 +113,8 @@ impl RootKey {
 
 pub ghost enum MemberMode {
     Record(ReferenceUnits),
+    /// The record's unit left the row and its release is not accounted for yet.
+    Departing(ReferenceUnits, Option<ChargeKey>),
     Direct(Option<ChargeKey>),
 }
 
@@ -120,9 +122,19 @@ impl MemberMode {
     pub open spec fn record(self) -> Option<ReferenceUnits> {
         match self {
             Self::Record(unit) => Some(unit),
+            Self::Departing(..) | Self::Direct(_) => None,
+        }
+    }
+
+    /// The unit the row counts: held by the row, or on its way to its release.
+    pub open spec fn unit(self) -> Option<ReferenceUnits> {
+        match self {
+            Self::Record(unit) | Self::Departing(unit, _) => Some(unit),
             Self::Direct(_) => None,
         }
     }
+
+    pub open spec fn departing(self) -> bool { self is Departing }
 }
 
 pub ghost enum ChargeRole {
@@ -174,9 +186,12 @@ impl MemberSupport {
         }
     }
 
-    pub open spec fn mode(self) -> MemberMode {
+    /// The handle's value, given the unit that left the row and is not released yet.
+    pub open spec fn mode(self, departing: Option<ReferenceUnits>) -> MemberMode {
         if self.record.is_some() {
             MemberMode::Record(self.record.unwrap())
+        } else if departing.is_some() {
+            MemberMode::Departing(departing.unwrap(), self.charge)
         } else {
             MemberMode::Direct(self.charge)
         }
@@ -191,6 +206,8 @@ pub ghost struct BackingLedger {
     pub rights: Map<ChargeKey, epoch_refs::release_rights>,
     pub roles: Map<ChargeKey, ChargeRole>,
     pub members: Map<MemberKey, MemberSupport>,
+    /// Units that left their member's row and are not released yet.
+    pub departing: Map<MemberKey, ReferenceUnits>,
     pub issues: Map<MemberKey, MemberIssue>,
     pub roots: Map<RootKey, ReferenceUnits>,
     pub editing: Option<MemberKey>,
@@ -209,6 +226,25 @@ pub ghost struct BackingLedger {
 }
 
 impl BackingLedger {
+    /// The unit the key's row counts: a live member's, a departing one, or a completed member's.
+    pub open spec fn unit_of(self, key: MemberKey) -> Option<ReferenceUnits> {
+        if self.departing.dom().contains(key) {
+            Some(self.departing[key])
+        } else if self.members.dom().contains(key) {
+            self.members[key].record
+        } else if self.released.dom().contains(key) {
+            self.released[key].record
+        } else {
+            None
+        }
+    }
+
+    /// Every unit a row counts, live, departing or completed.
+    pub open spec fn counted_units(self) -> Map<MemberKey, ReferenceUnits> {
+        let rows = self.released.dom().union(self.members.dom()).union(self.departing.dom());
+        Map::new(rows.filter(|key: MemberKey| self.unit_of(key).is_some()), |key: MemberKey| self.unit_of(key).unwrap())
+    }
+
     pub open spec fn has_no_counted_members(self, key: MetadataKey) -> bool {
         forall|member: MemberKey| #[trigger] self.members.dom().contains(member) ==>
             member.epoch.key != key || member.epoch.birth.is_none()
@@ -227,6 +263,79 @@ pub type ChargeTicket = backings::charges;
 pub type RootHold = backings::roots;
 pub type ReleaseRight = backings::releases;
 pub type SettledBacking = backings::settled;
+
+/// The ledger row whose unit one release gives back.
+pub tracked enum UnitRow {
+    Completed(ReleaseRight),
+    Departing(MemberHandle),
+}
+
+impl UnitRow {
+    pub open spec fn registry(self) -> InstanceId {
+        match self {
+            Self::Completed(right) => right.instance_id(),
+            Self::Departing(member) => member.instance_id(),
+        }
+    }
+
+    pub open spec fn unit(self) -> Option<ReferenceUnits> {
+        match self {
+            Self::Completed(right) => right.value(),
+            Self::Departing(member) => member.value().unit(),
+        }
+    }
+
+    pub open spec fn well_formed(self) -> bool {
+        self matches Self::Departing(member) ==> member.value().departing()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn completed(tracked right: Option<ReleaseRight>) -> (tracked row: Option<Self>)
+        ensures
+            row.is_some() == right.is_some(),
+            right.is_some() ==> row == Some(Self::Completed(right.unwrap())),
+    {
+        if right.is_some() { Some(Self::Completed(right.tracked_unwrap())) } else { None }
+    }
+}
+
+/// The row after its unit is accounted for.
+pub tracked enum SettledRow {
+    Completed(SettledBacking),
+    Direct(MemberHandle),
+}
+
+impl SettledRow {
+    pub open spec fn settles(self, row: UnitRow) -> bool {
+        match (row, self) {
+            (UnitRow::Completed(right), Self::Completed(settled)) => {
+                settled.instance_id() == right.instance_id() && settled.element() == right.key()
+            },
+            (UnitRow::Departing(before), Self::Direct(after)) => {
+                &&& after.instance_id() == before.instance_id() && after.key() == before.key()
+                &&& before.value() matches MemberMode::Departing(_, charge) && after.value() == MemberMode::Direct(charge)
+            },
+            _ => false,
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn into_completed(tracked row: Option<Self>, right: Option<ReleaseRight>)
+        -> (tracked settled: Option<SettledBacking>)
+        requires
+            row.is_some() == right.is_some(),
+            right.is_some() ==> row.unwrap().settles(UnitRow::Completed(right.unwrap())),
+        ensures
+            settled.is_some() == right.is_some(),
+            right.is_some() ==> settled.unwrap().instance_id() == right.unwrap().instance_id()
+                && settled.unwrap().element() == right.unwrap().key(),
+    {
+        if row.is_some() {
+            match row.tracked_unwrap() {
+                SettledRow::Completed(settled) => Some(settled),
+                SettledRow::Direct(_) => proof_from_false(),
+            }
+        } else { None }
+    }
+}
 /// A completed member's units and permit, and the right to settle its row once its spent proof is joined.
 pub type ReleasedBacking = (Option<ReferenceUnits>, Option<ChargeTicket>, ReleaseRight);
 /// A completed member before its issue is spent: it cannot settle anything.
@@ -279,6 +388,7 @@ pub open spec fn released_for(released: ReleasedBacking, handle: MemberHandle) -
     &&& released.0 == handle.value().record()
     &&& match handle.value() {
         MemberMode::Record(_) => released.1.is_none(),
+        MemberMode::Departing(..) => false,
         MemberMode::Direct(charge) => {
             &&& released.1.is_some() == charge.is_some()
             &&& released.1.is_some() ==> {
@@ -396,6 +506,14 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn departing_rows(&self) -> bool {
+            forall|key: MemberKey| #[trigger] self.state.departing.dom().contains(key) ==> {
+                &&& self.state.members.dom().contains(key) && self.state.members[key].record.is_none()
+                &&& self.state.editing != Some(key)
+            }
+        }
+
+        #[invariant]
         pub fn supplies(&self) -> bool {
             &&& forall|key: ChargeKey| #[trigger] self.state.rights.dom().contains(key) ==> {
                 &&& key.epoch.key.budget.0 == self.budget
@@ -404,7 +522,7 @@ tokenized_state_machine! {
             &&& forall|key: MemberKey| #[trigger] self.state.members.dom().contains(key) ==> {
                 let support = self.state.members[key];
                 &&& support.matches(key)
-                &&& self.state.editing != Some(key) ==> self.handles[key] == support.mode()
+                &&& self.state.editing != Some(key) ==> self.handles[key] == support.mode(self.state.departing.get(key))
                 &&& self.state.issues[key].instance_id() == key.pending
                 &&& self.state.issues[key].element() == key.member
                 &&& support.charge.is_some() ==> {
@@ -428,7 +546,7 @@ tokenized_state_machine! {
             new(budget: InstanceId, catalog: InstanceId) {
                 init budget = budget;
                 init catalog = catalog;
-                init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, entering: None, rejected: Map::empty(),
+                init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), departing: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, entering: None, rejected: Map::empty(),
                     rejected_origins: Map::empty(), rejected_edits: Map::empty(), retiring_raw: Map::empty(),
                     retired_rejections: Map::empty(), first_positions: Map::empty(),
                     released: Map::empty(), spent: Map::empty() };
@@ -759,7 +877,7 @@ tokenized_state_machine! {
                         == Some(record_role(record))
                 };
                 add members += set { key };
-                add handles += [key => support.mode()];
+                add handles += [key => support.mode(None)];
                 deposit stored_members += [key => support];
                 deposit stored_issues += [key => issue];
                 update state = BackingLedger { members: pre.state.members.insert(key, support),
@@ -779,6 +897,7 @@ tokenized_state_machine! {
                 require(pre.state.editing.is_none());
                 remove members -= set { key };
                 remove handles -= [key => mode];
+                require !mode.departing();
                 withdraw stored_members -= [key => pre.state.members[key]];
                 withdraw stored_issues -= [key => pre.state.issues[key]];
                 add releases += [key => pre.state.members[key].record];
@@ -839,12 +958,23 @@ tokenized_state_machine! {
             transfer(key: MemberKey, record: ReferenceUnits, next: MemberSupport) {
                 require(pre.state.editing.is_none());
                 remove handles -= [key => MemberMode::Record(record)];
-                add handles += [key => next.mode()];
+                add handles += [key => next.mode(Some(record))];
                 require next.matches(key) && next.record.is_none();
                 require next.charge.is_some() ==> pre.state.roles.get(next.charge.unwrap()) == Some(ChargeRole::Direct(key));
                 withdraw stored_members -= [key => pre.state.members[key]];
                 deposit stored_members += [key => next];
-                update state = BackingLedger { members: pre.state.members.insert(key, next), ..pre.state };
+                update state = BackingLedger { members: pre.state.members.insert(key, next),
+                    departing: pre.state.departing.insert(key, record), ..pre.state };
+            }
+        }
+
+        /// The departing unit is released: the row counts nothing from here.
+        transition! {
+            depart(key: MemberKey, unit: ReferenceUnits, charge: Option<ChargeKey>) {
+                require(pre.state.editing.is_none());
+                remove handles -= [key => MemberMode::Departing(unit, charge)];
+                add handles += [key => MemberMode::Direct(charge)];
+                update state = BackingLedger { departing: pre.state.departing.remove(key), ..pre.state };
             }
         }
 
@@ -866,7 +996,7 @@ tokenized_state_machine! {
                 let after = support.record.unwrap();
                 require(previous.record.is_some() && support.charge == previous.charge);
                 require(same_member_units(before, after));
-                add handles += [key => support.mode()];
+                add handles += [key => support.mode(None)];
                 deposit stored_members += [key => support];
                 update state = BackingLedger { members: pre.state.members.insert(key, support), editing: None, ..pre.state };
             }
@@ -876,9 +1006,10 @@ tokenized_state_machine! {
             current_handle(key: MemberKey, mode: MemberMode) {
                 have handles >= [key => mode];
                 assert(pre.state.members.dom().contains(key));
-                assert(pre.state.members[key].mode() == mode);
+                assert(pre.state.members[key].mode(pre.state.departing.get(key)) == mode);
                 assert(pre.state.members[key].matches(key));
                 assert(pre.state.members[key].record == mode.record());
+                assert(pre.state.unit_of(key) == mode.unit());
                 assert(!pre.state.released.dom().contains(key));
             }
         }
@@ -1051,6 +1182,11 @@ tokenized_state_machine! {
 
         #[inductive(remove_member)]
         fn remove_member_inductive(pre: Self, post: Self, key: MemberKey, mode: MemberMode) {}
+
+        #[inductive(depart)]
+        fn depart_inductive(pre: Self, post: Self, key: MemberKey, unit: ReferenceUnits, charge: Option<ChargeKey>) {
+            assert(post.handles.dom() =~= pre.handles.dom());
+        }
 
         #[inductive(transfer)]
         fn transfer_inductive(pre: Self, post: Self, key: MemberKey, record: ReferenceUnits, next: MemberSupport) {

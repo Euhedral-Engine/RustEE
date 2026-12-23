@@ -13,7 +13,8 @@ use super::super::tagged::tag;
 use super::super::trusted::active_chain::{EpochRegistration, RootEdit, root_epoch};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::{
-    BackingPred, ChargeRole, MemberId, MemberKey, MemberMode, RecordSupport, same_record_units,
+    BackingPred, ChargeRole, MemberId, MemberKey, MemberMode, RecordSupport, SettledRow, UnitRow,
+    same_record_units,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::chain::owns_write;
@@ -24,11 +25,13 @@ use super::super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_refs::{EpochLifetime, RetainOrigin};
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::inventory::Revision;
+use super::super::trusted::epoch_word::EpochAccess;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::pending::BackedPop;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::refs_model::{ReferenceUnits, carries_raw, carries_raw_single};
+use super::super::trusted::refs_model::{
+    RecordPublication, ReferenceUnits, carries_raw, carries_raw_single,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::root_records::{
     CohortAction, CohortRecords, CohortRemoval, RootDependency, belongs_to, registered_epoch,
@@ -46,9 +49,9 @@ use crate::pool::banked_lifo::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{group_view_history, update_fail, update_success};
+use euhedral_weak_memory::atomic_weak::{update_fail, update_success};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
@@ -58,7 +61,60 @@ use super::super::trusted::cohort_actors::CohortActorEdit;
 
 verus! {
 
-broadcast use {group_view_history, group_thread_view_axioms};
+broadcast use group_thread_view_axioms;
+
+impl BankedLifo {
+    /// The epoch of the observed root, held by the inline epoch or by the removal's own record unit.
+    proof fn removal_origin<'a>(
+        &self, head: &LifoHead, epoch: usize, link_ns: int, publication: Option<RecordPublication>,
+        tracked inline: Option<&'a EpochLifetime>, tracked counter: Option<&'a ReferenceCount>,
+        tracked support: &'a RecordSupport, view: ThreadView,
+    ) -> (tracked origin: RetainOrigin<'a>)
+        requires
+            head.uses(self, link_ns),
+            self.epoch_at(epoch, root_epoch(head.fast.tagged.inline_registration(), publication).identity),
+            publication.is_some() ==> {
+                &&& EpochRegistration::described_by(publication.unwrap())
+                &&& registered_epoch(publication.unwrap(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
+            },
+            inline.is_some() == (epoch == FIRST_EPOCH),
+            inline.is_some() ==> {
+                &&& head.initial_epoch.initial_seen(view) && inline.unwrap().seen(view)
+                &&& inline.unwrap().identity().birth.is_none()
+                &&& inline.unwrap().identity().key == head.initial_epoch.key()
+                &&& inline.unwrap().reset() == head.initial_epoch.access_reset(EpochAccess::Permanent)
+            },
+            inline.is_none() ==> {
+                &&& counter.is_some() && publication.is_some() && support.snapshot().is_some()
+                &&& publication == Some(support.snapshot().unwrap().publication.value())
+                &&& counter.unwrap().wf() && counter.unwrap().backing_id() == self.backing_id()
+                &&& support.for_registry(self.backing_id())
+                &&& support.snapshot().unwrap().acquired(counter.unwrap(), view, 1)
+            },
+        ensures
+            origin == if inline.is_some() { RetainOrigin::Lifetime(inline.unwrap()) }
+                else { RetainOrigin::Record(counter.unwrap(), support, 1) },
+            origin.seen(self.backing_id(), view),
+            ({
+                let selected = root_epoch(head.fast.tagged.inline_registration(), publication);
+                &&& origin.identity() == selected.identity
+                &&& origin.reset().pending == Some(selected.pending) && origin.reset().domain == Some(selected.domain)
+                &&& origin.reset().birth == selected.identity.birth && origin.reset().presence == selected.presence
+                &&& origin.reset().cursor.last == selected.reset_at
+            }),
+    {
+        head.project_cohort(self, link_ns);
+        head.project_inline_backing(self, link_ns);
+        self.project_epoch_identity(epoch, root_epoch(head.fast.tagged.inline_registration(), publication).identity);
+        if inline.is_some() {
+            let permanent = head.initial_epoch.inline_publication(view);
+            assert(permanent.reset == head.fast.tagged.inline_registration().inline_reset.unwrap());
+            RetainOrigin::Lifetime(inline.tracked_unwrap())
+        } else {
+            RetainOrigin::Record(counter.tracked_unwrap(), support, 1)
+        }
+    }
+}
 
 } // verus!
 
@@ -112,7 +168,7 @@ impl BankedLifo {
                 let held = RecordSupport { raw, member: if raw.is_some() { None } else { Some(member.1) } };
                 &&& self.debt_settlement_input(id, held, 1, commit, old(view)@)
                 &&& raw.is_some() ==> {
-                    &&& member.1.value().record().is_none()
+                    &&& member.1.value() is Direct
                     &&& carries_raw(raw.unwrap().token.multiset(), actor)
                 }
                 &&& raw.is_none() && counter.is_some() ==> held.snapshot().unwrap().ordinary()
@@ -252,10 +308,8 @@ impl BankedLifo {
                     &&& update_fail(cas.before, cas.after, entered, finished, actual, Acquire, cas.event)
                 }
             },
-            receipt@.epoch_permit.is_some() == (slot.is_some() && match member.1.value() {
-                MemberMode::Record(_) => false,
-                MemberMode::Direct(charge) => charge.is_some(),
-            }),
+            receipt@.epoch_permit.is_some() == (slot.is_some()
+                && member.1.value() matches MemberMode::Direct(Some(_))),
             receipt@.epoch_permit.is_some() ==> {
                 let right = receipt@.epoch_permit.unwrap();
                 &&& MemberMode::Direct(Some(right.key())) == member.1.value()
@@ -370,25 +424,15 @@ impl BankedLifo {
             }
             let tracked inline = if epoch == FIRST_EPOCH {
                 head.initial_epoch.forward_initial(entered, view@);
-                let ghost permanent = head.initial_epoch.inline_publication(view@);
-                assert(permanent.reset == head.fast.tagged.inline_registration().inline_reset.unwrap());
                 Some(EpochLifetime::inline(&head.initial_epoch, view@))
             } else { None };
-            let tracked origin = if inline.is_some() {
-                RetainOrigin::Lifetime(inline.tracked_borrow())
-            } else {
-                RetainOrigin::Record(*counter.tracked_borrow(), &support, 1)
-            };
-            assert(origin.identity() == selected.identity);
-            assert(origin.seen(self.backing_id(), view@));
-            assert(origin.reset().pending == Some(selected.pending));
-            assert(origin.reset().domain == Some(selected.domain));
-            assert(origin.reset().birth == selected.identity.birth);
-            assert(origin.reset().presence == selected.presence);
-            assert(origin.reset().cursor.last == selected.reset_at);
+            let tracked inline_origin = if inline.is_some() { Some(inline.tracked_borrow()) } else { None };
+            let tracked origin = self.removal_origin(head, epoch, link_ns, observed.value().publication,
+                inline_origin, counter, &support, view@);
             let tracked source = if counter.is_some() { Some((*counter.tracked_borrow(), &support)) } else { None };
             let ghost tip = observed.value().tip.1.unwrap();
             let ghost before_link = view@;
+            tip.preserve(observed.value().view, view@);
             let tracked vacant = settlement.returned_sample();
             let tracked floor = if vacant.is_some() { Some(vacant.tracked_borrow()) } else { None };
             let tracked prepared;
@@ -415,12 +459,7 @@ impl BankedLifo {
             proof! {
                 if vacant.is_some() {
                     let occupation = settlement.trace().returned.unwrap().0.occupation;
-                    let first = allocation.sweep.unwrap().first;
-                    let returned = vacant.unwrap();
-                    assert(!Revision::of(returned).has_occupation(occupation));
-                    assert(occupation.inventory == returned.instance_id());
-                    assert(occupation.birth <= returned.key());
-                    assert(!first.has_occupation(occupation));
+                    FreeIds::vacancy_persists(vacant.unwrap(), allocation.sweep.unwrap().first, occupation);
                 }
             }
             return {
@@ -491,7 +530,12 @@ impl BankedLifo {
                 let tracked operation = if pinned.is_some() {
                     pinned.unwrap().forward(counter.unwrap(), before_cas, view@, 1);
                     pinned
-                } else { admission };
+                } else {
+                    if admission.is_some() {
+                        admission.unwrap().forward(counter.unwrap(), before_cas, view@, 1);
+                    }
+                    admission
+                };
                 assert(right.instance_id() == self.backing_id());
                 assert(right.value().is_some() ==> compared.2.is_some());
                 assert(right.value().is_some() ==> same_record_units(right.value().unwrap(), compared.2.unwrap()));
@@ -514,6 +558,7 @@ impl BankedLifo {
         } else {
             proof_decl! {
                 let tracked rejected = compared.1.tracked_unwrap();
+                rejected.1.forward(rejected.0.value(), rejected.0.key(), self.backing_id(), available, before_cas, view@);
                 let tracked loan = compared.9.tracked_unwrap();
                 let tracked released;
             }
@@ -595,7 +640,7 @@ impl BankedLifo {
                 let held = RecordSupport { raw, member: if raw.is_some() { None } else { Some(member.1) } };
                 &&& self.debt_settlement_input(id, held, 1, commit, old(view)@)
                 &&& raw.is_some() ==> {
-                    &&& member.1.value().record().is_none()
+                    &&& member.1.value() is Direct
                     &&& carries_raw(raw.unwrap().token.multiset(), actor)
                 }
                 &&& raw.is_none() && counter.is_some() ==> held.snapshot().unwrap().ordinary()
@@ -631,13 +676,15 @@ impl BankedLifo {
             let tracked inline = EpochLifetime::inline(&head.initial_epoch, view@);
             let tracked retained;
         }
-        proof_with! { Tracked(&mut *view), Tracked(Some(&inline)), Tracked(handle), Tracked(None), Tracked(None), Tracked(sponsor) => Tracked(retained) }
+        proof_with! { Tracked(&mut *view), Tracked(Some(&inline)), Tracked(handle), Tracked(None), Tracked(None) => Tracked(retained) }
         self.retain_epoch_from_record(id, epoch);
         proof_decl! {
             head.initial_epoch.forward_initial(entered, view@);
             mark.element().1.preserve_links(entered, view@);
-            let tracked (_lifetime, _units, handle, direct) = retained;
+            let tracked (_lifetime, _units, handle) = retained;
             ActorPhase::holds_own_member(handle.key());
+            let tracked uncount_credit = create_open_invariant_credit();
+            let tracked direct = self.uncount_released(sponsor, &handle, uncount_credit);
             let tracked removal;
         }
         proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(None),
@@ -675,6 +722,7 @@ impl BankedLifo {
             self.backing_catalog() == self.slot_actor_id(), self.record_at(record),
             member.1.value().record().is_some(),
             member.1.value().record().unwrap().acquired(self.records@[record as int].ref_count(), old(view)@, 1),
+            member.1.value().record().unwrap().ordinary(),
             member.1.value().record().unwrap().publication.value().epoch == member.1.key().epoch,
             self.records@[record as int].ref_count().namespace() != self.epochs@[epoch as int].ref_count().namespace(),
             charge.instance_id() == self.backing_budget(),
@@ -740,11 +788,30 @@ impl BankedLifo {
             self.confirm_direct_pop_charge(*ready, epoch, selected.identity, Some(charge));
             let tracked retained;
         }
-        proof_with! { Tracked(&mut *view), Tracked(None), Tracked(handle), Tracked(Some(charge)), Tracked(Some(epochs)), Tracked(sponsor) => Tracked(retained) }
+        proof_with! { Tracked(&mut *view), Tracked(None), Tracked(handle), Tracked(Some(charge)), Tracked(Some(epochs)) => Tracked(retained) }
         self.retain_epoch_from_record(record, epoch);
         proof_decl! {
-            let tracked (_lifetime, _units, handle, direct) = retained;
+            let tracked (_lifetime, units, handle) = retained;
+            let ghost identity = handle.key().epoch;
+            self.confirm_counted_epoch_at(*ready, identity);
+            let tracked records = ready.borrow_records();
+            let tracked released;
+        }
+        proof_with! { Tracked(&mut *view), Tracked(units), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(None),
+        Tracked(Some(UnitRow::Departing(handle))) => Tracked(released) }
+        self.release_record(record, 1);
+        proof_decl! {
+            let tracked handle = match released.7.tracked_unwrap() {
+                SettledRow::Direct(handle) => handle,
+                SettledRow::Completed(_) => proof_from_false(),
+            };
             ActorPhase::holds_own_member(handle.key());
+            let tracked uncount_credit = create_open_invariant_credit();
+            if raw.is_some() {
+                raw.unwrap().forward(counter.unwrap(), entered, view@, 1);
+            }
+            mark.element().1.preserve_links(entered, view@);
+            let tracked direct = self.uncount_released(sponsor, &handle, uncount_credit);
             let tracked removal;
         }
         proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(raw),
@@ -805,7 +872,7 @@ impl BankedLifo {
                 let held = RecordSupport { raw, member: if raw.is_some() { None } else { Some(member.1) } };
                 &&& self.debt_settlement_input(id, held, 1, commit, old(view)@)
                 &&& raw.is_some() ==> {
-                    &&& member.1.value().record().is_none()
+                    &&& member.1.value() is Direct
                     &&& carries_raw(raw.unwrap().token.multiset(), actor)
                 }
                 &&& raw.is_none() && counter.is_some() ==> held.snapshot().unwrap().ordinary()
