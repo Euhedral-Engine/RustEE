@@ -152,6 +152,7 @@ impl<R, E, V> Life<R, E, V> {
             forall |p: int| before.marks.contains_key(p) && p != right.position ==>
                 #[trigger] final(self).marks[p] == before.marks[p],
             final(self).state(right.position) == PosState::Published,
+            final(self).marks[right.position].id() == right.mark.id(),
             final(self).stamp(right.position) == store.timestamp,
             store.message_view.contains(right.mark@.granted),
             final(self).marks[right.position]@.seen == before.marks[right.position]@.seen,

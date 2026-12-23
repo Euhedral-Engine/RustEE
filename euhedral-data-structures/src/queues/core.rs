@@ -222,10 +222,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline]
     pub(crate) unsafe fn mp_offer(&self, item: T) -> Result<(), T> {
         match unsafe { self.mp_reserve::<true>(INCREMENT) } {
-            Reservation::Reserved { chunk, tail, .. } => {
-                unsafe { self.slot_at(&*chunk, tail).publish(item) };
-                Ok(())
-            }
+            Reservation::Reserved { chunk, tail, .. } => unsafe {
+                self.mp_publish_offer(chunk, tail, item)
+            },
             Reservation::Full => Err(item),
         }
     }
@@ -249,12 +248,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let count = mp_fill_count(count);
                     // Write through the chunk the reservation came from, not whatever the tail chunk
                     // is by now: another producer may already have moved on to a newer one.
-                    let chunk = unsafe { &*chunk };
                     // SAFETY: The reservation is no larger than the remaining input.
                     unsafe {
                         drain.take_batch(count, |i, item| {
                             let position = tail.wrapping_add((i as i64) << SHIFT);
-                            self.slot_at(chunk, position).publish(item);
+                            self.mp_publish(chunk, position, item);
                         });
                     }
                 }

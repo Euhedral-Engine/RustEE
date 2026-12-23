@@ -5,6 +5,7 @@ use euhedral_weak_memory::atomic_weak::{PAtomicWeakPtr, PAtomicWeakU8};
 use vstd::prelude::*;
 
 mod bounded_consumer;
+pub(in crate::queues) mod returned;
 mod tagged_release;
 
 #[cfg(verus_keep_ghost)]

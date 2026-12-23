@@ -250,6 +250,8 @@ proven = [
     "src/queues/chunk/ring.rs",
     "src/queues/chunk/slot_link.rs",
     "src/queues/chunk/slot_link/bounded_consumer.rs",
+    "src/queues/chunk/slot_link/returned.rs",
+    "src/queues/chunk/slot_link/returned/proof.rs",
     "src/queues/chunk/slot_link/tagged_release.rs",
     "src/queues/chunk/slot_link/tagged_release/receipt.rs",
     "src/queues/chunk/successor.rs",
@@ -294,6 +296,7 @@ proven = [
     "src/queues/core/storage.rs",
     "src/queues/core/storage/boundary.rs",
     "src/queues/core/storage/entry.rs",
+    "src/queues/core/storage/mp_publish.rs",
     "src/queues/core/storage/mp_sample.rs",
     "src/queues/core_config.rs",
     "src/queues/partition_traversal.rs",
@@ -493,12 +496,12 @@ proven = [
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
-"src/queues/chunk/boxed_storage.rs" = "c9830b8e71c361089e0bf368af26cf9c8889131eb9498e7186056c75fc799ebb"
+"src/queues/chunk/boxed_storage.rs" = "544ccbf6c61533177540c3c6e1e63ce32e4cf127af807849b3e66e2abe0808ea"
 "src/queues/chunk/compact_payload/native.rs" = "de5def3a07a45c3e8f107b6d9577c4b489ac14bb78c31da89ace1d5858508b65"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
 "src/queues/mod.rs" = "ff6b8f21d1fed0bc8ea18e1fd547b2a926eded4147fb21bcdd777eb50b44b5f0"
-"src/queues/partitioned/trusted.rs" = "0146e289af84f2b9f9dbfff073655ffae6df653db90e8da2da19d9ad93d32198"
+"src/queues/partitioned/trusted.rs" = "f916ea33f6ede9d7e24ed98637ee4bc598b7cebd1a61ec661a939073891453e8"
 "src/queues/plain_queue/std_glue.rs" = "1cd745af1c12473f302c933cfd294c238913f3520595cdeeb2885ad9699f044a"
 "src/queues/queue/consumer_claims/trusted.rs" = "3cb5ff1331eb00612f27a3beba89d7f8c9ef6c2292b5bfef0dbf6b119623ea8e"
 "src/queues/queue/role_types/role_drop.rs" = "1f9ab47ccf1328584dab6e17b2a6256a5917f260dce4e7589b74eafc11d7cb72"
