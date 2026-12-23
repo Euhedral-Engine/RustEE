@@ -11,8 +11,8 @@ use vstd::prelude::*;
 use super::super::verus::{
     ChunkGenerations, HeadRight, MpEpochHistory, MpQueueWords, MpTailHistory, ResizeClaim,
     ResizeSample, TailReservation, TicketEvidence, TicketObservation, claim_ticket_unfrozen,
-    claim_won, freeze_ticket_frozen, freeze_won, producer_state, producer_state_valid, renewal_won,
-    state_later, tail_loaded,
+    claim_won, epoch_tip_bound, finish_won, freeze_ticket_frozen, freeze_won, install_won,
+    producer_state, producer_state_valid, renewal_won, state_later, tail_loaded,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::core_config::Config;
@@ -21,15 +21,15 @@ use crate::queues::queue_utils::{INCREMENT, RESIZING};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::TICKET_PERIOD;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::represents;
+use crate::queues::verus::sp_credit::{represents, sees_latest};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::ticket_period::unsigned_ticket_distance;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::UpdateData;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::update_success;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{StoreData, UpdateData};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
@@ -319,6 +319,7 @@ impl QueueWord {
                     &&& claim.installed().is_none()
                     &&& claim.linked().is_none()
                     &&& claim.frozen(*final(tail), final(view)@)
+                    &&& final(progress).tip() == frozen.1@.load_timestamp + 1
                     &&& final(progress).positions()[frozen.1@.load_timestamp + 1]
                         == sample.logical_tail + RESIZING
                     &&& producer_state(*final(progress), *final(tail), *epochs, *epoch, *head,
@@ -357,6 +358,150 @@ impl QueueWord {
         }
         proof_with! { |= (Tracked(claim), Ghost(event)) }
         result
+    }
+}
+
+#[verus_verify]
+impl QueueWord {
+    /// Install the successor epoch one window above the frozen logical tail: the state holds
+    /// with the new epoch history, and the resize right records the install.
+    #[inline(always)]
+    #[allow(dead_code, reason = "called by the producer loop once it is ported")]
+    #[verus_spec(
+        with Tracked(claim): Tracked<&mut ResizeClaim>, Tracked(epoch): Tracked<&mut AtomicPointsTo<i64>>,
+            Tracked(epochs): Tracked<&mut MpEpochHistory>, Tracked(tail): Tracked<&AtomicPointsTo<i64>>,
+            Tracked(progress): Tracked<&MpTailHistory>, Tracked(head): Tracked<&HeadRight>,
+            Tracked(view): Tracked<&mut ViewSeen>, Ghost(head_read): Ghost<TicketEvidence>,
+            Ghost(state_window): Ghost<int>
+            -> write: Ghost<StoreData>
+        requires
+            self.loc() == old(epoch).loc(), self.loc() == old(claim).sample().epoch,
+            producer_state(*progress, *tail, *old(epochs), *old(epoch), *head, state_window, old(view)@),
+            old(epochs).sees_install(*old(epoch), old(view)@),
+            old(epochs).positions()[old(claim).sample().epoch_stamp] == old(claim).sample().logical_tail,
+            progress.tip() == old(claim).freeze().load_timestamp + 1,
+            progress.positions()[progress.tip()] == old(claim).sample().logical_tail + RESIZING,
+            old(claim).sample().logical_tail % 2 == 0, window % 2 == 0,
+            state_window == window as int,
+            old(claim).frozen(*tail, old(view)@),
+            old(claim).installed().is_none(), old(claim).linked().is_none(),
+            ticket == old(claim).sample().ticket, window == old(claim).sample().window,
+            0 < window, represents(ticket, old(claim).sample().logical_tail),
+            old(epoch).hist().get_value(old(claim).sample().epoch_stamp) == Some(ticket),
+            old(epoch).get_timestamp(old(view)@) matches Some(seen) && old(claim).sample().epoch_stamp <= seen,
+            head_read.recorded(head.word(), old(view)@),
+            head.positions().contains_key(head_read.observation().stamp),
+            old(claim).sample().logical_tail + window
+                - head.positions()[head_read.observation().stamp] < TICKET_PERIOD,
+        ensures
+            final(claim).sample() == old(claim).sample(),
+            final(claim).freeze() == old(claim).freeze(),
+            final(claim).linked().is_none(),
+            final(claim).installed() == Some((write@, final(view)@)),
+            final(claim).frozen(*tail, final(view)@),
+            final(view)@.contains(old(view)@),
+            final(epochs).positions()[write@.timestamp] == old(claim).sample().logical_tail + window,
+            sees_latest(*final(epoch), final(view)@, write@.timestamp),
+            write@.message_view.contains(old(view)@),
+            producer_state(*progress, *tail, *final(epochs), *final(epoch), *head, state_window,
+                final(view)@),
+        opens_invariants none
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the install receipt with unit"
+    )]
+    pub(in crate::queues) fn mp_install_won(&self, ticket: i64, window: i64) {
+        proof_decl! {
+            let ghost before = view@;
+            let ghost epochs_before = *epochs;
+            let ghost epoch_before = *epoch;
+            let ghost position = claim.sample().logical_tail + window;
+            let ghost write;
+            producer_state_valid(*progress, *tail, *epochs, *epoch, *head, state_window, before);
+            epoch_tip_bound(*progress, *tail, *epochs, *epoch, *head, state_window, before);
+            reveal(RESIZING);
+            reveal(INCREMENT);
+            assert(RESIZING == 1) by (compute_only);
+            assert(epochs.positions()[epochs.tip()] <= claim.sample().logical_tail + window);
+        }
+        {
+            proof_with! { Tracked(&mut *claim), Tracked(&mut *epoch), Tracked(&mut *epochs),
+            Tracked(tail), Tracked(&mut *view) => Ghost(write) }
+            self.mp_install_epoch(ticket, window);
+        }
+        proof! {
+            install_won(*progress, *tail, epochs_before, epoch_before, *head, state_window,
+                *epochs, *epoch, before, view@, wrapping_add(ticket, window), write, position,
+                head_read);
+        }
+        proof_with! { |= Ghost(write) }
+        ()
+    }
+
+    /// Reopen the tail after the link: the state holds with the unfrozen tail write, which
+    /// the installed epoch authorizes.
+    #[inline(always)]
+    #[allow(dead_code, reason = "called by the producer loop once it is ported")]
+    #[verus_spec(previous =>
+        with Tracked(claim): Tracked<ResizeClaim>, Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>,
+            Tracked(progress): Tracked<&mut MpTailHistory>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,
+            Tracked(epochs): Tracked<&MpEpochHistory>, Tracked(head): Tracked<&HeadRight>,
+            Tracked(view): Tracked<&mut ViewSeen>, Ghost(window): Ghost<int>
+            -> exchange: Ghost<UpdateData>
+        requires
+            self.loc() == old(tail).loc(),
+            producer_state(*old(progress), *old(tail), *epochs, *epoch, *head, window, old(view)@),
+            claim.frozen(*old(tail), old(view)@),
+            old(progress).tip() == claim.freeze().load_timestamp + 1,
+            old(progress).positions()[claim.freeze().load_timestamp + 1]
+                == claim.sample().logical_tail + RESIZING,
+            claim.installed().is_some(), claim.linked().is_some(),
+            old(view)@.contains(claim.linked().unwrap().message_view),
+            claim.linked().unwrap().message_view.contains(claim.installed().unwrap().1),
+            claim.sample().ticket & RESIZING == 0,
+            represents(claim.sample().ticket, claim.sample().logical_tail),
+            claim.sample().logical_tail % 2 == 0, 2 <= window,
+            epochs.positions().contains_key(claim.installed().unwrap().0.timestamp),
+            epochs.positions()[claim.installed().unwrap().0.timestamp]
+                == claim.sample().logical_tail + window,
+            sees_latest(*epoch, claim.installed().unwrap().1, claim.installed().unwrap().0.timestamp),
+        ensures
+            final(view)@.contains(old(view)@),
+            previous == claim.sample().ticket | RESIZING,
+            exchange@.load_timestamp == claim.freeze().load_timestamp + 1,
+            final(progress).positions() == old(progress).positions().insert(final(progress).tip(),
+                claim.sample().logical_tail + INCREMENT),
+            producer_state(*final(progress), *final(tail), *epochs, *epoch, *head, window,
+                final(view)@),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn mp_finish_won(&self) -> i64 {
+        proof_decl! {
+            let ghost before = view@;
+            let ghost tails_before = *progress;
+            let ghost tail_before = *tail;
+            let ghost installed = claim.installed().unwrap();
+            let ghost sample = claim.sample();
+            let ghost exchange;
+            producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window, before);
+            reveal(INCREMENT);
+            assert(INCREMENT == 2) by (compute_only);
+        }
+        let previous = {
+            proof_with! { Tracked(claim), Tracked(&mut *tail), Tracked(&mut *progress),
+            Tracked(&mut *view) => Ghost(exchange) }
+            self.mp_finish_resize()
+        };
+        proof! {
+            finish_won(tails_before, tail_before, *epochs, *epoch, *head, window, *progress,
+                *tail, before, view@, previous, wrapping_add(previous, RESIZING), exchange,
+                installed.1, installed.0.timestamp, sample.logical_tail + INCREMENT);
+        }
+        proof_with! { |= Ghost(exchange) }
+        previous
     }
 }
 

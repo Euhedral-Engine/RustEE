@@ -15,10 +15,10 @@ use vstd::prelude::*;
 use vstd::wrapping::i64_specs::wrapping_add;
 
 use super::coherence::{
-    claim_keeps, coherent, epoch_append_keeps, epoch_load_before_recurrence, epoch_no_wrap,
-    epoch_no_wrap_after_gap_write, epoch_no_wrap_at_tip, epoch_no_wrap_later, frozen_append_keeps,
-    read_credit, seen_by, tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_at_tip,
-    tail_no_wrap_later, unfrozen_append_keeps,
+    claim_keeps, coherent, coherent_epoch_bounds, epoch_append_keeps, epoch_load_before_recurrence,
+    epoch_no_wrap, epoch_no_wrap_after_gap_write, epoch_no_wrap_at_tip, epoch_no_wrap_later,
+    frozen_append_keeps, read_credit, seen_by, tail_load_before_recurrence, tail_no_wrap,
+    tail_no_wrap_at_tip, tail_no_wrap_later, unfrozen_append_keeps,
 };
 use super::head_cover::{
     head_covered, head_covered_after_tail_write, head_covered_at, head_no_wrap,
@@ -54,6 +54,23 @@ pub(in crate::queues) proof fn producer_state_valid(
     requires producer_state(tails, tail, epochs, epoch, head, window, view),
     ensures tails.valid(tail), epochs.valid(epoch), head.valid(),
 {
+}
+
+/// The latest epoch position is even and at most one window above the latest tail position.
+pub(in crate::queues) proof fn epoch_tip_bound(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, view: ThreadView,
+)
+    requires producer_state(tails, tail, epochs, epoch, head, window, view),
+    ensures
+        epochs.positions()[epochs.tip()] <= tails.positions()[tails.tip()] + window,
+        epochs.positions()[epochs.tip()] % 2 == 0,
+{
+    epochs.positions_cover(epoch);
+    tails.positions_cover(tail);
+    assert(epochs.positions().contains_key(epochs.tip()));
+    assert(tails.positions().contains_key(tails.tip()));
+    coherent_epoch_bounds(tails, tail, epochs, epoch, window, epochs.tip());
 }
 
 /// An even claim leaves the resizing bit of an unfrozen ticket clear.

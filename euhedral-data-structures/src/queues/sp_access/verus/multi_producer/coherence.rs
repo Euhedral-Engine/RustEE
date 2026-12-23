@@ -56,6 +56,18 @@ pub(in crate::queues) closed spec fn coherent(
         epochs.positions().contains_key(e) ==> epochs.positions()[e] % 2 == 0
 }
 
+/// Every epoch position is even and at most one window above the latest tail position.
+pub(in crate::queues) proof fn coherent_epoch_bounds(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, window: int, e: nat,
+)
+    requires coherent(tails, tail, epochs, epoch, window), epochs.positions().contains_key(e),
+    ensures
+        epochs.positions()[e] <= tails.positions()[tails.tip()] + window,
+        epochs.positions()[e] % 2 == 0,
+{
+}
+
 /// After an acquire of an unfrozen tail write, a later load of the epoch is covered by that write.
 pub(in crate::queues) proof fn read_in_range(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
