@@ -69,6 +69,7 @@ rust_library(
             "tests/unit/queues/core/raw_chunk_retirement.rs",
             "tests/unit/queues/core/storage.rs",
             "tests/unit/queues/plain_queue.rs",
+            "tests/unit/queues/queue.rs",
             "tests/unit/sync/claim_cell.rs",
             "tests/unit/sync/claim_cell_loom.rs",
             "tests/unit/sync/completion_hook.rs",
