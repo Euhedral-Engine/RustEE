@@ -66,6 +66,21 @@ physical selector and supplies storage registrations and the actor
 census. The caller's view covers inline epoch initialization. Those
 rights remain available after a call.
 
+Each constructor also issues one [private bitmap permission](../../src/pool/free_index_stack/verus/access.rs).
+Each word invariant holds the matching token for that word's current
+bits. Checkout and return advance the token at the physical update. In
+the private phase the permission and the tokens agree on all bits. A
+valid first push therefore succeeds on an empty stack and fails on a
+full stack. A second push of that index fails until a checkout sets the
+bit again. Other indices retain their prior bits.
+
+The owner can surrender the private permission immediately or after
+private calls. This gives two shared permissions. Each can split again,
+so concurrent updates need no private owner. A shared permission and a
+private permission for the same bitmap cannot coexist. A shared caller
+uses the bit observed by its own update. Two returns of the same index
+can both succeed if a checkout intervenes.
+
 The bitmap observation is absent for an invalid index. For an in-range
 index the observed checkout bit determines acceptance. Only an accepted
 reservation reaches the selector. On rollover, preparation carries that
@@ -74,9 +89,10 @@ same reservation and stamped selector observation into the
 path identifies the installed index. A concurrent pop can consume the
 publication before push returns.
 
-A [checked client](../../tests/unit/pool/free_index_stack/dispatch.rs)
-constructs either kind of stack and calls the public push. Separate
-clients check tagged push and pop through rollover preparation and
+[Checked clients](../../tests/unit/pool/free_index_stack/dispatch.rs)
+construct either kind of stack and call the public push with private or
+shared permissions. Separate clients check tagged push and pop through
+rollover preparation and
 successful pop through bitmap checkout. The public pop still needs
 composition through its fallback loop.
 

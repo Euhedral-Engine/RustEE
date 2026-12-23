@@ -3,8 +3,8 @@
 //! Composition of the tagged outcome with the physical free-index bitmap.
 
 use super::super::{
-    ActorPhase, FreeIndexStack, FreeIndexStackInitial, SlotCustody, ThreadView, ViewSeen,
-    WordMutation, constructor_namespaces, padded_get, padded_inner, slot_custody,
+    ActorPhase, FreeIndexAccess, FreeIndexStack, FreeIndexStackInitial, SlotCustody, ThreadView,
+    ViewSeen, WordMutation, constructor_namespaces, padded_get, padded_inner, slot_custody,
 };
 use crate::pool::banked_lifo::dispatch::{ReadyOnRollover, TaggedStep};
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
@@ -19,9 +19,10 @@ broadcast use group_thread_view_axioms;
 #[verus_verify]
 #[verus_spec(out =>
     with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(start): Tracked<&FreeIndexStackInitial>, Ghost(created): Ghost<ThreadView>
+        Tracked(start): Tracked<&FreeIndexStackInitial>, Ghost(created): Ghost<ThreadView>, Tracked(access): Tracked<&mut FreeIndexAccess>
         -> receipt: Tracked<(Ghost<Option<WordMutation>>, Ghost<ThreadView>, Option<TaggedStep>, Option<SlotCustody>, ReadyOnRollover)>
     requires stack.wf(namespace), stack.actor_startup(namespace, start.full, *start, created),
+        stack.push_ready(namespace, *start, created), old(access).valid(), old(access).id() == start.access_id(),
     ensures
         final(view)@.contains(old(view)@),
         stack.witnessed_return(idx, out != Ok(false), old(view)@, receipt@.1@, receipt@.0@),
@@ -41,7 +42,7 @@ broadcast use group_thread_view_axioms;
 pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64> {
     proof_decl! { let tracked reserved; }
     let accepted = {
-        proof_with! { Ghost(namespace), Tracked(&mut *view) => Tracked(reserved) }
+        proof_with! { Ghost(namespace), Tracked(&mut *view), Tracked(access) => Tracked(reserved) }
         stack.try_return(idx)
     };
     proof_decl! { let ghost acquired = view@; }
@@ -84,9 +85,10 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
 #[verus_verify]
 #[verus_spec(out =>
     with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(start): Tracked<&FreeIndexStackInitial>, Ghost(created): Ghost<ThreadView>
+        Tracked(start): Tracked<&FreeIndexStackInitial>, Ghost(created): Ghost<ThreadView>, Tracked(access): Tracked<&mut FreeIndexAccess>
         -> receipt: Tracked<(TaggedStep, Ghost<ThreadView>, Ghost<Option<WordMutation>>, ReadyOnRollover)>
     requires stack.wf(namespace), stack.actor_startup(namespace, start.full, *start, created),
+        stack.push_ready(namespace, *start, created), old(access).valid(), old(access).id() == start.access_id(),
     ensures
         final(view)@.contains(old(view)@),
         receipt@.2@.is_some() == (out.is_ok() && out.unwrap().is_some()),
@@ -114,7 +116,7 @@ pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64>
         Ok(index) => {
             proof_decl! { let ghost event; }
             let returned = {
-                proof_with! { Ghost(namespace), Tracked(view), Tracked(popped.1) => Ghost(event) }
+                proof_with! { Ghost(namespace), Tracked(view), Tracked(access), Tracked(popped.1) => Ghost(event) }
                 stack.finish_checkout(index)
             };
             proof_decl! { let tracked receipt = (popped.0, Ghost(removed), Ghost(event), None); }
@@ -141,7 +143,7 @@ pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64>
         -> installed: Ghost<Option<u32>>
     ensures
         installed@ == if out == Some(true) { Some(idx) } else { None },
-        out == Some(true) ==> idx < capacity,
+        out.is_some() ==> out.unwrap() == (!full && idx < capacity),
 )]
 pub(super) fn constructed_return(capacity: u32, full: bool, idx: u32) -> Option<bool> {
     proof_decl! { let tracked state; }
@@ -160,13 +162,14 @@ pub(super) fn constructed_return(capacity: u32, full: bool, idx: u32) -> Option<
     }
     let stack = built.unwrap();
     proof_decl! {
-        let tracked (mut view, startup, _) = state;
+        let tracked (mut view, startup, _, permission) = state;
+        let tracked mut access = permission.tracked_unwrap();
         let tracked start = startup.tracked_unwrap();
         let ghost invoked = view@;
         let ghost receipt;
     }
     let accepted = {
-        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&start) => Ghost(receipt) }
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Ghost(receipt) }
         stack.push(idx)
     };
     proof! {
@@ -174,7 +177,59 @@ pub(super) fn constructed_return(capacity: u32, full: bool, idx: u32) -> Option<
         assert(stack.pushed(idx, accepted, invoked, view@, receipt));
         assert(receipt.checked_out() == if idx < capacity { Some(accepted) } else { None });
     }
-    proof_decl! { let ghost installed = receipt.installed(); }
+    proof_decl! { let ghost installed = receipt.installed(); let ghost duplicate; }
+    let repeated = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Ghost(duplicate) }
+        stack.push(idx)
+    };
+    proof! {
+        assert(accepted == (!full && idx < capacity));
+        assert(!repeated && duplicate.installed().is_none());
+    }
     proof_with! { |= Ghost(installed) }
     Some(accepted)
+}
+
+/// Both constructors can release their private permission before any operation.
+/// Each participant gets its own shared permission and retains its result.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(namespace): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    ensures out.is_some() && idx >= capacity ==> out == Some((false, false)),
+)]
+pub(super) fn shared_returns(capacity: u32, full: bool, idx: u32) -> Option<(bool, bool)> {
+    proof_decl! { let tracked state; }
+    let built = if full {
+        proof_with! { Ghost(namespace), Tracked(initial) => Tracked(state) }
+        FreeIndexStack::new_full(capacity)
+    } else {
+        proof_with! { Ghost(namespace), Tracked(initial) => Tracked(state) }
+        FreeIndexStack::new_empty(capacity)
+    };
+    if built.is_err() {
+        return None;
+    }
+    let stack = built.unwrap();
+    proof_decl! {
+        let tracked (mut view, startup, _, permission) = state;
+        let tracked start = startup.tracked_unwrap();
+        let tracked (mut first, peer) = permission.tracked_unwrap().share();
+        let tracked (mut second, spare) = peer.share();
+        let ghost one;
+        let ghost two;
+    }
+    let left = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut first), Tracked(&start) => Ghost(one) }
+        stack.push(idx)
+    };
+    let right = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut second), Tracked(&start) => Ghost(two) }
+        stack.push(idx)
+    };
+    proof! {
+        assert(!first.private() && !second.private() && !spare.private());
+        assert(one.installed() == if left { Some(idx) } else { None });
+        assert(two.installed() == if right { Some(idx) } else { None });
+    }
+    Some((left, right))
 }
