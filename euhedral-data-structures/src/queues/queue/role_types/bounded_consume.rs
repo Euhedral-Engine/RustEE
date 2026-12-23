@@ -154,14 +154,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let ghost prior = lease;
         }
         // SAFETY: This handle owns the reader of the original bounded allocation.
-        let resumed = verus_exec_expr! {
+        let _resumed = verus_exec_expr! {
             unsafe {
                 S::resume_bounded(
                     &*self.core, Tracked(role), Tracked(lease), Tracked(view), Tracked(credit), Tracked(reissue_credit))
             }
         };
         proof_decl! {
-            let tracked (lease, front) = resumed.get();
+            let tracked (lease, front) = _resumed.get();
             *self.reader.borrow_mut() = Some(lease);
             *self.front.borrow_mut() = front;
             self.bind_custody();

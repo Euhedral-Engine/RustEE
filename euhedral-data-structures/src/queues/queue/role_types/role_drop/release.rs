@@ -16,7 +16,7 @@ use euhedral_weak_memory::{
 #[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
-use vstd::invariant::{OpenInvariantCredit, create_open_invariant_credit};
+use vstd::invariant::create_open_invariant_credit;
 
 #[verus_verify]
 impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
@@ -95,10 +95,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     )]
     pub(super) fn release_claim(&mut self) {
         let flag = self.core.role_flags().consumer();
-        let protocol = self.core.borrow_bounded_protocol();
-        let view_credit = verus_exec_expr! {{ let tracked credit: OpenInvariantCredit = create_open_invariant_credit(); Tracked::<OpenInvariantCredit>(credit) }};
-        let store_credit = verus_exec_expr! {{ let tracked credit: OpenInvariantCredit = create_open_invariant_credit(); Tracked::<OpenInvariantCredit>(credit) }};
-        let restore_credit = verus_exec_expr! {{ let tracked credit: OpenInvariantCredit = create_open_invariant_credit(); Tracked::<OpenInvariantCredit>(credit) }};
+        let _protocol = self.core.borrow_bounded_protocol();
         proof! {
             self.bind_arc();
             self.bind_custody();
@@ -114,6 +111,9 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             }
         }
         proof_decl! {
+            let tracked view_credit = create_open_invariant_credit();
+            let tracked store_credit = create_open_invariant_credit();
+            let tracked restore_credit = create_open_invariant_credit();
             let ghost before = view@;
             let ghost flag_id = flag.id();
             let tracked right = self.custody.borrow_mut().tracked_take();
@@ -122,7 +122,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
                 let tracked front = self.front.borrow_mut().tracked_take();
                 let ghost prior = lease;
                 let tracked (parked, received) = <S as Sealed>::park_held(
-                    protocol.get().tracked_borrow(), view_credit.get(), store_credit.get(), restore_credit.get(),
+                    _protocol.get().tracked_borrow(), view_credit, store_credit, restore_credit,
                     flag_id, right.stamp(), lease, front, *view);
                 parked.parked_ready_is(flag_id, right.stamp());
                 parked.same_lease_is(&prior);
