@@ -60,6 +60,20 @@ pub(in crate::queues) type RetainedPoint<'a, S> = core::marker::PhantomData<fn()
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type PriorFront<S> = core::marker::PhantomData<fn() -> S>;
 
+// The producer keeps its grant and the historical result only in Verus.
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::slot_link::returned::proof::{ClaimWindow, Pending, Published};
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type Pending<S, C> = core::marker::PhantomData<fn(S, C)>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type ClaimWindow<S, C> = core::marker::PhantomData<fn(S, C)>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type Published<S, C> = core::marker::PhantomData<fn(S, C)>;
+#[cfg(verus_keep_ghost)]
+pub(super) use crate::queues::sp_access::verus::multi_producer::shared::Protocol;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type Protocol<T, S> = core::marker::PhantomData<fn(T, S)>;
+
 // The compact receiver's front loan exists only in the proof.
 #[cfg(verus_keep_ghost)]
 pub(super) use super::compact_payload::HeldCompactFront as CompactFrontLoan;

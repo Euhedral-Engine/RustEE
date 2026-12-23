@@ -43,11 +43,11 @@ pub(in crate::queues) type Witness<T, S> = Option<GhostVar<Snapshot<T, S>>>;
 type Authority<T, S> = Option<GhostVarAuth<Snapshot<T, S>>>;
 pub(in crate::queues) type Sample = (TailRead, Ghost<TicketEvidence>, Ghost<LoadData>);
 type Words<T, S> = (AtomicPointsTo<i64>, AtomicPointsTo<*mut Chunk<T, S>>);
-type Protocol<T, S> = ((Cursor<T, S>, Authority<T, S>), (Words<T, S>, ReadLog));
+pub(in crate::queues) type Protocol<T, S> = ((Cursor<T, S>, Authority<T, S>), (Words<T, S>, ReadLog));
 type Context<T, S> = LifeContext<Record<T, S>, Vacancy<T, S>, Marker<S>, Protocol<T, S>>;
 type State<T, S> = (LifeParts<Record<T, S>, Vacancy<T, S>, Marker<S>>, Protocol<T, S>);
 pub(in crate::queues) type Shared<T, S> = ObjectiveInvariant<Context<T, S>, State<T, S>, SharedLife>;
-type Grant<T, S> = (SlotGrant<ChunkLease<T, S>>, <S as FrontWord>::Vacancy);
+pub(in crate::queues) type Grant<T, S> = (SlotGrant<ChunkLease<T, S>>, <S as FrontWord>::Vacancy);
 pub(in crate::queues) type Batch<T, S> = (TailReservation, Map<int, Grant<T, S>>);
 
 /// A fixed generation and credit window. Each contender independently samples its three words.

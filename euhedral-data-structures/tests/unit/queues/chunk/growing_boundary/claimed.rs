@@ -55,6 +55,8 @@ pub(in crate::queues) proof fn first_life(
         forall |i: int| 0 <= i < 2 ==> #[trigger] out.1@.cells[i]
             == TaggedSlot::<u64>::physical_cell(owner.chunk_value().slot_values()[i]),
         out.0.end == 0, out.0.consumed == 0, out.0.frozen.is_none(),
+        <TaggedSlot<u64> as crate::queues::chunk::returned::Payload<u64>>::accepts(
+            out.1@, owner.chunk_value().slot_values()),
         out.1@ == initial_key(owner.chunk_value().slot_values(), final(seen)@, out.0.key.registry, out.3.id()),
         out.3.id() == out.0.key.reader, out.3@.floor == final(seen)@, out.3@.hold == Hold::Free, out.3@.consumed == 0,
         sees_latest(out.0.points[0], final(seen)@, out.0.empties[0]),
@@ -69,7 +71,9 @@ pub(in crate::queues) proof fn first_life(
     };
     ThreadView::contains_trans(seen@, old(seen)@, initial.1@);
     life.points[0].get_timestamp_monotonic(seen@, initial.1@);
-    (life, Ghost(tagged_key(slots, 0, seen@, life.key.registry, reader.id())), consumer, reader)
+    let key = tagged_key(slots, 0, seen@, life.key.registry, reader.id());
+    crate::queues::chunk::returned::tagged_accepts(key, slots);
+    (life, Ghost(key), consumer, reader)
 }
 
 type Share = Frac<ChunkLease<u64>>;

@@ -258,6 +258,18 @@ The queue-level proof still needs to establish these properties.
   ticket, vacant cell and [allocation share](../../src/queues/verus/growing_physical/shares.rs).
   The native result retains the sampled pointer, start and exact count.
   A failed attempt leaves the rights unchanged and returns no grant.
+- **Publishing a winning ticket.** Within that window, the
+  [offer success branch](../../src/queues/core/storage/mp_publish.rs)
+  consumes the one-item grant. It checks the original tail word, allocation,
+  generation and full signed ticket before selecting the ring index.
+  The [tagged and compact writes](../../src/queues/chunk/slot_link/returned.rs)
+  keep the slot's share through the Release and return it to the shared
+  ledger in the same atomic step. The receipt identifies the winner,
+  offset, mark and input value at publication. The consumer may already
+  have removed that item by the time the producer returns.
+  Source checks cover the calls from the reservation loop and the fill
+  callback. Proving every fill offset receives its input occurrence
+  still requires carrying the grants through prefix consumption.
 - **A paused winner.**
   The [checked MP schedule](../../tests/unit/queues/core/mp_custody.rs)
   calls `MpmcQueue::new(2)`, then `producer()`, `clone()` and
@@ -270,9 +282,11 @@ The queue-level proof still needs to establish these properties.
   consumes the initial counters and chunk cursors once. It returns
   the generation ledger, original allocation, cursors and consumer
   head. The caller retains the slot, entry and recycler permissions.
-  With no exclusive observation, a winner can still borrow the original
-  slot after the clone tries the stale ticket. The two producers cannot
-  both win it. To force the initial success in the serial case, the
+  With no exclusive observation, a tagged winner uses the original
+  one-item grant after the clone tries the stale ticket. The two producers
+  cannot both win it. The caller checks the returned success and the
+  original mark and value without taking the shared invariant apart.
+  To force the initial success in the separate serial case, the
   caller keeps an optional witness of the exact invariant contents.
   Either a single request or a fill can win the available slot. After
   the clone loses, a fresh sample in the winner's view sees the new
