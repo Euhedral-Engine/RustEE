@@ -67,9 +67,10 @@ stores, which the constructors set to the requested value.
 The sampled queue and value pairs are ghost values that the verified loop
 builds from what the concurrent queue's sampling functions return, but a
 verified body can build such a pair itself, so the proof does not yet rule out
-a size or emptiness answer that never read a partition. Making the samples
-unforgeable needs the sampling functions to return a sample that only they can
-create, and the queue's size loads are native code outside the proof. Readiness decisions in poll, peek and
+a size or emptiness answer that never read a partition. This stays open: a
+queue reference without a role holds no right to read the counters, so no
+sample can be created from one until a shared invariant covers them.
+Readiness decisions in poll, peek and
 drain come from the selected consumer's actual operation.
 
 Single-consumer clear records a clear of every configured partition in order.
@@ -104,7 +105,7 @@ it refused. A handle belongs to a queue when it shares the queue's core, which
 is a definition and not a promise of the wrappers. The partitions' stored
 parameters are the ring's slot count (the chunk size rounded up, at least two)
 and the recycler's pool limit; the table's `has_parameters` states exactly
-those. Two partitions never share a queue because the first-chunk custody that
+those, so the requested chunk size is only known rounded. Two partitions never share a queue because the first-chunk custody that
 each constructor returns is exclusive and names the queue's head cell; the
 table holds the earlier partitions' custody while it builds the next.
 Rolling back the acquired prefix on a refusal is still not proven; the
