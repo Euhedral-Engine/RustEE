@@ -102,7 +102,7 @@ impl<T> BoxReturn<T> {
                 &&& self.reset.failure.is_none()
                 &&& match attempt {
                     RecycleAttempt::NoProducer => !returned && disposal.matches(Err(self.reset_box), automatic),
-                    RecycleAttempt::OwnerClosed { closed_gate } => {
+                    RecycleAttempt::OwnerClosed { closed_gate, .. } => {
                         &&& closed_gate == origin.return_recycler().gate_location()
                         &&& !returned
                         &&& disposal.matches(Err(self.reset_box), automatic)
