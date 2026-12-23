@@ -69,9 +69,27 @@ after an ordered thread handoff, and reacquisition after unwind.
 Each role defines one predicate, `droppable(view)`, equal to the precondition of the
 proven `release_claim`. The dispatch assumes it: Rust calls the hook once, and the handle is
 droppable under the dropping thread's view. The proven operations that return or change a
-handle ensure it: the bounded constructors, bounded offer, bounded poll and bounded peek that
-returns no front. The unbounded constructors, the partitioned checkouts and a peek that
-returns a front have no `droppable` contract yet.
+handle ensure it: the bounded constructors, bounded offer, bounded poll, the bounded peeks of
+the compact slot type, and the checked resume of a parked front. The unbounded constructors and
+the partitioned checkouts have no `droppable` contract yet.
+
+A consumer handle that holds a peeked front is droppable when the front is ready to park: the
+reader is lent to the front, its idle parking receipt is the one of this queue, and the front is
+the exact claimed one, visible to the dropping thread. `release_claim` then hands the front back
+first. A ghost hook of the sealed slot storage, `park_held`, restores the front to the shared
+custody and parks the claimed reader with it at the flag and stamp of the role, so that the
+next holder of the role takes the same front again. The hook needs the bounded protocol and not
+the Core. It creates its credits inside `release_claim`, which now opens any invariant, and it
+adds no instruction. The tagged slot type has no front, so its hook is empty.
+
+The peek of the tagged slot type has no proof at the handle yet. Its front type is `()`, the
+ready predicate of the tagged storage is false, and the empty hook is right only as long as no
+tagged peek can leave a claimed reader behind. A tagged peek must bring its own parking proof.
+
+A first holder of a deferred free flag carries no parking receipt, so it cannot hold a peeked
+front under these contracts. The public `peek` and `poll` of the single consumer run through
+the Core's own loops and not through these handle operations, so the public calls are not yet
+covered by `droppable`.
 
 An enrolled bounded consumer role carries its affine physical reader in the
 handle while held and in the same flag invariant while free. Enrollment binds
