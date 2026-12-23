@@ -272,12 +272,6 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
         self.max
     }
 
-    /// A retired chunk, if one is waiting. The allocating side only.
-    #[inline]
-    pub(crate) fn pop(&self) -> Option<Box<Chunk<T, S>>> {
-        self.ring.pop(self.max, self.ring_mask)
-    }
-
     /// Idle chunks at rest, or a bounded estimate during concurrent reuse.
     pub(crate) fn len(&self) -> usize {
         self.ring.len(self.max)

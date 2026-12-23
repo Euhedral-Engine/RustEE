@@ -53,6 +53,12 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         }
     }
 
+    /// A sealed vacancy is exactly a recorded view.
+    proof fn recycle_view_is_sealed(&self)
+        ensures self.recycle_view().is_some() == self.recycled@.is_some(),
+    {
+    }
+
     pub(in crate::queues) closed spec fn terminal_empty(&self) -> bool {
         self.terminal@.is_none()
     }

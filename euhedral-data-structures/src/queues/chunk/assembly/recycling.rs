@@ -58,6 +58,58 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
         ()
     }
 
+    /// A retired chunk, if one is waiting. The allocating side only.
+    ///
+    /// The chunk comes out carrying its sealed vacancy, and the caller's view holds the view it was sealed at.
+    #[inline]
+    #[verus_spec(result =>
+        with Tracked(invariant): Tracked<&RingInvariant<Chunk<T, S>>>,
+            Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>
+            -> transfer: Ghost<Option<(int, CellLease<Chunk<T, S>>)>>
+        requires
+            self.ring_matches(*invariant),
+            (invariant.constant().accepts) == (live_accepts::<T, S>()),
+            (invariant.constant().required_view) == (live_required_view::<T, S>()),
+            old(owner).id() == invariant.constant().head_owner, !old(owner)@.pending,
+            old(view)@.contains(old(owner)@.view),
+        ensures
+            final(owner).id() == old(owner).id(), !final(owner)@.pending,
+            final(owner)@.position == old(owner)@.position + if result.is_some() { 1int } else { 0int },
+            result.is_some() <==> self.max_spec() > 0 && old(owner)@.position < final(owner)@.peer_position,
+            transfer@.is_some() == result.is_some(),
+            result matches Some(chunk) ==> {
+                &&& chunk.recycle_ready()
+                &&& final(view)@.contains(chunk.recycle_view().unwrap())
+            },
+            transfer@ matches Some((ticket, lease)) ==> {
+                &&& ticket == old(owner)@.position
+                &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
+                &&& *result.unwrap() == lease.lease.value()
+                &&& lease.lease.pointer().addr() != 0
+            },
+            final(view)@.contains(final(owner)@.view), final(view)@.contains(old(view)@),
+        opens_invariants [invariant.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn pop(&self) -> Option<Box<Chunk<T, S>>> {
+        proof_decl! { let ghost transfer; }
+        let chunk = {
+            proof_with! { Tracked(invariant), Tracked(owner), Tracked(view) => Ghost(transfer) }
+            self.ring.pop(self.max, self.ring_mask)
+        };
+        proof_decl! {
+            if chunk.is_some() {
+                assert((invariant.constant().accepts)(*chunk.unwrap()));
+                assert(chunk.unwrap().recycle_ready());
+                chunk.unwrap().recycle_ready_has_view();
+                assert(invariant.constant().covers_payload(*chunk.unwrap(), view@));
+                assert(view@.contains(chunk.unwrap().recycle_view().unwrap()));
+            }
+        }
+        proof_with! { |= Ghost(transfer) }
+        chunk
+    }
+
     /// Returns the fully consumed predecessor after its successor pointer is cleared.
     ///
     /// # Safety

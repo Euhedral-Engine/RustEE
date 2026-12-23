@@ -26,6 +26,14 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
             && vacant_chunk(*self, sealed.value(), sealed.thread_view())
     }
 
+    /// A ready chunk names the view its vacancy was sealed at.
+    pub(in crate::queues) proof fn recycle_ready_has_view(&self)
+        requires self.recycle_ready(),
+        ensures self.recycle_view().is_some(),
+    {
+        self.recycle_view_is_sealed();
+    }
+
     pub(in crate::queues) closed spec fn holds_vacancy(&self, packet: VacantChunk<T, S>) -> bool {
         self.recycled@ matches Some(sealed) && sealed.value() == packet
     }
