@@ -229,14 +229,13 @@ impl QueueWord {
         proof! {
             producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window_int, view@);
         }
-        let full = {
+        {
             proof_with! { Ghost(tail_read), Ghost(head_read), Ghost(*tail), Ghost(*progress),
             Ghost(*head), Ghost(view@), Ghost(words),
             Ghost((progress.positions()[tail_read.observation().stamp],
                 head.positions()[head_read.observation().stamp])) }
             self.mp_bounded_full(used, window)
-        };
-        full
+        }
     }
 
     /// Renew the epoch from a sampled head: the state holds with the renewed epoch history on
