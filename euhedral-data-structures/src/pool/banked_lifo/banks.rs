@@ -99,7 +99,8 @@ impl FastHead {
                 };
             }
             if current_tag == FROZEN {
-                proof_with! { Tracked(&mut *vs) }
+                proof_decl! { let tracked switch; }
+                proof_with! { Tracked(&mut *vs) => Tracked(switch) }
                 self.change_bank(expected);
                 proof_decl! { let tracked observed; }
                 expected = {
@@ -140,7 +141,8 @@ impl FastHead {
                     continue 'attempt;
                 }
                 if state == MAX_READERS {
-                    proof_with! { Tracked(&mut *vs) }
+                    proof_decl! { let tracked switch; }
+                    proof_with! { Tracked(&mut *vs) => Tracked(switch) }
                     self.use_fallback(expected);
                     proof_decl! { let tracked observed; }
                     expected = {
@@ -389,7 +391,7 @@ impl FastHead {
             let tracked dependency = DependentRead { lease: _reader.lease(), observation: stamp };
             let tracked edit = ChainEdit::Pop(seen, read_view);
             let tracked actor_edit = TaggedActorEdit { authority: Some(authority), incoming: None };
-            let tracked result;
+            let tracked advanced;
         }
         proof! {
             let bank = tag(expected) & 1;
@@ -397,9 +399,10 @@ impl FastHead {
             assert(bank_of(self.tagged.banks(), expected) == dependency.lease.instance_id());
         }
         let changed = {
-            proof_with! { Tracked(vs), Tracked(Some(dependency)), Tracked(edit), Tracked(actor_edit) => Tracked(result) }
+            proof_with! { Tracked(vs), Tracked(Some(dependency)), Tracked(edit), Tracked(actor_edit) => Tracked(advanced) }
             self.advance(expected, slot)
         };
+        proof_decl! { let tracked result = (advanced.0, advanced.1, advanced.2); }
         proof_with! { |= Tracked(result) }
         changed
     }
@@ -450,7 +453,8 @@ impl FastHead {
                     Ok(word)
                 };
             }
-            proof_with! { Tracked(&mut *vs) }
+            proof_decl! { let tracked switch; }
+            proof_with! { Tracked(&mut *vs) => Tracked(switch) }
             self.change_bank(word);
             proof_decl! { let tracked sample; }
             word = {

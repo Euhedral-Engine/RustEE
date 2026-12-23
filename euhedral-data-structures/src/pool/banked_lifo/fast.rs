@@ -21,7 +21,7 @@ use super::trusted::chain::{
     ChainEdit, ChainEditResult, LinkDirectory, OwnedChain, publication_in, top,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::gate_model::Activation;
+use super::trusted::gate_model::{Activation, BankSwitch, Closure, HeadLoss};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{DependentRead, MarkObservation, TaggedMutation};
 #[cfg(verus_keep_ghost)]
@@ -208,52 +208,99 @@ impl FastHead {
     }
 
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> switch: Tracked<BankSwitch>
         requires self.wf(), tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
-        ensures final(vs)@.contains(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            switch@.replaced(self.tagged.loc(), self.tagged.history_id(), frozen, old(vs)@, final(vs)@),
+            switch@.won.is_some() ==> switch@.won.unwrap().published.element().1.word as u32 == frozen as u32,
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
     )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the receipt is attached to the tail expression"
+    )]
     pub(super) fn change_bank(&self, frozen: u64) {
+        proof_decl! { let ghost invoked = vs@; let tracked switch; let tracked fallback; }
         let claimed = {
-            proof_with! { Tracked(&mut *vs) }
+            proof_with! { Tracked(&mut *vs) => Tracked(switch) }
             self.activate_bank(frozen, 0)
         };
         if claimed {
-            return;
+            return {
+                proof_with! { |= Tracked(switch) }
+                ()
+            };
         }
+        proof_decl! { let ghost middle = vs@; let tracked second; }
         let claimed = {
-            proof_with! { Tracked(&mut *vs) }
+            proof_with! { Tracked(&mut *vs) => Tracked(second) }
             self.activate_bank(frozen, 1)
         };
         if claimed {
-            return;
+            proof! {
+                ThreadView::contains_refl(vs@);
+                second.extend_head(self.tagged.loc(), self.tagged.history_id(), frozen, middle, vs@, invoked, vs@);
+            }
+            return {
+                proof_with! { |= Tracked(second) }
+                ()
+            };
         }
-        proof_with! { Tracked(vs) }
-        self.use_fallback(frozen)
+        proof_decl! { let ghost last = vs@; }
+        proof_with! { Tracked(&mut *vs) => Tracked(fallback) }
+        self.use_fallback(frozen);
+        proof! {
+            ThreadView::contains_refl(vs@);
+            fallback.extend_head(self.tagged.loc(), self.tagged.history_id(), frozen, last, vs@, invoked, vs@);
+        }
+        proof_with! { |= Tracked(fallback) }
+        ()
     }
 
     #[inline]
-    #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>
+    #[verus_spec(claimed =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> switch: Tracked<BankSwitch>
         requires self.wf(), bank < 2, tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
-        ensures final(vs)@.contains(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            claimed == switch@.refused.is_none(),
+            claimed ==> switch@.replaced(self.tagged.loc(), self.tagged.history_id(), frozen, old(vs)@, final(vs)@),
+            claimed ==> switch@.won.is_some() ==> {
+                let word = switch@.won.unwrap().published.element().1.word;
+                word as u32 == frozen as u32 && tag(word) == bank as u32
+            },
+            claimed ==> (switch@.closed.is_some() <==> switch@.lost.is_some()),
+            switch@.closed.is_some() ==> switch@.closed.unwrap().during(self.banks[bank as int].loc(), old(vs)@, final(vs)@),
+            !claimed ==> switch@.won.is_none() && switch@.lost.is_none() && switch@.closed.is_none(),
+            switch@.refused.is_some() ==> switch@.refused.unwrap().during(self.banks[bank as int].loc(), old(vs)@, final(vs)@),
         opens_invariants [self.tagged.namespace(), self.banks[bank as int].namespace()]
         no_unwind
     )]
     fn activate_bank(&self, frozen: u64, bank: usize) -> bool {
         let gate = &self.banks[bank];
-        proof_decl! { let tracked outcome; }
+        proof_decl! { let tracked outcome; let ghost invoked = vs@; }
         let opened = {
             proof_with! { Tracked(&mut *vs) => Tracked(outcome) }
             gate.try_reopen()
         };
-        let Ok(_) = opened else { return false };
+        let Ok(_) = opened else {
+            proof_decl! {
+                let tracked (_reopened, refusal) = outcome;
+                let tracked switch = BankSwitch { won: None, lost: None, closed: None, refused: refusal };
+            }
+            return {
+                proof_with! { |= Tracked(switch) }
+                false
+            };
+        };
         let proposed = cursor(frozen as u32, bank as u32);
         proof_decl! {
             let tracked (reopened, _refusal) = outcome;
             let tracked opened = reopened.tracked_unwrap();
             let tracked permit = Some(opened.activation);
+            let ghost reopened_view = vs@;
         }
         proof! {
             let proposed_tag = tag(proposed);
@@ -267,39 +314,112 @@ impl FastHead {
             proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve), Tracked(TaggedActorEdit::unchanged()) => Tracked(receipt) }
             self.tagged.replace(frozen, proposed)
         };
-        let Err(_) = result else { return true };
+        proof_decl! {
+            let ghost seen = receipt.0@;
+            let ghost replaced_view = vs@;
+        }
+        let Err(_) = result else {
+            proof! {
+                let slot = frozen as u32;
+                let bank_tag = bank as u32;
+                assert(proposed == (((bank_tag as u64) << 32) | slot as u64));
+                assert(proposed as u32 == slot) by (bit_vector)
+                    requires proposed == (((bank_tag as u64) << 32) | slot as u64),;
+                assert(((proposed >> 32) as u32) == bank_tag) by (bit_vector)
+                    requires proposed == (((bank_tag as u64) << 32) | slot as u64), bank_tag <= 1,;
+                ThreadView::contains_refl(vs@);
+                receipt.4.unwrap().extend(self.tagged.loc(), self.tagged.history_id(), reopened_view, vs@, invoked, vs@);
+            }
+            proof_decl! {
+                let tracked switch = BankSwitch { won: receipt.4, lost: None, closed: None, refused: None };
+            }
+            return {
+                proof_with! { |= Tracked(switch) }
+                true
+            };
+        };
         proof_decl! { let tracked permit = receipt.1.tracked_unwrap(); }
         proof_decl! { let tracked closure; }
         proof_with! { Tracked(vs), Tracked(permit), Tracked(None) => Tracked(closure) }
         gate.close();
+        proof! {
+            ThreadView::contains_refl(vs@);
+            ThreadView::contains_trans(replaced_view, reopened_view, invoked);
+            closure.extend(gate.loc(), replaced_view, vs@, invoked, vs@);
+        }
+        proof_decl! {
+            let tracked loss = HeadLoss {
+                actual: result->Err_0, before: seen.0, after: seen.1, event: seen.2,
+                entered: reopened_view, exited: replaced_view,
+            };
+            let tracked switch = BankSwitch { won: None, lost: Some(loss), closed: Some(closure), refused: None };
+        }
+        proof_with! { |= Tracked(switch) }
         true
     }
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> switch: Tracked<BankSwitch>
         requires self.wf(), tag(expected) < COHORT, in_range(expected, self.capacity()),
-        ensures final(vs)@.contains(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            switch@.replaced(self.tagged.loc(), self.tagged.history_id(), expected, old(vs)@, final(vs)@),
+            switch@.won.is_some() ==> {
+                let word = switch@.won.unwrap().published.element().1.word;
+                word as u32 == expected as u32 && tag(word) == COHORT
+            },
+            switch@.closed.is_none() && switch@.refused.is_none(),
         opens_invariants [self.tagged.namespace()]
         no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the receipt is attached to the tail expression"
     )]
     pub(super) fn use_fallback(&self, expected: u64) {
         let proposed = cursor(expected as u32, COHORT);
         proof_decl! {
             let tracked permit: Option<Activation> = None;
-            let tracked _receipt;
+            let tracked receipt;
+            let ghost invoked = vs@;
         }
-        let _ = {
-            proof_with! { Tracked(vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve), Tracked(TaggedActorEdit::unchanged()) => Tracked(_receipt) }
+        let _result = {
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve), Tracked(TaggedActorEdit::unchanged()) => Tracked(receipt) }
             self.tagged.replace(expected, proposed)
         };
+        proof! {
+            let slot = expected as u32;
+            let cohort = COHORT;
+            assert(proposed == (((cohort as u64) << 32) | slot as u64));
+            assert(proposed as u32 == slot) by (bit_vector)
+                requires proposed == (((cohort as u64) << 32) | slot as u64),;
+            assert(((proposed >> 32) as u32) == cohort) by (bit_vector)
+                requires proposed == (((cohort as u64) << 32) | slot as u64),;
+            ThreadView::contains_refl(invoked);
+            ThreadView::contains_refl(vs@);
+        }
+        proof_decl! {
+            let ghost seen = receipt.0@;
+            let tracked loss = HeadLoss {
+                actual: if _result.is_err() { _result->Err_0 } else { 0 },
+                before: seen.0, after: seen.1, event: seen.2, entered: invoked, exited: vs@,
+            };
+            let tracked switch = if _result.is_ok() {
+                BankSwitch { won: receipt.4, lost: None, closed: None, refused: None }
+            } else {
+                BankSwitch { won: None, lost: Some(loss), closed: None, refused: None }
+            };
+        }
+        proof_with! { |= Tracked(switch) }
+        ()
     }
 
     #[inline]
     #[verus_spec(changed =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>,
             Tracked(edit): Tracked<ChainEdit>, Tracked(actor_edit): Tracked<TaggedActorEdit<'_>>
-            -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect)>
+            -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect, Option<Closure>)>
         requires
             self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
             actor_edit.accepts(edit, self.tagged.actor_registration().0, self.capacity(), self.tagged.namespace(), slot),
@@ -312,6 +432,9 @@ impl FastHead {
             replaced@.1.describes(edit, changed, expected as u32, self.tagged.directory(),
                 if changed { replaced@.0.unwrap().event.store_message_view } else { final(vs)@ }),
             !changed ==> replaced@.2.single == actor_edit.incoming && replaced@.2.batch.is_none(),
+            replaced@.3.is_some() == (changed && tag(expected) >= FROZEN - 2),
+            replaced@.3.is_some() ==> replaced@.3.unwrap().during(
+                self.banks[(tag(expected) & 1) as int].loc(), old(vs)@, final(vs)@),
             changed ==> {
                 let mutation = replaced@.0.unwrap();
                 &&& replaced@.2.describes(edit, self.tagged.actor_registration().0, self.capacity(),
@@ -340,7 +463,7 @@ impl FastHead {
             self.tagged.replace(expected, proposed)
         };
         let Ok(_) = result else {
-            proof_decl! { let tracked finished = (None, receipt.3, receipt.5); }
+            proof_decl! { let tracked finished = (None, receipt.3, receipt.5, None); }
             return {
                 proof_with! { |= Tracked(finished) }
                 false
@@ -349,6 +472,7 @@ impl FastHead {
         proof_decl! {
             let tracked mutation = receipt.4.tracked_unwrap();
             let ghost changed_view = vs@;
+            let tracked mut closed: Option<Closure> = None;
         }
         if next == FROZEN {
             let bank = (previous & 1) as usize;
@@ -363,9 +487,14 @@ impl FastHead {
             proof_decl! { let tracked closure; }
             proof_with! { Tracked(vs), Tracked(permit), Tracked(receipt.2) => Tracked(closure) }
             gate.close();
+            proof! {
+                ThreadView::contains_refl(vs@);
+                closure.extend(gate.loc(), changed_view, vs@, caller, vs@);
+                closed = Some(closure);
+            }
         }
         proof! { mutation.extend(self.tagged.loc(), self.tagged.history_id(), caller, changed_view, caller, vs@); }
-        proof_decl! { let tracked finished = (Some(mutation), receipt.3, receipt.5); }
+        proof_decl! { let tracked finished = (Some(mutation), receipt.3, receipt.5, closed); }
         proof_with! { |= Tracked(finished) }
         true
     }

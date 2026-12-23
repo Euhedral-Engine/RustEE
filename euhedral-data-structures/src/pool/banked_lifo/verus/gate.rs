@@ -12,10 +12,11 @@ use vstd::cell::CellId;
 use vstd::multiset::Multiset;
 use vstd::multiset::group_multiset_axioms;
 use vstd::prelude::*;
+use vstd::tokens::InstanceId;
 
 use super::super::word::{CLOSED, MAX_READERS};
 use super::lemma_multiset_empty_len;
-use super::tags::FrozenObservation;
+use super::tags::{FrozenObservation, TaggedMutation};
 
 verus! {
 
@@ -399,6 +400,82 @@ impl GateRefusal {
     {
         ThreadView::contains_trans(self.entered, earlier, invoked);
         ThreadView::contains_trans(returned, later, self.exited);
+    }
+}
+
+/// The head word another thread had already replaced when a compare-and-swap lost.
+pub(in crate::pool::banked_lifo) tracked struct HeadLoss {
+    pub ghost actual: u64,
+    pub ghost before: AtomicPointsTo<u64>,
+    pub ghost after: AtomicPointsTo<u64>,
+    pub ghost event: UpdateData,
+    pub ghost entered: ThreadView,
+    pub ghost exited: ThreadView,
+}
+
+impl HeadLoss {
+    pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        &&& self.before.loc() == loc
+        &&& self.after.loc() == loc
+        &&& update_fail(self.before, self.after, self.entered, self.exited, self.actual, Ordering::Acquire,
+            self.event)
+        &&& self.entered.contains(invoked)
+        &&& returned.contains(self.exited)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend(
+        &self, loc: CellId, earlier: ThreadView, later: ThreadView, invoked: ThreadView, returned: ThreadView,
+    )
+        requires self.during(loc, earlier, later), earlier.contains(invoked), returned.contains(later),
+        ensures self.during(loc, invoked, returned),
+    {
+        ThreadView::contains_trans(self.entered, earlier, invoked);
+        ThreadView::contains_trans(returned, later, self.exited);
+    }
+}
+
+/// What one attempt to move the frozen head word to the next bank, or to the fallback, did.
+pub(in crate::pool::banked_lifo) tracked struct BankSwitch {
+    pub ghost won: Option<TaggedMutation>,
+    pub ghost lost: Option<HeadLoss>,
+    pub ghost closed: Option<Closure>,
+    pub ghost refused: Option<GateRefusal>,
+}
+
+impl BankSwitch {
+    /// The attempt either replaced the head word `from` or found another word there.
+    pub(in crate::pool::banked_lifo) open spec fn replaced(
+        self, head: CellId, history: InstanceId, from: u64, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        &&& self.won.is_some() != self.lost.is_some()
+        &&& self.won.is_some() ==> {
+            let change = self.won.unwrap();
+            &&& change.during(head, history, invoked, returned)
+            &&& change.previous.element().1.word == from
+        }
+        &&& self.lost.is_some() ==> {
+            let loss = self.lost.unwrap();
+            &&& loss.during(head, invoked, returned)
+            &&& loss.actual != from
+        }
+    }
+
+    /// The same statement about a longer interval that contains the one it was made about.
+    pub(in crate::pool::banked_lifo) proof fn extend_head(
+        &self, head: CellId, history: InstanceId, from: u64,
+        earlier: ThreadView, later: ThreadView, invoked: ThreadView, returned: ThreadView,
+    )
+        requires
+            self.replaced(head, history, from, earlier, later),
+            earlier.contains(invoked), returned.contains(later),
+        ensures self.replaced(head, history, from, invoked, returned),
+    {
+        if self.won.is_some() {
+            self.won.unwrap().extend(head, history, earlier, later, invoked, returned);
+        }
+        if self.lost.is_some() {
+            self.lost.unwrap().extend(head, earlier, later, invoked, returned);
+        }
     }
 }
 
