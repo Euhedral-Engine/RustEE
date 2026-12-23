@@ -46,7 +46,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             offer.registry() == old(self).compact_bounded_protocol().registry_id(),
             consumer.first() <= offer.ticket() < producer.writer_end(),
         ensures
-            owned.terminal_ready(),
+            owned.terminal_ready(), final(self).allocation_retired(),
             owned.slot_values() == old(self).compact_bounded_protocol().slot_values(),
             forall |t: int| #[trigger] owned.terminal_items().contains_key(t)
                 <==> consumer.first() <= t < producer.writer_end(),
