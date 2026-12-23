@@ -159,15 +159,28 @@ impl Progress {
         first.unique(second);
     }
 
-    /// A refused registration never has its callback run: the refusal and the run record opposite
-    /// outcomes for the same operation.
-    pub(super) proof fn refused_was_not_run(tracked &self, tracked decision: &RegistrationDecision, tracked run: &Invoked)
+    /// No finished operation ran the callback of a refused registration.
+    pub(super) proof fn refused_was_not_run(tracked &self, tracked decision: &RegistrationDecision, tracked runs: &Runs)
         requires
-            self.wf(), decision.instance_id() == self.id(), run.instance_id() == self.id(),
-            !decision.element().1, decision.element().0 == run.element(),
-        ensures false,
+            self.wf(), decision.instance_id() == self.id(), runs.instance_id() == self.id(),
+            !decision.element().1,
+        ensures !runs.value().contains(decision.element().0),
     {
-        self.instance.borrow().refused_never_ran(run.element(), decision, run);
+        self.instance.borrow().refused_never_ran(decision.element().0, runs.key(), runs.value(), decision, runs);
+    }
+
+    /// Two finished operations that ran the same callback are the same operation.
+    pub(super) proof fn ran_once(tracked &self, id: nat, tracked a: &Runs, tracked b: &Runs)
+        requires
+            self.wf(), a.instance_id() == self.id(), b.instance_id() == self.id(),
+            a.value().contains(id),
+        ensures b.value().contains(id) <==> b.key() == a.key(),
+    {
+        if a.key() == b.key() {
+            a.agree(b);
+        } else if b.value().contains(id) {
+            self.instance.borrow().ran_in_one_operation(id, a.key(), a.value(), b.key(), b.value(), a, b);
+        }
     }
 
     #[inline]
@@ -470,6 +483,14 @@ impl Progress {
                 &&& cut.outcomes.dom().contains(id)
                 &&& cut.outcomes[id] == accepted
             },
+            decision.is_some() && decision.unwrap().element().1 && cut.active.is_empty()
+                && !cut.callbacks.contains(decision.unwrap().element().0) ==> cut.run.is_some(),
+            cut.run.is_some() ==> {
+                &&& decision.is_some()
+                &&& cut.run.unwrap().instance_id() == self.id()
+                &&& cut.run.unwrap().value().contains(decision.unwrap().element().0)
+                &&& cut.completed.contains(cut.run.unwrap().key())
+            },
             cut.active.is_empty() && operation < cut.issued ==> cut.matched_operation,
             cut.active.is_empty() && latest.is_some() && latest.unwrap().element().1.is_some() ==> {
                 &&& cut.registrar.is_some()
@@ -503,6 +524,15 @@ impl Progress {
                 let (id, accepted) = finished.element();
                 self.instance.borrow().completed_registration(id, accepted, completed, awaiting, outcomes, finished);
             }
+            let tracked run = if decision.is_some() && decision.unwrap().element().1
+                && active.value().is_empty() && !awaiting.value().contains(decision.unwrap().element().0)
+            {
+                let id = decision.unwrap().element().0;
+                let tracked (_, Tracked(runs), _) = self.instance.borrow().witness_run(id, active, completed, outcomes);
+                Some(runs)
+            } else {
+                None
+            };
             self.instance.borrow().has_finished(operation, next, active, completed);
             let tracked sites = self.sites.borrow();
             if latest.is_some() {
@@ -539,7 +569,7 @@ impl Progress {
             };
             cut = CompletedCalls {
                 issued: next.value(), active: active.value(), completed: completed.value().dom(), callbacks: awaiting.value(), outcomes: outcomes.value(),
-                matched_operation: matched, fired, registrar, first_operation,
+                matched_operation: matched, fired, registrar, first_operation, run,
             };
         });
         cut

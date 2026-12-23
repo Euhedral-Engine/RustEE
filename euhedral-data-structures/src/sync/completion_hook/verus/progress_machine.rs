@@ -130,6 +130,9 @@ tokenized_state_machine!(CompletionProgress {
 
         #[sharding(persistent_map)]
         pub finished_runs: Map<nat, Set<nat>>,
+
+        #[sharding(not_tokenized)]
+        pub ran_in: Map<nat, nat>,
     }
 
     init! {
@@ -155,6 +158,7 @@ tokenized_state_machine!(CompletionProgress {
             init invoked = Set::empty();
             init ran_by = Map::empty();
             init finished_runs = Map::empty();
+            init ran_in = Map::empty();
         }
     }
 
@@ -238,6 +242,7 @@ tokenized_state_machine!(CompletionProgress {
             add invoked += set { id };
             remove ran_by -= [operation => runs];
             add ran_by += [operation => runs.insert(id)];
+            update ran_in = pre.ran_in.insert(id, operation);
         }
     }
 
@@ -331,6 +336,18 @@ tokenized_state_machine!(CompletionProgress {
         }
     }
 
+    transition! {
+        witness_run(id: nat) {
+            require pre.active_ids.is_empty();
+            require pre.outcomes.dom().contains(id) && pre.outcomes[id];
+            birds_eye let operation = pre.ran_in[id];
+            birds_eye let runs = pre.finished_runs[operation];
+            add finished_runs (union)= [operation => runs];
+            assert runs.contains(id);
+            assert pre.completed.dom().contains(operation);
+        }
+    }
+
     #[invariant]
     pub fn active_matches_pending(&self) -> bool {
         self.active =~= self.pending
@@ -358,10 +375,40 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     property! {
-        refused_never_ran(id: nat) {
+        refused_never_ran(id: nat, operation: nat, runs: Set<nat>) {
             have decisions >= set { (id, false) };
-            have invoked >= set { id };
-            assert false;
+            have finished_runs >= [operation => runs];
+            assert !runs.contains(id);
+        }
+    }
+
+    property! {
+        ran_in_one_operation(id: nat, a: nat, a_runs: Set<nat>, b: nat, b_runs: Set<nat>) {
+            have finished_runs >= [a => a_runs];
+            have finished_runs >= [b => b_runs];
+            require a_runs.contains(id) && b_runs.contains(id);
+            assert a == b;
+        }
+    }
+
+    #[invariant]
+    pub fn recorded_runs_name_their_operation(&self) -> bool {
+        &&& forall|operation: nat, id: nat| self.ran_by.dom().contains(operation)
+            && #[trigger] self.ran_by[operation].contains(id)
+            ==> self.ran_in.dom().contains(id) && self.ran_in[id] == operation
+        &&& forall|operation: nat, id: nat| self.finished_runs.dom().contains(operation)
+            && #[trigger] self.finished_runs[operation].contains(id)
+            ==> self.ran_in.dom().contains(id) && self.ran_in[id] == operation
+    }
+
+    #[invariant]
+    pub fn every_run_is_recorded(&self) -> bool {
+        &&& forall|id: nat| #![trigger self.ran_in.dom().contains(id)] #![trigger self.outcomes.dom().contains(id)]
+            self.ran_in.dom().contains(id) <==> self.outcomes.dom().contains(id) && self.outcomes[id]
+        &&& forall|id: nat| #[trigger] self.ran_in.dom().contains(id) ==> {
+            let operation = self.ran_in[id];
+            ||| self.ran_by.dom().contains(operation) && self.ran_by[operation].contains(id)
+            ||| self.finished_runs.dom().contains(operation) && self.finished_runs[operation].contains(id)
         }
     }
 
@@ -538,6 +585,11 @@ tokenized_state_machine!(CompletionProgress {
         assert(pre.hand_contents.dom().contains(operation));
         assert(post.hand_contents.dom() =~= pre.hand_contents.dom());
         assert(post.hands =~= post.hand_contents);
+    }
+
+    #[inductive(witness_run)]
+    fn witness_run_inductive(pre: Self, post: Self, id: nat) {
+        assert(post.finished_runs =~= pre.finished_runs);
     }
 
     #[inductive(deposit)]

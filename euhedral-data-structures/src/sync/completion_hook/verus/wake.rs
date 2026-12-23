@@ -3,8 +3,8 @@
 
 use super::ProtocolKey;
 use super::fired::FiredFlag;
-use super::progress::{FirstFireReceipt, RegistrationDecision};
-use super::registration::{Entry, FireTrace, RecheckTrace};
+use super::progress::{FirstFireReceipt, RegistrationDecision, Runs};
+use super::registration::{Entry, FireTrace, Hook, RecheckTrace};
 use crate::sync::ClaimCell;
 use crate::sync::claim_cell::ReleaseOwner;
 use crate::sync::claim_cell::ownership::{
@@ -176,16 +176,18 @@ pub proof fn retry_precludes_a_final_register_unlock(
     }
 }
 
-pub(super) ghost struct TerminalCut<T> {
-    pub active: Set<nat>,
-    pub completed: Set<nat>,
-    pub started: nat,
-    pub first_operation: Option<nat>,
-    pub last: Option<ReleaseData>,
-    pub payload: Option<T>,
-    pub unresolved: Set<nat>,
-    pub outcomes: Map<nat, bool>,
-    pub registration_record: Option<ReleaseData>,
+/// The hook at one instant. `run` names the finished operation that ran the asked callback.
+pub(super) tracked struct TerminalCut<T> {
+    pub ghost active: Set<nat>,
+    pub ghost completed: Set<nat>,
+    pub ghost started: nat,
+    pub ghost first_operation: Option<nat>,
+    pub ghost last: Option<ReleaseData>,
+    pub ghost payload: Option<T>,
+    pub ghost unresolved: Set<nat>,
+    pub ghost outcomes: Map<nat, bool>,
+    pub ghost registration_record: Option<ReleaseData>,
+    pub tracked run: Option<Runs>,
 }
 
 proof fn retired_recheck_excludes_latest(
@@ -259,7 +261,7 @@ pub(super) proof fn sample_terminal<T>(
     tracked ledger_credit: OpenInvariantCredit,
     tracked decision: Option<&RegistrationDecision>,
     tracked first: Option<&FirstFireReceipt>,
-) -> (cut: TerminalCut<Option<Entry<T>>>)
+) -> (tracked cut: TerminalCut<Option<Entry<T>>>)
     requires
         fired.wf(),
         slot.wf(),
@@ -297,6 +299,13 @@ pub(super) proof fn sample_terminal<T>(
             let (id, accepted) = decision.unwrap().element();
             &&& cut.outcomes.dom().contains(id)
             &&& cut.outcomes[id] == accepted
+            &&& accepted ==> cut.run.is_some()
+        },
+        cut.run.is_some() ==> {
+            &&& decision.is_some()
+            &&& cut.run.unwrap().instance_id() == fired.ledger().id()
+            &&& cut.run.unwrap().value().contains(decision.unwrap().element().0)
+            &&& cut.completed.contains(cut.run.unwrap().key())
         },
     opens_invariants [fired.namespace(), slot.namespace()]
 {
@@ -304,7 +313,7 @@ pub(super) proof fn sample_terminal<T>(
     let tracked ledger = fired.tracked_ledger();
     let key = ledger.key();
     let tracked (flag, instance) = slot.proof_state();
-    let sampled;
+    let tracked sampled;
     open_atomic_invariant_in_proof!(slot_credit => flag.inner() => state => {
         let tracked (points, (current, ((stored, last_site), occupant))) = state;
         instance.latest_release(&current);
@@ -362,10 +371,50 @@ pub(super) proof fn sample_terminal<T>(
             started: operations.issued,
             first_operation: operations.first_operation,
             last, payload, unresolved: operations.callbacks, outcomes: operations.outcomes, registration_record,
+            run: operations.run,
         };
         state = (points, (current, ((stored, last_site), occupant)));
     });
     sampled
+}
+
+/// Accepted runs exactly once, refused never. `decision` is what a `register` returned, `first`
+/// what the first `fire` returned, and `returned` the runs of any `register` or `fire`.
+pub(super) proof fn accepted_ran_once_refused_never<T>(
+    tracked hook: &Hook<T>,
+    tracked slot_credit: OpenInvariantCredit,
+    tracked ledger_credit: OpenInvariantCredit,
+    tracked decision: &RegistrationDecision,
+    tracked first: &FirstFireReceipt,
+    tracked returned: &Runs,
+) -> (tracked cut: TerminalCut<Option<Entry<T>>>)
+    requires
+        hook.wf(),
+        decision.instance_id() == hook.fired.ledger().id(),
+        first.instance_id() == hook.fired.ledger().id(),
+        returned.instance_id() == hook.fired.ledger().id(),
+    ensures
+        !decision.element().1 ==> !returned.value().contains(decision.element().0),
+        decision.element().1 && cut.active.is_empty() && cut.payload.is_some() ==> {
+            &&& cut.run.is_some()
+            &&& cut.run.unwrap().instance_id() == hook.fired.ledger().id()
+            &&& cut.completed.contains(cut.run.unwrap().key())
+            &&& cut.run.unwrap().value().contains(decision.element().0)
+            &&& returned.value().contains(decision.element().0) <==> returned.key() == cut.run.unwrap().key()
+        },
+    opens_invariants [hook.fired.namespace(), hook.slot.namespace()]
+{
+    let tracked cut = sample_terminal(&hook.fired, &hook.slot, slot_credit, ledger_credit, Some(decision), Some(first));
+    hook.fired.protocol_key_agrees();
+    let tracked ledger = hook.fired.tracked_ledger();
+    if decision.element().1 {
+        if cut.run.is_some() {
+            ledger.ran_once(decision.element().0, cut.run.tracked_borrow(), returned);
+        }
+    } else {
+        ledger.refused_was_not_run(decision, returned);
+    }
+    cut
 }
 
 } // verus!
