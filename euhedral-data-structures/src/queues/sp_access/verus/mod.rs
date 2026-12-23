@@ -15,7 +15,7 @@ pub(in crate::queues) use history::{
     MpEpochHistory, MpTailHistory, TicketEvidence, TicketObservation, no_ticket_gaps, same_ticket,
 };
 pub(in crate::queues) use multi_producer::{
-    MpQueueWords, ResizeClaim, ResizeSample, TailReservation,
+    ChunkGenerations, MpQueueWords, ResizeClaim, ResizeSample, TailReservation,
 };
 pub(in crate::queues) use single_producer::{
     CreditRenewal, ProducerParts, ProducerPositions, ProducerTickets,

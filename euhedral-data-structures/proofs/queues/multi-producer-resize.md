@@ -154,5 +154,17 @@ The queue-level proof still needs to establish these properties.
   positions and must see the preceding install. CAS writes are consecutive
   after that install, so the next install follows the whole suffix, including
   renewals outside the resizer's view.
-- **Chunk and slot custody.** Tie the sampled generation and reserved
-  positions to the live chunk and its slots.
+- **Chunk and slot custody.** The [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs)
+  ties the sampled generation to the live chunk. It names, for every tail
+  write, the chunk write that generation owns, and keeps one custody
+  lease per chunk write. A reservation that wins its CAS at a tail write
+  that is the latest and unfrozen reads exactly that generation's chunk
+  through its relaxed chunk read, and the chunk is initialized in the
+  reader's view. A resizer's chunk write while the tail is frozen lies
+  above every earlier chunk write. A sampler that read before another
+  producer moved the tail cannot win. The [production caller](../../tests/unit/queues/core/mp_custody.rs)
+  runs the winning path through the native claim and the raw chunk borrow,
+  and the freeze and chunk write through the native freeze and chunk
+  store. Still open: reopening the tail onto the staged chunk, the
+  distinctness of the reserved slots within one grant, and the LINK slot
+  of the old generation.

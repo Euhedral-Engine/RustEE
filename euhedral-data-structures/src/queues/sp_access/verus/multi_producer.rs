@@ -1,6 +1,7 @@
 // verus: proven
 //! Multi-producer initialization, reservations, and resize custody.
 
+mod custody;
 mod head_boundary;
 mod pre_crossing;
 
@@ -10,6 +11,8 @@ use euhedral_weak_memory::atomic_weak::{
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
+
+pub(in crate::queues) use custody::ChunkGenerations;
 
 use super::{MpEpochHistory, MpTailHistory, ProducerTickets, ticket_fields};
 use crate::queues::chunk::successor::verus::LinkPublication;
