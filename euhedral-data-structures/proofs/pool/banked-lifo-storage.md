@@ -145,7 +145,20 @@ returns the link, actor and idle pin right. If the decrement reaches zero,
 the rejected record returns to the bitmap. Otherwise raw pins cover the
 record at that decrement. Their holders can release them immediately.
 
-The enclosing push loop still needs to connect these outcomes across
-retries. System-wide progress also requires the record allocation census
-and a progress argument across the enclosing retries.
+The [cohort push retry](../../src/pool/banked_lifo/cohort_push/retry.rs)
+takes the prepared selector, its marker, startup registrations, the
+head's actor census, and a reserved slot with an idle pin right. Each
+[attempt](../../src/pool/banked_lifo/cohort_push/attempt.rs) starts with
+a fresh census. A failed pin keeps the reservation. A zero count on the
+revalidated head triggers a clear and another sample. A record miss uses
+the initial census as its revision floor. A lost comparison leaves the
+latest link write with the reservation. Each retry begins with exactly
+the previous attempt's returned slot custody and view. A normal return
+carries the successful installation above the observed empty root or
+the revalidated tip, along with the preceding attempts.
+
+The public operations still need to connect selector rollover, bitmap or
+payload ownership, and these results. System-wide progress needs an
+argument that accounts for every occupied record at a stable miss and
+for activity across retries.
 [Startup registrations](../../src/pool/banked_lifo/verus/startup.rs)

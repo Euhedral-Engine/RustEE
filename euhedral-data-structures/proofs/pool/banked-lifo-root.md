@@ -79,7 +79,9 @@ hands back the proposed actor and any raw pin.
 
 The first cursor CAS takes the rooted chain and its
 actual membership ledger. Release verification covers these operations.
-The enclosing retry loops remain open.
+The [cohort push loop](banked-lifo-storage.md) preserves each failed
+attempt and the winning publication. The enclosing pop and detach loops
+remain open.
 
 The installed record can carry the former root's references for a later
 helper to release. [Predecessor debt](banked-lifo-debt.md)

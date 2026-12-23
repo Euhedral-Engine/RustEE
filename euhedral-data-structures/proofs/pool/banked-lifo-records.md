@@ -174,6 +174,6 @@ is yet shown to find its installed role in that capture.
 The positive-row bound rules out a stable miss when the same snapshot
 accounts for every occupied record outside the structural root.
 The classification of installed records into structural, predecessor,
-and retiring payers and the enclosing Push and Pop retry proofs still
-need composition.
+and retiring payers remains open. The push loop records each miss.
+The pop loop and the system-wide progress argument still need composition.
 [Shared rejected record coverage](../../src/pool/banked_lifo/verus/rejected_records.rs)
