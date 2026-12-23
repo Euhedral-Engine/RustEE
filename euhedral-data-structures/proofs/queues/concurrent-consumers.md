@@ -55,11 +55,12 @@ can reach a later item. Drain publishes the head at chunk crossings and
 when a batch ends, so a callback can run before producers see the space
 it freed.
 
-A [native test](../../tests/unit/queues/chunk.rs) holds the first reservation
-open while another producer publishes the next item. It checks the public
-calls before and after publication, including a drain with a ready prefix,
-on both slot representations and across a chunk link. These executions
-exercise the public wrappers and callbacks beyond the checked head steps.
+Following a LINK changes chunks and retries the same logical position.
+The [native schedules](../../tests/unit/queues/chunk.rs) let peek, poll
+and drain each cross first while the successor's first item is unpublished.
+They also check that consumers stop at a gap even if a later item is ready.
+Both slot representations run with and without pooling.
+The checked head steps do not prove the growing selection loop.
 
 A single producer can publish its slots before
 committing the tail. A multi-producer claim advances the tail before the

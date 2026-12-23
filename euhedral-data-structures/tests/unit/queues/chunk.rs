@@ -253,8 +253,16 @@ fn a_compact_slot_drops_the_repeatedly_peeked_owner_once_after_a_panic() {
 
 #[test]
 fn peek_poll_and_drain_stop_at_an_unpublished_front_and_resume_in_order() {
+    use crate::queues::queue_utils::INCREMENT;
     use crate::queues::{Consumer, Multi, Queue, Role, Single};
     use std::sync::atomic::AtomicUsize;
+
+    enum First {
+        Peek,
+        Poll,
+        Drain,
+        PeekAfterPublication,
+    }
 
     fn check<C: Role, S: SlotStorage<AlignedItem>>(
         peek: impl Fn(&mut Consumer<AlignedItem, C, S>) -> Option<u64>,
@@ -301,6 +309,55 @@ fn peek_poll_and_drain_stop_at_an_unpublished_front_and_resume_in_order() {
                 assert_eq!(peek(&mut consumer), None);
                 assert!(poll(&mut consumer).is_none());
                 assert_eq!(drops.load(Ordering::Relaxed), usize::from(with_prefix) + 2);
+            }
+        }
+
+        for pool in [0, 1] {
+            for first in [
+                First::Peek,
+                First::Poll,
+                First::Drain,
+                First::PeekAfterPublication,
+            ] {
+                let (_, producer, mut consumer) =
+                    Queue::<AlignedItem, Multi, C, S>::with_pool_and_handles(2, pool);
+                let drops = Arc::new(AtomicUsize::new(0));
+                let item = |id| AlignedItem::new(id, drops.clone());
+                // SAFETY: This thread owns every handle and samples only between consumer calls.
+                let assert_front =
+                    |head, state| unsafe { producer.assert_linked_front(head, state) };
+                let mut received = Vec::new();
+
+                // Reserving the second item forces a link before the first item leaves the queue.
+                assert!(producer.offer(item(0)).is_ok());
+                producer.publish_after(item(1), || {
+                    assert_eq!(poll(&mut consumer).unwrap().id(), 0);
+                    assert_front(INCREMENT, LINK);
+                    match first {
+                        First::Peek => assert_eq!(peek(&mut consumer), None),
+                        First::Poll => assert!(poll(&mut consumer).is_none()),
+                        First::Drain => {
+                            assert_eq!(drain(&mut consumer, &mut received), 0);
+                            assert!(received.is_empty());
+                        }
+                        First::PeekAfterPublication => return,
+                    }
+                    assert_front(INCREMENT, EMPTY);
+                });
+
+                assert_eq!(peek(&mut consumer), Some(1));
+                assert_front(INCREMENT, FULL);
+                assert_eq!(peek(&mut consumer), Some(1));
+                assert_eq!(drops.load(Ordering::Relaxed), 1);
+                if matches!(first, First::Drain) {
+                    assert_eq!(drain(&mut consumer, &mut received), 1);
+                    assert_eq!(received, [1]);
+                } else {
+                    assert_eq!(poll(&mut consumer).unwrap().id(), 1);
+                }
+                assert_front(2 * INCREMENT, EMPTY);
+                assert!(poll(&mut consumer).is_none());
+                assert_eq!(drops.load(Ordering::Relaxed), 2);
             }
         }
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::queues::chunk::{EMPTY, FULL};
+use crate::queues::chunk::{EMPTY, FULL, LINK};
 use crate::queues::{Multi, Producer};
 use std::cell::{Cell, RefCell};
 use std::mem::{align_of, offset_of, size_of};
@@ -154,12 +154,30 @@ fn drain_takes_only_the_available_prefix_up_to_its_limit_across_ticket_wrap() {
 }
 
 impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
+    /// Checks a queue with a single link from the initial chunk to the current producer chunk.
+    ///
+    /// # Safety
+    /// The test must own the consumer cursor and exclude concurrent access to it.
+    pub(in crate::queues) unsafe fn assert_linked_front(&self, head: i64, state: u8) {
+        let core = self.reservation_core();
+        assert_eq!(core.consumer.head.sc_load_head(), head);
+        // SAFETY: The test owns the cursor throughout this observation.
+        let chunk = unsafe { core.consumer.read_chunk() };
+        if state == LINK {
+            assert_ne!(chunk, core.producer.read_chunk());
+        } else {
+            assert_eq!(chunk, core.producer.read_chunk());
+        }
+        // SAFETY: The cursor keeps its current chunk live through the slot read.
+        assert_eq!(unsafe { core.slot_at(&*chunk, head) }.state(), state);
+    }
+
     pub(in crate::queues) fn publish_after(&self, item: T, while_reserved: impl FnOnce()) {
         let core = self.reservation_core();
         // SAFETY: The handle permits concurrent producers. This call alone owns the reserved slot.
         let reservation = unsafe { core.mp_reserve::<true>(INCREMENT) };
         let Reservation::Reserved { chunk, tail, .. } = reservation else {
-            panic!("expected room for the first item");
+            panic!("expected room for the reserved item");
         };
         while_reserved();
         // SAFETY: The consumer cannot pass this reservation before its producer publishes it.
