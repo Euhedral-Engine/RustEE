@@ -19,6 +19,8 @@ mod labels;
 mod lists;
 #[path = "verus_trust/prefix_fill.rs"]
 mod prefix_fill;
+#[path = "verus_trust/role_checkout.rs"]
+mod role_checkout;
 #[path = "verus_trust/rules.rs"]
 mod rules;
 #[path = "verus_trust/sha256.rs"]
@@ -219,6 +221,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             }
         }
     }
+    problems.extend(role_checkout::problems(sources, &tokenized));
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
     problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
     let lists = labelled
@@ -736,13 +739,36 @@ fn only_the_bounded_link_follower_may_require_false() {
         "#[verus_spec(requires x > 0, false)]\nfn f() {}\n",
         "#[verus_spec(requires (false))]\nfn f() {}\n",
         "#[verus_spec(requires x > 0,\n    ((false)),\n  ensures true)]\nfn f() {}\n",
+        "#[verus_spec(requires ({ x }), false)]\nfn f() {}\n",
+        "#[verus_spec(requires a matches Some(x) ==> { x > 0 }, false)]\nfn f() {}\n",
+        "#[verus_spec(requires if c { a } else { b }, false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a\n    &&& false)]\nfn f() {}\n",
+        "#[verus_spec(requires a && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a && (b &&& (false)))]\nfn f() {}\n",
+        "#[verus_spec(requires !true)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a ==> b\n    &&& false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& false\n    &&& a || b)]\nfn f() {}\n",
+        "fn f() requires x > 0, false, { body }\n",
+        "#[verus_spec(requires ({ let k = 1; &&& a\n    &&& false }), b)]\nfn f() {}\n",
+        "#[verus_spec(requires a, ({ let k = 1; false }))]\nfn f() {}\n",
     ] {
         assert!(names(&proven_file(hidden), "unreachable scope"), "{hidden}");
     }
-    assert_eq!(
-        proven_file("#[verus_spec(requires x > 0, !false)]\nfn f() {}\n"),
-        Vec::<String>::new()
-    );
+    for honest in [
+        "#[verus_spec(requires x > 0, !false)]\nfn f() {}\n",
+        "#[verus_spec(requires f::<A, false, B>(x))]\nfn f() {}\n",
+        "#[verus_spec(requires a ==> false)]\nfn f() {}\n",
+        "#[verus_spec(requires a ==> b && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a || false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a\n    &&& b ==> c && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a == false, b)]\nfn f() {}\n",
+        "fn f() requires x > 0, { false }\n",
+        "fn f() requires x > 0 { false }\n",
+        "#[verus_spec(requires ({ let k = 1; false; a }))]\nfn f() {}\n",
+        "#[verus_spec(requires ({ let k = 1; &&& a\n    &&& b ==> false }))]\nfn f() {}\n",
+    ] {
+        assert_eq!(proven_file(honest), Vec::<String>::new(), "{honest}");
+    }
     let path = "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs";
     let check_scope = |body: &str| {
         check(
@@ -2885,7 +2911,13 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             HANDLE_ASSEMBLY,
-            "verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };",
+            "checkout: verus_exec_expr! { Tracked(Some(access)) },",
+            "checkout: verus_exec_expr! { Tracked(None) },",
+            "queue owning Arc construction",
+        ),
+        (
+            HANDLE_ASSEMBLY,
+            "let _published = verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };",
             "",
             "queue owning Arc construction",
         ),

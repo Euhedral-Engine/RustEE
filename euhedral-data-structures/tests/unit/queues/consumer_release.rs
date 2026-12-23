@@ -33,7 +33,7 @@ use vstd::resource::Loc;
 fn an_issued_single_consumer_can_release_its_exact_role<P: Role>(queue: &Queue<u64, P, Single>) {
     proof_decl! { let tracked mut view = receiving; }
     let acquired = {
-        proof_with! { Tracked(&mut view), Tracked(None) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(&mut None) => _ }
         queue.try_consumer()
     };
     if acquired.is_some() {
@@ -45,9 +45,9 @@ fn an_issued_single_consumer_can_release_its_exact_role<P: Role>(queue: &Queue<u
                 assert(ReaderLease::reader_id(handle.carried_reader()) == expected);
             }
         }
-        proof_decl! { let ghost release; }
+        proof_decl! { let ghost release; let tracked _flag_released; }
         {
-            proof_with! { Tracked(&mut view) => Ghost(release) }
+            proof_with! { Tracked(&mut view), Tracked(&mut None) => (Ghost(release), Tracked(_flag_released)) }
             handle.release_claim()
         }
         proof! {
@@ -121,7 +121,7 @@ fn the_issued_tagged_reader_acquires_its_actual_bounded_front() {
         let ghost startup_view = view@;
     }
     let acquired = {
-        proof_with! { Tracked(&mut view), Tracked(None) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(&mut None) => _ }
         queue.try_consumer()
     };
     if acquired.is_some() {
@@ -190,7 +190,7 @@ fn the_issued_compact_reader_acquires_its_actual_bounded_front<T: CompactPointer
         let ghost startup_view = view@;
     }
     let acquired = {
-        proof_with! { Tracked(&mut view), Tracked(None) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(&mut None) => _ }
         queue.try_consumer()
     };
     if acquired.is_some() {
@@ -316,11 +316,11 @@ fn the_initial_compact_reader_keeps_its_receipt_through_adoption_and_reissue<T: 
         }
     }
     {
-        proof_with! { Tracked(&mut view) => _ }
+        proof_with! { Tracked(&mut view), Tracked(&mut None) => _ }
         handle.release_claim();
     }
     let reissued = {
-        proof_with! { Tracked(&mut view), Tracked(None) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(&mut None) => _ }
         queue.try_consumer()
     };
     if reissued.is_some() {
@@ -333,7 +333,7 @@ fn the_initial_compact_reader_keeps_its_receipt_through_adoption_and_reissue<T: 
             assert(lease.parking_receipt().is_some());
             assert(Some(lease.parking_receipt().unwrap().id()) == handle.arc().reader_parking_id());
         }
-        proof_with! { Tracked(&mut view) => _ }
+        proof_with! { Tracked(&mut view), Tracked(&mut None) => _ }
         handle.release_claim();
     }
 }

@@ -1,0 +1,130 @@
+// verus: proven
+//! Claim flag receipts. The checkout source audit ties each refusal to the actual failed CAS.
+
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::compact_payload::ParkingMark;
+use crate::queues::{ReleaseHistory, ReleaseObservation};
+#[cfg(verus_keep_ghost)]
+use core::sync::atomic::Ordering;
+use euhedral_weak_memory::atomic_weak::{AtomicHistory, StoreData, UpdateData};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, store_release, update_fail};
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+use vstd::resource::Loc;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::ghost_var::GhostVarAuth;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::ElementToken;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
+
+verus! {
+
+/// The flag was cleared by the release store it names.
+#[allow(dead_code, reason = "only the proof reads the receipt")]
+pub(in crate::queues) tracked struct FlagReleased {
+    ghost flag: Loc,
+    ghost role: Option<Loc>,
+    ghost cell: CellId,
+    ghost store: StoreData,
+    tracked history: ReleaseHistory,
+    tracked entry: ReleaseObservation,
+}
+
+impl FlagReleased {
+    pub(in crate::queues) closed spec fn flag(&self) -> Loc { self.flag }
+
+    pub(in crate::queues) closed spec fn role(&self) -> Option<Loc> { self.role }
+
+    pub(in crate::queues) closed spec fn cell(&self) -> CellId { self.cell }
+
+    pub(in crate::queues) closed spec fn store(&self) -> StoreData { self.store }
+
+    /// The mark of the parking receipt the release left in the flag, when it left a marked one.
+    pub(in crate::queues) closed spec fn parked(&self) -> Option<ParkingMark> { self.entry.element().1@ }
+
+    pub(in crate::queues) closed spec fn history(&self) -> InstanceId { self.history.id() }
+
+    #[verifier::type_invariant]
+    spec fn recorded(&self) -> bool {
+        self.entry.instance_id() == self.history() && self.entry.element().0 == self.store().timestamp
+    }
+
+    pub(in crate::queues) proof fn agrees(tracked &self, tracked read: &ReleaseObservation)
+        requires read.instance_id() == self.history(), read.element().0 == self.store().timestamp,
+        ensures read.element().1@ == self.parked(),
+    {
+        use_type_invariant(self);
+        self.history.agrees(self.entry.element(), read.element(), &self.entry, read);
+    }
+
+    /// Minted while the invariant is open, from the points-to before and after the release store.
+    pub(super) proof fn mint<V>(
+        tracked authority: &GhostVarAuth<V>, role: Option<Loc>,
+        before: AtomicPointsTo<bool>, after: AtomicPointsTo<bool>, old_view: ThreadView, new_view: ThreadView,
+        store: StoreData, tracked history: &ReleaseHistory, tracked entry: ReleaseObservation,
+    ) -> (tracked receipt: Self)
+        requires
+            entry.instance_id() == history.id(), entry.element().0 == store.timestamp,
+            store.order == Ordering::Release,
+            store_release(before, after, old_view, new_view, false, store.timestamp, store.message_view),
+        ensures
+            receipt.flag() == authority.id(), receipt.role() == role, receipt.cell() == after.loc(),
+            receipt.store() == store, receipt.history() == history.id(), receipt.parked() == entry.element().1@,
+    {
+        Self { flag: authority.id(), role, cell: after.loc(), store, history: history.clone(), entry }
+    }
+}
+
+/// The flag was taken: the compare-exchange it names read `true`.
+#[allow(dead_code, reason = "only the proof reads the receipt")]
+pub tracked struct FlagRefused {
+    ghost flag: Loc,
+    ghost cell: CellId,
+    ghost load: UpdateData,
+    ghost before: ThreadView,
+    ghost after: ThreadView,
+    ghost history: AtomicHistory<bool>,
+}
+
+impl FlagRefused {
+    pub(in crate::queues) closed spec fn flag(&self) -> Loc { self.flag }
+
+    pub(in crate::queues) closed spec fn cell(&self) -> CellId { self.cell }
+
+    pub(in crate::queues) closed spec fn load(&self) -> UpdateData { self.load }
+
+    pub(in crate::queues) closed spec fn attempted(&self, before: ThreadView, after: ThreadView) -> bool {
+        &&& self.before == before && self.after == after
+        &&& self.load.success_order == Ordering::Acquire
+        &&& self.load.failure_order == Some(Ordering::Relaxed)
+        &&& self.load.weak == Some(false)
+        &&& self.history.get(self.load.load_timestamp) == Some((true, self.load.load_message_view))
+    }
+
+    /// The history the refused load read from.
+    pub(in crate::queues) closed spec fn history(&self) -> AtomicHistory<bool> { self.history }
+
+    /// Minted while the invariant is open, from the points-to before and after the failed compare-exchange.
+    pub(super) proof fn mint<V>(
+        tracked authority: &GhostVarAuth<V>,
+        before: AtomicPointsTo<bool>, after: AtomicPointsTo<bool>, old_view: ThreadView, new_view: ThreadView,
+        load: UpdateData,
+    ) -> (tracked receipt: Self)
+        requires
+            update_fail(before, after, old_view, new_view, true, Ordering::Relaxed, load),
+            load.success_order == Ordering::Acquire, load.failure_order == Some(Ordering::Relaxed),
+            load.weak == Some(false),
+        ensures
+            receipt.flag() == authority.id(), receipt.cell() == after.loc(),
+            receipt.attempted(old_view, new_view),
+            receipt.load() == load, receipt.history() == before.hist(),
+            receipt.history().get(load.load_timestamp) == Some((true, load.load_message_view)),
+    {
+        Self { flag: authority.id(), cell: after.loc(), load, history: before.hist(), before: old_view, after: new_view }
+    }
+}
+
+} // verus!

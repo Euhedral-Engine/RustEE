@@ -130,7 +130,7 @@ fn compact_turn<T: CompactPointer>(core: &Core<T, PointerSlot<T>>, tail: i64, it
     // SAFETY: This is the exact front sampled with the original consumer right.
     let recovered = unsafe {
         proof_with! { Tracked(protocol), Tracked(consumer), Tracked(&mut *reader), Tracked(&mut *seen),
-        Tracked(cursor), Ghost(head_read) => (Ghost(poll), Tracked(claimed)) }
+        Tracked(cursor), Ghost(head_read), Tracked(None), Tracked(None) => (Ghost(poll), Tracked(claimed)) }
         slot.poll_bounded_payload(core, head)
     };
     proof! {
@@ -182,7 +182,7 @@ fn the_same_compact_slot_is_reused_after_its_previous_item_is_polled<T: CompactP
     }
     let mut core = {
         proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer),
-        Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+        Tracked(consumer_seen), Tracked(start), Tracked(pending), _) }
         Core::<T, PointerSlot<T>>::bounded(1, true, true)
     };
     proof_decl! { let tracked attached; }

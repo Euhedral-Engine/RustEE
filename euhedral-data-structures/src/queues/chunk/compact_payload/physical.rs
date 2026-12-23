@@ -170,6 +170,17 @@ impl<T: CompactPointer> CompactPublication<T> {
         Self::unpack_physical(parts)
     }
 
+    /// What a recorded payload says about the published message.
+    pub(in crate::queues::chunk) proof fn records_message(
+        slots: Seq<PointerSlot<T>>, index: usize, parts: PublicationParts<T>,
+        point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>,
+    )
+        requires records(slots, index, parts, point, message),
+        ensures
+            parts.1@.value() == message.word, parts.1@.timestamp() == message.stamp,
+            parts.1@.message_view() == message.message,
+    {}
+
     pub(in crate::queues::chunk) proof fn pack_recorded(
         tracked self, slots: Seq<PointerSlot<T>>, index: usize, point: AtomicPointsTo<*mut u8>,
     ) -> (tracked parts: PublicationParts<T>)
@@ -257,6 +268,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     pub(in crate::queues::chunk) proof fn registry_matches_key(&self)
         requires self.matches_physical_slots(),
         ensures self.shared_key().registry == Some(self.registry_id()),
+            self.window_key() == self.shared_key().window,
     {}
 
     pub(in crate::queues::chunk) proof fn publication_instance(tracked &self)
@@ -292,6 +304,34 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             shared.constant().vacant == (|_i: usize, _right: (), _seen: ThreadView| true),
     {
         &self.slots
+    }
+
+    /// The slots' shared custody of a protocol that matches its physical slots, without a core.
+    pub(in crate::queues::chunk) proof fn borrow_slots_physical<'a>(
+        tracked &'a self,
+    ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, (), *mut u8>)
+        requires self.matches_physical_slots(),
+        ensures
+            shared.constant() == self.shared_key(),
+            shared.constant().window == self.window_key(),
+            shared.namespace() == self.namespace(),
+            shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point))),
+            shared.constant().reader == self.reader_id(),
+            shared.constant().registry == Some(self.registry_id()),
+    {
+        &self.slots
+    }
+
+    /// The parking custody of a protocol that matches its physical slots, without a core.
+    pub(in crate::queues::chunk) proof fn borrow_parking_physical<'a>(
+        tracked &'a self,
+    ) -> (tracked parking: &'a CompactParking<T>)
+        requires self.matches_physical_slots(),
+        ensures
+            parking.constant() == (self.shared_key(), self.parking_identity(), Ghost(self.slot_values())),
+            parking.namespace() == parking_namespace(),
+    {
+        &self.parking
     }
 
     pub(in crate::queues) closed spec fn parking_identity(&self) -> Loc {

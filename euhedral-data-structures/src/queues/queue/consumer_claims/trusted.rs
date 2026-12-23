@@ -1,9 +1,9 @@
 // verus: trusted
 //! Atomic claim transfer and draining under an exclusive consumer claim.
 
-use super::super::super::consumer_claim::ConsumerRight;
 #[cfg(verus_keep_ghost)]
 use super::super::super::consumer_claim::claim_namespace;
+use super::super::super::consumer_claim::{ConsumerRight, FlagRefused};
 use super::super::{Consumer, Multi, SlotStorage};
 use super::ConsumerClaims;
 use vstd::prelude::*;
@@ -65,23 +65,26 @@ pub(super) proof fn start_clear<T, S: SlotStorage<T>>(
     Progress { _expected: expected, _completed: Seq::empty(), _clearing: true }
 }
 
-#[verifier::external_body]
+pub(super) type Retained<T, S> = (bool, Tracked<Option<Claim<T, S>>>, Tracked<Option<FlagRefused>>);
+
 #[inline]
 pub(super) fn retain_claim<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S>)
-    -> ((acquired, token): (bool, Tracked<Option<Claim<T, S>>>))
+    -> ((acquired, token, refused): Retained<T, S>)
     ensures
         acquired == token@.is_some(),
         acquired ==> owner(token@.unwrap()) == *consumer,
+        !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == consumer.arc().claim_flag()
+            && refusal.cell() == consumer.arc().claim_cell()),
     opens_invariants [claim_namespace()]
     no_unwind
 {
-    let (acquired, Tracked(right)) = consumer.core.consumer_claim().try_take();
+    let (acquired, Tracked(right), Tracked(refused)) = consumer.try_take_claim();
     let tracked token = if acquired {
         Some(Claim { _consumer: *consumer, _right: right.tracked_unwrap() })
     } else {
         None
     };
-    (acquired, Tracked(token))
+    (acquired, Tracked(token), Tracked(refused))
 }
 
 #[verifier::external_body]

@@ -12,6 +12,9 @@ use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
 
+mod published;
+pub(in crate::queues) use published::Published;
+
 verus! {
 
 #[allow(dead_code, reason = "the Arc adoption invariant is erased")]
@@ -52,6 +55,10 @@ impl InvariantPredicate<(CellId, Loc), Phase> for AdoptionPredicate {
 #[allow(dead_code, reason = "the adoption permission is erased")]
 pub(in crate::queues) tracked struct Unpublished {
     tracked permit: GhostVar<bool>,
+}
+
+impl Unpublished {
+    pub(in crate::queues) closed spec fn permit_id(&self) -> Loc { self.permit.id() }
 }
 
 pub(in crate::queues) open spec fn adoption_namespace() -> int { 2 }
@@ -125,10 +132,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// leaves the terminal phase in the Core and consumes the caller's adoption permission.
     #[inline(always)]
     pub(in crate::queues) fn register_arc(_owner: &Arc<Self>, Tracked(pending): Tracked<Unpublished>)
+        -> (published: Tracked<Published>)
         requires _owner.accepts_adoption(pending),
+        ensures
+            published@.head() == _owner.head_chunk_id(),
+            published@.permit() == pending.permit_id(),
         opens_invariants [adoption_namespace()]
         no_unwind
     {
+        let tracked published;
         open_atomic_invariant!(_owner.adoption.borrow().tracked_borrow().invariant.inner() => phase => {
             proof {
                 let tracked Unpublished { permit: mut adopted } = pending;
@@ -136,8 +148,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 assert(phase.1.is_none());
                 phase.0.update(&mut adopted, true);
                 phase.1 = Some(adopted);
+                published = Published::mint(&phase.0, &phase.1, _owner.head_chunk_id());
             }
         });
+        Tracked(published)
     }
 }
 

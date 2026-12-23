@@ -15,6 +15,16 @@ mod vec_prefix;
 #[cfg(verus_keep_ghost)]
 mod verus;
 #[cfg(verus_keep_ghost)]
+use verus::publication_registry::release_marks::{
+    Instance as ReleaseHistory, latest as LatestRelease, observed as ReleaseObservation,
+};
+#[cfg(not(verus_keep_ghost))]
+type ReleaseHistory = ();
+#[cfg(not(verus_keep_ghost))]
+type LatestRelease = ();
+#[cfg(not(verus_keep_ghost))]
+type ReleaseObservation = ();
+#[cfg(verus_keep_ghost)]
 use verus::producer_writer::{WriterLease, WriterState};
 #[cfg(not(verus_keep_ghost))]
 type WriterLease = std::marker::PhantomData<fn()>;

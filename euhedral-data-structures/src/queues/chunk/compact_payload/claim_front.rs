@@ -106,7 +106,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
                 let tracked captured = HeldCompactFront::pack(
                     word, readable, claim, selected, *reader, seen, acquire, protocol);
                 captured.bind_read(acquire);
-                captured.bind_core(self, *reader, selected, acquire);
+                captured.bind_core(self, *reader, selected);
                 Some(captured)
             } else {
                 None
@@ -125,7 +125,6 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     ///
     /// The caller owns the sole consumer of this stationary compact bounded allocation.
     #[inline(always)]
-    #[allow(dead_code, reason = "the compact receiver supplies the held front")]
     #[verus_spec(slot =>
         with Tracked(role): Tracked<&RoleRight>, Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&HeldCompactFront<T>>
@@ -142,10 +141,14 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             final(reader).id() == old(reader).id(), final(reader)@ == old(reader)@,
             final(view)@.contains(old(view)@),
             slot.is_some(),
+            held.observed(out@.slot),
+            out@.at(self.compact_bounded_protocol().window_key(), old(reader)@.published,
+                core::ptr::null_mut::<u8>(), old(reader)@.seen, old(view)@, final(view)@),
             slot matches Some(slot) ==> {
                 &&& held.matches(slot, *final(reader))
                 &&& held.visible(final(view)@)
             },
+            held.at_core(self, *final(reader)), held.repeats(&self.compact_bounded_protocol(), *final(reader)),
         opens_invariants any
     )]
     pub(in crate::queues) unsafe fn repeat_compact_front(&self) -> Option<&PointerSlot<T>> {
@@ -182,7 +185,12 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             }
             if slot.is_some() {
                 held.visible_later(prior_view, view@);
+                held.same_progress(slot.unwrap(), protocol, prior, *reader);
+                held.observes_repeat(slot.unwrap(), protocol, *reader, acquire);
             }
+            held.at_core_same_progress(self, prior, *reader);
+            held.same_progress(&protocol.slot_values()[
+                (prior@.published % protocol.window_key().cells.len() as int) as int], protocol, prior, *reader);
         }
         proof_with! { |= Ghost(BoundedFrontRead { head, slot: acquire }) }
         slot

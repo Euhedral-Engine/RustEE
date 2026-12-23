@@ -73,6 +73,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
             final(self).ring_layout() == old(self).ring_layout(),
             final(self).bounded_capacity() == old(self).bounded_capacity(),
+            final(self).role_fields().consumer_flag().checkout_id() == old(self).role_fields().consumer_flag().checkout_id(),
             final(self).accepts_adoption(*pending), final(self).has_adoption_phase(),
         opens_invariants none
         no_unwind

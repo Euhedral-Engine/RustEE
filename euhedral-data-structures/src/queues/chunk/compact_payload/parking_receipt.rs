@@ -36,6 +36,7 @@ impl ParkingReceipt {
     pub(in crate::queues) open spec fn matches_reader(&self, reader: PhysicalReader, flag: Loc) -> bool {
         self.mark() matches Some(mark) && {
             &&& mark.reader == reader.id() && mark.flag == flag
+            &&& mark.ticket == reader@.published
             &&& mark.ticket + 1 == reader@.ticket
             &&& reader@.claim == Some(mark.claim)
             &&& reader@.seen == mark.seen

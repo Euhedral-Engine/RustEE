@@ -1,8 +1,7 @@
 //! Source pins for reservation, prefix consumption, and the callback dispatch.
 
 use super::read_workspace;
-use super::rules::{close_of, unique_item_body};
-use super::sha256::sha256;
+use super::rules::{method_sha, unique_item_body};
 use super::tokens::{Token, tokens};
 
 pub(super) fn prefix_fill_source_problems(
@@ -54,7 +53,7 @@ pub(super) fn prefix_fill_source_problems(
     methods
         .iter()
         .filter_map(|(tokens, method, pin)| {
-            if native_method_sha(&lines, tokens, method).as_deref() == Some(*pin) {
+            if method_sha(&lines, tokens, method, None).as_deref() == Some(*pin) {
                 None
             } else {
                 Some((
@@ -64,21 +63,6 @@ pub(super) fn prefix_fill_source_problems(
             }
         })
         .collect()
-}
-
-fn native_method_sha(lines: &[&str], tokens: &[Token], method: &str) -> Option<String> {
-    let mut declarations = tokens
-        .windows(2)
-        .enumerate()
-        .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == method);
-    let (head, _) = declarations.next()?;
-    if declarations.next().is_some() {
-        return None;
-    }
-    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
-    let end = tokens.get(close_of(tokens, open))?.line;
-    let source = lines.get(tokens[head].line - 1..end)?.join("\n");
-    Some(sha256(source.as_bytes()))
 }
 
 #[test]

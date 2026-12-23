@@ -38,7 +38,13 @@ equal value is not told apart from it.
 A new concurrent queue Core has a single adoption permission bound to its
 actual head-chunk cell and a fresh lifecycle location. The ordinary queue
 constructor moves that Core into its owning Arc, then records adoption in
-erased proof state and consumes the permission. A standalone Core stays in the
+erased proof state and consumes the permission. The recording step returns an
+[evidence value](../../src/queues/core/assembly/arc_adoption/published.rs)
+that only the open phase can create, after the adoption fraction was parked in
+it, and names the Core's head chunk and the consumed permission, so a recording
+step that did nothing does not verify. The evidence does not stop a body from
+setting the phase back to local after it was minted in the same open; only the
+pinned text of that body does. A standalone Core stays in the
 local phase. The native batch-setting path can mutate only the configuration
 inside a unique Arc. The Core destructor consumes the erased lifecycle state
 once before visiting the first allocation. The consumed state records whether

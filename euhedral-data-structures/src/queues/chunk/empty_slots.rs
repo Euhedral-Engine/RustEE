@@ -7,6 +7,8 @@ pub(in crate::queues) mod sealed {
     use super::super::link_clear::LinkClearance;
     use super::super::retirement::sealed::SlotRetirement;
     #[cfg(verus_keep_ghost)]
+    use crate::queues::consumer_reader::ReaderLease;
+    #[cfg(verus_keep_ghost)]
     use crate::queues::sp_access::verus::HeadFloor;
     #[cfg(verus_keep_ghost)]
     use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
@@ -20,6 +22,8 @@ pub(in crate::queues) mod sealed {
     use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
     #[cfg(verus_keep_ghost)]
     use vstd::cell::CellId;
+    #[cfg(verus_keep_ghost)]
+    use vstd::invariant::OpenInvariantCredit;
     use vstd::prelude::*;
     #[cfg(verus_keep_ghost)]
     use vstd::resource::Loc;
@@ -186,6 +190,44 @@ pub(in crate::queues) mod sealed {
                 matches_idle_parking(idle, Self::parking_id(*old(protocol))),
                 idle.is_some() ==> !Self::parking_start_available(*final(protocol));
 
+        /// A held front of this reader that the next poll consumes: the exact front the reader has
+        /// claimed, at the protocol's slots and visible to the polling thread. No front of a storage
+        /// without a peek is ready.
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        spec fn park_ready(
+            protocol: Self::BoundedProtocol, front: <Self::BoundedProtocol as FrontStorage<Self>>::Loan,
+            reader: PhysicalReader, view: ThreadView,
+        ) -> bool;
+
+        /// A later view of the same thread still sees the held front.
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        proof fn park_ready_later(
+            protocol: Self::BoundedProtocol, front: <Self::BoundedProtocol as FrontStorage<Self>>::Loan,
+            reader: PhysicalReader, earlier: ThreadView, later: ThreadView,
+        )
+            requires Self::park_ready(protocol, front, reader, earlier), later.contains(earlier),
+            ensures Self::park_ready(protocol, front, reader, later);
+
+        /// Gives a held front back for good: the reader is parked with the front at the flag and stamp
+        /// of its role, so the next holder of the role takes the same front again. It needs one
+        /// credit for each invariant it opens.
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        proof fn park_held(
+            tracked protocol: &Self::BoundedProtocol,
+            tracked view_credit: OpenInvariantCredit, tracked store_credit: OpenInvariantCredit,
+            tracked restore_credit: OpenInvariantCredit,
+            flag: Loc, stamp: nat, tracked lease: ReaderLease,
+            tracked front: <Self::BoundedProtocol as FrontStorage<Self>>::Loan, tracked seen: ViewSeen,
+        ) -> (tracked out: (ReaderLease, ViewSeen))
+            requires
+                Self::park_ready(*protocol, front, lease.physical(), seen@),
+                lease.held_parkable(flag, stamp, Self::parking_id(*protocol)),
+                seen@.contains(lease.required_view()),
+            ensures
+                out.0.parked_ready(flag, stamp), out.0.same_lease(&lease),
+                out.1@.contains(seen@), out.1@.contains(out.0.required_view()),
+            opens_invariants any;
+
         fn allocate_empty(
             len: usize,
             key: AllocationKey,
@@ -201,7 +243,13 @@ pub(in crate::queues) mod sealed {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+use super::compact_payload::HeldCompactFront;
+#[cfg(verus_keep_ghost)]
+use super::compact_payload::parked_front::ParkedCompactFront;
 use super::{CompactPointer, PointerSlot, TaggedSlot, compact_allocation, tagged_allocation};
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::ReaderLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::HeadFloor;
 #[cfg(verus_keep_ghost)]
@@ -219,6 +267,8 @@ use sealed::{AllocationKey, Sealed};
 use std::ptr;
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
@@ -286,6 +336,25 @@ impl<T> Sealed for TaggedSlot<T> {
     ) -> (tracked idle: Option<ParkingReceipt>) {
         sealed::idle_parking_parts(None, Self::parking_id(*old(protocol)));
         None
+    }
+
+    closed spec fn park_ready(
+        _protocol: Self::BoundedProtocol, _front: (), _reader: PhysicalReader, _view: ThreadView,
+    ) -> bool { false }
+
+    proof fn park_ready_later(
+        protocol: Self::BoundedProtocol, front: (), reader: PhysicalReader, earlier: ThreadView, later: ThreadView,
+    ) {}
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    proof fn park_held(
+        tracked protocol: &Self::BoundedProtocol,
+        tracked view_credit: OpenInvariantCredit, tracked store_credit: OpenInvariantCredit,
+        tracked restore_credit: OpenInvariantCredit,
+        flag: Loc, stamp: nat, tracked lease: ReaderLease, tracked front: (), tracked seen: ViewSeen,
+    ) -> (tracked out: (ReaderLease, ViewSeen)) {
+        assert(false);
+        (lease, seen)
     }
 
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
@@ -390,6 +459,32 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
         bind_compact_bounded_slots(*protocol, slots, key, namespace, reader, writer, initial);
         sealed::idle_parking_parts(Some(idle), Self::parking_id(*protocol));
         Some(idle)
+    }
+
+    closed spec fn park_ready(
+        protocol: Self::BoundedProtocol, front: HeldCompactFront<T>, reader: PhysicalReader, view: ThreadView,
+    ) -> bool {
+        front.held_ready_at(&protocol, reader, view)
+    }
+
+    proof fn park_ready_later(
+        protocol: Self::BoundedProtocol, front: HeldCompactFront<T>, reader: PhysicalReader,
+        earlier: ThreadView, later: ThreadView,
+    ) {
+        front.held_ready_later(&protocol, reader, earlier, later);
+    }
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    proof fn park_held(
+        tracked protocol: &Self::BoundedProtocol,
+        tracked view_credit: OpenInvariantCredit, tracked store_credit: OpenInvariantCredit,
+        tracked restore_credit: OpenInvariantCredit,
+        flag: Loc, stamp: nat, tracked lease: ReaderLease, tracked front: HeldCompactFront<T>,
+        tracked seen: ViewSeen,
+    ) -> (tracked out: (ReaderLease, ViewSeen)) {
+        ParkedCompactFront::park_held(
+            protocol, view_credit, store_credit, restore_credit, flag, stamp, lease, front, seen,
+        )
     }
 
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
@@ -514,6 +609,19 @@ pub(in crate::queues::chunk) proof fn tagged_vacancy_but_matches<T>(
 proof fn compact_physical_cell_matches<T: CompactPointer>(slot: PointerSlot<T>)
     ensures PointerSlot::<T>::physical_cell(slot) == slot.bounded_word(),
 {}
+
+/// A front that is held ready at the core's protocol is held ready in the sealed sense.
+pub(in crate::queues) proof fn compact_held_ready<T: CompactPointer>(
+    core: &crate::queues::core::Core<T, PointerSlot<T>>, front: HeldCompactFront<T>,
+    reader: PhysicalReader, view: ThreadView,
+)
+    requires
+        front.at_core(core, reader), front.repeats(&core.compact_bounded_protocol(), reader),
+        front.visible(view),
+    ensures PointerSlot::<T>::park_ready(core.compact_bounded_protocol(), front, reader, view),
+{
+    front.held_ready_from_core(core, reader, view);
+}
 
 pub(in crate::queues) proof fn compact_initialization_matches<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, initialization: compact_allocation::CompactInitialization,

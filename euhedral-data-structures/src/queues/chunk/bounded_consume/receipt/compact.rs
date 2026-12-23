@@ -7,7 +7,9 @@ use crate::queues::chunk::boxed_storage::CompactReadParts;
 use crate::queues::chunk::boxed_storage::bounded_poll_types::{
     CompactEnqueueEvidence, CompactPollEvidence,
 };
-use crate::queues::chunk::{CompactPointer, PointerSlot};
+use crate::queues::chunk::{CompactPointer, PointerSlot, ReceiverFront};
+use crate::queues::consumer_reader::ReaderLease;
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -17,6 +19,12 @@ use super::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::compact_payload::HeldCompactFront;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::compact_payload::parked_front::ParkedCompactFront;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::empty_slots::{compact_held_ready, compact_parking_id};
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::sealed::Sealed;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::BoundedKey;
 #[cfg(verus_keep_ghost)]
@@ -139,6 +147,17 @@ impl<T: CompactPointer> BoundedRead<T> for PointerSlot<T> {
 
     open spec fn vacancy() -> *mut u8 { core::ptr::null_mut() }
 
+    open spec fn held_ready(
+        core: &Core<T, Self>, front: HeldCompactFront<T>, reader: PhysicalReader, view: ThreadView,
+    ) -> bool {
+        &&& front.at_core(core, reader)
+        &&& front.repeats(&core.compact_bounded_protocol(), reader)
+        &&& front.visible(view)
+        &&& <Self as Sealed>::park_ready(core.compact_bounded_protocol(), front, reader, view)
+    }
+
+    open spec fn held_item(front: HeldCompactFront<T>) -> Option<T> { Some(front.item()) }
+
     closed spec fn result_matches(core: &Core<T, Self>, item: Option<T>, evidence: Self::Evidence) -> bool {
         let protocol = core.compact_bounded_protocol();
         let events = evidence.events;
@@ -166,6 +185,8 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
         _role: Tracked<&RoleRight>,
         _reader: Tracked<&mut PhysicalReader>,
         _view: Tracked<&mut ViewSeen>,
+        _held: Tracked<Option<ReceiverFront<Self>>>,
+        _credit: Tracked<Option<OpenInvariantCredit>>,
     ) -> ConsumeOutcome<T, Self> {
         let _protocol = verus_exec_expr! { core.borrow_compact_bounded_protocol() };
         proof_decl! {
@@ -174,11 +195,18 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
             let tracked role = _role.get();
             let tracked reader = _reader.get();
             let tracked view = _view.get();
+            let tracked held = _held.get();
+            let tracked credit = _credit.get();
             let ghost before = view@;
-            let ghost prior = reader@;
+            let ghost prior = reader@.unclaimed();
             let ghost binding = core.binding_for_slots(protocol.slot_values());
             let tracked cursor;
             let ghost sample;
+        }
+        proof! {
+            if let Some(front) = &held {
+                front.project_core(core, *reader);
+            }
         }
         // SAFETY: The consumer owns the published head of the stationary allocation.
         let (slot, head) = unsafe {
@@ -188,12 +216,17 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
             }
             core.bounded_front_slot::<CompactReadParts<T>, (), *mut u8>()
         };
+        proof! {
+            if let Some(front) = &held {
+                front.visible_later(before, view@);
+            }
+        }
         proof_decl! { let ghost events; let tracked receipt; }
         // SAFETY: This is the exact bounded front selected by the same exclusive consumer.
         let item = unsafe {
             proof_with! {
-                Tracked(protocol), Tracked(role), Tracked(reader), Tracked(view), Tracked(cursor), Ghost(sample)
-                    => (Ghost(events), Tracked(receipt))
+                Tracked(protocol), Tracked(role), Tracked(reader), Tracked(view), Tracked(cursor), Ghost(sample),
+                    Tracked(held), Tracked(credit) => (Ghost(events), Tracked(receipt))
             }
             slot.poll_bounded_payload(core, head)
         };
@@ -214,5 +247,42 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
             assert(bounded_poll_completed(core, prior, reader@, item, evidence, before, view@));
         }
         verus_exec_expr! { (item, Tracked(evidence)) }
+    }
+    #[inline(always)]
+    unsafe fn resume_bounded(
+        core: &Core<T, Self>,
+        _role: Tracked<&RoleRight>,
+        _lease: Tracked<ReaderLease>,
+        _view: Tracked<&ViewSeen>,
+        _credit: Tracked<OpenInvariantCredit>,
+        _reissue_credit: Tracked<OpenInvariantCredit>,
+    ) -> Tracked<(ReaderLease, Option<ReceiverFront<Self>>)> {
+        let _protocol = verus_exec_expr! { core.borrow_compact_bounded_protocol() };
+        proof_decl! {
+            let tracked protocol = _protocol.get();
+            let tracked shared = protocol.borrow_slots(core);
+            let tracked role = _role.get();
+            let tracked lease = _lease.get();
+            let tracked view = _view.get();
+            let tracked credit = _credit.get();
+            let tracked reissue_credit = _reissue_credit.get();
+            let ghost flag = core.role_fields().consumer_flag();
+            let ghost prior = lease;
+            let ghost parking = lease.parking_id();
+            compact_parking_id::<T>(*protocol);
+            let tracked out = if lease.parking_receipt().is_some() && lease.parking_receipt().unwrap().mark().is_some() {
+                let tracked (Ghost(head), mut reader, mut receipt) = lease.into_reissued(flag.id(), role.stamp());
+                let tracked restored = ParkedCompactFront::resume_current(
+                    core, protocol, credit, &reader, &mut receipt, role, *view);
+                let tracked held = restored.reissue_in(shared, reissue_credit, &mut reader, core, view@);
+                let tracked next = ReaderLease::bind(head, flag.id(), role.stamp(), parking, reader)
+                    .with_held_idle(Some(receipt));
+                compact_held_ready::<T>(core, held, next.physical(), view@);
+                (next, Some(held))
+            } else {
+                (lease, None)
+            };
+        }
+        verus_exec_expr! { Tracked(out) }
     }
 }

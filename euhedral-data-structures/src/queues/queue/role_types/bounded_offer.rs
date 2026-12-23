@@ -43,6 +43,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
             final(self).release_bound(), final(self).accessible_at(final(view)@),
+            final(self).droppable(final(view)@),
             final(self).carried_writer() matches Some(lease)
                 && lease.progress().writer() == progress.0@.writer && lease.progress().entry() == progress.0@.entry
                 && lease.progress().startup() == old(self).carried_writer().unwrap().progress().startup(),

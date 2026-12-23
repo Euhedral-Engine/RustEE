@@ -81,9 +81,23 @@ Slot selection proves bounded queues only. Its LINK follower,
 proven caller can reach it only from code Verus shows dead, and the growing
 queue's successor step is not proven there. The source check refuses
 `requires false` in every proven file except that one function. The check
-is textual: it refuses a clause that is `false` or a parenthesized `false`,
-and it cannot catch every contradiction. It guards against honest mistakes. The
+is textual: it refuses a clause that is `false`, `!true` or a parenthesized
+`false`, as well as the last expression of a block that is one of the clauses
+(`({ let k = ..; &&& a &&& false })`). It does not look inside a call, a
+generic argument list or a struct literal (`s == S { a: 1 }, false` and
+`x matches S { a, .. } && b, false` are not caught), so it cannot catch every
+contradiction. It guards against honest mistakes. The
 live-vacancy work removes the exception when it proves the growing step.
+
+The [single-role checkout audit](../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
+checks the queue module mounts, implementation headers, receipt factory
+and method bodies along both checkout paths. The private fields make
+the whole receipt module a construction boundary. Before changing a pin,
+check the selected flag and the single strong Acquire compare-exchange
+with Relaxed failure, then trace its result and receipt to the public
+wrappers. Check method resolution through the shared Arc in both builds.
+The [role proof](../../euhedral-data-structures/proofs/queues/single-role-handles.md)
+explains which history facts Verus establishes independently.
 
 The queue's inline `QueueWord::release_head_word` performs one Release store.
 The source check permits `#[verifier::atomic]` on that exact leaf and

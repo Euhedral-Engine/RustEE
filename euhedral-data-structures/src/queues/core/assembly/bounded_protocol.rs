@@ -50,6 +50,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.bounded_protocol@.unwrap()
     }
 
+    /// The erased protocol of either representation, for the proof steps that hand a front back.
+    #[inline(always)]
+    pub(in crate::queues) fn borrow_bounded_protocol(&self) -> (protocol: Tracked<&Option<S::BoundedProtocol>>)
+        ensures
+            protocol@.is_some() == !self.without_bounded_protocol(),
+            protocol@ matches Some(state) ==> *state == self.bounded_state(),
+        opens_invariants none
+        no_unwind
+    {
+        Tracked(self.bounded_protocol.borrow())
+    }
+
     pub(in crate::queues) open spec fn bounded_writer_activation(&self, actors: BoundedActors<T, S>) -> bool {
         let writer = actors.writer@;
         let tickets = writer.tickets;

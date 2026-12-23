@@ -5,13 +5,20 @@ use euhedral_weak_memory::thread_view::{ViewAt, ViewSeen};
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
+use super::ReleaseObservation;
 #[cfg(verus_keep_ghost)]
 use super::WriterLease;
 use super::WriterState;
-use super::consumer_claim::{Claim, QueueClaim};
+use super::consumer_claim::{Checkout, Claim, QueueClaim};
+#[cfg(verus_keep_ghost)]
+use super::consumer_claim::{FlagRefused, FlagReleased};
 #[cfg(verus_keep_ghost)]
 use super::consumer_reader::ReaderLease;
 use super::consumer_reader::{PhysicalReader, ReaderEnrollment};
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::ElementToken;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
 use super::consumer_claim::claim_namespace;
@@ -33,12 +40,46 @@ pub(super) tracked struct RoleRight {
     ghost cell: CellId,
     ghost writer_role: bool,
     tracked claim: Claim,
+    tracked read: Option<ReleaseObservation>,
 }
 
 impl RoleRight {
     pub(super) closed spec fn matches(&self, flag: &RoleFlag) -> bool {
         self.cell == flag.loc() && self.claim.id() == flag.id() && self.claim@.1 && flag.ready()
             && self.writer_role == flag.writer_role()
+    }
+
+    pub(super) closed spec fn checked_out(&self, flag: &RoleFlag, reader: Option<ReaderLease>) -> bool {
+        &&& self.matches(flag)
+        &&& self.read matches Some(read) && {
+            &&& read.instance_id() == flag.release_history()
+            &&& read.element().0 + 1 == self.stamp()
+            &&& read.element().1@ matches Some(mark) ==> (reader matches Some(lease) && {
+                &&& lease.matches(flag.id(), self.stamp())
+                &&& lease.parking_receipt() matches Some(kept) && kept.mark() == Some(mark)
+                    && kept.matches_reader(lease.physical(), flag.id())
+            })
+        }
+    }
+
+    pub(super) proof fn received_release(
+        tracked &self, flag: &RoleFlag, reader: Option<ReaderLease>, tracked release: &FlagReleased,
+    )
+        requires
+            self.checked_out(flag, reader),
+            release.history() == flag.release_history(),
+            release.store().timestamp + 1 == self.stamp(), release.parked().is_some(),
+        ensures reader matches Some(lease) && {
+            let mark = release.parked().unwrap();
+            &&& lease.matches(flag.id(), self.stamp())
+            &&& lease.parking_receipt() matches Some(kept) && kept.mark() == Some(mark)
+            &&& lease.physical().id() == mark.reader && mark.flag == flag.id()
+            &&& lease.physical()@.published == mark.ticket
+            &&& lease.physical()@.claim == Some(mark.claim)
+            &&& lease.physical()@.seen == mark.seen
+        },
+    {
+        release.agrees(self.read.tracked_borrow());
     }
 
     pub(super) closed spec fn required_view(&self) -> ThreadView {
@@ -87,6 +128,10 @@ type InitialRole = (Tracked<Option<RoleRight>>, Tracked<ViewSeen>);
 impl RoleFlag {
     pub(super) closed spec fn id(&self) -> Loc { self.0.id() }
 
+    pub(super) closed spec fn checkout_id(&self) -> Loc { self.0.checkout_id() }
+
+    pub(super) closed spec fn release_history(&self) -> InstanceId { self.0.release_history() }
+
     pub(super) closed spec fn loc(&self) -> CellId { self.0.loc() }
 
     pub(super) closed spec fn namespace(&self) -> int { self.0.namespace() }
@@ -120,12 +165,13 @@ impl RoleFlag {
         held: bool, Ghost(reader_head): Ghost<Option<CellId>>, Ghost(writer_head): Ghost<Option<CellId>>,
         Ghost(defer_free): Ghost<bool>,
     )
-        -> ((flag, initialized): (Self, InitialRole))
+        -> ((flag, initialized, access): (Self, InitialRole, Tracked<Checkout>))
         requires
             reader_head.is_some() ==> writer_head.is_none(),
             defer_free ==> !held && (reader_head.is_some() || writer_head.is_some()),
         ensures
             flag.namespace() == claim_namespace(), flag.reader_head() == reader_head, flag.writer_head() == writer_head,
+            access@.id() == flag.checkout_id(), access@@.is_none(),
             flag.ready() == !defer_free,
             flag.needs_initial_reader() == (defer_free && reader_head.is_some()),
             flag.needs_initial_writer() == (defer_free && writer_head.is_some()),
@@ -133,13 +179,13 @@ impl RoleFlag {
             flag.initial_reader_view().is_none(),
             initialized_for(&flag, initialized, held),
     {
-        let (claim, Tracked(initial), seen) = QueueClaim::initialize(held, Ghost(reader_head), Ghost(writer_head), Ghost(defer_free));
+        let (claim, Tracked(initial), seen, access) = QueueClaim::initialize(held, Ghost(reader_head), Ghost(writer_head), Ghost(defer_free));
         let tracked right = if held {
-            Some(RoleRight { cell: claim.loc(), writer_role: writer_head.is_some(), claim: initial.tracked_unwrap() })
+            Some(RoleRight { read: None, cell: claim.loc(), writer_role: writer_head.is_some(), claim: initial.tracked_unwrap() })
         } else {
             None
         };
-        (Self(claim), (Tracked(right), seen))
+        (Self(claim), (Tracked(right), seen), access)
     }
 }
 
@@ -193,10 +239,11 @@ impl RoleFlags {
     pub(super) fn with_role_start(
         producer_held: bool, consumer_held: bool, Ghost(head): Ghost<CellId>, Ghost(attach_writer): Ghost<bool>,
         Ghost(defer_reader): Ghost<bool>, Ghost(defer_writer): Ghost<bool>,
-    ) -> ((flags, initial): (Self, (InitialRole, InitialRole)))
+    ) -> ((flags, initial, access): (Self, (InitialRole, InitialRole), Tracked<Checkout>))
         requires defer_reader ==> !consumer_held, defer_writer ==> attach_writer && !producer_held,
         ensures
             flags.producer_flag().namespace() == claim_namespace(),
+            access@.id() == flags.consumer_flag().checkout_id(), access@@.is_none(),
             flags.consumer_flag().namespace() == claim_namespace(),
             flags.consumer_flag().reader_head() == Some(head),
             !flags.consumer_flag().writer_role(),
@@ -211,10 +258,10 @@ impl RoleFlags {
             initialized_for(&flags.producer_flag(), initial.0, producer_held),
             initialized_for(&flags.consumer_flag(), initial.1, consumer_held),
     {
-        let (producer, producer_initial) = RoleFlag::new(
+        let (producer, producer_initial, _) = RoleFlag::new(
             producer_held, Ghost(None), Ghost(if attach_writer { Some(head) } else { None }), Ghost(defer_writer));
-        let (consumer, consumer_initial) = RoleFlag::new(consumer_held, Ghost(Some(head)), Ghost(None), Ghost(defer_reader));
-        (Self { producer, consumer }, (producer_initial, consumer_initial))
+        let (consumer, consumer_initial, access) = RoleFlag::new(consumer_held, Ghost(Some(head)), Ghost(None), Ghost(defer_reader));
+        (Self { producer, consumer }, (producer_initial, consumer_initial), access)
     }
 
     #[inline(always)]
@@ -232,6 +279,7 @@ impl RoleFlags {
             final(self).consumer_flag().reader_head() == old(self).consumer_flag().reader_head(),
             final(self).consumer_flag().writer_head() == old(self).consumer_flag().writer_head(),
             final(self).consumer_flag().id() == old(self).consumer_flag().id(),
+            final(self).consumer_flag().checkout_id() == old(self).consumer_flag().checkout_id(),
             final(self).consumer_flag().enrollment_id() == old(self).consumer_flag().enrollment_id(),
             initial.is_none() ==> *final(self) == *old(self),
             receipt@.is_some() == initial.is_some(),
@@ -305,15 +353,28 @@ impl RoleFlag {
     #[inline]
     #[verus_spec(acquired =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>,
-            Tracked(receipt): Tracked<Option<&ReaderEnrollment>> -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<(UpdateData, AtomicHistory<bool>)>, Tracked<Option<ReaderLease>>, Tracked<Option<WriterLease>>)
+            Tracked(receipt): Tracked<Option<&ReaderEnrollment>>, Tracked(shared): Tracked<Option<&Checkout>>,
+            Tracked(exclusive): Tracked<&mut Option<Checkout>> -> acquired_role: (Tracked<Option<RoleRight>>, Ghost<(UpdateData, AtomicHistory<bool>)>, Tracked<Option<ReaderLease>>, Tracked<Option<WriterLease>>, Tracked<Option<FlagRefused>>)
         requires
             self.ready(), self.covers_startup(old(view)@),
+            *old(exclusive) matches Some(pass) ==> self.reader_role() && pass.id() == self.checkout_id()
+                && (pass@ matches Some((stamp, seen)) && old(view)@.contains(seen)),
+            self.reader_role() && old(exclusive).is_none() ==> (shared matches Some(pass)
+                && pass.id() == self.checkout_id() && pass@.is_none()),
             live matches Some(right) ==> right.matches(self),
             receipt matches Some(enrollment) ==> enrollment.id() == self.enrollment_id(),
         ensures
+            final(exclusive).is_some() == old(exclusive).is_some(),
+            *old(exclusive) matches Some(pass) ==> {
+                &&& acquired
+                &&& acquired_role.0@.unwrap().stamp() == pass@.unwrap().0 + 1
+                &&& final(exclusive).unwrap().id() == self.checkout_id()
+                &&& final(exclusive).unwrap()@.is_none()
+            },
             acquired == acquired_role.0@.is_some(),
             live.is_some() ==> !acquired,
             acquired ==> acquired_role.0@.unwrap().matches(self),
+            acquired ==> acquired_role.0@.unwrap().checked_out(self, acquired_role.2@),
             acquired ==> acquired_role.0@.unwrap().reader_id() == ReaderLease::reader_id(acquired_role.2@),
             acquired ==> acquired_role.0@.unwrap().writer_id() == WriterLease::writer_id(acquired_role.3@),
             acquired && receipt.is_some() ==> if self.writer_role() {
@@ -345,6 +406,7 @@ impl RoleFlag {
                 &&& self.initial_reader_view().is_none() && reader.parking_id().is_some()
                     ==> reader.parking_receipt().is_some()
                 &&& reader.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some() ==> {
+                    &&& receipt.matches_reader(reader.physical(), self.id())
                     &&& receipt.mark().unwrap().stamp < reader.stamp()
                     &&& acquired_role.1@.0.load_message_view.contains(reader.required_view())
                 }
@@ -356,6 +418,10 @@ impl RoleFlag {
             acquired_role.1@.0.weak == Some(false),
             acquired_role.1@.1.get(acquired_role.1@.0.load_timestamp)
                 == Some((!acquired, acquired_role.1@.0.load_message_view)),
+            acquired ==> acquired_role.4@.is_none(),
+            !acquired ==> (acquired_role.4@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()
+                && refusal.attempted(old(view)@, final(view)@)
+                && refusal.load() == acquired_role.1@.0 && refusal.history() == acquired_role.1@.1),
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind
@@ -368,17 +434,17 @@ impl RoleFlag {
                 None => None,
             };
         }
-        let (acquired, _claim, _receipt, _reader, _writer) = verus_exec_expr! {
-            self.0.try_acquire(Tracked(view), Tracked(held), Tracked(receipt))
+        let (acquired, _claim, _receipt, _reader, _writer, _refusal, _read) = verus_exec_expr! {
+            self.0.try_acquire(Tracked(view), Tracked(held), Tracked(receipt), Tracked(shared), Tracked(exclusive))
         };
         proof_decl! {
             let tracked right = if acquired {
-                Some(RoleRight { cell: self.loc(), writer_role: self.writer_role(), claim: _claim.get().tracked_unwrap() })
+                Some(RoleRight { read: _read.get(), cell: self.loc(), writer_role: self.writer_role(), claim: _claim.get().tracked_unwrap() })
             } else {
                 None
             };
         }
-        proof_with! { |= (Tracked(right), _receipt, _reader, _writer) }
+        proof_with! { |= (Tracked(right), _receipt, _reader, _writer, _refusal) }
         acquired
     }
 
@@ -450,7 +516,7 @@ impl RoleFlag {
             let tracked enrollment = _enrolled.get();
             let tracked enrolled = if enrollment.is_some() {
                 let tracked (claim, lease, receipt) = enrollment.tracked_unwrap();
-                Some((RoleRight { cell: self.loc(), writer_role: false, claim }, lease, receipt))
+                Some((RoleRight { read: None, cell: self.loc(), writer_role: false, claim }, lease, receipt))
             } else {
                 None
             };
@@ -514,7 +580,7 @@ impl RoleFlag {
             let tracked enrollment = _enrolled.get();
             let tracked enrolled = if enrollment.is_some() {
                 let tracked (claim, lease, receipt) = enrollment.tracked_unwrap();
-                Some((RoleRight { cell: self.loc(), writer_role: true, claim }, lease, receipt))
+                Some((RoleRight { read: None, cell: self.loc(), writer_role: true, claim }, lease, receipt))
             } else {
                 None
             };
@@ -530,8 +596,10 @@ impl RoleFlag {
     )]
     #[verus_spec(
         with Tracked(right): Tracked<RoleRight>, Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(reader): Tracked<Option<ReaderLease>>, Tracked(writer): Tracked<Option<WriterLease>> -> released: Ghost<StoreData>
+            Tracked(reader): Tracked<Option<ReaderLease>>, Tracked(writer): Tracked<Option<WriterLease>>,
+            Tracked(exclusive): Tracked<&mut Option<Checkout>> -> released: (Ghost<StoreData>, Tracked<FlagReleased>)
         requires
+            *old(exclusive) matches Some(pass) ==> self.reader_role() && pass.id() == self.checkout_id() && pass@.is_none(),
             right.matches(self), old(view)@.contains(right.required_view()),
             self.reader_role() ==> ReaderLease::reader_id(reader) == right.reader_id(),
             self.writer_role() ==> WriterLease::writer_id(writer) == right.writer_id(),
@@ -543,16 +611,22 @@ impl RoleFlag {
                 && (self.initial_reader_view().is_none() && lease.parking_id().is_some() ==> lease.parking_receipt().is_some())
                 && old(view)@.contains(lease.required_view()),
         ensures
-            released@.order == Ordering::Release,
-            released@.timestamp > right.stamp(),
-            released@.message_view == final(view)@,
+            final(exclusive).is_some() == old(exclusive).is_some(),
+            *final(exclusive) matches Some(pass) ==> pass.id() == self.checkout_id()
+                && pass@ == Some((released.0@.timestamp, final(view)@)),
+            released.0@.order == Ordering::Release,
+            released.0@.timestamp > right.stamp(),
+            released.0@.message_view == final(view)@,
+            released.1@.flag() == self.id(), released.1@.store() == released.0@,
+            released.1@.history() == self.release_history(),
+            released.1@.parked() == ReaderLease::returned_mark(reader),
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn release(&self) {
         self.0.roles_disjoint();
-        let _released = verus_exec_expr! { self.0.release(Tracked(right.claim), Tracked(view), Tracked(reader), Tracked(writer)) };
+        let _released = verus_exec_expr! { self.0.release(Tracked(right.claim), Tracked(view), Tracked(reader), Tracked(writer), Tracked(exclusive)) };
         proof_with! { |= _released }
         ()
     }

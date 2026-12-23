@@ -11,6 +11,7 @@
 //! A trusted file may hold anything.
 
 use super::head_release;
+use super::sha256::sha256;
 use super::tokens::{Token, is_ident_start};
 
 /// The `verifier::` attributes allowed in every proven file.
@@ -67,6 +68,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::float::FloatBitsProperties",
     "vstd::invariant::InvariantPredicate",
     "vstd::invariant::OpenInvariantCredit",
+    "vstd::invariant::create_open_invariant_credit",
     "vstd::modes::tracked_swap",
     "vstd::multiset::Multiset",
     "vstd::multiset::group_multiset_axioms",
@@ -525,7 +527,12 @@ fn exact_atomic_callback_loop(body: &[Token], expected: &[Token]) -> bool {
         })
 }
 
-fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+/// Verus contracts can contain braces before the final no_unwind clause.
+fn method_bounds(
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<(usize, usize, usize)> {
     let mut declarations = tokens
         .windows(2)
         .enumerate()
@@ -534,8 +541,27 @@ fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
     if declarations.next().is_some() {
         return None;
     }
-    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
-    let end = close_of(tokens, open);
+    let open = (head + 2..tokens.len()).find(|&at| {
+        tokens[at].text == "{" && before_brace.is_none_or(|before| tokens[at - 1].text == before)
+    })?;
+    Some((head, open, close_of(tokens, open)))
+}
+
+pub(super) fn method_sha(
+    lines: &[&str],
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<String> {
+    let (head, _, end) = method_bounds(tokens, method, before_brace)?;
+    let source = lines
+        .get(tokens[head].line - 1..tokens[end].line)?
+        .join("\n");
+    Some(sha256(source.as_bytes()))
+}
+
+fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+    let (_, open, end) = method_bounds(tokens, method, None)?;
     tokens.get(open + 1..end)
 }
 
@@ -2124,9 +2150,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             tokens,
             &[(
                 "from_core",
-                "let queue = Self { core: Arc::new(core), roles: PhantomData, };
+                "let queue = Self { core: Arc::new(core), roles: PhantomData,
+                    checkout: verus_exec_expr! { Tracked(Some(access)) }, };
                  proof! { queue.bind_arc(); }
-                 verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
+                 let _published = verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
                  queue",
             )],
             "queue owning Arc construction",
@@ -2137,15 +2164,18 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             tokens,
             &[(
                 "register_arc",
-                "open_atomic_invariant!(_owner.adoption.borrow().tracked_borrow().invariant.inner() => phase => {
+                "let tracked published;
+                 open_atomic_invariant!(_owner.adoption.borrow().tracked_borrow().invariant.inner() => phase => {
                      proof {
                          let tracked Unpublished { permit: mut adopted } = pending;
                          phase.0.agree(&adopted);
                          assert(phase.1.is_none());
                          phase.0.update(&mut adopted, true);
                          phase.1 = Some(adopted);
+                         published = Published::mint(&phase.0, &phase.1, _owner.head_chunk_id());
                      }
-                 });",
+                 });
+                 Tracked(published)",
             )],
             "queue owning Arc adoption",
         ));
@@ -2743,7 +2773,7 @@ fn item_body_matches(tokens: &[Token], open: usize, expected: &str) -> bool {
         })
 }
 
-fn unconditional_private_module(tokens: &[Token], declaration: &str) -> bool {
+pub(super) fn unconditional_private_module(tokens: &[Token], declaration: &str) -> bool {
     let head = super::tokens::tokens(declaration);
     unconditional_item_start(tokens, &head).is_some_and(|start| {
         // A visibility prefix before `mod` must not hide an attribute on the declaration.
@@ -2801,7 +2831,7 @@ pub(super) fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'
     tokens.get(open + 1..=close_of(tokens, open))
 }
 
-fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+pub(super) fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     let mut declarations = tokens
         .windows(head.len())
         .enumerate()
@@ -2818,8 +2848,11 @@ fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     Some(start)
 }
 
-/// Whether a `requires` list has a clause that is `false` or a parenthesized `false`.
-/// The check is textual: it cannot catch every contradiction, only the plain mistake.
+/// Whether a `requires` list has a clause that is `false` or `!true`, alone or as one of its `&&&` or `&&` parts,
+/// at any parenthesis depth of that part. The check is textual and stops honest mistakes, not every contradiction:
+/// a `&&&` line or `&&` part with `||`, `==>` or `<==` beside it is never judged, a block's last expression counts as
+/// its clauses, a `false` inside a call, a generic argument list, or a struct literal is not a clause, and a list ends at the first `{` outside parentheses that follows a
+/// name or a closing bracket, unless an `if` or `match` of the same clause is still waiting for its block.
 fn requires_a_false_clause(tokens: &[Token], at: usize) -> bool {
     const NEXT_CLAUSE: &[&str] = &[
         "ensures",
@@ -2829,33 +2862,160 @@ fn requires_a_false_clause(tokens: &[Token], at: usize) -> bool {
         "no_unwind",
         "recommends",
     ];
+    // What may stand before the `{` of a block that is part of a clause, not the function body.
+    const BEFORE_BLOCK: &[&str] = &["=", ">", "&", "|", "(", "!", "else"];
     let mut clause: Vec<&str> = Vec::new();
-    let mut depth = 0_usize;
-    let is_false = |clause: &[&str]| {
-        let opens = clause.iter().take_while(|text| **text == "(").count();
-        clause.len() == 2 * opens + 1
-            && clause[opens] == "false"
-            && clause[opens + 1..].iter().all(|text| *text == ")")
-    };
+    let (mut depth, mut generic, mut headers) = (0_usize, 0_usize, 0_usize);
     for token in &tokens[at + 1..] {
         let text = token.text.as_str();
+        let before = clause.last().copied();
+        if generic > 0 {
+            match text {
+                "<" => generic += 1,
+                ">" => generic -= 1,
+                _ => {}
+            }
+            continue;
+        }
         match text {
+            "<" if before == Some("::") => {
+                generic = 1;
+                clause.push("G");
+                continue;
+            }
             "(" | "[" => depth += 1,
-            ")" | "]" if depth > 0 => depth -= 1,
-            ")" | "]" | "}" | "{" | ";" => break,
+            ")" | "]" | "}" if depth > 0 => depth -= 1,
+            ")" | "]" | "}" | ";" if depth == 0 => break,
+            "{" if depth > 0 => depth += 1,
+            "{" if headers > 0 => {
+                headers -= 1;
+                depth += 1;
+            }
+            "{" if before.is_some_and(|text| BEFORE_BLOCK.contains(&text)) => depth += 1,
+            "{" => break,
+            "if" | "match" if depth == 0 => headers += 1,
             _ if depth == 0 && NEXT_CLAUSE.contains(&text) => break,
             "," if depth == 0 => {
-                if is_false(&clause) {
+                if is_contradiction(&clause) {
                     return true;
                 }
                 clause.clear();
+                headers = 0;
                 continue;
             }
             _ => {}
         }
         clause.push(text);
     }
-    is_false(&clause)
+    is_contradiction(&clause)
+}
+
+/// Whether a clause, or one of its top-level `&&&` or `&&` parts, is `false` or `!true`, under any parentheses.
+/// A `&&&` list binds looser than `==>`, `||` and `<==`, and `&&` binds tighter, so a `&&&` line that has one
+/// of those is skipped before it is split on `&&`.
+fn is_contradiction(clause: &[&str]) -> bool {
+    split_at_and(clause, 3).iter().any(|line| {
+        !has_looser_operator(line)
+            && split_at_and(line, 2)
+                .iter()
+                .any(|part| is_contradictory_part(part))
+    })
+}
+
+/// The parts of `clause` between top-level runs of exactly `run` or more `&`.
+fn split_at_and<'a>(clause: &'a [&'a str], run: usize) -> Vec<&'a [&'a str]> {
+    let (mut depth, mut start, mut at) = (0_usize, 0_usize, 0_usize);
+    let mut parts = Vec::new();
+    while at < clause.len() {
+        match clause[at] {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "&" if depth == 0 => {
+                let length = clause[at..].iter().take_while(|text| **text == "&").count();
+                if length >= run {
+                    parts.push(&clause[start..at]);
+                    start = at + length;
+                }
+                at += length;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    parts.push(&clause[start..]);
+    parts
+}
+
+/// Whether the top level of `clause` has `||`, `==>`, `<==` or `<==>`.
+fn has_looser_operator(clause: &[&str]) -> bool {
+    let mut depth = 0_usize;
+    for (at, text) in clause.iter().enumerate() {
+        match *text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "|" if depth == 0 && clause.get(at + 1) == Some(&"|") => return true,
+            "=" if depth == 0 && clause.get(at + 1..at + 3) == Some(&["=", ">"][..]) => {
+                return true;
+            }
+            "<" if depth == 0 && clause.get(at + 1..at + 3) == Some(&["=", "="][..]) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_contradictory_part(part: &[&str]) -> bool {
+    if let [first, inner @ .., last] = part
+        && *first == "("
+        && *last == ")"
+        && closes_at_end(part)
+    {
+        return is_contradiction(inner);
+    }
+    if let [first, inner @ .., last] = part
+        && *first == "{"
+        && *last == "}"
+        && closes_at_end(part)
+    {
+        return is_contradiction(block_value(inner));
+    }
+    matches!(part, ["false"] | ["!", "true"])
+}
+
+/// The tokens after the last top-level `;` of a block's contents: the block's value is its clauses.
+fn block_value<'a>(inner: &'a [&'a str]) -> &'a [&'a str] {
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    for (at, text) in inner.iter().enumerate() {
+        match *text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            ";" if depth == 0 => start = at + 1,
+            _ => {}
+        }
+    }
+    &inner[start..]
+}
+
+/// Whether the opening parenthesis of `part` is closed by its last token.
+fn closes_at_end(part: &[&str]) -> bool {
+    let mut depth = 0_usize;
+    for (at, text) in part.iter().enumerate() {
+        match *text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return at + 1 == part.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The one function whose contract is `requires false`: the growing LINK follower that bounded callers cannot reach.
