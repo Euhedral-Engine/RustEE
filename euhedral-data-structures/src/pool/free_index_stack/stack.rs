@@ -7,6 +7,9 @@ use std::sync::atomic::AtomicU64;
 use super::super::banked_lifo::BankedLifo;
 use super::{FreeIndexStack, FreeIndexStackCapacityError, Word};
 
+#[path = "../../../tests/unit/pool/free_index_stack/dispatch.rs"]
+mod dispatch;
+
 const _: () = assert!(size_of::<Word>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<Word>() == align_of::<AtomicU64>());
 
@@ -41,9 +44,7 @@ impl FreeIndexStack {
     /// Pops one free index in LIFO order, or returns `None` if the stack is empty.
     #[inline]
     pub fn pop(&self) -> Option<u32> {
-        let idx = self.lifo.pop(&self.head)?;
-        self.check_out(idx);
-        Some(idx)
+        self.finish_checkout(self.lifo.pop(&self.head))
     }
 
     /// Returns `idx` to the stack.
