@@ -36,7 +36,7 @@ pub(in crate::queues) open spec fn seen_by(point: AtomicPointsTo<i64>, view: Thr
 ///
 /// The upper bound is the head floor: an epoch is a sampled head plus the window, or a new
 /// chunk's first tail plus the window, and a sampled head is never ahead of the tail.
-pub(in crate::queues) open spec fn coherent(
+pub(in crate::queues) closed spec fn coherent(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
     window: int,
 ) -> bool {
@@ -357,7 +357,7 @@ pub(in crate::queues) proof fn claim_keeps(
 ///
 /// A load reads the view's floor for the word or a later write. The oldest write it can read
 /// is therefore a recorded stamp no later than the floor, and that stamp is within a period.
-pub(in crate::queues) open spec fn tail_no_wrap(
+pub(in crate::queues) closed spec fn tail_no_wrap(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, view: ThreadView,
 ) -> bool {
     exists |oldest: nat| #![trigger tails.before_recurrence(oldest)]
@@ -368,7 +368,7 @@ pub(in crate::queues) open spec fn tail_no_wrap(
 }
 
 /// The same for the epoch history.
-pub(in crate::queues) open spec fn epoch_no_wrap(
+pub(in crate::queues) closed spec fn epoch_no_wrap(
     epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView,
 ) -> bool {
     exists |oldest: nat| #![trigger epochs.before_recurrence(oldest)]
