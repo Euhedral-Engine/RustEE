@@ -4,7 +4,7 @@
 mod indexing;
 mod recycling;
 mod retirement;
-pub(super) mod vacancy;
+pub(in crate::queues) mod vacancy;
 
 use super::boxed_storage::VacantChunk;
 use super::{ChunkEntry, ChunkNext, Ring, SlotStorage, TaggedSlot, ring_length};

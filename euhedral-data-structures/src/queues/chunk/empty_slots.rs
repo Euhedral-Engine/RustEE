@@ -139,10 +139,10 @@ pub(in crate::queues) mod sealed {
                 tag.hist().get_value(stamp) == Some(Self::link_vacancy()),
                 tag.hist().is_max_timestamp(stamp), tag.get_timestamp(seen@).is_some(),
                 stamp <= tag.get_timestamp(seen@).unwrap(),
+                seen@.contains(Self::vacancy_view(rest)),
             ensures
                 Self::slots_vacant(slots, full),
-                Self::vacancy_view(full).contains(Self::vacancy_view(rest)),
-                Self::vacancy_view(full).contains(seen@);
+                Self::vacancy_view(full) == seen@;
 
         spec fn physical_cell(slot: Self) -> CellId;
 
@@ -492,6 +492,23 @@ pub(in crate::queues) proof fn tagged_initialization_matches<T>(
         TaggedSlot::<T>::slots_initialized(slots, initialization)
             == tagged_allocation::initialized_tagged(slots, initialization.0, initialization.1@),
 {}
+
+pub(in crate::queues::chunk) proof fn tagged_vacancy_but_matches<T>(
+    slots: Seq<TaggedSlot<T>>, rest: tagged_allocation::TaggedInitialization<T>, index: usize,
+    cell: tagged_allocation::LinkPayload<T>,
+)
+    requires index < slots.len(),
+    ensures
+        <TaggedSlot<T> as super::link_clear::LinkWord>::link_vacancy() == super::EMPTY,
+        <TaggedSlot<T> as super::link_clear::LinkWord>::link_location(&slots[index as int]) == slots[index as int].state.loc(),
+        TaggedSlot::<T>::vacancy_view(rest) == rest.1@,
+        TaggedSlot::<T>::slots_vacant_but(slots, rest, index)
+            == tagged_allocation::vacant_tagged_but(slots, rest, index),
+        TaggedSlot::<T>::link_cell_vacant(slots, index, cell)
+            == (cell.id() == slots[index as int].value.id() && cell.is_uninit()),
+{
+    super::link_clear::expose_tagged_link_words(&slots[index as int], 0u8);
+}
 
 proof fn compact_physical_cell_matches<T: CompactPointer>(slot: PointerSlot<T>)
     ensures PointerSlot::<T>::physical_cell(slot) == slot.bounded_word(),

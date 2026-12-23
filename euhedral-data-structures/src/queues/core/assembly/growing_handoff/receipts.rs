@@ -8,6 +8,7 @@ use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::successor::verus::{
     LinkHandoff, LinkPublication, StagedSuccessor, SuccessorRead,
 };
+use crate::queues::chunk::vacancy::{live_accepts, live_required_view};
 use crate::queues::sp_access::verus::{
     BoundaryHead, EntryPublication, EntryRight, HeadCursor, HeadRight,
 };
@@ -66,9 +67,9 @@ pub(in crate::queues) open spec fn successor_entry_completed(
     }
 }
 
-pub(in crate::queues) open spec fn returned_predecessor<C>(
-    ring: RingInvariant<C>, max: usize, predecessor: C, prior: SideRight, current: SideRight,
-    transfer: Option<(int, CellLease<C>)>, receiving: ThreadView,
+pub(in crate::queues) open spec fn returned_predecessor<T, S: SlotStorage<T>>(
+    ring: RingInvariant<Chunk<T, S>>, max: usize, predecessor: Chunk<T, S>, prior: SideRight,
+    current: SideRight, transfer: Option<(int, CellLease<Chunk<T, S>>)>, receiving: ThreadView,
 ) -> bool {
     &&& current.id() == prior.id()
     &&& !current@.pending
@@ -79,7 +80,8 @@ pub(in crate::queues) open spec fn returned_predecessor<C>(
     &&& receiving.contains(current@.view)
     &&& transfer matches Some((ticket, lease)) ==> {
         &&& ticket == prior@.position
-        &&& lease.lease.value() == predecessor
+        &&& lease.lease.value().same_cells(&predecessor)
+        &&& lease.lease.value().recycle_ready()
         &&& lease.lease.pointer().addr() != 0
         &&& ring.constant().index(ticket) < ring.constant().cells.len()
         &&& lease.loc() == ring.constant().cells[ring.constant().index(ticket) as int]
@@ -98,6 +100,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     pub(in crate::queues) open spec fn growing_handoff_ready(
         &self, chunk_ptr: *mut Chunk<T, S>, head: i64, predecessor: ChunkLease<T, S>,
         tag: AtomicPointsTo<S::MarkerWord>, next_word: AtomicPointsTo<*mut Chunk<T, S>>,
+        rest: S::Initialization, cell: S::LinkCell, own_entry: EntryRight,
         staged: StagedSuccessor<T, S>, link: LinkHandoff<Chunk<T, S>>,
         publication: LinkPublication<Chunk<T, S>, S::MarkerWord>, pointer: HeadChunkPointsTo<*mut Chunk<T, S>>,
         right: HeadRight, cursor: HeadCursor, entry: EntryRight, view: ThreadView,
@@ -129,9 +132,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& cursor.at(head)
         &&& !cursor.position().pending
         &&& sees_latest(right.word(), view, right.tip())
+        &&& predecessor.chunk_value().terminal_empty()
+        &&& predecessor.chunk_value().recycle_view().is_none()
+        &&& S::slots_vacant_but(predecessor.chunk_value().slot_values(), rest, self.slot_index(head) as usize)
+        &&& S::link_cell_vacant(predecessor.chunk_value().slot_values(), self.slot_index(head) as usize, cell)
+        &&& view.contains(S::vacancy_view(rest))
+        &&& own_entry.valid()
+        &&& own_entry.word().loc() == predecessor.chunk_value().entry_location()
+        &&& view.contains(own_entry.reset_seen())
+        &&& sees_latest(own_entry.word(), view, own_entry.latest())
         &&& self.growing_recycler().ring_matches(ring)
-        &&& (ring.constant().accepts)(predecessor.chunk_value())
-        &&& ring.constant().covers_payload(predecessor.chunk_value(), view)
+        &&& ring.constant().accepts == live_accepts::<T, S>()
+        &&& ring.constant().required_view == live_required_view::<T, S>()
         &&& return_side.id() == ring.constant().tail_owner
         &&& !return_side@.pending
         &&& view.contains(return_side@.view)

@@ -32,6 +32,11 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use super::sp_access::ChunkEntry;
 
+#[allow(
+    unused_imports,
+    reason = "the proof builds reach the vacancy specs through this path"
+)]
+pub(in crate::queues) use assembly::vacancy;
 pub(crate) use assembly::{Chunk, ChunkPool};
 pub(super) use boxed_storage::ReceiverFront;
 pub use compact_payload::PointerSlot;

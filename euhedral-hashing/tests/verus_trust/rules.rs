@@ -1664,8 +1664,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             &[
                 ("push", "{ self.ring.push(self.max, self.ring_mask, chunk); } ()"),
                 ("return_retired",
-                 "let chunk = verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
-                  { self.push(chunk); } ()"),
+                 "let mut chunk = verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
+                  { chunk.install_vacancy(); } { self.push(chunk); } ()"),
             ],
             "chunk reuse return",
         ));

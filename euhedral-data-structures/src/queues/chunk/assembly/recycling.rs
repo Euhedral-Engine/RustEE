@@ -1,24 +1,20 @@
 // verus: proven
 //! The return of a detached predecessor to its queue's recycler.
 
+#[cfg(verus_keep_ghost)]
+use super::vacancy::{live_accepts, live_required_view, packet::vacant_chunk};
 use super::{Chunk, ChunkPool, SlotStorage};
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::boxed_storage::VacantChunk;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::recover_raw;
-#[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::SuccessorRead;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_access::CellLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::sees_latest;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, StoreData, store_relaxed};
-#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
-#[cfg(verus_keep_ghost)]
-use std::{ptr, sync::atomic::Ordering};
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -68,30 +64,23 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     ///
     /// The caller exclusively owns the detached allocation and the recycler's return side.
     /// All accesses to the predecessor must have finished and be ordered before recovery.
-    /// Its slots must all be empty and its successor null. The caller must never access the
-    /// predecessor after this call because another thread may reuse the allocation at once.
+    /// Its slots must all be empty and its successor null, which `vacancy` proves. The caller
+    /// must never access the predecessor after this call because another thread may reuse the
+    /// allocation at once.
     #[inline(always)]
     #[allow(clippy::unused_unit, reason = "the proof returns the staged chunk")]
     #[verus_spec(
-        with Tracked(custody): Tracked<ChunkLease<T, S>>,
-            Tracked(next): Tracked<&AtomicPointsTo<*mut Chunk<T, S>>>,
-            Ghost(prior): Ghost<AtomicPointsTo<*mut Chunk<T, S>>>,
-            Ghost(followed): Ghost<SuccessorRead<Chunk<T, S>>>, Ghost(reset): Ghost<StoreData>,
-            Ghost(reset_views): Ghost<(ThreadView, ThreadView)>,
+        with Tracked(custody): Tracked<ChunkLease<T, S>>, Tracked(vacancy): Tracked<VacantChunk<T, S>>,
             Tracked(invariant): Tracked<&RingInvariant<Chunk<T, S>>>,
             Tracked(owner): Tracked<&mut SideRight>, Tracked(view): Tracked<&mut ViewSeen>
             -> transfer: Ghost<Option<(int, CellLease<Chunk<T, S>>)>>
         requires
             custody.binds(pointer), old(view)@.contains(custody.initialized_at()),
-            next.loc() == custody.chunk_value().successor_location(),
-            followed.matches(prior), followed.receipt().timestamp < reset.timestamp,
-            reset.order == Ordering::Relaxed,
-            store_relaxed(prior, *next, reset_views.0, reset_views.1, ptr::null_mut::<Chunk<T, S>>(),
-                reset.timestamp, reset.message_view),
-            reset_views.0.contains(followed.after()),
-            old(view)@.contains(reset_views.1), sees_latest(*next, old(view)@, reset.timestamp),
-            self.ring_matches(*invariant), (invariant.constant().accepts)(custody.chunk_value()),
-            (invariant.constant().covers_payload(custody.chunk_value(), old(view)@)),
+            custody.chunk_value().terminal_empty(), custody.chunk_value().recycle_view().is_none(),
+            vacant_chunk(custody.chunk_value(), vacancy, old(view)@),
+            self.ring_matches(*invariant),
+            (invariant.constant().accepts) == (live_accepts::<T, S>()),
+            (invariant.constant().required_view) == (live_required_view::<T, S>()),
             old(owner).id() == invariant.constant().tail_owner, !old(owner)@.pending,
             old(view)@.contains(old(owner)@.view),
         ensures
@@ -105,7 +94,9 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
                 &&& ticket == old(owner)@.position
                 &&& invariant.constant().index(ticket) < invariant.constant().cells.len()
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
-                &&& lease.lease.value() == custody.chunk_value()
+                &&& lease.lease.value().same_cells(&custody.chunk_value())
+                &&& lease.lease.value().recycle_ready()
+                &&& lease.lease.value().holds_vacancy(vacancy)
                 &&& lease.lease.pointer().addr() != 0
             },
             final(view)@.contains(final(owner)@.view), final(view)@.contains(old(view)@),
@@ -113,13 +104,28 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     )]
     pub(in crate::queues) unsafe fn return_retired(&self, pointer: *mut Chunk<T, S>) {
         // SAFETY: The consumer transfers the exact allocation after its last access.
-        let chunk =
+        let mut chunk =
             verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
-        proof_decl! { let ghost transfer; }
+        proof_decl! { let ghost entered = view@; }
+        {
+            proof_with! { Tracked(vacancy), Tracked(&mut *view) }
+            chunk.install_vacancy();
+        }
+        proof_decl! {
+            assert(chunk.recycle_ready());
+            assert((invariant.constant().accepts)(*chunk));
+            assert(chunk.recycle_view() == Some(view@));
+            assert(invariant.constant().covers_payload(*chunk, view@)) by {
+                ThreadView::contains_refl(view@);
+            }
+        }
+        proof_decl! { ThreadView::contains_trans(view@, entered, owner@.view); }
+        proof_decl! { let ghost transfer; let ghost installed = view@; }
         {
             proof_with! { Tracked(invariant), Tracked(owner), Tracked(view) => Ghost(transfer) }
             self.push(chunk);
         }
+        proof_decl! { ThreadView::contains_trans(view@, installed, entered); }
         proof_with! { |= Ghost(transfer) }
         ()
     }

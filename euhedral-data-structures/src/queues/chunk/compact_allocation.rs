@@ -101,12 +101,12 @@ pub(in crate::queues::chunk) proof fn complete_compact_vacancy<T: CompactPointer
     requires
         vacant_compact_but(slots, rest, index), index < slots.len(),
         tag.loc() == slots[index as int].ptr.loc(), tag.hist().get_value(stamp) == Some(ptr::null_mut::<u8>()),
-        sees_latest(tag, seen@, stamp),
+        sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
     ensures
-        vacant_compact(slots, full), full.1@.contains(rest.1@), full.1@.contains(seen@),
+        vacant_compact(slots, full), full.1@ == seen@,
 {
     let tracked (mut map, view) = rest;
-    let tracked joined = view.join(seen);
+    let tracked joined = seen;
     let ghost old_view = view@;
     map.tracked_insert(index, (tag, Ghost((stamp, seen@))));
     assert forall |i: usize| i < slots.len() implies

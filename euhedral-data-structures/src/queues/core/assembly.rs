@@ -24,6 +24,8 @@ use super::{
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::DetachedChunk;
 use crate::queues::chunk::sealed::Sealed;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::vacancy::{live_accepts, live_required_view};
 use crate::queues::consumer_reader::ReaderEnrollment;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_slots;
@@ -498,7 +500,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Chunk::new(config.ring().len())
         };
         let pool = {
-            proof_with! { Ghost(|_: Chunk<T, S>| true), Ghost(|_: Chunk<T, S>| None), Ghost(1) => Tracked(recycler) }
+            proof_with! { Ghost(live_accepts::<T, S>()), Ghost(live_required_view::<T, S>()), Ghost(1) => Tracked(recycler) }
             ChunkPool::new(max_pooled_chunks)
         };
         proof_decl! {
