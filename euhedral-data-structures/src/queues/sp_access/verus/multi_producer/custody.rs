@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 
-use super::ResizeClaim;
+use super::{ResizeClaim, ResizeSample};
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::{Chunk, SlotStorage};
 use crate::queues::queue_utils::RESIZING;
@@ -58,6 +58,26 @@ pub(in crate::queues) proof fn update_facts(
         event.store_message_view.contains(event.load_message_view),
 {
     ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
+}
+
+/// The facts a native tail update leaves in the history for the Release ordering. The store
+/// message carries everything the updater had seen.
+pub(in crate::queues) proof fn release_update_facts(
+    prior: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>, before: ThreadView, after_view: ThreadView,
+    loaded: i64, stored: i64, event: UpdateData,
+)
+    requires update_success(prior, after, before, after_view, loaded, stored, Ordering::Release, event),
+    ensures
+        store_insert_history(prior, after, stored, event.load_timestamp + 1, event.store_message_view),
+        prior.hist().get(event.load_timestamp) == Some((loaded, event.load_message_view)),
+        event.store_message_view.contains(before),
+        after_view.contains(before),
+{
+    ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
+    ThreadView::contains_strict_contains(after_view, event.intermediate_thread_view);
+    ThreadView::contains_trans(event.store_message_view, after_view, event.intermediate_thread_view);
+    ThreadView::contains_trans(event.store_message_view, event.intermediate_thread_view, before);
+    ThreadView::contains_trans(after_view, event.intermediate_thread_view, before);
 }
 
 impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
@@ -142,6 +162,8 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
     closed spec fn chunk_writes_settled(
         self, chunk: AtomicPointsTo<*mut Chunk<T, S>>, tail: AtomicPointsTo<i64>,
     ) -> bool {
+        &&& forall |stamp: nat| #[trigger] self.generation.contains_key(stamp)
+            ==> self.generation[stamp] <= self.generation[self.tip]
         &&& forall |at: nat| #[trigger] chunk.hist().contains_timestamp(at) ==> {
             at <= self.generation[self.tip] || (self.staged == Some(at) && self.frozen_tip(tail))
         }
@@ -218,6 +240,8 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
         ensures
             final(self).valid(chunk, after),
             final(self).same_words(*old(self)),
+            final(self).tail() == old(self).tail(),
+            final(self).chunk() == old(self).chunk(),
             event.load_timestamp == old(self).tip(),
             final(self).slots() == old(self).slots(),
             final(self).base() == old(self).base(),
@@ -293,6 +317,8 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
         ensures
             final(self).valid(chunk_after, tail),
             final(self).same_words(*old(self)),
+            final(self).tail() == old(self).tail(),
+            final(self).chunk() == old(self).chunk(),
             final(self).tip() == old(self).tip(),
             final(self).staged() == Some(write.timestamp),
             old(self).generation_at(old(self).tip()) < write.timestamp,
@@ -370,6 +396,149 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
                 assert(chunk.hist().contains_timestamp(at));
             }
         };
+    }
+
+    /// The tail is frozen exactly while a chunk write is staged, and a frozen tail's current
+    /// write holds a frozen value. A peer's update loads the current write, so no peer whose
+    /// loaded value is open can have its update applied.
+    pub(in crate::queues) proof fn frozen_tail_rejects_open_update(
+        tracked &self, chunk: AtomicPointsTo<*mut Chunk<T, S>>, tail: AtomicPointsTo<i64>, loaded: i64,
+        load_timestamp: nat,
+    )
+        requires
+            self.valid(chunk, tail),
+            self.staged().is_some(),
+            tail.hist().is_max_timestamp(load_timestamp),
+            tail.hist().value(load_timestamp) == loaded,
+        ensures loaded & RESIZING != 0,
+    {
+        assert(tail.hist().contains_timestamp(self.tip));
+        assert(load_timestamp == self.tip);
+    }
+
+    /// The reopening store: the Release update of the frozen write by the resizer. The staged
+    /// chunk write becomes the new generation's chunk, and the tail write that reopens carries
+    /// it.
+    pub(in crate::queues) proof fn reopen(
+        tracked &mut self, chunk: AtomicPointsTo<*mut Chunk<T, S>>, prior: AtomicPointsTo<i64>,
+        after: AtomicPointsTo<i64>, before: ThreadView, after_view: ThreadView, loaded: i64, stored: i64,
+        event: UpdateData,
+    )
+        requires
+            old(self).valid(chunk, prior),
+            old(self).staged().is_some(),
+            old(self).holds(old(self).staged().unwrap()),
+            before.contains(old(self).lease(old(self).staged().unwrap()).initialized_at()),
+            chunk.get_timestamp(before) matches Some(floor) && old(self).staged().unwrap() <= floor,
+            update_success(prior, after, before, after_view, loaded, stored, Ordering::Release, event),
+            loaded & RESIZING != 0,
+        ensures
+            final(self).valid(chunk, after),
+            final(self).same_words(*old(self)),
+            final(self).tail() == old(self).tail(),
+            final(self).chunk() == old(self).chunk(),
+            event.load_timestamp == old(self).tip(),
+            final(self).slots() == old(self).slots(),
+            final(self).base() == old(self).base(),
+            final(self).tip() == old(self).tip() + 1,
+            final(self).generation_at(final(self).tip()) == old(self).staged().unwrap(),
+            final(self).staged().is_none(),
+            after_view.contains(before),
+            forall |at: nat| old(self).holds(at) ==> #[trigger] final(self).holds(at)
+                && final(self).lease(at) == old(self).lease(at),
+    {
+        release_update_facts(prior, after, before, after_view, loaded, stored, event);
+        let stamp = event.load_timestamp;
+        assert(prior.hist().contains_timestamp(stamp));
+        assert(stamp <= self.tip);
+        assert(!prior.hist().contains_timestamp(stamp + 1));
+        assert(stamp + 1 > self.tip);
+        assert(stamp == self.tip);
+        let old_self = *self;
+        let write = stamp + 1;
+        let staged = self.staged.unwrap();
+        self.generation = self.generation.insert(write, staged);
+        self.tip = write;
+        self.staged = None;
+        let message = event.store_message_view;
+        ThreadView::contains_trans(message, before, self.leases[staged].initialized_at());
+        chunk.get_timestamp_monotonic(message, before);
+        assert forall |at: nat| #[trigger] after.hist().contains_timestamp(at)
+            <==> self.start <= at && at <= self.tip by {
+            if at != write {
+                assert(prior.hist().contains_timestamp(at) <==> after.hist().contains_timestamp(at));
+            }
+        };
+        assert forall |at: nat| #[trigger] self.generation.contains_key(at)
+            <==> self.start <= at && at <= self.tip by {};
+        assert forall |at: nat| #[trigger] self.generation.contains_key(at) implies {
+            &&& self.first <= self.generation[at]
+            &&& self.leases.contains_key(self.generation[at])
+            &&& self.generation[at] == self.first || self.publishes(chunk, after, at)
+        } by {
+            if at != write {
+                assert(old_self.generation.contains_key(at));
+                assert(after.hist().thread_view(at) == prior.hist().thread_view(at));
+                assert(old_self.generation[at] <= old_self.generation[old_self.tip]) by {
+                    assert(old_self.leases.contains_key(old_self.generation[at]));
+                    assert(chunk.hist().contains_timestamp(old_self.generation[at]));
+                };
+            } else {
+                assert(old_self.generation.contains_key(old_self.tip));
+                assert(self.first <= old_self.generation[old_self.tip]);
+                assert(after.hist().thread_view(write) == message);
+                if staged != self.first {
+                    assert(self.publishes(chunk, after, write));
+                }
+            }
+        };
+        assert forall |at: nat| #[trigger] chunk.hist().contains_timestamp(at) implies at <= self.generation[self.tip] by {
+            assert(at <= old_self.generation[old_self.tip] || old_self.staged == Some(at));
+        };
+    }
+
+    /// The resize sample for the generation a producer's tail write belongs to. The LINK slot
+    /// is the generation's chunk slot at the frozen ticket and the successor cell is that
+    /// chunk's own.
+    pub(in crate::queues) closed spec fn resize_sample(
+        self, epoch: CellId, tail_stamp: nat, epoch_stamp: nat, ticket: i64, logical_tail: int, window: i64,
+    ) -> ResizeSample {
+        let chunk = self.leases[self.generation[tail_stamp]].chunk_value();
+        ResizeSample {
+            tail: self.tail, epoch, tail_stamp, epoch_stamp, ticket, logical_tail, window,
+            link_slot: S::physical_cell(chunk.slot_values()[(ticket as int / 2) % self.slots as int]),
+            successor_cell: chunk.successor_location(),
+        }
+    }
+
+    /// A sample built by the ledger names the LINK slot and successor cell of the chunk its
+    /// tail write's generation owns.
+    pub(in crate::queues) proof fn sample_names_generation(
+        tracked &self, chunk: AtomicPointsTo<*mut Chunk<T, S>>, tail: AtomicPointsTo<i64>, epoch: CellId,
+        tail_stamp: nat, epoch_stamp: nat, ticket: i64, logical_tail: int, window: i64,
+    )
+        requires
+            self.valid(chunk, tail),
+            tail.hist().contains_timestamp(tail_stamp),
+            0 < self.slots(),
+        ensures
+            ({
+                let sample = self.resize_sample(epoch, tail_stamp, epoch_stamp, ticket, logical_tail, window);
+                let owned = self.generation_at(tail_stamp);
+                let index = (ticket as int / 2) % self.slots() as int;
+                &&& self.holds(owned)
+                &&& 0 <= index < self.lease(owned).chunk_value().slot_values().len()
+                &&& sample.tail == self.tail()
+                &&& sample.tail_stamp == tail_stamp
+                &&& sample.epoch == epoch && sample.epoch_stamp == epoch_stamp && sample.ticket == ticket
+                &&& sample.logical_tail == logical_tail && sample.window == window
+                &&& sample.link_slot == S::physical_cell(self.lease(owned).chunk_value().slot_values()[index])
+                &&& sample.successor_cell == self.lease(owned).chunk_value().successor_location()
+            }),
+    {
+        assert(self.generation.contains_key(tail_stamp));
+        let owned = self.generation[tail_stamp];
+        assert(self.leases.contains_key(owned));
     }
 
     /// Lends the custody of one chunk write for a dereference.

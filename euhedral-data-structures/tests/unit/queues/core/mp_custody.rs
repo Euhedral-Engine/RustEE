@@ -42,8 +42,6 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
     };
     proof_decl! {
         ThreadView::contains_refl(entry_seen@);
-        let ghost link_slot = first_chunk.physical_slot(1).1;
-        let ghost successor_cell = first_chunk.successor_location();
         let tracked ready;
         let tracked lease;
     }
@@ -83,6 +81,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         let tracked mut ledger = ChunkGenerations::start(
             chunk_word, tail, chunk_stamp, initial.tail_stamp, pointer, chunk_seen@, base, lease,
         );
+        assert(ledger.tail() == words.tail() && words.tail() == tail.loc() && words.epoch() == epoch.loc());
         let ghost first_tail;
         let ghost first_epoch;
     }
@@ -207,16 +206,27 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         epoch_word.mp_observe()
     };
     proof_decl! {
+        let ghost before_old_read = resize_seen@;
+        let ghost old_read;
+    }
+    let old_pointer = {
+        proof_with! { Tracked(&chunk_word), Tracked(&mut resize_seen) => Ghost(old_read) }
+        producer.read_chunk()
+    };
+    proof_decl! {
         assert(current == 2 && exhausted == current);
         assert(sampled_tail.observation().stamp == occupied);
         assert(sampled_epoch.observation().stamp == initial.epoch_stamp);
-        let ghost resize_sample = ResizeSample {
-            tail: words.tail(), epoch: words.epoch(),
-            tail_stamp: sampled_tail.observation().stamp,
-            epoch_stamp: sampled_epoch.observation().stamp,
-            ticket: current, logical_tail: 2, window: 2,
-            link_slot, successor_cell,
-        };
+        assert(ledger.tip() == occupied);
+        assert(ledger.tail() == words.tail());
+        assert(ledger.slots() == 2);
+        let ghost resize_sample = ledger.resize_sample(
+            words.epoch(), sampled_tail.observation().stamp, sampled_epoch.observation().stamp, current, 2, 2,
+        );
+        ledger.sample_names_generation(
+            chunk_word, tail, words.epoch(), sampled_tail.observation().stamp,
+            sampled_epoch.observation().stamp, current, 2, 2,
+        );
         let tracked frozen;
         let ghost frozen_event;
         let ghost frozen_from = tail;
@@ -233,6 +243,17 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         assert(freeze == Ok(2));
         let tracked resize = frozen.tracked_unwrap();
         assert(2i64 | RESIZING != 2) by (compute);
+        assert(before_old_read.contains(sampled_tail.observation().message));
+        assert(before_old_read.contains(base));
+        assert(frozen_from.hist().value(sampled_tail.observation().stamp) == 2);
+        // The chunk read before the freeze is the generation's chunk, and the sample names
+        // that chunk's LINK slot and successor cell.
+        ledger.sampled_generation(
+            chunk_word, frozen_from, sampled_tail.observation().stamp, before_old_read, old_read.timestamp, old_pointer,
+        );
+        assert(resize.sample() == resize_sample);
+        assert(ledger.lease(old_read.timestamp).binds(old_pointer));
+        assert(resize.sample().successor_cell == ledger.lease(old_read.timestamp).chunk_value().successor_location());
         ledger.advance(chunk_word, frozen_from, tail, frozen_view, resize_seen@, 2, 2 | RESIZING, frozen_event);
         let ghost before_write = chunk_word;
         let ghost write_from = resize_seen@;
@@ -245,7 +266,18 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
     proof! {
         assert(ledger.base() == base);
         assert(write_from.contains(base));
+        assert(tail.loc() == ledger.tail());
+        assert(resize.sample().tail == tail.loc());
+        assert(sees_latest(tail, write_from, resize.freeze().load_timestamp + 1));
+        assert(tail.hist().get(resize.freeze().load_timestamp + 1) == Some((2 | RESIZING, resize.freeze().store_message_view)));
+        assert(write_from.contains(resize.freeze().store_message_view));
         ledger.stage_chunk(lease_next, &resize, tail, before_write, chunk_word, write_from, resize_seen@, next_pointer, wrote);
         assert(ledger.staged() == Some(wrote.timestamp));
+        // While the chunk is staged, the tail's current write is frozen, so a peer that loaded
+        // the open value cannot update it.
+        if tail.hist().value(ledger.tip()) == 2 {
+            ledger.frozen_tail_rejects_open_update(chunk_word, tail, 2, ledger.tip());
+            assert(false);
+        }
     }
 }

@@ -165,6 +165,14 @@ The queue-level proof still needs to establish these properties.
   producer moved the tail cannot win. The [production caller](../../tests/unit/queues/core/mp_custody.rs)
   runs the winning path through the native claim and the raw chunk borrow,
   and the freeze and chunk write through the native freeze and chunk
-  store. Still open: reopening the tail onto the staged chunk, the
-  distinctness of the reserved slots within one grant, and the LINK slot
-  of the old generation.
+  store. It is a single-thread schedule with fixed counters: it shows the
+  premises can be met together, not that the shipped loop meets them.
+  The resize sample is built from the ledger. Its LINK slot is the slot of
+  the sampled generation's chunk at the frozen ticket, and its successor
+  cell is that chunk's own. While a chunk write is staged the tail's
+  current write is frozen, so no peer's open update applies. The reopening
+  Release update turns the staged chunk write into the next generation's
+  chunk and carries its initialization and floor in the tail write's
+  message. Still open: the distinctness of the reserved slots within one
+  grant, LINK custody from the real link call, and a claim in the new
+  generation, which needs an epoch renewal.
