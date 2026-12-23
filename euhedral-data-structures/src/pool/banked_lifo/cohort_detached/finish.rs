@@ -21,9 +21,13 @@ use super::super::trusted::link_model::describes_links;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::pending::{BackedDrain, BackedPop};
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::slot_actors::DirectRight;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::tagged_actors::SlotActors;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{ActorPhase, BankedReady, UniqueKeyValueToken};
+use super::super::trusted::{
+    ActorPhase, BankedReady, UniqueKeyValueToken, create_open_invariant_credit,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::word::END;
 use super::super::{BankedLifo, LifoHead};
@@ -49,7 +53,8 @@ impl BankedLifo {
     #[verus_spec(slot =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(lifetime): Tracked<EpochLifetime>, Tracked(pop): Tracked<BackedPop>,
-            Tracked(actors): Tracked<SlotActors>, Ghost(link_ns): Ghost<int>
+            Tracked(actors): Tracked<SlotActors>, Ghost(link_ns): Ghost<int>,
+            Tracked(direct): Tracked<Option<DirectRight>>
             -> result: Tracked<DetachedCheckout>
         requires
             head.uses(self, link_ns), self.epoch_storage_started(*ready),
@@ -76,6 +81,9 @@ impl BankedLifo {
                 &&& lifetime.backing() == Some(self.backing_id())
                 &&& pop.1.value() == MemberMode::Direct(Some(lifetime.pin().unwrap().charge_key()))
             },
+            direct.is_some() == (id == FIRST_EPOCH),
+            direct.is_some() ==> direct.unwrap().instance_id() == self.slot_actor_id() && direct.unwrap().element() == actors.0.key(),
+            id != FIRST_EPOCH ==> lifetime.charge() == Some(2 * self.capacity() + actors.0.key()),
             actors.0.instance_id() == self.slot_actor_id(),
             actors.0.value() == ActorPhase::Direct(pop.1.key()),
             actors.1.instance_id() == self.slot_actor_id(),
@@ -94,6 +102,7 @@ impl BankedLifo {
             self.project_epoch_identity(id, lifetime.identity());
             if id != FIRST_EPOCH {
                 self.project_counted_epoch(id, lifetime.identity());
+                self.confirm_counted_epoch_at(*ready, lifetime.identity());
             }
             let tracked registry = ready.borrow_epochs();
             let ghost epoch = self.detached_epoch(head, id);
@@ -126,7 +135,7 @@ impl BankedLifo {
             let tracked catalog = self.slot_actor_catalog();
             catalog.expose(&actor);
             assert(slot < catalog.capacity());
-            let tracked returning = catalog.checkout(actor.key(), pop.1.key(), slot, actor);
+            let tracked credit = create_open_invariant_credit();
         }
         proof_decl! {
             let tracked owner = removed.owner;
@@ -140,9 +149,17 @@ impl BankedLifo {
         proof_with! { Tracked(&mut *vs), Tracked(retained), Tracked(registry) => Tracked(released) }
         self.release_epoch(id);
         proof_decl! {
+            let ghost retired = released;
+            let tracked right = if id == FIRST_EPOCH {
+                direct.tracked_unwrap()
+            } else {
+                let tracked charge = released.tracked_unwrap().into_charge();
+                self.restore_epoch_charge(ready, charge, actor.key(), credit)
+            };
+            let tracked returning = catalog.checkout(actor.key(), pop.1.key(), slot, actor, right);
             owner.point.get_timestamp_monotonic(vs@, checkout);
             let tracked result = DetachedCheckout {
-                owner, actors: (returning, idle), retired: released,
+                owner, actors: (returning, idle), retired,
                 cursor, before_word, after_word,
             };
         }

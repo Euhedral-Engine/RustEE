@@ -11,8 +11,8 @@ use super::backings::{MemberId, MemberKey};
 use super::root_records::CohortAction;
 use super::slot_actor_custody::HeldActors;
 use super::slot_actors::{
-    EnrolledActors, HeadActorState, HeadActors, RosterInvariant, RosterState, actors_accounted,
-    registered_roster,
+    DirectRight, EnrolledActors, HeadActorState, HeadActors, RosterInvariant, RosterState,
+    actors_accounted, registered_roster,
 };
 use super::tagged_actors::{SlotActors, reserved};
 use super::{ActorPhase, RawActorRight, SlotActor};
@@ -64,6 +64,7 @@ impl CohortActorEdit<'_> {
 
 pub(in crate::pool::banked_lifo) tracked struct CohortActorEffect {
     pub tracked member: Option<SlotActors>,
+    pub tracked direct: Option<DirectRight>,
     pub tracked drain: Option<HeadActors>,
     pub tracked actor: Option<SlotActor>,
     pub tracked idle: Option<RawActorRight>,
@@ -73,10 +74,10 @@ pub(in crate::pool::banked_lifo) tracked struct CohortActorEffect {
 
 impl CohortActorEffect {
     pub(in crate::pool::banked_lifo) proof fn unchanged(tracked edit: CohortActorEdit<'_>) -> (tracked effect: Self)
-        ensures effect.member.is_none() && effect.drain.is_none() && effect.actor == edit.actor && effect.idle == edit.idle
+        ensures effect.direct.is_none() && effect.member.is_none() && effect.drain.is_none() && effect.actor == edit.actor && effect.idle == edit.idle
             && effect.enrolled.is_none(),
     {
-        Self { member: None, drain: None, actor: edit.actor, idle: edit.idle, enrolled: None }
+        Self { member: None, direct: None, drain: None, actor: edit.actor, idle: edit.idle, enrolled: None }
     }
 
     pub(in crate::pool::banked_lifo) closed spec fn for_transition(
@@ -96,6 +97,7 @@ impl CohortActorEffect {
         self, action: CohortAction, catalog: InstanceId, capacity: u32, root: RootEffect, available: nat,
     ) -> bool {
         &&& self.actor.is_none() && self.idle.is_none()
+        &&& self.direct.is_some() == self.member.is_some()
         &&& self.member.is_some() == (action == CohortAction::Admit)
         &&& self.drain.is_some() == (action == CohortAction::Drain)
         &&& (self.member.is_none() && self.drain.is_none()) ==> {
@@ -103,6 +105,7 @@ impl CohortActorEffect {
         }
         &&& self.member.is_some() ==> {
             let (actor, idle) = self.member.unwrap();
+            &&& self.direct.unwrap().instance_id() == catalog && self.direct.unwrap().element() == actor.key()
             &&& actor.key() < capacity
             &&& actor.instance_id() == catalog && actor.value() == ActorPhase::for_member(root.pop.unwrap().1.key())
             &&& idle.instance_id() == catalog && idle.key() == actor.key() && idle.value().is_none()
@@ -226,21 +229,21 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
         CohortAction::Push => {
             let tracked (actor, idle) = incoming.tracked_unwrap();
             let tracked right = catalog.park_actor(ordinal, selector, published_slot, actor, idle, &mut parked, ticket, &mut ledger.1);
-            ((catalog, parked, right), CohortActorEffect { member: None, drain: None, actor: None, idle: None,
+            ((catalog, parked, right), CohortActorEffect { member: None, direct: None, drain: None, actor: None, idle: None,
                 enrolled: Some((enrolled.value(), enrolled.value())) })
         },
         CohortAction::Admit => {
             let member = root.pop.unwrap().1.key();
             let ghost before = enrolled.value();
-            let tracked (actor, idle, right) = catalog.grant_actor(ordinal, selector, member, &mut parked, ticket, &mut ledger.1, enrolled);
-            ((catalog, parked, right), CohortActorEffect { member: Some((actor, idle)), drain: None, actor: None, idle: None,
+            let tracked (actor, idle, right, direct) = catalog.grant_actor(ordinal, selector, member, &mut parked, ticket, &mut ledger.1, enrolled);
+            ((catalog, parked, right), CohortActorEffect { member: Some((actor, idle)), direct: Some(direct), drain: None, actor: None, idle: None,
                 enrolled: Some((before, enrolled.value())) })
         },
         CohortAction::Drain => {
             let member = root.drain.unwrap().1.key();
             let ghost before = enrolled.value();
             let tracked (batch, right) = catalog.grant_drain(ordinal, selector, member, parked, ticket, &mut ledger.1, enrolled);
-            ((catalog, Map::tracked_empty(), right), CohortActorEffect { member: None, drain: Some(batch), actor: None, idle: None,
+            ((catalog, Map::tracked_empty(), right), CohortActorEffect { member: None, direct: None, drain: Some(batch), actor: None, idle: None,
                 enrolled: Some((before, enrolled.value())) })
         },
         _ => proof_from_false(),
