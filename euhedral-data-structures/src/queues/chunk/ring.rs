@@ -31,8 +31,8 @@ use crate::queues::verus::chunk_history::{CountSamples, CursorObservation};
 use crate::queues::verus::chunk_reuse::{counter, wrapping_distance, wrapping_successor};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::{
-    CellParts, IdleRights, PayloadPredicate, PhysicalCell, RingInvariant, RingKey, SampleFrom,
-    SideRight, Window, initial_cells, open_empty_ring,
+    CellParts, IdleRights, PayloadPredicate, PayloadView, PhysicalCell, RingInvariant, RingKey,
+    SampleFrom, SideRight, Window, initial_cells, open_empty_ring,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
@@ -88,7 +88,8 @@ spec fn initialized_cells<T>(cells: Seq<Cell<T>>, parts: Map<usize, CellParts<T>
 #[verus_verify]
 impl<T> Ring<T> {
     #[verus_spec(result =>
-        with Ghost(max): Ghost<usize>, Ghost(accepts): Ghost<PayloadPredicate<T>>, Ghost(namespace): Ghost<int>
+        with Ghost(max): Ghost<usize>, Ghost(accepts): Ghost<PayloadPredicate<T>>,
+            Ghost(required_view): Ghost<PayloadView<T>>, Ghost(namespace): Ghost<int>
             -> ready: Tracked<(RingInvariant<T>, SideRight, SideRight, ViewSeen)>
         requires
             if max == 0 { length == 0 } else {
@@ -102,9 +103,13 @@ impl<T> Ring<T> {
             ready@.0.constant().mask == length.saturating_sub(1),
             ready@.0.namespace() == namespace,
             ready@.0.constant().accepts == accepts,
+            ready@.0.constant().required_view == required_view,
             ready@.0.constant().head_owner == ready@.1.id(),
             ready@.0.constant().tail_owner == ready@.2.id(),
+            ready@.1.id() != ready@.2.id(),
+            ready@.1@.allocating, !ready@.2@.allocating,
             ready@.1@.position == 0, ready@.2@.position == 0,
+            ready@.1@.peer_position == 0,
             ready@.2@.peer_position == 0,
             !ready@.1@.pending, !ready@.2@.pending,
             ready@.1@.view == ready@.3@, ready@.2@.view == ready@.3@,
@@ -149,7 +154,7 @@ impl<T> Ring<T> {
             let key = RingKey {
                 head: head.loc(), tail: tail.loc(), head_owner: arbitrary(), tail_owner: arbitrary(),
                 cells: Seq::new(length as nat, |i: int| boxed@[i].loc()),
-                max, mask: length.saturating_sub(1), shift, accepts,
+                max, mask: length.saturating_sub(1), shift, accepts, required_view,
             };
             assert(key.cells.len() == length);
             if max == 0 {
@@ -337,6 +342,7 @@ impl<T> Ring<T> {
         requires
             self.matches(invariant.constant(), max, mask),
             (invariant.constant().accepts)(*chunk),
+            (invariant.constant().covers_payload(*chunk, old(view)@)),
             old(owner).id() == invariant.constant().tail_owner,
             !old(owner)@.pending,
             old(view)@.contains(old(owner)@.view),
@@ -358,6 +364,7 @@ impl<T> Ring<T> {
         opens_invariants any
     )]
     pub(super) fn push(&self, max: usize, mask: usize, chunk: Box<T>) {
+        proof_decl! { let ghost initial = view@; }
         if max == 0 {
             verus_exec_expr! { proof { ThreadView::contains_refl(view@); } }
             return {
@@ -389,6 +396,7 @@ impl<T> Ring<T> {
             assert(self.cells@[index as int].loc() == invariant.constant().cells[index as int]);
         } }
         let cell = &self.cells[index];
+        proof_decl! { invariant.constant().keep_payload_view(*chunk, initial, view@); }
         let (raw, _lease, _ready) = box_lease::into_raw(chunk);
         proof_decl! { let ghost staged; let ghost ticket = owner@.position; }
         {
@@ -419,7 +427,10 @@ impl<T> Ring<T> {
             final(owner)@.position == old(owner)@.position + if result.is_some() { 1int } else { 0int },
             result.is_some() <==> max > 0 && old(owner)@.position < final(owner)@.peer_position,
             transfer@.is_some() == result.is_some(),
-            result.is_some() ==> (invariant.constant().accepts)(*result.unwrap()),
+            result matches Some(chunk) ==> {
+                &&& (invariant.constant().accepts)(*chunk)
+                &&& invariant.constant().covers_payload(*chunk, final(view)@)
+            },
             transfer@ matches Some((ticket, lease)) ==> {
                 &&& ticket == old(owner)@.position
                 &&& lease.loc() == invariant.constant().cells[invariant.constant().index(ticket) as int]
@@ -471,6 +482,7 @@ impl<T> Ring<T> {
             proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(true) }
             head_cursor.publish::<T>(head.wrapping_add(1));
         }
+        proof_decl! { invariant.constant().keep_payload_view(lease.value(), removed.stored_at(), view@); }
         // SAFETY: the read transferred the lease for this exact raw pointer.
         let chunk = unsafe {
             proof_with! { Tracked(lease), Tracked(*view) }

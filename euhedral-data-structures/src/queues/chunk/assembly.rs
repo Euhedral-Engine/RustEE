@@ -16,7 +16,7 @@ use crate::queues::sp_access::verus::{EntryRight, ProducerTickets};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_reuse::capacity_fits;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::chunk_window::{PayloadPredicate, RingInvariant, SideRight};
+use crate::queues::verus::chunk_window::{PayloadPredicate, PayloadView, RingInvariant, SideRight};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -220,16 +220,21 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
 #[verus_verify]
 impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     #[verus_spec(pool =>
-        with Ghost(accepts): Ghost<PayloadPredicate<Chunk<T, S>>>, Ghost(namespace): Ghost<int>
+        with Ghost(accepts): Ghost<PayloadPredicate<Chunk<T, S>>>,
+            Ghost(required_view): Ghost<PayloadView<Chunk<T, S>>>, Ghost(namespace): Ghost<int>
             -> initialized: Tracked<(RingInvariant<Chunk<T, S>>, SideRight, SideRight, ViewSeen)>
         requires capacity_fits(max),
         ensures
             pool.max_spec() == max,
             pool.ring_matches(initialized@.0),
             initialized@.0.constant().accepts == accepts,
+            initialized@.0.constant().required_view == required_view,
             initialized@.0.namespace() == namespace,
             initialized@.0.constant().head_owner == initialized@.1.id(),
             initialized@.0.constant().tail_owner == initialized@.2.id(),
+            initialized@.1.id() != initialized@.2.id(),
+            initialized@.1@.allocating, !initialized@.2@.allocating,
+            initialized@.1@.peer_position == 0,
             initialized@.1@.position == 0,
             initialized@.2@.position == 0,
             initialized@.2@.peer_position == 0,
@@ -244,7 +249,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
         let ring_len = ring_length(max).expect("max pooled chunks exceeds power-of-two capacity");
         proof_decl! { let tracked initialized; }
         let ring = {
-            proof_with! { Ghost(max), Ghost(accepts), Ghost(namespace) => Tracked(initialized) }
+            proof_with! { Ghost(max), Ghost(accepts), Ghost(required_view), Ghost(namespace) => Tracked(initialized) }
             Ring::new(ring_len)
         };
         proof_with! { |= Tracked(initialized) }

@@ -221,12 +221,17 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
         let tracked slots;
         let tracked first_owner;
         let tracked initial_entry;
+        let tracked recycler;
     }
     let core = {
-        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner), Tracked(initial_entry)) }
+        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner), Tracked(initial_entry), Tracked(recycler)) }
         Core::<u64>::new(4, 0, true, false)
     };
     proof_decl! {
+        assert(core.starts_recycler(0, recycler));
+        assert(recycler.0.constant().head_owner == recycler.1.id());
+        assert(recycler.0.constant().tail_owner == recycler.2.id());
+        assert(recycler.1.id() != recycler.2.id());
         let tracked (tickets, head, entry, words_seen) = core.into_growing_start_words(words);
         let tracked mut seen = words_seen;
         let ghost before = seen@;
@@ -260,6 +265,32 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
             tickets.epoch_word().hist().value(sampled.1.timestamp),
             sampled.1.timestamp, sampled.1.message_view));
         assert(tickets.visible(seen@));
+    }
+}
+
+#[verus_verify]
+fn a_nonzero_recycler_has_the_original_policy_and_both_directions() {
+    use super::chunk::Chunk;
+    use super::core::Core;
+    use super::verus::chunk_reuse::capacity_limit;
+
+    proof_decl! {
+        capacity_limit();
+        let tracked recycler;
+    }
+    let core = {
+        proof_with! { => (_, _, _, _, _, _, _, _, _, Tracked(recycler)) }
+        Core::<u64>::new(4, 1, true, false)
+    };
+    proof! {
+        assert(core.starts_recycler(1, recycler));
+        let tracked (ring, take, give, _) = recycler;
+        let ghost key = ring.constant();
+        assert(key.accepts == (|_: Chunk<u64>| true));
+        assert(key.required_view == (|_: Chunk<u64>| None));
+        assert(ring.namespace() == 1);
+        assert(take@.allocating && !give@.allocating);
+        assert(take.id() == key.head_owner && give.id() == key.tail_owner);
     }
 }
 
