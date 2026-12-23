@@ -25,6 +25,7 @@ use crate::pool::banked_lifo::trusted::slot_actor_roster::{
 use crate::pool::banked_lifo::trusted::slot_actors::{RawLane, members_of};
 use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey, lemma_len_subset};
 
+pub(in crate::pool::banked_lifo) use super::member_census::MemberCensus;
 pub(in crate::pool::banked_lifo) use super::outstanding::{
     OutstandingLane, OutstandingPosition, OutstandingSponsor,
 };
@@ -56,6 +57,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCensus {
     tracked predecessors: PredecessorCensus,
     ghost outstanding: Option<OutstandingPosition>,
     ghost member: Option<MemberPosition>,
+    ghost memberships: MemberCensus,
 }
 
 impl CensusSource<'_> {
@@ -157,8 +159,9 @@ impl CensusSource<'_> {
                     self.survivor.tracked_borrow().project(predecessors, self.records.start_id(),
                         self.backing.constant().1, &held.0, &current.1, &backing.1.1.1)
                 } else { None };
+                let memberships = MemberCensus::read(proposals.borrow_records(), &held.0, &backing, &current.1);
                 let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1);
-                sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors, outstanding, member };
+                sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors, outstanding, member, memberships };
             });
             assert(sampled.parked() == current.1.value());
             assert(sampled.available == held.1.dom());
@@ -184,6 +187,8 @@ impl CohortCensus {
     pub(in crate::pool::banked_lifo) closed spec fn epochs(self) -> bitmap_inventory::samples { self.epochs }
 
     pub(in crate::pool::banked_lifo) closed spec fn parked(self) -> Map<nat, nat> { self.actors.parked() }
+
+    pub(in crate::pool::banked_lifo) closed spec fn memberships(self) -> MemberCensus { self.memberships }
 
     pub(in crate::pool::banked_lifo) closed spec fn available(self) -> Set<nat> { self.available }
 
@@ -343,6 +348,7 @@ impl CohortCensus {
         &&& self.predecessors().payers_at(head.0, capacity, self.parked())
         &&& self.outstanding_at(source.sponsor, capacity)
         &&& self.member_remainder_at(source.survivor, capacity)
+        &&& self.memberships().projects(self.records(), capacity, self.parked())
         &&& source.history.is_some() ==> source.history.unwrap().seen(
             self.predecessors().ledger(), Revision::of(self.records()))
         &&& self.records().instance_id() == source.records.inventory_id()

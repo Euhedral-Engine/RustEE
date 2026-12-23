@@ -4,7 +4,7 @@
 #[cfg(verus_keep_ghost)]
 use super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::backings::{MemberId, MemberKey, MemberMode};
+use super::super::trusted::backings::{BackingPred, MemberId, MemberKey, MemberMode};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_refs::EpochLifetime;
 #[cfg(verus_keep_ghost)]
@@ -22,6 +22,8 @@ use super::proof::{DetachedCheckout, DetachedPop};
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 verus! {
@@ -40,7 +42,7 @@ impl BankedLifo {
             -> result: Tracked<DetachedCheckout>
         requires
             head.uses(self, link_ns), self.epoch_storage_started(*ready),
-            self.slot_actor_capacity() == self.capacity(),
+            self.slot_actor_capacity() == self.capacity(), self.backing_catalog() == self.slot_actor_id(),
             lifetime.seen(old(vs)@), self.epoch_at(id, lifetime.identity()),
             {
                 let epoch = self.detached_epoch(head, id);
@@ -113,8 +115,20 @@ impl BankedLifo {
             let tracked catalog = self.slot_actor_catalog();
             catalog.expose(&actor);
             assert(slot < catalog.capacity());
-            let tracked returning =
-                catalog.checkout(actor.key(), pop.0.instance(), MemberId::Pop(pop.0.id()), slot, actor);
+            let tracked backing = self.allocator_backing();
+            let tracked credit = super::super::trusted::create_open_invariant_credit();
+            let tracked returning;
+        }
+        proof! {
+            open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                BackingPred::opened(backing.constant(), &registered);
+                BackingPred::project_rejected_census(registered);
+                returning = catalog.checkout(actor.key(), pop.0.instance(), MemberId::Pop(pop.0.id()), slot, actor,
+                    &mut registered.1.1.0.1);
+                BackingPred::seal_rejected_census(registered);
+            });
+        }
+        proof_decl! {
             let tracked owner = removed.owner;
             if id != FIRST_EPOCH {
                 let tracked prior = retained.replace_permit(removed.backing.1, checkout);

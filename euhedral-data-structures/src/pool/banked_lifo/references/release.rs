@@ -274,7 +274,7 @@ impl ReferenceCount {
                                 let tracked row = rejected.tracked_unwrap();
                                 let tracked update = self.model.borrow().register_coverage_update(&mut state);
                                 let tracked final_right = charged.tracked_take();
-                                registered.1.1.0.observed_raw_lane(final_right.key(), Some(lane), &final_right, &registered.1.1.1);
+                                registered.1.1.0.0.observed_raw_lane(final_right.key(), Some(lane), &final_right, &registered.1.1.1);
                                 Some(registered.0.apply_coverage(&mut registered.1.0, row, update, Some(final_right)))
                             } else { None };
                             rejected = None;
@@ -322,7 +322,7 @@ impl ReferenceCount {
                         if rejected.is_some() {
                             let actors = state.value().raw_units.dom();
                             self.model.borrow().observe_rejected_raw(&state);
-                            project_live_raw_lanes(&registered.1.1.0, &registered.1.1.1, self.model.borrow(), &state, actors);
+                            project_live_raw_lanes(&registered.1.1.0.0, &registered.1.1.1, self.model.borrow(), &state, actors);
                         }
                         let cleared = if returned.is_some() { actor } else { None };
                         let next_census = BackingPred::rejected_census(registered);

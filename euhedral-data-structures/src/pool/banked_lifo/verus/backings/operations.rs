@@ -22,7 +22,8 @@ verus! {
 
 impl BackingPred {
     pub open spec fn catalog_matches(state: BackingState) -> bool {
-        state.1.1.0.id() == state.0.catalog() && state.1.1.1.instance_id() == state.0.catalog()
+        state.1.1.0.0.id() == state.0.catalog() && state.1.1.1.instance_id() == state.0.catalog()
+            && state.1.1.0.1.instance_id() == state.0.catalog()
     }
 
     pub open spec fn rejected_census(state: BackingState) ->

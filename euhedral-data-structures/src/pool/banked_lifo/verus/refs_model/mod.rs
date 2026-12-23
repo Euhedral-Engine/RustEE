@@ -1001,9 +1001,9 @@ impl ZeroReferenceCount {
                 &mut backing.1.0, row, inventory_return);
             let lane = row.value().lane();
             let actor = pin.key();
-            backing.1.1.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1);
+            backing.1.1.0.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1);
             assert(census.1.get(actor) == Some(lane));
-            let tracked idle = backing.1.1.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1);
+            let tracked idle = backing.1.1.0.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1);
             let next = BackingPred::rejected_census(*backing);
             assert(next.0.remove(row.key()) =~= census.0.remove(row.key()));
             assert(next.1.remove(idle.key()) =~= census.1.remove(idle.key()));

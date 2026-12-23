@@ -6,7 +6,9 @@ use crate::pool::banked_lifo::free_ids::CandidateLoan;
 use crate::pool::banked_lifo::references::ReferenceCount;
 use crate::pool::banked_lifo::tagged::TaggedHead;
 use crate::pool::banked_lifo::trusted::active_chain::RootEffect;
-use crate::pool::banked_lifo::trusted::backings::{BackingKey, BackingPred, BackingState};
+use crate::pool::banked_lifo::trusted::backings::{
+    BackingKey, BackingPred, BackingState, MemberId,
+};
 use crate::pool::banked_lifo::trusted::cohort_actors::{
     CohortActorEdit, CohortActorEffect, move_cohort_actors,
 };
@@ -56,6 +58,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
 ) -> (tracked moved: (HeldActors, CohortActorEffect, Option<SlotActor>))
     requires
         edit.actor.is_none(), BackingPred::inv(backing_key, *old(backing)),
+        loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
         action.allows(cohort_encoding(key.2), previous, next),
         edit.with_actor(if action == CohortAction::Push { Some(loan.unwrap().1.actor()) } else { None })
             .accepts(action, key.16.0, key.2, slot, raw, head.namespace(), backing_ns),
@@ -67,28 +70,33 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
             &&& registered_roster(held.0, key.16.1, key.4, held.1, held.2)
             &&& held.1.dom().len() == previous.0
         },
-        action == CohortAction::Admit ==> effect.pop.is_some(),
-        action == CohortAction::Drain ==> effect.drain.is_some(),
+        matches!(action, CohortAction::Admit | CohortAction::Drain) ==> backing_key.2 == key.16.0,
+        action == CohortAction::Admit ==> effect.pop.is_some()
+            && effect.pop.unwrap().1.key().pending == effect.pop.unwrap().0.instance()
+            && effect.pop.unwrap().1.key().member == MemberId::Pop(effect.pop.unwrap().0.id()),
+        action == CohortAction::Drain ==> effect.drain.is_some()
+            && effect.drain.unwrap().1.key().pending == effect.drain.unwrap().0.instance()
+            && effect.drain.unwrap().1.key().member == MemberId::Drain,
         ready_actor.is_some() == raw.is_some(),
         ready_actor.is_some() ==> {
             let right = ready_actor.unwrap();
             &&& right.instance_id() == key.16.0 && right.key() == raw.unwrap() && right.value().is_none()
         },
-        loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
         loan.is_some() ==> {
             let (inventory, candidate, count) = loan.unwrap();
             let record = records.value();
-            let published = record.publication().unwrap();
+            let published = record.publication();
             let committed = cas.event.store_message_view;
             &&& inventory.valid() && candidate.belongs_to(inventory.id(), inventory.proposal_registry())
             &&& count.wf() && count.namespace() != inventory.namespace()
-            &&& count.key() == published.binding.key && count.backing_id() == record.backing
+            &&& published.is_some()
+            &&& count.key() == published.unwrap().binding.key && count.backing_id() == record.backing
             &&& records.instance_id() == roots.id() && record.root.is_some()
-            &&& record.publication().is_some() && record.budget.is_some()
-            &&& record.budget.unwrap().describes(published, record.root.unwrap().1, record.backing, next.0, committed)
+            &&& record.budget.is_some()
+            &&& record.budget.unwrap().describes(published.unwrap(), record.root.unwrap().1, record.backing, next.0, committed)
             &&& BackingPred::well_formed(*old(backing), record.backing) && returned.contains(committed)
             &&& inventory.proposal_registry().unwrap().1 == record.backing
-            &&& published.binding.occupation == candidate.occupation()
+            &&& published.unwrap().binding.occupation == candidate.occupation()
             &&& CandidateLoan::installed_occupation(candidate.occupation(), head, cas, entered, returned)
         },
     ensures
@@ -132,8 +140,10 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     } else {
         actor
     };
+    BackingPred::project_rejected_census(*backing);
     let tracked (actors, moved) = move_cohort_actors(action, key.16, key.4, cohort_encoding(key.2), previous, next,
-        slot, raw, head.namespace(), backing_ns, effect, actors, edit, ready_actor, actor_credit);
+        slot, raw, head.namespace(), backing_ns, effect, actors, edit, ready_actor, actor_credit, &mut backing.1.1.0.1);
+    BackingPred::seal_rejected_census(*backing);
     (actors, moved, installed)
 }
 

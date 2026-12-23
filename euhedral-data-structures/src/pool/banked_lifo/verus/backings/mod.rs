@@ -16,7 +16,9 @@ use super::refs_model::{
     CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage,
 };
 use super::rejected_records::{RejectedKey, RejectedRecord};
-use super::slot_actors::{RawActorRight, RawLaneCensus, SlotActor, SlotActorCatalog};
+use super::slot_actors::{
+    AdmittedActors, RawActorRight, RawLaneCensus, SlotActor, SlotActorCatalog,
+};
 
 euhedral_weak_memory::objective_tokens!(backings {
     Instance,
@@ -263,7 +265,7 @@ pub open spec fn released_for(released: ReleasedBacking, handle: MemberHandle) -
     }
 }
 
-pub type BackingState = (backings::Instance, (backings::state, (SlotActorCatalog, RawLaneCensus)));
+pub type BackingState = (backings::Instance, (backings::state, ((SlotActorCatalog, AdmittedActors), RawLaneCensus)));
 pub type BackingKey = (InstanceId, InstanceId, InstanceId);
 
 pub struct BackingPred;
@@ -281,8 +283,10 @@ impl InvariantPredicate<BackingKey, BackingState> for BackingPred {
 impl BackingPred {
     pub(in crate::pool::banked_lifo) proof fn initialize(
         budget: InstanceId, namespace: int, tracked catalog: SlotActorCatalog, tracked raw: RawLaneCensus,
+        tracked admitted: AdmittedActors,
     ) -> (tracked registry: BackingInvariant)
         requires raw.instance_id() == catalog.id(), raw.value().is_empty(),
+            admitted.instance_id() == catalog.id(), admitted.value().is_empty(),
         ensures registry.constant().0 == budget, registry.constant().2 == catalog.id(), registry.namespace() == namespace,
     {
         let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _, _) =
@@ -290,7 +294,7 @@ impl BackingPred {
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
-        let tracked state = (instance, (ledger, (catalog, raw)));
+        let tracked state = (instance, (ledger, ((catalog, admitted), raw)));
         Self::seal_rejected_census(state);
         ObjectiveInvariant::new((budget, id, catalog.id()), state, namespace)
     }

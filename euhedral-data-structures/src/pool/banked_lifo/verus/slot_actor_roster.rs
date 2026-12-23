@@ -6,10 +6,10 @@ use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-use super::backings::MemberId;
+use super::backings::{MemberId, MemberKey};
 use super::slot_actors::{
-    ActorPhase, HeadActors, HeadRoster, HeadRosterValue, ParkedActors, RawActorRight, SlotActor,
-    SlotActorCatalog, members_of, slot_actors,
+    ActorPhase, AdmittedActors, HeadActors, HeadRoster, HeadRosterValue, ParkedActors,
+    RawActorRight, SlotActor, SlotActorCatalog, members_of, slot_actors,
 };
 use super::{ActorPermitMap, UniqueKeyValueToken};
 
@@ -245,12 +245,14 @@ impl slot_actors::Instance {
     }
 
     pub(in crate::pool::banked_lifo) proof fn grant_actor(
-        tracked &self, head: nat, selector: InstanceId, pending: InstanceId, member: MemberId,
+        tracked &self, head: nat, selector: InstanceId, member: MemberKey,
         tracked parked: &mut HeadActors, tracked ticket: HeadRoster, tracked census: &mut ParkedActors,
+        tracked admitted: &mut AdmittedActors,
     ) -> (tracked result: (SlotActor, RawActorRight, HeadRoster))
         requires
             registered_roster(*self, head, selector, *old(parked), ticket), !old(parked).dom().is_empty(),
-            old(census).instance_id() == self.id(),
+            old(census).instance_id() == self.id(), old(admitted).instance_id() == self.id(),
+            matches!(member.member, MemberId::Pop(_)),
         ensures
             roster_matches(*self, head, *final(parked), *final(census)),
             registered_roster(*self, head, selector, *final(parked), result.2),
@@ -259,7 +261,9 @@ impl slot_actors::Instance {
             *final(parked) == old(parked).remove(result.0.key()),
             final(parked).dom().len() + 1 == old(parked).dom().len(),
             result.0.instance_id() == self.id(),
-            result.0.value() == ActorPhase::Admitted(pending, member),
+            result.0.value() == ActorPhase::for_member(member),
+            final(admitted).instance_id() == self.id(),
+            final(admitted).value() == old(admitted).value().insert(result.0.key(), member),
             result.1 == old(parked)[result.0.key()].1,
             result.1.instance_id() == self.id(),
             result.1.key() == result.0.key(), result.1.value().is_none(),
@@ -269,7 +273,7 @@ impl slot_actors::Instance {
         let tracked (actor, idle) = self.take_available(head, parked);
         assert(prior.dom().contains(actor.key()));
         assert(actor.key() < self.capacity());
-        let tracked (Tracked(granted), Tracked(next)) = self.grant_pop(actor.key(), head, selector, members, pending, member, actor, census, ticket);
+        let tracked (Tracked(granted), Tracked(next)) = self.grant_pop(actor.key(), head, selector, members, member, actor, census, admitted, ticket);
         self.project_roster(head, selector, *parked, &next, census);
         (granted, idle, next)
     }
@@ -302,12 +306,16 @@ impl slot_actors::Instance {
     }
 
     pub(in crate::pool::banked_lifo) proof fn grant_drain(
-        tracked &self, head: nat, selector: InstanceId, pending: InstanceId, tracked parked: HeadActors, tracked ticket: HeadRoster, tracked census: &mut ParkedActors,
+        tracked &self, head: nat, selector: InstanceId, member: MemberKey, tracked parked: HeadActors,
+        tracked ticket: HeadRoster, tracked census: &mut ParkedActors, tracked admitted: &mut AdmittedActors,
     ) -> (tracked drained: (HeadActors, HeadRoster))
         requires
             registered_roster(*self, head, selector, parked, ticket), old(census).instance_id() == self.id(),
+            old(admitted).instance_id() == self.id(), member.member == MemberId::Drain,
         ensures
-            actors_held_in(*self, ActorPhase::Admitted(pending, MemberId::Drain), drained.0),
+            actors_held_in(*self, ActorPhase::for_member(member), drained.0),
+            final(admitted).instance_id() == self.id(),
+            final(admitted).value() == old(admitted).value().union_prefer_right(Map::new(parked.dom(), |_id: nat| member)),
             drained.0.dom() == parked.dom(),
             drained.1.instance_id() == self.id() && drained.1.key() == head,
             drained.1.value() == HeadRosterValue::bound(selector, Set::empty()),
@@ -315,7 +323,17 @@ impl slot_actors::Instance {
             final(census).value() == old(census).value().remove_keys(parked.dom()),
             forall|id: nat| #[trigger] parked.dom().contains(id) ==> drained.0[id].1 == parked[id].1,
     {
-        self.withdraw_batch(head, selector, ActorPhase::Admitted(pending, MemberId::Drain), parked, ticket, census)
+        let ids = parked.dom();
+        let tracked (actors, rights) = split_roster(parked);
+        assert forall|id: nat| #[trigger] actors.dom().contains(id) implies {
+            &&& actors[id].key() == id && actors[id].instance_id() == self.id()
+            &&& actors[id].value() == ActorPhase::Available(head)
+        } by { assert(parked.dom().contains(id)); }
+        let tracked actors = ActorPermitMap::from_map(self.id(), actors);
+        assert(actors.map() =~= Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+        let tracked (Tracked(granted), Tracked(next)) = self.grant_drain_batch(head, selector, ids, member, actors, census, admitted, ticket);
+        let tracked drained = combine_roster(granted.into_map(), rights);
+        (drained, next)
     }
 
     pub(in crate::pool::banked_lifo) proof fn withdraw_batch(
@@ -324,7 +342,6 @@ impl slot_actors::Instance {
         requires
             registered_roster(*self, head, selector, parked, ticket), old(census).instance_id() == self.id(),
             match phase {
-                ActorPhase::Admitted(_, MemberId::Drain) => true,
                 ActorPhase::Detached(ordinal, history, _) => ordinal == head && history == selector,
                 _ => false,
             },
