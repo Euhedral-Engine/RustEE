@@ -38,6 +38,10 @@ bodies and their partial-correctness contracts. The
 [banked stack proof](../../euhedral-data-structures/proofs/pool/banked-lifo.md)
 records the remaining progress obligations.
 
+The raw pin attempt `Pin::try_pin_record` in `pool/banked_lifo/pin.rs` also
+carries the decreases exception. Verus checks its executable body and
+partial-correctness contract; its retry loop has no checked progress argument.
+
 The metadata bitmap uses a checked `FreeIds::claim_word` retry loop. Its
 source exception covers the decreases clause and the proof-only loop
 attribute. The fixed-length initialization and prefix loops use checked

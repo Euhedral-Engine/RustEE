@@ -58,7 +58,7 @@ This identifies the correct epoch during final cleanup without using a
 head observation. The final record decrement returns the lease and
 writer with the zero receipt. Recycling uses directory agreement to
 identify the original bitmap word and bit. Slot and epoch reads can
-use a raw reference or the reference held by an admitted member. Both
+use a raw reference or the reference held by an enrolled member. Both
 identify the exact published incarnation and its acquired view. The
 epoch read carries the actual record counter for subsequent validation
 and can also use the retired record's zero receipt and exclusive lease.
@@ -66,11 +66,10 @@ The inline cohort retains its original selector tip and publication
 stamp after later root changes, so its slot read uses the immutable
 frozen selector.
 
-An isolated pin-revalidation fixture proves that a mismatch observes a
-root message after the first sample's own store. Release verification
-covers the underlying sample, pin, and cleanup operations. The other
-failure path reports the physical zero counter RMW. Its connection to
-root interference still needs a proof across the count and root invariants.
+Release verification covers the underlying sample, pin, and cleanup
+operations. The failure path reports the physical zero counter RMW. Its
+connection to root interference still needs a proof across the count and
+root invariants.
 [Root sampling and revalidation](../../src/pool/banked_lifo/tagged/cohort/sample.rs)
 
 When a discarded proposal has a surviving speculative pin, the rejection
@@ -97,8 +96,10 @@ uses it to recover the proposing actor. The actor catalog records one
 raw lane for each occupied raw right. Pin, decrement, escrow, and final
 bitmap return update that census within their physical transitions.
 
-A cohort sample binds the rejected rows, raw lanes, and parked actors
-to the same root revision as both bitmap inventories. The bitmap
+A cohort sample reads the rejected rows, raw lanes, pending proposals,
+and parked actors in one step with both bitmap inventories. A raw right,
+rejected row, or sponsored proposal supplied to the sample is found as its
+own row there. The sample proves no more about those tables. The bitmap
 snapshot keeps the original physical claim while each occupation is
 live. A sponsored record claim puts the slot actor and its single-use claim
 right into bitmap custody at the successful comparison. The proposal
@@ -109,6 +110,21 @@ return. The proposal sample seals the actual book identity and the captured
 rows together with the exact bitmap revision. The cohort census keeps
 that packet and projects only the live positions from its captured rows. A rejected row contributes a separate raw payer
 while its exact occupation remains live.
+
+A running member, a departing Pop, and a completed Remove or Drain
+keep their record rows until release. Each counted row has an enrolled
+actor. While the sampled bitmap still contains the same occupation,
+its publication and occupation determine that actor's second position.
+No raw lane can occupy that position while the actor is enrolled. A
+later birth at the same index is a different occupation.
+
+A [head sample with a release right](../../tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs)
+identifies the completed row and an actor enrolled under its key. A
+sample without the census or the right does not provide that guarantee.
+The checked first removal uses its settled key to send the enrolled
+actor to its slot. A Drain batch shares a single settled key. The
+enclosing public loops and coverage of every outstanding predecessor
+and surviving reference remain open.
 
 A nonempty Push prepares its candidate from the real record bitmap,
 the borrowed prior record, and the new link write. A live prior pin
@@ -126,7 +142,8 @@ that installs the claim. Push parks its sponsoring actor and Remove
 recovers its sponsoring actor during that comparison. The bitmap's
 Release RMW withdraws the installed claim for that generation. A
 later claim at the same index has a fresh generation. The same-revision
-sample captures the installed roles with the proposal book.
+sample captures the installed roles with the proposal book. No holder
+is yet shown to find its installed role in that capture.
 [Candidate installation](../../src/pool/banked_lifo/tagged/cohort/verus/candidate_install.rs)
 
 The positive-row bound rules out a stable miss when the same snapshot

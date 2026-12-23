@@ -281,6 +281,11 @@ impl ProposalSample {
         }
     }
 
+    /// A held proposal is the sampled pending row of its actor.
+    pub(in crate::pool::banked_lifo) closed spec fn holds(self, proposal: SponsoredProposal) -> bool {
+        self.pending.get(proposal.actor().key()) == Some(proposal.occupation())
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn billable(self, position: (nat, nat)) -> bool {
         &&& position.1 == 0 && self.pending().dom().contains(position.0)
         &&& Revision::of(self.records()).has_occupation(self.pending()[position.0])
@@ -449,10 +454,11 @@ impl ProposalCustody {
 
     pub(in crate::pool::banked_lifo) proof fn sampled_positions(
         tracked state: &ProposalState, tracked backing: &BackingState, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
-        tracked sample: bitmap_inventory::samples,
+        tracked sample: bitmap_inventory::samples, tracked proposal: Option<&SponsoredProposal>,
     ) -> (tracked sampled: ProposalSample)
         requires
             Self::wf(*state), Self::registry(*state).1 == catalog.id(), parked.instance_id() == catalog.id(),
+            proposal.is_some() ==> Self::owns(*state, *proposal.unwrap()),
             backing.0.id() == Self::registry(*state).2 && backing.1.0.instance_id() == backing.0.id(),
             sample.instance_id() == Self::registry(*state).0,
             Self::installed_live(*state, sample.value()),
@@ -463,7 +469,11 @@ impl ProposalCustody {
             sampled.projects(catalog.capacity()),
             sampled.installed() == Self::installed(*state),
             sampled.in_first_positions(backing.1.0.value().first_positions),
+            proposal.is_some() ==> sampled.holds(*proposal.unwrap()),
     {
+        if proposal.is_some() {
+            Self::observe(state, proposal.tracked_unwrap());
+        }
         let active = Self::active(*state);
         Self::sponsor_scope(state, backing, catalog, parked, active.dom());
         let billable = active.dom().filter(|actor: nat| Revision::of(sample).has_occupation(active[actor].0));

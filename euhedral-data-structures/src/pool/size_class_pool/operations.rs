@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU64;
 
 use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
 
-use super::{BankedLifo, EMPTY_INDEX, SizeClassPool, SizeClassPoolCapacityError};
+use super::{BankedLifo, SizeClassPool, SizeClassPoolCapacityError};
 
 const _: () = assert!(size_of::<PAtomicWeakU64>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<PAtomicWeakU64>() == align_of::<AtomicU64>());
@@ -72,9 +72,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     pub fn pop(&self, class: usize) -> Option<u64> {
         let head = self.find_class_head(class)?;
         let idx = self.lifo.pop(head)?;
-        let value = self.slots.read(idx);
-        self.return_next_slot(idx);
-        Some(value)
+        Some(self.finish_pop(idx))
     }
 
     /// Detaches all values currently in `class` and passes each one (LIFO order) to `f`.
@@ -89,13 +87,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             pool: self,
             next: self.lifo.detach(head),
         };
-        while guard.next != EMPTY_INDEX {
-            let idx = guard.next;
-            let value = self.slots.read(idx);
-            guard.next = self.lifo.successor(idx);
-            self.slots.release(idx);
-            f(value);
-        }
+        self.drain_walk(&mut guard.next, &mut f);
     }
 }
 
@@ -106,12 +98,8 @@ struct DrainGuard<'a, const CLASSES: usize> {
 
 impl<const CLASSES: usize> Drop for DrainGuard<'_, CLASSES> {
     fn drop(&mut self) {
-        let mut idx = self.next;
-        while idx != EMPTY_INDEX {
-            let next = self.pool.lifo.successor(idx);
-            self.pool.slots.release(idx);
-            idx = next;
-        }
+        let mut next = self.next;
+        self.pool.unwind_walk(&mut next);
     }
 }
 

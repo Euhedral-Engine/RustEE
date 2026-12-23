@@ -97,7 +97,7 @@ impl BankedLifo {
                         let catalog = self.slot_actor_id();
                         &&& actor.key() < self.capacity()
                         &&& actor.instance_id() == catalog
-                        &&& actor.value() == ActorPhase::Admitted(ticket.instance(), MemberId::Pop(ticket.id()))
+                        &&& actor.value() == ActorPhase::for_member(member.key())
                         &&& idle.instance_id() == catalog && idle.key() == actor.key() && idle.value().is_none()
                     }
                     &&& member.instance_id() == self.backing_id()
@@ -212,7 +212,7 @@ impl BankedLifo {
                     &&& matches_admission(held, previous.value(), finished, prior.0 as u64)
                     &&& receipt@.2.unwrap().dom().len() == prior.0
                     &&& actors_accounted(self.slot_actor_id(), self.capacity(),
-                        ActorPhase::Admitted(epoch.pending, MemberId::Drain), receipt@.2.unwrap())
+                        ActorPhase::for_member(held.key()), receipt@.2.unwrap())
                     &&& previous.value().describes_debt(tagged.cohort_loc())
                     &&& exact_debt(cas.prior_debt, previous.value(), self.debt_id())
                     &&& cas.prior_debt.is_some() ==> debt_on_head(

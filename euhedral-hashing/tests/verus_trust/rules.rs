@@ -3313,6 +3313,7 @@ const TAGGED_RETRIES: &[&str] = &[
 ];
 
 const DETACHED_POP: &str = "euhedral-data-structures/src/pool/banked_lifo/cohort_detached/pop.rs";
+const SIZE_CLASS_SETTLE: &str = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
 const RECORD_PIN: &str = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
 const METADATA_BITMAP: &str = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
 
@@ -3386,7 +3387,7 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
     let suffix = tokens.get(spec_end..).unwrap_or_default();
     let suffix: Vec<_> = suffix
         .iter()
-        .take(7)
+        .take(10)
         .map(|token| token.text.as_str())
         .collect();
     let methods: &[&str] = match path {
@@ -3432,6 +3433,22 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
             if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "length"]) =>
         {
             &["new", "take_below"]
+        }
+        SIZE_CLASS_SETTLE
+            if suffix.starts_with(&[
+                ")",
+                ")",
+                "]",
+                "while",
+                "*",
+                "next",
+                "!",
+                "=",
+                "EMPTY_INDEX",
+                "{",
+            ]) =>
+        {
+            &["drain_walk", "unwind_walk"]
         }
         _ => return false,
     };

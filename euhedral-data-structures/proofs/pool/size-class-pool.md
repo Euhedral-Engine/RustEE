@@ -112,6 +112,89 @@ holds each pair until it is returned, including if the callback unwinds.
 These obligations also apply when the head changes representation while
 an operation is delayed.
 
+## Paired custody
+
+The [custody model](../../src/pool/size_class_pool/proof/verus/custody.rs)
+has two sides. The class stack carries the published value of each index
+as an opaque payload beside its own link owner; the payload holds no link
+owner, because the stack already holds that one. Pushing a payload requires
+that it records the value just written and that the index is not already in
+the chain; it becomes the new top. Popping gives back exactly the top
+payload, seen at the popper's view. Detaching moves the whole chain, in
+order, and leaves the stack empty. After a pop or detach the pool joins each
+payload with the link owner handed out for the same index, which forms a
+pair: the value lease and the link permission of one index, both held at the
+chain's view, with the link's successor naming the next index. The pool
+holds pairs, one for each index of a detached chain, and the stack never
+does. No step splits a pair or yields it twice. The chain-level join (a
+whole payload chain with the stack's whole link chain) is not modeled; the
+pool's proofs start from the joined chain.
+
+The [pop and drain proofs](../../src/pool/size_class_pool/settle.rs) take the
+joined pair and its returning actor, which the pool forms from the class
+stack's payload and link owner. A pop reads the value
+recorded in the pair's lease, then returns the slot with the next preissued
+right. One drain step takes the top pair of the detached chain, reads its
+value, loads its successor through the pair's link permission, and returns
+the slot, in that order. The callback runs after the step, so the cursor
+already names the next pair when the callback runs. Each step returns the
+receipt for the slot it popped, and the remaining chain keeps its other pairs.
+Plain pop and drain call these proofs in place of the same operations in the
+same order.
+
+The [drain walk](../../src/pool/size_class_pool/settle.rs) repeats the drain
+step while the cursor names a pair. Every pair of the detached chain is
+read and returned once, in chain order, and each return leaves its receipt.
+The cursor names the first pair not yet returned at each loop head, and the
+proof asserts that again directly before each callback call. Code placed
+between that assertion and the call is outside what the proof can see, so the
+cursor during the callback rests on those two lines being adjacent. The callback
+is called after the slot return, with the value recorded in the pair, and
+the proof gives a ghost record of the callback's state before each call,
+one entry for each pair in chain order, each with the call's postcondition
+for that pair's value. A call that is skipped leaves its entry unproven.
+Verus does not count calls of a mutable closure, so a second call of the
+callback for the same pair is not excluded by the proof; that rests on the
+single call in the source. The proof assumes the callback may be called
+with every value, which a plain closure meets.
+
+The unwind walk, in the same file, is what the drain guard runs when the
+callback unwinds. It starts at the first pair not yet returned and returns
+each remaining pair once, in chain order: load the successor through the
+pair's link, then return the slot with the next right. It reads no value
+and runs no callback. The guard's `Drop` is one call to it. Two steps of
+this are not proven and rest on plain code: the handoff from an unwinding
+drain walk to the guard (the walk consumes the chain, the actors and the
+rights and states no postcondition for an unwind, so the guard's cursor
+`next` and its continued custody are not tied to the walk), and the start of
+the guard's walk in `Drop`, which reads the guard's cursor as the first pair
+not yet returned.
+
+A refused push holds no slot. The [slot admission](../../src/pool/size_class_pool/value_slots.rs)
+states that an error returns the pushed value itself. A class out of range
+leaves the pusher's view unchanged and hands back its reserved call, and a
+full pool leaves a receipt of the refusal. Neither grants a checkout, and
+the value write and the class stack push both need one, so a refused push
+publishes nothing. The public push calls the class stack, which is not yet
+proven, so that composition is the plain `?` after the admission and is not
+proven as a whole.
+
+The class stack's functions are not yet proven, and a proven function
+cannot call them. The model therefore states what it needs from them:
+
+- Push consumes the payload and the reserved actor of the index, and the
+  stack's published view then contains the pusher's view and the previous
+  chain's view.
+- Pop acquires and detach acquires and releases. The returned view
+  contains the stack's published view, and the payload returned for an index
+  is the payload stored for that index.
+- The stack carries the published value as an opaque per-index payload beside
+  its own link owner; the payload holds no link owner. Detach returns the
+  payloads in chain order, and each index's actor arrives as returning, ready
+  for the checked slot return.
+- Detach states that the chain is no longer than the pool's capacity, since
+  the drain needs its rights before it knows the chain's length.
+
 ## Drain return rights
 
 The caller uses the startup issuer to preissue a batch of independent

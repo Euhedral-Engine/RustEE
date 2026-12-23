@@ -153,7 +153,7 @@ impl cohort_roots::Instance {
             old(state).value().matches(encoding, registry, previous.1),
             if previous.1 == next.1 { old(state).value().budget_matches_pair(encoding, next, after) }
             else { old(state).value().budget_matches_pair(encoding, previous, before) },
-            BackingPred::well_formed(*old(backing), old(state).value().backing),
+            BackingPred::mid_formed(*old(backing), old(state).value().backing),
             old(state).value().seen(before), after.contains(before),
             CohortRecords::proposed_root(encoding, previous, next, registry, action, proposal, after, old(state).value().backing),
             proposal.is_some() ==> old(state).value().closure.is_none(),
@@ -161,7 +161,8 @@ impl cohort_roots::Instance {
                 old(state).value().adoptions.dom().contains(old(state).value().closure.unwrap().epoch),
         ensures
             final(state).instance_id() == self.id(), final(state).value().backing == old(state).value().backing,
-            BackingPred::well_formed(*final(backing), final(state).value().backing), final(backing).0 == old(backing).0,
+            BackingPred::mid_formed(*final(backing), final(state).value().backing), final(backing).0 == old(backing).0,
+            final(backing).1.0.value().entering == old(backing).1.0.value().entering,
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
             final(state).value().inline_tip == old(state).value().inline_tip,

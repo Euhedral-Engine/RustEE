@@ -58,6 +58,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberKey ob
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberMode objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs MemberSupport objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RecordSupport objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs CompletedBacking objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RootKey objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochIdentity objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective
@@ -80,8 +81,15 @@ euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/segments.rs Epoch
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs SuffixWalk objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs SuffixWitness objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs BankSwitch objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Closure objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Departure objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateRefusal objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateState objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs HeadLoss objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopened objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopening objective
+euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs SwitchAttempt objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory/mod.rs Inventory objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory/mod.rs InventoryChange objective
 euhedral-data-structures/src/pool/banked_lifo/free_ids/verus/inventory/mod.rs InventorySample objective
@@ -121,6 +129,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs PinLoad obje
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs PinUpdate objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs RawRecordPin objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs RefRegion objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model/mod.rs CleanBirth objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model/mod.rs RawRetainer objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model/publication.rs RecordDecrement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model/publication.rs RecordLease objective
@@ -179,6 +188,9 @@ euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/o
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/outstanding.rs OutstandingSponsor objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/census.rs CensusSource objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/census.rs CohortCensus objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/member_census.rs CountedMember objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/member_census.rs MemberCensus objective
+euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/member_census.rs HeldMember objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/predecessors.rs PredecessorCensus objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/sample/proof/verus/raw_lanes.rs RawLaneSnapshot objective
 euhedral-data-structures/src/pool/banked_lifo/tagged/cohort/verus/mod.rs CensusAnchor objective

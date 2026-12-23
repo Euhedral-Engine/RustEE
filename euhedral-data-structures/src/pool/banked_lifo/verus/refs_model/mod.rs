@@ -35,7 +35,8 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     debt_drafts,
     escrow_rights,
     rejections,
-    coverage_updates
+    coverage_updates,
+    retired
 });
 
 mod publication;
@@ -287,6 +288,18 @@ tokenized_state_machine! {
             pub consumed: Map<nat, debt_calls::issued>,
             #[sharding(persistent_map)]
             pub exchanges: Map<nat, DebtResult>,
+            #[sharding(persistent_set)]
+            pub retired: Set<(nat, bool)>,
+        }
+
+        #[invariant]
+        pub fn retired_before_current(&self) -> bool {
+            forall|birth: nat, rejected: bool| #[trigger] self.retired.contains((birth, rejected)) ==> birth < self.state.region.first
+        }
+
+        #[invariant]
+        pub fn clean_birth_unrejected(&self) -> bool {
+            forall|birth: nat| #[trigger] self.retired.contains((birth, false)) ==> !self.rejections.dom().contains(birth)
         }
 
         #[invariant]
@@ -451,6 +464,7 @@ tokenized_state_machine! {
                 init debt_drafts = Map::empty();
                 init consumed = Map::empty();
                 init exchanges = Map::empty();
+                init retired = Set::empty();
             }
         }
 
@@ -650,6 +664,7 @@ tokenized_state_machine! {
                     Some((pre.state.region.first, pre.state.publication.unwrap().binding, actor.unwrap()))
                 } else { None };
                 add zero += Some((region.first, message, zero_rejection));
+                add retired (union)= set { (pre.state.region.first, pre.state.rejected) };
                 withdraw stored_lease -= Some(pre.state.lease.unwrap());
                 update state = RefState {
                     region, count: 0, start_view: message, lease: None, publication: None,
@@ -657,6 +672,14 @@ tokenized_state_machine! {
                     birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
                     zero_rejection, coverage_updated: None,
                 };
+            }
+        }
+
+        property! {
+            clean_birth_has_no_rejection(birth: nat, coverage: RejectedCoverage) {
+                have retired >= set { (birth, false) };
+                have rejections >= [birth => coverage];
+                assert(false);
             }
         }
 
@@ -878,6 +901,12 @@ tokenized_state_machine! {
                 assert(unit == raw_unit(held, actor.unwrap()));
             }
             assert(post.raw_rights =~= Map::empty());
+            assert(post.retired =~= pre.retired.insert((pre.state.region.first, pre.state.rejected)));
+            assert(post.rejections =~= pre.rejections);
+            if !pre.state.rejected {
+                assert(pre.state.count > 0);
+                assert(!pre.rejections.dom().contains(pre.state.region.first));
+            }
         }
     }
 }
@@ -1001,9 +1030,9 @@ impl ZeroReferenceCount {
                 &mut backing.1.0, row, inventory_return);
             let lane = row.value().lane();
             let actor = pin.key();
-            backing.1.1.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1);
+            backing.1.1.0.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1);
             assert(census.1.get(actor) == Some(lane));
-            let tracked idle = backing.1.1.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1);
+            let tracked idle = backing.1.1.0.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1);
             let next = BackingPred::rejected_census(*backing);
             assert(next.0.remove(row.key()) =~= census.0.remove(row.key()));
             assert(next.1.remove(idle.key()) =~= census.1.remove(idle.key()));
@@ -1039,6 +1068,32 @@ pub(in crate::pool::banked_lifo) type DebtDraft = ref_model::debt_drafts;
 pub(in crate::pool::banked_lifo) type EscrowRight = ref_model::escrow_rights;
 pub type RejectedBirth = ref_model::rejections;
 pub type CoverageUpdate = ref_model::coverage_updates;
+pub(in crate::pool::banked_lifo) type RetiredBirth = ref_model::retired;
+
+/// A birth whose last reference was released while it was not rejected, with its model.
+pub(in crate::pool::banked_lifo) tracked struct CleanBirth {
+    pub(in crate::pool::banked_lifo) tracked model: ref_model::Instance,
+    pub(in crate::pool::banked_lifo) tracked token: RetiredBirth,
+}
+
+impl CleanBirth {
+    pub(in crate::pool::banked_lifo) open spec fn birth(self) -> nat {
+        self.token.element().0
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn well_formed(self) -> bool {
+        &&& self.token.instance_id() == self.model.id()
+        &&& self.token.element().1 == false
+    }
+
+    /// No rejection of this birth can be held, in a ledger row or elsewhere.
+    pub(in crate::pool::banked_lifo) proof fn excludes_rejection(tracked &self, tracked rejected: &RejectedBirth)
+        requires self.well_formed(), rejected.instance_id() == self.model.id(), rejected.key() == self.birth(),
+        ensures false,
+    {
+        self.model.clean_birth_has_no_rejection(self.birth(), rejected.value(), rejected, &self.token);
+    }
+}
 
 pub ghost struct RejectedCoverage {
     pub catalog: InstanceId,

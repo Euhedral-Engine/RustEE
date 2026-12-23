@@ -68,7 +68,10 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn apply_comparison_chain
         if previous.1 == next.1 {
             final(ledger).value().budget_matches_pair(cohort_encoding(key.2), next, after)
         } else { *final(ledger) == *old(ledger) },
-        BackingPred::well_formed(*final(backing), key.13), old(backing).0 == final(backing).0,
+        BackingPred::mid_formed(*final(backing), key.13), old(backing).0 == final(backing).0,
+        action == CohortAction::Admit ==> final(backing).1.0.value().entering == Some(updated.1.pop.unwrap().1.key()),
+        action == CohortAction::Drain ==> final(backing).1.0.value().entering == Some(updated.1.drain.unwrap().1.key()),
+        action != CohortAction::Admit && action != CohortAction::Drain ==> final(backing).1.0.value().entering.is_none(),
         updated.0.active.is_some() ==> updated.0.active.unwrap().pending.covered(key.13),
         edit.observed.is_some() ==> edit.observed.unwrap().value().tip == chain.tip(),
         action == CohortAction::Push ==> updated.0.tip().1 == Some(edit.owner.unwrap().publication()),
@@ -176,7 +179,10 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn apply_root_chain(
             &&& edit.observed.unwrap().value().publication == ledger.value().publication()
         },
     ensures
-        BackingPred::well_formed(*final(backing), key.13), old(backing).0 == final(backing).0,
+        BackingPred::mid_formed(*final(backing), key.13), old(backing).0 == final(backing).0,
+        action == CohortAction::Admit ==> final(backing).1.0.value().entering == Some(updated.1.pop.unwrap().1.key()),
+        action == CohortAction::Drain ==> final(backing).1.0.value().entering == Some(updated.1.drain.unwrap().1.key()),
+        action != CohortAction::Admit && action != CohortAction::Drain ==> final(backing).1.0.value().entering.is_none(),
         updated.0.active.is_some() ==> updated.0.active.unwrap().pending.covered(key.13),
         edit.observed.is_some() ==> edit.observed.unwrap().value().tip == chain.tip(),
         action == CohortAction::Push ==> updated.0.tip().1 == Some(edit.owner.unwrap().publication()),

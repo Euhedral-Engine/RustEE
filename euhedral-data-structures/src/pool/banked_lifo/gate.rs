@@ -15,7 +15,9 @@ use vstd::tokens::InstanceId;
 use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of};
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::gate_model::{Activation, ReaderLease, Reopened, carries_floor};
+use super::trusted::gate_model::{
+    Activation, Closure, Departure, GateRefusal, ReaderLease, Reopened, Reopening, carries_floor,
+};
 
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -72,6 +74,10 @@ impl BankReader<'_> {
 
     pub closed spec fn namespace(&self) -> int {
         self.gate.namespace()
+    }
+
+    pub(super) closed spec fn loc(&self) -> CellId {
+        self.gate.loc()
     }
 
     pub closed spec fn bank_id(&self) -> u32 {
@@ -162,6 +168,16 @@ impl InvariantPredicate<Key, Contents> for GatePred {
 
 broadcast use group_view_history;
 
+proof fn contiguous_is_max<T>(history: AtomicHistory<T>, first: nat, last: nat)
+    requires contiguous(history, first, last),
+    ensures history.is_max_timestamp(last),
+{
+    assert(history.contains_timestamp(last));
+    assert forall|ts: nat| #[trigger] history.contains_timestamp(ts) implies ts <= last by {
+        assert(first <= ts <= last);
+    }
+}
+
 impl BankGate {
     pub closed spec fn wf(&self) -> bool {
         &&& self.invariant@.constant().0 == self.atomic.loc()
@@ -170,6 +186,10 @@ impl BankGate {
 
     pub closed spec fn namespace(&self) -> int {
         self.invariant@.namespace()
+    }
+
+    pub(super) closed spec fn loc(&self) -> CellId {
+        self.atomic.loc()
     }
 
     pub(super) closed spec fn head_identity(&self) -> HeadIdentity {
@@ -245,10 +265,14 @@ impl BankGate {
 
     #[inline]
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> refusal: Tracked<Option<GateRefusal>>
         requires self.wf(), expected < MAX_READERS,
         ensures
             final(vs)@.contains(old(vs)@),
+            out.is_ok() == refusal@.is_none(),
+            out is Err ==> refusal@.unwrap().word == out->Err_0
+                && out->Err_0 != expected
+                && refusal@.unwrap().during(self.loc(), old(vs)@, final(vs)@),
             out.is_ok() ==> out->Ok_0.wf()
                 && out->Ok_0.bank_id() == self.head_identity().2
                 && out->Ok_0.identity() == self.id()
@@ -260,10 +284,12 @@ impl BankGate {
         no_unwind
     )]
     pub(super) fn try_enter(&self, expected: u64) -> Result<BankReader<'_>, u64> {
-        verus_exec_expr! {{
+        proof_decl! { let tracked mut refusal = None; }
+        let entered = verus_exec_expr! {{
             let result;
             let tracked mut lease = None;
             let next = expected + 1;
+            let ghost invoked = vs@;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
                 let tracked (mut pt, (mut state, retired)) = content;
                 let ghost prior = pt;
@@ -297,6 +323,12 @@ impl BankGate {
                             seal.older_view(floor.unwrap(), vs@);
                         }
                         lease = Some(Admission { lease: token, floor, retired: retired_head });
+                    } else {
+                        ThreadView::contains_refl(invoked);
+                        ThreadView::contains_refl(vs@);
+                        refusal = Some(GateRefusal {
+                            word: result->Err_0, before: prior, event: step, entered: invoked, exited: vs@,
+                        });
                     }
                     content = (pt, (state, retired));
                 }
@@ -305,29 +337,38 @@ impl BankGate {
                 Ok(_) => Ok(BankReader { gate: self, admission: Tracked(lease) }),
                 Err(actual) => Err(actual),
             }
-        }}
+        }};
+        proof_with! { |= Tracked(refusal) }
+        entered
     }
 
     #[inline]
     #[verus_spec(result =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> reopened: Tracked<Option<Reopened>>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> outcome: Tracked<(Option<Reopened>, Option<GateRefusal>)>
         requires self.wf(),
         ensures
             final(vs)@.contains(old(vs)@),
-            result.is_ok() == reopened@.is_some(),
-            reopened@.is_some() ==> reopened@.unwrap().activation.instance_id() == self.id()
-                && !reopened@.unwrap().activation.value().1,
-            reopened@.is_some() && reopened@.unwrap().floor.is_some() ==>
-                final(vs)@.contains(reopened@.unwrap().floor.unwrap()),
-            reopened@.is_some() && reopened@.unwrap().retired.is_some() ==>
-                reopened@.unwrap().retired.unwrap().seen(final(vs)@),
+            result.is_ok() == outcome@.0.is_some(),
+            result.is_ok() == outcome@.1.is_none(),
+            result is Err ==> outcome@.1.unwrap().word == result->Err_0
+                && result->Err_0 != CLOSED
+                && outcome@.1.unwrap().during(self.loc(), old(vs)@, final(vs)@),
+            outcome@.0.is_some() ==> outcome@.0.unwrap().activation.instance_id() == self.id()
+                && !outcome@.0.unwrap().activation.value().1
+                && outcome@.0.unwrap().step.generation == outcome@.0.unwrap().activation.value().0
+                && outcome@.0.unwrap().step.during(self.loc(), old(vs)@, final(vs)@),
+            outcome@.0.is_some() && outcome@.0.unwrap().floor.is_some() ==>
+                final(vs)@.contains(outcome@.0.unwrap().floor.unwrap()),
+            outcome@.0.is_some() && outcome@.0.unwrap().retired.is_some() ==>
+                outcome@.0.unwrap().retired.unwrap().seen(final(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn try_reopen(&self) -> Result<u64, u64> {
-        proof_decl! { let tracked mut reopened = None; }
+        proof_decl! { let tracked mut reopened = None; let tracked mut refusal = None; }
         let result = verus_exec_expr! {{
             let result;
+            let ghost invoked = vs@;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
                 let tracked (mut pt, (mut state, retired)) = content;
                 let ghost prior = pt;
@@ -341,6 +382,10 @@ impl BankGate {
                     if out.is_ok() {
                         advance(prior, pt, first, last, CLOSED, 0u64, step);
                         last_is_unique(pt, first, last + 1);
+                        contiguous_is_max(prior.hist(), first, last);
+                        contiguous_is_max(pt.hist(), first, last + 1);
+                        ThreadView::contains_refl(invoked);
+                        ThreadView::contains_refl(vs@);
                         self.instance.borrow().state_count_in_range(&state);
                         assert(state.value().closed);
                         assert(state.value().count == 0);
@@ -362,21 +407,35 @@ impl BankGate {
                         if let Some(seal) = &retired_head {
                             seal.older_view(floor.unwrap(), vs@);
                         }
-                        reopened = Some(Reopened { activation, floor, retired: retired_head });
+                        let opening = Reopening {
+                            generation: activation.value().0, before: prior, after: pt, event: step,
+                            entered: invoked, exited: vs@,
+                        };
+                        reopened = Some(Reopened { activation, floor, retired: retired_head, step: opening });
+                    } else {
+                        ThreadView::contains_refl(invoked);
+                        ThreadView::contains_refl(vs@);
+                        refusal = Some(GateRefusal {
+                            word: result->Err_0, before: prior, event: step, entered: invoked, exited: vs@,
+                        });
                     }
                     content = (pt, (state, retired));
                 }
             });
             result
         }};
-        proof_with! { |= Tracked(reopened) }
+        proof_with! { |= Tracked((reopened, refusal)) }
         result
     }
 
+    #[allow(
+        clippy::unused_unit,
+        reason = "the receipt is attached to the tail expression"
+    )]
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(activation): Tracked<Activation>,
-            Tracked(seal): Tracked<Option<FrozenObservation>>
+            Tracked(seal): Tracked<Option<FrozenObservation>> -> closure: Tracked<Closure>
         requires
             self.wf(),
             activation.instance_id() == self.id(),
@@ -385,12 +444,17 @@ impl BankGate {
                 && seal.unwrap().mark().retirement.is_some()
                 && seal.unwrap().mark().retirement.unwrap().1 == activation.value().0
                 && seal.unwrap().seen(old(vs)@),
-        ensures final(vs)@.contains(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            closure@.generation == activation.value().0,
+            closure@.during(self.loc(), old(vs)@, final(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn close(&self) {
+        proof_decl! { let tracked closure; }
         verus_exec_expr! {{
+            let ghost invoked = vs@;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
                 let tracked (mut pt, (mut state, retired)) = content;
                 let ghost prior = pt;
@@ -434,23 +498,45 @@ impl BankGate {
                         sealed_point = None;
                         next_retired = retired;
                     }
+                    let generation = activation.value().0;
                     self.instance.borrow().close(activation.value(), vs@, sealed_point, &mut state, activation);
+                    contiguous_is_max(prior.hist(), first, last);
+                    contiguous_is_max(pt.hist(), first, last + 1);
+                    ThreadView::contains_refl(invoked);
+                    ThreadView::contains_refl(vs@);
+                    assert((_prior_word | CLOSED) & CLOSED == CLOSED) by (bit_vector)
+                        requires CLOSED == 0x8000_0000_0000_0000;
+                    closure = Closure {
+                        generation, before: prior, after: pt, event: step, entered: invoked, exited: vs@,
+                    };
                     content = (pt, (state, next_retired));
                 }
             });
-        }}
+        }};
+        proof_with! { |= Tracked(closure) }
+        ()
     }
 
+    #[allow(
+        clippy::unused_unit,
+        reason = "the receipt is attached to the tail expression"
+    )]
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<ReaderLease>
+            -> departed: Tracked<Departure>
         requires self.wf(), lease.instance_id() == self.id(),
-        ensures final(vs)@.contains(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            departed@.admission == lease.element(),
+            departed@.during(self.loc(), old(vs)@, final(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     fn leave(&self) {
+        proof_decl! { let tracked departed; }
         verus_exec_expr! {{
+            let ghost invoked = vs@;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
                 let tracked (mut pt, (mut state, retired)) = content;
                 let ghost prior = pt;
@@ -468,13 +554,23 @@ impl BankGate {
                     advance(prior, pt, first, last, _prior_word, reduced, step);
                     last_is_unique(pt, first, last + 1);
                     assert(_prior_word > 0);
+                    assert(_prior_word != CLOSED);
                     assert(reduced == _prior_word - 1);
                     carries_floor(step, state.value().floor);
+                    contiguous_is_max(prior.hist(), first, last);
+                    contiguous_is_max(pt.hist(), first, last + 1);
+                    ThreadView::contains_refl(invoked);
+                    ThreadView::contains_refl(vs@);
                     self.instance.borrow().leave(admission, &mut state, lease);
+                    departed = Departure {
+                        admission, before: prior, after: pt, event: step, entered: invoked, exited: vs@,
+                    };
                     content = (pt, (state, retired));
                 }
             });
-        }}
+        }};
+        proof_with! { |= Tracked(departed) }
+        ()
     }
 }
 
@@ -482,28 +578,42 @@ impl BankGate {
 impl BankReader<'_> {
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> departed: Tracked<Departure>
         requires self.wf(),
-        ensures final(vs)@.contains(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            departed@.admission == (self.generation(), self.prior_retirement()),
+            departed@.during(self.loc(), old(vs)@, final(vs)@),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn release(mut self) {
-        proof_with! { Tracked(vs) }
+        proof_decl! { let tracked departed; }
+        proof_with! { Tracked(vs) => Tracked(departed) }
         self.leave_now();
-        discard_released(self);
+        proof_with! { |= Tracked(departed) }
+        discard_released(self)
     }
 
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> departed: Tracked<Departure>
         requires old(self).wf(),
-        ensures final(vs)@.contains(old(vs)@), final(self).released(),
+        ensures
+            final(vs)@.contains(old(vs)@), final(self).released(),
+            departed@.admission == (old(self).generation(), old(self).prior_retirement()),
+            departed@.during(old(self).loc(), old(vs)@, final(vs)@),
         opens_invariants [old(self).namespace()]
         no_unwind
     )]
     fn leave_now(&mut self) {
-        proof_decl! { let tracked admission = self.admission.borrow_mut().tracked_take(); }
-        proof_with! { Tracked(vs), Tracked(admission.lease) }
-        self.gate.leave();
+        proof_decl! {
+            let tracked admission = self.admission.borrow_mut().tracked_take();
+            let tracked departed;
+        }
+        proof_with! { |= Tracked(departed) }
+        {
+            proof_with! { Tracked(vs), Tracked(admission.lease) => Tracked(departed) }
+            self.gate.leave()
+        }
     }
 }

@@ -92,7 +92,7 @@ const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
     (
         SIZE_CLASS_CONSTRUCTION,
         Label::Proven,
-        "7a127e8d7cf079e5efc9f28afd810a548be8698f52bd9e448c9a175432ae5368",
+        "12a39c94573156cc7076fae44a6387d4dbd3237fef4b05b5503a7b61549c3209",
     ),
     (
         SIZE_CLASS_ARRAY_ADAPTER,
@@ -568,6 +568,27 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         metadata.replace("fn claim_word", "pub(super) fn claim_word"),
     ] {
         assert!(names(&check_retry(metadata_path, &wrong), "unchecked code"));
+    }
+    let settle_path = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
+    let settle = "impl SizeClassPool { fn drain_walk() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant chain.valid(), decreases chain.len()))] while *next != EMPTY_INDEX {} } }";
+    assert!(check_retry(settle_path, settle).is_empty());
+    assert!(
+        check_retry(
+            settle_path,
+            &settle.replace("fn drain_walk", "fn unwind_walk")
+        )
+        .is_empty()
+    );
+    for wrong in [
+        settle.replace("fn drain_walk", "fn walk_step"),
+        settle.replace("*next != EMPTY_INDEX", "*next != 0"),
+        settle.replace("while *next != EMPTY_INDEX", "loop"),
+        settle.replace(
+            "verus_spec(invariant",
+            "verus_spec(assume(false), invariant",
+        ),
+    ] {
+        assert!(names(&check_retry(settle_path, &wrong), "build switch"));
     }
     let pin_path = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
     let pin = annotated_loop
