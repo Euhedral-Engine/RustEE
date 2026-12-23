@@ -7,7 +7,9 @@ use super::{multi_permits_shared_ownership, single_requires_exclusive_ownership}
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::arc_adoption::Unpublished;
 #[cfg(verus_keep_ghost)]
-use crate::queues::{WriterLease, consumer_reader::ReaderLease, role_access::RoleRight};
+use crate::queues::{
+    WriterLease, consumer_claim::FlagRefused, consumer_reader::ReaderLease, role_access::RoleRight,
+};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -173,11 +175,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[inline]
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
+            -> refused: Tracked<Option<FlagRefused>>
         requires
             !P::MULTI, self.producer_checkout_ready(old(view)@),
             live matches Some(right) ==> right.matches(&self.arc().role_fields().producer_flag()),
         ensures
             live.is_some() ==> result.is_none(),
+            result.is_some() ==> refused@.is_none(),
+            result.is_none() ==> (refused@ matches Some(refusal)
+                && refusal.flag() == self.arc().role_fields().producer_flag().id()),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& self.producer_here(&handle)
@@ -199,30 +205,37 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             proof_with! { Tracked(view), Tracked(live), _enrollment => (Tracked(right), Ghost(_receipt), Tracked(_reader), Tracked(writer), Tracked(_refusal)) }
             flag.try_take()
         };
-        if !acquired {
-            return None;
-        }
-        let handle = {
-            proof_with! { Tracked(right), Tracked(writer) }
-            self.producer_handle()
+        let taken = if acquired {
+            let handle = {
+                proof_with! { Tracked(right), Tracked(writer) }
+                self.producer_handle()
+            };
+            proof! {
+                self.producer_binding_fact(&handle);
+                handle.can_use_at(view@);
+                handle.can_release_at(view@);
+                handle.bind_writer_enrollment();
+            }
+            Some(handle)
+        } else {
+            None
         };
-        proof! {
-            self.producer_binding_fact(&handle);
-            handle.can_use_at(view@);
-            handle.can_release_at(view@);
-            handle.bind_writer_enrollment();
-        }
-        Some(handle)
+        proof_with! { |= Tracked(_refusal) }
+        taken
     }
 
     #[inline]
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&RoleRight>>
+            -> refused: Tracked<Option<FlagRefused>>
         requires
             !C::MULTI, self.consumer_checkout_ready(old(view)@),
             live matches Some(right) ==> right.matches(&self.arc().role_fields().consumer_flag()),
         ensures
             live.is_some() ==> result.is_none(),
+            result.is_some() ==> refused@.is_none(),
+            result.is_none() ==> (refused@ matches Some(refusal)
+                && refusal.flag() == self.arc().role_fields().consumer_flag().id()),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& self.consumer_here(&handle)
@@ -251,31 +264,39 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             proof_with! { Tracked(view), Tracked(live), Tracked(enrollment) => (Tracked(right), Ghost(_receipt), Tracked(reader), Tracked(_writer), Tracked(_refusal)) }
             flag.try_take()
         };
-        if !acquired {
-            return None;
-        }
-        let handle = {
-            proof_with! { Tracked(right), Tracked(reader) }
-            self.consumer_handle()
+        let taken = if acquired {
+            let handle = {
+                proof_with! { Tracked(right), Tracked(reader) }
+                self.consumer_handle()
+            };
+            proof! {
+                self.consumer_binding_fact(&handle);
+                handle.can_use_at(view@);
+                handle.can_release_at(view@);
+                handle.bind_reader_enrollment();
+            }
+            Some(handle)
+        } else {
+            None
         };
-        proof! {
-            self.consumer_binding_fact(&handle);
-            handle.can_use_at(view@);
-            handle.can_release_at(view@);
-            handle.bind_reader_enrollment();
-        }
-        Some(handle)
+        proof_with! { |= Tracked(_refusal) }
+        taken
     }
 
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>
+            -> refused: Tracked<Option<FlagRefused>>
         requires !P::MULTI ==> self.producer_checkout_ready(old(view)@),
         ensures
             P::MULTI ==> result.is_some(),
+            result.is_some() ==> refused@.is_none(),
+            result.is_none() ==> (refused@ matches Some(refusal)
+                && refusal.flag() == self.arc().role_fields().producer_flag().id()),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& if P::MULTI { handle.carried().is_none() } else {
                     self.producer_here(&handle) && handle.can_use(final(view)@)
+                        && handle.release_bound() && handle.carries_enrolled_writer()
                 }
             },
             final(view)@.contains(old(view)@),
@@ -287,18 +308,26 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 proof_with! { Tracked(None), Tracked(None) }
                 self.producer_handle()
             };
+            proof_with! { |= Tracked(None) }
             Some(handle)
         } else {
-            proof_with! { Tracked(view), Tracked(None) }
-            self.acquire_producer()
+            proof_decl! { let tracked refused: Option<FlagRefused>; }
+            proof_with! { Tracked(view), Tracked(None) => Tracked(refused) }
+            let taken = self.acquire_producer();
+            proof_with! { |= Tracked(refused) }
+            taken
         }
     }
 
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>
+            -> refused: Tracked<Option<FlagRefused>>
         requires !C::MULTI ==> self.consumer_checkout_ready(old(view)@),
         ensures
             C::MULTI ==> result.is_some(),
+            result.is_some() ==> refused@.is_none(),
+            result.is_none() ==> (refused@ matches Some(refusal)
+                && refusal.flag() == self.arc().role_fields().consumer_flag().id()),
             result matches Some(handle) ==> {
                 &&& handle.arc() == self.arc()
                 &&& if C::MULTI { handle.carried().is_none() && handle.carried_reader().is_none() } else {
@@ -314,10 +343,14 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 proof_with! { Tracked(None), Tracked(None) }
                 self.consumer_handle()
             };
+            proof_with! { |= Tracked(None) }
             Some(handle)
         } else {
-            proof_with! { Tracked(view), Tracked(None) }
-            self.acquire_consumer()
+            proof_decl! { let tracked refused: Option<FlagRefused>; }
+            proof_with! { Tracked(view), Tracked(None) => Tracked(refused) }
+            let taken = self.acquire_consumer();
+            proof_with! { |= Tracked(refused) }
+            taken
         }
     }
 }
@@ -389,6 +422,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
     pub fn try_producer(&self) -> Option<Producer<T, Single, S>> {
         proof_decl! {
             let ghost before = view@;
+            let tracked _refused;
             let tracked witness = match live {
                 Some(handle) => {
                     self.producer_binding_fact(handle);
@@ -400,7 +434,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
         }
         proof! { single_requires_exclusive_ownership(); }
         let received = {
-            proof_with! { Tracked(view), Tracked(witness) }
+            proof_with! { Tracked(view), Tracked(witness) => Tracked(_refused) }
             self.acquire_producer()
         };
         proof! { self.retain_producer_checkout_view(before, view@); }
@@ -428,6 +462,7 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
     )]
     pub fn try_consumer(&self) -> Option<Consumer<T, Single, S>> {
         proof_decl! {
+            let tracked _refused;
             let tracked witness = match live {
                 Some(handle) => {
                     self.consumer_binding_fact(handle);
@@ -438,7 +473,7 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
             };
         }
         proof! { single_requires_exclusive_ownership(); }
-        proof_with! { Tracked(view), Tracked(witness) }
+        proof_with! { Tracked(view), Tracked(witness) => Tracked(_refused) }
         self.acquire_consumer()
     }
 }
