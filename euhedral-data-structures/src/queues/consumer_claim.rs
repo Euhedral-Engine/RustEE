@@ -499,6 +499,7 @@ impl QueueClaim {
                 &&& self.initial_reader_view().is_none() && reader.parking_id().is_some()
                     ==> reader.parking_receipt().is_some()
                 &&& reader.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some() ==> {
+                    &&& receipt.matches_reader(reader.physical(), self.id())
                     &&& receipt.mark().unwrap().stamp < reader.stamp()
                     &&& out.2@.0.load_message_view.contains(reader.required_view())
                 }

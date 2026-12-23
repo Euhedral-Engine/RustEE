@@ -345,7 +345,8 @@ impl ReaderLease {
                 Some(ParkingReceipt::from_idle_value(parked.0.1.unwrap()))
             } else { None }),
             lease.parking_receipt() matches Some(receipt)
-                ==> receipt.mark().is_some() ==> receipt.mark().unwrap().stamp < stamp,
+                ==> receipt.mark().is_some() ==> receipt.mark().unwrap().stamp < stamp
+                    && receipt.matches_reader(lease.physical(), flag),
             lease.required_view() == parked.1.0@.seen,
     {
         let tracked ((head, idle), (reader, parked_receipt)) = parked;

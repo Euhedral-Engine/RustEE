@@ -160,6 +160,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 &&& lease.parking_id() == right.parking_id()
                 &&& self.arc().role_fields().consumer_flag().initial_reader_view().is_none() && lease.parking_id().is_some()
                     ==> lease.parking_receipt().is_some()
+                &&& lease.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some()
+                    ==> receipt.matches_reader(lease.physical(), self.arc().role_fields().consumer_flag().id())
             },
         ensures handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader, handle.held_front().is_none(),
     )]
@@ -244,6 +246,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 &&& handle.can_release(final(view)@)
                 &&& handle.carries_enrolled_reader()
                 &&& handle.can_use(final(view)@)
+                &&& handle.carries_ready_reader()
             },
             final(view)@.contains(old(view)@),
     )]
@@ -276,6 +279,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 handle.can_use_at(view@);
                 handle.can_release_at(view@);
                 handle.bind_reader_enrollment();
+                handle.carries_ready_reader_is();
             }
             Some(handle)
         } else {
@@ -461,6 +465,7 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
                 &&& handle.can_release(final(view)@)
                 &&& handle.carries_enrolled_reader()
                 &&& handle.can_use(final(view)@)
+                &&& handle.carries_ready_reader()
             },
             final(view)@.contains(old(view)@),
     )]

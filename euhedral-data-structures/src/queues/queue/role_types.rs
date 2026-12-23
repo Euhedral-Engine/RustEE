@@ -327,6 +327,25 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         ensures self.can_release(view) == (self.release_bound() && self.accessible_at(view)),
     {}
 
+    /// The reader the handle carries, if any, is ready to be consumed from, and a front a previous
+    /// holder parked is back in the reader's receipt: the receipt matches the reader and the flag.
+    pub closed spec fn carries_ready_reader(&self) -> bool {
+        self.ready_reader_facts()
+    }
+
+    pub(in crate::queues) open spec fn ready_reader_facts(&self) -> bool {
+        self.carried_reader() matches Some(lease) ==> {
+            &&& lease.ready_to_return()
+            &&& lease.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some()
+                ==> receipt.matches_reader(lease.physical(), self.arc().role_fields().consumer_flag().id())
+        }
+    }
+
+    /// `carries_ready_reader`, stated for the modules of the queue.
+    pub(in crate::queues) proof fn carries_ready_reader_is(&self)
+        ensures self.carries_ready_reader() == self.ready_reader_facts(),
+    {}
+
     /// What the automatic drop hook assumes: the handle can be released under the dropping
     /// thread's view. It is the precondition of `release_claim`.
     pub open spec fn droppable(&self, view: ThreadView) -> bool {
