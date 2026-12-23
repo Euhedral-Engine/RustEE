@@ -146,7 +146,9 @@ The [drain walk](../../src/pool/size_class_pool/settle.rs) repeats the drain
 step while the cursor names a pair. Every pair of the detached chain is
 read and returned once, in chain order, and each return leaves its receipt.
 The cursor names the first pair not yet returned at each loop head, and the
-proof asserts that again directly before each callback call. The callback
+proof asserts that again directly before each callback call. Code placed
+between that assertion and the call is outside what the proof can see, so the
+cursor during the callback rests on those two lines being adjacent. The callback
 is called after the slot return, with the value recorded in the pair, and
 the proof gives a ghost record of the callback's state before each call,
 one entry for each pair in chain order, each with the call's postcondition
