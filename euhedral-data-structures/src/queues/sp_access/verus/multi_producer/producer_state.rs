@@ -21,8 +21,9 @@ use super::coherence::{
     tail_no_wrap_at_tip, tail_no_wrap_later, tip_sees_install, unfrozen_append_keeps,
 };
 use super::head_cover::{
-    head_covered, head_covered_after_tail_write, head_covered_at, head_no_wrap,
+    head_covered, head_covered_after_tail_write, head_covered_at, head_load_bound, head_no_wrap,
     head_no_wrap_installed, head_no_wrap_later, head_no_wrap_renewed, head_no_wrap_same_position,
+    renewal_distance,
 };
 use super::{MpEpochHistory, MpTailHistory};
 use crate::queues::queue_utils::{INCREMENT, RESIZING};
@@ -150,6 +151,53 @@ pub(in crate::queues) proof fn tail_loaded(
 {
     tail_load_before_recurrence(tails, tail, before, after, read.observation().stamp);
     state_later(tails, tail, epochs, epoch, head, window, before, after);
+}
+
+/// The head load: the loaded stamp is within one period of the epoch tip.
+pub(in crate::queues) proof fn head_loaded(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, before: ThreadView, after: ThreadView,
+    stamp: nat,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, before), after.contains(before),
+        head.word().hist().contains_timestamp(stamp),
+        load_timestamp_in_view(head.word(), before, after, stamp),
+    ensures
+        producer_state(tails, tail, epochs, epoch, head, window, after),
+        head.positions().contains_key(stamp),
+        epochs.positions()[epochs.tip()] - head.positions()[stamp] < TICKET_PERIOD,
+{
+    head_load_bound(epochs, head, before, after, stamp);
+    state_later(tails, tail, epochs, epoch, head, window, before, after);
+}
+
+/// The premises of an epoch renewal, from the renewer having seen the latest install.
+///
+/// The sampled head is within one period
+/// below the epoch position the renewer read.
+pub(in crate::queues) proof fn renewal_premises(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, view: ThreadView, current: i64,
+    epoch_stamp: nat, head_stamp: nat,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, view),
+        epochs.sees_install(epoch, view),
+        epoch.hist().get_value(epoch_stamp) == Some(current),
+        epochs.before_recurrence(epoch_stamp),
+        epoch.get_timestamp(view) matches Some(floor) && epoch_stamp <= floor,
+        head.positions().contains_key(head_stamp),
+        epochs.positions()[epochs.tip()] - head.positions()[head_stamp] < TICKET_PERIOD,
+    ensures
+        forall |read: nat| #[trigger] epoch.hist().get_value(read) == Some(current)
+            && (epoch.get_timestamp(view) matches Some(floor) && floor <= read)
+            && !epoch.hist().contains_timestamp(read + 1)
+            ==> 0 <= epochs.positions()[epoch_stamp] - head.positions()[head_stamp]
+                < TICKET_PERIOD,
+{
+    renewal_distance(tails, tail, epochs, epoch, head, window, current, epoch_stamp, head_stamp,
+        view);
 }
 
 /// The epoch load after an unfrozen tail load: credit lies in the tail's window.

@@ -15,7 +15,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
 use super::coherence::{
-    coherent, epoch_no_wrap, epoch_value_fixes_position, seen_by, unfrozen_below_epoch_tip,
+    coherent, epoch_value_fixes_position_from, seen_by, unfrozen_below_epoch_tip,
 };
 use super::{MpEpochHistory, MpTailHistory};
 use crate::queues::queue_utils::RESIZING;
@@ -230,6 +230,31 @@ pub(in crate::queues) proof fn head_covered_after_tail_write(
     };
 }
 
+/// A head stamp loaded from a view that has not wrapped is within one period of the epoch tip.
+pub(in crate::queues) proof fn head_load_bound(
+    epochs: MpEpochHistory, head: HeadRight, before: ThreadView, after: ThreadView, stamp: nat,
+)
+    requires
+        head.valid(), head.word().hist().contains_timestamp(stamp),
+        head_no_wrap(epochs, head, before), load_timestamp_in_view(head.word(), before, after, stamp),
+    ensures
+        head.positions().contains_key(stamp),
+        epochs.positions()[epochs.tip()] - head.positions()[stamp] < TICKET_PERIOD,
+{
+    let oldest = choose |oldest: nat| #![trigger head.positions()[oldest]]
+        head.positions().contains_key(oldest)
+        && epochs.positions()[epochs.tip()] - head.positions()[oldest] < TICKET_PERIOD
+        && match head.word().get_timestamp(before) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        };
+    assert(oldest <= stamp);
+    assert(head.positions().contains_key(stamp));
+    if oldest < stamp {
+        assert(head.positions()[oldest] <= head.positions()[stamp]);
+    }
+}
+
 /// The premise of an epoch renewal about the logical distance to the sampled head.
 ///
 /// Among the writes a view may still see, the latest one that reads `current` carries the
@@ -238,17 +263,17 @@ pub(in crate::queues) proof fn head_covered_after_tail_write(
 pub(in crate::queues) proof fn renewal_distance(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
     epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, current: i64, epoch_stamp: nat,
-    head_stamp: nat, before_epoch: ThreadView, later: ThreadView, before_head: ThreadView,
+    head_stamp: nat, later: ThreadView,
 )
     requires
         tails.valid(tail), epochs.valid(epoch), head.valid(),
         coherent(tails, tail, epochs, epoch, window), head_covered(tails, tail, head),
-        epoch_no_wrap(epochs, epoch, before_epoch), head_no_wrap(epochs, head, before_head),
-        epochs.sees_install(epoch, later), later.contains(before_epoch),
+        epochs.sees_install(epoch, later),
         epoch.hist().get_value(epoch_stamp) == Some(current),
-        epoch.get_timestamp(before_epoch) matches Some(floor) ==> floor <= epoch_stamp,
+        epochs.before_recurrence(epoch_stamp),
+        epoch.get_timestamp(later) matches Some(floor) && epoch_stamp <= floor,
         head.positions().contains_key(head_stamp),
-        head.word().get_timestamp(before_head) matches Some(floor) ==> floor <= head_stamp,
+        epochs.positions()[epochs.tip()] - head.positions()[head_stamp] < TICKET_PERIOD,
     ensures
         forall |read: nat| #[trigger] epoch.hist().get_value(read) == Some(current)
             && (epoch.get_timestamp(later) matches Some(floor) && floor <= read)
@@ -263,7 +288,6 @@ pub(in crate::queues) proof fn renewal_distance(
         && !epoch.hist().contains_timestamp(read + 1)
         implies 0 <= epochs.positions()[epoch_stamp] - head.positions()[head_stamp]
             < TICKET_PERIOD by {
-        epoch.get_timestamp_monotonic(later, before_epoch);
         let installed = epochs.installed();
         assert(installed <= epoch.get_timestamp(later).unwrap());
         assert(epoch.hist().contains_timestamp(read));
@@ -273,20 +297,12 @@ pub(in crate::queues) proof fn renewal_distance(
             assert(epoch.hist().contains_timestamp(read + 1));
         }
         assert(read == epochs.tip());
-        epoch_value_fixes_position(epochs, epoch, before_epoch, current, read, epoch_stamp);
+        epoch_value_fixes_position_from(epochs, epoch, current, epoch_stamp, read);
         let covering = choose |t: nat| #![trigger tails.positions()[t]]
             tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
             && head.positions()[head_stamp] <= tails.positions()[t]
             && seen_by(tail, head.word().hist().thread_view(head_stamp), t);
         unfrozen_below_epoch_tip(tails, tail, epochs, epoch, window, covering);
-        let oldest = choose |oldest: nat| #![trigger head.positions()[oldest]]
-            head.positions().contains_key(oldest)
-            && epochs.positions()[epochs.tip()] - head.positions()[oldest] < TICKET_PERIOD
-            && match head.word().get_timestamp(before_head) {
-                Some(floor) => oldest <= floor,
-                None => oldest == 0,
-            };
-        assert(oldest <= head_stamp);
     };
 }
 

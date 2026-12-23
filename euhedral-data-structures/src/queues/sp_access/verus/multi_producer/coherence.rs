@@ -493,6 +493,25 @@ pub(in crate::queues) proof fn epoch_value_fixes_position(
     same_ticket_same_position(value, epochs.positions()[a], epochs.positions()[b]);
 }
 
+/// Two epoch writes of one value at or above a stamp within one period of the tip share a
+/// logical position.
+pub(in crate::queues) proof fn epoch_value_fixes_position_from(
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, value: i64, a: nat, b: nat,
+)
+    requires
+        epochs.valid(epoch), epochs.before_recurrence(a), a <= b,
+        epoch.hist().get_value(a) == Some(value), epoch.hist().get_value(b) == Some(value),
+    ensures epochs.positions()[a] == epochs.positions()[b],
+{
+    epochs.positions_cover(epoch);
+    assert(epoch.hist().contains_timestamp(a) && epoch.hist().contains_timestamp(b));
+    assert(epoch.hist().contains_timestamp(epochs.tip()));
+    if a < b { assert(epochs.positions()[a] <= epochs.positions()[b]); }
+    if b < epochs.tip() { assert(epochs.positions()[b] <= epochs.positions()[epochs.tip()]); }
+    assert(epoch.hist().value(a) == value && epoch.hist().value(b) == value);
+    same_ticket_same_position(value, epochs.positions()[a], epochs.positions()[b]);
+}
+
 /// What a producer knows about its tail read and the epoch it read next.
 ///
 /// The tail position is even, the epoch position is even and at least the tail's, and for the
