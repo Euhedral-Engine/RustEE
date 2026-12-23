@@ -54,9 +54,10 @@ pub struct Continuation<S: Stream, T: Send + 'static> {
 }
 
 impl<S: Stream, T: Send + 'static> Continuation<S, T> {
-    pub(crate) fn frame(id_hash: u64, parcel: Parcel<S, T>) -> TypedFrame<Self> {
+    /// Wraps `parcel` in a frame with `header`.
+    pub(crate) fn frame(header: FrameHeader, parcel: Parcel<S, T>) -> TypedFrame<Self> {
         TypedFrame::new(
-            FrameHeader::new(id_hash),
+            header,
             Self {
                 parcel: Some(parcel),
                 stranded: false,
@@ -119,7 +120,7 @@ impl<S: Stream, T: Send + 'static> Drop for Continuation<S, T> {
             }
             return;
         };
-        let letter = Self::frame(0, parcel);
+        let letter = Self::frame(FrameHeader::new(0), parcel);
         if let Err(letter) = handle.try_send(letter.into_box(), DeadLetterReason::SourceCompleted) {
             std::mem::forget(letter);
         }
