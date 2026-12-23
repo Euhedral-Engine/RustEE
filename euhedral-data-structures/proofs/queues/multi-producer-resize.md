@@ -154,6 +154,24 @@ The queue-level proof still needs to establish these properties.
   positions and must see the preceding install. CAS writes are consecutive
   after that install, so the next install follows the whole suffix, including
   renewals outside the resizer's view.
+  The [coherence lemmas](../../src/queues/sp_access/verus/multi_producer/coherence.rs)
+  state the two facts the credit check needs. Every unfrozen tail write names
+  an epoch write that authorized it, and a producer that acquires that tail
+  write and then loads the epoch reads that epoch write or a later one, so its
+  position is at least the tail's. Every epoch write sits at most one window
+  above the latest tail write, so for the latest tail write the epoch lies
+  within one window above it. The upper bound is the head floor and holds
+  because a renewal is a sampled head plus the window, and the head never
+  passes the tail. Each native tail and epoch write has a lemma that keeps
+  these facts. The renewal lemma takes the head-not-past-tail premise from the
+  consumer side as a requirement.
+  The no-wrap premise is stated on the view floor, in the form the histories
+  already use: a stamp the view can still load is within one ticket period of
+  the latest write (`before_recurrence`). A successful claim cannot supply it,
+  because success only shows the sampled write is the latest, which holds
+  after a full wrap as well. The loop carries it as an invariant over the
+  view. A load keeps it, a later view keeps it while the history is
+  unchanged, and a view that sees the latest write has it.
 - **Chunk and slot custody.** The [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs)
   ties the sampled generation to the live chunk. It names, for every tail
   write, the chunk write that generation owns, and keeps one custody
