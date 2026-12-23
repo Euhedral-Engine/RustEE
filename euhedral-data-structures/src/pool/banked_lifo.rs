@@ -70,15 +70,6 @@ const _: () = assert!(align_of::<Record>() == align_of::<AtomicU64>());
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
 impl BankedLifo {
-    fn new_epoch(&self) -> usize {
-        // The caller already owns an unpublished record reservation.
-        loop {
-            if let Some(id) = self.try_allocate_epoch() {
-                return id;
-            }
-        }
-    }
-
     pub(super) fn push(&self, head: &LifoHead, slot: u32) {
         if let Err(cohort) = self.push_tagged(head, slot) {
             self.prepare_cohort(head, cohort);

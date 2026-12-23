@@ -319,20 +319,21 @@ fn names(problems: &[String], rule: &str) -> bool {
     problems.iter().any(|p| p.contains(rule))
 }
 
+fn check_retry(path: &str, body: &str) -> Vec<String> {
+    check(
+        "",
+        &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+        &[Source {
+            path: path.to_owned(),
+            member: "euhedral-data-structures".to_owned(),
+            text: format!("{PROVEN}{body}"),
+        }],
+    )
+    .problems
+}
+
 #[test]
 fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
-    let check_retry = |path: &str, body: &str| {
-        check(
-            "",
-            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
-            &[Source {
-                path: path.to_owned(),
-                member: "euhedral-data-structures".to_owned(),
-                text: format!("{PROVEN}{body}"),
-            }],
-        )
-        .problems
-    };
     let path = "euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs";
     let retry =
         "#[verifier::exec_allows_no_decreases_clause] pub(super) fn reserve_with_progress() {}";
@@ -520,6 +521,44 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         format!("impl Credits {{ pub fn outer() {{ {retry} }} }}"),
     ] {
         assert!(names(&check_retry(path, &wrong), "unchecked code"));
+    }
+}
+
+#[test]
+fn only_the_charged_epoch_retry_can_omit_a_termination_bound() {
+    let path = "euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs";
+    let source = read_source(&workspace().join(path));
+    let allocation = source.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, allocation).is_empty());
+    for wrong in [
+        allocation.replace("impl BankedLifo", "impl Other"),
+        allocation.replace("fn new_epoch", "fn other"),
+        allocation.replace("pub(super) fn new_epoch", "pub(crate) fn new_epoch"),
+        allocation.replace("new_epoch(&self)", "new_epoch(&mut self)"),
+        allocation.replace("loop {", "loop {} loop {"),
+        allocation.replace("loop {", "return 0"),
+        allocation.replace("self.try_allocate_epoch()", "self.try_allocate_record(1)"),
+        allocation.replace("self.resume_epoch_scan(", "self.unchecked("),
+        allocation.replace("floor = Some(revision);", "floor = None;"),
+        allocation.replace("misses = misses.push(progress@);", "misses = Seq::empty();"),
+        allocation.replace("loop {", "loop { continue;"),
+        allocation.replace("#[verus_verify]", ""),
+        format!("mod other {{ {allocation} }}"),
+    ] {
+        let problems = check_retry(path, &wrong);
+        assert!(names(&problems, "unchecked code"));
+        assert!(names(&problems, "build switch"));
+    }
+    let malformed = allocation.replace(
+        "verus_spec(\n            invariant",
+        "verus_spec(assume(false), invariant",
+    );
+    assert!(names(&check_retry(path, &malformed), "build switch"));
+    for file in [
+        "euhedral-data-structures/src/pool/banked_lifo/record_allocate.rs",
+        "euhedral-data-structures/src/pool/banked_lifo/pin.rs",
+    ] {
+        assert!(names(&check_retry(file, allocation), "unchecked code"));
     }
 }
 

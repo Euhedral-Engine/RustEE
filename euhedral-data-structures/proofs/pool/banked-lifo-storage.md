@@ -119,5 +119,13 @@ and return. A stable occupied sweep can only rule out allocation failure
 once the caller supplies the accounting for that exact revision. Record
 allocation still needs the actor assignments. Epoch allocation applies the
 charge assignment at its first confirmation to rule out a stable miss.
-The enclosing retry loops still need to use their bounded attempt receipts.
+The [epoch retry](../../src/pool/banked_lifo/epoch_allocate.rs) keeps the
+same unused charge and uses the last observation of each failed scan as
+the next scan's revision floor. It checks first and last physical word
+observations and records a strictly later registered change on each miss.
+Success returns the epoch started with that charge and the view entering
+the successful scan. This accounts for interference during epoch allocation.
+The enclosing push still needs to connect its actual charge to this call.
+A proof of system-wide progress also requires the record allocation census
+and a progress argument across the enclosing retries.
 [Startup registrations](../../src/pool/banked_lifo/verus/startup.rs)
