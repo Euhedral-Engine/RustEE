@@ -4,4 +4,4 @@
 mod verus;
 
 pub use verus::ReturnRights;
-pub(super) use verus::{PairChain, SlotPair};
+pub(super) use verus::{PairChain, SlotPair, actors_after_pop, actors_ready, top};

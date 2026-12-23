@@ -198,6 +198,7 @@ proven = [
     "src/pool/size_class_pool/proof/verus/custody.rs",
     "src/pool/size_class_pool/proof/verus/mod.rs",
     "src/pool/size_class_pool/return_slot.rs",
+    "src/pool/size_class_pool/settle.rs",
     "src/pool/size_class_pool/value_slots.rs",
     "src/pool/verus/composition.rs",
     "src/pool/verus/history.rs",

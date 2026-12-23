@@ -6,7 +6,11 @@ use vstd::prelude::*;
 use vstd::tokens::UniqueValueToken;
 
 use super::super::super::EMPTY_INDEX;
-use super::super::super::value_slots::{LinkOwner, PublishedValue, ValueSlots};
+use super::super::super::value_slots::{
+    LinkOwner, PublishedValue, SlotActors, SlotReturn, ValueSlots,
+};
+use crate::pool::banked_lifo::trusted::ActorPhase;
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -107,6 +111,37 @@ proof fn relate_head_and_tail(head: u32, tail: Seq<u32>, whole: Seq<u32>)
                 assert(tail[a - 1] != tail[b - 1]);
             }
         }
+    }
+}
+
+/// Every index still in `order` has a returning actor waiting.
+pub(in crate::pool::size_class_pool) open spec fn actors_ready(
+    order: Seq<u32>, actors: Map<nat, SlotActors>, catalog: InstanceId,
+) -> bool {
+    forall|slot: u32| #[trigger] order.contains(slot) ==> {
+        &&& actors.dom().contains(slot as nat)
+        &&& actors[slot as nat].matches(catalog, ActorPhase::Returning(slot))
+    }
+}
+
+/// Taking the actor of the top index leaves the actors of the rest.
+pub(in crate::pool::size_class_pool) proof fn actors_after_pop(
+    order: Seq<u32>, actors: Map<nat, SlotActors>, taken: Map<nat, SlotActors>, catalog: InstanceId,
+)
+    requires
+        order.len() > 0, order.no_duplicates(), actors_ready(order, actors, catalog),
+        taken == actors.remove(order[0] as nat),
+    ensures actors_ready(order.drop_first(), taken, catalog),
+{
+    let rest = order.drop_first();
+    assert forall|slot: u32| #[trigger] rest.contains(slot) implies {
+        &&& taken.dom().contains(slot as nat)
+        &&& taken[slot as nat].matches(catalog, ActorPhase::Returning(slot))
+    } by {
+        let at = choose|at: int| 0 <= at < rest.len() && rest[at] == slot;
+        assert(order[at + 1] == slot);
+        assert(order.contains(slot));
+        assert(slot != order[0]);
     }
 }
 

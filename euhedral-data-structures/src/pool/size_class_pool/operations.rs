@@ -72,9 +72,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     pub fn pop(&self, class: usize) -> Option<u64> {
         let head = self.find_class_head(class)?;
         let idx = self.lifo.pop(head)?;
-        let value = self.slots.read(idx);
-        self.return_next_slot(idx);
-        Some(value)
+        Some(self.finish_pop(idx))
     }
 
     /// Detaches all values currently in `class` and passes each one (LIFO order) to `f`.
@@ -90,11 +88,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             next: self.lifo.detach(head),
         };
         while guard.next != EMPTY_INDEX {
-            let idx = guard.next;
-            let value = self.slots.read(idx);
-            guard.next = self.lifo.successor(idx);
-            self.slots.release(idx);
-            f(value);
+            f(self.walk_step(&mut guard.next));
         }
     }
 }
