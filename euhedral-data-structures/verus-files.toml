@@ -303,6 +303,7 @@ proven = [
     "src/queues/sp_access/native/multi_producer.rs",
     "src/queues/sp_access/native/resize.rs",
     "src/queues/sp_access/native/single_producer.rs",
+    "src/queues/sp_access/native/steps.rs",
     "src/queues/sp_access/verus/consumer.rs",
     "src/queues/sp_access/verus/entry.rs",
     "src/queues/sp_access/verus/history.rs",
