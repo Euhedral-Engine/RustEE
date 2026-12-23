@@ -245,3 +245,28 @@ The queue-level proof still needs to establish these properties.
   message. Still open: the distinctness of the reserved slots within one
   grant, LINK custody from the real link call, and a claim in the new
   generation, which needs an epoch renewal.
+
+## Premises of the reservation loop
+
+A trial loop built from the native steps (`native/steps.rs`: claim, load,
+renew, freeze, install, finish, and the bounded refusal) verifies with no
+assumption other than the rows marked open below. The trial replaces the
+chunk allocation and the link call by stand-ins that state only the facts
+the loop uses, and takes the two counter premises as assumptions. It is not
+committed. The shipped functions are `Core::mp_reserve`, `mp_resize` and
+`link` in `src/queues/core.rs`, which are not changed yet.
+
+| Premise | Supplied by | State |
+| --- | --- | --- |
+| Producer state of the first iteration | `producer_state_start`, from `new_tickets` (`sp_access/native.rs`) | proven |
+| Window is even and at most `2 * (MAX_SIZE - 1)` | `valid_credit_window` (configuration) | proven at construction |
+| `0 < slots()` | construction and `slots_are_power_of_two` (`queues/queue_utils.rs`); the loop carries it as `ledger.slots()` | open at the caller of `mp_reserve` |
+| Tail, epoch and head stay within one ticket period of the latest write | counter limits, `proofs/queues/counter-limits.md` | proven in the crate's no-wrap form |
+| Resize head distance: logical tail plus window minus the observed head is below one period | `counter-limits.md`, "Observed head distance at a resize" | open: a premise of the resize, taken by `install_won` |
+| Bounded refusal: head minus tail is below one period minus the window | `counter-limits.md`, bounded refusal | open: a premise of `mp_refuse_full` |
+| A head store's message view contains the view of an unfrozen tail write at or above the new head (`head_append_keeps`) | the consumer publication, growing-slots work | open |
+| `allocate_chunk` returns a chunk bound to a lease, with `slot_values().len() == slots()` and a view that contains `initialized_at()` | `core/assembly/chunk_allocation.rs`, live-vacancy work | open until that branch merges |
+| `allocate_chunk` requires: ring, `take`, no tickets when `CONSUMER_ENTERED`, `mp`, `start` | the caller of `mp_reserve` | open |
+| `S::link` leaves the new chunk bound to the same lease | live-vacancy work | open until that branch merges |
+| Ledger valid with the tail and chunk words, and the base view contained in the loop view | the caller of `mp_reserve` | open |
+| `spin_loop` has no effect on the ghost state | trusted specification, `sp_access/verus/specifications.rs` | trusted |
