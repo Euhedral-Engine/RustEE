@@ -36,6 +36,7 @@ mod cohort_clear_pinned;
 mod cohort_detached;
 mod cohort_push;
 mod cohort_remove;
+pub(super) mod dispatch;
 mod encoding;
 mod epoch;
 mod epoch_allocate;
@@ -79,8 +80,7 @@ impl BankedLifo {
     }
 
     pub(super) fn push(&self, head: &LifoHead, slot: u32) {
-        let node = &self.links[slot as usize];
-        if let Err(cohort) = head.fast.push_tagged(node, slot) {
+        if let Err(cohort) = self.push_tagged(head, slot) {
             self.prepare_cohort(head, cohort);
             self.push_cohort(head, slot);
         }
@@ -124,7 +124,7 @@ impl BankedLifo {
     }
 
     pub(super) fn pop(&self, head: &LifoHead) -> Option<u32> {
-        let tagged = match head.fast.pop_tagged(&self.links) {
+        let tagged = match self.pop_tagged(head) {
             Ok(result) => return result,
             Err(cohort) => cohort,
         };
