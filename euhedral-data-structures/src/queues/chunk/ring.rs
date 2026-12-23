@@ -396,7 +396,7 @@ impl<T> Ring<T> {
             assert(self.cells@[index as int].loc() == invariant.constant().cells[index as int]);
         } }
         let cell = &self.cells[index];
-        proof! { invariant.constant().keep_payload_view(*chunk, initial, view@); }
+        proof_decl! { invariant.constant().keep_payload_view(*chunk, initial, view@); }
         let (raw, _lease, _ready) = box_lease::into_raw(chunk);
         proof_decl! { let ghost staged; let ghost ticket = owner@.position; }
         {
@@ -482,7 +482,7 @@ impl<T> Ring<T> {
             proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(true) }
             head_cursor.publish::<T>(head.wrapping_add(1));
         }
-        proof! { invariant.constant().keep_payload_view(lease.value(), removed.stored_at(), view@); }
+        proof_decl! { invariant.constant().keep_payload_view(lease.value(), removed.stored_at(), view@); }
         // SAFETY: the read transferred the lease for this exact raw pointer.
         let chunk = unsafe {
             proof_with! { Tracked(lease), Tracked(*view) }
