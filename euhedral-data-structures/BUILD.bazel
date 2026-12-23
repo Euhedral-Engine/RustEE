@@ -56,6 +56,7 @@ rust_library(
             "tests/unit/pool/banked_lifo/cohort_remove/attempt.rs",
             "tests/unit/pool/banked_lifo/custody/raw_release.rs",
             "tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs",
+            "tests/unit/pool/free_index_stack/dispatch.rs",
             "tests/unit/pool/recycler.rs",
             "tests/unit/pool/size_class_pool.rs",
             "tests/unit/pool/size_class_pool/available_slots.rs",
