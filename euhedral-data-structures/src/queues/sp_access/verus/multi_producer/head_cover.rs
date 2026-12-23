@@ -20,6 +20,7 @@ use super::coherence::{
 use super::{MpEpochHistory, MpTailHistory};
 use crate::queues::queue_utils::RESIZING;
 use crate::queues::sp_access::verus::HeadRight;
+use crate::queues::sp_access::verus::TicketEvidence;
 use crate::queues::verus::sp_credit::TICKET_PERIOD;
 
 verus! {
@@ -105,6 +106,60 @@ pub(in crate::queues) proof fn head_append_keeps(
             assert(after.word().hist().thread_view(h) == head.word().hist().thread_view(h));
         }
     };
+}
+
+/// A later view keeps the head premise.
+pub(in crate::queues) proof fn head_no_wrap_later(
+    epochs: MpEpochHistory, head: HeadRight, before: ThreadView, after: ThreadView,
+)
+    requires head_no_wrap(epochs, head, before), after.contains(before),
+    ensures head_no_wrap(epochs, head, after),
+{
+    head.word().get_timestamp_monotonic(after, before);
+    let oldest = choose |oldest: nat| #![trigger head.positions()[oldest]]
+        head.positions().contains_key(oldest)
+        && epochs.positions()[epochs.tip()] - head.positions()[oldest] < TICKET_PERIOD
+        && match head.word().get_timestamp(before) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        };
+    assert(head.positions().contains_key(oldest));
+}
+
+/// An epoch tip at the same position keeps the head premise.
+pub(in crate::queues) proof fn head_no_wrap_same_position(
+    epochs: MpEpochHistory, after_epochs: MpEpochHistory, head: HeadRight, view: ThreadView,
+)
+    requires
+        head_no_wrap(epochs, head, view),
+        after_epochs.positions()[after_epochs.tip()] == epochs.positions()[epochs.tip()],
+    ensures head_no_wrap(after_epochs, head, view),
+{
+    let oldest = choose |oldest: nat| #![trigger head.positions()[oldest]]
+        head.positions().contains_key(oldest)
+        && epochs.positions()[epochs.tip()] - head.positions()[oldest] < TICKET_PERIOD
+        && match head.word().get_timestamp(view) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        };
+    assert(head.positions().contains_key(oldest));
+}
+
+/// A renewal sits one window above the sampled head, which the view has recorded.
+pub(in crate::queues) proof fn head_no_wrap_renewed(
+    after_epochs: MpEpochHistory, head: HeadRight, view: ThreadView, head_read: TicketEvidence,
+    window: int,
+)
+    requires
+        head.valid(), head_read.recorded(head.word(), view),
+        head.positions().contains_key(head_read.observation().stamp),
+        0 < window < TICKET_PERIOD,
+        after_epochs.positions()[after_epochs.tip()]
+            == head.positions()[head_read.observation().stamp] + window,
+    ensures head_no_wrap(after_epochs, head, view),
+{
+    let stamp = head_read.observation().stamp;
+    assert(head.positions().contains_key(stamp));
 }
 
 /// The tail write covering one recorded head write.

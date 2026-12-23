@@ -151,6 +151,64 @@ pub(in crate::queues) proof fn unfrozen_below_epoch_tip(
     assert(epoch.hist().contains_timestamp(c));
 }
 
+/// A view that has seen the latest tail write has not wrapped.
+pub(in crate::queues) proof fn tail_no_wrap_at_tip(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, view: ThreadView, stamp: nat,
+)
+    requires
+        tails.valid(tail), tails.tip() == stamp,
+        tail.get_timestamp(view) matches Some(floor) && stamp <= floor,
+    ensures tail_no_wrap(tails, tail, view),
+{
+    tails.positions_cover(tail);
+    assert(tails.before_recurrence(stamp));
+}
+
+/// A view that has seen the latest epoch write has not wrapped.
+pub(in crate::queues) proof fn epoch_no_wrap_at_tip(
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView, stamp: nat,
+)
+    requires
+        epochs.valid(epoch), epochs.tip() == stamp,
+        epoch.get_timestamp(view) matches Some(floor) && stamp <= floor,
+    ensures epoch_no_wrap(epochs, epoch, view),
+{
+    epochs.positions_cover(epoch);
+    assert(epochs.before_recurrence(stamp));
+}
+
+/// An epoch write below the tip leaves the no-wrap premise of a later view.
+pub(in crate::queues) proof fn epoch_no_wrap_after_gap_write(
+    epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, after_epochs: MpEpochHistory,
+    after: AtomicPointsTo<i64>, before_view: ThreadView, after_view: ThreadView,
+    stored: i64, write: nat, message: ThreadView, position: int,
+)
+    requires
+        epochs.valid(epoch), after_epochs.valid(after), epoch_no_wrap(epochs, epoch, before_view),
+        after_view.contains(before_view),
+        after_epochs.positions() == epochs.positions().insert(write, position),
+        after_epochs.tip() == epochs.tip(), !epochs.positions().contains_key(write),
+        store_insert_history(epoch, after, stored, write, message),
+    ensures epoch_no_wrap(after_epochs, after, after_view),
+{
+    epoch.get_timestamp_loc(after, before_view);
+    epoch.get_timestamp_loc(after, after_view);
+    after.get_timestamp_monotonic(after_view, before_view);
+    let oldest = choose |oldest: nat| #![trigger epochs.before_recurrence(oldest)]
+        epochs.before_recurrence(oldest) && match epoch.get_timestamp(before_view) {
+            Some(floor) => oldest <= floor,
+            None => oldest == 0,
+        };
+    epochs.positions_cover(epoch);
+    assert(epochs.positions().contains_key(oldest));
+    assert(epochs.positions().contains_key(epochs.tip()));
+    assert(oldest != write);
+    assert(epochs.tip() != write);
+    assert(after_epochs.positions().contains_key(oldest));
+    assert(after_epochs.positions()[epochs.tip()] == epochs.positions()[epochs.tip()]);
+    assert(after_epochs.before_recurrence(oldest));
+}
+
 /// A freeze write needs no authorization: producers never claim from a frozen value.
 pub(in crate::queues) proof fn frozen_append_keeps(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>,
