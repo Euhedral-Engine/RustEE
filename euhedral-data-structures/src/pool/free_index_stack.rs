@@ -108,7 +108,9 @@ impl FreeIndexStack {
 
     /// The stack's storage can be used for a cohort record operation.
     pub closed spec fn record_operations_ready(&self, startup: FreeIndexStackInitial) -> bool {
-        padded_inner(self.head).record_operations_ready(&self.lifo, startup.lifo)
+        let head = padded_inner(self.head);
+        &&& head.record_operations_ready(&self.lifo, startup.lifo)
+        &&& head.census_ready(&self.lifo, startup.actor_census)
     }
 
     /// The physical selector and its history identify this stack.
@@ -512,6 +514,7 @@ impl FreeIndexStack {
             assert(startup.initial_actors.bound(lifo.slot_actor_id(), 0, startup.identity.1,
                 if full { capacity as nat } else { 0nat }));
             assert(padded_inner(head).record_operations_ready(&lifo, startup.lifo));
+            assert(padded_inner(head).census_ready(&lifo, startup.actor_census));
             assert(stack.record_operations_ready(startup));
             assert(stack.actor_startup(namespace, full, startup, initialized@));
             assert(stack.initialized(capacity, full, namespace, initialized@, startup));

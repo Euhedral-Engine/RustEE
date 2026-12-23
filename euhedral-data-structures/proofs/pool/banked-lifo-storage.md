@@ -77,6 +77,13 @@ for indexing and trailing-zero counting leave their invariant masks open.
 A [cohort head sample](../../src/pool/banked_lifo/tagged/cohort/sample.rs)
 records the actual root history message, the head's actor roster, and both
 bitmap revisions. Its receipt is issued in the root's atomic observation.
+Both pool constructors give the actor census a namespace distinct from
+the head, the two inventories, the backing registry and the debt ledger.
+For a [push](../../src/pool/banked_lifo/cohort_push/sample.rs), the
+reserved actor belongs to the pool and is absent from the parked map
+at this observation. A full roster would contain every actor. The decoded
+availability is therefore below capacity, even if another operation
+changes the head before the push proposes its replacement.
 The bounded sweep carries the corresponding bitmap revision into its first
 word confirmation. Equal revisions identify the same occupied IDs and the
 same occupation birth for each ID.

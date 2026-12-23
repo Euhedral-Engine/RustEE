@@ -34,6 +34,7 @@ use vstd::prelude::*;
 mod extension;
 mod extension_debt;
 mod first;
+mod sample;
 mod settlement;
 
 verus! {

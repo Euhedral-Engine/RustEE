@@ -80,8 +80,7 @@ impl BankedLifo {
     fn push_cohort(&self, head: &LifoHead, slot: u32) {
         let node = &self.links[slot as usize];
         loop {
-            let expected = head.fast.tagged.current();
-            let (available, id) = self.encoding.unpack(expected);
+            let (expected, available, id) = self.sample_push(head);
             if expected == self.empty() {
                 if self.try_first_push(head, node, slot, expected) {
                     return;
