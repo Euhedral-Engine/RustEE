@@ -92,6 +92,7 @@ impl<T> PublishedValue<T> {
             published.physical_parts() == parts,
             published.matches(&slots[index as int], point),
             parts.0.value().id() == slots[index as int].value.id(),
+            message.message.contains(parts.0.thread_view()),
             parts.1@.1 == point.loc(),
             parts.1@.0.timestamp == message.stamp, parts.1@.0.message_view == message.message,
             published.receipt().timestamp == message.stamp,

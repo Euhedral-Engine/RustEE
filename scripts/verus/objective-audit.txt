@@ -356,6 +356,7 @@ euhedral-data-structures/src/queues/verus/growing_physical/life.rs PosState obje
 euhedral-data-structures/src/queues/verus/growing_physical/life.rs Reader objective
 euhedral-data-structures/src/queues/verus/growing_physical/life.rs SlotRight objective
 euhedral-data-structures/src/queues/verus/growing_physical/life.rs Vacated objective
+euhedral-data-structures/src/queues/verus/growing_physical/loan.rs Loan objective
 euhedral-data-structures/src/queues/verus/ownership.rs LedgerEvent objective
 euhedral-data-structures/src/queues/verus/ownership.rs Occurrence objective
 euhedral-data-structures/src/queues/verus/ownership.rs OwnsOccurrence objective

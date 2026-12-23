@@ -4,15 +4,16 @@
 
 use crate::queues::chunk::Chunk;
 use crate::queues::chunk::empty_slots::tagged_initialization_matches;
-use crate::queues::chunk::linked_handoff::first_life;
+use crate::queues::chunk::linked_handoff::claimed;
 use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw};
 use crate::queues::core::ProducerState;
 use crate::queues::core_config::Config;
-use crate::queues::queue_utils::{INCREMENT, RESIZING, rounded_power_of_two};
+use crate::queues::queue_utils::{FULL, INCREMENT, RESIZING, rounded_power_of_two};
 use crate::queues::sp_access::QueueWord;
 use crate::queues::sp_access::verus::multi_producer::producer_state_start;
 use crate::queues::sp_access::verus::{ChunkGenerations, ResizeSample, producer_state_valid};
 use crate::queues::verus::growing_physical::life::PosState;
+use crate::queues::verus::growing_physical::shares::guarded_key;
 use crate::queues::verus::sp_credit::{represents, sees_latest};
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
@@ -25,7 +26,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
 }
 
 #[verus_verify]
-fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
+fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool) {
     let config = Config::new(2);
     proof_decl! {
         assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
@@ -86,8 +87,9 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         let tracked mut seen = seen.join(ready).join(chunk_seen).join(slots.1);
         let ghost original = lease;
         tagged_initialization_matches(original.chunk_value().slot_values(), slots);
-        let tracked (mut life, Ghost(key), consumer) = first_life(slots, &mut seen, lease);
+        let tracked (mut life, Ghost(key), consumer, reader) = claimed::first_life(slots, &mut seen, lease);
         let ghost base = seen@;
+        let tracked reader_view = seen;
         assert(tail.hist().value(initial.tail_stamp) == 0);
         let tracked mut ledger = ChunkGenerations::start(
             chunk_word, tail, chunk_stamp, initial.tail_stamp, pointer, chunk_seen@, base, consumer.borrow(),
@@ -331,5 +333,45 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
     } };
     proof! {
         assert(*retained == *granted);
+    }
+
+    proof_decl! {
+        assert(life.key == guarded_key(key, original, consumer.id()));
+        life.points[0].get_timestamp_monotonic(seen@, base);
+        let ghost claimed_share = grant.share();
+        let ghost claimed_mark = grant.right().mark.id();
+        let ghost to_publish = seen@;
+        let tracked (shared, mut sent, instance) = claimed::start(life, claimed_share, 37);
+        let ghost delivery = (life, claimed_share, 37u64, sent.id());
+    }
+    {
+        proof_with! { Tracked(grant), Ghost(life), Tracked(&shared), Tracked(instance.clone()),
+        Tracked(&mut sent), Tracked(cell), Tracked(&mut seen) }
+        claimed::publish_claimed(sampled, 37);
+    }
+    // An independent consumer sees only the initial view and holds no sender token.
+    // The second case forces a FULL read to exercise the successful path.
+    proof_decl! {
+        let tracked after = if independent { reader_view } else { seen };
+        let tracked known = if independent { None } else { Some(&sent) };
+        ThreadView::contains_trans(seen@, to_publish, base);
+        assert(after@.contains(base));
+        ThreadView::contains_trans(after@, base, original.initialized_at());
+        let tracked returned;
+    }
+    // SAFETY: The consumer has its own share and sees this chunk's initialization.
+    let front = verus_exec_expr! { unsafe {
+        borrow_raw(sampled, Tracked(consumer.borrow()), Tracked(&after))
+    } };
+    let slot = verus_exec_expr! { unsafe { front.slot_by_index(0) } };
+    let word = {
+        proof_with! { Tracked(&shared), Tracked(instance), Tracked(reader), Tracked(after),
+        Ghost(delivery), Tracked(known) => Tracked(returned) }
+        claimed::receive_claim(slot)
+    };
+    proof! {
+        if !independent { assert(word == FULL); }
+        assert(word == FULL ==> returned ==
+            Some((claimed_share, Ghost((claimed_mark, key.cells[0], 37u64)))));
     }
 }
