@@ -45,6 +45,16 @@ pub(in crate::queues) closed spec fn producer_state(
     &&& head_no_wrap(epochs, head, view)
 }
 
+/// The validity of the three histories, for the native calls that take it.
+pub(in crate::queues) proof fn producer_state_valid(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, view: ThreadView,
+)
+    requires producer_state(tails, tail, epochs, epoch, head, window, view),
+    ensures tails.valid(tail), epochs.valid(epoch), head.valid(),
+{
+}
+
 /// A load that changes no history only grows the view.
 pub(in crate::queues) proof fn state_later(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
