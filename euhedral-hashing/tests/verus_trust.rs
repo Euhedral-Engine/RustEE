@@ -1871,10 +1871,34 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "consumer boundary: advance_chunk_boundary",
         ),
         (
-            "core.rs",
-            "unsafe { self.link(old, next, tail) };\n        // Clears",
-            "core.tail.mp_finish_resize();\n        unsafe { self.link(old, next, tail) };\n        // Clears",
+            "core/assembly.rs",
+            "mod mp_resize;",
+            "#[cfg(any())] mod mp_resize;",
+            "chunk successor dispatch: expected unconditional",
+        ),
+        (
+            "core/assembly/mp_resize.rs",
+            "Growing<'a, T, S> {",
+            "Core<T, S> {",
+            "bounded offer dispatch: mp_resize requires the growth receiver",
+        ),
+        (
+            "core/assembly/mp_resize.rs",
+            "self.link(prev, next, tail);",
+            "core.tail_word().mp_finish_won(); self.link(prev, next, tail);",
             "chunk successor dispatch: mp_resize",
+        ),
+        (
+            "sp_access/native/steps.rs",
+            "self.mp_install_epoch(ticket, window);",
+            "self.mp_install_epoch(ticket, ticket);",
+            "chunk successor dispatch: mp_install_won",
+        ),
+        (
+            "sp_access/native/steps.rs",
+            "self.mp_finish_resize()",
+            "self.mp_finish_resize(); self.mp_finish_resize()",
+            "chunk successor dispatch: mp_finish_won",
         ),
         (
             "chunk.rs",

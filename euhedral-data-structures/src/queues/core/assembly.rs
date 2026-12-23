@@ -14,6 +14,7 @@ mod chunk_allocation;
 pub(in crate::queues) mod chunk_link;
 mod growing_handoff;
 pub(super) mod growth;
+mod mp_resize;
 mod producer_credit;
 mod producer_slot;
 #[cfg(verus_keep_ghost)]
@@ -169,7 +170,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         padded_get(&self.mc_lock).try_take()
     }
 
-    spec fn configuration(&self) -> Config { padded_inner(self.config) }
+    pub(super) closed spec fn configuration(&self) -> Config { padded_inner(self.config) }
 
     pub(in crate::queues) closed spec fn without_bounded_protocol(&self) -> bool {
         self.bounded_protocol@.is_none()

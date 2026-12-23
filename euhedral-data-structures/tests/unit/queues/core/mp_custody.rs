@@ -83,7 +83,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         let ghost base = seen@;
         assert(tail.hist().value(initial.tail_stamp) == 0);
         let tracked mut ledger = ChunkGenerations::start(
-            chunk_word, tail, chunk_stamp, initial.tail_stamp, pointer, chunk_seen@, base, lease,
+            chunk_word, tail, chunk_stamp, initial.tail_stamp, pointer, chunk_seen@, base, &lease,
         );
         assert(ledger.tail() == words.tail() && words.tail() == tail.loc() && words.epoch() == epoch.loc());
         let ghost first_tail;
@@ -119,11 +119,12 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
     proof_decl! {
         let ghost prior_tail = tail;
         let ghost prior_view = seen@;
+        let tracked reservation;
         let ghost claim_event;
     }
     let claim = {
         proof_with! { Tracked(&mut tail), Tracked(&epoch), Tracked(&mut progress), Tracked(&epochs), Tracked(&mut seen),
-        Ghost(first_tail), Ghost(first_epoch), Ghost(words), Ghost((0int, 2int)), Ghost(INCREMENT) => (_, Ghost(claim_event)) }
+        Ghost(first_tail), Ghost(first_epoch), Ghost(words), Ghost((0int, 2int)), Ghost(INCREMENT) => (Tracked(reservation), Ghost(claim_event)) }
         tail_word.mp_claim::<true>(first, INCREMENT)
     };
     proof_decl! {
@@ -134,21 +135,24 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         assert(before_read.contains(first_tail.observation().message));
         assert(before_read.contains(base));
         ledger.sampled_generation(chunk_word, prior_tail, stamp, before_read, read.timestamp, sampled);
-        ThreadView::contains_trans(prior_view, before_read, ledger.lease(read.timestamp).initialized_at());
-        ThreadView::contains_trans(seen@, prior_view, ledger.lease(read.timestamp).initialized_at());
+        ThreadView::contains_trans(prior_view, before_read, ledger.identity(read.timestamp).initialized_at());
+        ThreadView::contains_trans(seen@, prior_view, ledger.identity(read.timestamp).initialized_at());
         assert(prior_view.contains(before_read));
         assert(seen@.contains(base));
         let ghost sampled_slots = ledger.slots();
         ledger.advance(chunk_word, prior_tail, tail, prior_view, seen@, 0, 2, claim_event);
-        assert(ledger.holds(read.timestamp));
+        assert(ledger.knows(read.timestamp));
         assert(ledger.slots() == sampled_slots);
-        assert(ledger.lease(read.timestamp).chunk_value().slot_values().len() == ledger.slots());
+        assert(ledger.identity(read.timestamp).chunk_value().slot_values().len() == ledger.slots());
     }
     proof_decl! {
-        assert(ledger.holds(read.timestamp));
-        let tracked held = ledger.borrow_lease(read.timestamp);
-        assert(ledger.lease(read.timestamp).binds(sampled));
-        assert(seen@.contains(ledger.lease(read.timestamp).initialized_at()));
+        assert(ledger.knows(read.timestamp));
+        let tracked winner = reservation.tracked_unwrap();
+        assert(ledger.has_tail(winner.interval().1));
+        assert(ledger.generation_at(winner.interval().1) == read.timestamp);
+        let tracked held = ledger.borrow_for_claim(&winner, &lease, read.timestamp);
+        assert(ledger.identity(read.timestamp).binds(sampled));
+        assert(seen@.contains(ledger.identity(read.timestamp).initialized_at()));
     }
     // SAFETY: The claim won at the sampled write, so the pointer is that generation's live chunk.
     let granted = verus_exec_expr! { unsafe {
@@ -256,9 +260,13 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
             chunk_word, frozen_from, sampled_tail.observation().stamp, before_old_read, old_read.timestamp, old_pointer,
         );
         assert(resize.sample() == resize_sample);
-        assert(ledger.lease(old_read.timestamp).binds(old_pointer));
-        assert(resize.sample().successor_cell == ledger.lease(old_read.timestamp).chunk_value().successor_location());
+        assert(ledger.identity(old_read.timestamp).binds(old_pointer));
+        assert(resize.sample().successor_cell == ledger.identity(old_read.timestamp).chunk_value().successor_location());
         ledger.advance(chunk_word, frozen_from, tail, frozen_view, resize_seen@, 2, 2 | RESIZING, frozen_event);
+        assert(ledger.has_tail(winner.interval().1));
+        assert(ledger.generation_at(winner.interval().1) == read.timestamp);
+        assert(ledger.knows(read.timestamp));
+        assert(ledger.identity(read.timestamp) == lease);
         let ghost before_write = chunk_word;
         let ghost write_from = resize_seen@;
         let ghost wrote;
@@ -275,13 +283,30 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk() {
         assert(sees_latest(tail, write_from, resize.freeze().load_timestamp + 1));
         assert(tail.hist().get(resize.freeze().load_timestamp + 1) == Some((2 | RESIZING, resize.freeze().store_message_view)));
         assert(write_from.contains(resize.freeze().store_message_view));
-        ledger.stage_chunk(lease_next, &resize, tail, before_write, chunk_word, write_from, resize_seen@, next_pointer, wrote);
+        ledger.stage_chunk(&lease_next, &resize, tail, before_write, chunk_word, write_from, resize_seen@, next_pointer, wrote);
         assert(ledger.staged() == Some(wrote.timestamp));
+        assert(ledger.identity(wrote.timestamp) == lease_next);
         // While the chunk is staged, the tail's current write is frozen, so a peer that loaded
         // the open value cannot update it.
         if tail.hist().value(ledger.tip()) == 2 {
             ledger.frozen_tail_rejects_open_update(chunk_word, tail, 2, ledger.tip());
             assert(false);
         }
+    }
+
+    // The winning ticket still names the predecessor after the tail pointer changes.
+    proof_decl! {
+        assert(ledger.has_tail(winner.interval().1));
+        assert(ledger.knows(read.timestamp));
+        assert(ledger.generation_at(winner.interval().1) == read.timestamp);
+        assert(ledger.identity(read.timestamp) == lease);
+        let tracked prior = ledger.borrow_for_claim(&winner, &lease, read.timestamp);
+    }
+    // SAFETY: The original lease is still live and the sampled pointer belongs to the winning claim.
+    let retained = verus_exec_expr! { unsafe {
+        borrow_raw(sampled, Tracked(prior), Tracked(&seen))
+    } };
+    proof! {
+        assert(*retained == *granted);
     }
 }

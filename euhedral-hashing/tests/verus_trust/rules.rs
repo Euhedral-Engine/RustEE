@@ -2157,6 +2157,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     if file == "queues/core/assembly.rs" {
         for mount in [
             "mod chunk_allocation;",
+            "mod mp_resize;",
             "pub(in crate::queues) mod chunk_link;",
         ] {
             if !unconditional_private_module(tokens, mount) {
@@ -2220,7 +2221,34 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
     }
+    if file == "queues/sp_access/native/steps.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "mp_install_won",
+                    "{ self.mp_install_epoch(ticket, window); } ()",
+                ),
+                (
+                    "mp_finish_won",
+                    "let previous = { self.mp_finish_resize() }; previous",
+                ),
+            ],
+            "chunk successor dispatch",
+        ));
+    }
     for (source, name, body) in [
+        (
+            "queues/core/assembly/mp_resize.rs",
+            "mp_resize",
+            "let core = self.core();
+             let next = { self.allocate_chunk::<true>() };
+             { padded_get(&core.producer).write_chunk(next); }
+             { core.epoch_word().mp_install_won(tail, padded_get(&core.config).window()); }
+             unsafe { self.link(prev, next, tail); }
+             let _previous = { core.tail_word().mp_finish_won() };
+             next",
+        ),
         (
             "queues/core/assembly/chunk_allocation.rs",
             "allocate_chunk",
@@ -2263,7 +2291,9 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         if file == source {
             let head = "#[verus_verify] impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {";
             let growing = unique_item_body(tokens, head).unwrap_or(&[]);
-            let signature = if name == "link" {
+            let signature = if name == "mp_resize" {
+                "pub(in crate::queues::core) unsafe fn mp_resize("
+            } else if name == "link" {
                 "pub(in crate::queues::core) unsafe fn link("
             } else {
                 "pub(in crate::queues::core) fn allocate_chunk<const CONSUMER_ENTERED: bool>("
@@ -2351,7 +2381,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         }
         let growing = unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Growing<'_, T, S> {")
             .unwrap_or(&[]);
-        for name in ["allocate_chunk", "link"] {
+        for name in ["allocate_chunk", "link", "mp_resize"] {
             if tokens
                 .windows(2)
                 .any(|pair| pair[0].text == "fn" && pair[1].text == name)
@@ -2364,13 +2394,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ));
             }
         }
-        for name in ["sp_grow", "mp_resize"] {
-            if unique_item_start(growing, &super::tokens::tokens(&format!("fn {name}"))).is_none() {
-                problems.push((
-                    1,
-                    format!("bounded offer dispatch: {name} requires the growth receiver"),
-                ));
-            }
+        if unique_item_start(growing, &super::tokens::tokens("fn sp_grow")).is_none() {
+            problems.push((
+                1,
+                "bounded offer dispatch: sp_grow requires the growth receiver".to_owned(),
+            ));
         }
         problems.extend(required_effects(
             tokens,
@@ -2415,15 +2443,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                      ChunkEntry::wait_for_entry(waiting_for_entry);
                      unsafe { self.link(old, next, tail) };
                      unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }",
-                ),
-                (
-                    "mp_resize",
-                    "let core = self.core();
-                    let next = self.allocate_chunk::<true>();
-                    core.producer.write_chunk(next);
-                    core.producer.epoch.mp_install_epoch(tail, core.config.window());
-                    unsafe { self.link(old, next, tail) };
-                    core.tail.mp_finish_resize(); next",
                 ),
             ],
             "chunk successor dispatch",

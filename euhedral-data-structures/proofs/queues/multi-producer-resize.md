@@ -92,8 +92,9 @@ exist or open before the successor is linked. The [source audit](../../../euhedr
 checks this decision. The [resize race test](../../tests/unit/queues/core.rs)
 drains the original chunk between the full observation and the freeze.
 The checked access returns the exact read and write event on success.
-Success establishes that the sampled epoch and tail have the same
-logical position. Failure returns the value and event of a Relaxed
+A later epoch renewal alone does not invalidate a successful freeze.
+The freeze checks the tail. Its proof needs the sampled epoch and tail
+to have the same logical position if that tail is current. Failure returns the value and event of a Relaxed
 read, preserves both prior samples, and grants no resize claim.
 
 The resizer installs the producer's new chunk pointer, stores the new
@@ -243,11 +244,10 @@ The queue-level proof still needs to establish these properties.
   The [checked schedule](../../tests/unit/queues/core/mp_custody.rs)
   starts with the actual queue words, borrows the chunk after one
   successful claim, rejects a stale claim, freezes and stages the next
-  pointer. Its ledger holds a lease for every chunk write. The real LINK
-  operation must move the successor lease into successor custody. The
-  schedule therefore stops before LINK. A generation identity by itself
-  cannot justify a raw borrow. The reservation loop still needs to tie a
-  winner's outstanding slots to the FIFO lifetime guarantee above.
+  pointer, then borrows the predecessor again with the winning ticket.
+  The ledger keeps only historical identities. The schedule keeps the
+  initial lease live separately. The reservation loop still needs to
+  derive that lifetime from the winner's outstanding FIFO positions.
 
 ## Premises of the reservation loop
 
@@ -255,12 +255,19 @@ The [checked steps](../../src/queues/sp_access/native/steps.rs) cover
 loads, a claim, renewal, refusal, freeze, installation and reopening
 under their individual preconditions. Renewal checks that the tail
 sample belongs to the actual tail history. Installation preserves the
-head identity from the resize claim. The [allocation](../../src/queues/core/assembly/chunk_allocation.rs)
-and [LINK](../../src/queues/core/assembly/chunk_link.rs) operations also
-have checked contracts. The native reservation and resize bodies in
-[the queue core](../../src/queues/core.rs) still need to compose them.
-An uncommitted trial used stand-ins for allocation and LINK and assumed
-two counter bounds. It provides no verification of those bodies.
+head identity from the resize claim. The [resize body](../../src/queues/core/assembly/mp_resize.rs)
+composes [allocation](../../src/queues/core/assembly/chunk_allocation.rs),
+pointer staging, epoch installation, [LINK](../../src/queues/core/assembly/chunk_link.rs)
+and reopening. The successor lease moves into staged custody. The
+resizer authenticates its own store with the shared LINK invariant.
+The reopening Release carries that store's message, independent of
+whether the consumer has acquired LINK.
+
+The [reservation loop](../../src/queues/core.rs) still needs to supply
+the resize inputs and tie the selected generation to the lifetime of
+every outstanding grant. An uncommitted trial used stand-ins for
+allocation and LINK and assumed two counter bounds. It provides no
+verification of the native loop.
 
 | Premise | Supplied by | State |
 | --- | --- | --- |
@@ -274,7 +281,7 @@ two counter bounds. It provides no verification of those bodies.
 | Bounded refusal: observed head minus observed tail is below one period minus the window (`counter-limits.md`, "Bounded refusal") | no function: the check needs the same whole-queue bound | open, assumed in the trial; premise of `mp_refuse_full` |
 | A head store's message view contains the view of an unfrozen tail write at or above the new head (`head_append_keeps`) | consumer head publication, growing-slots work | open |
 | `allocate_chunk` returns a chunk bound to a fresh lease with `slot_values().len() == slots()` and an initialization view the loop view contains | `core/assembly/chunk_allocation.rs` | verified for `Growing::allocate_chunk` under its recycler and view preconditions |
-| The recycler matches the queue and the producer holds the take right and its view, with no single-producer tickets | the frozen resizer | open at the allocation call |
-| The installed resize claim records the LINK store for the staged successor before the tail reopens | `Growing::link` publishes the tag and returns the writer's receipt | shared store verified. Recording that receipt on the MP claim and transferring the unique successor lease remain open |
-| Distinct slots within one grant, and a claim in the new generation | the schedule of the consumer and the epoch renewal | open (see the end of the custody paragraph) |
+| The recycler matches the queue and the producer holds the take right and its view, with no single-producer tickets | the frozen resizer | required on entry to resize and checked at allocation |
+| The installed resize claim records the LINK store for the staged successor before the tail reopens | `Growing::link` publishes the tag and returns the writer's receipt | verified in the resize body. The caller must supply the shared tag, vacant boundary slot, predecessor lease and successor word |
+| Distinct slots within one grant, and a claim in the new generation | the schedule of the consumer and the epoch renewal | open in the reservation loop |
 | `std::hint::spin_loop` changes no ghost state | trusted specification, `sp_access/verus/specifications.rs` | trusted |
