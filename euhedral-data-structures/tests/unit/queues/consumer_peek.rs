@@ -346,6 +346,125 @@ fn the_held_compact_front_is_polled_once_after_two_peeks<T: CompactPointer>(item
     }
 }
 
+#[verus_verify]
+#[verus_spec(with Tracked(credit): Tracked<OpenInvariantCredit>, Tracked(poll_credit): Tracked<OpenInvariantCredit>)]
+fn a_handle_holding_a_compact_front_is_released_after_peeks_and_a_poll<T: CompactPointer>(
+    item: T,
+    again: bool,
+    poll: bool,
+) {
+    proof! { assert(1 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked mut sending; let tracked receiving; let tracked start; }
+    let (queue, mut producer, mut consumer) = {
+        proof_with! { => (Tracked(sending), Tracked(receiving), Tracked(start)) }
+        PointerSpscQueue::<T>::bounded_with_handles(1)
+    };
+    proof_decl! {
+        single_requires_exclusive_ownership();
+        producer.can_release_at(sending@);
+        consumer.can_release_at(receiving@);
+        queue.bound_handle_start_at_core(1, &start, &producer, &consumer);
+        let ghost actors = start.attached.unwrap();
+        let ghost core = &*consumer.arc();
+        crate::queues::chunk::empty_slots::compact_parking_id::<T>(core.compact_bounded_protocol());
+        assert(core.reader_matches_start(start, consumer.carried_reader()));
+        assert(consumer.carried_reader().unwrap().parking_receipt().is_some());
+        crate::queues::chunk::empty_slots::compact_bounded_slots_match(
+            core.compact_bounded_protocol(), actors.binding@.slot_values(), actors.key@,
+            bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+        core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+        let ghost reader = consumer.carried_reader().unwrap().physical();
+        let ghost receiving_start = receiving@;
+        let ghost sending_start = sending@;
+        sending = sending.join(start.words_seen).join(start.allocation_seen).join(start.checkout_seen);
+        let ghost before = sending@;
+        let ghost role = producer.carried().unwrap();
+        ThreadView::contains_trans(before, sending_start, role.required_view());
+        assert(bounded_offer_ready(&*producer.arc(), actors, role, before));
+        assert(PointerSlot::<T>::matches_reader(core, reader));
+        let ghost credit_and_write;
+        let ghost published;
+        let tracked enqueued;
+    }
+    // SAFETY: The producer holds this bounded queue's original writer.
+    let offered = unsafe {
+        proof_with! {
+            Ghost(actors), Tracked(&start), Tracked(&mut sending)
+                => (_, Ghost(credit_and_write), Ghost(published), Tracked(enqueued))
+        }
+        producer.offer_bounded_checked(item)
+    };
+    proof_decl! {
+        assert(offered == Ok(()));
+        let tracked enqueued = enqueued.tracked_unwrap();
+        let ghost write = credit_and_write.1.unwrap();
+        let ghost history = write.publication.history();
+        let tracked mut view = sending.join(receiving);
+        let ghost peek_start = view@;
+        ThreadView::contains_trans(peek_start, receiving_start, actors.slots_seen@);
+        ThreadView::contains_trans(peek_start, actors.slots_seen@, actors.allocation_seen@);
+        ThreadView::contains_trans(peek_start, sending@, published);
+        assert(published == write.tail.message_view);
+        ThreadView::contains_trans(peek_start, published, history.release.message_view);
+        consumer.can_release_at(peek_start);
+        let ghost observed;
+        let ghost borrowed_value;
+        let ghost _second;
+    }
+    // SAFETY: The consumer owns this exact stationary allocation's enrolled reader.
+    let borrowed = {
+        let peeked = unsafe {
+            proof_with! { Tracked(&mut view), Tracked(credit) => Ghost(observed) }
+            consumer.peek_first_bounded()
+        };
+        proof! {
+            borrowed_value = if let Some(value) = peeked { Some(*value) } else { None };
+        }
+        peeked.is_some()
+    };
+    proof! {
+        let ghost front = observed.slot;
+        assert(front.point.loc() == history.after.loc());
+        ThreadView::contains_trans(write.before_publish, before, reader@.seen);
+        ThreadView::contains_trans(history.seen_before, write.before_publish, reader@.seen);
+        ThreadView::contains_trans(front.before, peek_start, history.release.message_view);
+        read_after_publication(front, core::ptr::null_mut::<u8>(), history.before, history.after,
+            history.seen_before, history.release, reader@.seen);
+        assert(borrowed);
+    }
+    proof_decl! {
+        consumer.can_release_at(view@);
+    }
+    if again {
+        // SAFETY: The consumer holds the front and the lease of its own reader.
+        let _again = unsafe {
+            proof_with! { Tracked(&mut view) => Ghost(_second) }
+            consumer.peek_again_bounded()
+        };
+    }
+    if poll {
+        proof_decl! { let tracked _polled_evidence; }
+        // SAFETY: The consumer holds the front and the lease of its own reader.
+        let _polled = unsafe {
+            proof_with! { Tracked(&mut view), Tracked(Some(poll_credit)) => Tracked(_polled_evidence) }
+            consumer.poll_bounded_checked()
+        };
+    }
+    proof_decl! {
+        let ghost released;
+        let tracked _flag_released;
+    }
+    // The handle is droppable after each of the four sequences, whatever came last.
+    {
+        proof_with! { Tracked(&mut view) => (Ghost(released), Tracked(_flag_released)) }
+        consumer.release_claim()
+    }
+    proof! {
+        assert(consumer.carried().is_none() && consumer.carried_reader().is_none());
+        assert(consumer.held_front().is_none());
+    }
+}
+
 verus! {
 
 broadcast use group_thread_view_axioms;
