@@ -133,6 +133,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 == S::physical_cell(prior.chunk_value().slot_values()[self.slot_index(position)]),
             sees_latest(final(slot).tag, final(view)@, linked.1@.receipt().timestamp),
             vacant < linked.1@.receipt().timestamp,
+            linked.1@.receipt().message_view.contains(old(view)@),
         opens_invariants any
     )]
     pub(in crate::queues) unsafe fn link(
