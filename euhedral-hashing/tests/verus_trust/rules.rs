@@ -10,6 +10,7 @@
 //!
 //! A trusted file may hold anything.
 
+use super::sha256::sha256;
 use super::tokens::{Token, is_ident_start};
 
 /// The `verifier::` attributes allowed in every proven file.
@@ -456,7 +457,12 @@ fn exact_atomic_callback_loop(body: &[Token], expected: &[Token]) -> bool {
         })
 }
 
-fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+/// Verus contracts can contain braces before the final no_unwind clause.
+fn method_bounds(
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<(usize, usize, usize)> {
     let mut declarations = tokens
         .windows(2)
         .enumerate()
@@ -465,8 +471,27 @@ fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
     if declarations.next().is_some() {
         return None;
     }
-    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
-    let end = close_of(tokens, open);
+    let open = (head + 2..tokens.len()).find(|&at| {
+        tokens[at].text == "{" && before_brace.is_none_or(|before| tokens[at - 1].text == before)
+    })?;
+    Some((head, open, close_of(tokens, open)))
+}
+
+pub(super) fn method_sha(
+    lines: &[&str],
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<String> {
+    let (head, _, end) = method_bounds(tokens, method, before_brace)?;
+    let source = lines
+        .get(tokens[head].line - 1..tokens[end].line)?
+        .join("\n");
+    Some(sha256(source.as_bytes()))
+}
+
+fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+    let (_, open, end) = method_bounds(tokens, method, None)?;
     tokens.get(open + 1..end)
 }
 
@@ -1207,7 +1232,8 @@ const DETACHED_POP: &str = "euhedral-data-structures/src/pool/banked_lifo/cohort
 const SIZE_CLASS_SETTLE: &str = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
 const RECORD_PIN: &str = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
 const METADATA_BITMAP: &str = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
-const EPOCH_ALLOCATION: &str = "euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs";
+pub(super) const EPOCH_ALLOCATION: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs";
 
 /// Only the native allocation retry may omit a termination bound. Keep the inner scan bounded.
 fn epoch_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {

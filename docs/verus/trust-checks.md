@@ -50,8 +50,10 @@ decreases clauses.
 The [epoch allocation retry](../../euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs)
 uses the decreases exception only on `BankedLifo::new_epoch`. The source
 check requires its verified receiver, native signature, single retry
-loop, bounded allocation call and progress check. Verus ties success
-to the charged allocation. Each miss preserves that charge and witnesses
+loop, bounded allocation call and progress check. A pin on the method
+body checks that the returned history is the same accumulator extended
+on every miss. Verus ties success to the charged allocation.
+Each miss preserves that charge and witnesses
 a later bitmap revision. A caller can lose repeatedly while other
 threads change the bitmap. System-wide progress still needs a separate
 argument.

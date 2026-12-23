@@ -123,8 +123,10 @@ The [epoch retry](../../src/pool/banked_lifo/epoch_allocate.rs) keeps the
 same unused charge and uses the last observation of each failed scan as
 the next scan's revision floor. It checks first and last physical word
 observations and records a strictly later registered change on each miss.
-Success returns the epoch started with that charge and the view entering
-the successful scan. This accounts for interference during epoch allocation.
+Success returns the epoch started with that charge, the view entering
+the successful scan, and the accumulated observations. Verus checks
+each entry and its revision order. The [source audit](../../../docs/verus/trust-checks.md)
+pins the loop and return so the caller receives every recorded miss.
 The enclosing push still needs to connect its actual charge to this call.
 A proof of system-wide progress also requires the record allocation census
 and a progress argument across the enclosing retries.

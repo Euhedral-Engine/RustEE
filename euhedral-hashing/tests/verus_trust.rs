@@ -50,6 +50,9 @@ const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
 const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
+// The method returns the same accumulator that it extends after every failed epoch scan.
+const EPOCH_RETRY_SHA256: &str = "bcc0b629e8bcd21f4806df2cdef9510a424074e944c6bcff5b6640a7a7669b6b";
+
 const SIZE_CLASS_POOL: &str = "euhedral-data-structures/src/pool/size_class_pool.rs";
 const SIZE_CLASS_CONSTRUCTION: &str =
     "euhedral-data-structures/src/pool/size_class_pool/construction.rs";
@@ -109,6 +112,23 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             lines.push((
                 1,
                 "callback ownership: audited source differs from its pin".to_owned(),
+            ));
+        }
+        if source.path == rules::EPOCH_ALLOCATION
+            && (found != Label::Proven
+                || rules::method_sha(
+                    &source.text.lines().collect::<Vec<_>>(),
+                    tokens,
+                    "new_epoch",
+                    None,
+                )
+                .as_deref()
+                    != Some(EPOCH_RETRY_SHA256))
+        {
+            lines.push((
+                1,
+                "epoch retry history: the method differs from the audited accumulator and return"
+                    .to_owned(),
             ));
         }
         if let Some((_, expected_label, expected_sha)) = SIZE_CLASS_ARRAY_SOURCES
@@ -559,6 +579,35 @@ fn only_the_charged_epoch_retry_can_omit_a_termination_bound() {
         "euhedral-data-structures/src/pool/banked_lifo/pin.rs",
     ] {
         assert!(names(&check_retry(file, allocation), "unchecked code"));
+    }
+}
+
+#[test]
+fn epoch_allocation_returns_every_observed_miss() {
+    let path = rules::EPOCH_ALLOCATION;
+    let source = read_source(&workspace().join(path));
+    let allocation = source.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, allocation).is_empty());
+    let result = "let tracked result = (attempt.started.tracked_unwrap()";
+    for wrong in [
+        allocation.replace("Ghost(misses)", "Ghost(Seq::empty())"),
+        allocation.replace(result, &format!("misses = Seq::empty(); {result}")),
+        allocation.replace(
+            result,
+            &format!("let ghost misses = Seq::empty(); {result}"),
+        ),
+        allocation.replace("Tracked(prior)", "Tracked(None)"),
+        allocation.replace("floor = Some(revision);", "floor = None;"),
+        allocation.replace(
+            "misses.push(progress@)",
+            "misses.push((progress@.0, progress@.0))",
+        ),
+        allocation.replace(
+            "proof_with! { |= Tracked(result) }",
+            "proof_with! { |= Tracked(other) }",
+        ),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "epoch retry history"));
     }
 }
 
