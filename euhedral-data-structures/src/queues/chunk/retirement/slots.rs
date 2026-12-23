@@ -148,14 +148,14 @@ pub(in crate::queues::chunk) proof fn pack_compact<T: CompactPointer>(
 ) -> (tracked packet: CompactTerminal<T>)
     requires
         compact_key(slots, key), terminal_valid(key, state, seen, held_ticket(held)),
-        remaining_from(key, state, 0, held_ticket(held)), held_matches(slots, key, state, held),
+        remaining_from(key, state, 0, held_ticket(held)), held_matches(slots, key, state, held, seen),
     ensures
         PointerSlot::<T>::suffix(slots, packet, 0, seen),
         forall |t: int| #[trigger] PointerSlot::<T>::items(packet).contains_key(t)
             <==> state.1.contains_key(t) || held_ticket(held) == Some(t),
         forall |t: int| #[trigger] state.1.contains_key(t) && held_ticket(held) != Some(t)
             ==> PointerSlot::<T>::items(packet)[t] == packed_item(state.1[t].0),
-        held matches Some(h) ==> PointerSlot::<T>::items(packet)[h.ticket] == h.read.item(),
+        held matches Some(h) ==> PointerSlot::<T>::items(packet)[h.ticket] == h.read.value().item(),
 {
     CompactTerminal { key, state, held }
 }
@@ -170,7 +170,7 @@ impl<T: CompactPointer> SlotRetirement for PointerSlot<T> {
         &&& compact_key(original, key)
         &&& terminal_valid(key, terminal.state, seen, held)
         &&& remaining_from(key, terminal.state, first, held)
-        &&& held_matches(original, key, terminal.state, terminal.held)
+        &&& held_matches(original, key, terminal.state, terminal.held, seen)
     }
 
     closed spec fn drained(terminal: Self::Terminal) -> bool {
@@ -183,7 +183,7 @@ impl<T: CompactPointer> SlotRetirement for PointerSlot<T> {
         let tickets = terminal.state.1;
         let kept = Map::new(tickets.dom(), |ticket: int| packed_item(tickets[ticket].0));
         match terminal.held {
-            Some(h) => kept.insert(h.ticket, h.read.item()),
+            Some(h) => kept.insert(h.ticket, h.read.value().item()),
             None => kept,
         }
     }
@@ -254,7 +254,7 @@ fn drop_compact_terminal<T: CompactPointer>(
             point = word;
             tip_stamp = stamp@;
             let tracked CompactHeld { ticket: _ticket, read } = held.tracked_unwrap();
-            readable = Some(read);
+            readable = Some(read.into_inner(view));
             rest_held = None;
         } else {
             let tracked (left, word, stamp, result) = take_terminal(key, state, index, view@, held_ticket(held));

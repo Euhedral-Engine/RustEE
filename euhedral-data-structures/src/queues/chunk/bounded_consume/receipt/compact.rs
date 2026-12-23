@@ -7,12 +7,12 @@ use crate::queues::chunk::boxed_storage::CompactReadParts;
 use crate::queues::chunk::boxed_storage::bounded_poll_types::{
     CompactEnqueueEvidence, CompactPollEvidence,
 };
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::compact_payload::physical::CompactOffer;
 use crate::queues::chunk::{CompactPointer, PointerSlot, ReceiverFront};
 use crate::queues::consumer_reader::ReaderLease;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use crate::queues::chunk::compact_payload::physical::CompactOffer;
 
 #[cfg(verus_keep_ghost)]
 use super::{

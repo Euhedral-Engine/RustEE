@@ -3,6 +3,9 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::cleanup::Dropped;
+use crate::queues::chunk::bounded_consume::BoundedRead;
+use crate::queues::chunk::bounded_consume::receipt::compact_offer;
+use crate::queues::chunk::boxed_storage::bounded_poll_types::CompactEnqueueEvidence;
 use crate::queues::chunk::compact_payload::physical as compact;
 use crate::queues::chunk::compact_payload::physical::packed_item;
 use crate::queues::chunk::empty_slots::sealed::{self, Sealed};
@@ -13,6 +16,8 @@ use crate::queues::chunk::retirement::packet::{
 use crate::queues::chunk::retirement::slots::{pack_compact, pack_tagged};
 use crate::queues::chunk::tagged_payload::physical as tagged;
 use crate::queues::chunk::{Chunk, CompactPointer, PointerSlot, TaggedSlot};
+use crate::queues::consumer_claim::teardown::FreeRoles;
+use crate::queues::core::Core;
 use crate::queues::core::assembly::FirstChunkBinding;
 use crate::queues::verus::bounded_physical::live::PhysicalWriter;
 use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
@@ -232,4 +237,53 @@ fn scan_quiescent_compact<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>
     }
     proof_with! { |= Tracked(dropped) }
     ()
+}
+
+/// The claimed front yields a drop receipt for the original enqueue, together with all later tickets.
+#[verus_verify]
+#[verus_spec(owned =>
+    with Tracked(producer): Tracked<FreeRoles>, Tracked(consumer): Tracked<FreeRoles>,
+        Tracked(view): Tracked<ViewSeen>, Tracked(enqueue): Tracked<CompactEnqueueEvidence<T>>
+        -> dropped: Tracked<Map<int, Dropped<T>>>
+    requires
+        !old(core).without_bounded_protocol(),
+        old(core).compact_bounded_protocol().matches_core(old(core)),
+        !producer.locked(), !consumer.locked(),
+        producer.holds_writer_role(), consumer.holds_reader_role(), !consumer.reader_unparked(),
+        producer.visible_in(view@), consumer.visible_in(view@),
+        producer.writer_id() == old(core).compact_bounded_protocol().writer_id(),
+        consumer.reader_id() == old(core).compact_bounded_protocol().reader_id(),
+        consumer.flag() == old(core).role_fields().consumer_flag().id(),
+        consumer.parking() == Some(old(core).compact_bounded_protocol().parking_identity()),
+        old(core).initial_allocation_view() matches Some(initial) && view@.contains(initial),
+        PointerSlot::<T>::enqueued(enqueue).registry == old(core).compact_bounded_protocol().registry_id(),
+        PointerSlot::<T>::enqueued(enqueue).ticket == consumer.first(),
+        consumer.first() < producer.writer_end(),
+    ensures
+        final(core).allocation_retired(), owned.terminal_empty(),
+        dropped@.contains_key(consumer.first()),
+        dropped@[consumer.first()].value() == PointerSlot::<T>::enqueued(enqueue).item,
+        forall |ticket: int| #[trigger] dropped@.contains_key(ticket)
+            <==> consumer.first() <= ticket < producer.writer_end(),
+    opens_invariants any
+    no_unwind
+)]
+unsafe fn the_claimed_front_is_dropped_with_the_remaining_items<T: CompactPointer>(
+    core: &mut Core<T, PointerSlot<T>>,
+) -> Box<Chunk<T, PointerSlot<T>>> {
+    proof_decl! {
+        let tracked offer = compact_offer(enqueue);
+        let tracked dropped: Map<int, Dropped<T>>;
+    }
+    // SAFETY: The exclusive owner withdrew both free roles and retained their views.
+    let mut chunk = unsafe {
+        proof_with! { Tracked(producer), Tracked(consumer), Tracked(view), Tracked(Some(&offer)) }
+        core.teardown_bounded()
+    };
+    {
+        proof_with! { => Tracked(dropped) }
+        chunk.drop_slots();
+    }
+    proof_with! { |= Tracked(dropped) }
+    chunk
 }

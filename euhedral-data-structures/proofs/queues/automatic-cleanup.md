@@ -54,114 +54,57 @@ and proves that its Relaxed successor read returns null. The recovered Box
 contains the original slot sequence. The caller must already hold a view
 covering initialization.
 
+## Bounded teardown
+
+The exclusive owner withdraws the two free roles before recovering the
+original allocation. The writer must have finished its reservation. The
+consumer supplies its physical reader with no outstanding word loan.
+Together their views cover the initialization of the slots, prior clears
+and every remaining publication's Release view.
+
+An idle reader leaves every item in the publication window. After a compact
+peek, the claimed front sits one ticket before that window. Its slot still
+holds the published word, but the reader has moved the only readable lease
+into the queue's parking slot. The consumer flag carries a receipt for that
+slot. Teardown checks the receipt against the reader, flag and parking
+identity and recovers the claim and lease. The claim identifies the
+original enqueue in the registry. The lease stays under the destructor's
+receiving view until the scan reaches its slot.
+
 The [bounded scan clients](../../tests/unit/queues/chunk/terminal_scan.rs)
-consume the exact terminal permissions for the recovered slot sequence. Their
-single pass checks tagged and compact disposal in place, visits every slot,
-and accounts for each current publication or vacancy without unwinding.
-Each slot's disposal returns the `Dropped` receipt of the value it destroyed,
-and the whole pass returns a map from ticket to receipt whose domain is
-exactly the full tickets of the terminal state. Both scan clients prove that
-the map equals the window's recorded rights, each ticket with its value: the
-installed state carries the items of the packed rights, and the packed rights
-are the window's. The scan accounts for no held front and no reservation, and
-a vacancy is the empty word, so a link word cannot occur in a slot. After a
-caught panic a receipt still means that the destructor ran, though perhaps not
-to its end. A slot function that skipped
-a payload could not produce its receipt. The same holds for the bounded ring:
-a refused push returns the receipt of the box it destroyed, and the ring's
-teardown returns receipts for exactly the entries between the taker and
-returner positions, each with the value of the lease the window held for that
-ticket.
-Automatic Core destruction still needs to transfer the actual quiescent slot
-state and its matching unclaimed reader to that scan. Final visibility must
-cover the recovered allocation's initialization, the reader's clear history,
-and each remaining publication's recorded Release view. The receiving view
-belongs to the same adopted allocation and is used only during destruction.
-Each link in a growing queue needs its own allocation custody.
+check the terminal permissions for the recovered slot sequence. Every slot
+has a word permission and either a vacancy or a publication. At the claimed
+ticket the scan checks the exact word history, timestamp and publication
+view and uses the held lease. It takes all other payload rights from the
+window. Each step removes one slot and its right. After the final slot
+there are no remaining rights or held lease.
 
-`quiesce` takes the slot custody out of the bounded invariant once the
-producer right is returned and no reservation is held. What it returns,
-`TaggedQuiescent` or `CompactQuiescent`, says that every slot holds a current
-publication or is vacant, so no slot is unknown, and that a reader is present
-and unclaimed. The reader is either the parked one, taken back with its
-parking receipt, or the unparked one the caller withdrew from the consumer
-flag; exactly one of the two is given. The state exports the item of every
-remaining publication, equal to the payload each right of the window holds,
-the window's first ticket (the reader's ticket) and its end (the producer's
-end), and the views of the producer and the reader. A final view that covers
-those two views is enough: `covered_by` follows, because the producer's view
-covers every remaining publication and the reader's covers the initialization.
-`into_terminal` turns that state and the final receiving view into the
-terminal scan's input and keeps the items. The proven clients in
-`terminal_scan.rs`, one per payload kind, go from these inputs through
-`quiesce_slots`, `quiescent_covered_from_views` and `terminal_of_quiescent` to
-the scan and conclude that the dropped tickets are exactly the window's.
+The scan returns a map from ticket to `Dropped` receipt. Its domain runs
+from the published consumer head to the producer end, excluding the end.
+The compact client passes an accepted enqueue for the claimed ticket
+through `teardown_bounded` and checks the receipt's value against that
+enqueue. A receipt records a destructor invocation even if the destructor
+panicked and cleanup caught the panic. The bounded ring likewise accounts
+for each remaining lease and returns a drop receipt for a refused box.
 
-The state also keeps the publication journal and its match with the window
-(`active_matches` is part of `valid`), and exports the registry the
-publications were offered under. For a publication that was offered under that
-registry at a ticket in the window, `offered_is_item` proves the item kept for
-the ticket is the item that was offered. The clients take such an offer and
-conclude that the receipt dropped for its ticket holds the offered value, not
-only that some item with that ticket was dropped. The offer is the
-`TaggedOffer` or `CompactOffer` that wraps the record the registry returns
-with each accepted push (`record_released`); the push path hands that record to
-its caller and nothing keeps it, so wrapping one is a proof-side step for
-whoever holds it, and only the clients and `teardown_bounded` take an offer.
+## Connection to automatic destruction
 
-`teardown_bounded` (one per payload kind, beside the payload's physical state)
-composes these steps for a Core that owns its protocol: it takes the bounded
-protocol out of the Core, quiesces it, joins the final view, installs the
-terminal packet in the original first chunk and returns that chunk, whose plain
-destructor then runs the scan once. It is proven, with no trusted body. Its
-contract: the chunk comes back terminal-ready, with the protocol's slots, and
-its remaining items are exactly the tickets from the reader's ticket to the
-writer's end; for an offer of the same registry at a ticket in that range, the
-item installed for the ticket is the offered item. The first chunk's all-vacant state is carried from the initial
-allocation, so the install needs no extra assumption. The one new
-`requires` about visibility is that the final view contains the initial
-allocation's view, the writer's view and the reader's view; for a Core that
-came from an `Arc`, the last handle's release followed by the acquire fence is
-what supplies it, and that fence is the reviewed native assumption, not
-something the proof derives. An exclusive read of the role flag cannot supply
-the view instead: the weak-memory atomic has no exclusive read, because no
-rule of the underlying model has the premise it would need.
+`RoleFlags::withdraw_free_roles` takes the flag invariants apart and exposes
+the roles, their enrollment identities and the views at handback.
+`teardown_bounded` uses those roles to install the terminal permissions in
+the original first chunk. The checked client scans the chunk explicitly
+and returns the empty allocation. The native `Drop for Core` path still
+needs a verified connection to role withdrawal, the scan and final
+deallocation.
 
-`teardown_bounded` takes the two role flags as `FreeRoles`, which
-`QueueClaim::withdraw_free_roles` (in `queues/consumer_claim/teardown.rs`)
-returns: the flag's shared invariant is taken out (the flag is no longer
-`ready()`), opened, and its parked writer and reader come back with whether a
-handle still held the flag and the view of the last write. The conversions to
-the physical writer and reader need the destructor's view to include the flag's
-last write (and, for the startup case, the construction-time view).
-
-Still assumed by the caller (open premises, stated as `requires`, never as
-assumptions):
-- Both flags are free: `!producer.locked()` and `!consumer.locked()`, and the
-  final view contains each flag's last write (`visible_in`). Informally: when
-  the last `Arc` drops, every handle that held one has released its flag and
-  the dropping thread sees it. That is the owner's statement, not a fact in the
-  proof; a leaked handle leaks the Core. The writer and reader the flags hold
-  must be the protocol's (`writer_id`, `reader_id` equalities), which is the
-  link between the flags' enrollment and the protocol.
-- A queue with a multi role has no enrolled reader or writer in the flag
-  (`reader_head` and `writer_head` are `None` and the enrollment is empty), so
-  `withdraw_free_roles` yields no role for it and there is no bounded protocol
-  to quiesce. Such a Core takes the plain path (nothing was ever published
-  through a bounded protocol) and `teardown_bounded` does not apply.
-- The way to reach the two `QueueClaim`s from `&mut Core` needs a wrapper in
-  `role_access.rs`, which this change does not edit; until it exists the
-  accessor has no production caller.
-- The final view's provenance (the last `Arc` drop's acquire).
-- A front the reader still holds claimed at the last drop (peek, drop the
-  handle, drop the queue) is not covered: `quiesce` takes an unclaimed reader.
-  The claimed cell would count as ticket first minus one, with its item from
-  the parked packet's readable right, and the terminal state would be the
-  window plus that cell. That needs a terminal preparation for a claimed
-  reader in the bounded physical state and the final contract of the parked
-  front packet; neither exists yet.
-- No production caller of `teardown_bounded` exists until `Drop for Core`
-  dispatches to it for bounded queues.
+The caller must establish that both flags are free and their roles belong
+to the protocol. A parked compact claim also needs the flag and parking
+identities. The caller's view must cover the last writes to both flags,
+startup views where present, and the initial allocation. The proof does
+not derive those facts from the last `Arc` release and acquire fence.
+Tagged teardown accepts an unclaimed reader. Multi-role queues without
+enrolled single roles do not use this bounded protocol. Each link in a
+growing queue needs its own allocation custody.
 
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate

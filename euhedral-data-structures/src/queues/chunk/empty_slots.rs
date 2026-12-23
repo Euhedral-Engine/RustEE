@@ -605,7 +605,7 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
         assert(Self::reader_parking(protocol) == protocol.reader_parking_id());
         sealed::quiescent_inputs(writer, reader, receipt, protocol.reader_parking_id(), reader_id);
         assert(protocol.writer_id() == writer_id && protocol.reader_id() == reader_id);
-        protocol.quiesce(writer, reader, receipt)
+        protocol.quiesce(writer, reader, receipt, None)
     }
 
     proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, seen: ThreadView)

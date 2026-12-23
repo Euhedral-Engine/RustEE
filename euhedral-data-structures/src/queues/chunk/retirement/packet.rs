@@ -18,7 +18,7 @@ use crate::queues::verus::bounded_physical::{
 use crate::queues::verus::bounded_spsc::Window;
 use crate::queues::verus::front_history::FrontMessage;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
-use euhedral_weak_memory::thread_view::{Objective, ThreadView};
+use euhedral_weak_memory::thread_view::{Objective, ThreadView, ViewAt};
 use std::ptr;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
@@ -42,7 +42,7 @@ pub tracked struct TaggedTerminal<T> {
 #[verifier::reject_recursive_types(T)]
 pub tracked struct CompactHeld<T: CompactPointer> {
     pub(in crate::queues::chunk) ghost ticket: int,
-    pub(in crate::queues::chunk) tracked read: CompactRead<T>,
+    pub(in crate::queues::chunk) tracked read: ViewAt<CompactRead<T>>,
 }
 
 #[allow(dead_code, reason = "the terminal permissions are erased")]
@@ -62,18 +62,19 @@ pub(in crate::queues::chunk) open spec fn held_ticket<T: CompactPointer>(held: O
 
 /// The held readable value belongs to the word its ticket's cell holds: it is the lease of that publication.
 pub(in crate::queues::chunk) open spec fn held_matches<T: CompactPointer>(
-    slots: Seq<PointerSlot<T>>, key: CompactKey<T>, state: CompactParts<T>, held: Option<CompactHeld<T>>,
+    slots: Seq<PointerSlot<T>>, key: CompactKey<T>, state: CompactParts<T>, held: Option<CompactHeld<T>>, seen: ThreadView,
 ) -> bool {
     match held {
         None => true,
         Some(h) => {
             let index = key.index(h.ticket);
             &&& held_cell(key, state, h.ticket)
+            &&& seen.contains(h.read.thread_view())
             &&& index < slots.len()
-            &&& h.read.matches(&slots[index as int], state.0[index].0)
-            &&& h.read.raw() == state.3@.0[index].1.word
-            &&& h.read.stamp() == state.3@.0[index].1.stamp
-            &&& h.read.required_view() == state.3@.0[index].1.message
+            &&& h.read.value().matches(&slots[index as int], state.0[index].0)
+            &&& h.read.value().raw() == state.3@.0[index].1.word
+            &&& h.read.value().stamp() == state.3@.0[index].1.stamp
+            &&& h.read.value().required_view() == state.3@.0[index].1.message
         },
     }
 }

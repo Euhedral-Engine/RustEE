@@ -67,6 +67,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::float::FloatBitsProperties",
     "vstd::invariant::InvariantPredicate",
     "vstd::invariant::OpenInvariantCredit",
+    "vstd::invariant::create_open_invariant_credit",
     "vstd::modes::tracked_swap",
     "vstd::multiset::Multiset",
     "vstd::multiset::group_multiset_axioms",
@@ -1614,7 +1615,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         }
         problems.extend(required_effects(tokens, &[
             ("drop_tagged_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { (Tracked(TaggedTerminal { key, state: rest }), Tracked(dropped)) }"),
-            ("drop_compact_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { (Tracked(CompactTerminal { key, state: rest }), Tracked(dropped)) }"),
+            ("drop_compact_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { (Tracked(CompactTerminal { key, state: rest, held: rest_held }), Tracked(dropped)) }"),
         ], "chunk slot scan must invoke the native leaf"));
     }
     if file == "queues/chunk/tagged_payload.rs" {

@@ -11,6 +11,8 @@ use vstd::resource::Loc;
 #[cfg(verus_keep_ghost)]
 use super::claim_namespace;
 #[cfg(verus_keep_ghost)]
+use crate::queues::chunk::compact_payload::ParkingReceipt;
+#[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::parked_reader_matches;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::PhysicalReader;
@@ -53,6 +55,7 @@ impl FreeRoles {
         }
         &&& self.reader matches Some(r) ==> {
             &&& parked_reader_matches(r, self.flag, self.parking)
+            &&& r.1.1 matches Some(receipt) ==> Some(receipt.value().id()) == self.parking
             &&& self.reaches(match r.1.1 {
                 Some(receipt) => receipt.thread_view(),
                 None => r.1.0@.seen,
@@ -103,8 +106,10 @@ impl FreeRoles {
     /// The end of the idle writer's window.
     pub(in crate::queues) closed spec fn writer_end(&self) -> int { self.writer.unwrap().value().writer()@.end as int }
 
-    /// The first ticket still in the queue, which the idle reader is at.
-    pub(in crate::queues) closed spec fn first(&self) -> int { self.reader.unwrap().1.0@.ticket as int }
+    pub(in crate::queues) closed spec fn flag(&self) -> Loc { self.flag }
+
+    /// The first ticket still in the queue includes a front the reader has claimed but not taken.
+    pub(in crate::queues) closed spec fn first(&self) -> int { self.reader.unwrap().1.0@.published }
 
     /// `view` includes the flag's last write and the construction-time view its roles were parked under.
     pub(in crate::queues) closed spec fn visible_in(&self, view: ThreadView) -> bool {
@@ -134,6 +139,36 @@ impl FreeRoles {
         writer
     }
 
+    /// Recover the reader and, for a claimed front, the receipt for its parked readable.
+    pub(in crate::queues) proof fn into_reader_and_receipt(tracked self, tracked view: ViewSeen)
+        -> (tracked out: (PhysicalReader, Option<ParkingReceipt>))
+        requires self.visible_in(view@), !self.locked(), self.holds_reader_role(),
+        ensures
+            out.0.id() == self.reader_id(), !out.0@.parked, !out.0@.loaned(),
+            view@.contains(out.0@.seen), out.0@.published == self.first(),
+            out.1.is_none() == self.reader_unparked(),
+            out.1.is_none() ==> out.0@.at_published_head(),
+            out.1 matches Some(receipt) ==> {
+                &&& Some(receipt.id()) == self.parking()
+                &&& receipt.matches_reader(out.0, self.flag())
+            },
+    {
+        use_type_invariant(&self);
+        let tracked (_head, (reader, receipt)) = self.reader.tracked_unwrap();
+        let ghost seen = if receipt.is_some() { receipt.unwrap().thread_view() } else { reader@.seen };
+        if self.latest.contains(seen) {
+            ThreadView::contains_trans(view@, self.latest, seen);
+        } else {
+            ThreadView::contains_trans(view@, self.startup.unwrap(), seen);
+        }
+        if receipt.is_some() {
+            ThreadView::contains_trans(view@, seen, reader@.seen);
+            (reader, Some(receipt.tracked_unwrap().into_inner(view)))
+        } else {
+            (reader, None)
+        }
+    }
+
     /// The idle reader, for a destructor whose view includes the flag's last write.
     pub(in crate::queues) proof fn into_reader(tracked self, tracked view: ViewSeen) -> (tracked out: PhysicalReader)
         requires self.visible_in(view@), !self.locked(), self.holds_reader_role(), self.reader_unparked(),
@@ -142,13 +177,7 @@ impl FreeRoles {
             out.id() == self.reader_id(), !out@.claimed(), !out@.parked, view@.contains(out@.seen), out@.ticket == self.first(),
     {
         use_type_invariant(&self);
-        let tracked (_head, (reader, _receipt)) = self.reader.tracked_unwrap();
-        if self.latest.contains(reader@.seen) {
-            ThreadView::contains_trans(view@, self.latest, reader@.seen);
-        } else {
-            ThreadView::contains_trans(view@, self.startup.unwrap(), reader@.seen);
-        }
-        reader
+        self.into_reader_and_receipt(view).0
     }
 }
 
@@ -163,6 +192,7 @@ pub(in crate::queues) open spec fn withdrawn(
     &&& after.writer_head() == before.writer_head()
     &&& after.enrollment_id() == before.enrollment_id()
     &&& roles.startup() == before.initial_reader_view()
+    &&& roles.flag() == before.id()
     &&& roles.holds_writer_role() == (enrollment is Some && before.writer_role())
     &&& roles.holds_reader_role() == (enrollment is Some && before.reader_role())
     &&& (!before.writer_role() || roles.locked()) ==> roles.writer().is_none()

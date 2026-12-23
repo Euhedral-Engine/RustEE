@@ -458,3 +458,41 @@ fn terminal_custody_preserves_the_original_chunk_layout() {
     retain_send::<NativeChunk<u64, TaggedSlot<u64>>>();
     retain_send::<Chunk<u64, TaggedSlot<u64>>>();
 }
+
+#[test]
+fn bounded_pointer_queue_drops_the_peeked_front_and_each_later_item_once() {
+    use crate::queues::PointerSpscQueue;
+    use std::sync::atomic::AtomicUsize;
+
+    for capacity in [1, 2, 4] {
+        let (queue, mut producer, mut consumer) =
+            PointerSpscQueue::<AlignedItem>::bounded_with_handles(capacity);
+        // Start the final interval in the last slot so the later tickets wrap to lower indices.
+        for id in 0..capacity - 1 {
+            let item = AlignedItem::new(id as u64, Arc::new(AtomicUsize::new(0)));
+            assert!(producer.offer(item).is_ok());
+            assert_eq!(consumer.poll().expect("offered item").id(), id as u64);
+        }
+        let counts: Vec<_> = (0..capacity)
+            .map(|_| Arc::new(AtomicUsize::new(0)))
+            .collect();
+        for (id, drops) in counts.iter().enumerate() {
+            assert!(
+                producer
+                    .offer(AlignedItem::new(id as u64, drops.clone()))
+                    .is_ok()
+            );
+        }
+        assert_eq!(consumer.peek().expect("front").id(), 0);
+        assert_eq!(consumer.peek().expect("same front").id(), 0);
+        drop(consumer);
+        drop(producer);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Acquire), 0);
+        }
+        drop(queue);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Acquire), 1);
+        }
+    }
+}

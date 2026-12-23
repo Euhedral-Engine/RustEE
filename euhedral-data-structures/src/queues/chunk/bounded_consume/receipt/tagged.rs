@@ -7,12 +7,12 @@ use crate::queues::chunk::boxed_storage::bounded_poll_types::{
     TaggedEnqueueEvidence, TaggedPollEvidence,
 };
 use crate::queues::chunk::boxed_storage::{TaggedReadParts, TaggedVacancy};
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::tagged_payload::physical::TaggedOffer;
 use crate::queues::chunk::{ReceiverFront, TaggedSlot};
 use crate::queues::consumer_reader::ReaderLease;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use crate::queues::chunk::tagged_payload::physical::TaggedOffer;
 
 #[cfg(verus_keep_ghost)]
 use super::{

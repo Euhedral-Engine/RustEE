@@ -7,11 +7,15 @@ use crate::queues::core::Core;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::physical::{CompactBoundedState, CompactOffer};
+use super::parked_front::{ParkedCompactFront, canonical::parking_namespace};
+#[cfg(verus_keep_ghost)]
+use super::physical::CompactOffer;
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::teardown::FreeRoles;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::create_open_invariant_credit;
 
 verus! {
 broadcast use group_thread_view_axioms;
@@ -26,8 +30,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
     /// # Safety
     /// The caller is the exclusive destructor. `producer` and `consumer` are the two role flags of this queue
     /// taken apart, both free when last written, and `view` includes both their last writes (the view the
-    /// destructor holds after every handle's release). The idle reader holds no parking receipt: a claimed
-    /// front is not handled here.
+    /// destructor holds after every handle's release). A claimed front belongs to this queue's parking slot.
     #[allow(
         dead_code,
         reason = "the checked bounded destructor dispatch is composed separately"
@@ -39,7 +42,11 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             !old(self).without_bounded_protocol(),
             old(self).compact_bounded_protocol().matches_core(old(self)),
             !producer.locked(), !consumer.locked(),
-            producer.holds_writer_role(), consumer.holds_reader_role(), consumer.reader_unparked(),
+            producer.holds_writer_role(), consumer.holds_reader_role(),
+            !consumer.reader_unparked() ==> {
+                &&& consumer.flag() == old(self).role_fields().consumer_flag().id()
+                &&& consumer.parking() == Some(old(self).compact_bounded_protocol().parking_identity())
+            },
             producer.visible_in(view@), consumer.visible_in(view@),
             producer.writer_id() == old(self).compact_bounded_protocol().writer_id(),
             consumer.reader_id() == old(self).compact_bounded_protocol().reader_id(),
@@ -57,7 +64,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
                 &&& owned.terminal_items().contains_key(o.ticket())
                 &&& owned.terminal_items()[o.ticket()] == o.item()
             },
-        opens_invariants [old(self).compact_bounded_protocol().namespace()]
+        opens_invariants [old(self).compact_bounded_protocol().namespace(), parking_namespace()]
         no_unwind
     )]
     pub(in crate::queues) unsafe fn teardown_bounded(&mut self) -> Box<Chunk<T, PointerSlot<T>>> {
@@ -66,12 +73,29 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             let ghost binding = self.binding_for_slots(protocol_values);
             let tracked mut view = view;
         }
+        let _borrowed = self.borrow_compact_bounded_protocol();
+        proof_decl! {
+            let tracked credit = create_open_invariant_credit();
+            let tracked (reader, receipt) = consumer.into_reader_and_receipt(view);
+            let tracked writer = producer.into_writer(view);
+            let tracked held = if receipt.is_some() {
+                let tracked mut parked = receipt.tracked_unwrap();
+                let tracked protocol = _borrowed.get();
+                let tracked front = ParkedCompactFront::retire_current(self, protocol, credit, &reader, &mut parked, view);
+                let tracked (held, received) = protocol.retain_for_scan(reader, front, view);
+                ThreadView::contains_trans(received@, view@, writer@.seen);
+                ThreadView::contains_trans(received@, view@, self.initial_allocation_view().unwrap());
+                ThreadView::contains_refl(received@);
+                view = received;
+                Some(held)
+            } else {
+                None
+            };
+        }
         let _protocol = self.take_bounded_protocol();
         proof_decl! {
             let tracked protocol = _protocol.get();
-            let tracked writer = producer.into_writer(view);
-            let tracked reader = consumer.into_reader(view);
-            let tracked quiescent = protocol.quiesce(writer, Some(reader), None);
+            let tracked quiescent = protocol.quiesce(writer, Some(reader), None, held);
         }
         // SAFETY: The exclusive destructor owns the original allocation and no loan is live.
         let mut owned = unsafe {
