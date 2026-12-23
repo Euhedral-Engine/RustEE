@@ -6,6 +6,7 @@ use vstd::tokens::InstanceId;
 
 use super::super::encoding::FIRST_EPOCH;
 use super::super::link::initial_links;
+use super::super::tagged::census::CensusSource;
 use super::super::trusted::epoch_charges::{ChargePred, DirectCharges, epoch_charges};
 use super::super::trusted::{ActorPhase, IdStart, LinkOwner, SlotActorCatalog, SlotActorPermits};
 use super::super::{BankedLifo, LifoHead};
@@ -31,7 +32,7 @@ pub(in crate::pool) open spec fn backing_namespace(
     1 + if record_max > epoch_max { record_max } else { epoch_max }
 }
 
-pub(in crate::pool::banked_lifo) open spec fn epoch_inventory_namespace(
+pub(in crate::pool) open spec fn epoch_inventory_namespace(
     records: (int, int, int, int), epochs: (int, int, int),
 ) -> int {
     let backing = backing_namespace(records, epochs);
@@ -41,6 +42,10 @@ pub(in crate::pool::banked_lifo) open spec fn epoch_inventory_namespace(
 impl BankedLifo {
     pub(in crate::pool) closed spec fn record_inventory_namespace(&self) -> int {
         self.free_records.inventory_namespace()
+    }
+
+    pub(in crate::pool) closed spec fn epoch_inventory_namespace(&self) -> int {
+        self.free_epochs.inventory_namespace()
     }
 }
 
@@ -55,6 +60,17 @@ impl LifoHead {
         &&& counters != head && counters != inventory
         &&& inventory != head && inventory != backing
         &&& backing != head && debt != backing && debt != head
+    }
+
+    pub(in crate::pool) open spec fn census_ready(&self, lifo: &BankedLifo, roster: RosterInvariant) -> bool {
+        let head = self.cohort_namespace();
+        let records = lifo.record_inventory_namespace();
+        let epochs = lifo.epoch_inventory_namespace();
+        let actors = roster.namespace();
+        &&& roster.constant() == (lifo.slot_actor_id(), lifo.capacity())
+        &&& epochs != records && epochs != head && epochs != lifo.backing_namespace()
+        &&& actors != head && actors != records && actors != epochs
+        &&& actors != lifo.debt_namespace() && actors != lifo.backing_namespace()
     }
 
     pub(in crate::pool::banked_lifo) proof fn project_record_operations(&self, lifo: &BankedLifo, ready: BankedReady)
@@ -273,6 +289,30 @@ impl BankedLifo {
         &&& ready.direct_charge_range() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
     }
 
+    pub(in crate::pool::banked_lifo) proof fn push_source<'a>(
+        tracked &'a self, head: &LifoHead, ready: BankedReady, tracked roster: &'a RosterInvariant,
+        tracked actor: &'a SlotActor, link_ns: int, view: ThreadView,
+    ) -> (tracked source: CensusSource<'a>)
+        requires
+            head.uses(self, link_ns), head.record_operations_ready(self, ready), self.storage_ready(ready),
+            head.census_ready(self, *roster), actor.instance_id() == self.slot_actor_id(), actor.value().can_sponsor_record(),
+        ensures
+            source.authority_visible(view), source.candidate == Some(actor),
+            *source.records == self.free_records, *source.epochs == self.free_epochs,
+            source.registered(self.free_records.start_id(), self.free_epochs.keys(), self.slot_actor_id(),
+                self.capacity(), head.cohort_namespace(), self.backing_id(), self.debt_id()),
+    {
+        head.project_record_operations(self, ready);
+        head.project_cohort(self, link_ns);
+        head.project_cohort_namespace();
+        CensusSource {
+            records: &self.free_records, epochs: &self.free_epochs, roster,
+            backing: self.allocator_backing(), debts: self.allocator_debts(),
+            candidate: Some(actor), sponsor: None, survivor: None, history: None, completed: None,
+            holder: None, raw: None, rejected: None, proposal: None, payment: None,
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn record_allocation_range(&self, ready: BankedReady)
         requires self.storage_ready(ready),
         ensures self.record_allocation_shape(), self.free_records.started(ready.record_registration().0),
@@ -422,6 +462,7 @@ impl BankedLifo {
             result.1.direct_charge_range() == Set::<int>::range(2 * capacity as int, 3 * capacity as int),
             self.backing_namespace() == backing_namespace(record_ns, epoch_ns),
             self.record_inventory_namespace() == record_inventory_namespace(record_ns),
+            self.epoch_inventory_namespace() == epoch_inventory_namespace(record_ns, epoch_ns),
     {
         self.confirm_head_input(initial.owners(), view, link_ns, full);
         self.project_quota_layout(capacity);
