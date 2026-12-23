@@ -6,6 +6,7 @@ another crate's function, which keeps that crate's name; and on small logs writt
 
 import pathlib
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -38,6 +39,186 @@ ROOT_FILES = {
     crate: [vir_trust.ProvenFile(f"{crate}/src/m.rs", f"{crate}::m", "fn f() {}")]
     for crate in ("a", "b")
 }
+
+
+class MountedProofClients(unittest.TestCase):
+    CLIENT = "tests/unit/queues/core/actual_arc_role_control.rs"
+    MOUNT = '#[cfg(verus_keep_ghost)] #[path = "../../' + CLIENT + '"] mod actual_arc_role_control;'
+    MODULE = "c::queues::actual_arc_role_control"
+
+    def setUp(self):
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["c"]\n')
+        self.write("Cargo.toml", '[package]\nname = "c"\n')
+        self.write("verus-files.toml", f'proven = ["{self.CLIENT}"]\n')
+        self.write("src/lib.rs", "mod queues;")
+        self.write("src/queues/mod.rs", self.MOUNT)
+        self.write(self.CLIENT, "proof fn client() {}")
+
+    def write(self, relative, text):
+        path = self.root / "c" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def client_record(self, source, module):
+        return (
+            f'(@ "c/src/queues/../../{source}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::client) '
+            f':owning_module {module} :mode Proof :body (Block)))\n'
+        )
+
+    def nested_clients(self):
+        child = "tests/unit/queues/core/scan.rs"
+        grandchild = "tests/unit/queues/core/scan/packet.rs"
+        self.write("verus-files.toml", f'proven = ["{self.CLIENT}", "{child}", "{grandchild}"]\n')
+        self.write(self.CLIENT, "mod scan; proof fn client() {}")
+        self.write(child, "mod packet; proof fn client() {}")
+        self.write(grandchild, "proof fn client() {}")
+        proven, sourced = vir_trust.read_proven(self.root)
+        records = [
+            self.client_record(self.CLIENT, self.MODULE),
+            self.client_record(child, self.MODULE + "::scan"),
+            self.client_record(grandchild, self.MODULE + "::scan::packet"),
+        ]
+        return proven, sourced, records
+
+    def test_each_nested_client_supplies_only_its_own_body(self):
+        proven, sourced, records = self.nested_clients()
+        self.assertEqual(vir_trust.check({"c": "".join(records)}, proven, {"c"}, sourced), [])
+        for index, client in enumerate(proven["c"]):
+            for missing in ("", records[index].replace(":body (Block)", ":body None")):
+                with self.subTest(client=client.path, missing=missing):
+                    incomplete = records.copy()
+                    incomplete[index] = missing
+                    self.assertEqual(
+                        vir_trust.check({"c": "".join(incomplete)}, proven, {"c"}, sourced),
+                        [f"{client.path}: no Exec or Proof function body in its module `{client.module}`"],
+                    )
+
+    def test_nested_clients_reject_unlisted_and_inconsistent_records_even_beside_valid_bodies(self):
+        proven, sourced, records = self.nested_clients()
+        packet = records[-1]
+        for wrong in (
+            packet.replace("scan/packet.rs", "scan.rs"),
+            packet.replace("::packet::client", "::client"),
+            packet.replace("::packet::client", "::packet::"),
+            packet.replace("::packet :mode", " :mode"),
+            packet.replace("packet", "unknown"),
+        ):
+            with self.subTest(wrong=wrong):
+                problems = vir_trust.check({"c": "".join(records) + wrong}, proven, {"c"}, sourced)
+                self.assertTrue(any(": VIR function" in problem for problem in problems), problems)
+        unlisted = {"c": proven["c"][:-1]}
+        problems = vir_trust.check({"c": "".join(records)}, unlisted, {"c"}, sourced)
+        self.assertTrue(any(": VIR function" in problem for problem in problems), problems)
+
+    def test_a_mounted_stub_needs_its_own_verified_twin_body(self):
+        flat = (*vir_trust.read_proven(self.root), [self.client_record(self.CLIENT, self.MODULE)])
+        for proven, sourced, records in (flat, self.nested_clients()):
+            file = proven["c"][-1]
+            for mode in ("Exec", "Proof"):
+                record = records[-1].replace(":mode Proof", f":mode {mode}")
+                stub = record.replace("::client)", "::extra)").replace(
+                    ":body (Block)", ":attrs (FunctionAttrs :is_external_body true) :body None"
+                )
+                twin = record.replace("::client)", "::_VERUS_VERIFIED_extra)")
+                opposite = "Proof" if mode == "Exec" else "Exec"
+                mixed_twin = twin.replace(f":mode {mode}", f":mode {opposite}")
+                mixed_stub = stub.replace(f":mode {mode}", f":mode {opposite}")
+                spec_twin = twin.replace(f":mode {mode}", ":mode Spec")
+                log = "".join(records) + stub
+                with self.subTest(client=file.path, mode=mode):
+                    self.assertEqual(vir_trust.check({"c": log + twin}, proven, {"c"}, sourced), [])
+                for invalid in (
+                    "",
+                    mixed_twin,
+                    twin + mixed_twin,
+                    mixed_twin + twin,
+                    mixed_stub + twin,
+                    mixed_stub + mixed_twin,
+                    twin + spec_twin,
+                    twin + twin.replace(":body (Block)", ":body None"),
+                    twin.replace(":body (Block)", ":body None"),
+                    twin.replace(":body (Block)", ":body ()"),
+                    spec_twin,
+                    spec_twin.replace("queues/core/", "unknown/").replace(
+                        f":owning_module {file.module}", ":owning_module c::other"
+                    ),
+                    twin.replace("queues/core/", "unknown/"),
+                    twin.replace(f":owning_module {file.module}", ":owning_module c::other"),
+                    twin.replace("_VERUS_VERIFIED_extra", "_VERUS_VERIFIED_other"),
+                ):
+                    with self.subTest(client=file.path, mode=mode, invalid=invalid):
+                        problems = vir_trust.check({"c": log + invalid}, proven, {"c"}, sourced)
+                        self.assertTrue(any(problem.startswith(file.path + ":") for problem in problems), problems)
+
+    def test_the_active_mount_supplies_the_client_source_and_vir_module(self):
+        proven, sourced = vir_trust.read_proven(self.root)
+        client, = proven["c"]
+        self.assertEqual((client.path, client.module), ("c/" + self.CLIENT, self.MODULE))
+        self.assertIn(self.MODULE, sourced["c"])
+        path = "c/" + self.CLIENT
+        span = f"c/src/queues/../../{self.CLIENT}"
+        body = self.client_record(self.CLIENT, self.MODULE)
+        self.assertEqual(vir_trust.check({"c": body}, proven, {"c"}, sourced), [])
+        for wrong in (
+            "",
+            body.replace(":body (Block)", ":body None"),
+            body.replace(self.MODULE + "::client", "c::queues::other::client"),
+            body.replace(span, "c/src/queues/mod.rs"),
+        ):
+            with self.subTest(wrong=wrong):
+                unrelated = root_function("c", "Exec", "(Block)")
+                problems = vir_trust.check({"c": unrelated + wrong}, proven, {"c"}, sourced)
+                self.assertIn(f"{path}: no Exec or Proof function body in its module `{self.MODULE}`", problems)
+
+    def test_the_clients_function_name_and_owner_must_agree(self):
+        proven, sourced = vir_trust.read_proven(self.root)
+        path = "c/" + self.CLIENT
+        module = "c::t%queues::t%actual_arc_role_control"
+        for mode in ("Exec", "Proof"):
+            honest = (
+                f'(@ "{path}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::_VERUS_VERIFIED_client) '
+                f':owning_module {module} :mode {mode} :body (Block)))\n'
+            )
+            self.assertEqual(vir_trust.check({"c": honest}, proven, {"c"}, sourced), [])
+            assume = "(Block (> AssertAssume :is_assume true :expr (False) :msg None))"
+            for source, name, owner in (
+                (path, module + "::client", ""),
+                (path, module + "::client", ":owning_module c::t%queues::t%different"),
+                (path, module + "::t%nested::client", f":owning_module {module}"),
+                ("c/src/queues/mod.rs", module + "::client", f":owning_module {module}"),
+                ("c/src/queues/mod.rs", module + "::client", ":owning_module c::t%queues"),
+                ("c/src/queues/mod.rs", "c::t%queues::other", f":owning_module {module}"),
+            ):
+                with self.subTest(mode=mode, source=source, name=name, owner=owner):
+                    log = (
+                        f'(@ "{source}:1:1: 1:21 (#0)" (Function :name (Fun :path {name}) '
+                        f'{owner} :mode {mode} :body {assume}))'
+                    )
+                    problems = vir_trust.check({"c": honest + log}, proven, {"c"}, sourced)
+                    self.assertTrue(any(problem.startswith(f"{path}: VIR function") for problem in problems), problems)
+
+    def test_unmounted_inactive_mismatched_and_ambiguous_clients_are_rejected(self):
+        for declaration, problem in (
+            ("", "no module"),
+            (self.MOUNT.replace("verus_keep_ghost", "test"), "no module"),
+            (self.MOUNT.replace(self.CLIENT, "tests/unit/queues/other.rs"), "no module"),
+            (self.MOUNT + self.MOUNT.replace("mod actual_arc_role_control", "mod again"), "ambiguous module"),
+        ):
+            with self.subTest(declaration=declaration):
+                self.write("src/queues/mod.rs", declaration)
+                with self.assertRaisesRegex(ValueError, problem):
+                    vir_trust.read_proven(self.root)
+
+    def test_a_missing_or_aliased_client_is_rejected(self):
+        client = self.root / "c" / self.CLIENT
+        client.unlink()
+        with self.assertRaisesRegex(ValueError, "expected a regular proof client"):
+            vir_trust.read_proven(self.root)
+        client.symlink_to(self.root / "Cargo.toml")
+        with self.assertRaisesRegex(ValueError, "expected a regular proof client"):
+            vir_trust.read_proven(self.root)
 
 
 class VirTrust(unittest.TestCase):
