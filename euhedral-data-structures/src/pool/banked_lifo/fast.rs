@@ -243,14 +243,15 @@ impl FastHead {
     )]
     fn activate_bank(&self, frozen: u64, bank: usize) -> bool {
         let gate = &self.banks[bank];
-        proof_decl! { let tracked reopened; }
+        proof_decl! { let tracked outcome; }
         let opened = {
-            proof_with! { Tracked(&mut *vs) => Tracked(reopened) }
+            proof_with! { Tracked(&mut *vs) => Tracked(outcome) }
             gate.try_reopen()
         };
         let Ok(_) = opened else { return false };
         let proposed = cursor(frozen as u32, bank as u32);
         proof_decl! {
+            let tracked (reopened, _refusal) = outcome;
             let tracked opened = reopened.tracked_unwrap();
             let tracked permit = Some(opened.activation);
         }
@@ -268,10 +269,9 @@ impl FastHead {
         };
         let Err(_) = result else { return true };
         proof_decl! { let tracked permit = receipt.1.tracked_unwrap(); }
-        {
-            proof_with! { Tracked(vs), Tracked(permit), Tracked(None) }
-            gate.close()
-        }
+        proof_decl! { let tracked closure; }
+        proof_with! { Tracked(vs), Tracked(permit), Tracked(None) => Tracked(closure) }
+        gate.close();
         true
     }
 
@@ -360,8 +360,9 @@ impl FastHead {
             proof! {
                 assert(bank_of(self.tagged.banks(), expected) == gate.id());
             }
-            proof_with! { Tracked(vs), Tracked(permit), Tracked(receipt.2) }
-            gate.close()
+            proof_decl! { let tracked closure; }
+            proof_with! { Tracked(vs), Tracked(permit), Tracked(receipt.2) => Tracked(closure) }
+            gate.close();
         }
         proof! { mutation.extend(self.tagged.loc(), self.tagged.history_id(), caller, changed_view, caller, vs@); }
         proof_decl! { let tracked finished = (Some(mutation), receipt.3, receipt.5); }

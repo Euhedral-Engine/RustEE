@@ -155,8 +155,9 @@ impl FastHead {
                         requires state & 0x8000_0000_0000_0000u64 == 0,
                             state != 0x7fff_ffff_ffff_ffffu64,;
                 }
+                proof_decl! { let tracked refusal; }
                 let attempt = {
-                    proof_with! { Tracked(&mut *vs) }
+                    proof_with! { Tracked(&mut *vs) => Tracked(refusal) }
                     gate.try_enter(state)
                 };
                 match attempt {
@@ -176,7 +177,8 @@ impl FastHead {
                                 Ok((fresh, reader))
                             };
                         }
-                        proof_with! { Tracked(&mut *vs) }
+                        proof_decl! { let tracked departed; }
+                        proof_with! { Tracked(&mut *vs) => Tracked(departed) }
                         reader.release();
                         proof_decl! { let tracked observed; }
                         expected = {
@@ -292,7 +294,8 @@ impl FastHead {
                     self.tagged.sample()
                 };
                 proof_decl! { let ghost after = vs@; }
-                proof_with! { Tracked(&mut *vs) }
+                proof_decl! { let tracked departed; }
+                proof_with! { Tracked(&mut *vs) => Tracked(departed) }
                 reader.release();
                 if confirmed == word {
                     proof! {
@@ -330,7 +333,8 @@ impl FastHead {
                 self.replace_guarded(&reader, word, next)
             };
             proof_decl! { let ghost after_change = vs@; }
-            proof_with! { Tracked(&mut *vs) }
+            proof_decl! { let tracked departed; }
+            proof_with! { Tracked(&mut *vs) => Tracked(departed) }
             reader.release();
             if changed {
                 proof_decl! {
