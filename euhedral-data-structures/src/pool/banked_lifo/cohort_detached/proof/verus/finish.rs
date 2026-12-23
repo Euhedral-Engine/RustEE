@@ -19,7 +19,8 @@ verus! {
 pub(in crate::pool::banked_lifo) tracked struct DetachedCheckout {
     pub tracked owner: LinkOwner,
     pub tracked actors: SlotActors,
-    pub tracked retired: Option<EpochRetirement>,
+    /// The charge returned to the actor before checkout.
+    pub ghost retired: Option<EpochRetirement>,
     pub ghost cursor: CursorStep,
     pub ghost before_word: u64,
     pub ghost after_word: u64,

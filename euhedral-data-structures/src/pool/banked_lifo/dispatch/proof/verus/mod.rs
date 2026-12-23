@@ -1,7 +1,9 @@
 // verus: proven
 //! A slot carries the same three exclusive rights through bitmap and head operations.
 
-use crate::pool::banked_lifo::trusted::tags::{LatestSample, MarkObservation, TaggedMutation};
+use crate::pool::banked_lifo::trusted::tags::{
+    CohortReady, LatestSample, MarkObservation, TaggedMutation,
+};
 use crate::pool::banked_lifo::trusted::{
     ActorPhase, LinkDirectory, LinkOwner, RawActorRight, SlotActor, owns_write,
 };
@@ -11,6 +13,7 @@ use vstd::tokens::InstanceId;
 
 verus! {
 
+pub(in crate::pool) type ReadyOnRollover = Option<CohortReady>;
 pub(in crate::pool) type SlotCustody = (LinkOwner, SlotActor, RawActorRight);
 pub(in crate::pool) type TaggedStep = (Option<TaggedMutation>, Option<LatestSample>, Option<MarkObservation>);
 

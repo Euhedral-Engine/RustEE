@@ -193,7 +193,7 @@ impl TaggedHead {
                     && evidence@.5 == if push_pin.is_some() { Some(push_pin.unwrap().1) } else { None }
                     && evidence@.6.is_none() && evidence@.0.prior_debt.is_none()
                     && evidence@.8.actor == actor_edit.actor && evidence@.8.idle == actor_edit.idle
-                    && evidence@.8.member.is_none() && evidence@.8.drain.is_none()
+                    && evidence@.8.member.is_none() && evidence@.8.drain.is_none() && evidence@.8.direct.is_none()
             },
             evidence@.7@.is_some() == (result.is_ok() && push_pin.is_some()),
             evidence@.7@.is_some() ==> {
