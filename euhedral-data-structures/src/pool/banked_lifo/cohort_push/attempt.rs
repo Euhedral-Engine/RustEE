@@ -246,6 +246,9 @@ impl BankedLifo {
         proof! {
             let checked = view@;
             let pair = (available, id);
+            if validated.raw.is_some() && validated.raw.unwrap().units.is_some() {
+                carries_raw_single(validated.raw.unwrap().units.unwrap().token.multiset(), Some(actor.key()));
+            }
             if pinned {
                 mark.element().1.preserve_links(entered, checked);
                 head.initial_epoch.forward_initial(entered, checked);
@@ -257,7 +260,6 @@ impl BankedLifo {
                     self.project_record_at(id);
                     self.record_startup_namespaces(*ready, id);
                     let units = validated.pin.unwrap().units.unwrap();
-                    carries_raw_single(units.token.multiset(), Some(actor.key()));
                     let epoch = units.publication.value().epoch;
                     if epoch.birth.is_some() {
                         self.epoch_allocation_entry(*ready, epoch.index());

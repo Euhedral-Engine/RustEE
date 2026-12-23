@@ -405,3 +405,24 @@ fn pushing_past_a_closed_cohort_releases_its_predecessor() {
     assert_eq!(lifo.pop(&head), Some(2));
     assert_eq!(lifo.pop(&head), None);
 }
+
+#[test]
+fn extension_links_to_the_new_occupation_after_a_repeated_head_word() {
+    let lifo = BankedLifo::new(5, true).unwrap();
+    let head = lifo.head(true);
+    stage(&head, cursor(0, COHORT));
+    assert_eq!(lifo.pop(&head), Some(0));
+    assert_eq!(lifo.pop(&head), Some(1));
+    let (expected, available, id) = lifo.sample_push(&head);
+    assert_eq!(available, 3);
+    assert_eq!(lifo.pop(&head), Some(2));
+    assert_eq!(lifo.records[id].refs.load(Acquire), 0);
+    lifo.push(&head, 0);
+    assert_eq!(head.fast.tagged.current(), expected);
+    assert!(lifo.pin(&head, expected, id));
+    assert!(lifo.try_extend_push(&head, &lifo.links[1], 1, expected, available, id));
+    for item in [1, 0, 3, 4] {
+        assert_eq!(lifo.pop(&head), Some(item));
+    }
+    assert_eq!(lifo.pop(&head), None);
+}
