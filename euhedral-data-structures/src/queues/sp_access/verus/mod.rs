@@ -16,11 +16,12 @@ pub(in crate::queues) use history::{
 };
 pub(in crate::queues) use multi_producer::{
     ChunkGenerations, MpQueueWords, ResizeClaim, ResizeSample, TailReservation, claim_keeps,
-    coherent, distinct_tickets_differ_in_position, epoch_append_keeps,
-    epoch_load_before_recurrence, epoch_no_wrap, epoch_no_wrap_later, epoch_no_wrap_latest,
-    head_append_keeps, head_covered, head_covered_after_tail_write, head_covered_initial,
-    head_no_wrap, read_credit, renewal_distance, tail_load_before_recurrence, tail_no_wrap,
-    tail_no_wrap_later, tail_no_wrap_latest,
+    claim_won, coherent, distinct_tickets_differ_in_position, epoch_append_keeps,
+    epoch_load_before_recurrence, epoch_loaded, epoch_no_wrap, epoch_no_wrap_later,
+    epoch_no_wrap_latest, freeze_won, head_append_keeps, head_covered,
+    head_covered_after_tail_write, head_covered_initial, head_no_wrap, producer_state, read_credit,
+    renewal_distance, renewal_won, state_later, tail_load_before_recurrence, tail_loaded,
+    tail_no_wrap, tail_no_wrap_later, tail_no_wrap_latest,
 };
 pub(in crate::queues) use single_producer::{
     CreditRenewal, ProducerParts, ProducerPositions, ProducerTickets,

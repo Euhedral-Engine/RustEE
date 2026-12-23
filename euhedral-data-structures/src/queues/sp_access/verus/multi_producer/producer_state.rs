@@ -1,0 +1,230 @@
+// verus: proven
+//! The state a producer's reservation loop carries, bundled in one closed predicate.
+//!
+//! Each step of the loop (a load, a renewal, a claim, a freeze) has one lemma that takes the
+//! state before the step and the native step's postcondition, and returns the state after it.
+//! The loop body then holds only native calls and one lemma call per branch.
+
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, LoadData, UpdateData, group_view_history, load_acquire, load_timestamp_in_view,
+    update_success,
+};
+use euhedral_weak_memory::thread_view::ThreadView;
+use std::sync::atomic::Ordering;
+use vstd::prelude::*;
+
+use super::coherence::{
+    claim_keeps, coherent, epoch_append_keeps, epoch_load_before_recurrence, epoch_no_wrap,
+    epoch_no_wrap_after_gap_write, epoch_no_wrap_at_tip, epoch_no_wrap_later, frozen_append_keeps,
+    read_credit, tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_at_tip,
+    tail_no_wrap_later,
+};
+use super::head_cover::{
+    head_covered, head_covered_after_tail_write, head_covered_at, head_no_wrap, head_no_wrap_later,
+    head_no_wrap_renewed, head_no_wrap_same_position,
+};
+use super::{MpEpochHistory, MpTailHistory};
+use crate::queues::queue_utils::RESIZING;
+use crate::queues::sp_access::verus::{HeadRight, TicketEvidence};
+use crate::queues::verus::sp_credit::TICKET_PERIOD;
+
+verus! {
+
+broadcast use group_view_history;
+
+/// Everything the loop knows about the three words at one view.
+pub(in crate::queues) closed spec fn producer_state(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, view: ThreadView,
+) -> bool {
+    &&& tails.valid(tail) &&& epochs.valid(epoch) &&& head.valid()
+    &&& coherent(tails, tail, epochs, epoch, window)
+    &&& head_covered(tails, tail, head)
+    &&& tail_no_wrap(tails, tail, view)
+    &&& epoch_no_wrap(epochs, epoch, view)
+    &&& head_no_wrap(epochs, head, view)
+}
+
+/// A load that changes no history only grows the view.
+pub(in crate::queues) proof fn state_later(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, before: ThreadView, after: ThreadView,
+)
+    requires producer_state(tails, tail, epochs, epoch, head, window, before), after.contains(before),
+    ensures producer_state(tails, tail, epochs, epoch, head, window, after),
+{
+    tail_no_wrap_later(tails, tail, before, after);
+    epoch_no_wrap_later(epochs, epoch, before, after);
+    head_no_wrap_later(epochs, head, before, after);
+}
+
+/// The tail load: the loaded stamp is within one period of the tip.
+pub(in crate::queues) proof fn tail_loaded(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, before: ThreadView, after: ThreadView,
+    read: TicketEvidence,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, before), after.contains(before),
+        read.recorded(tail, after), tail.hist().contains_timestamp(read.observation().stamp),
+        load_timestamp_in_view(tail, before, after, read.observation().stamp),
+    ensures
+        producer_state(tails, tail, epochs, epoch, head, window, after),
+        tails.before_recurrence(read.observation().stamp),
+{
+    tail_load_before_recurrence(tails, tail, before, after, read.observation().stamp);
+    state_later(tails, tail, epochs, epoch, head, window, before, after);
+}
+
+/// The epoch load after an unfrozen tail load: credit lies in the tail's window.
+pub(in crate::queues) proof fn epoch_loaded(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, before: ThreadView, after: ThreadView,
+    tail_read: TicketEvidence, epoch_read: TicketEvidence, epoch_load: LoadData,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, before), after.contains(before),
+        tail_read.recorded(tail, before), tail_read.observation().ticket & RESIZING == 0,
+        load_acquire(epoch, before, after, epoch_read.observation().ticket, epoch_load.timestamp,
+            epoch_load.message_view),
+        epoch_read.observation().stamp == epoch_load.timestamp,
+        epoch.hist().contains_timestamp(epoch_read.observation().stamp),
+    ensures
+        producer_state(tails, tail, epochs, epoch, head, window, after),
+        epochs.before_recurrence(epoch_read.observation().stamp),
+        tails.positions()[tail_read.observation().stamp] % 2 == 0,
+        epochs.positions()[epoch_read.observation().stamp] % 2 == 0,
+        tails.positions()[tail_read.observation().stamp] <= epochs.positions()[epoch_read.observation().stamp],
+        tail.hist().is_max_timestamp(tail_read.observation().stamp)
+            ==> epochs.positions()[epoch_read.observation().stamp]
+                <= tails.positions()[tail_read.observation().stamp] + window,
+{
+    epoch_load_before_recurrence(epochs, epoch, before, after, epoch_read.observation().stamp);
+    read_credit(tails, tail, epochs, epoch, window, tail_read, epoch_read, before, after, epoch_load);
+    state_later(tails, tail, epochs, epoch, head, window, before, after);
+}
+
+/// A renewal that wrote the epoch: one window above the sampled head.
+pub(in crate::queues) proof fn renewal_won(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, after_epochs: MpEpochHistory,
+    after: AtomicPointsTo<i64>, old_view: ThreadView, new_view: ThreadView, current: i64,
+    stored: i64, event: UpdateData, head_read: TicketEvidence, written: TicketEvidence,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, old_view),
+        after_epochs.valid(after), 0 < window < TICKET_PERIOD, window % 2 == 0,
+        update_success(epoch, after, old_view, new_view, current, stored, Ordering::AcqRel, event),
+        written.observation().stamp == event.load_timestamp + 1,
+        written.recorded(after, new_view),
+        head_read.recorded(head.word(), old_view),
+        head.positions().contains_key(head_read.observation().stamp),
+        after_epochs.positions() == epochs.positions().insert(
+            event.load_timestamp + 1, head.positions()[head_read.observation().stamp] + window),
+        after_epochs.tip() == if epochs.tip() < event.load_timestamp + 1 {
+            event.load_timestamp + 1
+        } else { epochs.tip() },
+    ensures producer_state(tails, tail, after_epochs, after, head, window, new_view),
+{
+    let write = (event.load_timestamp + 1) as nat;
+    let stamp = head_read.observation().stamp;
+    let position = head.positions()[stamp] + window;
+    epochs.positions_cover(epoch);
+    tails.positions_cover(tail);
+    head_covered_at(tails, tail, head, stamp);
+    let covering = choose |t: nat| #![trigger tails.positions()[t]]
+        tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
+        && head.positions()[stamp] <= tails.positions()[t];
+    assert(tail.hist().contains_timestamp(covering));
+    assert(tails.positions()[covering] <= tails.positions()[tails.tip()]);
+    assert(head.positions()[stamp] % 2 == 0);
+    epoch_append_keeps(
+        tails, tail, epochs, epoch, window, after_epochs, after, stored, write,
+        event.store_message_view, position,
+    );
+    ThreadView::contains_strict_contains(new_view, event.intermediate_thread_view);
+    ThreadView::contains_trans(new_view, event.intermediate_thread_view, old_view);
+    tail_no_wrap_later(tails, tail, old_view, new_view);
+    if epochs.tip() < write {
+        epoch_no_wrap_at_tip(after_epochs, after, new_view, write);
+        head_no_wrap_renewed(after_epochs, head, new_view, head_read, window);
+    } else {
+        epoch_no_wrap_after_gap_write(
+            epochs, epoch, after_epochs, after, old_view, new_view, stored, write,
+            event.store_message_view, position,
+        );
+        head_no_wrap_later(epochs, head, old_view, new_view);
+        assert(epochs.positions().contains_key(epochs.tip()));
+        assert(epochs.tip() != write);
+        assert(after_epochs.positions()[after_epochs.tip()] == epochs.positions()[epochs.tip()]);
+        head_no_wrap_same_position(epochs, after_epochs, head, new_view);
+    }
+}
+
+/// A claim that wrote the tail with credit from an observed epoch write.
+pub(in crate::queues) proof fn claim_won(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, after_tails: MpTailHistory,
+    after: AtomicPointsTo<i64>, old_view: ThreadView, new_view: ThreadView, current: i64,
+    stored: i64, event: UpdateData, credit: TicketEvidence, position: int, written: TicketEvidence,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, old_view),
+        after_tails.valid(after),
+        update_success(tail, after, old_view, new_view, current, stored, Ordering::AcqRel, event),
+        tails.tip() == event.load_timestamp, after_tails.tip() == event.load_timestamp + 1,
+        after_tails.positions() == tails.positions().insert(event.load_timestamp + 1, position),
+        stored & RESIZING == 0, position % 2 == 0,
+        credit.recorded(epoch, old_view), epochs.positions().contains_key(credit.observation().stamp),
+        position <= epochs.positions()[credit.observation().stamp],
+        written.observation().stamp == event.load_timestamp + 1,
+        written.recorded(after, new_view),
+    ensures producer_state(after_tails, after, epochs, epoch, head, window, new_view),
+{
+    claim_keeps(
+        tails, tail, epochs, epoch, window, after_tails, after, old_view, new_view, current,
+        stored, event, credit, position,
+    );
+    head_covered_after_tail_write(
+        tails, tail, after_tails, after, head, stored, event.load_timestamp + 1,
+        event.store_message_view, position,
+    );
+    tail_no_wrap_at_tip(after_tails, after, new_view, event.load_timestamp + 1);
+    ThreadView::contains_strict_contains(new_view, event.intermediate_thread_view);
+    ThreadView::contains_trans(new_view, event.intermediate_thread_view, old_view);
+    epoch_no_wrap_later(epochs, epoch, old_view, new_view);
+    head_no_wrap_later(epochs, head, old_view, new_view);
+}
+
+/// A freeze that wrote the tail with the resizing bit set.
+pub(in crate::queues) proof fn freeze_won(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, after_tails: MpTailHistory,
+    after: AtomicPointsTo<i64>, old_view: ThreadView, new_view: ThreadView, current: i64,
+    stored: i64, event: UpdateData, position: int,
+)
+    requires
+        producer_state(tails, tail, epochs, epoch, head, window, old_view),
+        after_tails.valid(after),
+        update_success(tail, after, old_view, new_view, current, stored, Ordering::AcqRel, event),
+        tails.tip() == event.load_timestamp, after_tails.tip() == event.load_timestamp + 1,
+        after_tails.positions() == tails.positions().insert(event.load_timestamp + 1, position),
+        stored & RESIZING != 0,
+    ensures producer_state(after_tails, after, epochs, epoch, head, window, new_view),
+{
+    frozen_append_keeps(
+        tails, tail, epochs, epoch, window, after_tails, after, stored, event.load_timestamp + 1,
+        event.store_message_view, position,
+    );
+    head_covered_after_tail_write(
+        tails, tail, after_tails, after, head, stored, event.load_timestamp + 1,
+        event.store_message_view, position,
+    );
+    tail_no_wrap_at_tip(after_tails, after, new_view, event.load_timestamp + 1);
+    ThreadView::contains_strict_contains(new_view, event.intermediate_thread_view);
+    ThreadView::contains_trans(new_view, event.intermediate_thread_view, old_view);
+    epoch_no_wrap_later(epochs, epoch, old_view, new_view);
+    head_no_wrap_later(epochs, head, old_view, new_view);
+}
+
+} // verus!

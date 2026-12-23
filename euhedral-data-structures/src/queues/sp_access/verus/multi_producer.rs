@@ -6,6 +6,7 @@ mod custody;
 mod head_boundary;
 mod head_cover;
 mod pre_crossing;
+mod producer_state;
 
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, UpdateData, group_view_history,
@@ -24,6 +25,9 @@ pub(in crate::queues) use custody::ChunkGenerations;
 pub(in crate::queues) use head_cover::{
     head_append_keeps, head_covered, head_covered_after_tail_write, head_covered_initial,
     head_no_wrap, renewal_distance,
+};
+pub(in crate::queues) use producer_state::{
+    claim_won, epoch_loaded, freeze_won, producer_state, renewal_won, state_later, tail_loaded,
 };
 
 use super::{MpEpochHistory, MpTailHistory, ProducerTickets, ticket_fields};
