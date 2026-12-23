@@ -23,12 +23,12 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::Phase;
-#[cfg(verus_keep_ghost)]
 use super::ProtocolKey;
 #[cfg(verus_keep_ghost)]
 use super::fired_history::fire_history;
-use super::progress::{Pending, Progress};
+use super::progress::{Call, Pending, Progress};
+#[cfg(verus_keep_ghost)]
+use super::{CallState, Phase};
 use super::{FireInvariant, FirstClaim, IsThread, ProgressSeed};
 
 verus! {
@@ -382,11 +382,14 @@ impl FiredFlag {
         &self,
         slot: &'a ClaimCell<T>,
         local: &mut LocalOrder,
+        Tracked(call): Tracked<&mut Call>,
     ) -> ((already, guard, publication, attempted, failed, final_view, ticket, recorded, claim): FireAttempt<'a, T>)
         requires
             self.wf(),
             slot.wf(),
+            self.ledger().call_is(*old(call), CallState::idle()),
         ensures
+            self.ledger().call_is(*final(call), CallState::busy(ticket@.element().0)),
             claim@.instance_id() == self.ledger().id(),
             !already ==> claim@.value() == ticket@.element().0,
             self.ledger().owns(ticket@),
@@ -431,7 +434,7 @@ impl FiredFlag {
         no_unwind
     {
         broadcast use group_view_history;
-        let (ticket, recorded) = self.progress().begin_fire();
+        let (ticket, recorded) = self.progress().begin_fire(Tracked(call));
         let tracked mut view = ViewSeen::new();
         let (already, publication, _publisher, claim) = self.publish(local, Tracked(&mut view), Tracked(ticket.borrow()));
         if already {

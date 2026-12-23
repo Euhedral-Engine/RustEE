@@ -61,11 +61,10 @@ INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "
 # None is a verifier-created temporary. A string is a named Rust local.
 SCOPED_ENUM_MOVES = {
     "euhedral_data_structures::sync::completion_hook::registration": {
-        "impl&%3::register": (("hook_claim", "decision"),),
+        "impl&%3::register_call": (("hook_claim", "decision"),),
         "begin": (("slot_claim", "claim"),),
         "finish": (("slot_claim", "claim"),),
         "prepare_fire": (("slot_claim", "claim"),),
-        "deliver": (("slot_callback", "pending"),),
         "finish_registration": (("registration_refusal", "outcome"),),
     },
     "euhedral_data_structures::pool::banked_lifo::trusted::chain": {

@@ -14,6 +14,7 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::invariant::InvariantPredicate;
+use vstd::multiset::Multiset;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
@@ -27,6 +28,20 @@ pub ghost enum Phase {
     Claiming,
     Invoking,
     Returning,
+}
+
+/// What one call of the hook has done: nothing yet, begun `operation`, or finished it.
+pub ghost struct CallState {
+    pub operation: Option<nat>,
+    pub finished: bool,
+}
+
+impl CallState {
+    pub open spec fn idle() -> Self { CallState { operation: None, finished: false } }
+
+    pub open spec fn busy(operation: nat) -> Self { CallState { operation: Some(operation), finished: false } }
+
+    pub open spec fn done(operation: nat) -> Self { CallState { operation: Some(operation), finished: true } }
 }
 
 pub open spec fn advances(before: Phase, after: Phase) -> bool {
@@ -64,6 +79,9 @@ tokenized_state_machine!(CompletionProgress {
 
         #[sharding(variable)]
         pub completed: Map<nat, bool>,
+
+        #[sharding(multiset)]
+        pub calls: Multiset<CallState>,
 
         #[sharding(set)]
         pub pending: Set<(nat, Phase)>,
@@ -120,6 +138,7 @@ tokenized_state_machine!(CompletionProgress {
             init active = Set::empty();
             init active_ids = Set::empty();
             init completed = Map::empty();
+            init calls = Multiset::empty();
             init pending = Set::empty();
             init hands = Map::empty();
             init hand_contents = Map::empty();
@@ -140,7 +159,15 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     transition! {
+        open_call() {
+            add calls += { CallState::idle() };
+        }
+    }
+
+    transition! {
         begin_registration() {
+            remove calls -= { CallState::idle() };
+            add calls += { CallState::busy(pre.next) };
             add pending += set { (pre.next, Phase::Registering) };
             add callbacks += set { pre.next };
             add registrations (union)= set { pre.next };
@@ -156,6 +183,8 @@ tokenized_state_machine!(CompletionProgress {
 
     transition! {
         begin_fire() {
+            remove calls -= { CallState::idle() };
+            add calls += { CallState::busy(pre.next) };
             add pending += set { (pre.next, Phase::Publishing) };
             add hands += [pre.next => Set::empty()];
             add ran_by += [pre.next => Set::empty()];
@@ -238,6 +267,8 @@ tokenized_state_machine!(CompletionProgress {
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id, false);
+            remove calls -= { CallState::busy(id) };
+            add calls += { CallState::done(id) };
             remove ran_by -= [id => runs];
             add finished_runs (union)= [id => runs];
         }
@@ -253,6 +284,8 @@ tokenized_state_machine!(CompletionProgress {
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id, true);
+            remove calls -= { CallState::busy(id) };
+            add calls += { CallState::done(id) };
             remove ran_by -= [id => runs];
             add finished_runs (union)= [id => runs];
             add first_fires += set { id };
@@ -269,6 +302,8 @@ tokenized_state_machine!(CompletionProgress {
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id, false);
+            remove calls -= { CallState::busy(id) };
+            add calls += { CallState::done(id) };
             remove ran_by -= [id => runs];
             add finished_runs (union)= [id => runs];
             add decisions (union)= set { (id, true) };
@@ -288,6 +323,8 @@ tokenized_state_machine!(CompletionProgress {
             update active = pre.active.remove((id, Phase::Returning));
             update active_ids = pre.active_ids.remove(id);
             update completed = pre.completed.insert(id, false);
+            remove calls -= { CallState::busy(id) };
+            add calls += { CallState::done(id) };
             remove ran_by -= [id => runs];
             add finished_runs (union)= [id => runs];
             add decisions (union)= set { (id, false) };
@@ -469,6 +506,9 @@ tokenized_state_machine!(CompletionProgress {
     #[inductive(empty)]
     fn empty_inductive(post: Self) {}
 
+    #[inductive(open_call)]
+    fn open_call_inductive(pre: Self, post: Self) {}
+
     #[inductive(begin_registration)]
     fn begin_registration_inductive(pre: Self, post: Self) {
         assert forall|id: nat| #[trigger] post.active_ids.contains(id)
@@ -606,6 +646,7 @@ pub(super) type FirstGate = CompletionProgress::first_gate;
 pub(super) type FirstClaim = CompletionProgress::first_claim;
 pub(super) type Placed = CompletionProgress::placed;
 pub(super) type Invoked = CompletionProgress::invoked;
+pub(super) type Call = CompletionProgress::calls;
 pub(super) type Runs = CompletionProgress::finished_runs;
 type State = (
     ((CompletionProgress::next, CompletionProgress::active), (CompletionProgress::active_ids, CompletionProgress::completed)),

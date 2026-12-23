@@ -42,12 +42,14 @@ mod progress_machine;
 use progress_journal::TraceReceipt as RecordedCall;
 #[cfg(verus_keep_ghost)]
 use progress_machine::{
-    FirstClaim, FirstFireReceipt, FirstGate, Instance as ProgressInstance, Invoked, Pending, Phase,
-    Placed, ProgressInvariant, ProgressSeed, RegistrationDecision, RegistrationStart, Runs,
-    Submission,
+    Call, CallState, FirstClaim, FirstFireReceipt, FirstGate, Instance as ProgressInstance,
+    Invoked, Pending, Phase, Placed, ProgressInvariant, ProgressSeed, RegistrationDecision,
+    RegistrationStart, Runs, Submission,
 };
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type Call = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Pending = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -201,7 +203,7 @@ impl CompletionHook {
         callback: StoredCallback,
         order: &mut HookOrder,
         view: Tracked<ViewSeen>,
-        ticket: Tracked<Pending>,
+        (mut call, ticket): (Tracked<Call>, Tracked<Pending>),
         (site, started): (Tracked<ReleaseSite>, Tracked<RegistrationStart>),
     ) -> Result<(), Callback> {
         let (result, callback, _, ticket, trace, recorded, _, fire_claim) = registration::finish(
@@ -215,6 +217,7 @@ impl CompletionHook {
         );
         registration::finish_registration(
             self.protocol.fired.progress(),
+            registration::lend_call(&mut call),
             ticket,
             result,
             callback,
@@ -235,8 +238,11 @@ impl CompletionHook {
     ) -> Result<(), Callback> {
         #[cfg(not(loom))]
         {
-            let (ticket, submission, site, started) =
-                registration::start_registration(&self.protocol.fired);
+            let mut call = self.protocol.fired.progress().open_call();
+            let (ticket, submission, site, started) = registration::start_registration(
+                &self.protocol.fired,
+                registration::lend_call(&mut call),
+            );
             let offered = registration::Entry::new(callback, submission);
             self.register_with_view(
                 slot,
@@ -244,7 +250,7 @@ impl CompletionHook {
                 order,
                 // Assumed: a fresh view token; the native test entry has no caller view to pass on.
                 Tracked::assume_new(),
-                ticket,
+                (call, ticket),
                 (site, started),
             )
         }

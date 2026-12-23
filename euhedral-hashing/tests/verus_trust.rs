@@ -275,6 +275,8 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
             &[
                 "register",
                 "fire",
+                "register_call",
+                "fire_call",
                 "finish_registration",
                 "finish_fire",
             ],

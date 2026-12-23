@@ -266,6 +266,7 @@ euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs Comp
 euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs FireFacts objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs RecheckFacts objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_journal.rs TraceReceipt objective
+euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs CallState objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Phase objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Pending objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs ProgressSeed objective

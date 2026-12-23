@@ -2,6 +2,8 @@
 //! Tracks calls until their handoffs and invocations have returned normally.
 
 #[cfg(verus_keep_ghost)]
+use super::CallState;
+#[cfg(verus_keep_ghost)]
 use super::progress_journal::{CompletedCalls, TraceJournal, copy_call, save_call, saved_contents};
 #[cfg(verus_keep_ghost)]
 use super::progress_machine::{CompletionProgress, advances};
@@ -9,7 +11,7 @@ use super::registration::Entry;
 #[cfg(verus_keep_ghost)]
 use super::registration::{callback_set, identity};
 pub(super) use super::{
-    FirstClaim, FirstFireReceipt, FirstGate, Invoked, Pending, Placed, RecordedCall,
+    Call, FirstClaim, FirstFireReceipt, FirstGate, Invoked, Pending, Placed, RecordedCall,
     RegistrationDecision, RegistrationStart, Runs, Submission,
 };
 use super::{Phase, ProgressInstance, ProgressInvariant, ProgressSeed, ProtocolKey};
@@ -22,6 +24,8 @@ use crate::sync::claim_cell::{
 };
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::modes::tracked_swap;
 use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
@@ -85,6 +89,10 @@ impl Progress {
         self.instance@.id()
     }
 
+    pub closed spec fn call_is(&self, call: Call, state: CallState) -> bool {
+        call.instance_id() == self.instance@.id() && call.element() == state
+    }
+
     pub proof fn submission_owner_agrees(&self, submission: Submission)
         ensures self.owns_submission(submission) == (submission.instance_id() == self.id()),
     {}
@@ -99,7 +107,7 @@ impl Progress {
         no_unwind
     {
         let tracked (
-            Tracked(instance), Tracked(next), Tracked(active), Tracked(active_ids), Tracked(completed), _,
+            Tracked(instance), Tracked(next), Tracked(active), Tracked(active_ids), Tracked(completed), _, _,
             _, Tracked(hands), Tracked(stored), _, Tracked(awaiting), Tracked(outcomes), _, _, _,
             Tracked(gate), _, _, _, _, _,
         ) = CompletionProgress::Instance::empty();
@@ -192,11 +200,32 @@ impl Progress {
         Tracked(placed)
     }
 
+    /// Opens the right of one `register` or `fire`. Beginning an operation makes it busy, and only
+    /// finishing that operation releases it.
     #[inline]
-    pub(super) fn begin_registration(&self)
-        -> ((operation, submission, site, started): StartedRegistration)
+    pub(super) fn open_call(&self) -> (call: Tracked<Call>)
         requires self.wf(),
+        ensures self.call_is(call@, CallState::idle()),
+        opens_invariants none
+        no_unwind
+    {
+        Tracked(self.instance.borrow().open_call())
+    }
+
+    proof fn take_call(tracked &self, tracked call: &mut Call) -> (tracked taken: Call)
+        ensures taken == *old(call),
+    {
+        let tracked mut taken = self.instance.borrow().open_call();
+        tracked_swap(call, &mut taken);
+        taken
+    }
+
+    #[inline]
+    pub(super) fn begin_registration(&self, Tracked(call): Tracked<&mut Call>)
+        -> ((operation, submission, site, started): StartedRegistration)
+        requires self.wf(), self.call_is(*old(call), CallState::idle()),
         ensures
+            self.call_is(*final(call), CallState::busy(operation@.element().0)),
             self.owns(operation@),
             operation@.element().1 == Phase::Registering,
             operation@.callbacks() == Set::empty().insert(operation@.element().0),
@@ -217,11 +246,13 @@ impl Progress {
         let tracked started;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
-                let tracked (Tracked(op), Tracked(hand), Tracked(item), Tracked(registration), Tracked(ran)) = self.instance.borrow().begin_registration(
-                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, &mut state.1.1.0.0, &mut state.1.0.0.0.0,
+                let tracked idle = self.take_call(call);
+                let tracked (Tracked(busy), Tracked(op), Tracked(hand), Tracked(item), Tracked(registration), Tracked(ran)) = self.instance.borrow().begin_registration(
+                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0, &mut state.1.0.0.0.0,
                 );
                 let tracked permit = self.sites.borrow().open(&mut state.1.0.1);
                 site = ReleaseSite { instance: self.sites.borrow().clone(), site: permit };
+                *call = busy;
                 operation = Pending { phase: op, held: hand, ran };
                 submission = item;
                 started = registration;
@@ -231,9 +262,11 @@ impl Progress {
     }
 
     #[inline]
-    pub(super) fn begin_fire(&self) -> ((operation, site): (Tracked<Pending>, Tracked<RecordedSite>))
-        requires self.wf(),
-        ensures self.owns(operation@), operation@.element().1 == Phase::Publishing, operation@.callbacks().is_empty(),
+    pub(super) fn begin_fire(&self, Tracked(call): Tracked<&mut Call>) -> ((operation, site): (Tracked<Pending>, Tracked<RecordedSite>))
+        requires self.wf(), self.call_is(*old(call), CallState::idle()),
+        ensures
+            self.call_is(*final(call), CallState::busy(operation@.element().0)),
+            self.owns(operation@), operation@.element().1 == Phase::Publishing, operation@.callbacks().is_empty(),
             operation@.ran().is_empty(),
             site@.instance_id() == self.registry(), site@.element() == (operation@.element().0, None),
         opens_invariants [self.namespace()]
@@ -243,9 +276,11 @@ impl Progress {
         let tracked unused;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
-                let tracked (Tracked(phase), Tracked(held), Tracked(ran)) = self.instance.borrow().begin_fire(
-                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, &mut state.1.1.0.0,
+                let tracked idle = self.take_call(call);
+                let tracked (Tracked(busy), Tracked(phase), Tracked(held), Tracked(ran)) = self.instance.borrow().begin_fire(
+                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0,
                 );
+                *call = busy;
                 operation = Pending { phase, held, ran };
                 let tracked site = self.sites.borrow().open(&mut state.1.0.1);
                 unused = self.sites.borrow().record(site.element(), None, site);
@@ -513,12 +548,14 @@ impl Progress {
     #[inline]
     pub(super) fn finish(
         &self,
+        Tracked(call): Tracked<&mut Call>,
         Tracked(ticket): Tracked<Pending>,
         Tracked(receipt): Tracked<RecordedCall>,
         Tracked(registration): Tracked<Option<ReturningRegistration>>,
         Tracked(claim): Tracked<Option<FirstClaim>>,
     ) -> ((decision, fire, runs): FinishedOperation)
         requires self.wf(), self.owns(ticket), ticket.element().1 == Phase::Returning,
+            self.call_is(*old(call), CallState::busy(ticket.element().0)),
             receipt.valid(self.key(), self.registry(), ticket.element().0),
             receipt.first_fire() ==> {
                 &&& claim.is_some()
@@ -536,6 +573,7 @@ impl Progress {
                 } else { ticket.callbacks().is_empty() }
             } else { ticket.callbacks().is_empty() },
         ensures
+            self.call_is(*final(call), CallState::done(ticket.element().0)),
             decision@.is_some() == registration.is_some(),
             decision@.is_some() ==> {
                 &&& decision@.unwrap().instance_id() == self.id()
@@ -561,42 +599,48 @@ impl Progress {
                 let old_completed = state.0.1.1.value();
                 let first_fire = receipt.first_fire();
                 let recorded = receipt;
+                let tracked busy = self.take_call(call);
                 if registration.is_some() {
                     fire = None;
                     let tracked (started, refused) = registration.tracked_unwrap();
                     if refused.is_some() {
                         let tracked refused = refused.tracked_unwrap();
                         let tracked rejected = self.instance.borrow().finish_refusal(
-                            id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1,
+                            id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, busy,
                             ticket.phase, ticket.held, &mut state.1.1.0.0, refused,
                             &mut state.1.0.0.0.0, &mut state.1.0.0.0.1, &started, ticket.ran,
                         );
-                        let tracked (Tracked(d), Tracked(r)) = rejected;
+                        let tracked (Tracked(done), Tracked(d), Tracked(r)) = rejected;
                         decision = Some(d);
                         runs = r;
+                        *call = done;
                     } else {
                         let tracked accepted = self.instance.borrow().finish_acceptance(
-                            id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1,
+                            id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, busy,
                             ticket.phase, ticket.held, &mut state.1.1.0.0, &started, ticket.ran,
                         );
-                        let tracked (Tracked(d), Tracked(r)) = accepted;
+                        let tracked (Tracked(done), Tracked(d), Tracked(r)) = accepted;
                         decision = Some(d);
                         runs = r;
+                        *call = done;
                     }
                 } else if first_fire {
                     let tracked completed = self.instance.borrow().finish_first_fire(
-                        id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket.phase, ticket.held, &mut state.1.1.0.0,
+                        id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, busy, ticket.phase, ticket.held, &mut state.1.1.0.0,
                         claim.tracked_borrow(), ticket.ran,
                     );
-                    let tracked (Tracked(d), Tracked(r)) = completed;
+                    let tracked (Tracked(done), Tracked(d), Tracked(r)) = completed;
                     fire = Some(d);
                     runs = r;
+                    *call = done;
                     decision = None;
                 } else {
-                    runs = self.instance.borrow().finish(
-                        id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, ticket.phase, ticket.held, &mut state.1.1.0.0,
+                    let tracked (Tracked(done), Tracked(r)) = self.instance.borrow().finish(
+                        id, ticket.ran(), &mut state.0.0.1, &mut state.0.1.0, &mut state.0.1.1, busy, ticket.phase, ticket.held, &mut state.1.1.0.0,
                         ticket.ran,
                     );
+                    runs = r;
+                    *call = done;
                     decision = None;
                     fire = None;
                 }
