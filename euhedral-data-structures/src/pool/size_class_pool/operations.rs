@@ -98,7 +98,8 @@ struct DrainGuard<'a, const CLASSES: usize> {
 
 impl<const CLASSES: usize> Drop for DrainGuard<'_, CLASSES> {
     fn drop(&mut self) {
-        self.pool.unwind_walk(&mut self.next);
+        let mut next = self.next;
+        self.pool.unwind_walk(&mut next);
     }
 }
 
