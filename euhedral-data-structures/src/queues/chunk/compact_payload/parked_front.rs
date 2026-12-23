@@ -7,8 +7,9 @@ use super::held_front::{HeldCompactFront, RestoredCompactFront};
 use super::parking_receipt::ParkingReceipt;
 use super::physical::{PublicationParts, packed_item};
 use super::{CompactBoundedState, CompactPointer, CompactRead, PointerSlot};
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::core::Core;
-use crate::queues::core::assembly::FirstChunkBinding;
 use crate::queues::role_access::RoleRight;
 use crate::queues::verus::bounded_physical::live::retain_front_view;
 use crate::queues::verus::bounded_physical::{
@@ -33,14 +34,13 @@ broadcast use group_thread_view_axioms;
 
 type Key<T> = (PhysicalKey<PublicationParts<T>, (), *mut u8>, Loc);
 type Claim<T> = ClaimedPublication<PublicationParts<T>, *mut u8>;
-type StoredMetadata<T> = (Key<T>, FirstChunkBinding<T, PointerSlot<T>>, FrontClaim, Loc, nat, FrontRead<*mut u8>);
+type StoredMetadata<T> = (Key<T>, FrontClaim, Loc, nat, FrontRead<*mut u8>);
 pub(super) type StoredFront<T> = (ViewAt<(Claim<T>, CompactRead<T>)>, Ghost<StoredMetadata<T>>);
 
 #[verifier::reject_recursive_types(T)]
 pub(in crate::queues::chunk) tracked struct ParkedCompactFront<T: CompactPointer> {
     tracked held: ViewAt<(Claim<T>, CompactRead<T>)>,
     ghost key: Key<T>,
-    startup: Ghost<FirstChunkBinding<T, PointerSlot<T>>>,
     ghost front: FrontClaim,
     ghost flag: Loc,
     ghost issued: nat,
@@ -49,21 +49,21 @@ pub(in crate::queues::chunk) tracked struct ParkedCompactFront<T: CompactPointer
 
 impl<T: CompactPointer> ParkedCompactFront<T> {
     pub(super) closed spec fn from_stored(stored: StoredFront<T>) -> Self {
-        let (key, startup, front, flag, issued, read) = stored.1@;
-        Self { held: stored.0, key, startup: Ghost(startup), front, flag, issued, read }
+        let (key, front, flag, issued, read) = stored.1@;
+        Self { held: stored.0, key, front, flag, issued, read }
     }
 
     pub(super) proof fn into_storage(tracked self) -> (tracked stored: StoredFront<T>)
         ensures Self::from_stored(stored) == self,
     {
-        (self.held, Ghost((self.key, self.startup@, self.front, self.flag, self.issued, self.read)))
+        (self.held, Ghost((self.key, self.front, self.flag, self.issued, self.read)))
     }
 
     pub(super) proof fn from_storage(tracked stored: StoredFront<T>) -> (tracked owned: Self)
         ensures owned == Self::from_stored(stored),
     {
-        let (key, startup, front, flag, issued, read) = stored.1@;
-        Self { held: stored.0, key, startup: Ghost(startup), front, flag, issued, read }
+        let (key, front, flag, issued, read) = stored.1@;
+        Self { held: stored.0, key, front, flag, issued, read }
     }
 
     pub(in crate::queues::chunk) closed spec fn required_view(&self) -> ThreadView { self.held.thread_view() }
@@ -73,7 +73,6 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
     pub(in crate::queues::chunk) closed spec fn registry(&self) -> InstanceId { self.held.value().0.registry() }
     pub(in crate::queues::chunk) closed spec fn readable(&self) -> CompactRead<T> { self.held.value().1 }
     pub(in crate::queues::chunk) closed spec fn issued(&self) -> nat { self.issued }
-    pub(in crate::queues::chunk) closed spec fn startup(&self) -> FirstChunkBinding<T, PointerSlot<T>> { self.startup@ }
 
     pub(in crate::queues::chunk) closed spec fn claim(&self) -> Claim<T> { self.held.value().0 }
 
@@ -102,6 +101,7 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
             && self.readable_at(slots, word@)
     }
 
+    /// Parks the front of a role's reader.
     pub(in crate::queues::chunk) proof fn park_current(
         core: &Core<T, PointerSlot<T>>,
         tracked protocol: &CompactBoundedState<T>,
@@ -114,7 +114,7 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
             protocol.matches_core(core),
             old(receipt).id() == protocol.parking_identity(), old(receipt).mark().is_none(),
             role.matches(&core.role_fields().consumer_flag()), role.reader_id() == Some(old(reader).id()),
-            core.reader_enrolled(old(reader).id()), old(reader).id() == protocol.reader_id(),
+            old(reader).id() == protocol.reader_id(),
             ({
                 let index = protocol.shared_key().index(old(reader)@.published);
                 &&& index < protocol.slot_values().len()
@@ -131,11 +131,43 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
             received@.contains(seen@),
         opens_invariants [protocol.namespace(), canonical::parking_namespace()]
     {
-        let tracked shared = protocol.borrow_slots(core);
-        let tracked parking = protocol.borrow_parking(core);
+        Self::park_current_in(
+            protocol, view_credit, store_credit, reader, receipt,
+            core.role_fields().consumer_flag().id(), role.stamp(), seen, front,
+        )
+    }
+
+    /// Parks the front of a reader at the flag and stamp of its role, with no core: the protocol
+    /// alone holds the shared custody and the parking custody.
+    pub(in crate::queues::chunk) proof fn park_current_in(
+        tracked protocol: &CompactBoundedState<T>,
+        tracked view_credit: OpenInvariantCredit, tracked store_credit: OpenInvariantCredit,
+        tracked reader: &mut PhysicalReader, tracked receipt: &mut ParkingReceipt,
+        flag: Loc, stamp: nat, tracked seen: ViewSeen, tracked front: RestoredCompactFront<T>,
+    ) -> (tracked received: ViewSeen)
+        requires
+            protocol.matches_physical_slots(),
+            old(receipt).id() == protocol.parking_identity(), old(receipt).mark().is_none(),
+            old(reader).id() == protocol.reader_id(),
+            ({
+                let index = protocol.shared_key().index(old(reader)@.published);
+                &&& index < protocol.slot_values().len()
+                &&& front.keeps(&protocol.slot_values()[index as int], protocol, *old(reader))
+            }),
+            front.visible(seen@), Some(front.registry()) == protocol.shared_key().registry,
+            seen@.contains(old(reader)@.seen),
+        ensures
+            final(receipt).id() == protocol.parking_identity(),
+            final(receipt).matches_reader(*final(reader), flag),
+            final(receipt).mark().unwrap().stamp == stamp,
+            final(reader).id() == old(reader).id(),
+            final(reader)@ == (ReaderProgress { seen: received@, ..old(reader)@ }),
+            received@.contains(seen@),
+        opens_invariants [protocol.namespace(), canonical::parking_namespace()]
+    {
+        let tracked shared = protocol.borrow_slots_physical();
+        let tracked parking = protocol.borrow_parking_physical();
         let key = shared.constant();
-        let startup = core.binding_for_slots(protocol.slot_values());
-        let flag = core.role_fields().consumer_flag().id();
         let ghost slots = protocol.slot_values();
         let ghost slot = slots[key.index(reader@.published) as int];
         let ghost point = front.read().point;
@@ -152,8 +184,8 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
             live = retain_front_view(key, live, reader, &received);
         });
         let tracked packet = Self {
-            held, key: (key, receipt.id()), startup: Ghost(startup), front: front_claim, flag,
-            issued: role.stamp(), read,
+            held, key: (key, receipt.id()), front: front_claim, flag,
+            issued: stamp, read,
         };
         assert(packet.readable_at(slots, point));
         canonical::store(parking, store_credit, receipt, packet);
@@ -233,6 +265,44 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
         let ghost read = front.read;
         let tracked (claim, readable) = front.held.into_inner(seen);
         RestoredCompactFront::rebuild(readable, claim, read, &slots[index as int], protocol, *reader, seen@)
+    }
+
+    /// Gives a held front back for good: the front returns to the shared custody and the claimed
+    /// reader is parked with it at the flag and stamp of the role, so the next holder of the role
+    /// takes the same front again.
+    pub(in crate::queues::chunk) proof fn park_held(
+        tracked protocol: &CompactBoundedState<T>,
+        tracked view_credit: OpenInvariantCredit, tracked store_credit: OpenInvariantCredit,
+        tracked restore_credit: OpenInvariantCredit,
+        flag: Loc, stamp: nat, tracked lease: ReaderLease, tracked front: HeldCompactFront<T>,
+        tracked seen: ViewSeen,
+    ) -> (tracked out: (ReaderLease, ViewSeen))
+        requires
+            front.held_ready_at(protocol, lease.physical(), seen@),
+            lease.held_parkable(flag, stamp, Some(protocol.parking_identity())),
+            seen@.contains(lease.required_view()),
+        ensures
+            out.0.parked_ready(flag, stamp), out.0.same_lease(&lease),
+            out.1@.contains(seen@), out.1@.contains(out.0.required_view()),
+        opens_invariants any
+    {
+        lease.held_parkable_is(flag, stamp, Some(protocol.parking_identity()));
+        front.held_ready_parts(protocol, lease.physical(), seen@);
+        protocol.registry_matches_key();
+        let tracked shared = protocol.borrow_slots_physical();
+        let ghost parking = lease.parking_id();
+        let ghost before = lease;
+        let tracked (Ghost(head), mut reader, idle) = lease.into_held(flag, stamp);
+        let tracked mut receipt = idle.tracked_unwrap();
+        let ghost slot = protocol.slot_values()[protocol.shared_key().index(reader@.published) as int];
+        let tracked restored = front.restore(shared, restore_credit, &mut reader, &slot, protocol, seen@);
+        let tracked received = Self::park_current_in(
+            protocol, view_credit, store_credit, &mut reader, &mut receipt, flag, stamp, seen, restored,
+        );
+        let tracked next = ReaderLease::bind(head, flag, stamp, parking, reader).with_parking(receipt);
+        next.parked_ready_is(flag, stamp);
+        next.same_lease_is(&before);
+        (next, received)
     }
 }
 

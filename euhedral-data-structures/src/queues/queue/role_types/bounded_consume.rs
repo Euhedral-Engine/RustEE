@@ -116,11 +116,12 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             Tracked(reissue_credit): Tracked<OpenInvariantCredit>
         requires
             old(self).role_bound(), old(self).accessible_at(view@), old(self).held_front().is_none(),
+            !old(self).arc().without_bounded_protocol(),
             old(self).carried_reader() matches Some(lease) && S::matches_reader(&*old(self).arc(), lease.physical())
                 && lease.ready_to_return() && lease.parking_id() == S::parking_id(old(self).arc().bounded_state()),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
-            final(self).role_bound(), final(self).accessible_at(view@),
+            final(self).role_bound(), final(self).accessible_at(view@), final(self).droppable(view@),
             final(self).carried_reader() matches Some(next) && {
                 let prior = old(self).carried_reader().unwrap();
                 &&& S::matches_reader(&*final(self).arc(), next.physical())
@@ -165,6 +166,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             *self.front.borrow_mut() = front;
             self.bind_custody();
             assert(self.accessible_at(view@));
+            self.can_release_at(view@);
+            if self.front@.is_some() {
+                assert(self.held_facts(view@));
+                self.held_releasable_is(view@);
+            }
         }
     }
 }

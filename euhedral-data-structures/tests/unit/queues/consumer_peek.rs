@@ -6,6 +6,8 @@ use crate::queues::chunk::bounded_consume::{
 };
 use crate::queues::chunk::compact_payload::HeldCompactFront;
 use crate::queues::chunk::compact_payload::physical::CompactHistory;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::sealed::Sealed;
 use crate::queues::core::Core;
 use crate::queues::core::assembly::activation::bounded_slot_namespace;
 use crate::queues::core::assembly::bounded_admission::bounded_offer_ready;
@@ -30,7 +32,9 @@ use vstd::prelude::*;
         old(receiver).arc().compact_bounded_protocol().matches_core(&*old(receiver).arc()),
         old(receiver).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
         old(receiver).carried_reader() matches Some(lease) && lease.at_published_head()
-            && lease.physical().id() == old(receiver).arc().compact_bounded_protocol().reader_id(),
+            && lease.physical().id() == old(receiver).arc().compact_bounded_protocol().reader_id()
+            && lease.parking_receipt().is_some()
+            && lease.parking_id() == PointerSlot::<T>::parking_id(old(receiver).arc().bounded_state()),
         ordered matches Some(send) ==> {
             let core = &*old(receiver).arc();
             let cells = core.compact_bounded_protocol().window_key().cells;
@@ -139,6 +143,9 @@ fn the_ordered_compact_handle_peek_borrows_the_offered_value<T: CompactPointer>(
         queue.bound_handle_start_at_core(1, &start, &producer, &consumer);
         let ghost actors = start.attached.unwrap();
         let ghost core = &*consumer.arc();
+        crate::queues::chunk::empty_slots::compact_parking_id::<T>(core.compact_bounded_protocol());
+        assert(core.reader_matches_start(start, consumer.carried_reader()));
+        assert(consumer.carried_reader().unwrap().parking_receipt().is_some());
         crate::queues::chunk::empty_slots::compact_bounded_slots_match(
             core.compact_bounded_protocol(), actors.binding@.slot_values(), actors.key@,
             bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
@@ -233,6 +240,9 @@ fn the_held_compact_front_is_polled_once_after_two_peeks<T: CompactPointer>(item
         queue.bound_handle_start_at_core(1, &start, &producer, &consumer);
         let ghost actors = start.attached.unwrap();
         let ghost core = &*consumer.arc();
+        crate::queues::chunk::empty_slots::compact_parking_id::<T>(core.compact_bounded_protocol());
+        assert(core.reader_matches_start(start, consumer.carried_reader()));
+        assert(consumer.carried_reader().unwrap().parking_receipt().is_some());
         crate::queues::chunk::empty_slots::compact_bounded_slots_match(
             core.compact_bounded_protocol(), actors.binding@.slot_values(), actors.key@,
             bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);

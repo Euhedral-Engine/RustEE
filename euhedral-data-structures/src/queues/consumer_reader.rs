@@ -112,7 +112,7 @@ pub(in crate::queues) tracked struct ReaderLease {
 impl ReaderLease {
     pub(in crate::queues) closed spec fn head(&self) -> CellId { self.head }
 
-    pub(in crate::queues) closed spec fn physical(&self) -> PhysicalReader { self.reader }
+    pub closed spec fn physical(&self) -> PhysicalReader { self.reader }
 
     pub(in crate::queues) closed spec fn stamp(&self) -> nat { self.stamp }
 
@@ -137,7 +137,7 @@ impl ReaderLease {
         &self.reader
     }
 
-    pub(in crate::queues) closed spec fn required_view(&self) -> ThreadView { self.reader@.seen }
+    pub closed spec fn required_view(&self) -> ThreadView { self.reader@.seen }
 
     pub(in crate::queues) proof fn bind(
         head: CellId, flag: Loc, stamp: nat, parking_id: Option<Loc>, tracked reader: PhysicalReader,
@@ -227,6 +227,52 @@ impl ReaderLease {
     {
         self.parking.tracked_borrow()
     }
+
+    /// A lease the reader of a handle can park its held front with: the handle's flag and stamp,
+    /// a lent-out reader, an idle parking receipt and the given parking identity.
+    pub closed spec fn held_parkable(&self, flag: Loc, stamp: nat, parking: Option<Loc>) -> bool {
+        &&& self.matches(flag, stamp)
+        &&& self.held_idle_valid()
+        &&& self.parking_receipt().is_some()
+        &&& self.parking_id() == parking
+    }
+
+    pub(in crate::queues) proof fn held_parkable_is(&self, flag: Loc, stamp: nat, parking: Option<Loc>)
+        ensures
+            self.held_parkable(flag, stamp, parking) == (
+                self.matches(flag, stamp) && self.held_idle_valid()
+                && self.parking_receipt().is_some() && self.parking_id() == parking
+            ),
+    {}
+
+    /// A lease handed back with a parked front: ready to return at the flag and stamp.
+    pub closed spec fn parked_ready(&self, flag: Loc, stamp: nat) -> bool {
+        &&& self.matches(flag, stamp)
+        &&& self.ready_to_return()
+        &&& self.parking_receipt().is_some()
+    }
+
+    pub(in crate::queues) proof fn parked_ready_is(&self, flag: Loc, stamp: nat)
+        ensures
+            self.parked_ready(flag, stamp)
+                == (self.matches(flag, stamp) && self.ready_to_return() && self.parking_receipt().is_some()),
+    {}
+
+    /// The same lease after parking: head, stamp, parking identity and reader unchanged.
+    pub closed spec fn same_lease(&self, other: &ReaderLease) -> bool {
+        &&& self.head() == other.head()
+        &&& self.stamp() == other.stamp()
+        &&& self.parking_id() == other.parking_id()
+        &&& self.physical().id() == other.physical().id()
+    }
+
+    pub(in crate::queues) proof fn same_lease_is(&self, other: &ReaderLease)
+        ensures
+            self.same_lease(other) == (
+                self.head() == other.head() && self.stamp() == other.stamp()
+                && self.parking_id() == other.parking_id() && self.physical().id() == other.physical().id()
+            ),
+    {}
 
     pub(in crate::queues) open spec fn ready_to_return(&self) -> bool {
         &&& !self.physical()@.loaned()

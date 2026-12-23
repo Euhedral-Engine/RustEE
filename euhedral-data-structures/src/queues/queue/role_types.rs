@@ -330,7 +330,30 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     /// What the automatic drop hook assumes: the handle can be released under the dropping
     /// thread's view. It is the precondition of `release_claim`.
     pub open spec fn droppable(&self, view: ThreadView) -> bool {
-        self.can_release(view)
+        self.can_release(view) || self.held_releasable(view)
+    }
+
+    /// The handle holds a front of its reader, and the drop can give it back: the release parks the
+    /// claimed reader with the front, so the next holder of the role takes it again. The reader
+    /// is lent to the front, its idle parking receipt is the one of this queue, and the front is
+    /// ready to be consumed under the dropping thread's view.
+    pub closed spec fn held_releasable(&self, view: ThreadView) -> bool {
+        self.held_facts(view)
+    }
+
+    /// `held_releasable`, stated for the modules of the queue.
+    pub(in crate::queues) proof fn held_releasable_is(&self, view: ThreadView)
+        ensures self.held_releasable(view) == self.held_facts(view),
+    {}
+
+    pub(in crate::queues) open spec fn held_facts(&self, view: ThreadView) -> bool {
+        &&& self.role_bound() &&& self.accessible_at(view)
+        &&& !self.arc().without_bounded_protocol()
+        &&& self.held_front() matches Some(front) && self.carried_reader() matches Some(lease) && {
+            &&& S::park_ready(self.arc().bounded_state(), front, lease.physical(), view)
+            &&& lease.held_idle_valid() &&& lease.parking_receipt().is_some()
+            &&& lease.parking_id() == S::parking_id(self.arc().bounded_state())
+        }
     }
 
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
