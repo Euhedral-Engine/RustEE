@@ -6,8 +6,8 @@ use super::progress_journal::{CompletedCalls, TraceJournal, copy_call, save_call
 #[cfg(verus_keep_ghost)]
 use super::progress_machine::{CompletionProgress, advances};
 pub(super) use super::{
-    FirstClaim, FirstFireReceipt, FirstGate, Pending, Placed, RecordedCall, RegistrationDecision,
-    RegistrationStart, Submission,
+    FirstClaim, FirstFireReceipt, FirstGate, Invoked, Pending, Placed, RecordedCall,
+    RegistrationDecision, RegistrationStart, Submission,
 };
 use super::{Phase, ProgressInstance, ProgressInvariant, ProgressSeed, ProtocolKey};
 #[cfg(verus_keep_ghost)]
@@ -94,7 +94,7 @@ impl Progress {
         let tracked (
             Tracked(instance), Tracked(next), Tracked(active), Tracked(active_ids), Tracked(completed), _,
             _, Tracked(hands), Tracked(stored), _, Tracked(awaiting), Tracked(outcomes), _, _, _,
-            Tracked(gate), _, _,
+            Tracked(gate), _, _, _,
         ) = CompletionProgress::Instance::empty();
         let tracked journal: TraceJournal = Map::tracked_empty();
         let tracked (Tracked(sites), Tracked(issued), _, _) = ReleaseSites::Instance::initialize();
@@ -236,7 +236,7 @@ impl Progress {
         &self,
         Tracked(ticket): Tracked<Pending>,
         Tracked(submission): Tracked<Submission>,
-    ) -> (remaining: Tracked<Pending>)
+    ) -> ((remaining, receipt): (Tracked<Pending>, Tracked<Invoked>))
         requires
             self.wf(),
             self.owns(ticket),
@@ -246,21 +246,24 @@ impl Progress {
         ensures
             self.owns(remaining@), remaining@.element() == ticket.element(),
             remaining@.callbacks() == ticket.callbacks().remove(submission.element()),
+            receipt@.instance_id() == self.id(), receipt@.element() == submission.element(),
         opens_invariants [self.namespace()]
         no_unwind
     {
         let tracked remaining;
+        let tracked receipt;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             proof {
-                let tracked held = self.instance.borrow().invoke_callback(
+                let tracked (Tracked(held), Tracked(invoked)) = self.instance.borrow().invoke_callback(
                     ticket.element().0, submission.element(), ticket.callbacks(),
                     ticket.held, &mut state.1.1.0.0,
                     submission, &mut state.1.0.0.0.0, &mut state.1.0.0.0.1,
                 );
                 remaining = Pending { phase: ticket.phase, held };
+                receipt = invoked;
             }
         });
-        Tracked(remaining)
+        (Tracked(remaining), Tracked(receipt))
     }
 
     #[inline]

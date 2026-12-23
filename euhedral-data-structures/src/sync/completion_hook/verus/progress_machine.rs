@@ -96,6 +96,9 @@ tokenized_state_machine!(CompletionProgress {
 
         #[sharding(persistent_set)]
         pub placed: Set<nat>,
+
+        #[sharding(persistent_set)]
+        pub invoked: Set<nat>,
     }
 
     init! {
@@ -117,6 +120,7 @@ tokenized_state_machine!(CompletionProgress {
             init first_gate = Some(());
             init first_claim = None;
             init placed = Set::empty();
+            init invoked = Set::empty();
         }
     }
 
@@ -184,6 +188,7 @@ tokenized_state_machine!(CompletionProgress {
             remove callbacks -= set { id };
             update awaiting_callback = pre.awaiting_callback.remove(id);
             update outcomes = pre.outcomes.insert(id, true);
+            add invoked (union)= set { id };
         }
     }
 
@@ -295,6 +300,12 @@ tokenized_state_machine!(CompletionProgress {
     #[invariant]
     pub fn first_fires_are_claimed(&self) -> bool {
         forall|id: nat| #[trigger] self.first_fires.contains(id) ==> self.first_claim == Some(id)
+    }
+
+    #[invariant]
+    pub fn invoked_callbacks_ran(&self) -> bool {
+        forall|id: nat| #[trigger] self.invoked.contains(id)
+            <==> self.outcomes.dom().contains(id) && self.outcomes[id]
     }
 
     #[invariant]
@@ -534,6 +545,7 @@ pub(super) type FirstFireReceipt = CompletionProgress::first_fires;
 pub(super) type FirstGate = CompletionProgress::first_gate;
 pub(super) type FirstClaim = CompletionProgress::first_claim;
 pub(super) type Placed = CompletionProgress::placed;
+pub(super) type Invoked = CompletionProgress::invoked;
 type State = (
     ((CompletionProgress::next, CompletionProgress::active), (CompletionProgress::active_ids, CompletionProgress::completed)),
     (
