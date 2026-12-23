@@ -248,25 +248,31 @@ The queue-level proof still needs to establish these properties.
 
 ## Premises of the reservation loop
 
-A trial loop built from the native steps (`native/steps.rs`: claim, load,
-renew, freeze, install, finish, and the bounded refusal) verifies with no
-assumption other than the rows marked open below. The trial replaces the
-chunk allocation and the link call by stand-ins that state only the facts
-the loop uses, and takes the two counter premises as assumptions. It is not
-committed. The shipped functions are `Core::mp_reserve`, `mp_resize` and
-`link` in `src/queues/core.rs`, which are not changed yet.
+A trial loop built from the native steps (`native/steps.rs`: load tail,
+load epoch, claim, load head, renew, freeze, install, finish and the bounded
+refusal) verifies with the premises below and nothing else. The trial is
+not committed. It stands in for `allocate_chunk` and `link` with contracts
+that state only what the loop uses, and it holds two counter premises as
+assumptions inside the loop because nothing at the call site can state
+them. Its result says that a reserved chunk is bound by the lease of the
+ledger's current generation. `Core::mp_reserve`, `mp_resize` and `link` in
+`src/queues/core.rs` carry no contract yet. The machine code of the trial
+body, with the steps inlined, matches the shipped function for the single
+and the multi consumer instantiations.
 
 | Premise | Supplied by | State |
 | --- | --- | --- |
-| Producer state of the first iteration | `producer_state_start`, from `new_tickets` (`sp_access/native.rs`) | proven |
-| Window is even and at most `2 * (MAX_SIZE - 1)` | `valid_credit_window` (configuration) | proven at construction |
-| `0 < slots()` | construction and `slots_are_power_of_two` (`queues/queue_utils.rs`); the loop carries it as `ledger.slots()` | open at the caller of `mp_reserve` |
-| Tail, epoch and head stay within one ticket period of the latest write | counter limits, `proofs/queues/counter-limits.md` | proven in the crate's no-wrap form |
-| Resize head distance: logical tail plus window minus the observed head is below one period | `counter-limits.md`, "Observed head distance at a resize" | open: a premise of the resize, taken by `install_won` |
-| Bounded refusal: head minus tail is below one period minus the window | `counter-limits.md`, bounded refusal | open: a premise of `mp_refuse_full` |
-| A head store's message view contains the view of an unfrozen tail write at or above the new head (`head_append_keeps`) | the consumer publication, growing-slots work | open |
-| `allocate_chunk` returns a chunk bound to a lease, with `slot_values().len() == slots()` and a view that contains `initialized_at()` | `core/assembly/chunk_allocation.rs`, live-vacancy work | open until that branch merges |
+| `producer_state` at the first iteration | `producer_state_start` (`sp_access/verus/multi_producer/producer_state.rs`) from the `new_tickets` ensures (`sp_access/native.rs`) | lemma proven; nothing calls it yet, so the hand-off from `Core` assembly to the loop is open |
+| Window is even, positive and at most `2 * (MAX_SIZE - 1)` | `Config::valid_credit_window` (`queues/core_config.rs`), stated by the loop as an invariant | open at the caller of `mp_reserve` |
+| `0 < slots()` and `ledger.slots() == ring_slots()` | `slots_are_power_of_two` (`queues/queue_utils.rs`) and the construction of the ledger | open at the caller of `mp_reserve` |
+| Ledger valid for the tail and chunk words, base view contained in the loop view, nothing staged | construction of the ledger in `Core` assembly (`core/assembly.rs`) | open |
+| Words located at the `Core` counters (`tail_counter`, `epoch_counter`, `head_counter`, `tail_chunk_loc`) | `Core` assembly (`core/assembly.rs`) | open |
+| `wanted` positive and even, equal to `INCREMENT` for one consumer | callers of `mp_reserve` (`core.rs`) | open |
+| Resize head distance: frozen tail plus window minus the observed head is below one period (`counter-limits.md`, "Observed head distance at a resize") | no function: `head_no_wrap` bounds the head against the epoch tip, and the resize installs above it, so it needs a whole-queue bound on tail minus head | open, assumed in the trial |
+| Bounded refusal: observed head minus observed tail is below one period minus the window (`counter-limits.md`, "Bounded refusal") | no function: the check needs the same whole-queue bound | open, assumed in the trial; premise of `mp_refuse_full` |
+| A head store's message view contains the view of an unfrozen tail write at or above the new head (`head_append_keeps`) | consumer head publication, growing-slots work | open |
+| `allocate_chunk` returns a chunk bound to a fresh lease with `slot_values().len() == slots()` and an initialization view the loop view contains | `core/assembly/chunk_allocation.rs`, live-vacancy work | open until that branch merges; stand-in in the trial |
 | `allocate_chunk` requires: ring, `take`, no tickets when `CONSUMER_ENTERED`, `mp`, `start` | the caller of `mp_reserve` | open |
-| `S::link` leaves the new chunk bound to the same lease | live-vacancy work | open until that branch merges |
-| Ledger valid with the tail and chunk words, and the base view contained in the loop view | the caller of `mp_reserve` | open |
-| `spin_loop` has no effect on the ghost state | trusted specification, `sp_access/verus/specifications.rs` | trusted |
+| `link` leaves the claim installed and linked with the frozen tail and a view containing the link message | live-vacancy work (`S::link`) | open until that branch merges; stand-in in the trial |
+| Distinct slots within one grant, and a claim in the new generation | the schedule of the consumer and the epoch renewal | open (see the end of the custody paragraph) |
+| `std::hint::spin_loop` changes no ghost state | trusted specification, `sp_access/verus/specifications.rs` | trusted |
