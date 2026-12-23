@@ -59,6 +59,8 @@ CORE_STORAGE_TYPES = {
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::activation::handles::BoundedHandleStart":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::chunk_link::SlotRight":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::initial_chunk::InitialChunk":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
 }
