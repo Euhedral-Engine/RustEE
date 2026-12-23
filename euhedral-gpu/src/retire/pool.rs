@@ -11,6 +11,7 @@ use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_core::utils::spin_wait::await_while;
+use euhedral_data_structures::atomics::thread_random;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_data_structures::queues::{
     Consumer, MpscQueue, Multi, PointerMpscQueue, PointerSlot, Producer, Single,
@@ -204,6 +205,8 @@ struct ReadyState {
 /// [`LatticeSource::request`]. Supports forced [`complete`](Self::complete), graceful
 /// [`complete_gracefully`](Self::complete_gracefully), and [`on_complete`](Self::on_complete).
 ///
+/// Continuations are unordered, so independent ones may run in parallel on different workers.
+///
 /// Thread safe (`Send + Sync`).
 pub struct RetirePool<S: Stream, T: Send + 'static = ()> {
     ready_tx: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
@@ -215,6 +218,8 @@ pub struct RetirePool<S: Stream, T: Send + 'static = ()> {
     lanes: Arc<LanePool>,
     readiness: Option<Arc<dyn Fn() + Send + Sync>>,
     dead_letters: Option<DeadLetterHandle>,
+    /// Spreads continuations across workers through their routing hashes.
+    seed: AtomicU64,
     _types: PhantomData<fn() -> (S, T)>,
 }
 
@@ -276,8 +281,16 @@ impl<S: Stream, T: Send + 'static> RetirePool<S, T> {
             lanes: spec.lanes,
             readiness: spec.readiness,
             dead_letters: spec.dead_letters,
+            seed: AtomicU64::new(thread_random::next_u64()),
             _types: PhantomData,
         }))
+    }
+
+    fn next_seed(&self) -> u64 {
+        // Only spreads work across workers, so a lost or repeated count is harmless: no atomic increment needed.
+        let seed = self.seed.load(Ordering::Relaxed);
+        self.seed.store(seed.wrapping_add(1), Ordering::Relaxed);
+        seed
     }
 
     /// Creates an unattached pool over `lanes` with default settings.
@@ -673,7 +686,7 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
         pool: Arc::downgrade(pool),
         dead_letters: dead_letters.cloned().or_else(|| pool.dead_letters.clone()),
     };
-    let frame = Continuation::frame(0, parcel).into_box();
+    let frame = Continuation::frame(pool.next_seed(), parcel).into_box();
     if let Some(mut cell) = entry.frame.try_claim() {
         *cell = Some(frame);
     }

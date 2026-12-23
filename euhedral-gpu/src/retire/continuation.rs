@@ -54,9 +54,13 @@ pub struct Continuation<S: Stream, T: Send + 'static> {
 }
 
 impl<S: Stream, T: Send + 'static> Continuation<S, T> {
-    pub(crate) fn frame(id_hash: u64, parcel: Parcel<S, T>) -> TypedFrame<Self> {
+    /// An unordered frame whose routing hash is mixed with `seed`, so continuations of one pool
+    /// spread across workers.
+    pub(crate) fn frame(seed: u64, parcel: Parcel<S, T>) -> TypedFrame<Self> {
+        let mut header = FrameHeader::new(0);
+        header.randomize_hash(seed);
         TypedFrame::new(
-            FrameHeader::new(id_hash),
+            header,
             Self {
                 parcel: Some(parcel),
                 stranded: false,
