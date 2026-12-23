@@ -376,6 +376,8 @@ pub(in crate::queues) proof fn frozen_append_keeps(
         assert(s != write);
         assert(s < write) by {
             assert(tails.positions().contains_key(s));
+            tails.positions_cover(tail);
+            assert(tail.hist().contains_timestamp(s));
             assert(s <= tails.tip());
         };
         assert(after_tails.positions().contains_key(write));
@@ -435,7 +437,9 @@ pub(in crate::queues) proof fn epoch_append_keeps(
             epoch.get_timestamp_loc(after, tail.hist().thread_view(s));
         } else {
             assert(s < tails.tip()) by {
-                assert(s <= tails.tip());
+                tails.positions_cover(tail);
+            assert(tail.hist().contains_timestamp(s));
+            assert(s <= tails.tip());
             };
             assert(tails.positions().contains_key(tails.tip()));
             assert(tail.hist().value(tails.tip()) & RESIZING != 0);

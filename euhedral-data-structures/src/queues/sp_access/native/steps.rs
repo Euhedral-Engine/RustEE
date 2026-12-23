@@ -696,7 +696,7 @@ pub(in crate::queues) proof fn won_ledger<T, S: SlotStorage<T>>(
         final(ledger).tip() == event.load_timestamp + 1,
         final(ledger).holds(final(ledger).generation_at(final(ledger).tip())),
         final(ledger).lease(final(ledger).generation_at(final(ledger).tip())).binds(chunk),
-        exists|s: nat| final(ledger).holds(final(ledger).generation_at(s))
+        exists|s: nat| #![trigger final(ledger).generation_at(s)] final(ledger).holds(final(ledger).generation_at(s))
             && final(ledger).lease(final(ledger).generation_at(s)).binds(chunk),
 {
     let stamp = tail_read.observation().stamp;
