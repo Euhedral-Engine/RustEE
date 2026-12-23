@@ -2,6 +2,8 @@
 //! One fixed-size ring in the queue's chunk chain.
 
 use super::std_glue::{empty_matching_slots, empty_slots};
+#[cfg(verus_keep_ghost)]
+use crate::cleanup::caught_panic;
 use crate::cleanup::{PanicPayload, catch_slot_drop};
 use vstd::prelude::*;
 
@@ -159,12 +161,13 @@ impl<T> RingChunk<T> {
     }
 
     #[inline]
-    pub(super) fn discard_front(&mut self) -> Result<(), PanicPayload>
+    pub(super) fn discard_front(&mut self) -> (result: Result<(), PanicPayload>)
         requires old(self).valid(), old(self).contents().len() > 0,
         ensures
             final(self).valid(),
             final(self).slot_count() == old(self).slot_count(),
             final(self).contents() == old(self).contents().skip(1),
+            result matches Err(payload) ==> caught_panic(payload),
         no_unwind
     {
         let ghost before = *self;

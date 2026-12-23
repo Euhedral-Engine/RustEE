@@ -99,17 +99,65 @@ impl<T: CompactPointer> HeldCompactFront<T> {
 
     pub(in crate::queues) closed spec fn registry(self) -> InstanceId { self.claim.registry() }
 
+    /// The front is the one of this reader at the protocol's slots, with no core.
+    pub(in crate::queues) closed spec fn at_protocol(self, protocol: &CompactBoundedState<T>, reader: PhysicalReader) -> bool {
+        let index = (reader@.published % protocol.window_key().cells.len() as int) as usize;
+        &&& protocol.matches_physical_slots()
+        &&& reader.id() == protocol.reader_id()
+        &&& index < protocol.slot_values().len()
+        &&& self.matches(&protocol.slot_values()[index as int], reader)
+        &&& self.registry() == protocol.registry_id()
+    }
+
     pub(in crate::queues) closed spec fn at_core(self, core: &Core<T, PointerSlot<T>>, reader: PhysicalReader) -> bool {
         &&& !core.without_bounded_protocol()
-        &&& {
-            let protocol = core.compact_bounded_protocol();
-            let index = (reader@.published % protocol.window_key().cells.len() as int) as usize;
-            &&& protocol.matches_core(core)
-            &&& reader.id() == protocol.reader_id()
-            &&& index < protocol.slot_values().len()
-            &&& self.matches(&protocol.slot_values()[index as int], reader)
-            &&& self.registry() == protocol.registry_id()
-        }
+        &&& core.compact_bounded_protocol().matches_core(core)
+        &&& self.at_protocol(&core.compact_bounded_protocol(), reader)
+    }
+
+    /// The front a held handle gives back when it drops: the exact front the reader has claimed,
+    /// again at the protocol's slots, and visible to the dropping thread.
+    pub(in crate::queues) closed spec fn held_ready_at(
+        self, protocol: &CompactBoundedState<T>, reader: PhysicalReader, view: ThreadView,
+    ) -> bool {
+        &&& self.at_protocol(protocol, reader)
+        &&& self.repeats(protocol, reader)
+        &&& self.visible(view)
+    }
+
+    /// A later view of the dropping thread still sees the front ready to give back.
+    pub(in crate::queues) proof fn held_ready_later(
+        self, protocol: &CompactBoundedState<T>, reader: PhysicalReader, earlier: ThreadView, later: ThreadView,
+    )
+        requires self.held_ready_at(protocol, reader, earlier), later.contains(earlier),
+        ensures self.held_ready_at(protocol, reader, later),
+    {
+        self.visible_later(earlier, later);
+    }
+
+    pub(in crate::queues) proof fn held_ready_from_core(
+        self, core: &Core<T, PointerSlot<T>>, reader: PhysicalReader, view: ThreadView,
+    )
+        requires
+            self.at_core(core, reader), self.repeats(&core.compact_bounded_protocol(), reader), self.visible(view),
+        ensures self.held_ready_at(&core.compact_bounded_protocol(), reader, view),
+    {}
+
+    pub(in crate::queues::chunk) proof fn held_ready_parts(
+        self, protocol: &CompactBoundedState<T>, reader: PhysicalReader, view: ThreadView,
+    )
+        requires self.held_ready_at(protocol, reader, view),
+        ensures
+            protocol.matches_physical_slots(), reader.id() == protocol.reader_id(),
+            ({
+                let index = protocol.shared_key().index(reader@.published);
+                &&& index < protocol.slot_values().len()
+                &&& self.matches(&protocol.slot_values()[index as int], reader)
+            }),
+            self.registry() == protocol.registry_id(),
+            self.repeats(protocol, reader), self.visible(view),
+    {
+        protocol.registry_matches_key();
     }
 
     pub(in crate::queues) proof fn project_core(

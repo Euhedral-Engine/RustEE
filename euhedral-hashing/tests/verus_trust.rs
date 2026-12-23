@@ -19,6 +19,8 @@ mod labels;
 mod lists;
 #[path = "verus_trust/prefix_fill.rs"]
 mod prefix_fill;
+#[path = "verus_trust/role_checkout.rs"]
+mod role_checkout;
 #[path = "verus_trust/rules.rs"]
 mod rules;
 #[path = "verus_trust/sha256.rs"]
@@ -219,6 +221,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             }
         }
     }
+    problems.extend(role_checkout::problems(sources, &tokenized));
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
     problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
     let lists = labelled
@@ -319,12 +322,13 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
             &[
                 "register",
                 "fire",
-                "check_delivery",
-                "deliver",
+                "register_call",
+                "fire_call",
                 "finish_registration",
                 "finish_fire",
             ],
         ),
+        ("sync/completion_hook/progress.rs", &["deliver"]),
     ];
     for &(path, names) in functions {
         let parsed = tokens(&fs::read_to_string(source.join(path)).unwrap());
@@ -1202,8 +1206,8 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
                     (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
                 } else {
                     let ghost item = rejected;
-                    drop_value(rejected);
-                    (false, Ghost(ReturnDisposition::Discarded(item)))
+                    let Tracked(dropped) = drop_value(rejected);
+                    (false, Ghost(ReturnDisposition::Discarded(item, dropped)))
                 }
             }
         }
@@ -1217,6 +1221,10 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
             "finish_return(result, true)",
         ),
         cleanup.replace("drop_and_record(rejected);", "drop_value(rejected);"),
+        cleanup.replace(
+            "let Tracked(dropped) = drop_value(rejected);",
+            "let Tracked(dropped) = Tracked::assume_new();",
+        ),
     ] {
         assert_eq!(check(&changed).len(), 1);
     }
@@ -1279,7 +1287,8 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
         result.map_err(PanicPayload)
     }
     fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
-        catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
+        let result = catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload);
+        (result, Tracked::assume_new())
     }
     fn drop_value<T>(value: T) { drop(value); Tracked::assume_new() }
     fn resume(payload: PanicPayload) -> ! { resume_unwind(payload.0) }
@@ -1338,6 +1347,12 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
             "mod access;",
             "#[cfg(any())] mod access;",
             "checked native access and Loom instrumentation",
+        ),
+        (
+            "chunk/ring.rs",
+            "let _dropped = drop_value(chunk);",
+            "std::mem::forget(chunk);",
+            "chunk reuse ring: push",
         ),
         (
             "chunk/ring.rs",
@@ -1676,6 +1691,54 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "chunk reuse return: push",
         ),
         (
+            "chunk/assembly/recycling.rs",
+            "self.ring.pop(self.max, self.ring_mask)",
+            "self.ring.pop(self.ring_mask, self.max)",
+            "chunk reuse return: pop",
+        ),
+        (
+            "core.rs",
+            "let (tail, exhausted) = self.sp_sample_offer_credit();",
+            "let _ = self.shared.pool.pop(); let (tail, exhausted) = self.sp_sample_offer_credit();",
+            "chunk successor dispatch: sp_offer",
+        ),
+        (
+            "core.rs",
+            "match unsafe { self.mp_reserve::<true>(INCREMENT) }",
+            "let _ = self.shared.pool.pop(); match unsafe { self.mp_reserve::<true>(INCREMENT) }",
+            "chunk successor dispatch: mp_offer",
+        ),
+        (
+            "core.rs",
+            "\n        let Some(growing) = self.growing() else {",
+            "\n        let growing = self.growing().unwrap(); if false {",
+            "chunk successor dispatch: sp_make_room",
+        ),
+        (
+            "core/assembly/growth.rs",
+            "(&'a Core<T, S>);",
+            "(pub(in crate::queues::core) &'a Core<T, S>);",
+            "bounded offer dispatch: the growth receiver must keep its core private",
+        ),
+        (
+            "queue/spsc.rs",
+            "pub fn offer(",
+            "#[cfg(any())] pub fn offer(",
+            "bounded offer dispatch: expected an unconditional producer method",
+        ),
+        (
+            "queue/spsc.rs",
+            "unsafe { self.core.sp_offer(item) }",
+            "unsafe { self.core.mp_offer(item) }",
+            "bounded offer dispatch: offer",
+        ),
+        (
+            "queue/mpmc.rs",
+            "unsafe { self.core.mp_offer(item) }",
+            "unsafe { self.core.sp_offer(item) }",
+            "bounded offer dispatch: offer",
+        ),
+        (
             "core.rs",
             "old.next.stage(next);",
             "old.next.stage(std::ptr::null_mut());",
@@ -1703,13 +1766,13 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "core.rs",
             "ChunkEntry::wait_for_entry(waiting_for_entry);",
             "",
-            "chunk successor dispatch: sp_make_room",
+            "chunk successor dispatch: sp_grow",
         ),
         (
             "core.rs",
-            "Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })",
-            "Some(unsafe { self.producer.advance_linked_chunk(old, tail, &self.config) })",
-            "chunk successor dispatch: sp_make_room",
+            "unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }",
+            "unsafe { core.producer.advance_linked_chunk(old, tail, &core.config) }",
+            "chunk successor dispatch: sp_grow",
         ),
         (
             "core/storage.rs",
@@ -1744,7 +1807,7 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         (
             "core.rs",
             "unsafe { self.link(old, next, tail) };\n        // Clears",
-            "self.tail.mp_finish_resize();\n        unsafe { self.link(old, next, tail) };\n        // Clears",
+            "core.tail.mp_finish_resize();\n        unsafe { self.link(old, next, tail) };\n        // Clears",
             "chunk successor dispatch: mp_resize",
         ),
         (
@@ -2892,6 +2955,12 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
             HANDLE_ASSEMBLY,
             "core: Arc::new(core)",
             "core: another_owner(core)",
+            "queue owning Arc construction",
+        ),
+        (
+            HANDLE_ASSEMBLY,
+            "checkout: verus_exec_expr! { Tracked(Some(access)) },",
+            "checkout: verus_exec_expr! { Tracked(None) },",
             "queue owning Arc construction",
         ),
         (

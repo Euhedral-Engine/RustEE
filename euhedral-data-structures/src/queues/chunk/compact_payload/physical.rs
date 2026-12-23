@@ -418,6 +418,34 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &self.slots
     }
 
+    /// The slots' shared custody of a protocol that matches its physical slots, without a core.
+    pub(in crate::queues::chunk) proof fn borrow_slots_physical<'a>(
+        tracked &'a self,
+    ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, (), *mut u8>)
+        requires self.matches_physical_slots(),
+        ensures
+            shared.constant() == self.shared_key(),
+            shared.constant().window == self.window_key(),
+            shared.namespace() == self.namespace(),
+            shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point))),
+            shared.constant().reader == self.reader_id(),
+            shared.constant().registry == Some(self.registry_id()),
+    {
+        &self.slots
+    }
+
+    /// The parking custody of a protocol that matches its physical slots, without a core.
+    pub(in crate::queues::chunk) proof fn borrow_parking_physical<'a>(
+        tracked &'a self,
+    ) -> (tracked parking: &'a CompactParking<T>)
+        requires self.matches_physical_slots(),
+        ensures
+            parking.constant() == (self.shared_key(), self.parking_identity(), Ghost(self.slot_values())),
+            parking.namespace() == parking_namespace(),
+    {
+        &self.parking
+    }
+
     pub(in crate::queues) closed spec fn parking_identity(&self) -> Loc {
         self.parking.constant().1
     }

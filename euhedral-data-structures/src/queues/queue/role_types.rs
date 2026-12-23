@@ -10,7 +10,7 @@ mod role_drop;
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
 use crate::queues::chunk::ReceiverFront;
-use crate::queues::consumer_claim::{ConsumerRight, FlagRefused};
+use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 use crate::queues::consumer_reader::ReaderLease;
@@ -87,6 +87,8 @@ pub(in crate::queues) proof fn multi_permits_shared_ownership()
 /// separate 128-byte groups.
 pub struct Queue<T, P: Role, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) core: Arc<Core<T, S>>,
+    #[allow(dead_code, reason = "only the checkout proof borrows this permission")]
+    pub(super) checkout: Tracked<Option<Checkout>>,
     pub(super) roles: PhantomData<(P, C)>,
 }
 
@@ -115,9 +117,27 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
+        self.arc().bounded_capacity()
+    }
+
+    /// The requested bound, or `u64::MAX` for an unbounded queue.
+    #[inline]
+    pub fn capacity(&self) -> (capacity: u64)
+        ensures capacity == match self.requested_bounded_capacity() {
+            Some(requested) => requested,
+            None => u64::MAX,
+        },
+        opens_invariants none
+        no_unwind
+    {
+        self.core.capacity()
+    }
+
     pub(super) proof fn bind_arc(&self)
         ensures
             self.arc() == self.core,
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
             forall |view: ThreadView| #[trigger] self.producer_checkout_ready(view)
                 <==> self.producer_checkout_covered(view),
             forall |view: ThreadView| #[trigger] self.consumer_checkout_ready(view)
@@ -173,12 +193,64 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         }
     }
 
+    pub closed spec fn consumer_refused(&self, receipt: &FlagRefused, before: ThreadView, after: ThreadView) -> bool {
+        self.refusal_facts(receipt, before, after)
+    }
+
+    pub(in crate::queues) open spec fn refusal_facts(&self, receipt: &FlagRefused, before: ThreadView, after: ThreadView) -> bool {
+        &&& receipt.attempted(before, after)
+        &&& receipt.flag() == self.arc().role_fields().consumer_flag().id()
+        &&& receipt.cell() == self.arc().role_fields().consumer_flag().loc()
+    }
+
+    pub(in crate::queues) proof fn consumer_refused_is(&self, receipt: &FlagRefused, before: ThreadView, after: ThreadView)
+        ensures self.consumer_refused(receipt, before, after) == self.refusal_facts(receipt, before, after),
+    {}
+
     pub closed spec fn consumer_checkout_ready(&self, view: ThreadView) -> bool {
         self.consumer_checkout_covered(view)
     }
 
+    pub(super) open spec fn shared_checkout(&self) -> bool {
+        self.checkout@ matches Some(pass) && pass.id() == self.arc().role_fields().consumer_flag().checkout_id()
+            && pass@.is_none()
+    }
+
+    pub closed spec fn reserved_checkout(&self, pass: Checkout, view: ThreadView) -> bool {
+        let flag = self.arc().role_fields().consumer_flag();
+        &&& flag.ready() && flag.covers_startup(view)
+        &&& pass.id() == flag.checkout_id()
+        &&& pass@ matches Some((stamp, seen)) && view.contains(seen)
+    }
+
+    pub closed spec fn took_reservation(&self, pass: Checkout, returned: Checkout, handle: &Consumer<T, C, S>) -> bool {
+        &&& handle.carried().unwrap().stamp() == pass@.unwrap().0 + 1
+        &&& returned.id() == self.arc().role_fields().consumer_flag().checkout_id()
+        &&& returned@.is_none()
+    }
+
+    pub(in crate::queues) proof fn reserved_checkout_is(&self, pass: Checkout, view: ThreadView)
+        ensures self.reserved_checkout(pass, view) == {
+            let flag = self.arc().role_fields().consumer_flag();
+            &&& flag.ready() && flag.covers_startup(view)
+            &&& pass.id() == flag.checkout_id()
+            &&& pass@ matches Some((stamp, seen)) && view.contains(seen)
+        },
+    {}
+
+    pub(in crate::queues) proof fn took_reservation_is(
+        &self, pass: Checkout, returned: Checkout, handle: &Consumer<T, C, S>,
+    )
+        ensures self.took_reservation(pass, returned, handle) == {
+            &&& handle.carried().unwrap().stamp() == pass@.unwrap().0 + 1
+            &&& returned.id() == self.arc().role_fields().consumer_flag().checkout_id()
+            &&& returned@.is_none()
+        },
+    {}
+
     pub(super) open spec fn consumer_checkout_covered(&self, view: ThreadView) -> bool {
         &&& self.arc().role_fields().consumer_flag().ready()
+        &&& self.shared_checkout()
         &&& self.arc().role_fields().consumer_flag().covers_startup(view)
     }
 
@@ -205,8 +277,27 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
+        self.arc().bounded_capacity()
+    }
+
+    /// The requested bound, or `u64::MAX` for an unbounded queue.
+    #[inline]
+    pub fn capacity(&self) -> (capacity: u64)
+        ensures capacity == match self.requested_bounded_capacity() {
+            Some(requested) => requested,
+            None => u64::MAX,
+        },
+        opens_invariants none
+        no_unwind
+    {
+        self.core.capacity()
+    }
+
     proof fn bind_arc(&self)
-        ensures self.arc() == self.core,
+        ensures
+            self.arc() == self.core,
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
     {}
 
 
@@ -274,8 +365,27 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
 impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
+        self.arc().bounded_capacity()
+    }
+
+    /// The requested bound, or `u64::MAX` for an unbounded queue.
+    #[inline]
+    pub fn capacity(&self) -> (capacity: u64)
+        ensures capacity == match self.requested_bounded_capacity() {
+            Some(requested) => requested,
+            None => u64::MAX,
+        },
+        opens_invariants none
+        no_unwind
+    {
+        self.core.capacity()
+    }
+
     proof fn bind_arc(&self)
-        ensures self.arc() == self.core,
+        ensures
+            self.arc() == self.core,
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
     {}
 
     /// Takes the queue's multi-consumer claim, or returns the refusal of the claim flag.
@@ -327,10 +437,74 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         ensures self.can_release(view) == (self.release_bound() && self.accessible_at(view)),
     {}
 
+    /// The reader the handle carries, if any, is ready to be consumed from, and a front a previous
+    /// holder parked is back in the reader's receipt: the receipt matches the reader and the flag.
+    pub closed spec fn carries_ready_reader(&self) -> bool {
+        self.ready_reader_facts()
+    }
+
+    pub(in crate::queues) open spec fn ready_reader_facts(&self) -> bool {
+        &&& self.carried() matches Some(right)
+            && right.checked_out(&self.arc().role_fields().consumer_flag(), self.carried_reader())
+        &&& self.carried_reader() matches Some(lease) ==> {
+            &&& lease.ready_to_return()
+            &&& lease.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some()
+                ==> receipt.matches_reader(lease.physical(), self.arc().role_fields().consumer_flag().id())
+        }
+    }
+
+    /// `carries_ready_reader`, stated for the modules of the queue.
+    pub(in crate::queues) proof fn carries_ready_reader_is(&self)
+        ensures self.carries_ready_reader() == self.ready_reader_facts(),
+    {}
+
     /// What the automatic drop hook assumes: the handle can be released under the dropping
     /// thread's view. It is the precondition of `release_claim`.
     pub open spec fn droppable(&self, view: ThreadView) -> bool {
-        self.can_release(view)
+        self.can_release(view) || self.held_releasable(view)
+    }
+
+    /// The handle holds a front of its reader, and the drop can give it back: the release parks the
+    /// claimed reader with the front, so the next holder of the role takes it again. The reader
+    /// is lent to the front, its idle parking receipt is the one of this queue, and the front is
+    /// ready to be consumed under the dropping thread's view.
+    pub closed spec fn held_releasable(&self, view: ThreadView) -> bool {
+        self.held_facts(view)
+    }
+
+    /// `held_releasable`, stated for the modules of the queue.
+    pub(in crate::queues) proof fn held_releasable_is(&self, view: ThreadView)
+        ensures self.held_releasable(view) == self.held_facts(view),
+    {}
+
+    /// A thread that peeks, does other work and drops: the handle stays droppable under any
+    /// later view of the same thread.
+    pub(in crate::queues) proof fn droppable_later(&self, earlier: ThreadView, later: ThreadView)
+        requires self.droppable(earlier), later.contains(earlier),
+        ensures self.droppable(later),
+    {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        self.can_release_at(earlier);
+        self.held_releasable_is(earlier);
+        if self.can_release(earlier) {
+            self.can_release_at(later);
+        } else {
+            if let Some(front) = self.held_front() {
+                S::park_ready_later(
+                    self.arc().bounded_state(), front, self.carried_reader().unwrap().physical(), earlier, later);
+            }
+            self.held_releasable_is(later);
+        }
+    }
+
+    pub(in crate::queues) open spec fn held_facts(&self, view: ThreadView) -> bool {
+        &&& self.role_bound() &&& self.accessible_at(view)
+        &&& !self.arc().without_bounded_protocol()
+        &&& self.held_front() matches Some(front) && self.carried_reader() matches Some(lease) && {
+            &&& S::park_ready(self.arc().bounded_state(), front, lease.physical(), view)
+            &&& lease.held_idle_valid() &&& lease.parking_receipt().is_some()
+            &&& lease.parking_id() == S::parking_id(self.arc().bounded_state())
+        }
     }
 
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {

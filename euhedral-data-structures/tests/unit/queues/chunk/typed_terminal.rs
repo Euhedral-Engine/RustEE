@@ -144,7 +144,7 @@ fn compact_terminal_recovers_the_written_item_and_spare<T: CompactPointer>(value
         let tracked published;
     }
     let core = {
-        proof_with! { Ghost(false) => (Tracked(role), _, _, _, Tracked(start), _) }
+        proof_with! { Ghost(false) => (Tracked(role), _, _, _, Tracked(start), _, _) }
         Core::<T, PointerSlot<T>>::bounded(1, true, false)
     };
     let mut occupied = {
@@ -216,7 +216,7 @@ fn tagged_terminal_recovers_the_written_item_and_uninitialized_spare(value: u64)
         let tracked published;
     }
     let core = {
-        proof_with! { Ghost(false) => (Tracked(role), _, _, _, Tracked(start), _) }
+        proof_with! { Ghost(false) => (Tracked(role), _, _, _, Tracked(start), _, _) }
         Core::<u64, TaggedSlot<u64>>::bounded(1, true, false)
     };
     let mut occupied = {
@@ -278,7 +278,7 @@ fn acquires_the_head_slot_in_the_original_bounded_allocation() {
     proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
     proof_decl! { let tracked role; let tracked role_seen; let tracked start; let tracked pending; }
     let mut core = {
-        proof_with! { Ghost(false) => (_, _, Tracked(role), Tracked(role_seen), Tracked(start), Tracked(pending)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(role), Tracked(role_seen), Tracked(start), Tracked(pending), _) }
         Core::<u64, TaggedSlot<u64>>::bounded(1, false, true)
     };
     proof_decl! { let tracked attached; }
@@ -336,7 +336,7 @@ fn acquires_the_pointer_word_from_the_adopted_bounded_allocation<T: CompactPoint
     proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
     proof_decl! { let tracked role; let tracked role_seen; let tracked start; let tracked pending; }
     let mut core = {
-        proof_with! { Ghost(false) => (_, _, Tracked(role), Tracked(role_seen), Tracked(start), Tracked(pending)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(role), Tracked(role_seen), Tracked(start), Tracked(pending), _) }
         Core::<T, PointerSlot<T>>::bounded(1, false, true)
     };
     proof_decl! { let tracked attached; }
@@ -395,7 +395,7 @@ fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: Compact
     proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
     proof_decl! { let tracked consumer; let tracked consumer_seen; let tracked start; }
     let core = {
-        proof_with! { Ghost(false) => (_, _, Tracked(consumer), Tracked(consumer_seen), Tracked(start), _) }
+        proof_with! { Ghost(false) => (_, _, Tracked(consumer), Tracked(consumer_seen), Tracked(start), _, _) }
         Core::<T, PointerSlot<T>>::bounded(1, true, true)
     };
     proof_decl! {

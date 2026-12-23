@@ -247,6 +247,7 @@ impl<T> TaggedSlot<T> {
             sees_latest(*old(tag), old(view)@, empty_stamp),
             old(tag).hist().value(empty_stamp) == EMPTY,
         ensures published@.matches(self, *final(tag)), published@.item() == value,
+            published@.staged_view().contains(old(view)@),
             final(view)@.contains(old(view)@),
             sees_latest(*final(tag), final(view)@, published@.receipt().timestamp),
             store_release(*old(tag), *final(tag), published@.staged_view(), final(view)@,

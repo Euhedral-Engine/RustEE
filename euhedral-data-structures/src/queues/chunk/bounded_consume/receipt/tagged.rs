@@ -218,6 +218,7 @@ impl<T> BoundedConsume<T> for TaggedSlot<T> {
         _credit: Tracked<OpenInvariantCredit>,
         _reissue_credit: Tracked<OpenInvariantCredit>,
     ) -> Tracked<(ReaderLease, Option<ReceiverFront<Self>>)> {
+        let _ = core;
         proof_decl! {
             let tracked lease = _lease.get();
             tagged_parking_id::<T>(core.tagged_bounded_protocol());

@@ -7,6 +7,8 @@ pub(in crate::queues) mod sealed {
     use super::super::link_clear::LinkClearance;
     use super::super::retirement::sealed::SlotRetirement;
     #[cfg(verus_keep_ghost)]
+    use crate::queues::consumer_reader::ReaderLease;
+    #[cfg(verus_keep_ghost)]
     use crate::queues::sp_access::verus::HeadFloor;
     #[cfg(verus_keep_ghost)]
     use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
@@ -17,9 +19,13 @@ pub(in crate::queues) mod sealed {
     #[cfg(verus_keep_ghost)]
     use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
     #[cfg(verus_keep_ghost)]
+    use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+    #[cfg(verus_keep_ghost)]
     use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
     #[cfg(verus_keep_ghost)]
     use vstd::cell::CellId;
+    #[cfg(verus_keep_ghost)]
+    use vstd::invariant::OpenInvariantCredit;
     use vstd::prelude::*;
     #[cfg(verus_keep_ghost)]
     use vstd::resource::Loc;
@@ -196,6 +202,41 @@ pub(in crate::queues) mod sealed {
 
         spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool;
 
+        spec fn slots_vacant(slots: Seq<Self>, vacancy: Self::Initialization) -> bool;
+
+        spec fn vacancy_view(vacancy: Self::Initialization) -> ThreadView;
+
+        proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization)
+            requires Self::slots_initialized(slots, initial),
+            ensures Self::slots_vacant(slots, initial);
+
+        /// The payload permission a slot keeps beside its link word.
+        type LinkCell;
+
+        /// Every slot but the one at `index` is vacant; that slot is absent.
+        spec fn slots_vacant_but(slots: Seq<Self>, rest: Self::Initialization, index: usize) -> bool;
+
+        /// The payload of the slot at `index` is uninitialized.
+        spec fn link_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) -> bool;
+
+        /// Clearing the link word of the one missing slot completes the vacancy of every slot.
+        proof fn complete_vacancy(
+            slots: Seq<Self>, tracked rest: Self::Initialization, index: usize,
+            tracked cell: Self::LinkCell, tracked tag: AtomicPointsTo<Self::MarkerWord>,
+            stamp: nat, tracked seen: ViewSeen,
+        ) -> (tracked full: Self::Initialization)
+            requires
+                Self::slots_vacant_but(slots, rest, index), index < slots.len(),
+                Self::link_cell_vacant(slots, index, cell),
+                tag.loc() == slots[index as int].link_location(),
+                tag.hist().get_value(stamp) == Some(Self::link_vacancy()),
+                tag.hist().is_max_timestamp(stamp), tag.get_timestamp(seen@).is_some(),
+                stamp <= tag.get_timestamp(seen@).unwrap(),
+                seen@.contains(Self::vacancy_view(rest)),
+            ensures
+                Self::slots_vacant(slots, full),
+                Self::vacancy_view(full) == seen@;
+
         spec fn physical_cell(slot: Self) -> CellId;
 
         spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool;
@@ -325,6 +366,44 @@ pub(in crate::queues) mod sealed {
                 matches_idle_parking(idle, Self::parking_id(*old(protocol))),
                 idle.is_some() ==> !Self::parking_start_available(*final(protocol));
 
+        /// A held front of this reader that the next poll consumes: the exact front the reader has
+        /// claimed, at the protocol's slots and visible to the polling thread. No front of a storage
+        /// without a peek is ready.
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        spec fn park_ready(
+            protocol: Self::BoundedProtocol, front: <Self::BoundedProtocol as FrontStorage<Self>>::Loan,
+            reader: PhysicalReader, view: ThreadView,
+        ) -> bool;
+
+        /// A later view of the same thread still sees the held front.
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        proof fn park_ready_later(
+            protocol: Self::BoundedProtocol, front: <Self::BoundedProtocol as FrontStorage<Self>>::Loan,
+            reader: PhysicalReader, earlier: ThreadView, later: ThreadView,
+        )
+            requires Self::park_ready(protocol, front, reader, earlier), later.contains(earlier),
+            ensures Self::park_ready(protocol, front, reader, later);
+
+        /// Gives a held front back for good: the reader is parked with the front at the flag and stamp
+        /// of its role, so the next holder of the role takes the same front again. It needs one
+        /// credit for each invariant it opens.
+        #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+        proof fn park_held(
+            tracked protocol: &Self::BoundedProtocol,
+            tracked view_credit: OpenInvariantCredit, tracked store_credit: OpenInvariantCredit,
+            tracked restore_credit: OpenInvariantCredit,
+            flag: Loc, stamp: nat, tracked lease: ReaderLease,
+            tracked front: <Self::BoundedProtocol as FrontStorage<Self>>::Loan, tracked seen: ViewSeen,
+        ) -> (tracked out: (ReaderLease, ViewSeen))
+            requires
+                Self::park_ready(*protocol, front, lease.physical(), seen@),
+                lease.held_parkable(flag, stamp, Self::parking_id(*protocol)),
+                seen@.contains(lease.required_view()),
+            ensures
+                out.0.parked_ready(flag, stamp), out.0.same_lease(&lease),
+                out.1@.contains(seen@), out.1@.contains(out.0.required_view()),
+            opens_invariants any;
+
         fn allocate_empty(
             len: usize,
             key: AllocationKey,
@@ -341,8 +420,14 @@ pub(in crate::queues) mod sealed {
 }
 
 #[cfg(verus_keep_ghost)]
+use super::compact_payload::HeldCompactFront;
+#[cfg(verus_keep_ghost)]
+use super::compact_payload::parked_front::ParkedCompactFront;
+#[cfg(verus_keep_ghost)]
 use super::retirement::sealed::SlotRetirement;
 use super::{CompactPointer, PointerSlot, TaggedSlot, compact_allocation, tagged_allocation};
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::ReaderLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::HeadFloor;
 #[cfg(verus_keep_ghost)]
@@ -354,10 +439,16 @@ use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use sealed::{AllocationKey, Sealed};
 #[cfg(verus_keep_ghost)]
+use std::ptr;
+#[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
@@ -513,8 +604,57 @@ impl<T> Sealed for TaggedSlot<T> {
         None
     }
 
+    closed spec fn park_ready(
+        _protocol: Self::BoundedProtocol, _front: (), _reader: PhysicalReader, _view: ThreadView,
+    ) -> bool { false }
+
+    proof fn park_ready_later(
+        protocol: Self::BoundedProtocol, front: (), reader: PhysicalReader, earlier: ThreadView, later: ThreadView,
+    ) {}
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    proof fn park_held(
+        tracked protocol: &Self::BoundedProtocol,
+        tracked view_credit: OpenInvariantCredit, tracked store_credit: OpenInvariantCredit,
+        tracked restore_credit: OpenInvariantCredit,
+        flag: Loc, stamp: nat, tracked lease: ReaderLease, tracked front: (), tracked seen: ViewSeen,
+    ) -> (tracked out: (ReaderLease, ViewSeen)) {
+        assert(false);
+        (lease, seen)
+    }
+
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
         tagged_allocation::initialized_tagged(slots, initialization.0, initialization.1@)
+    }
+
+    closed spec fn slots_vacant(slots: Seq<Self>, vacancy: Self::Initialization) -> bool {
+        tagged_allocation::vacant_tagged(slots, vacancy)
+    }
+
+    closed spec fn vacancy_view(vacancy: Self::Initialization) -> ThreadView {
+        vacancy.1@
+    }
+
+    proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
+        tagged_allocation::initial_tagged_vacancies(slots, initial);
+    }
+
+    type LinkCell = tagged_allocation::LinkPayload<T>;
+
+    closed spec fn slots_vacant_but(slots: Seq<Self>, rest: Self::Initialization, index: usize) -> bool {
+        tagged_allocation::vacant_tagged_but(slots, rest, index)
+    }
+
+    closed spec fn link_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) -> bool {
+        cell.id() == slots[index as int].value.id() && cell.is_uninit()
+    }
+
+    proof fn complete_vacancy(
+        slots: Seq<Self>, tracked rest: Self::Initialization, index: usize,
+        tracked cell: Self::LinkCell, tracked tag: AtomicPointsTo<u8>, stamp: nat, tracked seen: ViewSeen,
+    ) -> (tracked full: Self::Initialization) {
+        super::link_clear::expose_tagged_link_words(&slots[index as int], 0u8);
+        tagged_allocation::complete_tagged_vacancy(slots, rest, index, cell, tag, stamp, seen)
     }
 
     fn allocate_empty(
@@ -671,8 +811,64 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
         Some(idle)
     }
 
+    closed spec fn park_ready(
+        protocol: Self::BoundedProtocol, front: HeldCompactFront<T>, reader: PhysicalReader, view: ThreadView,
+    ) -> bool {
+        front.held_ready_at(&protocol, reader, view)
+    }
+
+    proof fn park_ready_later(
+        protocol: Self::BoundedProtocol, front: HeldCompactFront<T>, reader: PhysicalReader,
+        earlier: ThreadView, later: ThreadView,
+    ) {
+        front.held_ready_later(&protocol, reader, earlier, later);
+    }
+
+    #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
+    proof fn park_held(
+        tracked protocol: &Self::BoundedProtocol,
+        tracked view_credit: OpenInvariantCredit, tracked store_credit: OpenInvariantCredit,
+        tracked restore_credit: OpenInvariantCredit,
+        flag: Loc, stamp: nat, tracked lease: ReaderLease, tracked front: HeldCompactFront<T>,
+        tracked seen: ViewSeen,
+    ) -> (tracked out: (ReaderLease, ViewSeen)) {
+        ParkedCompactFront::park_held(
+            protocol, view_credit, store_credit, restore_credit, flag, stamp, lease, front, seen,
+        )
+    }
+
     closed spec fn slots_initialized(slots: Seq<Self>, initialization: Self::Initialization) -> bool {
         compact_allocation::initialized_compact(slots, initialization.0, initialization.1@)
+    }
+
+    closed spec fn slots_vacant(slots: Seq<Self>, vacancy: Self::Initialization) -> bool {
+        compact_allocation::vacant_compact(slots, vacancy)
+    }
+
+    closed spec fn vacancy_view(vacancy: Self::Initialization) -> ThreadView {
+        vacancy.1@
+    }
+
+    proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
+        compact_allocation::initial_compact_vacancies(slots, initial);
+    }
+
+    type LinkCell = ();
+
+    closed spec fn slots_vacant_but(slots: Seq<Self>, rest: Self::Initialization, index: usize) -> bool {
+        compact_allocation::vacant_compact_but(slots, rest, index)
+    }
+
+    closed spec fn link_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) -> bool {
+        true
+    }
+
+    proof fn complete_vacancy(
+        slots: Seq<Self>, tracked rest: Self::Initialization, index: usize,
+        tracked cell: Self::LinkCell, tracked tag: AtomicPointsTo<*mut u8>, stamp: nat, tracked seen: ViewSeen,
+    ) -> (tracked full: Self::Initialization) {
+        super::link_clear::expose_compact_link_words(&slots[index as int], ptr::null_mut());
+        compact_allocation::complete_compact_vacancy(slots, rest, index, tag, stamp, seen)
     }
 
     fn allocate_empty(
@@ -753,9 +949,39 @@ pub(in crate::queues) proof fn tagged_initialization_matches<T>(
             == tagged_allocation::initialized_tagged(slots, initialization.0, initialization.1@),
 {}
 
+pub(in crate::queues::chunk) proof fn tagged_vacancy_but_matches<T>(
+    slots: Seq<TaggedSlot<T>>, rest: tagged_allocation::TaggedInitialization<T>, index: usize,
+    cell: tagged_allocation::LinkPayload<T>,
+)
+    requires index < slots.len(),
+    ensures
+        <TaggedSlot<T> as super::link_clear::LinkWord>::link_vacancy() == super::EMPTY,
+        <TaggedSlot<T> as super::link_clear::LinkWord>::link_location(&slots[index as int]) == slots[index as int].state.loc(),
+        TaggedSlot::<T>::vacancy_view(rest) == rest.1@,
+        TaggedSlot::<T>::slots_vacant_but(slots, rest, index)
+            == tagged_allocation::vacant_tagged_but(slots, rest, index),
+        TaggedSlot::<T>::link_cell_vacant(slots, index, cell)
+            == (cell.id() == slots[index as int].value.id() && cell.is_uninit()),
+{
+    super::link_clear::expose_tagged_link_words(&slots[index as int], 0u8);
+}
+
 proof fn compact_physical_cell_matches<T: CompactPointer>(slot: PointerSlot<T>)
     ensures PointerSlot::<T>::physical_cell(slot) == slot.bounded_word(),
 {}
+
+/// A front that is held ready at the core's protocol is held ready in the sealed sense.
+pub(in crate::queues) proof fn compact_held_ready<T: CompactPointer>(
+    core: &crate::queues::core::Core<T, PointerSlot<T>>, front: HeldCompactFront<T>,
+    reader: PhysicalReader, view: ThreadView,
+)
+    requires
+        front.at_core(core, reader), front.repeats(&core.compact_bounded_protocol(), reader),
+        front.visible(view),
+    ensures PointerSlot::<T>::park_ready(core.compact_bounded_protocol(), front, reader, view),
+{
+    front.held_ready_from_core(core, reader, view);
+}
 
 pub(in crate::queues) proof fn compact_initialization_matches<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, initialization: compact_allocation::CompactInitialization,

@@ -1,5 +1,6 @@
 // verus: proven
 use super::chunk::raw_owner::{ChunkLease, DetachedChunk};
+use super::chunk::sealed::Sealed;
 use super::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
 use super::chunk::{Chunk, TaggedSlot};
 use super::core::Core;
@@ -55,8 +56,11 @@ fn the_matching_allocation_returns_to_the_box(len: usize) -> Box<Chunk<u64>> {
 #[verus_verify]
 #[verus_spec(
     with Tracked(predecessor): Tracked<ChunkLease<u64>>,
-        Tracked(tag): Tracked<&mut AtomicPointsTo<u8>>,
-        Tracked(next): Tracked<&mut AtomicPointsTo<*mut Chunk<u64>>>,
+        Tracked(tag): Tracked<AtomicPointsTo<u8>>,
+        Tracked(next): Tracked<AtomicPointsTo<*mut Chunk<u64>>>,
+        Tracked(rest): Tracked<<TaggedSlot<u64> as Sealed>::Initialization>,
+        Tracked(cell): Tracked<<TaggedSlot<u64> as Sealed>::LinkCell>,
+        Tracked(own_entry): Tracked<EntryRight>,
         Tracked(staged): Tracked<StagedSuccessor<u64, TaggedSlot<u64>>>,
         Tracked(link): Tracked<LinkHandoff<Chunk<u64>>>,
         Tracked(publication): Tracked<&LinkPublication<Chunk<u64>, u8>>,
@@ -65,8 +69,8 @@ fn the_matching_allocation_returns_to_the_box(len: usize) -> Box<Chunk<u64>> {
         Tracked(entry): Tracked<&mut EntryRight>, Tracked(seen): Tracked<&mut ViewSeen>,
         Tracked(ring): Tracked<&RingInvariant<Chunk<u64>>>, Tracked(returner): Tracked<&mut SideRight>
     requires
-        core.growing_handoff_ready(chunk, head, predecessor, *old(tag), *old(next), staged, link,
-            *publication, *old(pointer), *old(right), *old(cursor), *old(entry), old(seen)@, *ring, *old(returner)),
+        core.growing_handoff_ready(chunk, head, predecessor, tag, next, rest, cell, own_entry,
+            staged, link, *publication, *old(pointer), *old(right), *old(cursor), *old(entry), old(seen)@, *ring, *old(returner)),
         core.growing_recycler().max_spec() == 1,
         old(returner)@.position == 0, old(returner)@.peer_position == 0,
         !old(entry).initial_entered(),
@@ -83,17 +87,20 @@ unsafe fn the_first_return_stages_the_predecessor_in_the_capacity_one_recycler(
         let ghost prior_entry = *entry;
         let ghost events;
         let ghost transfer;
+        let tracked dropped;
     }
     // SAFETY: The caller supplies the sole consumer's predecessor and vacant remainder.
     unsafe {
-        proof_with! { Tracked(predecessor), Tracked(tag), Tracked(next), Tracked(staged), Tracked(link),
+        proof_with! { Tracked(predecessor), Tracked(tag), Tracked(next), Tracked(rest), Tracked(cell), Tracked(own_entry),
+        Tracked(staged), Tracked(link),
         Tracked(publication), Tracked(pointer), Tracked(right), Tracked(cursor), Tracked(entry),
-        Tracked(seen), Tracked(ring), Tracked(returner) => (_, Ghost(events), Ghost(transfer)) }
+        Tracked(seen), Tracked(ring), Tracked(returner) => (_, Ghost(events), Ghost(transfer), Tracked(dropped)) }
         core.sc_advance_chunk(chunk, head);
     }
     proof_decl! {
+        assert(dropped.is_none());
         assert(transfer matches Some((ticket, lease)) && ticket == 0
-            && lease.lease.value() == original && lease.lease.pointer().addr() != 0
+            && lease.lease.value().same_cells(&original) && lease.lease.value().recycle_ready() && lease.lease.pointer().addr() != 0
             && ring.constant().index(ticket) < ring.constant().cells.len()
             && lease.loc() == ring.constant().cells[ring.constant().index(ticket) as int]);
         assert(events.followed.before() == before);

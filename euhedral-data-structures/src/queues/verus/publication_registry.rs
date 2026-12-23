@@ -2,6 +2,7 @@
 //! Authenticates the typed publication at each logical queue ticket.
 
 use super::front_history::FrontMessage;
+use crate::queues::chunk::compact_payload::ParkingMark;
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::cell::CellId;
@@ -194,4 +195,77 @@ pub(in crate::queues) proof fn claim_publication<R, V>(
     ClaimedPublication { ticket, snapshot }
 }
 
+// A free flag may be read many times, but each release stamp has only one parking mark.
+tokenized_state_machine! { release_marks {
+    fields {
+        #[sharding(variable)]
+        pub latest: (nat, Ghost<Option<ParkingMark>>),
+
+        #[sharding(persistent_set)]
+        pub observed: Set<(nat, Ghost<Option<ParkingMark>>)>,
+    }
+
+    init! {
+        initialize(stamp: nat) {
+            init latest = (stamp, Ghost(None));
+            init observed = Set::empty();
+        }
+    }
+
+    transition! {
+        publish(entry: (nat, Ghost<Option<ParkingMark>>)) {
+            require entry.0 > pre.latest.0;
+            update latest = entry;
+            add observed (union)= set { entry };
+        }
+    }
+
+    transition! {
+        acquire(entry: (nat, Ghost<Option<ParkingMark>>)) {
+            require entry == pre.latest;
+            add observed (union)= set { entry };
+        }
+    }
+
+    property! {
+        agrees(a: (nat, Ghost<Option<ParkingMark>>), b: (nat, Ghost<Option<ParkingMark>>)) {
+            have observed >= set { a };
+            have observed >= set { b };
+            assert a.0 == b.0 ==> a == b;
+        }
+    }
+
+    #[invariant]
+    pub fn current(&self) -> bool {
+        forall |entry: (nat, Ghost<Option<ParkingMark>>)| #[trigger] self.observed.contains(entry)
+            ==> entry.0 < self.latest.0 || entry == self.latest
+    }
+
+    #[invariant]
+    pub fn unique_mark(&self) -> bool {
+        forall |a: (nat, Ghost<Option<ParkingMark>>), b: (nat, Ghost<Option<ParkingMark>>)|
+            #![trigger self.observed.contains(a), self.observed.contains(b)]
+            self.observed.contains(a) && self.observed.contains(b) && a.0 == b.0 ==> a == b
+    }
+
+    #[inductive(initialize)]
+    fn initialize_inductive(post: Self, stamp: nat) {}
+
+    #[inductive(publish)]
+    fn publish_inductive(pre: Self, post: Self, entry: (nat, Ghost<Option<ParkingMark>>)) {}
+
+    #[inductive(acquire)]
+    fn acquire_inductive(pre: Self, post: Self, entry: (nat, Ghost<Option<ParkingMark>>)) {}
+}}
+
 } // verus!
+
+mod release_mark_tokens {
+    use super::release_marks;
+
+    euhedral_weak_memory::objective_tokens!(release_marks {
+        Instance,
+        latest,
+        observed
+    });
+}

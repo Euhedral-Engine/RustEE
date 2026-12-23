@@ -67,6 +67,7 @@ pub(in crate::queues) trait BoundedConsume<T>: BoundedRead<T> {
         Tracked(reissue_credit): Tracked<OpenInvariantCredit>,
     ) -> (out: Tracked<(ReaderLease, Option<ReceiverFront<Self>>)>)
         requires
+            !core.without_bounded_protocol(),
             Self::matches_reader(core, lease.physical()),
             role.matches(&core.role_fields().consumer_flag()), role.reader_id() == Some(lease.physical().id()),
             lease.matches(core.role_fields().consumer_flag().id(), role.stamp()), lease.ready_to_return(),
@@ -81,11 +82,14 @@ pub(in crate::queues) trait BoundedConsume<T>: BoundedRead<T> {
                 &&& next.parking_id() == lease.parking_id()
                 &&& next.physical().id() == lease.physical().id()
                 &&& next.physical()@.published == lease.physical()@.published
+                &&& next.physical()@.ticket == lease.physical()@.ticket
+                &&& next.physical()@.claim == lease.physical()@.claim
                 &&& next.physical()@.seen == lease.physical()@.seen
                 &&& next.required_view() == lease.required_view()
                 &&& if lease.parking_receipt() matches Some(receipt) && receipt.mark().is_some() {
                     &&& out@.1 matches Some(front)
                     &&& Self::held_ready(core, front, next.physical(), view@)
+                    &&& Self::park_ready(core.bounded_state(), front, next.physical(), view@)
                     &&& next.held_idle_valid() &&& next.parking_receipt().is_some()
                 } else {
                     &&& out@.1.is_none()

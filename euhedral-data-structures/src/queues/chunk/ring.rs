@@ -369,54 +369,48 @@ impl<T> Ring<T> {
     )]
     pub(super) fn push(&self, max: usize, mask: usize, chunk: Box<T>) {
         proof_decl! { let ghost initial = view@; }
-        if max == 0 {
-            verus_exec_expr! { proof { ThreadView::contains_refl(view@); } }
-            return {
-                let _dropped = drop_value(chunk);
-                proof_decl! { let tracked refused = Some(_dropped.get()); }
-                proof_with! { |= (Ghost(None), Tracked(refused)) }
-                ()
+        if max > 0 {
+            let tail_cursor = padded_get(&self.tail);
+            let tail = {
+                proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(SampleFrom::OwnTail) }
+                tail_cursor.sample::<T>(Ordering::Relaxed)
             };
-        }
-        let tail_cursor = padded_get(&self.tail);
-        let tail = {
-            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(SampleFrom::OwnTail) }
-            tail_cursor.sample::<T>(Ordering::Relaxed)
-        };
-        let head = {
-            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(SampleFrom::PeerHead) }
-            padded_get(&self.head).sample::<T>(Ordering::Acquire)
-        };
-        if !has_room(max, tail, head) {
+            let head = {
+                proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), Ghost(SampleFrom::PeerHead) }
+                padded_get(&self.head).sample::<T>(Ordering::Acquire)
+            };
             verus_exec_expr! { proof { wrapping_distance(owner@.peer_position, owner@.position); } }
-            return {
-                let _dropped = drop_value(chunk);
-                proof_decl! { let tracked refused = Some(_dropped.get()); }
-                proof_with! { |= (Ghost(None), Tracked(refused)) }
-                ()
-            };
+            if has_room(max, tail, head) {
+                let index = cell_index(tail, mask);
+                verus_exec_expr! { proof {
+                    invariant.constant().index_in_range(owner@.position);
+                    assert(index == invariant.constant().index(owner@.position));
+                    assert(self.cells@[index as int].loc() == invariant.constant().cells[index as int]);
+                } }
+                let cell = &self.cells[index];
+                proof_decl! { invariant.constant().keep_payload_view(*chunk, initial, view@); }
+                let (raw, _lease, _ready) = box_lease::into_raw(chunk);
+                proof_decl! { let ghost staged; let ghost ticket = owner@.position; }
+                {
+                    proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), _lease, _ready, Ghost(index) => Ghost(staged) }
+                    cell.stage(raw);
+                }
+                verus_exec_expr! { proof { wrapping_successor(owner@.position); } }
+                {
+                    proof_with! { Tracked(invariant), Tracked(owner), Tracked(view), Ghost(false) }
+                    tail_cursor.publish::<T>(tail.wrapping_add(1));
+                }
+                return {
+                    proof_with! { |= (Ghost(Some((ticket, staged))), Tracked(None)) }
+                    ()
+                };
+            }
+        } else {
+            verus_exec_expr! { proof { ThreadView::contains_refl(view@); } }
         }
-        let index = cell_index(tail, mask);
-        verus_exec_expr! { proof {
-            wrapping_distance(owner@.peer_position, owner@.position);
-            invariant.constant().index_in_range(owner@.position);
-            assert(index == invariant.constant().index(owner@.position));
-            assert(self.cells@[index as int].loc() == invariant.constant().cells[index as int]);
-        } }
-        let cell = &self.cells[index];
-        proof_decl! { invariant.constant().keep_payload_view(*chunk, initial, view@); }
-        let (raw, _lease, _ready) = box_lease::into_raw(chunk);
-        proof_decl! { let ghost staged; let ghost ticket = owner@.position; }
-        {
-            proof_with! { Tracked(invariant), Tracked(&mut *owner), Tracked(&mut *view), _lease, _ready, Ghost(index) => Ghost(staged) }
-            cell.stage(raw);
-        }
-        verus_exec_expr! { proof { wrapping_successor(owner@.position); } }
-        {
-            proof_with! { Tracked(invariant), Tracked(owner), Tracked(view), Ghost(false) }
-            tail_cursor.publish::<T>(tail.wrapping_add(1));
-        }
-        proof_with! { |= (Ghost(Some((ticket, staged))), Tracked(None)) }
+        let _dropped = drop_value(chunk);
+        proof_decl! { let tracked refused = Some(_dropped.get()); }
+        proof_with! { |= (Ghost(None), Tracked(refused)) }
         ()
     }
 

@@ -34,6 +34,11 @@ pub(in crate::queues) use super::compact_payload::physical::CompactOffer;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type CompactOffer<T> = core::marker::PhantomData<fn() -> T>;
 
+#[cfg(verus_keep_ghost)]
+pub(super) use super::assembly::vacancy::packet::VacantChunk;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type VacantChunk<T, S> = core::marker::PhantomData<fn() -> (T, S)>;
+
 // Native handle auto-traits depend on its Arc and role. The loan type exists only in Verus.
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) type ReceiverFront<S> =

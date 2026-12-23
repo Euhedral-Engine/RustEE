@@ -17,21 +17,38 @@ consumes the matching right under a view covering its held write and
 publishes the caller's view. The [concurrent consumer claim](concurrent-consumers.md)
 uses the same transitions for its operation-scoped guard.
 
-A release returns a [receipt](../../src/queues/consumer_claim/receipt.rs) that
-only the proof of the Release store can create, while the flag's invariant is
-open. It names the flag, its atomic cell, the role and the store, and every
-release and checkout states that the cell is the flag's own, so a release that
-never wrote the flag, or that wrote another cell, does not verify. A refused attempt likewise returns a receipt
-made from the failed update's own step: a relaxed or acquire load of a taken
-flag, with the history unchanged. A body that never tries the flag does not
-verify. A checkout that returns `None` hands back the refusal receipt of the
-flag it tried, and a checkout that returns a handle exports its release bound
-and its enrolled writer or reader. The model's histories are values, so a body
-that already holds a view containing a taken write could still state a
-refusal without trying the flag. The receipt does not rule that out.
-A checkout that takes the role, tries again, drops the right it holds and
-returns the second refusal also verifies: rights can be dropped, so no receipt
-can show that the flag was never left taken by the caller's own attempt.
+The flag proof creates a [receipt](../../src/queues/consumer_claim/receipt.rs)
+for each Release store and refused compare-exchange. On `None`, public
+`try_consumer` returns a tracked refusal that identifies the flag, cell,
+observed held write and caller's before and after views. The role flag
+proves these history facts for both roles. The producer's acquisition
+helper only promises a refusal for the matching flag and cell.
+`try_producer` forwards its result and keeps the receipt private.
+A Relaxed load and constructed update metadata could satisfy the same
+failure relation. The relation alone cannot identify or count executed
+instructions.
+
+The [checkout source audit](../../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
+requires both public methods to forward one strong compare-exchange on
+the selected flag. It checks the role projections, the operation and its
+result, and the sole refusal construction from that operation's failure
+branch. The audit rejects a skipped or second attempt, extra receipt or
+substituted result in those bodies. It compares source with reviewed implementations.
+It relies on review for Rust name resolution and macro expansion and on
+the existing weak-memory primitive for the atomic operation. It does not
+prove partition traversal or automatic destructor dispatch.
+
+The outer queue has a separate erased permission for consumer checkout.
+Shared attempts borrow it. Exclusive access to the queue lets a caller
+take that permission while both handles still own their Arcs. The
+[checked release](../../src/queues/queue/role_types/role_drop/release.rs)
+can record its free write in the permission and in the same flag
+invariant. While the permission is out, another checkout cannot borrow
+it. The compare-exchange must use a view containing that Release.
+It cannot fail by observing an older held write, and its success
+returns the original role under the next stamp. The caller can then
+return the permission to the queue. The reader and role right travel
+through the same flag invariant in both cases.
 
 [Queue configuration](../../src/queues/core_config.rs) checks bounded and
 unbounded capacity, the producer's initial window, and the consumer batch
@@ -49,6 +66,38 @@ the matching raw box lease and returns them with the first chunk's pointer,
 slot sequence, and head cell binding. Shared queue operations still need to
 take custody of these slot rights and the cursor and recycler rights.
 
+The [public capacity readers](../../src/queues/queue/role_types.rs) on
+the queue, producer and consumer call the checked Core reader. Both bounded
+constructors preserve the requested item count through ring rounding. All four
+unbounded constructors report `u64::MAX` regardless of chunk size or pool
+limit. These guarantees apply to returned queues and initial handles for
+every role and slot type. Later [handle issuance](../../src/queues/queue/role_types/handle_assembly.rs)
+preserves the same bound on successful single-role checkout, multi-role
+issuance and the internal clone helper.
+
+[Public contract checks](../../tests/unit/queue_checkout.rs) cover a bound
+of three on four slots, later handles and both unbounded pool choices.
+Capacity reporting alone does not establish admission, offer or size.
+The Rust `Clone` and `with_max_consume_batch` wrappers have
+[native coverage](../../tests/multi_consumer_queues.rs) only.
+
+A bounded `offer` uses the existing slots. The
+[checked growth decision](../../src/queues/core/assembly/growth.rs)
+returns `None` exactly when the core is bounded. Otherwise it returns a
+private receiver for that same unbounded core. Acquiring a fresh or pooled
+chunk, linking it and installing it as the producer's new chunk require
+that receiver.
+
+The [offer dispatch audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
+checks the plain Rust calls from both public offers into the core. A single
+producer with exhausted credit returns from the bounded branch after the
+credit check. The [multi-producer reservation](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
+retries or reports full on the bounded branch before any freeze or resize.
+Both paths publish into the current chunk on ordinary success. These source
+checks rely on review for name resolution and the provenance of raw chunk
+pointers. Verus checks the growth decision and receiver invariant. It does
+not verify the full offer bodies, admission limits or FIFO through these calls.
+
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved
 handle's readiness uses the receiver's view from a matching Acquire. The
@@ -59,19 +108,41 @@ evidence of the memory ordering.
 The pinned [automatic Drop dispatch](../../src/queues/queue/role_types/role_drop.rs)
 relies on Rust running the destructor and dispatching to the matching checked
 release on normal exit or unwind. Release consumes the actual handle's role
-right and uses its flag's Release store. One strong checkout succeeds when
-it reads that role's matching latest free Release. An unconditional
-reacquisition proof still needs evidence of the automatic Drop write and
-exclusion of intervening writes. The [native SPSC cases](../../tests/spsc_queue.rs)
+right and uses its flag's Release store. The exclusive consumer
+client proves reacquisition from the checked release body. Proving this
+for automatic destruction also needs evidence that Rust ran the hook
+under the required view. The [native SPSC cases](../../tests/spsc_queue.rs)
 exercise both roles, refusal while held, reacquisition on the same queue
 after an ordered thread handoff, and reacquisition after unwind.
 
 Each role defines one predicate, `droppable(view)`, equal to the precondition of the
 proven `release_claim`. The dispatch assumes it: Rust calls the hook once, and the handle is
 droppable under the dropping thread's view. The proven operations that return or change a
-handle ensure it: the bounded constructors, bounded offer, bounded poll and bounded peek that
-returns no front. The unbounded constructors, the partitioned checkouts and a peek that
-returns a front have no `droppable` contract yet.
+handle ensure it: the bounded constructors, bounded offer, bounded poll, the bounded peeks of
+the compact slot type, and the checked resume of a parked front. The unbounded constructors and
+the partitioned checkouts have no `droppable` contract yet.
+
+A consumer stays droppable under any later view that includes the original
+one. For a peeked compact front, the reader is lent to the front, the
+idle parking receipt belongs to this queue, and the claimed front is
+visible to the dropping thread. Before clearing the flag, `release_claim`
+gives `park_held` the credits to restore the word, retain the reader's
+view and park the typed publication. These proof steps use the bounded
+protocol and add no native instructions.
+
+The flag records the parking mark at the Release store's timestamp.
+The successful checkout that reads that store takes the matching marked
+reader. The [handoff proof](bounded-consumer.md#public-calls-and-cleanup)
+follows it through the checked resume and poll.
+
+The peek of the tagged slot type has no proof at the handle yet. Its front type is `()`, the
+ready predicate of the tagged storage is false, and the empty hook is right only as long as no
+tagged peek can leave a claimed reader behind. A tagged peek must bring its own parking proof.
+
+A first holder of a deferred free flag carries no parking receipt, so it cannot hold a peeked
+front under these contracts. The public `peek` and `poll` of the single consumer run through
+the Core's own loops and not through these handle operations, so the public calls are not yet
+covered by `droppable`.
 
 An enrolled bounded consumer role carries its affine physical reader in the
 handle while held and in the same flag invariant while free. Enrollment binds

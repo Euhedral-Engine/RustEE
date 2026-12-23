@@ -29,7 +29,7 @@ fn releases_the_original_compact_item_into_the_adopted_bounded_allocation<T: Com
         let ghost original = item;
     }
     let mut core = {
-        proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+        proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), _) }
         Core::<T, PointerSlot<T>>::bounded(1, true, true)
     };
     proof_decl! { let tracked attached; }
@@ -197,7 +197,7 @@ fn releases_the_original_tagged_item_into_the_adopted_bounded_allocation(item: u
         let ghost original = item;
     }
     let mut core = {
-        proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+        proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), _) }
         Core::<u64, TaggedSlot<u64>>::bounded(1, true, true)
     };
     proof_decl! { let tracked attached; }

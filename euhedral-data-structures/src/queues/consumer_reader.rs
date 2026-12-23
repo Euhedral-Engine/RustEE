@@ -16,13 +16,13 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 #[allow(dead_code, reason = "the progress is only inspected in proofs")]
-pub(in crate::queues) ghost struct ReaderProgress {
-    pub ticket: int,
-    pub published: int,
-    pub claim: Option<FrontClaim>,
-    pub loan_floor: Option<(nat, ThreadView)>,
-    pub parked: bool,
-    pub seen: ThreadView,
+pub ghost struct ReaderProgress {
+    pub(in crate::queues) ticket: int,
+    pub(in crate::queues) published: int,
+    pub(in crate::queues) claim: Option<FrontClaim>,
+    pub(in crate::queues) loan_floor: Option<(nat, ThreadView)>,
+    pub(in crate::queues) parked: bool,
+    pub(in crate::queues) seen: ThreadView,
 }
 
 /// The exact history observed by the sole consumer before it empties the slot.
@@ -58,7 +58,7 @@ impl ReaderProgress {
     }
 }
 
-pub(in crate::queues) type PhysicalReader = GhostVar<ReaderProgress>;
+pub type PhysicalReader = GhostVar<ReaderProgress>;
 pub(super) type IdleParking = GhostVar<Option<ParkingMark>>;
 pub(super) type ParkedReader = (
     (Ghost<CellId>, Option<IdleParking>),
@@ -112,7 +112,7 @@ pub(in crate::queues) tracked struct ReaderLease {
 impl ReaderLease {
     pub(in crate::queues) closed spec fn head(&self) -> CellId { self.head }
 
-    pub(in crate::queues) closed spec fn physical(&self) -> PhysicalReader { self.reader }
+    pub closed spec fn physical(&self) -> PhysicalReader { self.reader }
 
     pub(in crate::queues) closed spec fn stamp(&self) -> nat { self.stamp }
 
@@ -137,7 +137,7 @@ impl ReaderLease {
         &self.reader
     }
 
-    pub(in crate::queues) closed spec fn required_view(&self) -> ThreadView { self.reader@.seen }
+    pub closed spec fn required_view(&self) -> ThreadView { self.reader@.seen }
 
     pub(in crate::queues) proof fn bind(
         head: CellId, flag: Loc, stamp: nat, parking_id: Option<Loc>, tracked reader: PhysicalReader,
@@ -217,6 +217,12 @@ impl ReaderLease {
 
     pub(in crate::queues) closed spec fn parking_id(&self) -> Option<Loc> { self.parking_id }
 
+    pub(in crate::queues) open spec fn returned_mark(reader: Option<Self>) -> Option<ParkingMark> {
+        if reader.is_some() && reader.unwrap().parking_receipt().is_some() {
+            reader.unwrap().parking_receipt().unwrap().mark()
+        } else { None }
+    }
+
     pub(in crate::queues) closed spec fn parking_receipt(&self) -> Option<ParkingReceipt> {
         self.parking
     }
@@ -227,6 +233,62 @@ impl ReaderLease {
     {
         self.parking.tracked_borrow()
     }
+
+    /// A lease the reader of a handle can park its held front with: the handle's flag and stamp,
+    /// a lent-out reader, an idle parking receipt and the given parking identity.
+    pub closed spec fn held_parkable(&self, flag: Loc, stamp: nat, parking: Option<Loc>) -> bool {
+        &&& self.matches(flag, stamp)
+        &&& self.held_idle_valid()
+        &&& self.parking_receipt().is_some()
+        &&& self.parking_id() == parking
+    }
+
+    pub(in crate::queues) proof fn held_parkable_is(&self, flag: Loc, stamp: nat, parking: Option<Loc>)
+        ensures
+            self.held_parkable(flag, stamp, parking) == (
+                self.matches(flag, stamp) && self.held_idle_valid()
+                && self.parking_receipt().is_some() && self.parking_id() == parking
+            ),
+    {}
+
+    /// A lease handed back with a parked front: ready to return at the flag and stamp, holding a
+    /// marked receipt that names its reader's claimed front and the stamp it was parked at.
+    pub closed spec fn parked_ready(&self, flag: Loc, stamp: nat) -> bool {
+        &&& self.matches(flag, stamp)
+        &&& self.ready_to_return()
+        &&& self.parking_receipt() matches Some(receipt) && receipt.matches_reader(self.physical(), flag)
+            && receipt.mark().unwrap().stamp == stamp
+    }
+
+    pub(in crate::queues) proof fn parked_ready_is(&self, flag: Loc, stamp: nat)
+        ensures
+            self.parked_ready(flag, stamp) == (
+                self.matches(flag, stamp) && self.ready_to_return()
+                && (self.parking_receipt() matches Some(receipt) && receipt.matches_reader(self.physical(), flag)
+                    && receipt.mark().unwrap().stamp == stamp)
+            ),
+    {}
+
+    /// The same lease after parking: head, stamp, parking identity, reader, its published ticket
+    /// and its claim unchanged.
+    pub closed spec fn same_lease(&self, other: &ReaderLease) -> bool {
+        &&& self.head() == other.head()
+        &&& self.stamp() == other.stamp()
+        &&& self.parking_id() == other.parking_id()
+        &&& self.physical().id() == other.physical().id()
+        &&& self.physical()@.published == other.physical()@.published
+        &&& self.physical()@.claim == other.physical()@.claim
+    }
+
+    pub(in crate::queues) proof fn same_lease_is(&self, other: &ReaderLease)
+        ensures
+            self.same_lease(other) == (
+                self.head() == other.head() && self.stamp() == other.stamp()
+                && self.parking_id() == other.parking_id() && self.physical().id() == other.physical().id()
+                && self.physical()@.published == other.physical()@.published
+                && self.physical()@.claim == other.physical()@.claim
+            ),
+    {}
 
     pub(in crate::queues) open spec fn ready_to_return(&self) -> bool {
         &&& !self.physical()@.loaned()
@@ -299,7 +361,8 @@ impl ReaderLease {
                 Some(ParkingReceipt::from_idle_value(parked.0.1.unwrap()))
             } else { None }),
             lease.parking_receipt() matches Some(receipt)
-                ==> receipt.mark().is_some() ==> receipt.mark().unwrap().stamp < stamp,
+                ==> receipt.mark().is_some() ==> receipt.mark().unwrap().stamp < stamp
+                    && receipt.matches_reader(lease.physical(), flag),
             lease.required_view() == parked.1.0@.seen,
     {
         let tracked ((head, idle), (reader, parked_receipt)) = parked;
@@ -326,6 +389,9 @@ impl ReaderLease {
             } else if result.0.0.1.is_some() {
                 Some(ParkingReceipt::from_idle_value(result.0.0.1.unwrap()))
             } else { None }) == self.parking_receipt(),
+            Self::returned_mark(Some(self)) == if result.0.1.1.is_some() {
+                result.0.1.1.unwrap().value().mark()
+            } else { None },
             parked_reader_matches(result.0, flag, self.parking_id()),
             result.0.1.1 matches Some(receipt) ==> {
                 &&& receipt.value().mark().unwrap().stamp <= stamp

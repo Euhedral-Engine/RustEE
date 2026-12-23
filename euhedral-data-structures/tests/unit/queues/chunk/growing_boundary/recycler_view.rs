@@ -55,8 +55,7 @@ fn taking_a_boxed_slot_imports_the_staged_vacancy_view() {
         proof_with! { Tracked(&shared), Tracked(&mut take), Tracked(&mut receiving) => Ghost(transfer) }
         ring.pop(1, 0)
     };
-    if result.is_some() {
-        let slot = result.unwrap();
+    if let Some(ref slot) = result {
         proof! {
             assert(transfer.is_some());
             let tracked (value, point) = parked.into_inner(receiving);

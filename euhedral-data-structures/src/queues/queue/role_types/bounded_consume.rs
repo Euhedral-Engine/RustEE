@@ -99,8 +99,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         item
     }
 
-    /// Takes back the front a previous holder parked: the handle a checkout returns carries a marked
-    /// receipt, and the lease it keeps afterwards holds that front like a peeked one. A handle with
+    /// Takes back the front a previous holder parked: the handle a checkout returns may carry a
+    /// marked receipt (`carries_ready_reader` says it matches the reader and the flag), and the
+    /// lease it keeps afterwards holds that front like a peeked one. A handle with
     /// no marked receipt is left as it is.
     ///
     /// # Safety
@@ -116,18 +117,22 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             Tracked(reissue_credit): Tracked<OpenInvariantCredit>
         requires
             old(self).role_bound(), old(self).accessible_at(view@), old(self).held_front().is_none(),
+            !old(self).arc().without_bounded_protocol(),
             old(self).carried_reader() matches Some(lease) && S::matches_reader(&*old(self).arc(), lease.physical())
                 && lease.ready_to_return() && lease.parking_id() == S::parking_id(old(self).arc().bounded_state()),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
-            final(self).role_bound(), final(self).accessible_at(view@),
+            final(self).role_bound(), final(self).accessible_at(view@), final(self).droppable(view@),
             final(self).carried_reader() matches Some(next) && {
                 let prior = old(self).carried_reader().unwrap();
                 &&& S::matches_reader(&*final(self).arc(), next.physical())
                 &&& next.matches(old(self).arc().role_fields().consumer_flag().id(), old(self).carried().unwrap().stamp())
                 &&& next.head() == prior.head() &&& next.parking_id() == prior.parking_id()
+                &&& next.stamp() == prior.stamp() &&& next.physical()@.seen == prior.physical()@.seen
                 &&& next.physical().id() == prior.physical().id()
                 &&& next.physical()@.published == prior.physical()@.published
+                &&& next.physical()@.ticket == prior.physical()@.ticket
+                &&& next.physical()@.claim == prior.physical()@.claim
                 &&& if prior.parking_receipt() matches Some(receipt) && receipt.mark().is_some() {
                     &&& final(self).held_front() matches Some(front)
                         && S::held_ready(&*final(self).arc(), front, next.physical(), view@)
@@ -153,18 +158,23 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let ghost prior = lease;
         }
         // SAFETY: This handle owns the reader of the original bounded allocation.
-        let resumed = verus_exec_expr! {
+        let _resumed = verus_exec_expr! {
             unsafe {
                 S::resume_bounded(
                     &*self.core, Tracked(role), Tracked(lease), Tracked(view), Tracked(credit), Tracked(reissue_credit))
             }
         };
         proof_decl! {
-            let tracked (lease, front) = resumed.get();
+            let tracked (lease, front) = _resumed.get();
             *self.reader.borrow_mut() = Some(lease);
             *self.front.borrow_mut() = front;
             self.bind_custody();
             assert(self.accessible_at(view@));
+            self.can_release_at(view@);
+            if self.front@.is_some() {
+                assert(self.held_facts(view@));
+                self.held_releasable_is(view@);
+            }
         }
     }
 }

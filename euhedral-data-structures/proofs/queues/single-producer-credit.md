@@ -23,12 +23,14 @@ seen the consumer enter the chunk.
 - The [credit proof](../../src/queues/verus/sp_credit.rs) uses the
   boundary head for the first renewal and the accepted head sample
   for subsequent renewals. A coherent sample at exhaustion lies within
-  one window of the tail. The signed wrapping subtraction gives the
-  exact available credit for that sample across ticket wrap. A
-  renewal returns the exact result of the credit calculation for its
-  Acquire sample. A positive result publishes the calculated epoch and
-  keeps the accepted sample as its next origin. A refusal leaves the
-  epoch and cached origin intact.
+  one window of the tail. The specification uses signed wrapping
+  subtraction to calculate available credit. The native check grants
+  credit when the unsigned distance from head to tail is less than
+  the window. The [equivalence proof](../../src/queues/verus/ticket_period.rs)
+  covers ticket wrap for every nonnegative window. A renewal uses
+  the exact credit for its Acquire sample. A positive result publishes
+  the calculated epoch and keeps the accepted sample as its next
+  origin. A refusal leaves the epoch and cached origin intact.
 - Initialization binds the producer's tail and epoch histories to the
   queue's head and configured window. The producer reads the latest
   tail and epoch writes when its view covers both timestamps. A

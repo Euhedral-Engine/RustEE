@@ -16,11 +16,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 verus! {
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
-    pub closed spec fn supported_pool_limit(max: usize) -> bool { capacity_fits(max) }
-
-    pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
-        self.arc().bounded_capacity()
-    }
+    pub open spec fn supported_pool_limit(max: usize) -> bool { capacity_fits(max) }
 
     pub closed spec fn configured_ring_slots(&self) -> usize {
         self.arc().ring_layout().slots()
@@ -31,7 +27,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 
     pub closed spec fn starts_bounded_free(&self, capacity: u64, startup: BoundedHandleStart<T, S>) -> bool {
-        self.arc().starts_with_free_reader(capacity, !P::MULTI && !C::MULTI, startup)
+        self.shared_checkout() && self.arc().starts_with_free_reader(capacity, !P::MULTI && !C::MULTI, startup)
     }
 
     pub closed spec fn bounded_startup_covers(startup: BoundedHandleStart<T, S>, view: ThreadView) -> bool {
@@ -170,6 +166,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     #[verus_spec(queue =>
         ensures
+            queue.requested_bounded_capacity().is_none(),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view),
     )]
@@ -187,6 +184,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[verus_spec(queue =>
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
+            queue.requested_bounded_capacity().is_none(),
             forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] queue.producer_checkout_ready(view),
     )]
@@ -198,14 +196,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked _consumer_seen;
             let tracked _first_slots;
             let tracked pending;
+            let tracked access;
             let tracked _words;
             let tracked _first_owner;
         }
         let core = {
-            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_first_slots), Tracked(pending), Tracked(_words), Tracked(_first_owner), _, _) }
+            proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_first_slots), Tracked(pending), Tracked(_words), Tracked(_first_owner), _, _, Tracked(access)) }
             Core::new(chunk_size, max_pooled_chunks, false, false)
         };
-        proof_with! { Tracked(pending) }
+        proof_with! { Tracked(pending), Tracked(access) }
         Self::from_core(core)
     }
 
@@ -242,10 +241,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked _consumer_seen;
             let tracked start;
             let tracked pending;
+            let tracked access;
             let tracked prepared;
         }
         let mut core = {
-            proof_with! { Ghost(attach), Ghost(attach) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(start), Tracked(pending)) }
+            proof_with! { Ghost(attach), Ghost(attach) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
             Core::bounded_with_role_start(capacity, false, false)
         };
         {
@@ -253,7 +253,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             core.prepare_bounded_free()
         }
         let queue = {
-            proof_with! { Tracked(pending) }
+            proof_with! { Tracked(pending), Tracked(access) }
             Self::from_core(core)
         };
         proof! {
@@ -272,6 +272,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     #[verus_spec(out =>
         with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>)
         ensures
+            out.0.requested_bounded_capacity().is_none(),
+            out.1.requested_bounded_capacity().is_none(),
+            out.2.requested_bounded_capacity().is_none(),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
@@ -301,6 +304,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>)
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
+            out.0.requested_bounded_capacity().is_none(),
+            out.1.requested_bounded_capacity().is_none(),
+            out.2.requested_bounded_capacity().is_none(),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
@@ -317,15 +323,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked consumer_seen;
             let tracked _first_slots;
             let tracked pending;
+            let tracked access;
             let tracked _words;
             let tracked _first_owner;
         }
         let core = {
-            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_first_slots), Tracked(pending), Tracked(_words), Tracked(_first_owner), _, _) }
+            proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_first_slots), Tracked(pending), Tracked(_words), Tracked(_first_owner), _, _, Tracked(access)) }
             Core::new(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
         let out = {
-            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(None), Tracked(None) }
+            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(None), Tracked(None), Tracked(access) }
             Self::from_core_with_handles(core)
         };
         proof! {
@@ -347,6 +354,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires 1 <= capacity < MAX_SIZE,
         ensures
             out.0.requested_bounded_capacity() == Some(capacity as u64),
+            out.1.requested_bounded_capacity() == Some(capacity as u64),
+            out.2.requested_bounded_capacity() == Some(capacity as u64),
             out.0.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             out.0.configured_ring_slots() > capacity,
             out.0.starts_bounded_with_handles(capacity as u64, seen.2@, &out.2),
@@ -365,9 +374,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked consumer_seen;
             let tracked start;
             let tracked pending;
+            let tracked access;
         }
         let mut core = {
-            proof_with! { Ghost(attach) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending)) }
+            proof_with! { Ghost(attach) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
             Core::bounded(capacity, !P::MULTI, !C::MULTI)
         };
         proof_decl! {
@@ -400,7 +410,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             };
         }
         let out = {
-            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(reader), Tracked(writer) }
+            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(reader), Tracked(writer), Tracked(access) }
             Self::from_core_with_handles(core)
         };
         proof! {

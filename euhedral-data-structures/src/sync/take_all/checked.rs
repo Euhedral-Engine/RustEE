@@ -230,9 +230,11 @@ pub(super) fn reopen<N>(
 #[verifier::exec_allows_no_decreases_clause]
 pub(super) unsafe fn push<N: Linked>(
     head: &Head<N>, node: NonNull<N>, initial: Tracked<LinkLease<N>>, Tracked(caller): Tracked<ViewSeen>,
+    fresh: Tracked<raw::FreshLink<N>>,
 ) -> ((result, pushed, refusal, attempted): PushOutcome<N>)
     requires
         head.wf(),
+        fresh@.binding() == initial@.0@,
         node.as_ptr().addr() >= 4,
         owns_link(initial@),
         initial@.0@.node == node.as_ptr(),
@@ -280,7 +282,7 @@ pub(super) unsafe fn push<N: Linked>(
         view = saved_view;
     }
     // SAFETY: The push caller's unique link cannot be reserved by another submission.
-    let mut _offer = unsafe { raw::reserve(head, epoch, Tracked(lease.borrow())) };
+    let mut _offer = unsafe { raw::reserve(head, epoch, Tracked(lease.borrow()), fresh) };
     loop
         invariant
             head.wf(),
@@ -431,9 +433,11 @@ pub(super) fn seal<N: Linked>(head: &Head<N>, reason: Sealed, attempt: Tracked<S
 #[allow(dead_code, reason = "checks composition of the actual stack operations")]
 unsafe fn check_handoff<N: Linked>(
     head: &Head<N>, node: NonNull<N>, input: Tracked<LinkLease<N>>, seen: Tracked<ViewSeen>,
+    fresh: Tracked<raw::FreshLink<N>>,
 )
     requires
         head.wf(),
+        fresh@.binding() == input@.0@,
         head.null() == ptr::null_mut::<N>(),
         node.as_ptr().addr() >= 4,
         owns_link(input@),
@@ -445,7 +449,7 @@ unsafe fn check_handoff<N: Linked>(
     let ghost binding = input@.0@;
     // SAFETY: The caller supplies the live node's exclusive link and its acquired view.
     let (_result, Tracked(pushed), Tracked(refusal), Ghost(push_info)) =
-        unsafe { push(head, node, input, seen) };
+        unsafe { push(head, node, input, seen, fresh) };
     let ghost push_epoch = push_info.0;
     let attempt = head.begin_seal();
     let ghost id = attempt@.element();

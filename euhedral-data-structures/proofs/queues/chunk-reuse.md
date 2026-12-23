@@ -98,13 +98,26 @@ producer role or resize claim must carry the allocation right. The
 [Core constructor](../../src/queues/core/assembly.rs) returns the original ring,
 its two distinct idle rights, and their initialization view to checked callers.
 Public growing queue construction still needs to assign those rights to their
-roles. Its recycler currently uses an unrestricted payload predicate.
-The live growing caller must show that all other predecessor slots are
-vacant and that every tagged payload cell is uninitialized. It must carry
-those rights, the selected slot's EMPTY history, and the successor's
-null history through the recycler predicate when returning a chunk and
-recover those rights on allocation. The return and allocation roles must
-retain their side rights through handoff and final cleanup.
+roles. The recycler's predicate is the live one: the ring accepts a chunk only
+if it has the queue's slot count and carries a sealed vacancy packet. The
+packet holds the latest EMPTY history and uninitialized payload of every slot
+of the chunk, the null successor history and the chunk's original entry marker,
+all seen at the view recorded with the seal. The marker belongs to no producer
+or to the queue's head counter, which is what the entry reset needs. The
+consumer builds the packet when it retires the predecessor, and the pop hands the
+chunk out with the view it was sealed at, so the allocator can recover the
+packet for that exact chunk. The allocating caller that restages a recovered
+or new chunk, and the resize caller, are not composed yet. The return and
+allocation roles must retain their side rights through handoff and final
+cleanup.
+
+Open: the growing boundary fixture does not yet call the real chunk advance
+from evidence it built. Its premises that name a queue (the head chunk id, the
+head counter location, the recycler ring and the ring slot count) need a real
+queue, and the producer side stage and link evidence needs the allocator and
+the slot link to be proven. Until then the real advance is exercised only by
+the raw chunk retirement fixture, which takes the whole readiness as its own
+requirement.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is

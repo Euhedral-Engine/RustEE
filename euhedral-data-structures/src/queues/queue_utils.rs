@@ -22,7 +22,7 @@ use super::verus::sp_credit::{
     credit_epoch, exact_ticket_distance, exact_wrapping_credit, represents,
 };
 #[cfg(verus_keep_ghost)]
-use super::verus::ticket_period::unsigned_ticket_distance;
+use super::verus::ticket_period::{credit_within_window, unsigned_ticket_distance};
 #[cfg(verus_keep_ghost)]
 use vstd::bits::lemma_u64_shr_is_div;
 #[cfg(verus_keep_ghost)]
@@ -140,16 +140,19 @@ pub fn round_chunk_size(chunk_size: u64) -> (rounded: u64)
 /// Returns an epoch with positive credit from a head sample in the active window.
 #[inline]
 pub(super) fn sp_credit_epoch(head: i64, tail: i64, window: i64) -> (epoch: Option<i64>)
+    requires 0 <= window,
     ensures
         epoch == credit_epoch(head, tail, window),
         epoch.is_some() ==> epoch.unwrap() != tail,
     opens_invariants none
     no_unwind
 {
-    let next = head.wrapping_add(window);
-    let room = next.wrapping_sub(tail);
-    if room > 0 && room <= window {
-        Some(next)
+    let used = tail.wrapping_sub(head) as u64;
+    proof {
+        credit_within_window(head, tail, window);
+    }
+    if used < window as u64 {
+        Some(head.wrapping_add(window))
     } else {
         None
     }

@@ -24,7 +24,9 @@ use crate::queues::chunk::compact_payload::HeldCompactFront;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::compact_payload::parked_front::ParkedCompactFront;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::empty_slots::compact_parking_id;
+use crate::queues::chunk::empty_slots::{compact_held_ready, compact_parking_id};
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::sealed::Sealed;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::BoundedKey;
 #[cfg(verus_keep_ghost)]
@@ -166,6 +168,7 @@ impl<T: CompactPointer> BoundedRead<T> for PointerSlot<T> {
         &&& front.at_core(core, reader)
         &&& front.repeats(&core.compact_bounded_protocol(), reader)
         &&& front.visible(view)
+        &&& <Self as Sealed>::park_ready(core.compact_bounded_protocol(), front, reader, view)
     }
 
     open spec fn held_item(front: HeldCompactFront<T>) -> Option<T> { Some(front.item()) }
@@ -289,6 +292,7 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
                 let tracked held = restored.reissue_in(shared, reissue_credit, &mut reader, core, view@);
                 let tracked next = ReaderLease::bind(head, flag.id(), role.stamp(), parking, reader)
                     .with_held_idle(Some(receipt));
+                compact_held_ready::<T>(core, held, next.physical(), view@);
                 (next, Some(held))
             } else {
                 (lease, None)

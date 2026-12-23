@@ -333,6 +333,15 @@ fn another_producer_can_claim_the_room_opened_by_an_epoch_renewal() {
 }
 
 #[test]
+fn growth_is_available_only_for_the_original_unbounded_core() {
+    let bounded = Core::<u64>::bounded(3, true, true);
+    let unbounded = Core::<u64>::new(3, 0, true, true);
+    assert!(bounded.growing().is_none());
+    let growing = unbounded.growing().unwrap();
+    assert!(std::ptr::eq(growing.core(), &unbounded));
+}
+
+#[test]
 fn a_resize_keeps_its_first_slot_when_epoch_renewal_races_its_install() {
     for refresh_first in [false, true] {
         let core = Core::<u64>::new(4, 0, false, false);
@@ -356,6 +365,7 @@ fn a_resize_keeps_its_first_slot_when_epoch_renewal_races_its_install() {
             assert_eq!(core.tail.mp_freeze(resize_tail), Ok(6));
             assert_eq!(core.tail.mp_observe(), 7);
 
+            let growing = core.growing().unwrap();
             let next;
             if refresh_first {
                 let (limit, refresh) = core.producer.epoch.mp_renew_epoch(
@@ -366,9 +376,9 @@ fn a_resize_keeps_its_first_slot_when_epoch_renewal_races_its_install() {
                 assert_eq!((limit, refresh), (12, Ok(6)));
                 assert_eq!(core.producer.epoch.mp_observe(), 12);
                 assert_eq!(core.tail.mp_claim::<true>(renew_tail, INCREMENT), Err(7));
-                next = core.mp_resize(old, resize_tail);
+                next = growing.mp_resize(old, resize_tail);
             } else {
-                next = core.mp_resize(old, resize_tail);
+                next = growing.mp_resize(old, resize_tail);
                 let (limit, refresh) = core.producer.epoch.mp_renew_epoch(
                     renew_epoch,
                     renew_head,
@@ -409,7 +419,8 @@ fn a_stale_resize_attempt_uses_the_published_head_before_retrying() {
         assert_eq!(core.producer.epoch.mp_observe(), tail);
         assert_eq!(core.tail.mp_freeze(tail), Ok(tail));
 
-        let next = core.allocate_chunk::<true>();
+        let growing = core.growing().unwrap();
+        let next = growing.allocate_chunk::<true>();
         core.producer.write_chunk(next);
         core.producer.epoch.mp_install_epoch(tail, window);
 
@@ -420,7 +431,7 @@ fn a_stale_resize_attempt_uses_the_published_head_before_retrying() {
         assert!(stale_tail.wrapping_sub(sampled_head) as u64 >= window as u64);
         assert_eq!(core.tail.mp_freeze(stale_tail), Err(-5));
 
-        core.link(old, next, tail);
+        growing.link(old, next, tail);
         core.tail.mp_finish_resize();
         let Reservation::Reserved {
             chunk,

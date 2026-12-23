@@ -6,6 +6,10 @@ use crate::queues::chunk::{CompactPointer, PointerSlot};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use crate::queues::chunk::empty_slots::compact_held_ready;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::sealed::Sealed;
+#[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::ReaderLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::BoundedFrontRead;
@@ -54,7 +58,9 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
             old(self).arc().compact_bounded_protocol().matches_core(&*old(self).arc()),
             old(self).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
             old(self).carried_reader() matches Some(lease) && lease.at_published_head()
-                && lease.physical().id() == old(self).arc().compact_bounded_protocol().reader_id(),
+                && lease.physical().id() == old(self).arc().compact_bounded_protocol().reader_id()
+                && lease.parking_receipt().is_some()
+                && lease.parking_id() == PointerSlot::<T>::parking_id(old(self).arc().bounded_state()),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
             final(view)@.contains(old(view)@), final(self).accessible_at(final(view)@), final(self).role_bound(),
@@ -89,6 +95,7 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 &&& front.observed(observed@.slot)
                 &&& front.repeats(&final(self).arc().compact_bounded_protocol(), reader)
                 &&& !final(self).release_bound()
+                &&& final(self).droppable(final(view)@)
             },
         opens_invariants any
     )]
@@ -139,6 +146,9 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 self.front@.unwrap().project_core(&*self.arc(), next.physical());
                 assert(self.front@.unwrap().registry() == self.arc().compact_bounded_protocol().registry_id());
                 assert(self.front@.unwrap().observed(observed.slot));
+                compact_held_ready::<T>(&*self.arc(), self.front@.unwrap(), next.physical(), view@);
+                assert(self.held_facts(view@));
+                self.held_releasable_is(view@);
             }
         }
         let item = if let Some(slot) = slot {
@@ -185,7 +195,9 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
             old(self).arc().compact_bounded_protocol().matches_core(&*old(self).arc()),
             old(self).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
             old(self).carried_reader() matches Some(lease) && lease.held_idle_valid()
-                && lease.physical().id() == old(self).arc().compact_bounded_protocol().reader_id(),
+                && lease.physical().id() == old(self).arc().compact_bounded_protocol().reader_id()
+                && lease.parking_receipt().is_some()
+                && lease.parking_id() == PointerSlot::<T>::parking_id(old(self).arc().bounded_state()),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
             final(view)@.contains(old(view)@), final(self).accessible_at(final(view)@),
@@ -213,6 +225,7 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 &&& front.at_core(&*final(self).arc(), reader)
                 &&& front.observed(observed@.slot)
                 &&& front.repeats(&final(self).arc().compact_bounded_protocol(), reader)
+                &&& final(self).droppable(final(view)@)
             },
         opens_invariants any
     )]
@@ -244,6 +257,9 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
             *self.reader.borrow_mut() = Some(next);
             self.bind_custody();
             assert(self.accessible_at(view@));
+            compact_held_ready::<T>(&*self.arc(), self.front@.unwrap(), next.physical(), view@);
+            assert(self.held_facts(view@));
+            self.held_releasable_is(view@);
         }
         proof_decl! {
             let tracked front = self.front.borrow().tracked_borrow();

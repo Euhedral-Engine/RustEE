@@ -59,19 +59,122 @@ receipts. Its key binds the fired allocation and the slot's allocation and
 claim instance. The terminal observation samples the journal and slot
 invariants together. A one-shot site token ties each native registration
 release to its normally completed receipt. A firing call that returns
-true carries a persistent receipt for its completed journal entry. The
+true carries a unique receipt for its completed journal entry. The
 terminal observation uses it to recover that call's publication and
-claim trace. If the observed slot is free and no operations are pending,
-the slot is empty and every submission has resolved. The proof excludes a
-final registration release using its recorded recheck and uses tracked
-ownership to rule out a remaining callback elsewhere.
+claim trace. If no operations are pending, the slot is free and empty, and
+every submission has resolved. The proof excludes a final registration
+release using its recorded recheck and uses tracked ownership to rule out a
+remaining callback elsewhere.
 
-The native API delegates to the same checked registration and firing
-functions. Its callback dispatcher invokes the supplied box when given
-ownership. A normal registration records the disposition of its exact
-submission. A refusal consumes that permit and returns the original
-callback. An acceptance can still be awaiting delivery. The checked
-terminal caller connects its registration and first-fire receipts to the
-simultaneous cut and recovers one normal invocation for that submission.
-The Rust guard lifetime and boxed dispatch are part of the reviewed
-boundary.
+## What a caller can derive
+
+The promise: a callback that a registration accepts runs exactly once, on
+whichever call finds it, and a refused callback comes back unrun. That it runs
+after the first fire began does not come from the lemma: `Progress::deliver` requires the first
+fire's claim, which is where that order is established.
+`accepted_ran_once_refused_never` in `verus/wake.rs` states the rest for
+a client of the verified generic protocol. The client passes the hook, the
+value it offered with the decision and the `Offer` that `Hook::register`
+returned for it, the receipt the first `Hook::fire` returned, and what any one
+`register` or `fire` returned about the callback it ran: the `Runs`, the value
+and id in `called`, and the `Ran` token, which holds the `Offer` of that value.
+It gets the terminal cut and learns:
+
+- Accepted: if the cut has no active operation, the cut carries the `Runs`
+  token of a finished operation that ran the callback. The call the client
+  passed is that operation exactly when it ran the offered value under the
+  offered id. Asking this of each call shows that one call ran the callback,
+  with the value that was offered, and no other did. This holds also when the
+  call that ran it is not the one that offered it.
+- Refused: the `Runs` the client passed does not contain the callback. This
+  needs no cut.
+
+A callback is named by the id of the registration that offered it. `called` in
+the result of `register` and `fire` gives the id together with the value the
+runner was called with, and the `Runs` of the call holds exactly that id.
+
+What the pieces say:
+
+- One operation per call. `register` and `fire` open a ghost right that is
+  idle. Beginning an operation makes the right busy with that operation, and
+  only finishing that operation makes it done. `register_call` and `fire_call`
+  must return the right done with the operation that their `Runs` name, and an
+  operation can finish only when it holds no callback. So a body that takes a
+  callback and abandons the operation does not verify. A body could still open
+  a second right on purpose and abandon an operation begun with that one. That
+  operation stays active, so the premise that no operation is active never holds
+  again on that hook, and the lemma then concludes nothing false.
+- An id names one value. Beginning a registration hands out a fresh id and
+  binds it, in the same transition, to the value offered. No other transition
+  binds an id, and a binding never changes. The persistent `Offer` token states
+  the binding. The slot's contract requires it of the callback stored there, so
+  it travels with the callback to whichever call runs it, and two `Offer`
+  tokens for one id name equal values.
+- A refusal has a reason. A refused registration returns its callback
+  unchanged together with evidence of one of two things: the slot held another
+  callback (its permit is the occupant), or the registration's claim failed and
+  a recheck, sequenced after that claim, read the unfired initial value. A
+  registration that finds the slot occupied is refused even when its recheck
+  then sees the hook fired. In that case it may run the callback it found.
+- An accepted registration is accounted for. It either ran its own callback
+  (the id and value it offered), or its own id was placed in the slot.
+- "Already fired" is a fact. A `fire` that returns false returns the claim of
+  the first publication and its own write: the sequentially consistent swap on
+  the hook's publication location, at a timestamp after the first
+  publication's. A first-fire receipt is unique: `Progress::one_first_fire`
+  shows that two cannot exist for one hook.
+- A run is recorded where the runner is called. `Progress::deliver` calls the
+  runner it was given on the entry it was given, and it is the only user of
+  the private step that records a run. The step requires the postcondition of
+  that call, the entry's own submission and the first fire's claim. It adds
+  the callback's id to the set of ids the operation ran, and finishing the
+  operation exports that set as the persistent `Runs` token. The submission is
+  used up, so a callback runs at most once.
+- The machine keeps every recorded run in the set of exactly one operation,
+  active or finished. With no operation active, a callback whose outcome is
+  "ran" is therefore in the `Runs` of a finished operation.
+- Only an active operation holds the claim. Beginning an operation hands it one
+  visit, a claim leaves the visit in the slot until the release returns it, and
+  finishing the operation takes the visit back. The slot's mirror counts the
+  visits, and the machine keeps that count equal to the number of active
+  operations.
+- The terminal cut is tied to the machine. Every operation id below `started`
+  is in exactly one of `active` and `completed`. The decision and first-fire
+  receipts a caller presents belong to completed operations. When `active` is
+  empty, the slot is free and the unresolved callbacks are exactly the one it
+  holds, or none. With the first fire's receipt there is none.
+
+## Hypotheses the caller still supplies
+
+- The calls return normally. A call that panics or never returns hands out no
+  tokens, and its operation stays active.
+- No operation is active at the cut. The cut ties `active` and `completed` to
+  the operations started, but a caller holding only its own receipts cannot
+  show that no other thread is inside `register` or `fire`.
+- A fire returned true, and the caller holds its receipt. A caller whose fires
+  all returned false has no receipt to present and derives nothing about the
+  accepted callback from the cut.
+
+## What is not derived
+
+- Trusted boundary in `completion_hook.rs` (`// verus: trusted`). Production
+  code: `Hook::new(Ghost::assume_new())` builds the hook with an assumed ghost
+  slot namespace. It is harmless because the ghost value is erased in native
+  builds and the proof of `Hook::new` takes the namespace as a free
+  parameter, so nothing relies on which integer it is. Test-only code: the
+  native test entry `register_claimed` and the test read `load_fired` assume an
+  arbitrary `ViewSeen` token, because they have no caller view to pass on. The
+  first-fire claim that `register_with_view` hands to `finish_registration` is
+  the real one that `finish` returns, not an assumed value.
+- The public `CompletionHook::register` and `fire` hand out no receipts. Their
+  callback type is `Box<dyn FnOnce() + Send>`, which Verus cannot see (a dyn
+  with two traits), so no verified function can wrap them without a trusted
+  body. A proven caller reaches the guarantees through the generic `Hook`
+  with a runner it can prove, not through the public type. The native public
+  functions are the reviewed boundary: they pass `|callback| callback()` and
+  drop the receipts.
+- `Hook::fire` does not state that a call returning true wrote the first
+  publication. It returns the first-fire receipt of its operation. Only a call
+  that returns false exports its write.
+- The Rust guard lifetime and the boxed dispatch are part of the reviewed
+  boundary.
