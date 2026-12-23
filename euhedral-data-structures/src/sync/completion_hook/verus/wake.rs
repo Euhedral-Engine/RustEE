@@ -403,6 +403,12 @@ pub(super) proof fn accepted_ran_once_refused_never<T>(
         ran.is_some() == called.is_some(),
         ran.is_some() ==> ran.unwrap().offer.names(hook.fired.ledger().id(), called.unwrap().1, called.unwrap().0),
     ensures
+        forall|id: nat| #![trigger cut.active.contains(id)] #![trigger cut.completed.contains(id)] {
+            &&& (id < cut.started) == (cut.active.contains(id) || cut.completed.contains(id))
+            &&& !(cut.active.contains(id) && cut.completed.contains(id))
+        },
+        cut.completed.contains(decision.element().0),
+        cut.completed.contains(first.element()),
         !decision.element().1 ==> !returned.value().contains(decision.element().0),
         returned.value().contains(decision.element().0) ==> called == Some((offered, decision.element().0)),
         decision.element().1 && cut.active.is_empty() ==> {
