@@ -143,6 +143,22 @@ impl ClosableCount {
         self.instance.borrow().open_precedes_closed(a.element(), b.element(), a, b);
     }
 
+    /// A sampled state counts every held entry whose timestamp is at most the sample's.
+    pub proof fn sample_counts(
+        tracked &self,
+        tracked held: &CountMachine::entries_multiset,
+        tracked s: &CountMachine::state_at,
+    )
+        requires
+            held.instance_id() == self.id(),
+            s.instance_id() == self.id(),
+            forall|e: Entry| #[trigger] held.multiset().count(e) > 0 ==> e.0 <= s.element().0,
+        ensures
+            s.element().2 >= held.multiset().len(),
+    {
+        self.instance.borrow().sample_counts(held.multiset(), s.element(), held, s);
+    }
+
     pub proof fn no_entries(tracked &self) -> (tracked entries: CountMachine::entries_multiset)
         ensures
             entries.instance_id() == self.id(),

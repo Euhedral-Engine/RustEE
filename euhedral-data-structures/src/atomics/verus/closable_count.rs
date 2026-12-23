@@ -284,6 +284,21 @@ tokenized_state_machine!(CountMachine {
         }
     }
 
+    // A sampled state counts every held entry that entered by its timestamp.
+    property!{
+        sample_counts(held: Multiset<Entry>, s: (nat, bool, nat)) {
+            have entries >= (held);
+            have state_at >= set { s };
+            require(forall|e: Entry| #[trigger] held.count(e) > 0 ==> e.0 <= s.0);
+            assert(s.2 >= held.len()) by {
+                broadcast use vstd::multiset::group_multiset_axioms;
+                assert(pre.state_log.contains(s));
+                assert(held.subset_of(upto(pre.entries, s.0)));
+                lemma_sub_len(held, upto(pre.entries, s.0));
+            };
+        }
+    }
+
     property!{
         entries_seen(held: Multiset<Entry>) {
             have entries >= (held);

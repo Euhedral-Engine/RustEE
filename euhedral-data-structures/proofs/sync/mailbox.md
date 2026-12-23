@@ -16,6 +16,14 @@ authority before reading the pointer, and disposal retains the occurrence's
 value witness. An ordinary
 update can wait for the next tick.
 
+The [stop protocol checks](../../src/sync/mailbox/protocol.rs) are standing theorems:
+running code does not call them, so the caller supplies every condition. `release_and_recheck`
+requires a well-formed head and slot, an active guard on that slot whose custody matches, and the
+slot's `valid` and `valid_release` conditions for the guard's payload. `check_stop_release`
+requires the same, and also the stop publication with its event, the failed-claim witness, and
+their order: the publication and the failed claim lie in one execution, which is the full-fence
+execution, and the publication is sequenced before the failed claim.
+
 The stopping publication and the consumer's recheck use the native SeqCst
 pointer operations. If the stopping publisher failed its claim, an ordered
 recheck after the final claim release must read at or after that publication.
@@ -26,10 +34,7 @@ and recheck. If the stop publication has no
 superseding publication before the recheck, a completed handoff means a take
 removed the stop value. The checked publisher also covers a successful claim
 by carrying its publication view into its own take. This proof concerns the
-mailbox and claim protocol. The [stop protocol checks](../../src/sync/mailbox/protocol.rs)
-are standing theorems: running code does not call them, and each requires
-the caller's mailbox head and claim slot to be well formed, which the caller
-supplies. The handoff result requires a correctly ordered lifecycle and normal return
+mailbox and claim protocol. The handoff result requires a correctly ordered lifecycle and normal return
 from the participating operations.
 
 The trusted boundaries implement Box allocation and reconstitution, native

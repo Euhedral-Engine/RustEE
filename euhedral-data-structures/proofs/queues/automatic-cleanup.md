@@ -29,7 +29,11 @@ avoid another destructor call. The boundary relies on Rust's unwind and
 destructor dispatch and allocates no storage on the successful path. Rust's
 panic hook still runs for caught panics. Concurrent chunk traversal and slot
 ownership remain native pending the concurrent queue proofs. The source
-audit pins the automatic dispatch and the native panic operations.
+audit pins the automatic dispatch and the native panic operations. It also
+pins that `clear_remaining` discards the remaining items before it resumes: `resume`
+requires only a caught payload, so a caller that skips the discard is refused by that
+rule, not by the proof. A disposal receipt names the value it was made for; a second,
+equal value is not told apart from it.
 
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate

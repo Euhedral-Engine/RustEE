@@ -21,9 +21,10 @@ mutable borrow back to its original slot without changing other slots.
 A link selector must return normally, select the same field throughout an
 operation, and limit writes to the returned borrow. The proof checks the
 selector's call preconditions and accounts for its writeback. Each operation
-requires `projection.selects(link)`, that the selector picks the link field of
-the slot it is given. No verified code calls the list, so the caller supplies
-it; the proof does not derive it from the store. The public
+requires the store's `valid_slots` and `projection.selects(link)`, that the
+selector picks the link field of the slot it is given. No verified code calls
+the list, so the caller supplies both; the proof does not derive them from the
+store. The public
 proof contracts preserve the head's identity during unary operations and
 record the exchange on append into an empty head. A verified caller can
 use an unchanged slot's frame or carry another list's consistency through
