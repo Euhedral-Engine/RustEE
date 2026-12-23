@@ -275,4 +275,171 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         proof_with! { |= Tracked((receipts, rights)) }
         ()
     }
+
+    /// One step of the unwind: the top pair's successor is loaded and its slot returned, with
+    /// no read of the value and no callback.
+    #[inline]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the receipt and remaining custody"
+    )]
+    #[verus_spec(
+        with Ghost(base): Ghost<int>, Ghost(class): Ghost<nat>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(chain): Tracked<PairChain>, Tracked(actors): Tracked<Map<nat, SlotActors>>,
+            Tracked(rights): Tracked<ReturnRights>
+            -> out: Tracked<(PairChain, Map<nat, SlotActors>, ReturnRights, SlotReturn)>
+        requires
+            self.slots.well_formed(startup_bitmap_namespace(base)),
+            self.walks_class(class, base),
+            chain.valid(&self.slots),
+            *old(next) == chain_top(chain.order), *old(next) != EMPTY_INDEX,
+            old(view)@.contains(chain.view),
+            actors_ready(chain.order, actors, self.slots.slot_actor_id()),
+            rights.valid_for(self.credit_id()), rights.next_id() < rights.end_id(),
+        ensures
+            out@.0.valid(&self.slots),
+            out@.0.order == chain.order.drop_first(),
+            out@.0.view == chain.view,
+            *final(next) == chain_top(out@.0.order),
+            final(view)@.contains(old(view)@),
+            actors_ready(out@.0.order, out@.1, self.slots.slot_actor_id()),
+            out@.2.spent_next(rights),
+            out@.3.receipt.instance_id() == self.credit_id(),
+            out@.3.receipt.element().0 == rights.next_id(),
+            out@.3.receipt.element().2.returned_slot == Some(chain.order[0] as nat),
+            out@.3.publication.instance_id() == self.credit_id(),
+            out@.3.publication.element().0 == chain.order[0],
+            out@.3.publication.element().1.1.contains(old(view)@),
+        no_unwind
+    )]
+    pub(super) fn unwind_step(&self, next: &mut u32) {
+        let idx = *next;
+        proof_decl! {
+            let ghost before = view@;
+            let ghost order = chain.order;
+            assert(chain.order.len() > 0);
+            assert(idx == chain.order[0]);
+            assert(chain.order.contains(idx));
+            let tracked (rest, popped) = chain.pop(&self.slots, view@);
+            let tracked mut actors = actors;
+            let ghost actors_before = actors;
+            let tracked actor = actors.tracked_remove(idx as nat);
+            actors_after_pop(order, actors_before, actors, self.slots.slot_actor_id());
+            self.slots.published_in_range(idx, popped.value);
+            let tracked SlotPair { value: published, link } = popped;
+            self.lifo.owns_successor(&self.head_at(class), idx, link, before, class_link_namespace(base));
+        }
+        let following = {
+            proof_decl! { let ghost read; }
+            proof_with! { Tracked(view), Tracked(&link) => Ghost(read) }
+            self.lifo.successor(idx)
+        };
+        *next = following;
+        proof_decl! {
+            let ghost after_succ = view@;
+            SlotPair { value: published, link }.held_after(&self.slots, idx, before, after_succ);
+            let tracked both;
+        }
+        proof_with! {
+            Ghost(base), Tracked(view), Tracked((published, link, actor)), Tracked(rights)
+                => Tracked(both)
+        }
+        self.return_next_slot(idx);
+        proof_decl! {
+            let tracked (returned, spent) = both;
+            ThreadView::contains_trans(view@, after_succ, before);
+            ThreadView::contains_trans(returned.publication.element().1.1, after_succ, before);
+        }
+        proof_with! { |= Tracked((rest, actors, spent, returned)) }
+        ()
+    }
+
+    /// Returns the pairs a drain did not reach, once each and in chain order, when its callback
+    /// unwinds. `next` names the first pair not yet returned; no callback runs.
+    #[inline]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the receipts and remaining rights"
+    )]
+    #[verus_spec(
+        with Ghost(base): Ghost<int>, Ghost(class): Ghost<nat>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(chain): Tracked<PairChain>, Tracked(actors): Tracked<Map<nat, SlotActors>>,
+            Tracked(rights): Tracked<ReturnRights>
+            -> out: Tracked<(Map<nat, SlotReturn>, ReturnRights)>
+        requires
+            self.slots.well_formed(startup_bitmap_namespace(base)),
+            self.walks_class(class, base),
+            chain.valid(&self.slots),
+            *old(next) == chain_top(chain.order),
+            old(view)@.contains(chain.view),
+            actors_ready(chain.order, actors, self.slots.slot_actor_id()),
+            rights.valid_for(self.credit_id()),
+            rights.next_id() + chain.order.len() <= rights.end_id(),
+        ensures
+            *final(next) == EMPTY_INDEX,
+            out@.1.valid_for(self.credit_id()),
+            out@.1.next_id() == rights.next_id() + chain.order.len(),
+            receipts_ready(chain.order, rights.next_id(), chain.order.len() as int, out@.0, self.credit_id()),
+            final(view)@.contains(old(view)@),
+    )]
+    pub(super) fn unwind_walk(&self, next: &mut u32) {
+        proof_decl! {
+            let tracked mut chain = chain;
+            let tracked mut actors = actors;
+            let tracked mut rights = rights;
+            let ghost order0 = chain.order;
+            let ghost first = rights.next_id();
+            let ghost view0 = view@;
+            ThreadView::contains_refl(view0);
+            let tracked mut receipts = Map::<nat, SlotReturn>::tracked_empty();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.slots.well_formed(startup_bitmap_namespace(base)),
+                self.walks_class(class, base),
+                chain.valid(&self.slots),
+                *next == chain_top(chain.order),
+                view@.contains(view0),
+                view@.contains(chain.view),
+                actors_ready(chain.order, actors, self.slots.slot_actor_id()),
+                rights.valid_for(self.credit_id()),
+                first <= rights.next_id(),
+                rights.next_id() - first + chain.order.len() == order0.len(),
+                rights.next_id() + chain.order.len() <= rights.end_id(),
+                chain.order == order0.skip(rights.next_id() - first),
+                receipts_ready(order0, first, rights.next_id() - first, receipts, self.credit_id()),
+                decreases chain.order.len(),
+        ))]
+        while *next != EMPTY_INDEX {
+            proof_decl! {
+                let ghost rights_before = rights;
+                let ghost chain_before = chain;
+                let ghost receipts_before = receipts;
+                let ghost before = view@;
+                let tracked both;
+            }
+            proof_with! {
+                Ghost(base), Ghost(class), Tracked(view), Tracked(chain), Tracked(actors),
+                    Tracked(rights) => Tracked(both)
+            }
+            self.unwind_step(next);
+            proof_decl! {
+                let tracked (rest, rest_actors, spent, returned) = both;
+                chain = rest;
+                actors = rest_actors;
+                rights = spent;
+                receipts.tracked_insert(rights_before.next_id(), returned);
+                receipts_after_return(
+                    order0, first, rights_before.next_id() - first, receipts_before, returned,
+                    receipts, self.credit_id(),
+                );
+                skip_step(order0, rights_before.next_id() - first, chain_before.order, chain.order);
+                ThreadView::contains_trans(view@, before, view0);
+                ThreadView::contains_trans(view@, before, chain_before.view);
+            }
+        }
+        proof_decl! { assert(chain.order.len() == 0); }
+        proof_with! { |= Tracked((receipts, rights)) }
+        ()
+    }
 }

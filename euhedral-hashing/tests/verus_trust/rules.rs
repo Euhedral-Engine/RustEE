@@ -1339,7 +1339,7 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
                 "{",
             ]) =>
         {
-            &["drain_walk"]
+            &["drain_walk", "unwind_walk"]
         }
         _ => return false,
     };

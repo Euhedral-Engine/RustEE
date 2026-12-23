@@ -455,6 +455,13 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
     let settle_path = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
     let settle = "impl SizeClassPool { fn drain_walk() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant chain.valid(), decreases chain.len()))] while *next != EMPTY_INDEX {} } }";
     assert!(check_retry(settle_path, settle).is_empty());
+    assert!(
+        check_retry(
+            settle_path,
+            &settle.replace("fn drain_walk", "fn unwind_walk")
+        )
+        .is_empty()
+    );
     for wrong in [
         settle.replace("fn drain_walk", "fn walk_step"),
         settle.replace("*next != EMPTY_INDEX", "*next != 0"),

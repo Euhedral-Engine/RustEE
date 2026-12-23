@@ -143,6 +143,14 @@ The proof assumes the callback may be called with every value; a plain
 closure meets this. The cursor already names the next pair when the
 callback runs, so it always names the first pair not yet returned.
 
+The unwind walk, in the same file, is what the drain guard runs when the
+callback unwinds. It starts at the first pair not yet returned and returns
+each remaining pair once, in chain order: load the successor through the
+pair's link, then return the slot with the next right. It reads no value
+and runs no callback. The guard's `Drop` is one call to it; the custody
+the call needs is the chain's remaining pairs, the actors and the rights,
+and the plain guard cannot hold them.
+
 The class stack's functions are not yet proven, and a proven function
 cannot call them. The model therefore states what it needs from them:
 

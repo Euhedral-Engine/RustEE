@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU64;
 
 use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
 
-use super::{BankedLifo, EMPTY_INDEX, SizeClassPool, SizeClassPoolCapacityError};
+use super::{BankedLifo, SizeClassPool, SizeClassPoolCapacityError};
 
 const _: () = assert!(size_of::<PAtomicWeakU64>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<PAtomicWeakU64>() == align_of::<AtomicU64>());
@@ -98,12 +98,7 @@ struct DrainGuard<'a, const CLASSES: usize> {
 
 impl<const CLASSES: usize> Drop for DrainGuard<'_, CLASSES> {
     fn drop(&mut self) {
-        let mut idx = self.next;
-        while idx != EMPTY_INDEX {
-            let next = self.pool.lifo.successor(idx);
-            self.pool.slots.release(idx);
-            idx = next;
-        }
+        self.pool.unwind_walk(&mut self.next);
     }
 }
 
