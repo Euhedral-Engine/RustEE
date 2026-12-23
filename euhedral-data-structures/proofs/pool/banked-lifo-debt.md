@@ -131,6 +131,15 @@ stays booked until discharge, and that birth is no longer billable.
 Discharge consumes the ticket and returns the original actor.
 [First-position custody](../../src/pool/banked_lifo/verus/backings/first_positions.rs)
 
+The successful record bitmap reservation books a proposal in the same
+backing position. Installation spends its ticket at the winning root
+comparison. Rejection or retirement spends it when the record's release
+evidence returns the original actor. A returned bitmap slot can stop
+contributing to the census before its proposal ticket is collected. The
+cohort RMW checks both ticket kinds against the same backing snapshot,
+so a proposal and a checked-out payment cannot charge the same position.
+[Proposal custody](../../src/pool/banked_lifo/verus/proposal_custody.rs)
+
 A later cohort RMW can confirm which actor paid an earlier predecessor.
 The caller lends the committed debt and the discharge receipt from
 settlement. The sampled ledger checks the same debt key and records

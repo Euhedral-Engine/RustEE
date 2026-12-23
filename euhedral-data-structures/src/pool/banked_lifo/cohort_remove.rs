@@ -106,12 +106,16 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
-            Tracked(proposal): Tracked<RootProposal>
+            Tracked(proposal): Tracked<RootProposal>, Tracked(loan): Tracked<CandidateLoan>
             -> receipt: Tracked<(Ghost<(RecordDecrement, Option<(IdRelease, ThreadView)>)>,
-                Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>)>
+                Option<bitmap_inventory::samples>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, SlotActor)>
         requires
             self.record_at(id), id < self.records@.len(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
+            self.free_records.wf(), self.record_proposals_registered(),
+            self.free_records.inventory_namespace() != self.backing_namespace(),
+            loan.belongs_to(self.free_records.inventory_id(), self.free_records.proposal_registry()),
+            loan.occupation() == proposal.0.value().binding.occupation,
             proposal.0.value().binding.key == self.records@[id as int].key(),
             proposal.0.instance_id() == proposal.0.value().binding.key.refs.1,
             proposal.0.value().initial_references() == available as nat + 1,
@@ -126,6 +130,7 @@ impl BankedLifo {
             receipt@.1.is_some() == receipt@.0@.1.is_some(),
             receipt@.2@.is_some() == receipt@.1.is_none(),
             receipt@.3.is_some() == receipt@.2@.is_some(),
+            receipt@.4 == loan.actor(),
             receipt@.2@.is_some() ==> {
                 let dec = receipt@.0@.0;
                 let retained = receipt@.2@.unwrap();
@@ -164,10 +169,31 @@ impl BankedLifo {
         let amount = available as u64 + 1;
         proof_decl! { let tracked released; }
         proof_with! {
-            Tracked(view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(retired.1)), Tracked(None) => Tracked(released)
+            Tracked(&mut *view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(retired.1)), Tracked(None) => Tracked(released)
         }
         self.release_record(id, amount);
-        proof_decl! { let tracked receipt = (Ghost((released.0@.0.unwrap(), released.0@.1)), released.2, released.3, released.4); }
+        proof_decl! {
+            let tracked inventory = self.free_records.inventory();
+            let tracked backing_credit = create_open_invariant_credit();
+            let tracked inventory_credit = create_open_invariant_credit();
+            let tracked actor;
+        }
+        proof! {
+            open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
+                BackingPred::opened(backing.constant(), &registered);
+                actor = if released.0@.1.is_some() {
+                    let (bit, entered) = released.0@.1.unwrap();
+                    loan.retired(inventory, inventory_credit, &mut registered, &self.free_records, id, bit,
+                        released.2.tracked_borrow(), entered, view@)
+                } else {
+                    loan.transferred(inventory, inventory_credit, &mut registered, released.4.tracked_borrow(),
+                        self.backing_id(), released.0@.0.unwrap(), released.3@.unwrap())
+                };
+            });
+        }
+        proof_decl! {
+            let tracked receipt = (Ghost((released.0@.0.unwrap(), released.0@.1)), released.2, released.3, released.4, actor);
+        }
         proof_with! { |= Tracked(receipt) }
         ()
     }
@@ -188,6 +214,7 @@ impl BankedLifo {
         requires
             head.uses(self, link_ns), self.record_allocation_shape(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
+            self.free_records.inventory_namespace() != self.backing_namespace(),
             available <= self.encoding.capacity(),
             floor.is_some() ==> self.encoding.physical_bound(available) > 0
                 && floor.unwrap().instance_id() == self.free_records.inventory_id(),

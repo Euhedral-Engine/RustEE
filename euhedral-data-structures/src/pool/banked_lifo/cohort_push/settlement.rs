@@ -152,7 +152,6 @@ impl BankedLifo {
             let ghost original = loan;
             let ghost source = pin;
             let tracked compared;
-            let tracked settlement = create_open_invariant_credit();
         }
         let pushed = {
             proof_with! { Tracked(&mut *view), Ghost(link_ns), Ghost(previous), Ghost((available, id)),
@@ -173,28 +172,19 @@ impl BankedLifo {
             proof_decl! {
                 let tracked candidate = compared.1.tracked_unwrap();
                 let tracked loan = compared.6.tracked_unwrap();
-                let tracked inventory = self.free_records.inventory();
                 let tracked released;
                 assert(loan == original);
                 candidate.1.forward(candidate.0.value(), candidate.0.key(), self.backing_id(), available, entered, view@);
             }
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(candidate) => Tracked(released) }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(candidate), Tracked(loan) => Tracked(released) }
             self.release_proposed_record(id, available);
             proof_decl! {
-                let tracked actor = if released.0@.1.is_some() {
-                    let (bit, view_before_return) = released.0@.1.unwrap();
-                    loan.retired(inventory, settlement, &self.free_records, id, bit,
-                        released.1.tracked_borrow(), view_before_return, view@)
-                } else {
-                    loan.transferred(inventory, settlement, released.3.tracked_borrow(),
-                        self.backing_id(), released.0@.0, released.2@.unwrap())
-                };
                 if source.is_some() {
                     compared.3.unwrap().forward(source.unwrap().0, entered, view@, 1);
                 }
                 let tracked settled = PushSettlement {
                     comparison: compared.0, compared: compared_view, retry: compared.2, raw: compared.3,
-                    idle: compared.5.idle, actor: Some(actor), debt: None, release: Some(released.0@),
+                    idle: compared.5.idle, actor: Some(released.4), debt: None, release: Some(released.0@),
                     revision: released.1, retainer: released.2@, handoff: released.3,
                 };
             }
