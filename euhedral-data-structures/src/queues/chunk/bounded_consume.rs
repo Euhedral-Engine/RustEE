@@ -2,7 +2,7 @@
 //! Samples and polls the physical front under the current bounded reader.
 
 use super::{ReceiverFront, SlotStorage};
-use crate::queues::consumer_reader::PhysicalReader;
+use crate::queues::consumer_reader::{PhysicalReader, ReaderLease};
 use crate::queues::core::Core;
 use crate::queues::role_access::RoleRight;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -51,6 +51,47 @@ pub(in crate::queues) trait BoundedConsume<T>: BoundedRead<T> {
             final(view)@.contains(old(view)@),
             held matches Some(front) ==> out.0 == Self::held_item(front),
             bounded_poll_completed(core, old(reader)@.unclaimed(), final(reader)@, out.0, out.1@, old(view)@, final(view)@),
+        opens_invariants any;
+
+    /// The state a checkout leaves for a handle whose previous holder parked a front: the lease
+    /// carries a marked receipt and the reader is claimed. This takes the parked front back as
+    /// the held front of the lease. A lease without a marked receipt is returned as it is.
+    ///
+    /// # Safety
+    ///
+    /// The caller owns the consumer role of this stationary bounded Core and no payload borrow
+    /// of the previous holder remains live.
+    unsafe fn resume_bounded(
+        core: &Core<T, Self>, Tracked(role): Tracked<&RoleRight>, Tracked(lease): Tracked<ReaderLease>,
+        Tracked(view): Tracked<&ViewSeen>, Tracked(credit): Tracked<OpenInvariantCredit>,
+        Tracked(reissue_credit): Tracked<OpenInvariantCredit>,
+    ) -> (out: Tracked<(ReaderLease, Option<ReceiverFront<Self>>)>)
+        requires
+            Self::matches_reader(core, lease.physical()),
+            role.matches(&core.role_fields().consumer_flag()), role.reader_id() == Some(lease.physical().id()),
+            lease.matches(core.role_fields().consumer_flag().id(), role.stamp()), lease.ready_to_return(),
+            lease.parking_id() == Self::parking_id(core.bounded_state()),
+            view@.contains(role.required_view()), view@.contains(lease.required_view()),
+        ensures
+            ({
+                let next = out@.0;
+                &&& Self::matches_reader(core, next.physical())
+                &&& next.matches(core.role_fields().consumer_flag().id(), role.stamp())
+                &&& next.head() == lease.head() &&& next.stamp() == lease.stamp()
+                &&& next.parking_id() == lease.parking_id()
+                &&& next.physical().id() == lease.physical().id()
+                &&& next.physical()@.published == lease.physical()@.published
+                &&& next.physical()@.seen == lease.physical()@.seen
+                &&& next.required_view() == lease.required_view()
+                &&& if lease.parking_receipt() matches Some(receipt) && receipt.mark().is_some() {
+                    &&& out@.1 matches Some(front)
+                    &&& Self::held_ready(core, front, next.physical(), view@)
+                    &&& next.held_idle_valid() &&& next.parking_receipt().is_some()
+                } else {
+                    &&& out@.1.is_none()
+                    &&& next == lease
+                }
+            }),
         opens_invariants any;
 }
 

@@ -8,6 +8,7 @@ use crate::queues::chunk::boxed_storage::bounded_poll_types::{
     CompactEnqueueEvidence, CompactPollEvidence,
 };
 use crate::queues::chunk::{CompactPointer, PointerSlot, ReceiverFront};
+use crate::queues::consumer_reader::ReaderLease;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
@@ -18,6 +19,10 @@ use super::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::compact_payload::HeldCompactFront;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::compact_payload::parked_front::ParkedCompactFront;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::empty_slots::compact_parking_id;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::BoundedKey;
 #[cfg(verus_keep_ghost)]
@@ -239,5 +244,41 @@ impl<T: CompactPointer> BoundedConsume<T> for PointerSlot<T> {
             assert(bounded_poll_completed(core, prior, reader@, item, evidence, before, view@));
         }
         verus_exec_expr! { (item, Tracked(evidence)) }
+    }
+    #[inline(always)]
+    unsafe fn resume_bounded(
+        core: &Core<T, Self>,
+        _role: Tracked<&RoleRight>,
+        _lease: Tracked<ReaderLease>,
+        _view: Tracked<&ViewSeen>,
+        _credit: Tracked<OpenInvariantCredit>,
+        _reissue_credit: Tracked<OpenInvariantCredit>,
+    ) -> Tracked<(ReaderLease, Option<ReceiverFront<Self>>)> {
+        let _protocol = verus_exec_expr! { core.borrow_compact_bounded_protocol() };
+        proof_decl! {
+            let tracked protocol = _protocol.get();
+            let tracked shared = protocol.borrow_slots(core);
+            let tracked role = _role.get();
+            let tracked lease = _lease.get();
+            let tracked view = _view.get();
+            let tracked credit = _credit.get();
+            let tracked reissue_credit = _reissue_credit.get();
+            let ghost flag = core.role_fields().consumer_flag();
+            let ghost prior = lease;
+            let ghost parking = lease.parking_id();
+            compact_parking_id::<T>(*protocol);
+            let tracked out = if lease.parking_receipt().is_some() && lease.parking_receipt().unwrap().mark().is_some() {
+                let tracked (Ghost(head), mut reader, mut receipt) = lease.into_reissued(flag.id(), role.stamp());
+                let tracked restored = ParkedCompactFront::resume_current(
+                    core, protocol, credit, &reader, &mut receipt, role, *view);
+                let tracked held = restored.reissue_in(shared, reissue_credit, &mut reader, core, view@);
+                let tracked next = ReaderLease::bind(head, flag.id(), role.stamp(), parking, reader)
+                    .with_held_idle(Some(receipt));
+                (next, Some(held))
+            } else {
+                (lease, None)
+            };
+        }
+        verus_exec_expr! { Tracked(out) }
     }
 }

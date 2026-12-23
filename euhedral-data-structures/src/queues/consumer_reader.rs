@@ -275,6 +275,7 @@ impl ReaderLease {
             out.0@ == self.head(), out.1 == self.physical(),
             Some(out.2) == self.parking_receipt(), Some(out.2.id()) == self.parking_id(),
             out.2.matches_reader(out.1, flag), out.1@.seen == self.required_view(), !out.1@.parked,
+            self.flag() == flag, self.stamp() == stamp,
     {
         (Ghost(self.head), self.reader, self.parking.tracked_unwrap())
     }

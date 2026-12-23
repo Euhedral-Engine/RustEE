@@ -8,6 +8,7 @@ use crate::queues::chunk::boxed_storage::bounded_poll_types::{
 };
 use crate::queues::chunk::boxed_storage::{TaggedReadParts, TaggedVacancy};
 use crate::queues::chunk::{ReceiverFront, TaggedSlot};
+use crate::queues::consumer_reader::ReaderLease;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
@@ -16,6 +17,8 @@ use super::{
     ObservedItem, bounded_poll_completed, claims_publication, poll_observation,
     types::BoundedPollRead,
 };
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::empty_slots::tagged_parking_id;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::{EMPTY, FULL};
 #[cfg(verus_keep_ghost)]
@@ -190,5 +193,21 @@ impl<T> BoundedConsume<T> for TaggedSlot<T> {
             assert(bounded_poll_completed(core, prior, reader@, item, evidence, before, view@));
         }
         verus_exec_expr! { (item, Tracked(evidence)) }
+    }
+    #[inline(always)]
+    unsafe fn resume_bounded(
+        core: &Core<T, Self>,
+        _role: Tracked<&RoleRight>,
+        _lease: Tracked<ReaderLease>,
+        _view: Tracked<&ViewSeen>,
+        _credit: Tracked<OpenInvariantCredit>,
+        _reissue_credit: Tracked<OpenInvariantCredit>,
+    ) -> Tracked<(ReaderLease, Option<ReceiverFront<Self>>)> {
+        proof_decl! {
+            let tracked lease = _lease.get();
+            tagged_parking_id::<T>(core.tagged_bounded_protocol());
+            let tracked out = (lease, None);
+        }
+        verus_exec_expr! { Tracked(out) }
     }
 }

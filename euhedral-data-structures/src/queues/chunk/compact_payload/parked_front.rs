@@ -174,7 +174,7 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
             old(receipt).matches_reader(*reader, core.role_fields().consumer_flag().id()),
             !reader@.loaned(),
             role.matches(&core.role_fields().consumer_flag()), role.reader_id() == Some(reader.id()),
-            old(receipt).mark().unwrap().stamp < role.stamp(),
+            old(receipt).mark().unwrap().stamp <= role.stamp(),
             seen@.contains(reader@.seen), seen@.contains(role.required_view()),
         ensures
             final(receipt).id() == old(receipt).id(), final(receipt).mark().is_none(),

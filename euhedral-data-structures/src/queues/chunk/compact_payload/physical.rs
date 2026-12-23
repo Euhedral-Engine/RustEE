@@ -268,6 +268,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     pub(in crate::queues::chunk) proof fn registry_matches_key(&self)
         requires self.matches_physical_slots(),
         ensures self.shared_key().registry == Some(self.registry_id()),
+            self.window_key() == self.shared_key().window,
     {}
 
     pub(in crate::queues::chunk) proof fn publication_instance(tracked &self)

@@ -129,12 +129,10 @@ impl<T: CompactPointer> HeldCompactFront<T> {
 
     pub(super) proof fn bind_core(
         self, core: &Core<T, PointerSlot<T>>, reader: PhysicalReader, slot: &PointerSlot<T>,
-        read: FrontRead<*mut u8>,
     )
         requires
             !core.without_bounded_protocol(), core.compact_bounded_protocol().matches_core(core),
             reader.id() == core.compact_bounded_protocol().reader_id(), self.matches(slot, reader),
-            self.observed(read),
             ({
                 let protocol = core.compact_bounded_protocol();
                 let index = (reader@.published % protocol.window_key().cells.len() as int) as usize;
@@ -511,6 +509,43 @@ impl<T: CompactPointer> RestoredCompactFront<T> {
         let ghost read = self.read;
         let tracked Self { readable, claim, read: _ } = self;
         HeldCompactFront::pack(word, readable, claim, slot, *reader, view, read, protocol)
+    }
+
+    /// The front reissued to the reader of the core's published slot: the held front of that core.
+    pub(in crate::queues::chunk) proof fn reissue_in(
+        tracked self, tracked shared: &PhysicalInvariant<PublicationParts<T>, (), *mut u8>,
+        tracked credit: OpenInvariantCredit, tracked reader: &mut PhysicalReader,
+        core: &Core<T, PointerSlot<T>>, view: ThreadView,
+    ) -> (tracked held: HeldCompactFront<T>)
+        requires
+            !core.without_bounded_protocol(), core.compact_bounded_protocol().matches_core(core),
+            shared.constant() == core.compact_bounded_protocol().shared_key(),
+            shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
+            old(reader).id() == core.compact_bounded_protocol().reader_id(),
+            old(reader).id() == shared.constant().reader,
+            ({
+                let protocol = core.compact_bounded_protocol();
+                let index = protocol.shared_key().index(old(reader)@.published);
+                &&& index < protocol.slot_values().len()
+                &&& self.keeps(&protocol.slot_values()[index as int], &protocol, *old(reader))
+                &&& Some(self.registry()) == protocol.shared_key().registry
+            }),
+            self.visible(view),
+        ensures
+            final(reader).id() == old(reader).id(),
+            final(reader)@ == (ReaderProgress { loan_floor: final(reader)@.loan_floor, ..old(reader)@ }),
+            final(reader)@.loaned(),
+            held.at_core(core, *final(reader)), held.visible(view),
+            held.repeats(&core.compact_bounded_protocol(), *final(reader)),
+            held.item() == self.item(),
+        opens_invariants [shared.namespace()]
+    {
+        let ghost protocol = core.compact_bounded_protocol();
+        let ghost index = protocol.shared_key().index(reader@.published);
+        protocol.registry_matches_key();
+        let tracked held = self.reissue(shared, credit, reader, &protocol.slot_values()[index as int], &protocol, view);
+        held.bind_core(core, *reader, &protocol.slot_values()[index as int]);
+        held
     }
 }
 

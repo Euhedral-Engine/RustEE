@@ -106,7 +106,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
                 let tracked captured = HeldCompactFront::pack(
                     word, readable, claim, selected, *reader, seen, acquire, protocol);
                 captured.bind_read(acquire);
-                captured.bind_core(self, *reader, selected, acquire);
+                captured.bind_core(self, *reader, selected);
                 Some(captured)
             } else {
                 None
