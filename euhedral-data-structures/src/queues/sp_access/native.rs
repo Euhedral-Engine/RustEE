@@ -22,6 +22,15 @@ macro_rules! write_credit_epoch {
     };
 }
 
+// Local and shared tail ownership execute this same strong reservation CAS.
+macro_rules! claim_tail_word {
+    ($word:expr, $current:expr, $next:expr, $view:expr, $point:expr) => {
+        verus_exec_expr! {
+            ($word).0.compare_exchange($current, $next, Ordering::AcqRel, Ordering::Relaxed, Tracked($view), Tracked($point))
+        }
+    };
+}
+
 mod bounded_head;
 mod bounded_refresh;
 mod bounded_tail;
@@ -29,6 +38,7 @@ mod consumer;
 mod entry;
 mod multi_producer;
 mod resize;
+mod shared_claim;
 mod single_producer;
 mod steps;
 

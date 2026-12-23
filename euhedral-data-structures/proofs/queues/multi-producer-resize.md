@@ -242,14 +242,20 @@ The queue-level proof still needs to establish these properties.
   pointer is staged, the tail is frozen. The reopening Release update
   carries the new chunk's initialization and floor to the next generation.
   The ledger keeps only historical identities.
-- **A paused winner.** Given the matching physical FIFO state and
-  credit for its next slot, `claim_slot` checks that the winning
-  interval covers that position and the slot belongs to the selected
-  generation. It takes the vacant cell and its
-  [share of the allocation](../../src/queues/verus/growing_physical/shares.rs).
+- **Competing claims.** Both offer and fill use the
+  [shared tail CAS](../../src/queues/sp_access/native/shared_claim.rs)
+  in the ordinary reservation branch. The source check covers that
+  dispatch. Verus checks the actual strong CAS and the
+  [slot grants](../../src/queues/sp_access/verus/multi_producer/shared.rs)
+  in one atomic step. Contenders share one sampled open tail and
+  epoch within the first pass through a chunk. A win grants every
+  position of the interval in order, each with its generation, slot
+  registry, vacant cell and [allocation share](../../src/queues/verus/growing_physical/shares.rs).
+  A failed attempt leaves the rights unchanged and returns no grant.
+- **A paused winner.**
   The [checked MP schedule](../../tests/unit/queues/core/mp_custody.rs)
-  calls `MpmcQueue::new(2)`, then `producer()` and `consumer()`. Both
-  handles share the original core. The consumer handle establishes that
+  calls `MpmcQueue::new(2)`, then `producer()`, `clone()` and
+  `consumer()`. All three handles share the original core. The consumer handle establishes that
   identity only. The receive step uses slot permissions from startup.
   The public consumer operation remains open. [Construction](../../src/queues/queue/construction.rs)
   passes the original permissions through Arc adoption, including the
@@ -258,7 +264,11 @@ The queue-level proof still needs to establish these properties.
   consumes the initial counters and chunk cursors once. It returns
   the generation ledger, original allocation, cursors and consumer
   head. The caller retains the slot, entry and recycler permissions.
-  A successful tail CAS grants the first position. A stale CAS fails.
+  With no exclusive observation, a winner can still borrow the original
+  slot after the clone tries the stale ticket. The two producers cannot
+  both win it. To force the initial success in the serial case, the
+  caller keeps an optional witness of the exact invariant contents.
+  After the clone fails, that caller takes the invariant apart.
   The tail freezes and the producer pointer changes while the first
   claimant still holds its slot. The winning ticket and the same share
   authorize a raw borrow before and after that change. The winner
@@ -282,8 +292,9 @@ The reopening Release carries that store's message, independent of
 whether the consumer has acquired LINK.
 
 The [reservation loop](../../src/queues/core.rs) still needs to supply
-the resize inputs and confer the slot rights at each winning update,
-including the first grant in the successor. Staging currently transfers
+the sampled window and resize inputs. Carrying the shared state across
+fresh tail samples, renewal, slot reuse and the successor's first grant
+remains open. Staging currently transfers
 the whole successor lease. Concurrent producer access needs the slot
 shares before the consumer follows LINK. The loop must connect each
 successful reservation to the matching publication and reader.

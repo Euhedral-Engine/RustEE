@@ -30,12 +30,6 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     }
 }
 
-impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
-    fn clone(&self) -> Self {
-        self.clone_handle()
-    }
-}
-
 impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
     /// Appends `item`. If the producer sees no free slot, a bounded queue may return
     /// `Err(item)` with the original item unchanged. A consumer may still be publishing
