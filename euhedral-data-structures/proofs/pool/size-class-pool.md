@@ -151,6 +151,15 @@ and runs no callback. The guard's `Drop` is one call to it; the custody
 the call needs is the chain's remaining pairs, the actors and the rights,
 and the plain guard cannot hold them.
 
+A refused push holds no slot. The [slot admission](../../src/pool/size_class_pool/value_slots.rs)
+states that an error returns the pushed value itself. A class out of range
+leaves the pusher's view unchanged and hands back its reserved call, and a
+full pool leaves a receipt of the refusal. Neither grants a checkout, and
+the value write and the class stack push both need one, so a refused push
+publishes nothing. The public push calls the class stack, which is not yet
+proven, so that composition is the plain `?` after the admission and is not
+proven as a whole.
+
 The class stack's functions are not yet proven, and a proven function
 cannot call them. The model therefore states what it needs from them:
 
