@@ -1027,12 +1027,14 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
             ],
             "slot word access",
         )),
-        "euhedral-weak-memory/src/atomic_weak/pointer/peek.rs" => {
-            if !one_word_effect(
-                tokens,
-                "store_for_peek",
-                "self.store(value, Ordering::Release, Tracked(view), Tracked(point))",
-            ) {
+        head_release::COMPACT_SOURCE => {
+            if head_release::attribute(path, tokens).is_none()
+                || !one_word_effect(
+                    tokens,
+                    "store_for_peek",
+                    "self.store(value, Ordering::Release, Tracked(view), Tracked(point))",
+                )
+            {
                 problems.push((
                     1,
                     "compact peek publication must store once with Release".to_owned(),
