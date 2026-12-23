@@ -936,7 +936,7 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedQueue<T, Single, C, S> {
         ensures
             result.is_some() == held.0@.is_some(),
             result.is_none() ==> (held.1@ matches Some(refused)
-                && refused.partition() < self.configured().len()
+                && 0 <= refused.partition() < self.configured().len()
                 && refused.refuses_producer(self.configured()[refused.partition()])),
             result.is_some() ==> {
                 let producer = result.unwrap();
@@ -968,7 +968,7 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedQueue<T, P, Single, S> {
         ensures
             result.is_some() == held.0@.is_some(),
             result.is_none() ==> (held.1@ matches Some(refused)
-                && refused.partition() < self.configured().len()
+                && 0 <= refused.partition() < self.configured().len()
                 && refused.refuses_consumer(self.configured()[refused.partition()])),
             result.is_some() ==> {
                 let consumer = result.unwrap();
