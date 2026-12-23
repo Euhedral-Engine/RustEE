@@ -119,8 +119,10 @@ No raw lane can occupy that position while the actor is enrolled. A
 later birth at the same index is a different occupation.
 
 A [head sample with a release right](../../tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs)
-identifies the completed row and an actor enrolled under its key. A
-sample without the census or the right does not provide that guarantee.
+for a record-bearing member identifies the completed row and proves
+that at least one actor is enrolled under its key. An inline release
+right carries no record and gives no such actor guarantee. The proof
+requires both the census and the matching release right.
 The checked first removal uses its settled key to send the enrolled
 actor to its slot. A Drain batch shares a single settled key. The
 enclosing public loops and coverage of every outstanding predecessor

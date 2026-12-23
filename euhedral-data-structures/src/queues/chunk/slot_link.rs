@@ -12,13 +12,22 @@ pub(super) use tagged_release::TaggedCommit;
 #[cfg(verus_keep_ghost)]
 pub(super) use tagged_release::TaggedRelease;
 
+use super::boxed_storage::link_types::{
+    Exchange, LinkOffer, LinkPublication, Progress, ReleasedSuccessor, StagedLink,
+};
+use super::link_clear::LinkPublisher;
+#[cfg(verus_keep_ghost)]
+use super::link_clear::{expose_compact_link_words, expose_tagged_link_words};
 use super::successor::native;
 #[cfg(verus_keep_ghost)]
-use super::{EMPTY, LINK, LINK_ADDRESS};
-#[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::{
-    LinkHandoff, LinkPublication, ReleasedSuccessor, StagedLink,
+use super::successor::verus::exchange::{
+    Acquired, claim_for, deposit, inspect, vacant as take_vacant, withdraw,
 };
+use super::{CompactPointer, LINK_ADDRESS, PointerSlot, TaggedSlot};
+#[cfg(verus_keep_ghost)]
+use super::{EMPTY, LINK};
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::successor::verus::LinkHandoff;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::live_parts_valid;
 #[cfg(verus_keep_ghost)]
@@ -30,12 +39,13 @@ use crate::queues::verus::bounded_physical::{
 use crate::queues::verus::front_history::{FrontRead, classify_acquire};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
-#[cfg(verus_keep_ghost)]
 use core::ptr;
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::PeekPublication;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, StoreData, load_acquire, load_relaxed, store_relaxed, store_release,
+    LoadData, StoreData, group_view_history, load_acquire, load_relaxed, store_relaxed,
+    store_release,
 };
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::invariant::pointer_publication::PeekWriteTransition;
@@ -49,7 +59,7 @@ use vstd::cell::CellId;
 use vstd::open_atomic_invariant;
 
 verus! {
-broadcast use group_thread_view_axioms;
+broadcast use {group_thread_view_axioms, group_view_history};
 
 #[repr(transparent)]
 pub(super) struct ByteTag { atomic: PAtomicWeakU8 }
@@ -143,12 +153,11 @@ impl ByteTag {
         reason = "LINK custody erases from native code"
     )]
     pub(super) fn publish_link<T>(&self) {
-        proof_decl! { let tracked published; let tracked producer; }
-        {
-            proof_with! { Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant) => (Tracked(published), Tracked(producer)) }
-            native::publish_byte_link::<T>(&self.atomic);
-        }
-        proof_with! { |= (Tracked(published), Tracked(producer)) }
+        #[allow(unused_variables, reason = "the receipts erase from native Rust")]
+        let receipts = verus_exec_expr! { native::publish_byte_link::<T>(
+            &self.atomic, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
+        ) };
+        proof_with! { |= receipts }
         ()
     }
 
@@ -184,12 +193,85 @@ impl ByteTag {
         reason = "checked growing and slot proof callers inspect this observation"
     )]
     pub(super) fn observe_link<T>(&self) -> u8 {
-        proof_decl! { let tracked handoff; let ghost read; }
-        let result = {
-            proof_with! { Tracked(point), Tracked(view), Tracked(published) => (Tracked(handoff), Ghost(read)) }
-            native::observe_byte_link::<T>(&self.atomic)
-        };
-        proof_with! { |= (Tracked(handoff), Ghost(read)) }
+        #[allow(unused_variables, reason = "the receipts erase from native Rust")]
+        let (result, receipts) = verus_exec_expr! { native::observe_byte_link::<T>(
+            &self.atomic, Tracked(point), Tracked(view), Tracked(published),
+        ) };
+        proof_with! { |= receipts }
+        result
+    }
+
+    /// A vacancy observation retains the exchange. The matching LINK transfers its tag and claim.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        clippy::extra_unused_type_parameters,
+        reason = "the growing consumer supplies the erased exchange"
+    )]
+    #[verus_spec(result =>
+        with Tracked(shared): Tracked<&Exchange<C, u8>>, Tracked(reader): Tracked<&mut Progress<C, u8>>,
+            Tracked(view): Tracked<&mut ViewSeen>, Ghost(vacant): Ghost<nat>
+            -> out: (Tracked<Option<Acquired<C, u8>>>, Ghost<LoadData>)
+        requires
+            self.loc() == shared.constant().prior.loc(),
+            old(reader).id() == shared.constant().receiver, old(reader)@.is_none(),
+            sees_latest(shared.constant().prior, old(view)@, vacant),
+            shared.constant().prior.hist().get_value(vacant) == Some(EMPTY),
+            forall |word| #[trigger] (shared.constant().link)(word) ==> word == LINK,
+        ensures
+            final(view)@.contains(old(view)@), final(reader).id() == old(reader).id(),
+            result == EMPTY || result == LINK,
+            out.0@.is_some() == (result == LINK),
+            out.1@.order == Ordering::Acquire,
+            result == EMPTY ==> final(reader)@.is_none() && out.1@.timestamp == vacant,
+            result == EMPTY ==> load_acquire(shared.constant().prior, old(view)@, final(view)@,
+                result, out.1@.timestamp, out.1@.message_view),
+            out.0@ matches Some((point, publication, link, token)) ==> {
+                &&& final(reader)@ == Some((publication, point))
+                &&& point.loc() == self.loc()
+                &&& publication.recorded_by(point) && publication.marker() == LINK
+                &&& link.receipt() == out.1@ && link.acquired_from(&publication, final(view)@)
+                &&& sees_latest(point, final(view)@, out.1@.timestamp)
+                &&& load_acquire(point, old(view)@, final(view)@, result, out.1@.timestamp, out.1@.message_view)
+                &&& token.is_some() == shared.constant().marker.is_some()
+                &&& token matches Some(found) ==> claim_for(found, shared.constant().marker.unwrap(), publication)
+            },
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(super) fn acquire_boundary<C>(&self) -> u8 {
+        proof_decl! { let tracked taken; let ghost read; }
+        let result = verus_exec_expr! {{
+            let observed;
+            open_atomic_invariant!(shared.inner() => state => {
+                let ghost key = shared.constant();
+                let ghost before = view@;
+                let tracked (owners, point, msg, publication) = inspect(key, state, reader);
+                let tracked prior = if publication.is_some() { Some(publication.tracked_borrow()) } else { None };
+                let (value, (Tracked(found), Ghost(load))) = native::observe_byte_link::<C>(
+                    &self.atomic, Tracked(&point), Tracked(view), Tracked(prior),
+                );
+                observed = value;
+                proof {
+                    read = load;
+                    point.get_timestamp_loc(key.prior, before);
+                    if found.is_some() {
+                        let tracked link = found.tracked_unwrap();
+                        let tracked (retired, token) = withdraw(key, owners, reader, point, msg.tracked_unwrap(), &link, view@);
+                        state = retired;
+                        taken = Some((point, publication.tracked_unwrap(), link, token));
+                    } else {
+                        assert(load.timestamp == vacant);
+                        assert(value == EMPTY);
+                        point.get_timestamp_loc(key.prior, view@);
+                        taken = None;
+                        state = (owners, Some((point, msg)));
+                    }
+                }
+            });
+            observed
+        }};
+        proof_with! { |= (Tracked(taken), Ghost(read)) }
         result
     }
 
@@ -418,12 +500,11 @@ impl PointerTag {
         reason = "LINK custody erases from native code"
     )]
     pub(super) fn publish_link<T>(&self, marker: *mut u8) {
-        proof_decl! { let tracked published; let tracked producer; }
-        {
-            proof_with! { Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant) => (Tracked(published), Tracked(producer)) }
-            native::publish_pointer_link::<T>(&self.atomic, marker);
-        }
-        proof_with! { |= (Tracked(published), Tracked(producer)) }
+        #[allow(unused_variables, reason = "the receipts erase from native Rust")]
+        let receipts = verus_exec_expr! { native::publish_pointer_link::<T>(
+            &self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
+        ) };
+        proof_with! { |= receipts }
         ()
     }
 
@@ -553,3 +634,111 @@ impl PointerTag {
 }
 
 } // verus!
+
+#[verus_verify]
+impl<T> LinkPublisher for TaggedSlot<T> {
+    #[allow(
+        clippy::type_complexity,
+        reason = "the ghost receipts erase from the plain build"
+    )]
+    #[inline(always)]
+    unsafe fn publish_linked<C>(
+        &self,
+        _shared: Tracked<&Exchange<C, u8>>,
+        _writer: Tracked<&mut Progress<C, u8>>,
+        _claim: Tracked<LinkOffer>,
+        _view: Tracked<&mut ViewSeen>,
+        _staged: Tracked<StagedLink<C>>,
+        _successor: Tracked<&AtomicPointsTo<*mut C>>,
+        _vacant: Ghost<nat>,
+    ) -> (
+        Ghost<LinkPublication<C, u8>>,
+        Ghost<AtomicPointsTo<u8>>,
+        Tracked<Option<ReleasedSuccessor<C>>>,
+    ) {
+        proof_decl! {
+            let tracked shared = _shared.get();
+            let tracked writer = _writer.get();
+            let tracked claim = _claim.get();
+            let tracked view = _view.get();
+            let tracked staged = _staged.get();
+            let tracked successor = _successor.get();
+            let ghost vacant = _vacant@;
+            let ghost made;
+            let ghost written;
+            let tracked freed;
+            expose_tagged_link_words(self, LINK);
+        }
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.inner() => state => {
+                let tracked (owners, mut point) = take_vacant(shared.constant(), state, writer);
+                let (Tracked(publication), Tracked(producer)) = native::publish_byte_link::<C>(
+                    &self.state.atomic, Tracked(&mut point), Tracked(view),
+                    Tracked(staged), Tracked(successor), Ghost(vacant),
+                );
+                proof {
+                    made = publication;
+                    written = point;
+                    freed = producer;
+                    state = deposit(shared.constant(), owners, writer, point, publication, claim);
+                }
+            });
+            (Ghost(made), Ghost(written), Tracked(freed))
+        }}
+    }
+}
+
+#[verus_verify]
+impl<T: CompactPointer> LinkPublisher for PointerSlot<T> {
+    #[allow(
+        clippy::type_complexity,
+        reason = "the ghost receipts erase from the plain build"
+    )]
+    #[inline(always)]
+    unsafe fn publish_linked<C>(
+        &self,
+        _shared: Tracked<&Exchange<C, *mut u8>>,
+        _writer: Tracked<&mut Progress<C, *mut u8>>,
+        _claim: Tracked<LinkOffer>,
+        _view: Tracked<&mut ViewSeen>,
+        _staged: Tracked<StagedLink<C>>,
+        _successor: Tracked<&AtomicPointsTo<*mut C>>,
+        _vacant: Ghost<nat>,
+    ) -> (
+        Ghost<LinkPublication<C, *mut u8>>,
+        Ghost<AtomicPointsTo<*mut u8>>,
+        Tracked<Option<ReleasedSuccessor<C>>>,
+    ) {
+        proof_decl! {
+            let tracked shared = _shared.get();
+            let tracked writer = _writer.get();
+            let tracked claim = _claim.get();
+            let tracked view = _view.get();
+            let tracked staged = _staged.get();
+            let tracked successor = _successor.get();
+            let ghost vacant = _vacant@;
+            let ghost made;
+            let ghost written;
+            let tracked freed;
+        }
+        // Strict provenance: the marker is the null pointer moved to the LINK address.
+        let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);
+        proof_decl! { expose_compact_link_words(self, marker); }
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.inner() => state => {
+                let tracked (owners, mut point) = take_vacant(shared.constant(), state, writer);
+                let (Tracked(publication), Tracked(producer)) = native::publish_pointer_link::<C>(
+                    &self.ptr.atomic, marker, Tracked(&mut point), Tracked(view),
+                    Tracked(staged), Tracked(successor), Ghost(vacant),
+                );
+                proof {
+                    made = publication;
+                    written = point;
+                    freed = producer;
+                    state = deposit(shared.constant(), owners, writer, point, publication, claim);
+                }
+            });
+            (Ghost(made), Ghost(written), Tracked(freed))
+        }}
+    }
+}

@@ -149,6 +149,58 @@ const FN_HEAD: &[&str] = &[
     "default",
 ];
 
+const LINK_SOURCE: &str = "euhedral-data-structures/src/queues/chunk/successor/native.rs";
+const LINK_ATOMICS: [&str; 3] = [
+    "publish_byte_link",
+    "observe_byte_link",
+    "publish_pointer_link",
+];
+
+/// Only these three single-operation leaves can run with an open LINK invariant.
+fn link_atomic_attribute(tokens: &[Token], method: &str) -> Option<usize> {
+    let body = match method {
+        "observe_byte_link" => String::from(
+            "let ghost before = view@;
+             let (value, Ghost(read)) = tag.load(Ordering::Acquire, Tracked(view), Tracked(point));
+             let tracked handoff = match published {
+                 Some(release) => acquired_link(release, *point, value, before, view@, read),
+                 None => None,
+             };
+             (value, (Tracked(handoff), Ghost(read))) }",
+        ),
+        "publish_byte_link" | "publish_pointer_link" => {
+            let word = if method == "publish_byte_link" {
+                "LINK"
+            } else {
+                "marker"
+            };
+            format!("let ghost prior = *point;
+                let ghost before = view@;
+                let Ghost(release) = tag.store({word}, Ordering::Release, Tracked(view), Tracked(point));
+                proof {{ published_latest(prior, *point, before, view@, {word}, vacant, release); }}
+                let tracked (published, producer) = published_link(staged, prior, *point, {word}, before, view@, release);
+                (Tracked(published), Tracked(producer)) }}")
+        }
+        _ => return None,
+    };
+    let block = super::tokens::tokens("verus! { #[verifier::atomic]");
+    let open = unconditional_item_start(tokens, &block)? + 2;
+    let items = tokens.get(open + 1..close_of(tokens, open))?;
+    let arguments = if method == "publish_pointer_link" {
+        "tag: &PAtomicWeakPtr<u8>, marker: *mut u8,"
+    } else {
+        "tag: &PAtomicWeakU8,"
+    };
+    let header = super::tokens::tokens(&format!(
+        r#"#[verifier::atomic] #[inline(always)]
+            #[allow(clippy::type_complexity, reason = "the receipts erase from the physical access")]
+            pub(in crate::queues) fn {method}<T>({arguments}"#
+    ));
+    let start = open + 1 + unconditional_item_start(items, &header)?;
+    let (_, brace, _) = method_bounds(tokens, method, Some("no_unwind"))?;
+    item_body_matches(tokens, brace, &body).then_some(start + 2)
+}
+
 /// The problems of a proven file, each with its line. `ghost_only`: only Verus compiles the file (it sits in a `verus/`
 /// folder or is mounted under `#[cfg(verus_keep_ghost)]`), so all of it is held to the Verus-only rule. `listed_vstd`:
 /// the file is outside the exempt folder, so it names only the `vstd` paths on `ALLOWED_VSTD`.
@@ -206,7 +258,13 @@ pub(super) fn proven_problems(
                         || allows_collection_prophecy(path, tokens, start)
                 });
             let head_release = attribute == "atomic" && head_release_attribute == Some(at);
+            let link_atomic = attribute == "atomic"
+                && path == LINK_SOURCE
+                && LINK_ATOMICS
+                    .iter()
+                    .any(|method| link_atomic_attribute(tokens, method) == Some(at));
             if !ALLOWED_VERIFIER.contains(&attribute)
+                && !link_atomic
                 && !waiter_loop
                 && !cas_retry
                 && !guarded_retry
@@ -998,13 +1056,22 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
             for (tag, publish, observe) in [
                 (
                     "ByteTag",
-                    "native::publish_byte_link::<T>(&self.atomic)",
-                    "native::observe_byte_link::<T>(&self.atomic)",
+                    r#"#[allow(unused_variables, reason = "the receipts erase from native Rust")]
+                    let receipts = verus_exec_expr! { native::publish_byte_link::<T>(
+                        &self.atomic, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
+                    ) }; ()"#,
+                    r#"#[allow(unused_variables, reason = "the receipts erase from native Rust")]
+                    let (result, receipts) = verus_exec_expr! { native::observe_byte_link::<T>(
+                        &self.atomic, Tracked(point), Tracked(view), Tracked(published),
+                    ) }; result"#,
                 ),
                 (
                     "PointerTag",
-                    "native::publish_pointer_link::<T>(&self.atomic, marker)",
-                    "native::observe_pointer_link::<T>(&self.atomic)",
+                    r#"#[allow(unused_variables, reason = "the receipts erase from native Rust")]
+                    let receipts = verus_exec_expr! { native::publish_pointer_link::<T>(
+                        &self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
+                    ) }; ()"#,
+                    "let result = { native::observe_pointer_link::<T>(&self.atomic) }; result",
                 ),
             ] {
                 let implementation =
@@ -1013,8 +1080,8 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
                 problems.extend(required_effects(
                     implementation,
                     &[("word_for_drop", "verus_exec_expr! { self.atomic.word_for_drop(Tracked(point), Ghost(tip)) }"),
-                      ("publish_link", &format!("{{ {publish}; }} ()")),
-                      ("observe_link", &format!("let result = {{ {observe} }}; result"))],
+                      ("publish_link", publish),
+                      ("observe_link", observe)],
                     "checked slot tag dispatch",
                 ));
             }
@@ -2119,23 +2186,36 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "fresh chunk assembly",
         ));
     }
-    if file == "queues/chunk/link_clear.rs" {
-        for (head, body) in [
+    if file == "queues/chunk/slot_link.rs" {
+        for (head, marker, call) in [
             (
                 "#[verus_verify] impl<T> LinkPublisher for TaggedSlot<T> {",
-                "{ self.state.publish_link::<C>(); }
-                 verus_exec_expr! { (Tracked(made), Tracked(freed)) }",
+                "",
+                "native::publish_byte_link::<C>(&self.state.atomic,",
             ),
             (
                 "#[verus_verify] impl<T: CompactPointer> LinkPublisher for PointerSlot<T> {",
-                "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);
-                 { self.ptr.publish_link::<C>(marker); }
-                 verus_exec_expr! { (Tracked(made), Tracked(freed)) }",
+                "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);",
+                "native::publish_pointer_link::<C>(&self.ptr.atomic, marker,",
             ),
         ] {
+            let body = format!("{marker} verus_exec_expr! {{{{
+                open_atomic_invariant!(shared.inner() => state => {{
+                    let tracked (owners, mut point) = take_vacant(shared.constant(), state, writer);
+                    let (Tracked(publication), Tracked(producer)) = {call} Tracked(&mut point), Tracked(view),
+                        Tracked(staged), Tracked(successor), Ghost(vacant), );
+                    proof {{
+                        made = publication;
+                        written = point;
+                        freed = producer;
+                        state = deposit(shared.constant(), owners, writer, point, publication, claim);
+                    }}
+                }});
+                (Ghost(made), Ghost(written), Tracked(freed))
+            }}}}");
             problems.extend(required_effects(
                 unique_item_body(tokens, head).unwrap_or(&[]),
-                &[("publish_linked", body)],
+                &[("publish_linked", &body)],
                 "chunk LINK publication",
             ));
         }
@@ -2172,9 +2252,9 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                { chunk.successor().stage(next); }
                let slot_word = unsafe { self.core().slot_at(chunk, position) };
                #[allow(unused_variables, reason = "the receipts are read only by the proof")]
-               let (published, _freed) = verus_exec_expr! { unsafe {
+               let (published, written, _freed) = verus_exec_expr! { unsafe {
                    slot_word.publish_linked::<Chunk<T, S>>(
-                       Tracked(&mut slot.tag), Tracked(&mut *view), Tracked(staged_link), Tracked(&*successor), Ghost(vacant),
+                       Tracked(shared), Tracked(writer), Tracked(claim), Tracked(&mut *view), Tracked(staged_link), Tracked(&*successor), Ghost(vacant),
                    )
                } };
                ()"#,
@@ -2651,19 +2731,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     if file == "queues/chunk/successor/native.rs" {
+        for method in LINK_ATOMICS {
+            if link_atomic_attribute(tokens, method).is_none() {
+                problems.push((1, format!("chunk successor {method} must perform exactly its recorded atomic operation")));
+            }
+        }
         for (method, effect) in [
-            (
-                "publish_byte_link",
-                "tag.store(LINK, Ordering::Release, Tracked(view), Tracked(point))",
-            ),
-            (
-                "publish_pointer_link",
-                "tag.store(marker, Ordering::Release, Tracked(view), Tracked(point))",
-            ),
-            (
-                "observe_byte_link",
-                "tag.load(Ordering::Acquire, Tracked(view), Tracked(point))",
-            ),
             (
                 "observe_pointer_link",
                 "tag.load(Ordering::Acquire, Tracked(view), Tracked(point))",
