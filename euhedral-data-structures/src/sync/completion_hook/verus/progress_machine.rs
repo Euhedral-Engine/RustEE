@@ -10,6 +10,7 @@ use super::ProtocolKey;
 use super::progress_journal::{TraceJournal, saved_contents};
 use crate::sync::claim_cell::release_site::ReleaseSites;
 use crate::sync::claim_cell::slot_occupancy::{SlotOccupancy, Visit};
+use euhedral_weak_memory::atomic_weak::full_fence::Event;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -137,6 +138,12 @@ tokenized_state_machine!(CompletionProgress {
         #[sharding(persistent_map)]
         pub finished_runs: Map<nat, Set<nat>>,
 
+        #[sharding(set)]
+        pub unpublished: Set<nat>,
+
+        #[sharding(persistent_map)]
+        pub publications: Map<nat, Event>,
+
         #[sharding(not_tokenized)]
         pub ran_in: Map<nat, nat>,
     }
@@ -165,6 +172,8 @@ tokenized_state_machine!(CompletionProgress {
             init invoked = Set::empty();
             init ran_by = Map::empty();
             init finished_runs = Map::empty();
+            init unpublished = Set::empty();
+            init publications = Map::empty();
             init ran_in = Map::empty();
         }
     }
@@ -198,6 +207,7 @@ tokenized_state_machine!(CompletionProgress {
             remove calls -= { CallState::idle() };
             add calls += { CallState::busy(pre.next) };
             add pending += set { (pre.next, Phase::Publishing) };
+            add unpublished += set { pre.next };
             add hands += [pre.next => Set::empty()];
             add ran_by += [pre.next => Set::empty()];
             update hand_contents = pre.hand_contents.insert(pre.next, Set::empty());
@@ -264,10 +274,22 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     transition! {
-        claim_first(id: nat) {
+        claim_first(id: nat, write: Event) {
             have pending >= set { (id, Phase::Publishing) };
             remove first_gate -= Some(());
+            remove unpublished -= set { id };
+            add publications (union)= [id => write];
             add first_claim (union)= Some(id);
+        }
+    }
+
+    transition! {
+        publish_later(id: nat, write: Event, first: nat) {
+            have pending >= set { (id, Phase::Publishing) };
+            have first_claim >= Some(first);
+            remove unpublished -= set { id };
+            assert first != id;
+            add publications (union)= [id => write];
         }
     }
 
@@ -375,6 +397,14 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     property! {
+        first_receipt_matches_claim(id: nat, first: nat) {
+            have first_fires >= set { id };
+            have first_claim >= Some(first);
+            assert id == first;
+        }
+    }
+
+    property! {
         first_receipts_agree(first: nat, second: nat) {
             have first_fires >= set { first };
             have first_fires >= set { second };
@@ -433,6 +463,14 @@ tokenized_state_machine!(CompletionProgress {
     #[invariant]
     pub fn first_claim_follows_gate(&self) -> bool {
         self.first_gate.is_some() == self.first_claim.is_none()
+    }
+
+    #[invariant]
+    pub fn publication_is_once_per_fire(&self) -> bool {
+        &&& forall|id: nat| #[trigger] self.unpublished.contains(id)
+            ==> id < self.next && !self.publications.dom().contains(id)
+        &&& forall|id: nat| #[trigger] self.publications.dom().contains(id) ==> id < self.next
+        &&& self.first_claim.is_some() ==> self.publications.dom().contains(self.first_claim.unwrap())
     }
 
     #[invariant]
@@ -625,7 +663,10 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     #[inductive(claim_first)]
-    fn claim_first_inductive(pre: Self, post: Self, id: nat) {}
+    fn claim_first_inductive(pre: Self, post: Self, id: nat, write: Event) {}
+
+    #[inductive(publish_later)]
+    fn publish_later_inductive(pre: Self, post: Self, id: nat, write: Event, first: nat) {}
 
     #[inductive(withdraw)]
     fn withdraw_inductive(pre: Self, post: Self, operation: nat, claimed: nat, held: Set<nat>) {
@@ -763,6 +804,8 @@ pub(super) type Submission = CompletionProgress::callbacks;
 pub(super) type RegistrationStart = CompletionProgress::registrations;
 pub(super) type RegistrationDecision = CompletionProgress::decisions;
 pub(super) type FirstFireReceipt = CompletionProgress::first_fires;
+pub(super) type PublishPermit = CompletionProgress::unpublished;
+pub(super) type Publication = CompletionProgress::publications;
 pub(super) type FirstGate = CompletionProgress::first_gate;
 pub(super) type FirstClaim = CompletionProgress::first_claim;
 pub(super) type Placed = CompletionProgress::placed;

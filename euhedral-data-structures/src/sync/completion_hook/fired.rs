@@ -26,7 +26,7 @@ use vstd::prelude::*;
 use super::ProtocolKey;
 #[cfg(verus_keep_ghost)]
 use super::fired_history::fire_history;
-use super::progress::{Call, Pending, Progress};
+use super::progress::{Call, Pending, Progress, Publication, PublishPermit};
 #[cfg(verus_keep_ghost)]
 use super::{CallState, Phase};
 use super::{FireInvariant, FirstClaim, IsThread, ProgressSeed};
@@ -38,7 +38,7 @@ type RecheckResult = (
     Tracked<Option<FirstClaim>>,
 );
 type FireAttempt<'a, T> = (
-    bool, Option<ClaimGuard<'a, T>>, Ghost<Event>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<RecordedSite>,
+    bool, Option<ClaimGuard<'a, T>>, Tracked<Publication>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<RecordedSite>,
     Tracked<FirstClaim>,
 );
 type RetryResult<'a, T> = (
@@ -109,6 +109,20 @@ impl FiredFlag {
         self.inv@.constant().0.get_timestamp(view)
     }
 
+    /// The swap advances the publisher's view past every write it had already seen.
+    pub(super) open spec fn advances_publication(
+        &self, write: Publication, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        &&& self.timestamp(after).is_some()
+        &&& match write.value().kind() {
+            EventKind::Write { timestamp, .. } => {
+                &&& timestamp <= self.timestamp(after).unwrap()
+                &&& self.timestamp(before).is_some() ==> self.timestamp(before).unwrap() < timestamp
+            },
+            _ => false,
+        }
+    }
+
     pub proof fn timestamp_monotone(&self, before: ThreadView, after: ThreadView)
         requires
             after.contains(before),
@@ -164,23 +178,29 @@ impl FiredFlag {
         local: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(ticket): Tracked<&Pending>,
-    ) -> ((already, publication, thread, claim): (bool, Ghost<Event>, Tracked<IsThread>, Tracked<FirstClaim>))
+        Tracked(permit): Tracked<PublishPermit>,
+    ) -> ((already, publication, thread, claim): (bool, Tracked<Publication>, Tracked<IsThread>, Tracked<FirstClaim>))
         requires
             self.wf(),
             self.ledger().owns(*ticket),
             ticket.element().1 == Phase::Publishing,
+            permit.instance_id() == self.ledger().id(),
+            permit.element() == ticket.element().0,
         ensures
             claim@.instance_id() == self.ledger().id(),
-            !already ==> claim@.value() == ticket.element().0,
-            publication@.occurred(),
-            publication@.thread() == thread@@,
-            final(local).last() == Some(publication@),
-            publication@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
-            old(local).last().is_some() && old(local).last().unwrap().thread() == publication@.thread()
+            (claim@.value() == ticket.element().0) == !already,
+            publication@.instance_id() == self.ledger().id(),
+            publication@.key() == ticket.element().0,
+            self.advances_publication(publication@, old(view)@, final(view)@),
+            publication@.value().occurred(),
+            publication@.value().thread() == thread@@,
+            final(local).last() == Some(publication@.value()),
+            publication@.value().execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
+            old(local).last().is_some() && old(local).last().unwrap().thread() == publication@.value().thread()
                 ==> euhedral_weak_memory::atomic_weak::full_fence::sequenced_before(
-                    old(local).last().unwrap(), publication@,
+                    old(local).last().unwrap(), publication@.value(),
                 ),
-            match publication@.kind() {
+            match publication@.value().kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
                     location == self.loc() && seq_cst
                     && self.timestamp(final(view)@).is_some()
@@ -194,12 +214,13 @@ impl FiredFlag {
     {
         broadcast use group_view_history;
         let already;
-        let publication;
+        let tracked publication;
         let thread;
         let tracked claim;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             let ghost before = state.0.hist();
-            let (previous, Ghost(update), written, witness) = self.atomic.swap_sc_event(
+            proof { self.inv@.constant().0.get_timestamp_loc(state.0, view@); }
+            let (previous, Ghost(update), Ghost(written), witness) = self.atomic.swap_sc_event(
                 true, local, Tracked(view), Tracked(&mut state.0),
             );
             proof {
@@ -229,20 +250,21 @@ impl FiredFlag {
                 }
                 if previous {
                     assert(state.1.0.is_none());
-                    claim = *state.1.1.tracked_borrow();
                 } else {
                     assert(state.1.1.is_none());
-                    let tracked gate = state.1.0.tracked_take();
-                    claim = self.tracked_ledger().claim_first(ticket, gate);
-                    state.1.1 = Some(claim);
                     assert(after.contains_timestamp(self.initial() + 1));
                 }
+                let tracked (first, recorded) = self.tracked_ledger().record_publication(
+                    ticket, permit, written, state.1.0, state.1.1,
+                );
+                claim = first;
+                publication = recorded;
+                state.1 = (None, Some(first));
             }
             already = previous;
-            publication = written;
             thread = witness;
         });
-        (already, publication, thread, Tracked(claim))
+        (already, Tracked(publication), thread, Tracked(claim))
     }
 
     #[inline]
@@ -385,6 +407,7 @@ impl FiredFlag {
         slot: &'a ClaimCell<T>,
         local: &mut LocalOrder,
         Tracked(call): Tracked<&mut Call>,
+        Tracked(publisher): Tracked<&mut ViewSeen>,
     ) -> ((already, guard, publication, attempted, failed, final_view, ticket, recorded, claim): FireAttempt<'a, T>)
         requires
             self.wf(),
@@ -394,7 +417,10 @@ impl FiredFlag {
         ensures
             self.ledger().call_is(*final(call), CallState::busy(ticket@.element().0)),
             claim@.instance_id() == self.ledger().id(),
-            !already ==> claim@.value() == ticket@.element().0,
+            (claim@.value() == ticket@.element().0) == !already,
+            publication@.instance_id() == self.ledger().id(),
+            publication@.key() == ticket@.element().0,
+            self.advances_publication(publication@, old(publisher)@, final(publisher)@),
             self.ledger().owns(ticket@),
             ticket@.callbacks().is_empty(),
             ticket@.ran().is_empty(),
@@ -402,10 +428,10 @@ impl FiredFlag {
             recorded@.instance_id() == self.ledger().registry(),
             recorded@.element() == (ticket@.element().0, None),
             ticket@.element().1 == if already { Phase::Publishing } else { Phase::Claiming },
-            publication@.occurred(),
-            publication@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
+            publication@.value().occurred(),
+            publication@.value().execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
             already ==> guard.is_none() && attempted@.is_none() && failed@.is_none(),
-            already ==> match publication@.kind() {
+            already ==> match publication@.value().kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
                     location == self.loc() && seq_cst && self.initial() + 1 < timestamp,
                 _ => false,
@@ -413,11 +439,11 @@ impl FiredFlag {
             !already ==> {
                 &&& attempted@.is_some()
                 &&& attempted@.unwrap().occurred()
-                &&& attempted@.unwrap().execution() == publication@.execution()
-                &&& publication@.kind() == (EventKind::Write {
+                &&& attempted@.unwrap().execution() == publication@.value().execution()
+                &&& publication@.value().kind() == (EventKind::Write {
                     location: self.loc(), timestamp: self.initial() + 1, seq_cst: true,
                 })
-                &&& sequenced_before(publication@, attempted@.unwrap())
+                &&& sequenced_before(publication@.value(), attempted@.unwrap())
                 &&& guard.is_some() ==> {
                     &&& guard.unwrap().active()
                     &&& guard.unwrap().custody_matches()
@@ -438,9 +464,9 @@ impl FiredFlag {
         no_unwind
     {
         broadcast use group_view_history;
-        let (ticket, recorded) = self.progress().begin_fire(Tracked(call));
-        let tracked mut view = ViewSeen::new();
-        let (already, publication, _publisher, claim) = self.publish(local, Tracked(&mut view), Tracked(ticket.borrow()));
+        let (ticket, recorded, permit) = self.progress().begin_fire(Tracked(call));
+        let (already, publication, _publisher, claim) = self.publish(local, Tracked(&mut *publisher), Tracked(ticket.borrow()), permit);
+        let tracked mut view = *publisher;
         if already {
             return (already, None, publication, Ghost(None), Tracked(None), Tracked(view), ticket, recorded, claim);
         }

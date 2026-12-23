@@ -476,6 +476,7 @@ proven = [
     "tests/unit/queues/core/multi_producer_epoch.rs",
     "tests/unit/queues/core/multi_producer_epoch/induction.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
+    "tests/unit/sync/completion_hook/publication.rs",
 ]
 
 [trusted]
@@ -514,7 +515,7 @@ proven = [
 "src/queues/sp_access/verus/specifications.rs" = "7cf57efaf1e96ddf1e38cb352709227ac7dec20ab9c268d8a2af64f550df8b7f"
 "src/queues/vec_prefix/storage.rs" = "5546bac87be312e5c55355701fa9b4fb6a2c23ced8f54614301859a3d39a25c0"
 "src/sync/claim_cell.rs" = "5eac2e5001d6e6b7409ae375b01ef5125fd0fd3232df765151634c16e0fae7bb"
-"src/sync/completion_hook.rs" = "769d3930ae04b651ea2fd34c2e64d76770db281636b437024826e100f9d997e0"
+"src/sync/completion_hook.rs" = "cf561bc1675f01c748372591553dabebe859b1a8020547b48364ad67a5c76eb4"
 "src/sync/lifecycle.rs" = "8f63847f19a958eec7a402e4a3fd537f52afed2e060d93d7099ab1222450c6cd"
 "src/sync/lifecycle/verus/specifications.rs" = "0e58a112bd631fdaacf2c5f24bb158ee3138beca2837b545530df708ad8cbf7d"
 "src/sync/mailbox.rs" = "1bc799e0795177601cb9dbd9b24d1b0a9d35f8436e742fad4761e2a9e4294ceb"
