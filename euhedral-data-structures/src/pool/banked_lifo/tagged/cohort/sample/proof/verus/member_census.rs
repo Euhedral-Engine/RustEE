@@ -3,11 +3,13 @@
 
 use vstd::prelude::*;
 
-use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState, MemberKey, MemberSupport};
+use crate::pool::banked_lifo::trusted::backings::{
+    BackingPred, BackingState, MemberKey, MemberSupport,
+};
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
-use crate::pool::banked_lifo::trusted::root_records::PublicationKey;
 use crate::pool::banked_lifo::trusted::refs_model::ReferenceUnits;
+use crate::pool::banked_lifo::trusted::root_records::PublicationKey;
 use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, RawLane, SlotActorCatalog};
 
 use super::census::CohortCensus;
