@@ -1,6 +1,10 @@
 // verus: proven
 //! Live producer progress and the consumer's affine handback.
 
+use super::parked::{
+    ParkedReceipt, ParkedSlot, parked_mark_id, parked_park, parked_reader, parked_unpark,
+    parked_well_formed,
+};
 use super::publications::{ActivePublications, active_matches, record_claimed, snapshot};
 use super::{
     PhysicalInterval, PhysicalInvariant, PhysicalKey, PhysicalParts, PhysicalReader,
@@ -41,7 +45,7 @@ pub(in crate::queues) ghost struct WriterProgress {
 pub(in crate::queues) type PhysicalWriter = GhostVar<WriterProgress>;
 
 pub(in crate::queues) type LiveParts<R, E, V> = (
-    PhysicalParts<R, E, V>, (GhostVarAuth<WriterProgress>, (Option<PhysicalReader>, ActivePublications<R, V>)),
+    PhysicalParts<R, E, V>, (GhostVarAuth<WriterProgress>, (ParkedSlot, ActivePublications<R, V>)),
 );
 
 pub(in crate::queues) struct LiveInterval;
@@ -88,8 +92,9 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, Liv
         &&& writer.id() == key.writer
         &&& writer_matches(Window::from_parts(parts.0), key.window.capacity, writer@)
         &&& writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end))
-        &&& parked.is_some() == parts.1.1.1.0.0@.parked
-        &&& parked matches Some(reader) ==> {
+        &&& parked_well_formed(parked) && parked_mark_id(parked) == key.parking
+        &&& parked_reader(parked).is_some() == parts.1.1.1.0.0@.parked
+        &&& parked_reader(parked) matches Some(reader) ==> {
             &&& reader.id() == key.reader
             &&& reader@ == parts.1.1.1.0.0@
             &&& !reader@.claimed()
@@ -109,8 +114,9 @@ pub(in crate::queues) proof fn live_parts_valid<R: Objective, E: Objective, V>(
         live.1.0.id() == key.writer,
         writer_matches(Window::from_parts(live.0.0), key.window.capacity, live.1.0@),
         live.1.0@.reserved ==> !live.0.1.1.1.1.contains_key(key.index(live.1.0@.end)),
-        live.1.1.0.is_some() == live.0.1.1.1.0.0@.parked,
-        live.1.1.0 matches Some(reader) ==> {
+        parked_well_formed(live.1.1.0) && parked_mark_id(live.1.1.0) == key.parking,
+        parked_reader(live.1.1.0).is_some() == live.0.1.1.1.0.0@.parked,
+        parked_reader(live.1.1.0) matches Some(reader) ==> {
             &&& reader.id() == key.reader
             &&& reader@ == live.0.1.1.1.0.0@
             &&& !reader@.claimed()
@@ -119,7 +125,7 @@ pub(in crate::queues) proof fn live_parts_valid<R: Objective, E: Objective, V>(
 
 pub(in crate::queues) proof fn assemble<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, tracked parts: PhysicalParts<R, E, V>,
-    tracked writer: GhostVarAuth<WriterProgress>, tracked parked: Option<PhysicalReader>,
+    tracked writer: GhostVarAuth<WriterProgress>, tracked parked: ParkedSlot,
     tracked journal: ActivePublications<R, V>,
 ) -> (tracked live: LiveParts<R, E, V>)
     requires
@@ -129,8 +135,9 @@ pub(in crate::queues) proof fn assemble<R: Objective, E: Objective, V>(
         reader_matches_head(Window::from_parts(parts.0), parts.1.1.1.0.0@),
         writer_matches(Window::from_parts(parts.0), key.window.capacity, writer@),
         writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end)),
-        parked.is_some() == parts.1.1.1.0.0@.parked,
-        parked matches Some(reader) ==> reader.id() == key.reader
+        parked_well_formed(parked) && parked_mark_id(parked) == key.parking,
+        parked_reader(parked).is_some() == parts.1.1.1.0.0@.parked,
+        parked_reader(parked) matches Some(reader) ==> reader.id() == key.reader
             && reader@ == parts.1.1.1.0.0@ && !reader@.claimed(),
     ensures LiveInterval::inv(key, live), live == (parts, (writer, (parked, journal))),
 {
@@ -314,18 +321,22 @@ pub(in crate::queues) proof fn retain_front_view<R: Objective, E: Objective, V>(
 
 
 /// Parks the original unclaimed consumer fragment in an opened protocol.
+///
+/// The receipt records the parked reader and the progress it was parked with, and agrees
+/// with the protocol's parking custody until `unpark_reader` consumes it.
 pub(in crate::queues) proof fn park_reader<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, tracked live: LiveParts<R, E, V>, tracked mut reader: PhysicalReader,
-) -> (tracked next: LiveParts<R, E, V>)
+) -> (tracked out: (LiveParts<R, E, V>, ParkedReceipt))
     requires LiveInterval::inv(key, live), reader.id() == key.reader, !reader@.claimed(), !reader@.parked,
     ensures
-        LiveInterval::inv(key, next),
-        next.1.1.0 matches Some(parked) && parked.id() == reader.id()
+        LiveInterval::inv(key, out.0),
+        parked_reader(out.0.1.1.0) matches Some(parked) && parked.id() == reader.id()
             && parked@ == (super::ReaderProgress { parked: true, ..reader@ }),
+        out.1.records(key.parking, key.reader, super::ReaderProgress { parked: true, ..reader@ }),
 {
     live_parts_valid(key, live);
     physical_parts_valid(key, live.0);
-    let tracked (parts, (writer, (_, journal))) = live;
+    let tracked (parts, (writer, (slot, journal))) = live;
     let tracked (words, (cells, (Ghost(publication), ((mut authority, Ghost(loan)), vacant)))) = parts;
     authority.agree(&reader);
     let ghost prior = reader@;
@@ -333,7 +344,35 @@ pub(in crate::queues) proof fn park_reader<R: Objective, E: Objective, V>(
     let tracked window = Window::unpack(words, key.window);
     assert(super::physical_valid(key, window, all_cells(cells, loan), publication, authority@, vacant));
     let tracked parts = pack_physical(key, window, cells, publication, authority, vacant, loan);
-    assemble(key, parts, writer, Some(reader), journal)
+    let tracked (slot, receipt) = parked_park(slot, reader);
+    (assemble(key, parts, writer, slot, journal), receipt)
+}
+
+/// Takes the parked consumer fragment out again for the holder of its parking receipt.
+pub(in crate::queues) proof fn unpark_reader<R: Objective, E: Objective, V>(
+    key: PhysicalKey<R, E, V>, tracked live: LiveParts<R, E, V>, tracked receipt: ParkedReceipt,
+) -> (tracked out: (LiveParts<R, E, V>, PhysicalReader))
+    requires
+        LiveInterval::inv(key, live), receipt.id() == key.parking,
+        receipt.mark() matches Some(mark) && mark.reader == key.reader,
+    ensures
+        parked_reader(out.0.1.1.0).is_none(),
+        LiveInterval::inv(key, out.0),
+        out.1.id() == key.reader,
+        out.1@ == (super::ReaderProgress { parked: false, ..receipt.mark().unwrap().progress }),
+{
+    live_parts_valid(key, live);
+    physical_parts_valid(key, live.0);
+    let tracked (parts, (writer, (slot, journal))) = live;
+    let tracked (words, (cells, (Ghost(publication), ((mut authority, Ghost(loan)), vacant)))) = parts;
+    let tracked (slot, mut reader) = parked_unpark(slot, receipt);
+    authority.agree(&reader);
+    let ghost prior = reader@;
+    authority.update(&mut reader, super::ReaderProgress { parked: false, ..prior });
+    let tracked window = Window::unpack(words, key.window);
+    assert(super::physical_valid(key, window, all_cells(cells, loan), publication, authority@, vacant));
+    let tracked parts = pack_physical(key, window, cells, publication, authority, vacant, loan);
+    (assemble(key, parts, writer, slot, journal), reader)
 }
 
 } // verus!

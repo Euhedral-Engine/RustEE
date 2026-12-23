@@ -43,6 +43,8 @@ broadcast use group_view_history;
         final(seen)@.contains(old(seen)@),
         final(tag).loc() == old(tag).loc(), traversal.1@.order == Ordering::Relaxed,
         final(tag).hist().get_value(traversal.1@.timestamp) == Some(EMPTY),
+        final(tag).hist().is_max_timestamp(traversal.1@.timestamp),
+        final(tag).get_timestamp(final(seen)@) matches Some(latest) && traversal.1@.timestamp <= latest,
         final(next).loc() == old(next).loc(), traversal.2@.order == Ordering::Relaxed,
         final(next).hist().is_max_timestamp(traversal.2@.timestamp),
         final(next).hist().get_value(traversal.2@.timestamp) == Some(std::ptr::null_mut::<Chunk<u64>>()),
@@ -106,6 +108,7 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
     proof! {
         owner.expose_allocation_identity();
         assert(tag.hist().get_value(cleared.timestamp) == Some(EMPTY));
+        tag.get_timestamp_monotonic(seen@, after_clear);
         ThreadView::contains_trans(seen@, after_clear, followed_view);
         ThreadView::contains_trans(seen@, followed_view, owner.initialized_at());
     }

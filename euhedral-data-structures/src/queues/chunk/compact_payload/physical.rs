@@ -202,6 +202,11 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         self.slots.constant().writer
     }
 
+    /// The identity of the parking custody every parking receipt of this protocol agrees with.
+    pub(in crate::queues) closed spec fn reader_parking_id(&self) -> vstd::resource::Loc {
+        self.slots.constant().parking
+    }
+
     pub(in crate::queues) closed spec fn namespace(&self) -> int {
         self.slots.namespace()
     }
@@ -280,6 +285,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             shared.constant().reader == self.reader_id(),
             shared.constant().registry == Some(self.registry_id()),
             shared.constant().writer == self.writer_id(),
+            shared.constant().parking == self.reader_parking_id(),
             shared.constant().initial == self.initial_view(),
             shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
                 records(self.slot_values(), i, right, point, message)),

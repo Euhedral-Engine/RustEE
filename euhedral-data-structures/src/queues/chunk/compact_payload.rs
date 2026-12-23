@@ -29,7 +29,7 @@ use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_relaxed, store_insert_history,
-    store_relaxed,
+    store_relaxed, store_release,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -110,6 +110,7 @@ impl<T: CompactPointer> CompactPublication<T> {
     }
 
     pub(super) closed spec fn item(&self) -> T { self.lease.value().value() }
+    pub(super) closed spec fn staged_view(&self) -> ThreadView { self.lease.thread_view() }
     pub(super) closed spec fn raw(&self) -> *mut u8 { self.write.value() }
     pub(super) closed spec fn receipt(&self) -> StoreData { self.write.receipt() }
     pub(super) open spec fn stamp(&self) -> nat { self.receipt().timestamp }
@@ -223,6 +224,9 @@ impl<T: CompactPointer> PointerSlot<T> {
             old(point).hist().value(empty).addr() == 0,
         ensures self.ptr.loc() == final(point).loc(),
             published@.matches(self, *final(point)), published@.item() == value,
+            published@.staged_view().contains(old(view)@),
+            store_release(*old(point), *final(point),
+                published@.staged_view(), final(view)@, published@.raw(), published@.stamp(), published@.required_view()),
             published@.receipt().order == Ordering::Release,
             published@.receipt().timestamp == published@.stamp(),
             published@.receipt().message_view == published@.required_view(),

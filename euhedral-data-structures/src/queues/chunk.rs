@@ -15,6 +15,7 @@ mod boxed_storage;
 pub(super) mod compact_allocation;
 pub(super) mod compact_payload;
 pub(super) mod empty_slots;
+pub(super) mod front_selection;
 mod link_clear;
 pub(super) mod raw_owner;
 mod retirement;
@@ -32,6 +33,11 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use super::sp_access::ChunkEntry;
 
+#[allow(
+    unused_imports,
+    reason = "the proof builds reach the vacancy specs through this path"
+)]
+pub(in crate::queues) use assembly::vacancy;
 pub(crate) use assembly::{Chunk, ChunkPool};
 pub(super) use boxed_storage::ReceiverFront;
 pub use compact_payload::PointerSlot;
@@ -41,8 +47,8 @@ use slot_link::{ByteTag, PointerTag};
 use successor::ChunkNext;
 pub use tagged_payload::TaggedSlot;
 
+use super::queue_utils::LINK_ADDRESS;
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
-use super::queue_utils::{LINK_ADDRESS, compact_slot_state};
 
 pub(super) mod bounded_consume;
 pub(super) mod bounded_offer;
@@ -120,6 +126,8 @@ pub trait SlotStorage<T>: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn new_empty() -> Self;
 
+    /// Observes the slot through the same single Acquire a consumer uses. Only the slot protocol
+    /// tests call it; consumers select through `Core::sc_slot`.
     #[doc(hidden)]
     fn state(&self) -> u8;
 
@@ -172,7 +180,7 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
 
     #[inline]
     fn state(&self) -> u8 {
-        self.state.observe_link::<Chunk<T, Self>>()
+        front_selection::observe(self)
     }
 
     #[inline]
@@ -214,7 +222,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     fn state(&self) -> u8 {
-        compact_slot_state(self.ptr.observe_link::<Chunk<T, Self>>().addr())
+        front_selection::observe(self)
     }
 
     #[inline]
@@ -264,12 +272,6 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     #[inline]
     pub(crate) fn max(&self) -> usize {
         self.max
-    }
-
-    /// A retired chunk, if one is waiting. The allocating side only.
-    #[inline]
-    pub(crate) fn pop(&self) -> Option<Box<Chunk<T, S>>> {
-        self.ring.pop(self.max, self.ring_mask)
     }
 
     /// Idle chunks at rest, or a bounded estimate during concurrent reuse.

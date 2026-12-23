@@ -14,12 +14,31 @@ pub(in crate::queues) use super::compact_payload::physical::CompactBoundedState;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type CompactBoundedState<T> = core::marker::PhantomData<fn() -> T>;
 
+#[cfg(verus_keep_ghost)]
+pub(super) use super::assembly::vacancy::packet::VacantChunk;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type VacantChunk<T, S> = core::marker::PhantomData<fn() -> (T, S)>;
+
 // Native handle auto-traits depend on its Arc and role. The loan type exists only in Verus.
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) type ReceiverFront<S> =
     <<S as super::sealed::Sealed>::BoundedProtocol as super::sealed::FrontStorage<S>>::Loan;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type ReceiverFront<S> = core::marker::PhantomData<fn() -> S>;
+
+// The native slot observer uses erased witnesses for its selected physical row.
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use super::front_selection::proof::{
+    PriorFront, RetainedPoint, SelectionInvariant, SlotObservation,
+};
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SelectionInvariant<S> = core::marker::PhantomData<fn() -> S>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SlotObservation<S> = core::marker::PhantomData<fn() -> S>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type RetainedPoint<'a, S> = core::marker::PhantomData<fn() -> &'a S>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type PriorFront<S> = core::marker::PhantomData<fn() -> S>;
 
 // The compact receiver's front loan exists only in the proof.
 #[cfg(verus_keep_ghost)]

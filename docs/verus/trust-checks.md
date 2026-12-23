@@ -76,6 +76,15 @@ matches the file, direct implementation, and method name. The VIR check
 still covers the entire method body, including every attempt's bounds,
 effects, and return contract.
 
+Slot selection proves bounded queues only. Its LINK follower,
+`follow_selected_link` in `slot_selection.rs`, states `requires false`, so a
+proven caller can reach it only from code Verus shows dead, and the growing
+queue's successor step is not proven there. The source check refuses
+`requires false` in every proven file except that one function. The check
+is textual: it refuses a clause that is `false` or a parenthesized `false`,
+and it cannot catch every contradiction. It guards against honest mistakes. The
+live-vacancy work removes the exception when it proves the growing step.
+
 The queue's inline `QueueWord::release_head_word` performs one Release store.
 The source check permits `#[verifier::atomic]` on that exact leaf and
 requires both head publication paths to call it. Verus checks the body and

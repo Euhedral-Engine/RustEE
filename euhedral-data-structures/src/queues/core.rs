@@ -7,7 +7,7 @@
 //! Every method is `unsafe` because it relies on a role contract that the handles in `queue.rs`
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
 
-use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
+use super::chunk::{Chunk, ChunkPool, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
 use super::queue::Sink;
@@ -475,22 +475,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
         }
         total
-    }
-
-    /// The slot at `head` if it holds a published element, retiring finished chunks on the way.
-    #[inline]
-    unsafe fn sc_slot(&self, head: i64) -> Option<&S> {
-        loop {
-            let chunk_ptr = unsafe { self.consumer.read_chunk() };
-            let chunk = unsafe { &*chunk_ptr };
-            let slot = unsafe { self.slot_at(chunk, head) };
-            match slot.state() {
-                FULL => return Some(slot),
-                LINK => unsafe { self.sc_advance_chunk(chunk_ptr, head) },
-                // EMPTY: nothing has been published here yet.
-                _ => return None,
-            }
-        }
     }
 }
 

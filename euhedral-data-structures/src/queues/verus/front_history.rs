@@ -157,6 +157,36 @@ pub(in crate::queues) proof fn classify_acquire<V>(
     }
 }
 
+/// A repeated Acquire at a retained front sees the original publication.
+pub(in crate::queues) proof fn record_front_reacquire<V>(
+    prior: FrontRead<V>, vacancy: V, before: ThreadView, after: ThreadView, word: V, read: LoadData,
+) -> (next: FrontRead<V>)
+    requires
+        prior.at(prior.point.loc(), prior.ticket, prior.index, vacancy, prior.before, prior.after),
+        prior.publication.is_some(),
+        before.contains(prior.after),
+        read.order == Ordering::Acquire,
+        load_acquire(prior.point, before, after, word, read.timestamp, read.message_view),
+    ensures
+        next.at(prior.point.loc(), prior.ticket, prior.index, vacancy, before, after),
+        next.point == prior.point,
+        next.empty == prior.empty,
+        next.publication == prior.publication,
+        next.word == word,
+        word == prior.word,
+        next.read == read,
+        read.timestamp == prior.read.timestamp,
+        read.message_view == prior.read.message_view,
+{
+    let full = prior.publication.unwrap();
+    prior.point.get_timestamp_monotonic(before, prior.after);
+    assert(prior.point.get_timestamp(prior.after).unwrap() >= full.stamp);
+    assert(full.stamp <= read.timestamp);
+    assert(prior.point.hist().contains_timestamp(read.timestamp));
+    assert(read.timestamp <= full.stamp);
+    FrontRead { before, after, word, read, ..prior }
+}
+
 pub(in crate::queues) proof fn record_publication<V>(
     prior: AtomicPointsTo<V>, after: AtomicPointsTo<V>, empty: nat, vacancy: V, full: FrontMessage<V>,
 )

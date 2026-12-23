@@ -210,6 +210,8 @@ proven = [
     "src/queues/chunk/assembly/indexing.rs",
     "src/queues/chunk/assembly/recycling.rs",
     "src/queues/chunk/assembly/retirement.rs",
+    "src/queues/chunk/assembly/vacancy.rs",
+    "src/queues/chunk/assembly/vacancy/packet.rs",
     "src/queues/chunk/bounded_consume.rs",
     "src/queues/chunk/bounded_consume/receipt.rs",
     "src/queues/chunk/bounded_consume/receipt/compact.rs",
@@ -229,6 +231,8 @@ proven = [
     "src/queues/chunk/compact_payload/parking_receipt.rs",
     "src/queues/chunk/compact_payload/physical.rs",
     "src/queues/chunk/empty_slots.rs",
+    "src/queues/chunk/front_selection.rs",
+    "src/queues/chunk/front_selection/proof.rs",
     "src/queues/chunk/link_clear.rs",
     "src/queues/chunk/raw_owner.rs",
     "src/queues/chunk/retirement.rs",
@@ -267,6 +271,7 @@ proven = [
     "src/queues/core/assembly/producer_credit.rs",
     "src/queues/core/assembly/producer_slot.rs",
     "src/queues/core/assembly/recycler.rs",
+    "src/queues/core/assembly/slot_selection.rs",
     "src/queues/core/indexing.rs",
     "src/queues/core/initial_chunk.rs",
     "src/queues/core/storage.rs",
@@ -323,6 +328,7 @@ proven = [
     "src/queues/verus/bounded_physical/front_loan/shared.rs",
     "src/queues/verus/bounded_physical/initialization.rs",
     "src/queues/verus/bounded_physical/live.rs",
+    "src/queues/verus/bounded_physical/parked.rs",
     "src/queues/verus/bounded_physical/publications.rs",
     "src/queues/verus/bounded_physical/rear.rs",
     "src/queues/verus/bounded_physical/terminal.rs",
@@ -337,6 +343,13 @@ proven = [
     "src/queues/verus/chunk_window.rs",
     "src/queues/verus/front_history.rs",
     "src/queues/verus/front_history/poll.rs",
+    "src/queues/verus/growing_physical.rs",
+    "src/queues/verus/growing_physical/consumer.rs",
+    "src/queues/verus/growing_physical/life.rs",
+    "src/queues/verus/growing_physical/parts.rs",
+    "src/queues/verus/growing_physical/producer.rs",
+    "src/queues/verus/growing_physical/ring.rs",
+    "src/queues/verus/growing_physical/tickets.rs",
     "src/queues/verus/mod.rs",
     "src/queues/verus/ownership.rs",
     "src/queues/verus/producer_writer.rs",
@@ -392,6 +405,8 @@ proven = [
     "tests/unit/queues/chunk/growing_boundary/follow.rs",
     "tests/unit/queues/chunk/growing_boundary/producer_progress.rs",
     "tests/unit/queues/chunk/growing_boundary/recycler_view.rs",
+    "tests/unit/queues/chunk/growing_boundary/refusal.rs",
+    "tests/unit/queues/chunk/growing_boundary/slot_custody.rs",
     "tests/unit/queues/chunk/multi_producer_head.rs",
     "tests/unit/queues/chunk/multi_producer_head/pre_crossing.rs",
     "tests/unit/queues/chunk/multi_producer_head/publication.rs",
@@ -439,8 +454,8 @@ proven = [
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
-"src/queues/chunk/boxed_storage.rs" = "be96a21b565e04de46cfe5bbdd0b11cfc31f5385b9405af43f97c237b1cd0e62"
-"src/queues/chunk/compact_payload/native.rs" = "1990d4c9373ac952fd6fd0268c1809976bcb4b33baa059b433b63cfa1976c321"
+"src/queues/chunk/boxed_storage.rs" = "e77aaf33fb69799001e7eda8a6060be9988b90eea079cb0c06f523e6cab062f8"
+"src/queues/chunk/compact_payload/native.rs" = "2e1ebdf120da7d0867707f5e5369d4a42a3281b6f8852a0646467da3a9000eed"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "988614314e4033c8d1a98546cb7d9706e04f9546c991b7143ae6aeab067b8f29"
 "src/queues/mod.rs" = "3cb80e15b6205be28c0780bd4f2146d16e741096ac573c549c358d8c30c95e7f"
