@@ -68,9 +68,11 @@ remaining callback elsewhere.
 
 ## What a caller can derive
 
-The promise: a callback that a registration accepts runs exactly once, after
-the first fire began, on whichever call finds it, and a refused callback comes
-back unrun. `accepted_ran_once_refused_never` in `verus/wake.rs` states it for
+The promise: a callback that a registration accepts runs exactly once, on
+whichever call finds it, and a refused callback comes back unrun. That it runs
+after the first fire began does not come from the lemma: `Progress::deliver` requires the first
+fire's claim, which is where that order is established.
+`accepted_ran_once_refused_never` in `verus/wake.rs` states the rest for
 a client of the verified generic protocol. The client passes the hook, the
 value it offered with the decision and the `Offer` that `Hook::register`
 returned for it, the receipt the first `Hook::fire` returned, and what any one
@@ -99,7 +101,9 @@ What the pieces say:
   must return the right done with the operation that their `Runs` name, and an
   operation can finish only when it holds no callback. So a body that takes a
   callback and abandons the operation does not verify. A body could still open
-  a second right on purpose and abandon an operation begun with that one.
+  a second right on purpose and abandon an operation begun with that one. That
+  operation stays active, so the premise that no operation is active never holds
+  again on that hook, and the lemma then concludes nothing false.
 - An id names one value. Beginning a registration hands out a fresh id and
   binds it, in the same transition, to the value offered. No other transition
   binds an id, and a binding never changes. The persistent `Offer` token states
