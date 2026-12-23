@@ -11,6 +11,8 @@ use crate::queues::chunk::{ReceiverFront, TaggedSlot};
 use crate::queues::consumer_reader::ReaderLease;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::tagged_payload::physical::TaggedOffer;
 
 #[cfg(verus_keep_ghost)]
 use super::{
@@ -65,6 +67,19 @@ pub(in crate::queues::chunk) proof fn retain_tagged_enqueue<T>(
         }),
 {
     TaggedEnqueueEvidence { witness }
+}
+
+/// The accepted offer a producer's evidence stands for: the item it pushed is the one the queue's
+/// destructor drops at the evidence's ticket while the queue still holds it.
+pub(in crate::queues::chunk) proof fn tagged_offer<T>(
+    tracked evidence: TaggedEnqueueEvidence<T>,
+) -> (tracked offer: TaggedOffer<T>)
+    ensures
+        offer.registry() == TaggedSlot::<T>::enqueued(evidence).registry,
+        offer.ticket() == TaggedSlot::<T>::enqueued(evidence).ticket,
+        offer.item() == TaggedSlot::<T>::enqueued(evidence).item,
+{
+    TaggedOffer::new(evidence.witness)
 }
 
 impl<T> BoundedRead<T> for TaggedSlot<T> {
