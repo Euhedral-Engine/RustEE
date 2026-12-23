@@ -58,6 +58,10 @@ mod actual_role_ordered_view;
 mod bounded_activation;
 
 #[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/core/mp_custody.rs"]
+mod mp_custody;
+
+#[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/raw_chunk_retirement.rs"]
 mod raw_chunk_retirement;
 

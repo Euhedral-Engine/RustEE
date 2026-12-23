@@ -123,7 +123,7 @@ impl<C> ProducerState<C> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn epoch_word_ref(&self) -> &QueueWord {
+    pub(in crate::queues) fn epoch_word_ref(&self) -> &QueueWord {
         &self.epoch
     }
 
@@ -164,7 +164,7 @@ impl<C> ProducerState<C> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn read_chunk(&self) -> *mut C {
+    pub(in crate::queues) fn read_chunk(&self) -> *mut C {
         let (pointer, _read) = verus_exec_expr! { self.tail_chunk.load(Ordering::Relaxed, Tracked(view), Tracked(points)) };
         proof_with! { |= _read }
         pointer
@@ -185,7 +185,7 @@ impl<C> ProducerState<C> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn write_chunk(&self, pointer: *mut C) {
+    pub(in crate::queues) fn write_chunk(&self, pointer: *mut C) {
         let _write = verus_exec_expr! { self.tail_chunk.store(pointer, Ordering::Relaxed, Tracked(view), Tracked(points)) };
         proof_with! { |= _write }
         ()

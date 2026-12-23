@@ -101,6 +101,7 @@ impl QueueWord {
                     &&& old(tail).hist().is_max_timestamp(sample.tail_stamp)
                     &&& final(tail).hist().is_max_timestamp(sample.tail_stamp + 1)
                     &&& epoch_history.positions()[sample.epoch_stamp] == sample.logical_tail
+                    &&& old(progress).tip() == sample.tail_stamp
                     &&& final(progress).tip() == sample.tail_stamp + 1
                     &&& final(progress).positions()
                         == old(progress).positions().insert(final(progress).tip(), sample.logical_tail + RESIZING)
