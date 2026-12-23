@@ -10,6 +10,8 @@ mod bounded_loan;
 mod bounded_protocol;
 mod bounded_refresh;
 mod bounded_retirement;
+mod chunk_allocation;
+pub(in crate::queues) mod chunk_link;
 mod growing_handoff;
 pub(super) mod growth;
 mod producer_credit;
@@ -351,7 +353,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 impl<T, S: SlotStorage<T>> Core<T, S> {
     /// An unbounded queue with the configured chunk and recycler sizes.
     #[verus_spec(core =>
-        with -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<Unpublished>, Tracked<InitialQueueWords>, Tracked<InitialChunk<T, S>>, Tracked<(EntryRight, PointsTo<bool>)>, Tracked<RecyclerStart<T, S>>, Tracked<Checkout>)
+        with Ghost(mp): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<Unpublished>, Tracked<InitialQueueWords>, Tracked<InitialChunk<T, S>>, Tracked<(EntryRight, PointsTo<bool>)>, Tracked<RecyclerStart<T, S>>, Tracked<Checkout>)
         requires capacity_fits(max_pooled_chunks),
         ensures
             core.bounded_capacity().is_none(),
@@ -369,7 +371,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.growing_first_chunk_matches(roles.4@.0@, roles.7@),
             initial_entry_matches(core, roles.6@, roles.8@),
             roles.7@.entry_location() == roles.8@.0.word().loc(),
-            core.starts_recycler(max_pooled_chunks, roles.9@),
+            core.starts_recycler(mp, max_pooled_chunks, roles.9@),
             core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
     )]
     pub(in crate::queues) fn new(
@@ -394,7 +396,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         let config = Config::new(chunk_size);
         let core = {
-            proof_with! { Ghost(false), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(words), Tracked(_allocation_seen), Tracked(pending), Tracked(owner), Tracked(initial_entry), Tracked(recycler), Tracked(access)) }
+            proof_with! { Ghost(false), Ghost(false), Ghost(mp) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(words), Tracked(_allocation_seen), Tracked(pending), Tracked(owner), Tracked(initial_entry), Tracked(recycler), Tracked(access)) }
             Self::build(config, max_pooled_chunks, (producer_held, consumer_held))
         };
         proof_decl! {
@@ -498,7 +500,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         let config = Config::bounded(capacity);
         let core = {
-            proof_with! { Ghost(defer_free), Ghost(writer_role) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(words), Tracked(allocation_seen), Tracked(pending), Tracked(_growing_owner), Tracked(_initial_entry), _, Tracked(access)) }
+            proof_with! { Ghost(defer_free), Ghost(writer_role), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(words), Tracked(allocation_seen), Tracked(pending), Tracked(_growing_owner), Tracked(_initial_entry), _, Tracked(access)) }
             Self::build(config, 0, (producer_held, consumer_held))
         };
         proof_decl! {
@@ -509,7 +511,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 
     #[verus_spec(core =>
-        with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool> -> initial: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<InitialQueueWords>, Tracked<ViewSeen>, Tracked<Unpublished>, Tracked<Option<InitialChunk<T, S>>>, Tracked<(EntryRight, PointsTo<bool>)>, Tracked<RecyclerStart<T, S>>, Tracked<Checkout>)
+        with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool>, Ghost(mp): Ghost<bool> -> initial: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<InitialQueueWords>, Tracked<ViewSeen>, Tracked<Unpublished>, Tracked<Option<InitialChunk<T, S>>>, Tracked<(EntryRight, PointsTo<bool>)>, Tracked<RecyclerStart<T, S>>, Tracked<Checkout>)
         requires config.valid_credit_window(), capacity_fits(max_pooled_chunks), defer_free ==> !held.1 && (writer_role ==> !held.0),
         ensures
             initialized_for(&core.role_fields().producer_flag(), (initial.0, initial.1), held.0),
@@ -535,7 +537,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& owner.entry_location() == initial.9@.0.word().loc()
             },
             initial_entry_matches(core, initial.5@, initial.9@),
-            core.starts_recycler(max_pooled_chunks, initial.10@),
+            core.starts_recycler(mp, max_pooled_chunks, initial.10@),
             core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
             config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == initial.6@@,
             config.bounded_mode() ==> core.retains_first_chunk(initial.4@.0@.pointer(), initial.4@.0@.slot_values()),
@@ -573,7 +575,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         };
         // The recycler keys on the head counter, so it is built once the tickets exist.
         let pool = {
-            proof_with! { Ghost(live_accepts::<T, S>(config.ring_layout().slots(), tickets.1.loc())), Ghost(live_required_view::<T, S>()), Ghost(1) => Tracked(recycler) }
+            proof_with! { Ghost(live_accepts::<T, S>(mp, config.ring_layout().slots(), tickets.1.loc())), Ghost(live_required_view::<T, S>()), Ghost(1) => Tracked(recycler) }
             ChunkPool::new(max_pooled_chunks)
         };
         // Bind the role flags to the head while the first chunk is still boxed.

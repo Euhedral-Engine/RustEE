@@ -271,6 +271,8 @@ proven = [
     "src/queues/core/assembly/bounded_protocol.rs",
     "src/queues/core/assembly/bounded_refresh.rs",
     "src/queues/core/assembly/bounded_retirement.rs",
+    "src/queues/core/assembly/chunk_allocation.rs",
+    "src/queues/core/assembly/chunk_link.rs",
     "src/queues/core/assembly/growing_handoff.rs",
     "src/queues/core/assembly/growing_handoff/receipts.rs",
     "src/queues/core/assembly/growth.rs",
@@ -347,6 +349,7 @@ proven = [
     "src/queues/verus/chunk_history.rs",
     "src/queues/verus/chunk_reuse.rs",
     "src/queues/verus/chunk_window.rs",
+    "src/queues/verus/entry_markers.rs",
     "src/queues/verus/front_history.rs",
     "src/queues/verus/front_history/poll.rs",
     "src/queues/verus/growing_physical.rs",
@@ -409,6 +412,7 @@ proven = [
     "tests/unit/queues/chunk/growing_boundary/commit.rs",
     "tests/unit/queues/chunk/growing_boundary/compact_link.rs",
     "tests/unit/queues/chunk/growing_boundary/follow.rs",
+    "tests/unit/queues/chunk/growing_boundary/linked_handoff.rs",
     "tests/unit/queues/chunk/growing_boundary/producer_progress.rs",
     "tests/unit/queues/chunk/growing_boundary/recycler_view.rs",
     "tests/unit/queues/chunk/growing_boundary/refusal.rs",
@@ -431,6 +435,7 @@ proven = [
     "tests/unit/queues/consumer_poll/tagged_fifo.rs",
     "tests/unit/queues/consumer_release.rs",
     "tests/unit/queues/core/actual_arc_role_control.rs",
+    "tests/unit/queues/core/linked_handoff.rs",
     "tests/unit/queues/core/multi_producer_epoch.rs",
     "tests/unit/queues/core/multi_producer_epoch/induction.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
@@ -460,11 +465,11 @@ proven = [
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
-"src/queues/chunk/boxed_storage.rs" = "a2430a9197ed47d7333d57d2f3312fdc607af9d3198abc7a64d1de3ee6207fb3"
+"src/queues/chunk/boxed_storage.rs" = "91c0057fd2772cdb881deb17749fc93d61af24afea6f776358345cd44203fee5"
 "src/queues/chunk/compact_payload/native.rs" = "de5def3a07a45c3e8f107b6d9577c4b489ac14bb78c31da89ace1d5858508b65"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
-"src/queues/mod.rs" = "cbbde4796f866d967515744a75f0cacb3805c7c8645884e81ba8c285852ac710"
+"src/queues/mod.rs" = "38ae506575b6a6250b91f429230266150f988fea0f4b53cd751a4ad2a503d9bf"
 "src/queues/partitioned/trusted.rs" = "0f6b53e19eb922666f8c68d13efba62905f1bac8204de760c2fc27a4b2528fbc"
 "src/queues/plain_queue/std_glue.rs" = "1cd745af1c12473f302c933cfd294c238913f3520595cdeeb2885ad9699f044a"
 "src/queues/queue/consumer_claims/trusted.rs" = "b5bc916043d8587c3354b075245c1cd9919b4c243ad41d3d4388ba622c3f9066"

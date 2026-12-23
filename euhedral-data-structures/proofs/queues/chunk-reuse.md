@@ -104,20 +104,47 @@ packet holds the latest EMPTY history and uninitialized payload of every slot
 of the chunk, the null successor history and the chunk's original entry marker,
 all seen at the view recorded with the seal. The marker belongs to no producer
 or to the queue's head counter, which is what the entry reset needs. The
-consumer builds the packet when it retires the predecessor, and the pop hands the
+recycler's predicate also carries the queue kind, chosen where the queue is
+built. A multi-producer queue never resets an entry marker, so its predicate
+requires the packet's marker to start entered, and the consumer shows that
+from its own predecessor right when it returns a chunk. A single-producer
+queue accepts any marker it may reset. The recorded start of an entered marker
+is only the position its next owner gives it, and a ghost step sets it. The kind
+is fixed once, where the pool is built (`starts_recycler(P::MULTI, ..)`), and the
+producer-side pop takes it from that statement. The consumer's handoff contract
+says only that the pool's predicate equals `live_accepts` for some kind: the
+consumer does not know the producer type, and a caller cannot pick the kind,
+because the equation has to hold for the pool it already holds. If the consumer
+path later needs the kind itself, it must be carried in the recycler custody,
+not read from that existential. The consumer builds the packet when it retires the predecessor, and the pop hands the
 chunk out with the view it was sealed at, so the allocator can recover the
-packet for that exact chunk. The allocating caller that restages a recovered
-or new chunk, and the resize caller, are not composed yet. The return and
+packet for that exact chunk. Allocation itself is proven (see below); the
+resize caller is not composed yet, and the growing slot loop that calls the
+allocator and `Growing::link` in production is not built. The return and
 allocation roles must retain their side rights through handoff and final
 cleanup.
 
-Open: the growing boundary fixture does not yet call the real chunk advance
-from evidence it built. Its premises that name a queue (the head chunk id, the
-head counter location, the recycler ring and the ring slot count) need a real
-queue, and the producer side stage and link evidence needs the allocator and
-the slot link to be proven. Until then the real advance is exercised only by
-the raw chunk retirement fixture, which takes the whole readiness as its own
-requirement.
+The linked handoff fixture (`core/linked_handoff.rs`) uses the unbounded
+receiver returned by `Core::growing`. For a drained predecessor it runs one
+single-producer allocation and link, one consumer acquire of the LINK word,
+and, if that acquire reads LINK, the consumer's `sc_advance_chunk`. The
+producer and consumer keep separate views. The consumer already sees the
+vacancy stamp, and the link adds the only later write. Reading LINK therefore
+acquires the producer's release, including the successor's initialization
+and entry reset. The consumer installs the exact linked chunk, publishes
+the boundary and retires the predecessor. This changes the chunk pointer
+and the publication stamp while the logical head stays put. Only consuming
+a payload advances that head.
+
+The fixture starts with the predecessor lease, successor word, vacant
+`SlotRight`, entry right, exhausted producer tickets, consumer head word
+and cursor, head chunk pointer, and both sides of the recycler. It registers
+the active entry right, releases the producer's claim after linking and
+recovers that right at retirement. The slot and successor permissions span
+the call to link. A concurrent slot loop still has to transfer ownership at
+the release store and supply those permissions to the native consumer
+dispatch. This one step establishes neither credit exhaustion nor a full
+consumer loop.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is
@@ -130,3 +157,56 @@ Its caller must supply both idle rights and their covering view. Existing
 native tests exercise the zero limit, rounded capacity, FIFO order, and
 cleanup. The Loom model exercises concurrent custody transfer and
 publication visibility.
+
+A recycler hit gives the allocator exclusive ownership of the popped
+chunk and the view needed to recover that chunk's own vacancy. A miss
+permits fresh allocation. A full or disabled recycler drops a refused
+chunk. No particular retired chunk has to come back. Both allocation
+paths produce a live lease and a vacant packet for the queue's slot count.
+
+The same constant that selects the allocator path selects the recycler
+predicate. Single-producer growth uses the resetting form. Multi-producer
+resize uses the already-entered form.
+
+A single producer presents its exhausted tickets and borrows a claim on
+the active marker's location and reset stamp. An invariant holds the active
+entry right. On either allocation path, opening the invariant compares
+that right with the candidate's exclusive right and proves that the marker
+words differ. A reused marker can then be reset for a new activation. A
+multi-producer queue keeps every marker entered and uses no single-producer
+tickets.
+
+### One right per slot
+
+A vacant chunk's `Initialization` splits per slot. `Sealed::VacantSlot` is the
+vacant right of one slot: for the tagged layout the payload permission, the
+latest empty state word and the view it is seen under, for the compact layout
+the empty link word and that view; it is exactly one entry of the
+initialization's map. `Sealed::take_slot(slots, full, index)` takes the right
+of one slot out of a vacant chunk and returns the remainder, which satisfies
+`slots_vacant_but` at that index with the same view. `Sealed::assemble_but(slots,
+vacant, seen, index)` is the converse: the vacant rights of every slot but one
+(a map keyed by slot, with exactly those keys, each satisfying `slot_vacant`
+under the view of `seen`) form that remainder. Both live in the sealed trait
+in `chunk/empty_slots.rs`; the entries are checked by `tagged_entry_vacant` and
+`compact_entry_vacant`.
+
+### Linking at a vacant slot
+
+`Growing::link` takes the predecessor and successor leases, the empty
+successor word, and a right to the vacant link slot. For single-producer
+growth it also takes the successor's entry right. It stages the successor,
+then publishes LINK through the tagged byte or the compact pointer sentinel.
+The publication names the physical cell selected by `slot_index(position)`.
+Ring positions can map to the same cell. The publication alone does not
+identify a unique logical position.
+
+The checked call returns the staged successor and LINK publication. Its
+staged link has no producer cursor source. The call neither binds that cursor
+nor establishes a released-successor receipt for advancing the producer.
+
+The slot right includes the vacancy of every other slot. The checked
+handoff therefore covers a drained predecessor. A producer can also link
+while earlier payloads remain unread. Covering that case requires the
+live slot ledger to keep each unread payload's permission and collect
+the remaining vacancies as the consumer reaches the link.

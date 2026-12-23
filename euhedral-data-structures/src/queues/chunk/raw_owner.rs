@@ -48,6 +48,11 @@ impl<T, S: SlotStorage<T>> ChunkLease<T, S> {
         self.lease
     }
 
+    pub(in crate::queues) proof fn binds_pointer(&self, pointer: *mut Chunk<T, S>)
+        requires self.binds(pointer),
+        ensures pointer == self.pointer(), pointer.addr() != 0,
+    {}
+
     pub(in crate::queues::chunk) proof fn expose_allocation_identity(&self)
         ensures
             self.allocation_identity().pointer() == self.pointer(),

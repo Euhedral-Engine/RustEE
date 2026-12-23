@@ -47,6 +47,15 @@ leaves the history intact while that hidden view can grow. Shared borrows of the
 token assume that this bookkeeping can be serialized while exclusive mutation is
 excluded. The Rust reference and borrowing interpretation is a manual assumption.
 
+**Permission separation.** The local `AtomicPointsTo::disjoint` axiom adds
+`*final(self) == *old(self)` to the upstream location inequality. This
+trusted preservation rule lets a caller compare two exclusive permissions
+and retain the original location, history and view observations. The
+operation compares proof permissions only. It performs no atomic access
+and supplies no synchronization. Queue growth relies on this rule to
+distinguish a candidate entry marker from the active one while keeping the
+candidate's history for reset.
+
 **Updates.** Dang's thesis *Scaling Up Relaxed Memory Verification with Separation
 Logics* (Definition 3.22, OM-UPDATE) and gpfsl's `AtomicSeen_CON_CAS_int` support the
 successful compare-exchange history rule. At the event level, a native

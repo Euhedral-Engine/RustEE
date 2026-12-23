@@ -97,6 +97,61 @@ impl EntryRight {
     }
 }
 
+impl EntryRight {
+    /// Two entry rights held at once name different marker words.
+    pub(in crate::queues) proof fn separate(tracked &mut self, tracked other: &EntryRight)
+        ensures
+            *final(self) == *old(self),
+            final(self).word().loc() != other.word().loc(),
+    {
+        self.point.disjoint(&other.point);
+    }
+
+    /// A chunk that starts entered is never reset or written, so it keeps no entry floor and its
+    /// recorded start is only the position its next owner gives it.
+    pub(in crate::queues) proof fn restart(tracked &mut self, start: int)
+        requires old(self).valid(), old(self).initial_entered(),
+        ensures
+            final(self).valid(), final(self).start() == start,
+            final(self).word() == old(self).word(), final(self).owner() == old(self).owner(),
+            final(self).reset() == old(self).reset(), final(self).reset_seen() == old(self).reset_seen(),
+            final(self).initial_entered(), final(self).entry() == old(self).entry(),
+            final(self).latest() == old(self).latest(), final(self).activation() == old(self).activation(),
+    {
+        self.start = Ghost(start);
+    }
+}
+
+/// The fields of an entry right, as objective values, so that a shared invariant can hold the right.
+pub(in crate::queues) type EntryParts = (
+    AtomicPointsTo<bool>,
+    (Ghost<Option<CellId>>, (Ghost<nat>, (Ghost<ThreadView>, (Ghost<bool>, (Ghost<int>, Ghost<Option<EntryWrite>>))))),
+);
+
+impl EntryRight {
+    /// The right that `parts` make up.
+    pub(in crate::queues) closed spec fn of_parts(parts: EntryParts) -> EntryRight {
+        let (point, (owner, (reset, (reset_seen, (initial_entered, (start, entry)))))) = parts;
+        EntryRight { point, owner, reset, reset_seen, initial_entered, start, entry }
+    }
+
+    /// The right is taken apart into its fields.
+    pub(in crate::queues) proof fn into_parts(tracked self) -> (tracked parts: EntryParts)
+        ensures Self::of_parts(parts) == self,
+    {
+        let tracked EntryRight { point, owner, reset, reset_seen, initial_entered, start, entry } = self;
+        (point, (owner, (reset, (reset_seen, (initial_entered, (start, entry))))))
+    }
+
+    /// The fields make the right again.
+    pub(in crate::queues) proof fn from_parts(tracked parts: EntryParts) -> (tracked right: EntryRight)
+        ensures right == Self::of_parts(parts),
+    {
+        let tracked (point, (owner, (reset, (reset_seen, (initial_entered, (start, entry)))))) = parts;
+        EntryRight { point, owner, reset, reset_seen, initial_entered, start, entry }
+    }
+}
+
 /// The sole producer's credit origin and cached entry for its current activation.
 pub(in crate::queues) tracked struct EntryCache {
     pub(in crate::queues::sp_access) ghost owner: CellId,

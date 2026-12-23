@@ -111,7 +111,7 @@ const _: fn() = || {
                 pinned.rename(pinned.with_name("unrelated.rs"))
                 self.assertEqual(objective_audit.local_inherited_exclusions({key}), set())
 
-    def test_bounded_storage_evidence_requires_the_exact_active_mount_and_types(self):
+    def test_core_storage_evidence_requires_the_exact_active_mount_and_types(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
             objective_audit, "ROOT", pathlib.Path(directory)
         ):
@@ -132,6 +132,7 @@ const _: fn() = || {
                 ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "InitialQueueWords"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation/handles.rs", "BoundedActors"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation/handles.rs", "BoundedHandleStart"),
+                ("euhedral-data-structures/src/queues/core/assembly/chunk_link.rs", "SlotRight"),
                 ("euhedral-data-structures/src/queues/core/initial_chunk.rs", "InitialChunk"),
             }
             for file, _ in found:
@@ -147,6 +148,9 @@ const _: fn() = || {
             check.write_text(candidate.replace("InitialQueueWords", "AnotherType"))
             self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
             check.write_text(candidate.replace("BoundedActors<u64,", "BoundedActors<u128,"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+
+            check.write_text(candidate.replace("SlotRight<u64,", "SlotRight<u128,"))
             self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
 
     def test_rejects_disabled_ambiguity_checks(self):

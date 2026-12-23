@@ -10,7 +10,9 @@ mod single_producer;
 pub(in crate::queues) use consumer::{
     BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadParts, HeadRight, HeadSample,
 };
-pub(in crate::queues) use entry::{EntryCache, EntryPublication, EntryRight, EntryWrite};
+pub(in crate::queues) use entry::{
+    EntryCache, EntryParts, EntryPublication, EntryRight, EntryWrite,
+};
 pub(in crate::queues) use history::{
     MpEpochHistory, MpTailHistory, TicketEvidence, TicketObservation, no_ticket_gaps, same_ticket,
 };

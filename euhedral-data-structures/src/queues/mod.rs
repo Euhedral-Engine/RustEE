@@ -90,6 +90,10 @@ const _: fn() = || {
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::chunk_link::SlotRight<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::initial_chunk::InitialChunk<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,

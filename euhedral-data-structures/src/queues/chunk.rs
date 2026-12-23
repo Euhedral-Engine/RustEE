@@ -26,6 +26,9 @@ pub(super) mod successor;
 pub(super) mod tagged_allocation;
 pub(super) mod tagged_payload;
 
+#[path = "../../tests/unit/queues/chunk/growing_boundary/linked_handoff.rs"]
+pub(super) mod linked_handoff;
+
 use std::ptr;
 #[cfg(not(loom))]
 use std::sync::atomic::AtomicUsize;
@@ -253,14 +256,6 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
     #[inline]
     unsafe fn drop_if_full(&mut self) {
         self.drop_payload_if_full();
-    }
-}
-
-impl<T, S: SlotStorage<T>> Chunk<T, S> {
-    // Keep fresh allocation out of the inline budget for pooled offers.
-    #[inline(never)]
-    pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
-        Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
     }
 }
 

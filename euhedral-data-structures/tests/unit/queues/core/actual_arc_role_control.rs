@@ -224,11 +224,11 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
         let tracked recycler;
     }
     let core = {
-        proof_with! { => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner), Tracked(initial_entry), Tracked(recycler), _) }
+        proof_with! { Ghost(false) => (Tracked(producer), Tracked(producer_seen), _, _, Tracked(slots), _, Tracked(words), Tracked(first_owner), Tracked(initial_entry), Tracked(recycler), _) }
         Core::<u64>::new(4, 0, true, false)
     };
     proof_decl! {
-        assert(core.starts_recycler(0, recycler));
+        assert(core.starts_recycler(false, 0, recycler));
         assert(recycler.0.constant().head_owner == recycler.1.id());
         assert(recycler.0.constant().tail_owner == recycler.2.id());
         assert(recycler.1.id() != recycler.2.id());
@@ -280,15 +280,15 @@ fn a_nonzero_recycler_has_the_original_policy_and_both_directions() {
         let tracked recycler;
     }
     let core = {
-        proof_with! { => (_, _, _, _, _, _, _, _, _, Tracked(recycler), _) }
+        proof_with! { Ghost(true) => (_, _, _, _, _, _, _, _, _, Tracked(recycler), _) }
         Core::<u64>::new(4, 1, true, false)
     };
     proof! {
-        assert(core.starts_recycler(1, recycler));
+        assert(core.starts_recycler(true, 1, recycler));
         let tracked (ring, take, give, _) = recycler;
         let ghost key = ring.constant();
         assert(key.accepts == live_accepts::<u64, TaggedSlot<u64>>(
-            core.ring_layout().slots(), core.head_counter().loc()));
+            true, core.ring_layout().slots(), core.head_counter().loc()));
         assert(key.required_view == live_required_view::<u64, TaggedSlot<u64>>());
         assert(ring.namespace() == 1);
         assert(take@.allocating && !give@.allocating);

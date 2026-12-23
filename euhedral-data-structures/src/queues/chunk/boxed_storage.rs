@@ -132,6 +132,23 @@ pub(super) mod bounded_offer_types {
     pub(in crate::queues::chunk) type TaggedVacancy<T> = PhantomData<fn() -> T>;
 }
 
+// The successor link receipts have no native payload.
+#[cfg(verus_keep_ghost)]
+pub(super) mod link_types {
+    pub(in crate::queues::chunk) use super::super::successor::verus::{
+        LinkPublication, ReleasedSuccessor, StagedLink,
+    };
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) mod link_types {
+    use core::marker::PhantomData;
+
+    pub(in crate::queues::chunk) type StagedLink<C> = PhantomData<fn() -> C>;
+    pub(in crate::queues::chunk) type LinkPublication<C, M> = PhantomData<fn() -> (C, M)>;
+    pub(in crate::queues::chunk) type ReleasedSuccessor<C> = PhantomData<fn() -> C>;
+}
+
 verus! {
 
 #[verifier::external_body]

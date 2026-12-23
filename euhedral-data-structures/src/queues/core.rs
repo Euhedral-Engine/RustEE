@@ -20,12 +20,13 @@ use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
 use super::vec_prefix::VecPrefixDrain;
 use crate::atomics::CachePadded;
-use crate::box_lease;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 pub(super) mod assembly;
 mod indexing;
 pub(super) mod initial_chunk;
+#[path = "../../tests/unit/queues/core/linked_handoff.rs"]
+mod linked_handoff;
 mod storage;
 pub(crate) use assembly::Core;
 pub(super) use storage::{ConsumerState, ProducerState};
@@ -45,32 +46,6 @@ unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
 unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
 
 impl<T, S: SlotStorage<T>> Growing<'_, T, S> {
-    fn allocate_chunk<const CONSUMER_ENTERED: bool>(&self) -> *mut Chunk<T, S> {
-        let core = self.core();
-        let chunk = if let Some(chunk) = core.shared.pool.pop() {
-            if !CONSUMER_ENTERED {
-                chunk.consumer_entered.reset();
-            }
-            chunk
-        } else {
-            core.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
-            Chunk::with_consumer_entry(core.config.ring().len(), CONSUMER_ENTERED)
-        };
-        box_lease::into_raw(chunk).0
-    }
-
-    /// Ends `old` at the slot for `position` and continues in `next`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must own that slot, which is free, and `next` must be a fresh chunk.
-    unsafe fn link(&self, old: *mut Chunk<T, S>, next: *mut Chunk<T, S>, position: i64) {
-        let old = unsafe { &*old };
-        // Published by the release store on the slot just below.
-        old.next.stage(next);
-        unsafe { self.core().slot_at(old, position).link() };
-    }
-
     /// # Safety
     ///
     /// The sole producer must own the entry cache and have exhausted the tail chunk.

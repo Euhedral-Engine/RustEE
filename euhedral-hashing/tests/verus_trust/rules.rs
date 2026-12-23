@@ -1444,19 +1444,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
 
-        if !one_pool_item(
-            tokens,
-            "impl<T, S: SlotStorage<T>> Chunk<T, S> {",
-            "#[inline(never)]
-             pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
-                 Self::assemble(empty_slots::boxed_empty::<S>(len), entered)
-             } }",
-        ) {
-            problems.push((
-                1,
-                "chunk assembly must retain the original entered allocation path".to_owned(),
-            ));
-        }
         for (head, link, clear) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
@@ -2100,6 +2087,126 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "queue core must mount its audited growth check".to_owned(),
         ));
     }
+    if file == "queues/core/assembly.rs" {
+        for mount in [
+            "mod chunk_allocation;",
+            "pub(in crate::queues) mod chunk_link;",
+        ] {
+            if !unconditional_private_module(tokens, mount) {
+                problems.push((
+                    1,
+                    format!("chunk successor dispatch: expected unconditional {mount}"),
+                ));
+            }
+        }
+    }
+    if file == "queues/chunk/assembly.rs" {
+        let fresh =
+            super::tokens::tokens("#[inline(never)] pub(in crate::queues) fn with_consumer_entry(");
+        if unique_item_start(tokens, &fresh).is_none() {
+            problems.push((
+                1,
+                "fresh chunk assembly: keep allocation out of the inline budget".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "with_consumer_entry",
+                "let slots = { super::empty_slots::boxed_empty::<S>(len) };
+                let chunk = { Self::assemble(slots, entered) }; chunk",
+            )],
+            "fresh chunk assembly",
+        ));
+    }
+    if file == "queues/chunk/link_clear.rs" {
+        for (head, body) in [
+            (
+                "#[verus_verify] impl<T> LinkPublisher for TaggedSlot<T> {",
+                "{ self.state.publish_link::<C>(); }
+                 verus_exec_expr! { (Tracked(made), Tracked(freed)) }",
+            ),
+            (
+                "#[verus_verify] impl<T: CompactPointer> LinkPublisher for PointerSlot<T> {",
+                "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);
+                 { self.ptr.publish_link::<C>(marker); }
+                 verus_exec_expr! { (Tracked(made), Tracked(freed)) }",
+            ),
+        ] {
+            problems.extend(required_effects(
+                unique_item_body(tokens, head).unwrap_or(&[]),
+                &[("publish_linked", body)],
+                "chunk LINK publication",
+            ));
+        }
+    }
+    for (source, name, body) in [
+        (
+            "queues/core/assembly/chunk_allocation.rs",
+            "allocate_chunk",
+            r#"let core = self.core();
+               let popped = { padded_get(&core.shared).pool.pop() };
+               #[allow(clippy::unnecessary_unwrap,
+                  reason = "moving the payload out with `if let` leaves a resolved-value assumption in the proof log"
+               )]
+               let chunk = if popped.is_some() {
+                   let mut chunk = popped.unwrap();
+                   { chunk.recover_vacancy(); }
+                   if !CONSUMER_ENTERED {
+                       { chunk.entry_marker().reset(); }
+                   }
+                   chunk
+               } else {
+                   padded_get(&core.shared).chunks_allocated.fetch_add(1, Ordering::Relaxed);
+                   let fresh = { Chunk::with_consumer_entry(core.ring_config().len(), CONSUMER_ENTERED) };
+                   fresh
+               };
+               let owner = { DetachedChunk::from_box(chunk) };
+               let pointer = { owner.into_raw_parts() };
+               pointer"#,
+        ),
+        (
+            "queues/core/assembly/chunk_link.rs",
+            "link",
+            r#"let chunk = verus_exec_expr! { unsafe { borrow_raw(prev, Tracked(prior), Tracked(&*view)) } };
+               { chunk.successor().stage(next); }
+               let slot_word = unsafe { self.core().slot_at(chunk, position) };
+               #[allow(unused_variables, reason = "the receipts are read only by the proof")]
+               let (published, _freed) = verus_exec_expr! { unsafe {
+                   slot_word.publish_linked::<Chunk<T, S>>(
+                       Tracked(&mut slot.tag), Tracked(&mut *view), Tracked(staged_link), Tracked(&*successor), Ghost(vacant),
+                   )
+               } };
+               ()"#,
+        ),
+    ] {
+        if file == source {
+            let head = "#[verus_verify] impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {";
+            let growing = unique_item_body(tokens, head).unwrap_or(&[]);
+            let signature = if name == "link" {
+                "pub(in crate::queues::core) unsafe fn link("
+            } else {
+                "pub(in crate::queues::core) fn allocate_chunk<const CONSUMER_ENTERED: bool>("
+            };
+            if unconditional_item_start(tokens, &super::tokens::tokens(head)).is_none()
+                || unique_item_start(growing, &super::tokens::tokens(signature)).is_none()
+                || unique_item_start(tokens, &super::tokens::tokens(&format!("fn {name}")))
+                    .is_none()
+            {
+                problems.push((
+                    1,
+                    format!("bounded offer dispatch: {name} requires the growth receiver"),
+                ));
+            }
+            if !growing.is_empty() {
+                problems.extend(required_effects(
+                    growing,
+                    &[(name, body)],
+                    "chunk successor dispatch",
+                ));
+            }
+        }
+    }
     if file == "queues/core/assembly/growth.rs"
         && unique_item_start(
             tokens,
@@ -2164,7 +2271,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         }
         let growing = unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Growing<'_, T, S> {")
             .unwrap_or(&[]);
-        for name in ["allocate_chunk", "link", "sp_grow", "mp_resize"] {
+        for name in ["allocate_chunk", "link"] {
+            if tokens
+                .windows(2)
+                .any(|pair| pair[0].text == "fn" && pair[1].text == name)
+            {
+                problems.push((
+                    1,
+                    format!(
+                        "bounded offer dispatch: duplicate {name} outside the checked growth module"
+                    ),
+                ));
+            }
+        }
+        for name in ["sp_grow", "mp_resize"] {
             if unique_item_start(growing, &super::tokens::tokens(&format!("fn {name}"))).is_none() {
                 problems.push((
                     1,
@@ -2175,21 +2295,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.extend(required_effects(
             tokens,
             &[
-                (
-                    "allocate_chunk",
-                    "let core = self.core();
-                     let chunk = if let Some(chunk) = core.shared.pool.pop() {
-                        if !CONSUMER_ENTERED { chunk.consumer_entered.reset(); } chunk
-                    } else {
-                        core.shared.chunks_allocated.fetch_add(1, Ordering::Relaxed);
-                        Chunk::with_consumer_entry(core.config.ring().len(), CONSUMER_ENTERED)
-                    }; box_lease::into_raw(chunk).0",
-                ),
-                (
-                    "link",
-                    "let old = unsafe { &*old }; old.next.stage(next);
-                     unsafe { self.core().slot_at(old, position).link() };",
-                ),
                 (
                     "sp_offer",
                     "let (tail, exhausted) = self.sp_sample_offer_credit();

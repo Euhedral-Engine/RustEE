@@ -6,6 +6,7 @@
 // and failure orderings of a compare-exchange are mapped on their own; operation receipts record the actual
 // ordering arguments and distinguish strong and weak compare-exchange; `from_mut`, `get_mut`, `into_inner`, `store_mut` and
 // `truncate_history` are removed, because no rule of the Rocq development (gpfsl) has the premise they would need.
+// The local `AtomicPointsTo::disjoint` axiom also preserves the mutably borrowed permission exactly.
 pub use weak_atomic_types::*;
 #[path = "atomic_weak/full_fence.rs"]
 pub mod full_fence;
@@ -216,8 +217,11 @@ mod weak_atomic_types {
                 #[trigger] self.get_timestamp(v) == #[trigger] other.get_timestamp(v),
         ;
 
+        /// Two points-to permissions held at once are for different locations. The check changes
+        /// nothing in `self`.
         pub axiom fn disjoint(tracked &mut self, tracked other: &Self)
             ensures
+                *final(self) == *old(self),
                 final(self).loc() != other.loc(),
         ;
     }

@@ -337,6 +337,10 @@ impl QueueWord {
                     ..tickets.positions
                 };
                 cache.renewed = Some(_renewal);
+                assert(tickets.valid());
+                assert(tickets.visible(view@));
+                assert(cache.current_for(*tickets));
+                assert(cache.entered(*head));
             }
             proof_decl! {
                 let ghost renewal = CreditRenewal {

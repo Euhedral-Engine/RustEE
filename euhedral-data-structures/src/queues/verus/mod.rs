@@ -7,6 +7,7 @@ pub(super) mod chunk_access;
 pub(super) mod chunk_history;
 pub(super) mod chunk_reuse;
 pub(super) mod chunk_window;
+pub(super) mod entry_markers;
 pub(super) mod front_history;
 pub(super) mod growing_physical;
 pub(crate) mod ownership;

@@ -66,6 +66,9 @@ pub(in crate::queues) closed spec fn initialized_compact<T: CompactPointer>(
 }
 
 
+/// The right to one vacant slot: its latest null word.
+pub(in crate::queues) type CompactVacantSlot = (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>);
+
 pub(in crate::queues) closed spec fn compact_entry_vacant<T: CompactPointer>(
     slot: PointerSlot<T>, entry: (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>), view: ThreadView,
 ) -> bool {
@@ -74,6 +77,7 @@ pub(in crate::queues) closed spec fn compact_entry_vacant<T: CompactPointer>(
     &&& point.hist().get_value(clear@.0) == Some(ptr::null_mut::<u8>())
     &&& sees_latest(point, clear@.1, clear@.0)
     &&& view.contains(clear@.1)
+    &&& clear@.1.contains(point.hist().thread_view(clear@.0))
 }
 
 /// Every physical slot owns its latest null pointer word.
@@ -102,6 +106,7 @@ pub(in crate::queues::chunk) proof fn complete_compact_vacancy<T: CompactPointer
         vacant_compact_but(slots, rest, index), index < slots.len(),
         tag.loc() == slots[index as int].ptr.loc(), tag.hist().get_value(stamp) == Some(ptr::null_mut::<u8>()),
         sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
+        seen@.contains(tag.hist().thread_view(stamp)),
     ensures
         vacant_compact(slots, full), full.1@ == seen@,
 {
@@ -117,6 +122,50 @@ pub(in crate::queues::chunk) proof fn complete_compact_vacancy<T: CompactPointer
     };
     assert forall |i: usize| #[trigger] map.contains_key(i) <==> i < slots.len() by {};
     (map, joined)
+}
+
+/// The vacant rights of every slot but `index`, with the view they are seen under, form the remainder.
+pub(in crate::queues::chunk) proof fn assemble_compact_but<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, tracked vacant: Map<usize, CompactVacantSlot>, tracked seen: ViewSeen, index: usize,
+) -> (tracked rest: CompactInitialization)
+    requires
+        forall |i: usize| #[trigger] vacant.contains_key(i) <==> (i < slots.len() && i != index),
+        forall |i: usize| i < slots.len() && i != index ==> compact_entry_vacant(slots[i as int], #[trigger] vacant[i], seen@),
+    ensures vacant_compact_but(slots, rest, index), rest.1@ == seen@,
+{
+    (vacant, seen)
+}
+
+/// The parts of one vacant slot: its link word and the stamp of the latest empty write.
+pub(in crate::queues::chunk) proof fn compact_slot_parts<T: CompactPointer>(
+    slot: PointerSlot<T>, tracked entry: CompactVacantSlot, seen: ThreadView,
+) -> (tracked parts: (AtomicPointsTo<*mut u8>, Ghost<nat>))
+    requires compact_entry_vacant(slot, entry, seen),
+    ensures
+        parts.0.loc() == slot.ptr.loc(), parts.0.hist().get_value(parts.1@) == Some(ptr::null_mut::<u8>()),
+        parts.0.hist().is_max_timestamp(parts.1@), parts.0.get_timestamp(seen).is_some(),
+        parts.1@ <= parts.0.get_timestamp(seen).unwrap(),
+        seen.contains(parts.0.hist().thread_view(parts.1@)),
+{
+    let tracked (point, clear) = entry;
+    ThreadView::contains_trans(seen, clear@.1, point.hist().thread_view(clear@.0));
+    point.get_timestamp_monotonic(seen, clear@.1);
+    (point, Ghost(clear@.0))
+}
+
+/// The vacant right of the slot at `index` leaves a vacant chunk.
+pub(in crate::queues::chunk) proof fn take_compact_slot<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, tracked full: CompactInitialization, index: usize,
+) -> (tracked taken: (CompactInitialization, CompactVacantSlot))
+    requires vacant_compact(slots, full), index < slots.len(),
+    ensures
+        vacant_compact_but(slots, taken.0, index), taken.0.1@ == full.1@,
+        compact_entry_vacant(slots[index as int], taken.1, full.1@),
+{
+    let tracked (mut map, view) = full;
+    let tracked slot = map.tracked_remove(index);
+    assert forall |i: usize| #[trigger] map.contains_key(i) <==> (i < slots.len() && i != index) by {};
+    ((map, view), slot)
 }
 
 pub(in crate::queues::chunk) proof fn initial_compact_vacancies<T: CompactPointer>(
