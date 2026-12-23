@@ -28,6 +28,7 @@ pub(in crate::queues) tracked struct FlagReleased {
     ghost flag: Loc,
     ghost role: Option<Loc>,
     ghost cell: CellId,
+    ghost acquired: nat,
     ghost store: StoreData,
     tracked history: ReleaseHistory,
     tracked entry: ReleaseObservation,
@@ -39,6 +40,8 @@ impl FlagReleased {
     pub(in crate::queues) closed spec fn role(&self) -> Option<Loc> { self.role }
 
     pub(in crate::queues) closed spec fn cell(&self) -> CellId { self.cell }
+
+    pub(in crate::queues) closed spec fn acquired(&self) -> nat { self.acquired }
 
     pub(in crate::queues) closed spec fn store(&self) -> StoreData { self.store }
 
@@ -62,19 +65,23 @@ impl FlagReleased {
 
     /// Minted while the invariant is open, from the points-to before and after the release store.
     pub(super) proof fn mint<V>(
-        tracked authority: &GhostVarAuth<V>, role: Option<Loc>,
+        tracked authority: &GhostVarAuth<V>, role: Option<Loc>, acquired: nat,
         before: AtomicPointsTo<bool>, after: AtomicPointsTo<bool>, old_view: ThreadView, new_view: ThreadView,
         store: StoreData, tracked history: &ReleaseHistory, tracked entry: ReleaseObservation,
     ) -> (tracked receipt: Self)
         requires
             entry.instance_id() == history.id(), entry.element().0 == store.timestamp,
+            before.hist().is_max_timestamp(acquired),
+            before.hist().get_value(acquired) == Some(true),
+            acquired < store.timestamp,
             store.order == Ordering::Release,
             store_release(before, after, old_view, new_view, false, store.timestamp, store.message_view),
         ensures
             receipt.flag() == authority.id(), receipt.role() == role, receipt.cell() == after.loc(),
+            receipt.acquired() == acquired,
             receipt.store() == store, receipt.history() == history.id(), receipt.parked() == entry.element().1@,
     {
-        Self { flag: authority.id(), role, cell: after.loc(), store, history: history.clone(), entry }
+        Self { flag: authority.id(), role, cell: after.loc(), acquired, store, history: history.clone(), entry }
     }
 }
 

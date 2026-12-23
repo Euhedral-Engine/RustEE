@@ -4,14 +4,12 @@
 use super::{Consumer, Core, Multi, Producer, Queue, Role, Single, SlotStorage};
 #[cfg(verus_keep_ghost)]
 use super::{multi_permits_shared_ownership, single_requires_exclusive_ownership};
+use crate::queues::consumer_claim::FlagRefused;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::arc_adoption::Unpublished;
 #[cfg(verus_keep_ghost)]
 use crate::queues::{
-    WriterLease,
-    consumer_claim::{Checkout, FlagRefused},
-    consumer_reader::ReaderLease,
-    role_access::RoleRight,
+    WriterLease, consumer_claim::Checkout, consumer_reader::ReaderLease, role_access::RoleRight,
 };
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -19,6 +17,9 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+
+type FirstProducer<T, P, S> = (Option<Producer<T, P, S>>, Tracked<Option<FlagRefused>>);
+type FirstConsumer<T, C, S> = (Option<Consumer<T, C, S>>, Tracked<Option<FlagRefused>>);
 
 #[verus_verify]
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
@@ -201,6 +202,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             live.is_some() ==> result.is_none(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
+                && refusal.attempted(old(view)@, final(view)@)
                 && refusal.flag() == self.arc().role_fields().producer_flag().id()
                 && refusal.cell() == self.arc().role_fields().producer_flag().loc()),
             result matches Some(handle) ==> {
@@ -330,6 +332,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             P::MULTI ==> result.is_some(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
+                && refusal.attempted(old(view)@, final(view)@)
                 && refusal.flag() == self.arc().role_fields().producer_flag().id()
                 && refusal.cell() == self.arc().role_fields().producer_flag().loc()),
             result matches Some(handle) ==> {
@@ -397,13 +400,66 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             taken
         }
     }
+    /// `try_issue_producer` for a thread that has seen nothing, with the refusal returned as a
+    /// plain value so that code outside the attribute style can read it.
+    #[inline(always)]
+    #[verus_spec(out =>
+        requires self.producer_checkout_ready(ThreadView::empty()),
+        ensures
+            P::MULTI ==> out.0.is_some(),
+            out.0 matches Some(handle) ==> self.issued_producer(&handle),
+            out.0.is_none() ==> (out.1@ matches Some(refusal)
+                && refusal.flag() == self.arc().role_fields().producer_flag().id()
+                && refusal.cell() == self.arc().role_fields().producer_flag().loc()),
+    )]
+    pub(in crate::queues) fn first_producer_checkout(&self) -> FirstProducer<T, P, S> {
+        proof_decl! {
+            let tracked mut view = ViewSeen::new();
+            let tracked refused: Option<FlagRefused>;
+        }
+        let taken = {
+            proof_with! { Tracked(&mut view) => Tracked(refused) }
+            self.try_issue_producer()
+        };
+        (taken, verus_exec_expr! { Tracked(refused) })
+    }
+
+    /// `try_issue_consumer` for a thread that has seen nothing, with the refusal returned as a
+    /// plain value so that code outside the attribute style can read it.
+    #[inline(always)]
+    #[verus_spec(out =>
+        requires self.consumer_checkout_ready(ThreadView::empty()),
+        ensures
+            C::MULTI ==> out.0.is_some(),
+            out.0 matches Some(handle) ==> self.issued_consumer(&handle),
+            out.0.is_none() ==> (out.1@ matches Some(refusal)
+                && refusal.flag() == self.arc().role_fields().consumer_flag().id()
+                && refusal.cell() == self.arc().role_fields().consumer_flag().loc()),
+    )]
+    pub(in crate::queues) fn first_consumer_checkout(&self) -> FirstConsumer<T, C, S> {
+        proof_decl! {
+            let tracked mut view = ViewSeen::new();
+            let tracked refused: Option<FlagRefused>;
+        }
+        let taken = {
+            proof_with! { Tracked(&mut view) => Tracked(refused) }
+            self.try_issue_consumer()
+        };
+        (taken, verus_exec_expr! { Tracked(refused) })
+    }
 }
 
 #[verus_verify]
 impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
     /// Creates a producer handle.
-    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity())]
+    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(), self.issued_producer(&handle))]
     pub fn producer(&self) -> Producer<T, Multi, S> {
+        self.issue_producer()
+    }
+
+    #[inline(always)]
+    #[verus_spec(handle => ensures handle.arc() == self.arc(), self.issued_producer(&handle))]
+    pub(in crate::queues) fn issue_producer(&self) -> Producer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
         proof_with! { Tracked(None), Tracked(None) }
         self.producer_handle()
@@ -413,8 +469,14 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
 #[verus_verify]
 impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     /// Creates a consumer handle.
-    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity())]
+    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(), self.issued_consumer(&handle))]
     pub fn consumer(&self) -> Consumer<T, Multi, S> {
+        self.issue_consumer()
+    }
+
+    #[inline(always)]
+    #[verus_spec(handle => ensures handle.arc() == self.arc(), self.issued_consumer(&handle))]
+    pub(in crate::queues) fn issue_consumer(&self) -> Consumer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
         proof_with! { Tracked(None), Tracked(None) }
         self.consumer_handle()

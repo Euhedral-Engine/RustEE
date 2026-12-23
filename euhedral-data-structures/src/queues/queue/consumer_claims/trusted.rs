@@ -2,10 +2,14 @@
 //! Atomic claim transfer and draining under an exclusive consumer claim.
 
 #[cfg(verus_keep_ghost)]
+use super::super::super::consumer_claim::belongs_to;
+#[cfg(verus_keep_ghost)]
 use super::super::super::consumer_claim::claim_namespace;
-use super::super::super::consumer_claim::{ConsumerRight, FlagRefused};
+use super::super::super::consumer_claim::{ConsumerRight, FlagRefused, FlagReleased};
 use super::super::{Consumer, Multi, SlotStorage};
 use super::ConsumerClaims;
+#[cfg(verus_keep_ghost)]
+use std::sync::atomic::Ordering;
 use vstd::prelude::*;
 
 verus! {
@@ -15,6 +19,22 @@ verus! {
 pub(super) tracked struct Claim<T, S: SlotStorage<T>> {
     ghost _consumer: Consumer<T, Multi, S>,
     tracked _right: ConsumerRight,
+}
+
+impl<T, S: SlotStorage<T>> Claim<T, S> {
+    pub(super) closed spec fn released_by(&self, receipt: FlagReleased) -> bool {
+        &&& receipt.flag() == self._consumer.arc().claim_flag()
+        &&& receipt.cell() == self._consumer.arc().claim_cell()
+        &&& receipt.acquired() == self._right.0@.0
+        &&& receipt.store().timestamp > self._right.0@.0
+        &&& receipt.store().order == Ordering::Release
+        &&& receipt.store().message_view.contains(self._right.1@)
+    }
+
+    #[verifier::type_invariant]
+    closed spec fn bound(&self) -> bool {
+        belongs_to(self._right, self._consumer.arc().claim_flag())
+    }
 }
 
 pub(super) closed spec fn owner<T, S: SlotStorage<T>>(claim: Claim<T, S>) -> Consumer<T, Multi, S> {
@@ -87,23 +107,26 @@ pub(super) fn retain_claim<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S
     (acquired, Tracked(token), Tracked(refused))
 }
 
-#[verifier::external_body]
 #[inline]
 pub(super) fn release_claim<T, S: SlotStorage<T>>(
     consumer: &Consumer<T, Multi, S>,
-    _claim: Tracked<Claim<T, S>>,
+    Tracked(claim): Tracked<Claim<T, S>>,
     Tracked(progress): Tracked<&mut Progress<Consumer<T, Multi, S>>>,
-)
-    requires owner(_claim@) == *consumer, old(progress).next_is(*consumer), !old(progress).is_clearing(),
+) -> (receipt: Tracked<FlagReleased>)
+    requires owner(claim) == *consumer, old(progress).next_is(*consumer), !old(progress).is_clearing(),
     ensures
+        claim.released_by(receipt@),
+        receipt@.flag() == consumer.arc().claim_flag(), receipt@.cell() == consumer.arc().claim_cell(),
         !final(progress).is_clearing(),
         final(progress).expected() == old(progress).expected(),
         final(progress).completed() == old(progress).completed().push(*consumer),
     opens_invariants [claim_namespace()]
     no_unwind
 {
-    consumer.core.consumer_claim().release_right(Tracked(_claim@._right));
+    proof { use_type_invariant(&claim); }
+    let receipt = consumer.release_claim_right(Tracked(claim._right));
     proof { progress._completed = progress._completed.push(*consumer); }
+    receipt
 }
 
 #[verifier::external_body]

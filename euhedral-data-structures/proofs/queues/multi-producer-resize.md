@@ -248,7 +248,11 @@ The queue-level proof still needs to establish these properties.
   generation. It takes the vacant cell and its
   [share of the allocation](../../src/queues/verus/growing_physical/shares.rs).
   The [checked MP schedule](../../tests/unit/queues/core/mp_custody.rs)
-  calls `Core::new` for a two-slot tagged queue. [Startup](../../src/queues/core/assembly/activation.rs)
+  calls `MpmcQueue::new(2)`, then `producer()` and `consumer()`. Both
+  handles share the original core. Its [construction](../../src/queues/queue/construction.rs)
+  passes the original permissions through Arc adoption, including the
+  recycler for the selected producer role. On the producer's core,
+  [startup](../../src/queues/core/assembly/activation.rs)
   consumes the initial counters and chunk cursors once. It returns
   the generation ledger, original allocation, cursors and consumer
   head. The caller retains the slot, entry and recycler permissions.
@@ -291,7 +295,7 @@ verification of the native loop.
 
 | Premise | Supplied by | State |
 | --- | --- | --- |
-| `producer_state` at the first iteration | `Core::start_mp` applies `producer_state_start` to the original `new_tickets` results | checked from `Core::new`. Public construction and handle delivery to the loop remain open |
+| `producer_state` at the first iteration | `Core::start_mp` applies `producer_state_start` to the original `new_tickets` results | checked through public construction and handle issuance in the tagged schedule. Transfer to the reservation loop remains open |
 | Window is even, positive and at most `2 * (MAX_SIZE - 1)` | `Config::valid_credit_window` (`queues/core_config.rs`), stated by the loop as an invariant | open at the caller of `mp_reserve` |
 | `0 < slots()` and `ledger.slots() == ring_slots()` | `slots_are_power_of_two` (`queues/queue_utils.rs`) and the construction of the ledger | open at the caller of `mp_reserve` |
 | Ledger valid for the tail and chunk words, base view contained in the loop view, nothing staged | `Core::start_mp` | checked at startup. Preserving the state through the loop remains open |

@@ -62,12 +62,15 @@ counts items up to that limit when each partition is within its
 [idle-size bounds](sizing-and-indexing.md#idle-queue-size). During concurrent activity, the samples can
 come from different times, and a nonzero sample can include an unpublished
 reservation. The emptiness report checks whether each size estimate is zero.
+The pool limit a partition reports is a proven read of the limit its recycler
+stores, which the constructors set to the requested value.
 The sampled queue and value pairs are ghost values that the verified loop
 builds from what the concurrent queue's sampling functions return, but a
 verified body can build such a pair itself, so the proof does not yet rule out
-a size or emptiness answer that never read a partition. Making the samples
-unforgeable needs the sampling functions to return a sample that only they can
-create, and the queue's size loads are native code outside the proof. Readiness decisions in poll, peek and
+a size or emptiness answer that never read a partition. This stays open: a
+queue reference without a role holds no right to read the counters, so no
+sample can be created from one until a shared invariant covers them.
+Readiness decisions in poll, peek and
 drain come from the selected consumer's actual operation.
 
 Single-consumer clear records a clear of every configured partition in order.
@@ -83,8 +86,15 @@ proof records release and discard at those operations and checks their
 complete ordered sequences. Acquisition stores each claim in the guard as
 it succeeds. Normal completion and refusal explicitly release through the
 same checked routine used by Drop. A discard requires a full claim set.
-Both the single-queue Multi clear entry and the set-clear helper require
-the private permit made by the dispatch-history adapters in verified code.
+The multi-consumer receipt ties every release to the acquired timestamp
+of that flag. The checked store observes it as the latest locked write.
+A later use of the same flag cannot supply the release for an earlier claim.
+Before dispatch, a clear names the destination history, its next event index
+and whether it covers one or all partitions. Recording that event consumes
+the receipt's append permission. The caller retains the drain or refusal
+evidence. An individual clear also requires membership in the history.
+The underlying discard and unwind dispatch remain trusted. Single consumers
+hold no claim and use the trusted `clear_single` without a receipt.
 
 Each concurrent offer must return a refused item intact. Each concurrent
 drain must return a count at most its budget and leave consumers in the
@@ -92,16 +102,21 @@ same slots. The concurrent queue still owns FIFO within
 each partition, each delivery's identity, the callback's observed result and
 state, and role release.
 A single-role queue-wide checkout takes each partition's role in order and
-drops the acquired prefix on the first refusal. The proof does not yet show
-that a refusal came from a taken flag: the checkout wrappers in the concurrent
-dependency return only the handle, and the queue's issue operation that does
-return a refusal receipt requires the flag to be ready and the caller's view
-to cover its startup. The queue constructor proves both for every view, but
-the trusted partition constructor that wraps it states only the queue's
-parameters and that it is new, so the partitioned queue holds neither fact.
-Closing this needs the constructor and the two checkout wrappers to promise
-more, which changes trusted contracts; the handle-to-queue link is itself an
-uninterpreted promise of those wrappers.
+drops the acquired prefix on the first refusal. Each partition is built by the
+proven queue constructors, which promise that its role flags are ready for a
+thread that has seen nothing; the partition table keeps that as an invariant, so
+every checkout calls the queue's checked issue operation. When a partition
+refuses, the checkout returns that operation's refusal, and the queue-wide
+checkout reports the index of the partition and the producer or consumer flag
+it refused. A handle belongs to a queue when it shares the queue's core, which
+is a definition and not a promise of the wrappers. The partitions' stored
+parameters are the ring's slot count (the chunk size rounded up, at least two)
+and the recycler's pool limit; the table's `has_parameters` states exactly
+those, so the requested chunk size is only known rounded. Two partitions never share a queue because the first-chunk custody that
+each constructor returns is exclusive and names the queue's head cell; the
+table holds the earlier partitions' custody while it builds the next.
+Rolling back the acquired prefix on a refusal is still not proven; the
+[partitioned queue tests](../../tests/partitioned_queues.rs) cover it.
 A multi-consumer clear takes its claim through a checked operation that
 returns the refusal of the claim flag, and the claim flag's initial state is
 part of the shared Core's invariant. The single-queue clear returns the drain

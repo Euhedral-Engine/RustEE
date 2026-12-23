@@ -294,6 +294,7 @@ fn size_tracks_offers_and_polls() {
     let (queue, queue_producer, queue_consumer) = SpscQueue::new_with_handles(4);
     let (mut producer, mut consumer) = (queue_producer, queue_consumer);
 
+    assert!(producer.is_empty());
     for value in 0..7 {
         producer.offer(value).unwrap();
         assert_eq!(queue.size_long(), value as u64 + 1);
@@ -304,6 +305,11 @@ fn size_tracks_offers_and_polls() {
     assert_eq!(producer.size_long(), 5);
     assert_eq!(consumer.size_long(), 5);
     assert!(!consumer.is_empty());
+    assert!(!producer.is_empty());
+    for expected in 2..7 {
+        assert_eq!(consumer.poll(), Some(expected));
+    }
+    assert!(producer.is_empty());
 }
 
 #[test]

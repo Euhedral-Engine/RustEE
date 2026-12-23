@@ -1,10 +1,9 @@
 // verus: proven
 //! Nonblocking acquisition and release of a prefix of consumer claims.
 
-use super::super::consumer_claim::FlagRefused;
 #[cfg(verus_keep_ghost)]
 use super::super::consumer_claim::claim_namespace;
-use super::super::partitioned::ClearPermit;
+use super::super::consumer_claim::{FlagRefused, FlagReleased};
 use super::{Consumer, Multi, SlotStorage};
 use std::mem::replace;
 pub(in crate::queues) use trusted::singleton;
@@ -12,12 +11,14 @@ use trusted::{Claim, Progress, discard_claimed, forget_empty_claims, release_cla
 #[cfg(verus_keep_ghost)]
 use trusted::{owner, start_clear};
 use vstd::prelude::*;
+use vstd::resource::Loc;
 
 mod trusted;
 
 verus! {
 
 pub(crate) type ClaimAttempt<P> = (P, bool);
+type Stores = Map<usize, FlagReleased>;
 type ClaimMap<T, S> = Map<usize, Claim<T, S>>;
 type ClaimAttempts<T, S> = (
     Ghost<Seq<ClaimAttempt<Consumer<T, Multi, S>>>>, Tracked<Option<FlagRefused>>,
@@ -53,26 +54,99 @@ spec fn refusal_of<T, S: SlotStorage<T>>(refused: Option<FlagRefused>, consumer:
         && refusal.cell() == consumer.arc().claim_cell()
 }
 
-/// What a single-queue clear leaves behind: the finished drain when it cleared, or the claim
-/// flag's refusal when it did not.
+/// The destination history, event index and whether the call covers every partition.
+pub(in crate::queues) type ClearDestination = (Loc, nat, bool);
+
+/// A clear retains the release for each acquired claim, including a prefix on refusal.
 #[allow(dead_code, reason = "only the proof reads the receipt")]
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
 pub tracked struct ClearReceipt<T, S: SlotStorage<T>> {
-    ghost drained: Option<Progress<Consumer<T, Multi, S>>>,
-    ghost refused: Option<FlagRefused>,
+    ghost destination: Option<ClearDestination>,
+    tracked drained: Option<Progress<Consumer<T, Multi, S>>>,
+    tracked released: Option<Progress<Consumer<T, Multi, S>>>,
+    tracked stores: Stores,
+    ghost claims: ClaimMap<T, S>,
+    tracked refused: Option<FlagRefused>,
+}
+
+spec fn stores_for<T, S: SlotStorage<T>>(stores: Stores, consumers: Seq<Consumer<T, Multi, S>>) -> bool {
+    &&& forall|i: usize| stores.dom().contains(i) == (i < consumers.len())
+    &&& forall|i: usize| i < consumers.len() ==> {
+        &&& (#[trigger] stores[i]).flag() == consumers[i as int].arc().claim_flag()
+        &&& stores[i].cell() == consumers[i as int].arc().claim_cell()
+    }
+}
+
+spec fn released_for<T, S: SlotStorage<T>>(
+    stores: Stores, claims: ClaimMap<T, S>, consumers: Seq<Consumer<T, Multi, S>>,
+) -> bool {
+    &&& stores_for(stores, consumers)
+    &&& forall|i: usize| i < consumers.len() ==> {
+        &&& claims.dom().contains(i)
+        &&& owner(claims[i]) == consumers[i as int]
+        &&& claims[i].released_by(#[trigger] stores[i])
+    }
 }
 
 impl<T, S: SlotStorage<T>> ClearReceipt<T, S> {
+    pub(in crate::queues) closed spec fn pending(&self, destination: ClearDestination) -> bool {
+        self.destination == Some(destination)
+    }
+
+    /// Consume the right to record this call, retaining its evidence for the caller.
+    pub(in crate::queues) proof fn record(tracked &mut self, destination: ClearDestination)
+        requires old(self).pending(destination),
+        ensures
+            forall|target| !(#[trigger] final(self).pending(target)),
+            forall|consumer, cleared| old(self).backs(consumer, cleared)
+                ==> #[trigger] final(self).backs(consumer, cleared),
+            forall|consumers, cleared, observed| old(self).backs_all(consumers, cleared, observed)
+                ==> #[trigger] final(self).backs_all(consumers, cleared, observed),
+    {
+        self.destination = None;
+    }
+
     /// Whether the receipt backs `cleared` as the result of clearing `consumer`.
     pub closed spec fn backs(&self, consumer: Consumer<T, Multi, S>, cleared: bool) -> bool {
-        if cleared {
+        &&& released_for(self.stores, self.claims, if cleared { seq![consumer] } else { Seq::empty() })
+        &&& if cleared {
             self.drained matches Some(done) && done.is_clearing()
                 && done.expected() == seq![consumer] && done.completed() == seq![consumer]
         } else {
             refusal_of(self.refused, consumer)
         }
     }
+
+    /// Whether the receipt backs `cleared` as the result of clearing every one of `consumers`
+    /// in turn: the finished drain of all of them, or the refusal of the claim flag of the
+    /// consumer the attempts stopped at together with the release of exactly the claims taken
+    /// before it.
+    pub closed spec fn backs_all(
+        &self, consumers: Seq<Consumer<T, Multi, S>>, cleared: bool, observed: ClearObservation<Consumer<T, Multi, S>>,
+    ) -> bool {
+        &&& released_for(self.stores, self.claims, observed.2)
+        &&& if cleared {
+            self.drained matches Some(done) && done.is_clearing()
+                && done.expected() == consumers && done.completed() == consumers
+        } else {
+            &&& 0 < observed.0.len() <= consumers.len()
+            &&& refusal_of(self.refused, consumers[observed.0.len() - 1])
+            &&& self.released matches Some(done) && !done.is_clearing()
+                && done.completed() == consumers.take(observed.0.len() - 1)
+        }
+    }
+}
+
+/// What a clear of `consumers` reports: one claim attempt per consumer up to the first refusal,
+/// and the consumers it drained and released when it cleared them all.
+pub open spec fn clear_observed<P>(consumers: Seq<P>, cleared: bool, observed: ClearObservation<P>) -> bool {
+    &&& cleared ==> attempted_claims(consumers, consumers.len() as usize, observed.0)
+    &&& cleared ==> observed.1 == consumers && observed.2 == consumers
+    &&& !cleared ==> observed.1.len() == 0
+    &&& !cleared ==> observed.2 == consumers.take(observed.0.len() as int - 1)
+    &&& !cleared ==> 0 < observed.0.len() <= consumers.len()
+    &&& !cleared ==> attempted_claims(consumers, (observed.0.len() - 1) as usize, observed.0)
 }
 
 pub open spec fn attempted_claims<P>(consumers: Seq<P>, count: usize, attempts: Seq<ClaimAttempt<P>>) -> bool {
@@ -113,6 +187,12 @@ impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
             Some(count) => self.consumers().take(count as int),
             None => Seq::empty(),
         }
+    }
+
+    spec fn released_by(&self, stores: Stores) -> bool {
+        &&& stores_for(stores, self.acquired_prefix())
+        &&& forall|i: usize| i < self.acquired_prefix().len() ==>
+            self.prefix.unwrap()._tokens@[i].released_by(#[trigger] stores[i])
     }
 
     fn new(consumers: &'a [Consumer<T, Multi, S>]) -> (guard: Self)
@@ -178,20 +258,29 @@ impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
 impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
     #[inline]
     #[allow(clippy::mem_replace_option_with_none, reason = "Verus specifies that replacement opens no invariants")]
-    fn release(&mut self) -> (released: Ghost<Seq<Consumer<T, Multi, S>>>)
+    fn release(&mut self) -> ((released, done, stores): ReleasedClaims<T, S>)
         ensures
             final(self).count().is_none(),
             released@ == old(self).acquired_prefix(),
+            old(self).released_by(stores@),
+            !done@.is_clearing(),
+            done@.completed() == released@,
         opens_invariants [claim_namespace()]
         no_unwind
     {
         proof { use_type_invariant(&*self); }
+        let tracked mut stores = Stores::tracked_empty();
         let prefix = match replace(&mut self.prefix, None) {
             Some(prefix) => prefix,
-            _empty => return Ghost(Seq::empty()),
+            _empty => {
+                let tracked done = Progress::start_release(Seq::empty());
+                proof { assert(done.completed() =~= Seq::<Consumer<T, Multi, S>>::empty()); }
+                return (Ghost(Seq::empty()), Tracked(done), Tracked(stores));
+            },
         };
         let mut index = 0;
         let tracked mut tokens = prefix._tokens.get();
+        let ghost claims = tokens;
         let ghost expected = prefix.consumers@.take(prefix.claimed as int);
         let tracked mut released = Progress::start_release(expected);
         while index < prefix.claimed
@@ -201,96 +290,72 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
                 released.expected() == expected,
                 !released.is_clearing(),
                 released.completed() == expected.take(index as int),
+                stores_for(stores, released.completed()),
+                forall|i: usize| i < index ==> claims[i].released_by(#[trigger] stores[i]),
+                forall|i: usize| index <= i < prefix.claimed ==> (#[trigger] tokens[i]) == claims[i],
                 forall|i: usize| tokens.dom().contains(i) == (index <= i < prefix.claimed),
                 forall|i: usize| index <= i < prefix.claimed ==>
                     owner(#[trigger] tokens[i]) == prefix.consumers@[i as int],
             decreases prefix.claimed - index,
         {
             let tracked token = tokens.tracked_remove(index);
-            release_claim(&prefix.consumers[index], Tracked(token), Tracked(&mut released));
+            let Tracked(receipt) = release_claim(&prefix.consumers[index], Tracked(token), Tracked(&mut released));
+            proof { stores.tracked_insert(index, receipt); }
             proof { assert(released.completed() =~= expected.take(index as int + 1)); }
             index += 1;
         }
         proof { assert(released.completed() =~= expected); }
-        Ghost(released.completed())
+        (Ghost(released.completed()), Tracked(released), Tracked(stores))
     }
 
     #[inline]
-    fn finish(mut self) -> (released: Ghost<Seq<Consumer<T, Multi, S>>>)
-        ensures released@ == self.acquired_prefix(),
+    fn finish(mut self) -> ((released, done, stores): ReleasedClaims<T, S>)
+        ensures
+            released@ == self.acquired_prefix(),
+            self.released_by(stores@),
+            !done@.is_clearing(),
+            done@.completed() == released@,
         opens_invariants [claim_namespace()]
         no_unwind
     {
-        let released = self.release();
+        let (released, Tracked(done), stores) = self.release();
         forget_empty_claims(self);
-        released
+        (released, Tracked(done), stores)
     }
 
 }
 
+type ReleasedClaims<T, S> = (Ghost<Seq<Consumer<T, Multi, S>>>, Tracked<Progress<Consumer<T, Multi, S>>>, Tracked<Stores>);
 pub(in crate::queues) type ClearObservation<P> = (Seq<ClaimAttempt<P>>, Seq<P>, Seq<P>);
-type ClearReceived<T, S> = (
+pub(in crate::queues) type ClearReceived<T, S> = (
     bool, Ghost<ClearObservation<Consumer<T, Multi, S>>>, Tracked<ClearReceipt<T, S>>,
 );
-type ClearResult<T, S> = (bool, Ghost<ClearObservation<Consumer<T, Multi, S>>>);
 
+/// Clears every consumer in turn, stopping at the first claim that is refused. The receipt
+/// carries the finished drain of all of them, or the refusal that stopped it.
 #[inline]
 pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
-    consumers: &[Consumer<T, Multi, S>],
-    Tracked(permit): Tracked<ClearPermit<Consumer<T, Multi, S>>>,
+    consumers: &[Consumer<T, Multi, S>], Ghost(destination): Ghost<Option<ClearDestination>>,
 )
-    -> ((cleared, observed): ClearResult<T, S>)
-    requires permit.consumers() == consumers@,
+    -> ((cleared, observed, receipt): ClearReceived<T, S>)
     ensures
-        cleared ==> attempted_claims(consumers@, consumers@.len() as usize, observed@.0),
-        cleared ==> observed@.1 == consumers@ && observed@.2 == consumers@,
-        !cleared ==> observed@.1.len() == 0,
-        !cleared ==> observed@.2 == consumers@.take(observed@.0.len() as int - 1),
-        !cleared ==> 0 < observed@.0.len() <= consumers@.len(),
-        !cleared ==> attempted_claims(consumers@, (observed@.0.len() - 1) as usize, observed@.0),
-    opens_invariants any
-{
-    let (cleared, observed, _drained, _refused) = clear_with_evidence(consumers, Tracked(permit));
-    (cleared, observed)
-}
-
-/// What a clear leaves behind besides the observation: the drain progress when it cleared, or the
-/// refusal of the claim flag it met first when it did not.
-type ClearEvidence<T, S> = (
-    bool,
-    Ghost<ClearObservation<Consumer<T, Multi, S>>>,
-    Tracked<Option<Progress<Consumer<T, Multi, S>>>>,
-    Tracked<Option<FlagRefused>>,
-);
-
-#[inline]
-fn clear_with_evidence<T, S: SlotStorage<T>>(
-    consumers: &[Consumer<T, Multi, S>],
-    Tracked(permit): Tracked<ClearPermit<Consumer<T, Multi, S>>>,
-)
-    -> ((cleared, observed, drained, refused): ClearEvidence<T, S>)
-    requires permit.consumers() == consumers@,
-    ensures
-        cleared ==> attempted_claims(consumers@, consumers@.len() as usize, observed@.0),
-        cleared ==> observed@.1 == consumers@ && observed@.2 == consumers@,
-        !cleared ==> observed@.1.len() == 0,
-        !cleared ==> observed@.2 == consumers@.take(observed@.0.len() as int - 1),
-        !cleared ==> 0 < observed@.0.len() <= consumers@.len(),
-        !cleared ==> attempted_claims(consumers@, (observed@.0.len() - 1) as usize, observed@.0),
-        cleared ==> (drained@ matches Some(done) && done.is_clearing()
-            && done.expected() == consumers@ && done.completed() == consumers@),
-        !cleared ==> refusal_of(refused@, consumers@[observed@.0.len() - 1]),
+        destination matches Some(target) ==> receipt@.pending(target),
+        clear_observed(consumers@, cleared, observed@),
+        receipt@.backs_all(consumers@, cleared, observed@),
     opens_invariants any
 {
     let mut claims = ConsumerClaims::new(consumers);
     let (Ghost(attempts), Tracked(refused)) = claims.acquire();
     proof { use_type_invariant(&claims); }
     let _prefix = claims.prefix.as_ref().expect("the claims guard is active");
+    proof { assert(_prefix.valid()); }
+    let ghost acquired = _prefix._tokens@;
     let count = _prefix.claimed;
     let len = consumers.len();
     if count != len {
-        let Ghost(released) = claims.finish();
-        return (false, Ghost((attempts, Seq::empty(), released)), Tracked(None), Tracked(refused));
+        let (Ghost(released), Tracked(done), Tracked(stores)) = claims.finish();
+        let tracked receipt = ClearReceipt { destination, stores, claims: acquired, drained: None, released: Some(done), refused };
+        return (false, Ghost((attempts, Seq::empty(), released)), Tracked(receipt));
     }
     let tracked mut cleared = start_clear(consumers@, _prefix._tokens.borrow());
     let mut index = 0;
@@ -312,38 +377,36 @@ fn clear_with_evidence<T, S: SlotStorage<T>>(
         index += 1;
     }
     proof { assert(cleared.completed() =~= consumers@); }
-    let Ghost(released) = claims.finish();
-    (true, Ghost((attempts, cleared.completed(), released)), Tracked(Some(cleared)), Tracked(None))
+    let (Ghost(released), Tracked(_done), Tracked(stores)) = claims.finish();
+    let ghost completed = cleared.completed();
+    let tracked receipt = ClearReceipt { destination, stores, claims: acquired, drained: Some(cleared), released: None, refused: None };
+    (true, Ghost((attempts, completed, released)), Tracked(receipt))
 }
 
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     #[inline]
-    fn clear_single_evidence(&self) -> ((cleared, observed, receipt): ClearReceived<T, S>)
+    pub(crate) fn clear_single_evidence(&self) -> ((cleared, observed, receipt): ClearReceived<T, S>)
         ensures
             observed@.0 == seq![(*self, cleared)],
             cleared ==> observed@.1 == seq![*self] && observed@.2 == seq![*self],
             !cleared ==> observed@.1.len() == 0 && observed@.2.len() == 0,
             receipt@.backs(*self, cleared),
     {
-        let consumers = singleton(self);
-        let tracked permit = ClearPermit::for_consumer(*self);
-        let (cleared, observed, Tracked(drained), Tracked(refused)) = clear_with_evidence(consumers, Tracked(permit));
-        let tracked receipt = ClearReceipt { drained, refused };
-        proof { assert(consumers@ =~= seq![*self]); }
-        (cleared, observed, Tracked(receipt))
+        self.clear_single_for(Ghost(None))
     }
 
     #[inline]
-    pub(crate) fn clear_single_observed(&self)
-        -> ((cleared, observed): ClearResult<T, S>)
+    pub(in crate::queues) fn clear_single_for(&self, Ghost(destination): Ghost<Option<ClearDestination>>) -> ((cleared, observed, receipt): ClearReceived<T, S>)
         ensures
+            destination matches Some(target) ==> receipt@.pending(target),
             observed@.0 == seq![(*self, cleared)],
             cleared ==> observed@.1 == seq![*self] && observed@.2 == seq![*self],
             !cleared ==> observed@.1.len() == 0 && observed@.2.len() == 0,
+            receipt@.backs(*self, cleared),
     {
         let consumers = singleton(self);
-        let tracked permit = ClearPermit::for_consumer(*self);
-        clear_all(consumers, Tracked(permit))
+        proof { assert(consumers@ =~= seq![*self]); }
+        clear_all(consumers, Ghost(destination))
     }
 }
 
@@ -355,9 +418,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// ends the drain and leaves later items queued.
     /// Returns false without draining if a consumer is active.
     #[verus_spec(cleared =>
-        with Tracked(permit): Tracked<ClearPermit<Self>>
-            -> evidence: (Ghost<ClearObservation<Self>>, Tracked<ClearReceipt<T, S>>)
-        requires permit.consumers() == seq![*self],
+        with -> evidence: (Ghost<ClearObservation<Self>>, Tracked<ClearReceipt<T, S>>)
         ensures
             evidence.0@.0 == seq![(*self, cleared)],
             cleared ==> evidence.0@.1 == seq![*self] && evidence.0@.2 == seq![*self],

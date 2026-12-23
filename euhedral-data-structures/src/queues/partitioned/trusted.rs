@@ -5,8 +5,7 @@
 use super::super::chunk::sealed::Sealed as SlotSealed;
 use super::super::partition_traversal::PartitionEvent;
 #[cfg(verus_keep_ghost)]
-use super::super::queue::consumer_claims::attempted_claims;
-use super::super::queue::consumer_claims::{ClearObservation, clear_all, singleton};
+use super::super::queue::consumer_claims::{ClearObservation, ClearReceipt, clear_observed};
 #[cfg(verus_keep_ghost)]
 use super::drains::callbacks_ready;
 #[cfg(verus_keep_ghost)]
@@ -74,6 +73,46 @@ impl<H, T> DispatchHistory<H, T> {
             final(self).events() == old(self).events().push(event),
     {
         self._events = self._events.push(event);
+    }
+}
+
+impl<T, S: SlotStorage<T>> DispatchHistory<Consumer<T, Multi, S>, T> {
+    /// Records a clear of `consumer`, which the receipt of its claim backs.
+    pub(super) proof fn append_clear(
+        tracked &mut self, consumer: Consumer<T, Multi, S>, cleared: bool, tracked receipt: &mut ClearReceipt<T, S>,
+    )
+        requires
+            old(self).handles().contains(consumer),
+            old(receipt).pending((old(self).identity(), old(self).events().len(), false)),
+            old(receipt).backs(consumer, cleared),
+        ensures
+            final(self).matches(old(self).identity(), old(self).handles()),
+            final(self).events() == old(self).events().push(Dispatch::Clear(consumer, cleared)),
+            final(receipt).backs(consumer, cleared),
+            forall|target| !(#[trigger] final(receipt).pending(target)),
+    {
+        receipt.record((self.identity(), self.events().len(), false));
+        self.append(Dispatch::Clear(consumer, cleared));
+    }
+
+    /// Records a clear of every handle, which the receipt of its claims backs.
+    pub(super) proof fn append_clear_all(
+        tracked &mut self, cleared: bool, observed: ClearObservation<Consumer<T, Multi, S>>,
+        tracked receipt: &mut ClearReceipt<T, S>,
+    )
+        requires
+            clear_observed(old(self).handles(), cleared, observed),
+            old(receipt).pending((old(self).identity(), old(self).events().len(), true)),
+            old(receipt).backs_all(old(self).handles(), cleared, observed),
+        ensures
+            final(self).matches(old(self).identity(), old(self).handles()),
+            final(self).events() == old(self).events().push(
+                Dispatch::ClearAll(observed.0, observed.1, observed.2, cleared)),
+            final(receipt).backs_all(old(self).handles(), cleared, observed),
+            forall|target| !(#[trigger] final(receipt).pending(target)),
+    {
+        receipt.record((self.identity(), self.events().len(), true));
+        self.append(Dispatch::ClearAll(observed.0, observed.1, observed.2, cleared));
     }
 }
 
@@ -350,88 +389,6 @@ pub(super) fn offer_multi<T, S: SlotStorage<T>>(
     (result, Ghost((selected, supplied, result)))
 }
 
-pub uninterp spec fn producer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
-    producer: Producer<T, P, S>,
-) -> Queue<T, P, C, S>;
-
-pub uninterp spec fn consumer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
-    consumer: Consumer<T, C, S>,
-) -> Queue<T, P, C, S>;
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_producer<T, P: Role, C: Role, S: SlotStorage<T>>(
-    queue: &Queue<T, P, C, S>,
-) -> (producer: Option<Producer<T, P, S>>)
-    ensures
-        producer.is_some() ==> producer_queue(producer.unwrap()) == *queue,
-{
-    queue.try_issue_producer()
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_consumer<T, P: Role, C: Role, S: SlotStorage<T>>(
-    queue: &Queue<T, P, C, S>,
-) -> (consumer: Option<Consumer<T, C, S>>)
-    ensures
-        consumer.is_some() ==> consumer_queue(consumer.unwrap()) == *queue,
-{
-    queue.try_issue_consumer()
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_multi_producer<T, C: Role, S: SlotStorage<T>>(
-    queue: &Queue<T, Multi, C, S>,
-) -> (producer: Producer<T, Multi, S>)
-    ensures producer_queue(producer) == *queue,
-{
-    queue.producer()
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_multi_consumer<T, P: Role, S: SlotStorage<T>>(
-    queue: &Queue<T, P, Multi, S>,
-) -> (consumer: Consumer<T, Multi, S>)
-    ensures consumer_queue(consumer) == *queue,
-{
-    queue.consumer()
-}
-
-pub uninterp spec fn queue_parameters<T, P: Role, C: Role, S: SlotStorage<T>>(
-    queue: Queue<T, P, C, S>,
-) -> (usize, usize);
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
-    chunk_size: usize, max_pooled_chunks: usize, _prior: Ghost<Seq<Queue<T, P, C, S>>>,
-) -> (queue: Queue<T, P, C, S>)
-    ensures
-        queue_parameters(queue) == (chunk_size, max_pooled_chunks),
-        !_prior@.contains(queue),
-{
-    Queue::with_pool(chunk_size, max_pooled_chunks)
-}
-
-type InitialPartition<T, P, C, S> = (Queue<T, P, C, S>, Producer<T, P, S>, Consumer<T, C, S>);
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn make_queue_with_handles<T, P: Role, C: Role, S: SlotStorage<T>>(
-    chunk_size: usize, max_pooled_chunks: usize, _prior: Ghost<Seq<Queue<T, P, C, S>>>,
-) -> ((queue, producer, consumer): InitialPartition<T, P, C, S>)
-    ensures
-        queue_parameters(queue) == (chunk_size, max_pooled_chunks),
-        !_prior@.contains(queue),
-        producer_queue(producer) == queue,
-        consumer_queue(consumer) == queue,
-{
-    Queue::with_pool_and_handles(chunk_size, max_pooled_chunks)
-}
-
 type QueueSample<R, Q> = (R, Ghost<(Q, R)>);
 
 #[verifier::external_body]
@@ -559,79 +516,6 @@ pub(super) fn clear_single<T, S: SlotStorage<T>>(
     consumer.clear();
     proof { history.append(Dispatch::Clear(selected, true)); }
     (true, Ghost(selected))
-}
-
-#[verifier::reject_recursive_types(P)]
-pub tracked struct ClearPermit<P> {
-    ghost _consumers: Seq<P>,
-}
-
-impl<P> ClearPermit<P> {
-    pub closed spec fn consumers(&self) -> Seq<P> {
-        self._consumers
-    }
-
-    pub(in crate::queues) proof fn for_consumer(consumer: P) -> (tracked permit: Self)
-        ensures permit.consumers() == seq![consumer],
-    {
-        Self { _consumers: seq![consumer] }
-    }
-}
-
-#[inline]
-pub(super) fn clear_multi<T, S: SlotStorage<T>>(
-    consumer: &Consumer<T, Multi, S>,
-    Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-)
-    -> ((cleared, observation): ObservedClear<Consumer<T, Multi, S>>)
-    requires old(history).handles().contains(*consumer),
-    ensures
-        final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Clear(*consumer, cleared)),
-        observation@ == *consumer,
-{
-    let consumers = singleton(consumer);
-    let tracked permit = ClearPermit { _consumers: consumers@ };
-    let (cleared, _) = clear_all(consumers, Tracked(permit));
-    proof { history.append(Dispatch::Clear(*consumer, cleared)); }
-    (cleared, Ghost(*consumer))
-}
-
-type ObservedSetClear<P> = (bool, Ghost<ClearObservation<P>>);
-
-#[inline]
-pub(super) fn clear_partition_set<T, S: SlotStorage<T>>(
-    consumers: &[Consumer<T, Multi, S>],
-    Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-) -> ((cleared, observation): ObservedSetClear<Consumer<T, Multi, S>>)
-    requires old(history).handles() == consumers@,
-    ensures
-        final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(
-            Dispatch::ClearAll(observation@.0, observation@.1, observation@.2, cleared)),
-        cleared ==> attempted_claims(consumers@, consumers@.len() as usize, observation@.0),
-        cleared ==> observation@.1 == consumers@ && observation@.2 == consumers@,
-        !cleared ==> observation@.1.len() == 0,
-        !cleared ==> 0 < observation@.0.len() <= consumers@.len(),
-        !cleared ==> observation@.2 == consumers@.take(observation@.0.len() as int - 1),
-        !cleared ==> attempted_claims(consumers@, (observation@.0.len() - 1) as usize, observation@.0),
-{
-    let tracked permit = ClearPermit { _consumers: consumers@ };
-    let (cleared, Ghost(actions)) = clear_all(consumers, Tracked(permit));
-    proof { history.append(Dispatch::ClearAll(actions.0, actions.1, actions.2, cleared)); }
-    (cleared, Ghost(actions))
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn queue_max_pool<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
-    -> ((capacity, observation): QueueSample<usize, Queue<T, P, C, S>>)
-    ensures
-        observation@ == (*queue, capacity),
-        capacity == queue_parameters(*queue).1,
-{
-    let capacity = queue.max_pooled_chunks();
-    (capacity, Ghost((*queue, capacity)))
 }
 
 } // verus!

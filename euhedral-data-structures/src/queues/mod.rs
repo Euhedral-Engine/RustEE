@@ -45,6 +45,10 @@ pub use partitioned::{
     PartitionedSpscQueue,
 };
 pub use plain_queue::PlainQueue;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use queue::consumer_claims::ClearReceipt;
+#[cfg(verus_keep_ghost)]
+pub use queue::consumer_claims::ClearReceipt;
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/actual_arc_role_control.rs"]
 mod actual_arc_role_control;
@@ -82,6 +86,10 @@ const _: fn() = || {
     impl<T: Objective> AmbiguousIfObjective<u8> for T {}
 
     let _ = <crate::queues::core::assembly::activation::BoundedStart<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::activation::GrowingStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;

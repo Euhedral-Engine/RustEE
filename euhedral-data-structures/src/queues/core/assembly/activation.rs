@@ -9,7 +9,7 @@ pub(in crate::queues) use handles::{
     BoundedActors, BoundedHandleStart, bounded_slot_namespace, initial_producer_state,
 };
 
-use super::{Config, Core, FirstChunkSlots, QueueWord};
+use super::{Config, Core, FirstChunkSlots, QueueWord, RecyclerStart};
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::{Chunk, SlotStorage};
 use crate::queues::core::initial_chunk::InitialChunk;
@@ -35,6 +35,34 @@ pub(in crate::queues) tracked struct InitialQueueWords {
     pub(super) tracked head: HeadRight,
     pub(super) tracked entry: EntryCache,
     pub(super) tracked seen: ViewSeen,
+}
+
+/// Independent permissions left after adopting a growing Core.
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub tracked struct GrowingStart<T, S: SlotStorage<T>> {
+    pub(in crate::queues) tracked slots: FirstChunkSlots<T, S>,
+    pub(in crate::queues) tracked owner: InitialChunk<T, S>,
+    pub(in crate::queues) tracked words: InitialQueueWords,
+    pub(in crate::queues) tracked entry: (EntryRight, PointsTo<bool>),
+    pub(in crate::queues) tracked recycler: RecyclerStart<T, S>,
+}
+
+impl<T, S: SlotStorage<T>> Core<T, S> {
+    pub(in crate::queues) open spec fn starts_growing(
+        &self, mp: bool, max: usize, start: GrowingStart<T, S>,
+    ) -> bool {
+        &&& !self.configuration().bounded_mode()
+        &&& self.configuration().valid_credit_window()
+        &&& self.configuration().credit_window() == 2 * (self.ring_layout().slots() as int - 1)
+        &&& self.owns_first_chunk_slots(start.slots)
+        &&& self.has_growing_start_words(start.words)
+        &&& self.growing_first_chunk_matches(start.slots.0@, start.owner)
+        &&& start.owner.head_cell() == self.head_chunk_id()
+        &&& initial_entry_matches(*self, start.words, start.entry)
+        &&& start.owner.entry_location() == start.entry.0.word().loc()
+        &&& self.starts_recycler(mp, max, start.recycler)
+    }
 }
 
 impl InitialQueueWords {

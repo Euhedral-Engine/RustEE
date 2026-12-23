@@ -147,13 +147,23 @@ fn handles_issued_later_report_the_original_bound() {
 
 #[verus_verify]
 fn unbounded_queues_and_handles_report_the_sentinel<T, P: Role, C: Role, S: SlotStorage<T>>() {
-    let queue = Queue::<T, P, C, S>::new(3);
+    proof_decl! { let tracked start; }
+    let queue = {
+        proof_with! { => Tracked(start) }
+        Queue::<T, P, C, S>::new(3)
+    };
+    proof! { assert(queue.starts_growing(0, start)); }
     let bound = queue.capacity();
     proof! { assert(bound == u64::MAX); }
+    proof_decl! { let tracked start; }
     let (queue, producer, consumer) = {
-        proof_with! { => (_, _) }
+        proof_with! { => (_, _, Tracked(start)) }
         Queue::<T, P, C, S>::new_with_handles(3)
     };
+    proof! {
+        assert(queue.starts_growing(0, start));
+        assert(queue.issued_producer(&producer) && queue.issued_consumer(&consumer));
+    }
     let bound = queue.capacity();
     let producer_limit = producer.capacity();
     let consumer_limit = consumer.capacity();
@@ -163,13 +173,23 @@ fn unbounded_queues_and_handles_report_the_sentinel<T, P: Role, C: Role, S: Slot
     }
 
     proof! { lemma_pow2_pos((usize::BITS - 1) as nat); }
-    let pooled = Queue::<T, P, C, S>::with_pool(3, 1);
+    proof_decl! { let tracked start; }
+    let pooled = {
+        proof_with! { => Tracked(start) }
+        Queue::<T, P, C, S>::with_pool(3, 1)
+    };
+    proof! { assert(pooled.starts_growing(1, start)); }
     let bound = pooled.capacity();
     proof! { assert(bound == u64::MAX); }
+    proof_decl! { let tracked start; }
     let (pooled, producer, consumer) = {
-        proof_with! { => (_, _) }
+        proof_with! { => (_, _, Tracked(start)) }
         Queue::<T, P, C, S>::with_pool_and_handles(3, 1)
     };
+    proof! {
+        assert(pooled.starts_growing(1, start));
+        assert(pooled.issued_producer(&producer) && pooled.issued_consumer(&consumer));
+    }
     let bound = pooled.capacity();
     let producer_limit = producer.capacity();
     let consumer_limit = consumer.capacity();
