@@ -239,7 +239,6 @@ euhedral-data-structures/src/queues/partitioned/layout.rs DispatchIssuer objecti
 euhedral-data-structures/src/queues/partitioned/layout.rs PartitionRefusal objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackHistory objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackReceipt objective
-euhedral-data-structures/src/queues/partitioned/trusted.rs ClearPermit objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs Dispatch objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs DispatchHistory objective
 euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs Deliveries objective
