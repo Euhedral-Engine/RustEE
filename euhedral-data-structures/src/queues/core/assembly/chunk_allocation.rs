@@ -90,7 +90,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost after_pop = view@;
             ThreadView::contains_refl(after_pop);
         }
-        let chunk = if let Some(mut chunk) = popped {
+        #[allow(
+            clippy::unnecessary_unwrap,
+            reason = "moving the payload out with `if let` leaves a resolved-value assumption in the proof log"
+        )]
+        let chunk = if popped.is_some() {
+            let mut chunk = popped.unwrap();
             {
                 proof_with! { Tracked(&*view), Ghost(mp), Ghost(len), Ghost(head) => Tracked(packet) }
                 chunk.recover_vacancy();
