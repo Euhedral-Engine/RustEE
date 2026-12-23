@@ -278,6 +278,8 @@ euhedral-data-structures/src/queues/consumer_reader.rs ReaderEnrollment objectiv
 euhedral-data-structures/src/queues/consumer_reader.rs ReaderLease objective
 euhedral-data-structures/src/queues/verus/bounded_physical/front_loan.rs FrontWordLoan objective
 euhedral-data-structures/src/queues/verus/bounded_physical/initialization.rs InitializedWindow objective
+euhedral-data-structures/src/queues/verus/bounded_physical/parked.rs ParkMark objective
+euhedral-data-structures/src/queues/verus/bounded_physical/parked.rs ParkedReceipt objective
 euhedral-data-structures/src/queues/verus/bounded_physical/live.rs WriterProgress objective
 euhedral-data-structures/src/queues/verus/bounded_reuse_view.rs SlotRetirement objective
 euhedral-data-structures/src/queues/verus/bounded_spsc.rs BoundedKey objective
@@ -299,6 +301,7 @@ euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactBou
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactCommit objective
 euhedral-data-structures/src/queues/chunk/compact_payload/physical.rs CompactHistory objective
 euhedral-data-structures/src/queues/chunk/compact_payload/held_front.rs HeldCompactFront contains-negative
+euhedral-data-structures/src/queues/chunk/compact_payload/held_front.rs RestoredCompactFront objective
 euhedral-data-structures/src/queues/chunk/compact_payload/native.rs CompactLease contains-negative
 euhedral-data-structures/src/queues/chunk/tagged_payload.rs PublishedValue objective
 euhedral-data-structures/src/queues/chunk/tagged_payload.rs ReadableValue contains-negative
