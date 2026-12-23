@@ -31,6 +31,7 @@ use vstd::prelude::*;
 mod commit;
 mod compact_link;
 mod follow;
+mod linked_handoff;
 mod producer_progress;
 mod recycler_view;
 

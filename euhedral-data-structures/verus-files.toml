@@ -396,6 +396,7 @@ proven = [
     "tests/unit/queues/chunk/growing_boundary/commit.rs",
     "tests/unit/queues/chunk/growing_boundary/compact_link.rs",
     "tests/unit/queues/chunk/growing_boundary/follow.rs",
+    "tests/unit/queues/chunk/growing_boundary/linked_handoff.rs",
     "tests/unit/queues/chunk/growing_boundary/producer_progress.rs",
     "tests/unit/queues/chunk/growing_boundary/recycler_view.rs",
     "tests/unit/queues/chunk/multi_producer_head.rs",

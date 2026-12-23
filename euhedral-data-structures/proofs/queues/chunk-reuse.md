@@ -124,13 +124,26 @@ or new chunk, and the resize caller, are not composed yet. The return and
 allocation roles must retain their side rights through handoff and final
 cleanup.
 
-Open: the growing boundary fixture does not yet call the real chunk advance
-from evidence it built. Its premises that name a queue (the head chunk id, the
-head counter location, the recycler ring and the ring slot count) need a real
-queue, and the producer side stage and link evidence needs the allocator and
-the slot link to be proven. Until then the real advance is exercised only by
-the raw chunk retirement fixture, which takes the whole readiness as its own
-requirement.
+The linked handoff fixture (`growing_boundary/linked_handoff.rs`) runs the real
+`allocate_chunk` for a single-producer queue, the real `Core::link`, the real
+acquire observation of the LINK word and the real `sc_advance_chunk`. The
+advance's whole readiness comes from those calls: the staged successor, the
+publication, the link handoff, the tag and successor words after the link, the
+vacant remainder and link cell, and the successor chunk's entry right (the one
+the allocator returned and `Core::link` named as the activation). The fixture
+runs the producer and consumer on one thread view, so the consumer sees all the
+producer did; a weaker consumer view is not modeled.
+
+Inputs the fixture takes, each stated as a requirement: the old chunk's lease,
+successor word and `SlotRight` (see the supplier below); the old chunk's own
+entry right, which the allocator takes as the active marker; the consumer's
+head word, cursor, head chunk pointer and its view of the head word; the
+recycler ring and its two side rights; the producer tickets. The queue-naming
+premises (head chunk id, head counter location, ring slot count) are
+requirements on those inputs, not a built queue. The raw chunk retirement
+fixture still takes the whole readiness as its own requirement. The native
+`follow_selected_link` caller stays vacuous until a proven consumer slot loop
+supplies the same inputs.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is

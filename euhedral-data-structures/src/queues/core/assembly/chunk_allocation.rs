@@ -70,7 +70,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& allocated.1@.3.owner() == Some(old(tickets).unwrap().positions().head)
             },
     )]
-    pub(in crate::queues::core) fn allocate_chunk<const CONSUMER_ENTERED: bool>(
+    pub(in crate::queues) fn allocate_chunk<const CONSUMER_ENTERED: bool>(
         &self,
     ) -> *mut Chunk<T, S> {
         proof_decl! {

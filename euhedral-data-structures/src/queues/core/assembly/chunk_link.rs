@@ -10,6 +10,8 @@ use crate::queues::chunk::successor::verus::{LinkPublication, ReleasedSuccessor,
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::EntryRight;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::chunk_access::successor_activation;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
@@ -124,6 +126,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             linked.0@.matches(*final(successor)),
             linked.0@.custody() == next_lease,
             linked.0@.write() == linked.1@.successor(),
+            linked.0@.write().activation == successor_activation(entry),
             linked.1@.recorded_by(final(slot).tag),
             S::is_link(linked.1@.marker()),
             linked.1@.successor().slot
