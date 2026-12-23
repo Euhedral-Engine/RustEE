@@ -8,6 +8,7 @@ pub(super) mod chunk_history;
 pub(super) mod chunk_reuse;
 pub(super) mod chunk_window;
 pub(super) mod front_history;
+pub(super) mod growing_physical;
 pub(crate) mod ownership;
 pub(super) mod publication_registry;
 pub(super) mod queue_utils;
