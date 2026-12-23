@@ -603,17 +603,20 @@ impl BackingPred {
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row), final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
     {
-        match row {
-            UnitRow::Completed(right) => SettledRow::Completed(Self::settle_row(state, right)),
-            UnitRow::Departing(member) => {
-                let ghost mode = member.value();
-                state.0.current_handle(member.key(), mode, &state.1.0, &member);
-                match mode {
-                    MemberMode::Departing(unit, charge) =>
-                        SettledRow::Direct(state.0.depart(member.key(), unit, charge, &mut state.1.0, member)),
-                    _ => proof_from_false(),
-                }
-            },
+        if row.release.is_some() {
+            let tracked right = row.release.tracked_unwrap();
+            let tracked settled = Self::settle_row(state, right);
+            SettledRow { settled: Some(settled), direct: None }
+        } else {
+            let tracked member = row.departing.tracked_unwrap();
+            let ghost mode = member.value();
+            state.0.current_handle(member.key(), mode, &state.1.0, &member);
+            let ghost (unit, charge) = match mode {
+                MemberMode::Departing(unit, charge) => (unit, charge),
+                _ => proof_from_false(),
+            };
+            let tracked direct = state.0.depart(member.key(), unit, charge, &mut state.1.0, member);
+            SettledRow { settled: None, direct: Some(direct) }
         }
     }
 

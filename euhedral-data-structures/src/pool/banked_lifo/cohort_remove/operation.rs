@@ -13,7 +13,7 @@ use super::super::tagged::tag;
 use super::super::trusted::active_chain::{EpochRegistration, RootEdit, root_epoch};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::{
-    BackingPred, ChargeRole, MemberId, MemberKey, MemberMode, RecordSupport, SettledRow, UnitRow,
+    BackingPred, ChargeRole, MemberId, MemberKey, MemberMode, RecordSupport, UnitRow,
     same_record_units,
 };
 #[cfg(verus_keep_ghost)]
@@ -799,13 +799,10 @@ impl BankedLifo {
             let tracked released;
         }
         proof_with! { Tracked(&mut *view), Tracked(units), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(None),
-        Tracked(Some(UnitRow::Departing(handle))) => Tracked(released) }
+        Tracked(Some(UnitRow { release: None, departing: Some(handle) })) => Tracked(released) }
         self.release_record(record, 1);
         proof_decl! {
-            let tracked handle = match released.7.tracked_unwrap() {
-                SettledRow::Direct(handle) => handle,
-                SettledRow::Completed(_) => proof_from_false(),
-            };
+            let tracked handle = released.7.tracked_unwrap().direct.tracked_unwrap();
             ActorPhase::holds_own_member(handle.key());
             let tracked uncount_credit = create_open_invariant_credit();
             if raw.is_some() {

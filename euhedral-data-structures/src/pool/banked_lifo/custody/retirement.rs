@@ -175,14 +175,12 @@ impl BankedLifo {
             let tracked settled = if inert.is_some() {
                 let tracked credit = create_open_invariant_credit();
                 let tracked backing = self.backing.borrow();
-                let tracked right = match inert.tracked_unwrap() {
-                    UnitRow::Completed(right) => right,
-                    UnitRow::Departing(_) => proof_from_false(),
-                };
+                let tracked right = inert.tracked_unwrap().release.tracked_unwrap();
                 let tracked settled;
                 open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                     BackingPred::opened(backing.constant(), &registered);
-                    settled = SettledRow::Completed(BackingPred::settle_inert(&mut registered, right));
+                    let tracked done = BackingPred::settle_inert(&mut registered, right);
+                    settled = SettledRow { settled: Some(done), direct: None };
                 });
                 Some(settled)
             } else { None };
