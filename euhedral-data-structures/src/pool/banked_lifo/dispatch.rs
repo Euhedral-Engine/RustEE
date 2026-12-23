@@ -17,11 +17,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-pub(in crate::pool) use proof::{SlotCustody, TaggedStep, slot_custody};
+pub(in crate::pool) use proof::{ReadyOnRollover, SlotCustody, TaggedStep, slot_custody};
 
 verus! {
-
-pub(in crate::pool) type ReadyOnRollover = Option<CohortReady>;
 
 impl BankedLifo {
     pub(in crate::pool) open spec fn holds_slot(
