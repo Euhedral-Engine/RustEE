@@ -3,12 +3,14 @@
 
 use crate::queues::chunk::link_clear::{LinkClearance, expose_tagged_link_words};
 use crate::queues::chunk::raw_owner::ChunkLease;
-use crate::queues::chunk::successor::verus::{LinkPublication, StagedSuccessor, SuccessorRead};
+use crate::queues::chunk::successor::verus::{
+    LinkHandoff, LinkPublication, StagedSuccessor, SuccessorRead,
+};
 use crate::queues::chunk::{Chunk, EMPTY, TaggedSlot};
 use crate::queues::queue_utils::LINK;
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, StoreData, group_view_history, load_acquire, store_relaxed,
+    AtomicPointsTo, StoreData, group_view_history, store_relaxed,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use std::sync::atomic::Ordering;
@@ -24,6 +26,7 @@ broadcast use group_view_history;
     with Tracked(tag): Tracked<&mut AtomicPointsTo<u8>>,
         Tracked(next): Tracked<&mut AtomicPointsTo<*mut Chunk<u64>>>,
         Tracked(staged): Tracked<StagedSuccessor<u64, TaggedSlot<u64>>>,
+        Tracked(acquired): Tracked<LinkHandoff<Chunk<u64>>>,
         Tracked(publication): Tracked<&LinkPublication<Chunk<u64>, u8>>,
         Tracked(seen): Tracked<&mut ViewSeen>, Ghost(activation): Ghost<(CellId, nat)>
         -> traversal: (Tracked<ChunkLease<u64>>, Ghost<StoreData>, Ghost<StoreData>,
@@ -33,6 +36,7 @@ broadcast use group_view_history;
         slot.state.loc() == old(tag).loc(),
         staged.matches(*old(next)), staged.write().activation == Some(activation),
         staged.write() == publication.successor(),
+        acquired.acquired_from(publication, old(seen)@),
         publication.recorded_by(*old(tag)), publication.marker() == LINK,
         sees_latest(*old(tag), old(seen)@, publication.receipt().timestamp),
     ensures
@@ -64,22 +68,10 @@ broadcast use group_view_history;
 )]
 pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *mut Chunk<u64> {
     proof_decl! {
-        let ghost before_link_read = seen@;
+        let ghost before_follow = seen@;
         let ghost prior_tag = *tag;
-        let tracked observed;
-        let ghost link_read;
-    }
-    let word = {
-        proof_with! { Tracked(&*tag), Tracked(seen), Tracked(Some(publication)) => (Tracked(observed), Ghost(link_read)) }
-        slot.state.observe_link::<Chunk<u64>>()
-    };
-    proof_decl! {
-        assert(load_acquire(*tag, before_link_read, seen@, word, link_read.timestamp, link_read.message_view));
-        assert(link_read.timestamp == publication.receipt().timestamp);
-        assert(word == LINK);
         publication.expose_record(*tag);
-        expose_tagged_link_words(slot, word);
-        let tracked acquired = observed.tracked_unwrap();
+        expose_tagged_link_words(slot, LINK);
         let tracked reset_right;
         let tracked owner;
         let ghost cleared;
@@ -92,7 +84,7 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
     proof_decl! {
         let ghost followed = reset_right;
         let ghost followed_view = seen@;
-        tag.get_timestamp_monotonic(seen@, before_link_read);
+        tag.get_timestamp_monotonic(seen@, before_follow);
     }
     let _clear = verus_exec_expr! { unsafe {
         slot.clear_followed_link(Tracked(tag), Tracked(seen), Ghost(reset_right.link_receipt()))
@@ -110,6 +102,7 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
         owner.expose_allocation_identity();
         assert(tag.hist().get_value(cleared.timestamp) == Some(EMPTY));
         tag.get_timestamp_monotonic(seen@, after_clear);
+        ThreadView::contains_trans(seen@, after_clear, cleared.message_view);
         ThreadView::contains_trans(seen@, after_clear, followed_view);
         ThreadView::contains_trans(seen@, followed_view, owner.initialized_at());
         assert(tag.hist().thread_view(cleared.timestamp) == cleared.message_view);

@@ -4,25 +4,33 @@
 use crate::queues::chunk::assembly::vacancy::packet::{later_vacancy, vacant_chunk};
 use crate::queues::chunk::assembly::vacancy::{entry_ready, live_accepts, live_required_view};
 use crate::queues::chunk::boxed_storage::VacantChunk;
-use crate::queues::chunk::empty_slots::tagged_vacancy_but_matches;
 use crate::queues::chunk::raw_owner::ChunkLease;
+use crate::queues::chunk::retirement::verus::{TaggedLife, read_tagged_link, tagged_key};
 use crate::queues::chunk::sealed::Sealed;
 use crate::queues::chunk::successor::verus::SuccessorRead;
 use crate::queues::chunk::tagged_allocation::{
-    add_tagged_vacancy, no_tagged_vacancy, vacancy_but_one,
+    TaggedInitialization, initialized_tagged, match_tagged_vacancy, project_initial_tag,
+    tagged_vacancy_later, take_tagged_vacancy,
 };
-use crate::queues::chunk::{Chunk, ChunkPool, EMPTY, FULL, TaggedSlot};
+use crate::queues::chunk::tagged_payload::PublishedValue;
+use crate::queues::chunk::tagged_payload::physical::{PublicationParts, TaggedCell};
+use crate::queues::chunk::{Chunk, ChunkPool, EMPTY, FULL, LINK, TaggedSlot};
 use crate::queues::core::ConsumerState;
 use crate::queues::core::assembly::HeadChunkPointsTo;
 use crate::queues::sp_access::verus::{
     EntryPublication, EntryRight, HeadCursor, HeadFloor, HeadRight,
 };
 use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
+use crate::queues::verus::growing_physical::life::{Hold, Life, PosState, Reader};
+use crate::queues::verus::growing_physical::tickets::empty_tickets;
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::group_view_history;
+use euhedral_weak_memory::thread_view::ViewAt;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
 
 use std::ptr;
 use std::sync::atomic::Ordering;
@@ -38,21 +46,131 @@ mod slot_custody;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
+
+proof fn begin_predecessor(
+    slots_seq: Seq<TaggedSlot<u64>>, tracked initial: TaggedInitialization<u64>, tracked seen: &mut ViewSeen,
+) -> (tracked out: (TaggedLife<u64>, GhostVar<Reader<PublicationParts<u64>, TaggedCell<u64>>>))
+    requires slots_seq.len() == 2, initialized_tagged(slots_seq, initial.0, initial.1@), old(seen)@.contains(initial.1@),
+    ensures
+        final(seen)@.contains(old(seen)@),
+        out.0.valid(), out.0.key == tagged_key(slots_seq, 0, final(seen)@, out.0.key.registry, out.1.id()),
+        out.0.end == 0, out.0.consumed == 0, out.0.frozen.is_none(), out.0.floor == final(seen)@,
+        out.1@.floor == final(seen)@, out.1@.hold == Hold::Free, out.1@.consumed == 0,
+        out.0.points[0] == initial.0[0].1, out.0.points[1] == initial.0[1].1,
+        out.0.empties[0] == initial.0[0].2@.0, out.0.empties[1] == initial.0[1].2@.0,
+{
+    project_initial_tag(slots_seq, initial, 0);
+    project_initial_tag(slots_seq, initial, 1);
+    let tracked (mut slots, slot_view) = initial;
+    let tracked (last_value, last_tag, Ghost(last_start)) = slots.tracked_remove(0);
+    let tracked (link_cell, tag, Ghost(start)) = slots.tracked_remove(1);
+    let tracked (item_cell, initial_seen) = ViewAt::new_incl(last_value, *seen);
+    let tracked (link_payload, final_seen) = ViewAt::new_incl(link_cell, initial_seen);
+    *seen = final_seen;
+    let tracked (instance, ticket) = empty_tickets(0);
+    let tracked (reader_auth, reader) = GhostVarAuth::new(Reader {
+        consumed: 0, hold: Hold::Free, floor: seen@,
+        lent: None::<PublicationParts<u64>>, taken: None::<TaggedCell<u64>>,
+    });
+    let ghost key = tagged_key(slots_seq, 0, seen@, instance.id(), reader.id());
+    let tracked mut vacant = Map::tracked_empty();
+    vacant.tracked_insert(0usize, item_cell);
+    vacant.tracked_insert(1usize, link_payload);
+    let tracked mut points = Map::tracked_empty();
+    last_tag.get_timestamp_monotonic(seen@, slot_view@);
+    tag.get_timestamp_monotonic(seen@, slot_view@);
+    points.tracked_insert(0usize, last_tag);
+    points.tracked_insert(1usize, tag);
+    let ghost empty = Map::empty().insert(0usize, last_start.0).insert(1usize, start.0);
+    match_tagged_vacancy(slots_seq, 0, item_cell, seen@);
+    match_tagged_vacancy(slots_seq, 1, link_payload, seen@);
+    assert forall |i: usize, e: TaggedCell<u64>, a: ThreadView, b: ThreadView|
+        #[trigger] (key.vacant)(i, e, a) && #[trigger] b.contains(a)
+        implies (key.vacant)(i, e, b) by {
+        tagged_vacancy_later(slots_seq, i, e, a, b);
+    }
+    assert(key.sound());
+    let tracked life = Life::begin(key, instance, ticket, reader_auth, vacant, points, empty);
+    (life, reader)
+}
 }
 
 #[verus_verify]
+#[verus_spec(
+    with Ghost(slots_seq): Ghost<Seq<TaggedSlot<u64>>>, Ghost(stamp): Ghost<nat>,
+        Tracked(life): Tracked<&mut TaggedLife<u64>>,
+        Tracked(reader): Tracked<&mut GhostVar<Reader<PublicationParts<u64>, TaggedCell<u64>>>>,
+        Tracked(seen): Tracked<&mut ViewSeen> -> prior_slot_seen: Ghost<ThreadView>
+    requires
+        slots_seq.len() == 2, slots_seq[0] == *slot,
+        old(life).valid(), old(life).consumed == 0, old(life).state(0) == PosState::Published,
+        old(life).key == tagged_key(slots_seq, 0, old(life).key.initial, old(life).key.registry, old(reader).id()),
+        old(reader)@.hold == Hold::Free, old(reader)@.consumed == 0, old(seen)@.contains(old(reader)@.floor),
+        old(life).records[0].0.value().value() == 37,
+        old(life).points[0].hist().get_value(stamp) == Some(FULL),
+        sees_latest(old(life).points[0], old(seen)@, stamp),
+    ensures
+        final(life).valid(), final(life).key == old(life).key, final(life).consumed == 1,
+        final(life).points[1] == old(life).points[1],
+        final(reader).id() == old(reader).id(), final(reader)@.hold == Hold::Free,
+        final(reader)@.consumed == 1, final(seen)@.contains(final(reader)@.floor),
+        final(seen)@.contains(old(seen)@), final(seen)@.contains(prior_slot_seen@),
+        final(seen)@.contains(final(life).points[0].hist().thread_view(final(life).empties[0])),
+    opens_invariants none
+)]
+fn consume_before_link(slot: &TaggedSlot<u64>) {
+    use euhedral_weak_memory::atomic_weak::load_acquire;
+    proof_decl! { life.slot_words(0); }
+    proof_decl! {
+        let tracked last_tag = life.points.tracked_borrow(0);
+        let ghost acquired;
+        let ghost before_read = seen@;
+    }
+    let state = {
+        proof_with! { Tracked(last_tag), Tracked(seen), Tracked(None) => (_, Ghost(acquired)) }
+        slot.state.observe_link::<Chunk<u64>>()
+    };
+    proof_decl! {
+        assert(load_acquire(*last_tag, before_read, seen@, state, acquired.timestamp, acquired.message_view));
+        assert(acquired.timestamp == stamp);
+        assert(state == FULL);
+        let tracked record = life.lend(reader, acquired, before_read, seen@, state);
+        let tracked full = PublishedValue::unpack_recorded(slots_seq, 0, record, life.points[0], life.messages[0].unwrap());
+        let tracked readable = full.access(slot, life.points[0], *seen);
+        let ghost loaned = *life;
+        let ghost before_clear = seen@;
+        let tracked mut last_tag = life.extract_word(0);
+        let tracked retired0;
+        let ghost last_clear;
+        let ghost prior_slot_seen;
+    }
+    let item = {
+        proof_with! { Tracked(readable), Tracked(&mut last_tag), Tracked(seen) => (Tracked(retired0), Ghost(last_clear), Ghost(prior_slot_seen)) }
+        slot.take_payload()
+    };
+    proof! {
+        assert(item == 37);
+        match_tagged_vacancy(slots_seq, 0, retired0, seen@);
+        let tracked cell = life.take(loaned, reader, retired0, last_tag, last_clear, before_clear, prior_slot_seen, seen@);
+        life.retire(reader, cell);
+        assert(last_tag.hist().get_value(last_clear.timestamp) == Some(EMPTY));
+    }
+    proof_with! { |= Ghost(prior_slot_seen) }
+    ()
+}
+
+#[verus_verify]
+#[verifier::rlimit(36)]
 fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
     use crate::queues::chunk::empty_slots::{
         tagged_initialization_matches, tagged_physical_cell_matches,
     };
     use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw};
-    use crate::queues::chunk::tagged_allocation::project_initial_tag;
     use crate::queues::core::ProducerState;
     use crate::queues::core_config::Config;
     use crate::queues::queue_utils::{INCREMENT, rounded_power_of_two};
     use crate::queues::sp_access::{ChunkEntry, QueueWord};
     use crate::queues::verus::sp_credit::represents;
-    use euhedral_weak_memory::atomic_weak::load_acquire;
     use vstd::arithmetic::power2::lemma_pow2_unfold;
     use vstd::arithmetic::power2::pow2;
 
@@ -124,18 +242,20 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         tagged_initialization_matches(original.chunk_value().slot_values(), initial);
         project_initial_tag(original.chunk_value().slot_values(), initial, 0);
         project_initial_tag(original.chunk_value().slot_values(), initial, 1);
-        let tracked (mut slots, slot_view) = initial;
-        let tracked (last_value, mut last_tag, Ghost(last_start)) = slots.tracked_remove(0);
-        let tracked (link_cell, mut tag, Ghost(start)) = slots.tracked_remove(1);
+        let tracked slot_view = initial.1;
+        let ghost last_start = initial.0[0].2@;
+        let ghost start = initial.0[1].2@;
         let tracked (ring, _, mut ring_tail, recycler_seen) = recycle_parts;
         let tracked mut seen = owned_seen.join(next_seen).join(slot_view).join(recycler_seen).join(credit_seen).join(tail_initial_view);
         ThreadView::contains_refl(owned_seen@);
-        let ghost last_clear;
-        let ghost prior_slot_seen;
+        let ghost slots_seq = original.chunk_value().slot_values();
+        let tracked (mut life, mut reader) = begin_predecessor(slots_seq, initial, &mut seen);
+        life.first_round_seen();
+        let tracked (item_claim, item_cell) = life.claim(seen@);
+        let tracked last_value = take_tagged_vacancy(slots_seq, 0, item_cell, seen@, seen);
+        let ghost claimed = life;
+        let tracked mut last_tag = life.extract_word(0);
         let tracked filled;
-        let tracked slot0_seen;
-        let tracked slot0_cell;
-        let tracked retired0;
     }
     {
         let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
@@ -148,6 +268,8 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
             slot.publish_payload(37);
         }
         proof_decl! {
+            let tracked record = filled.pack_recorded(slots_seq, 0, last_tag);
+            life.publish(claimed, item_claim, record, last_tag, FULL, filled.receipt(), filled.staged_view(), seen@);
             assert(tickets.positions().tail == 0);
             assert(INCREMENT == 2) by (compute);
             assert(represents(2, tickets.positions().tail + 1 * INCREMENT as int));
@@ -157,47 +279,6 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
             proof_with! { Tracked(&mut tickets), Tracked(&mut seen), Ghost(stamps), Ghost(1) => _ }
             tail_word.sp_publish_tail(2);
         }
-    }
-    proof_decl! { let tracked mut cursor; }
-    let first_head = {
-        proof_with! { Tracked(&head_right), Tracked(&mut seen), Ghost(1) => (Tracked(cursor), _) }
-        head_word.sc_load_head()
-    };
-    {
-        let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
-        let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(0) } };
-        proof_decl! {
-            let ghost acquired;
-            let ghost before_read = seen@;
-        }
-        let state = {
-            proof_with! { Tracked(&last_tag), Tracked(&mut seen), Tracked(None) => (_, Ghost(acquired)) }
-            slot.state.observe_link::<Chunk<u64>>()
-        };
-        proof_decl! {
-            assert(load_acquire(last_tag, before_read, seen@, state, acquired.timestamp, acquired.message_view));
-            assert(acquired.timestamp == filled.receipt().timestamp);
-            assert(state == FULL);
-            let tracked readable = filled.access(slot, last_tag, seen);
-        }
-        let item = {
-            proof_with! { Tracked(readable), Tracked(&mut last_tag), Tracked(&mut seen) => (Tracked(retired0), Ghost(last_clear), Ghost(prior_slot_seen)) }
-            slot.take_payload()
-        };
-        proof! {
-            assert(item == 37);
-            slot0_seen = seen;
-            slot0_cell = retired0.into_inner(seen);
-            assert(last_tag.hist().get_value(last_clear.timestamp) == Some(EMPTY));
-        }
-    }
-    let boundary_ticket = {
-        proof_with! { Tracked(&mut cursor) }
-        QueueWord::sc_advance::<false>(first_head)
-    };
-    {
-        proof_with! { Tracked(&mut head_right), Tracked(&mut seen), Tracked(cursor) => _ }
-        head_word.sc_publish_head(boundary_ticket);
     }
     proof_decl! {
         let tracked mut pending_tickets = Some(tickets);
@@ -244,7 +325,6 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(1) } };
         proof_decl! {
             next.get_timestamp_monotonic(seen@, next_seen@);
-            tag.get_timestamp_monotonic(seen@, slot_view@);
         }
         {
             proof_with! { Tracked(&mut next), Tracked(&mut seen), Tracked(new_lease), Tracked(new_view), Tracked(Some(&successor_entry)), Ghost(slot.state.loc()), Ghost(null_stamp) => (Tracked(staged), Tracked(staged_link), _) }
@@ -261,6 +341,12 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
                 &tail_point, &owner, &first_entry, &next_tickets, &seen, config.ring_layout(), 2, tail_stamp,
             );
             let tracked producer_receipt;
+            life.first_round_seen();
+            let tracked (claim, link_cell) = life.claim(seen@);
+            let tracked frozen = life.freeze(claim);
+            let ghost before_store = life;
+            let tracked mut tag = life.extract_word(1);
+            tag.get_timestamp_monotonic(seen@, slot_view@);
         }
         {
             proof_with! { Tracked(&mut tag), Tracked(&mut seen), Tracked(bound), Tracked(&next), Ghost(start.0) => (Tracked(published), Tracked(producer_receipt)) }
@@ -269,6 +355,12 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         proof! {
             assert(seen@.contains(before_link));
             released = producer_receipt.tracked_unwrap();
+            let ghost write = published.receipt();
+            let tracked record = (link_cell, Ghost((write, tag.loc())));
+            tagged_vacancy_later(slots_seq, 1, link_cell, frozen.mark@.seen, write.message_view);
+            life.link(before_store, frozen, record, tag, LINK, write, before_link, seen@);
+            assert(life.consumed == 0 && life.state(0) == PosState::Published);
+            assert(life.frozen == Some(1) && life.state(1) == PosState::Linked);
         }
     }
     proof_decl! {
@@ -279,32 +371,70 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         let ghost followed_reset;
         let ghost linked_next = next;
     }
+    proof_decl! { let ghost prior_slot_seen; }
+    proof_decl! { let tracked mut cursor; }
+    let first_head = {
+        proof_with! { Tracked(&head_right), Tracked(&mut seen), Ghost(1) => (Tracked(cursor), _) }
+        head_word.sc_load_head()
+    };
+    {
+        let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
+        let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(0) } };
+        proof_decl! { life.points[0].get_timestamp_monotonic(seen@, producer_view@); }
+        proof_with! { Ghost(slots_seq), Ghost(filled.receipt().timestamp), Tracked(&mut life), Tracked(&mut reader),
+        Tracked(&mut seen) => Ghost(prior_slot_seen) }
+        consume_before_link(slot);
+    }
+    let boundary_ticket = {
+        proof_with! { Tracked(&mut cursor) }
+        QueueWord::sc_advance::<false>(first_head)
+    };
+    {
+        proof_with! { Tracked(&mut head_right), Tracked(&mut seen), Tracked(cursor) => _ }
+        head_word.sc_publish_head(boundary_ticket);
+    }
     proof_decl! { let tracked mut cursor; }
     let head_ticket = {
         proof_with! { Tracked(&head_right), Tracked(&mut seen), Ghost(1) => (Tracked(cursor), _) }
         head_word.sc_load_head()
     };
+    proof_decl! {
+        assert(cursor.position().logical() == 2 * reader@.consumed);
+        assert(successor_entry.start() == cursor.position().logical());
+        let tracked vacancy_rest;
+        let tracked link_cell;
+        let tracked mut tag;
+    }
     let followed = {
         let chunk = verus_exec_expr! { unsafe { borrow_raw(old_pointer, Tracked(&owner), Tracked(&seen)) } };
         let slot = verus_exec_expr! { unsafe { chunk.slot_by_index(1) } };
-        proof_with! { Tracked(&mut tag), Tracked(&mut next), Tracked(staged), Tracked(&published),
+        proof_decl! {
+            let ghost before = seen@;
+            let ghost link_read;
+            let tracked observed;
+            let tracked point = life.points.tracked_borrow(1);
+            point.get_timestamp_monotonic(seen@, producer_view@);
+        }
+        let word = {
+            proof_with! { Tracked(point), Tracked(&mut seen), Tracked(Some(&published)) => (Tracked(observed), Ghost(link_read)) }
+            slot.state.observe_link::<Chunk<u64>>()
+        };
+        proof_decl! {
+            assert(word == LINK);
+            assert(link_read.timestamp == published.receipt().timestamp);
+            let tracked acquired = observed.tracked_unwrap();
+            let tracked result = read_tagged_link(slots_seq, life, &reader, &published, &acquired, before, seen);
+            vacancy_rest = result.0;
+            link_cell = result.1;
+            tag = result.2;
+        }
+        proof_with! { Tracked(&mut tag), Tracked(&mut next), Tracked(staged), Tracked(acquired), Tracked(&published),
         Tracked(&mut seen), Ghost(successor_entry.activation()) =>
         (Tracked(new_owner), Ghost(cleared), Ghost(reset), Ghost(followed_reset)) }
         follow::follow_and_clear(chunk, slot)
     };
     proof_decl! { let ghost (followed_read, before_reset, after_reset) = followed_reset; }
     proof_decl! {
-        let ghost slots_seq = original.chunk_value().slot_values();
-        let ghost all_slots = |i: usize| i < slots_seq.len();
-        let tracked vacancy_seed = no_tagged_vacancy(slots_seq, slot0_seen);
-        ThreadView::contains_refl(slot0_seen@);
-        let tracked vacancy_rest = add_tagged_vacancy(slots_seq, vacancy_seed, all_slots, 0, slot0_cell,
-            last_tag, last_clear.timestamp, slot0_seen);
-        assert(slots_seq.len() == 2);
-        vacancy_but_one(slots_seq, vacancy_rest, |i: usize| all_slots(i) && i != 0, 1);
-        tagged_vacancy_but_matches(slots_seq, vacancy_rest, 1, link_cell);
-        assert(vacancy_rest.1@ == slot0_seen@);
-        assert(seen@.contains(slot0_seen@));
         assert(seen@.contains(TaggedSlot::<u64>::vacancy_view(vacancy_rest)));
         let tracked full = TaggedSlot::<u64>::complete_vacancy(slots_seq, vacancy_rest, 1, link_cell, tag,
             cleared.timestamp, seen);
