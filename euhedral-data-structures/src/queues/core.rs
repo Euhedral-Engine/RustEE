@@ -200,6 +200,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// # Safety
     ///
     /// The sole producer has exhausted the current chunk's epoch at `tail`.
+    #[inline]
     unsafe fn sp_make_room(&self, tail: i64) -> Option<i64> {
         if self.config.is_bounded() {
             // SAFETY: a bounded queue stays in its initial chunk.
@@ -208,14 +209,30 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
         // SAFETY: this queue has one active producer, which owns this entry cache.
         let waiting_for_entry = unsafe { self.producer.waiting() };
+        // SAFETY: a clear cache means the initial chunk or an acquired entry.
+        if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
+            return Some(epoch);
+        }
+        // SAFETY: refresh found no credit, or the producer still waits for entry.
+        Some(unsafe { self.sp_grow(tail, waiting_for_entry) })
+    }
+
+    /// Starts a successor chunk once the producer has entered its current one.
+    ///
+    /// # Safety
+    ///
+    /// The sole producer has exhausted the epoch at `tail`, and `waiting_for_entry` is its cache.
+    #[cold]
+    #[inline(never)]
+    unsafe fn sp_grow(&self, tail: i64, waiting_for_entry: &mut bool) -> i64 {
         if *waiting_for_entry {
             // SAFETY: this producer cannot retire the tail chunk before linking its successor.
             // Entry orders the following head sample after this activation's boundary store.
             unsafe { self.producer.observe_tail_entry(waiting_for_entry) };
-        }
-        // SAFETY: a clear cache means the initial chunk or an acquired entry.
-        if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
-            return Some(epoch);
+            // SAFETY: entry has been acquired when the cache is clear.
+            if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
+                return epoch;
+            }
         }
 
         let old = self.producer.read_chunk();
@@ -223,7 +240,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ChunkEntry::wait_for_entry(waiting_for_entry);
         unsafe { self.link(old, next, tail) };
         // SAFETY: This producer just published the successor at its exhausted tail.
-        Some(unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) })
+        unsafe { self.producer.advance_linked_chunk(next, tail, &self.config) }
     }
 
     /// # Safety
