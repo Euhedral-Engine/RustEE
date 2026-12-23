@@ -13,8 +13,9 @@ use crate::queues::core::assembly::activation::physical::physical_cells;
 use crate::queues::sp_access::verus::EntryCache;
 use crate::queues::sp_access::verus::HeadFloor;
 use crate::queues::verus::bounded_physical::live::{
-    PhysicalWriter, WriterProgress, live_parts_valid,
+    PhysicalWriter, WriterProgress, live_parts_valid, unpark_reader,
 };
+use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
 use crate::queues::verus::bounded_physical::{PhysicalInterval, PhysicalParts};
 use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalKey, PhysicalReader, ReaderProgress,
@@ -129,6 +130,11 @@ impl<T> TaggedBoundedState<T> {
         self.slots.constant().writer
     }
 
+    /// The identity of the parking custody every parking receipt of this protocol agrees with.
+    pub(in crate::queues) closed spec fn reader_parking_id(&self) -> vstd::resource::Loc {
+        self.slots.constant().parking
+    }
+
     pub(in crate::queues) closed spec fn initial_view(&self) -> ThreadView {
         self.slots.constant().initial
     }
@@ -167,16 +173,24 @@ impl<T> TaggedBoundedState<T> {
         &&& key.claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point)))
     }
 
-    /// Takes the slot state out of the shared invariant at quiescence. The reader is the parked one when the
-    /// invariant holds it, otherwise the one the caller withdrew from the consumer flag.
+    /// Takes the slot state out of the shared invariant at quiescence. The reader is the parked one, taken back
+    /// for the holder of its parking receipt, or else the unparked one the caller withdrew from the consumer flag;
+    /// exactly one of the two is given.
     pub(in crate::queues::chunk) proof fn quiesce(
         tracked self, tracked writer: PhysicalWriter, tracked reader: Option<PhysicalReader>,
+        tracked receipt: Option<ParkedReceipt>,
     ) -> (tracked out: TaggedQuiescent<T>)
         requires
             self.matches_physical_slots(),
             writer.id() == self.writer_id(),
             !writer@.reserved,
-            reader matches Some(r) ==> r.id() == self.reader_id() && !r@.claimed(),
+            reader matches Some(r) ==> r.id() == self.reader_id() && !r@.claimed() && !r@.parked,
+            receipt matches Some(c) ==> {
+                &&& reader.is_none()
+                &&& c.id() == self.reader_parking_id()
+                &&& c.mark() matches Some(m) && m.reader == self.reader_id() && !m.progress.claimed()
+            },
+            receipt.is_none() ==> reader.is_some(),
         ensures
             out.valid(),
             out.slot_values() == self.slot_values(),
@@ -187,9 +201,15 @@ impl<T> TaggedBoundedState<T> {
         let ghost values = self.values;
         let tracked live = self.slots.into_inner();
         live_parts_valid(key, live);
-        let tracked (parts, (authority, (parked, _journal))) = live;
+        let tracked (live, reader) = if receipt.is_some() {
+            let tracked (live, parked) = unpark_reader(key, live, receipt.tracked_unwrap());
+            (live, Some(parked))
+        } else {
+            (live, reader)
+        };
+        live_parts_valid(key, live);
+        let tracked (parts, (authority, (_parked, _journal))) = live;
         authority.agree(&writer);
-        let tracked reader = if parked.is_some() { parked } else { reader };
         TaggedQuiescent { key, values, parts, reader }
     }
 
@@ -218,6 +238,7 @@ impl<T> TaggedBoundedState<T> {
             shared.constant().claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point))),
             shared.constant().reader == self.reader_id(),
             shared.constant().writer == self.writer_id(),
+            shared.constant().parking == self.reader_parking_id(),
             shared.constant().initial == self.initial_view(),
             shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
                 records(self.slot_values(), i, right, point, message)),

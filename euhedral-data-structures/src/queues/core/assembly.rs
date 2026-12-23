@@ -15,6 +15,7 @@ mod producer_credit;
 mod producer_slot;
 #[cfg(verus_keep_ghost)]
 mod recycler;
+mod slot_selection;
 use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,

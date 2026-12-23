@@ -85,7 +85,7 @@ fn the_arc_owned_slot_can_be_borrowed_while_its_invariant_is_closed<T: CompactPo
         let ghost first;
     }
     let original_word = {
-        proof_with! { Tracked(shared), Tracked(reader), Tracked(&mut *seen)
+        proof_with! { Tracked(shared), Tracked(reader), Tracked(&mut *seen), Tracked(None), Ghost(None)
         => (Tracked(packed), Ghost(first), Tracked(claimed)) }
         original_slot.ptr.claim_bounded::<PublicationParts<T>, ()>()
     };

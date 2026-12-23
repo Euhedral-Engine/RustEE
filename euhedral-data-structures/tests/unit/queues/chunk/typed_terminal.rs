@@ -101,7 +101,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
     let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen });
     let ghost physical = PhysicalKey {
         window: key, vacancy, payload, claim_history: |_point: AtomicPointsTo<V>| arbitrary::<crate::queues::consumer_reader::ClaimedHistory>(),
-        records, vacant, initial: seen, reader: reader.id(), writer: reader.id(),
+        records, vacant, initial: seen, reader: reader.id(), writer: reader.id(), parking: reader.id(),
         registry: None,
     };
     assert(physical.index(0) == 0) by (compute);

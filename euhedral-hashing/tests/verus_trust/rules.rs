@@ -227,6 +227,17 @@ pub(super) fn proven_problems(
                 "unchecked code",
                 format!("`{name}` makes Verus take code unchecked; it belongs in a trusted file"),
             );
+        } else if name == "requires"
+            && text(at + 1) == "false"
+            && !allows_unreachable_scope(path, tokens, at)
+        {
+            add(
+                at,
+                "unreachable scope",
+                "`requires false` lets a function be called only from dead code; only the bounded LINK follower \
+                 in slot selection may state it"
+                    .to_owned(),
+            );
         } else if name.starts_with("assume") || name.starts_with("admit") {
             add(
                 at,
@@ -1345,6 +1356,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              pub(super) mod compact_allocation;
              pub(super) mod compact_payload;
              pub(super) mod empty_slots;
+             pub(super) mod front_selection;
              mod link_clear;
              pub(super) mod raw_owner;
              mod retirement;
@@ -1418,24 +1430,32 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "chunk assembly must retain the original entered allocation path".to_owned(),
             ));
         }
-        for (head, state, link, clear) in [
+        for (head, link, clear) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "self.state.observe_link::<Chunk<T, Self>>()",
                 "self.state.publish_link::<Chunk<T, Self>>();",
                 "self.state.clear_link();",
             ),
             (
                 "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "compact_slot_state(self.ptr.observe_link::<Chunk<T, Self>>().addr())",
                 "self.ptr.publish_link::<Chunk<T, Self>>(LINK_PTR);",
                 "self.ptr.clear_link();",
             ),
         ] {
             let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
+            if !unconditional_module_item(
+                implementation,
+                "#[inline] fn state(&self) -> u8 {",
+                "front_selection::observe(self) }",
+            ) {
+                problems.push((
+                    1,
+                    "chunk LINK handoff: state must use the original slot observer".to_owned(),
+                ));
+            }
             problems.extend(required_effects(
                 implementation,
-                &[("state", state), ("link", link), ("clear_link", clear)],
+                &[("link", link), ("clear_link", clear)],
                 "chunk LINK handoff",
             ));
         }
@@ -1720,6 +1740,176 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "queue core must use its audited growing handoff module".to_owned(),
         ));
     }
+    if file == "queues/core/assembly.rs"
+        && !unconditional_private_module(tokens, "mod slot_selection;")
+    {
+        problems.push((
+            1,
+            "queue core must use its checked original slot-selection module".to_owned(),
+        ));
+    }
+    if file == "queues/core/assembly/slot_selection.rs" {
+        if unique_item_start(
+            tokens,
+            &super::tokens::tokens(
+                "pub(in crate::queues::core) unsafe fn sc_slot(&self, head: i64) -> Option<&S> {",
+            ),
+        )
+        .is_none()
+        {
+            problems.push((
+                1,
+                "queue consumer selection must remain synchronous and queue-local".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "sc_slot",
+                    "let (result, _observed) = verus_exec_expr! { unsafe { self.sc_slot_loop(
+                        head, Ghost(binding), Tracked(shared), Tracked(role), Tracked(reader), Tracked(view),
+                        Tracked(retained), Ghost(previous), Ghost(prior), Ghost(start),
+                    ) } }; result",
+                ),
+                (
+                    "sc_slot_loop",
+                    "loop invariant *reader == prior, view@ == start,
+                        lookup_ready(self, head, binding, shared, role, prior, start, retained, previous), decreases 0nat, {
+                        let (chunk_ptr, slot, state, receipt) = unsafe { Self::observe_head_slot(
+                            self, head, Ghost(binding), Tracked(shared), Tracked(role), Tracked(&mut *reader), Tracked(&mut *view),
+                            Tracked(retained), Ghost(previous),
+                        ) };
+                        proof {
+                            assert(selection_completed::<S>(shared.constant().window.cells[self.slot_index(head)], shared,
+                                previous, prior@, *reader, start, view@, state, receipt@));
+                            assert(state == FULL || state == crate::queues::queue_utils::EMPTY);
+                        }
+                        match state {
+                            FULL => {
+                                proof { assert(state_for_result(true) == state); }
+                                return (Some(slot), receipt);
+                            }
+                            LINK => {
+                                proof { assert(false); }
+                                unsafe { self.follow_selected_link(chunk_ptr, head) };
+                            }
+                            _ => {
+                                proof { assert(state_for_result(false) == state); }
+                                return (None, receipt);
+                            }
+                        }
+                    }",
+                ),
+                (
+                    "follow_selected_link",
+                    "unsafe { self.sc_advance_chunk(chunk_ptr, head); }",
+                ),
+            ],
+            "chunk successor dispatch",
+        ));
+        problems.extend(required_effects(
+            unique_item_body(tokens, "#[verus_verify] impl<T, S: SlotStorage<T>> ObserveHeadSlot<T, S> for Core<T, S> {")
+                .unwrap_or(&[]),
+            &[(
+                "observe_head_slot",
+                "let chunk_ptr = unsafe { padded_get(&core.consumer).read_chunk() };
+                let chunk = verus_exec_expr! { unsafe { borrow_raw(chunk_ptr, Tracked(lease), Tracked(&*view)) } };
+                let slot = unsafe { core.slot_at(chunk, head) };
+                let state = { front_selection::observe(slot) };
+                verus_exec_expr! { (chunk_ptr, slot, state, Tracked(receipt)) }",
+            )],
+            "chunk successor dispatch",
+        ));
+    }
+    if file == "queues/chunk/front_selection.rs" {
+        for (implementation, effect) in [
+            (
+                "#[verus_verify] impl<T> FrontSelection for TaggedSlot<T> {",
+                "let raw = { slot.state.claim_bounded::<TaggedReadParts<T>, TaggedVacancy<T>>() };
+                verus_exec_expr! { (raw, Tracked((owned, Ghost(read), claim))) }",
+            ),
+            (
+                "#[verus_verify] impl<T: CompactPointer> FrontSelection for PointerSlot<T> {",
+                "let raw = { slot.ptr.claim_bounded::<CompactReadParts<T>, ()>() };
+                let state = compact_slot_state(raw.addr());
+                verus_exec_expr! { (state, Tracked((owned, Ghost(read), claim))) }",
+            ),
+        ] {
+            problems.extend(required_effects(
+                unique_item_body(tokens, implementation).unwrap_or(&[]),
+                &[("select_front", effect)],
+                "checked slot state",
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "observe",
+                "let (state, _observation) = verus_exec_expr! {
+                    S::select_front(slot, SelectionKey(()), Tracked(shared), Tracked(reader), Tracked(view),
+                        Tracked(retained), Ghost(previous))
+                }; state",
+            )],
+            "shared queue slot observation",
+        ));
+    }
+    if file == "queues/chunk/slot_link/bounded_consumer.rs" {
+        let load = super::tokens::tokens(
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+        );
+        let claims = tokens
+            .windows(2)
+            .enumerate()
+            .filter_map(|(start, pair)| {
+                (pair[0].text == "fn" && pair[1].text == "claim_bounded").then_some(start)
+            })
+            .collect::<Vec<_>>();
+        if claims.len() != 2
+            || claims.into_iter().any(|start| {
+                let Some(open) = (start + 2..tokens.len()).find(|&at| tokens[at].text == "{")
+                else {
+                    return true;
+                };
+                let body = &tokens[open + 1..close_of(tokens, open)];
+                let calls = body
+                    .windows(2)
+                    .filter(|pair| {
+                        (matches!(
+                            pair[0].text.as_str(),
+                            "load"
+                                | "load_with"
+                                | "store"
+                                | "store_with"
+                                | "swap"
+                                | "swap_with"
+                                | "compare_exchange"
+                                | "compare_exchange_weak"
+                                | "compare_and_swap"
+                                | "fence"
+                                | "compiler_fence"
+                                | "load_acquire"
+                                | "load_relaxed"
+                                | "store_release"
+                                | "store_relaxed"
+                        ) || pair[0].text.starts_with("fetch_"))
+                            && pair[1].text == "("
+                    })
+                    .count();
+                calls != 1
+                    || !body.windows(load.len()).any(|site| {
+                        site.iter()
+                            .map(|token| &token.text)
+                            .eq(load.iter().map(|token| &token.text))
+                    })
+            })
+        {
+            problems.push((
+                1,
+                "bounded slot state must read its selected word once with Acquire".to_owned(),
+            ));
+        }
+    }
     if file == "queues/core/assembly/growing_handoff.rs" {
         let implementation = unique_item_body(
             tokens,
@@ -1903,19 +2093,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     "link",
                     "let old = unsafe { &*old }; old.next.stage(next);
                      unsafe { self.slot_at(old, position).link() };",
-                ),
-                (
-                    "sc_slot",
-                    "loop {
-                        let chunk_ptr = unsafe { self.consumer.read_chunk() };
-                        let chunk = unsafe { &*chunk_ptr };
-                        let slot = unsafe { self.slot_at(chunk, head) };
-                        match slot.state() {
-                            FULL => return Some(slot),
-                            LINK => unsafe { self.sc_advance_chunk(chunk_ptr, head) },
-                            _ => return None,
-                        }
-                    }",
                 ),
                 (
                     "sp_make_room",
@@ -2653,6 +2830,15 @@ fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
 }
 
 /// Each CAS retry can lose to another writer or fail spuriously.
+/// The one function whose contract is `requires false`: the growing LINK follower that bounded callers cannot reach.
+fn allows_unreachable_scope(path: &str, tokens: &[Token], at: usize) -> bool {
+    path == "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs"
+        && tokens[at..]
+            .windows(2)
+            .find(|pair| pair[0].text == "fn")
+            .is_some_and(|pair| pair[1].text == "follow_selected_link")
+}
+
 fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     const ATTRIBUTE: &[&str] = &[
         "#",

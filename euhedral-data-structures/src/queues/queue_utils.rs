@@ -57,6 +57,7 @@ pub(super) fn compact_slot_state(address: usize) -> (state: u8)
         (state == FULL) <==> address != 0 && address != LINK_ADDRESS,
         address != 0 && address & 1 == 0 ==> state == FULL,
     opens_invariants none
+    no_unwind
 {
     if address == 0 {
         EMPTY

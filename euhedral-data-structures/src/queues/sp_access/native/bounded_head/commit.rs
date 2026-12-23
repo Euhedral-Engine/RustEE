@@ -15,6 +15,8 @@ use crate::queues::sp_access::verus::{HeadRight, head_fields};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{assemble, live_parts_valid, writer_matches};
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::parked::parked_reader;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalReader, agrees_with_window, cell_valid, current, pack_physical,
     physical_parts_valid,
@@ -94,7 +96,7 @@ impl QueueWord {
                     live_parts_valid(key, live);
                     physical_parts_valid(key, live.0);
                     live.0.1.1.1.0.0.agree(reader);
-                    assert(live.1.1.0.is_none());
+                    assert(parked_reader(live.1.1.0).is_none());
                 }
                 let tracked (parts, (writer, (parked, journal))) = live;
                 let tracked (words, (cells, (Ghost(publication), ((mut authority, Ghost(loan)), vacant)))) = parts;

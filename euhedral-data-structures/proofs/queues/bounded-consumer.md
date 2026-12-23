@@ -106,16 +106,38 @@ returns the idle receipt with the reader. A marked receipt carries the
 view of the original compact publication through the flag's Release
 and the next successful Acquire.
 
+Returning the reader parks it in the queue's protocol. The slot's parked
+state holds the reader, and an authority for the mark `(reader id, parked
+progress)` that is created with the protocol and never replaced. Parking
+hands the caller a `ParkedReceipt`, taken from the idle token. The
+`return_compact_bounded_reader` and `return_tagged_bounded_reader` ensures
+state `receipt.records(parking id, reader id, parked progress)`. A receipt
+agrees with the authority, so it can be neither stale nor invented, and
+`unpark_reader` takes it back to return the reader with its progress. The
+claim side is still open: the flag's invariant does not yet store the receipt
+on release, so a winning claim cannot take it out and unpark the reader.
+
 The [public poll](../../src/queues/queue/spsc.rs) calls `Core::sc_poll`.
 The bounded clients exercise `poll_bounded_checked`. The public loop
 still needs to carry the same slot custody through its native poll path.
 
 The [public peek](../../src/queues/queue/spsc.rs) calls `Core::sc_peek`.
-The shared native search still needs the checked receiver custody and
-the growing LINK transition. A repeated peek must sample the
-advertised head and acquire the same slot. Poll and role handback
-need the word restored before proceeding with an active front. The
-checked first-peek adapter supplies the receiver lifetime for this join.
+The checked first-peek adapter installs the receiver custody for a
+selection at the published head, and the slot loop proves that selection
+for bounded queues only: its LINK follower states `requires false`, so the
+growing successor step is not proven. A repeated peek must sample the
+advertised head and acquire the same slot, and a poll after a peek must
+restore the word first. The selection contract covers only a reader at the
+published head until those are proven.
+
+The slot loop's contract needs the slot's key to match the protocol and the
+window cells to equal the link-location view of the slots.
+`compact_selection_facts` and `tagged_selection_facts` derive both from the
+vacancy and payload word facts. The first compact peek uses the compact
+lemma through `Core::select_bounded_front`, which samples the head, checks
+the ring index and calls the slot loop. The tagged lemma has no checked
+client yet, and the first poll of either representation still reaches the
+slot through `bounded_front_slot` rather than `select_bounded_front`.
 
 Final cleanup requires the returned reader and visibility of the
 remaining items in the same allocation.

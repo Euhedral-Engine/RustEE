@@ -11,6 +11,8 @@ pub(in crate::queues) mod sealed {
     #[cfg(verus_keep_ghost)]
     use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
     #[cfg(verus_keep_ghost)]
+    use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
+    #[cfg(verus_keep_ghost)]
     use crate::queues::verus::bounded_physical::{PhysicalReader, ReaderProgress};
     #[cfg(verus_keep_ghost)]
     use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
@@ -99,17 +101,40 @@ pub(in crate::queues) mod sealed {
 
     #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
     pub closed spec fn reader_unclaimed(reader: Option<PhysicalReader>, reader_id: Loc) -> bool {
-        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed()
+        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked
+    }
+
+    /// The parking receipt, when given, takes back the reader of this protocol as it was parked, unclaimed, and the
+    /// reader is given exactly when the receipt is not.
+    #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
+    pub closed spec fn receipt_parked(
+        receipt: Option<ParkedReceipt>, reader: Option<PhysicalReader>, parking_id: Loc, reader_id: Loc,
+    ) -> bool {
+        &&& receipt matches Some(c) ==> {
+            &&& reader.is_none()
+            &&& c.id() == parking_id
+            &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+        }
+        &&& receipt.is_none() ==> reader.is_some()
     }
 
     #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
     pub(in crate::queues) proof fn quiescent_inputs(
-        writer: PhysicalWriter, reader: Option<PhysicalReader>, reader_id: Loc,
+        writer: PhysicalWriter, reader: Option<PhysicalReader>, receipt: Option<ParkedReceipt>,
+        parking_id: Loc, reader_id: Loc,
     )
-        requires writer_idle(writer), reader_unclaimed(reader, reader_id),
+        requires
+            writer_idle(writer), reader_unclaimed(reader, reader_id),
+            receipt_parked(receipt, reader, parking_id, reader_id),
         ensures
             !writer@.reserved,
-            reader matches Some(r) ==> r.id() == reader_id && !r@.claimed(),
+            reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked,
+            receipt matches Some(c) ==> {
+                &&& reader.is_none()
+                &&& c.id() == parking_id
+                &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+            },
+            receipt.is_none() ==> reader.is_some(),
     {}
 
     pub(in crate::queues) proof fn idle_parking_parts(idle: Option<ParkingReceipt>, id: Option<Loc>)
@@ -121,7 +146,8 @@ pub(in crate::queues) mod sealed {
         type Loan;
     }
 
-    pub trait Sealed: Sized + SlotRetirement + LinkClearance {
+    #[allow(private_bounds, reason = "the slot selection adapter is internal to the sealed queue protocol")]
+    pub trait Sealed: Sized + SlotRetirement + LinkClearance + super::super::front_selection::FrontSelection {
         type Initialization;
         type BoundedProtocol: FrontStorage<Self>;
 
@@ -132,6 +158,9 @@ pub(in crate::queues) mod sealed {
         spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool;
 
         spec fn parking_id(protocol: Self::BoundedProtocol) -> Option<Loc>;
+
+        /// The identity of the parking custody the protocol's parking receipts agree with.
+        spec fn reader_parking(protocol: Self::BoundedProtocol) -> Loc;
 
         #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
         spec fn bounded_slots_match(
@@ -167,11 +196,13 @@ pub(in crate::queues) mod sealed {
             tracked protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
             namespace: int, reader_id: Loc, writer_id: Loc, initial: ThreadView,
             tracked writer: PhysicalWriter, tracked reader: Option<PhysicalReader>,
+            tracked receipt: Option<ParkedReceipt>,
         ) -> (tracked out: Self::Quiescent)
             requires
                 Self::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial),
                 writer.id() == writer_id, writer_idle(writer),
                 reader_unclaimed(reader, reader_id),
+                receipt_parked(receipt, reader, Self::reader_parking(protocol), reader_id),
             ensures Self::quiescent_valid(out), Self::quiescent_slots(out) == slots,
             opens_invariants any;
 
@@ -220,6 +251,8 @@ use crate::queues::verus::bounded_physical::PhysicalReader;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::PhysicalWriter;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::parked::ParkedReceipt;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -262,13 +295,15 @@ impl<T> Sealed for TaggedSlot<T> {
         tracked protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
         namespace: int, reader_id: Loc, writer_id: Loc, initial: ThreadView,
         tracked writer: PhysicalWriter, tracked reader: Option<PhysicalReader>,
+        tracked receipt: Option<ParkedReceipt>,
     ) -> (tracked out: Self::Quiescent) {
         assert(Self::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial));
         assert(protocol.matches_physical_slots());
         assert(protocol.slot_values() == slots);
-        sealed::quiescent_inputs(writer, reader, reader_id);
+        assert(Self::reader_parking(protocol) == protocol.reader_parking_id());
+        sealed::quiescent_inputs(writer, reader, receipt, protocol.reader_parking_id(), reader_id);
         assert(protocol.writer_id() == writer_id && protocol.reader_id() == reader_id);
-        protocol.quiesce(writer, reader)
+        protocol.quiesce(writer, reader, receipt)
     }
 
     proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, tracked seen: ViewSeen)
@@ -282,6 +317,8 @@ impl<T> Sealed for TaggedSlot<T> {
     closed spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool { true }
 
     closed spec fn parking_id(_protocol: Self::BoundedProtocol) -> Option<Loc> { None }
+
+    closed spec fn reader_parking(protocol: Self::BoundedProtocol) -> Loc { protocol.reader_parking_id() }
 
     #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
     closed spec fn bounded_slots_match(
@@ -359,13 +396,15 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
         tracked protocol: Self::BoundedProtocol, slots: Seq<Self>, key: BoundedKey,
         namespace: int, reader_id: Loc, writer_id: Loc, initial: ThreadView,
         tracked writer: PhysicalWriter, tracked reader: Option<PhysicalReader>,
+        tracked receipt: Option<ParkedReceipt>,
     ) -> (tracked out: Self::Quiescent) {
         assert(Self::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial));
         assert(protocol.matches_physical_slots());
         assert(protocol.slot_values() == slots);
-        sealed::quiescent_inputs(writer, reader, reader_id);
+        assert(Self::reader_parking(protocol) == protocol.reader_parking_id());
+        sealed::quiescent_inputs(writer, reader, receipt, protocol.reader_parking_id(), reader_id);
         assert(protocol.writer_id() == writer_id && protocol.reader_id() == reader_id);
-        protocol.quiesce(writer, reader)
+        protocol.quiesce(writer, reader, receipt)
     }
 
     proof fn terminal_of_quiescent(tracked quiescent: Self::Quiescent, tracked seen: ViewSeen)
@@ -383,6 +422,8 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
     closed spec fn parking_id(protocol: Self::BoundedProtocol) -> Option<Loc> {
         Some(protocol.parking_identity())
     }
+
+    closed spec fn reader_parking(protocol: Self::BoundedProtocol) -> Loc { protocol.reader_parking_id() }
 
     #[allow(private_interfaces, reason = "the sealed proof contract uses only queue-local permissions")]
     closed spec fn bounded_slots_match(

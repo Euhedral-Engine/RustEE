@@ -42,6 +42,20 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.index_at_ticket(position, ticket, shift);
     }
 
+    /// A sampled ticket's physical index lies inside the ring.
+    pub(in crate::queues) proof fn index_in_ring(&self, position: i64, ticket: int)
+        requires
+            represents(position, 2 * ticket),
+            exists |shift: nat| shift <= 30 && self.ring_layout().slots() == #[trigger] pow2(shift),
+        ensures
+            self.slot_index(position) == ticket % self.ring_layout().slots() as int,
+            0 <= self.slot_index(position) < self.ring_layout().slots(),
+    {
+        self.index_matches_ticket(position, ticket);
+        let shift = choose |shift: nat| shift <= 30 && self.ring_layout().slots() == pow2(shift);
+        lemma_pow2_pos(shift);
+    }
+
     /// The real signed counter word selects the logical FIFO ticket's slot even at rollover.
     pub(in crate::queues) proof fn index_at_ticket(&self, position: i64, ticket: int, shift: nat)
         requires

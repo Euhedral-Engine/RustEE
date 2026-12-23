@@ -128,6 +128,10 @@ pub(in crate::queues) fn publish_byte_link<T>(tag: &PAtomicWeakU8) {
     opens_invariants none
     no_unwind
 )]
+#[allow(
+    dead_code,
+    reason = "checked growing and slot proof callers inspect this observation"
+)]
 pub(in crate::queues) fn observe_byte_link<T>(tag: &PAtomicWeakU8) -> u8 {
     proof_decl! { let ghost before = view@; let tracked handoff; let ghost observed; }
     let value = verus_exec_expr! {{
@@ -219,6 +223,10 @@ pub(in crate::queues) fn publish_pointer_link<T>(tag: &PAtomicWeakPtr<u8>, marke
         },
     opens_invariants none
     no_unwind
+)]
+#[allow(
+    dead_code,
+    reason = "checked growing and slot proof callers inspect this observation"
 )]
 pub(in crate::queues) fn observe_pointer_link<T>(tag: &PAtomicWeakPtr<u8>) -> *mut u8 {
     proof_decl! { let ghost before = view@; let tracked handoff; let ghost observed; }
