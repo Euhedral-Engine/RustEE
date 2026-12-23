@@ -3,8 +3,8 @@
 //!
 //! One invariant per chunk holds the marker's right from the chunk's registration until its
 //! retirement. The producer keeps an [`ActiveClaim`] while the chunk is the one it writes to; it
-//! releases the claim after linking. The consumer keeps an [`EntrySeen`], the view it had at its last
-//! change of the right, and may retire the chunk only once the claim is released.
+//! releases the claim before publishing LINK. The consumer keeps an [`EntrySeen`], the view it had at
+//! its last change of the right, and may retire the chunk only once the claim is released.
 
 use crate::queues::sp_access::verus::{EntryParts, EntryRight};
 use crate::queues::verus::sp_credit::sees_latest;

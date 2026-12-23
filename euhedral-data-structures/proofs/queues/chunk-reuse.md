@@ -151,12 +151,18 @@ The fixture starts with the predecessor lease, successor word, vacant
 and cursor, head chunk pointer, and both sides of the recycler. The consumer
 also holds the remaining slot vacancies and sees them in its own view.
 It keeps them separately until it acquires LINK and retires the chunk.
-The fixture registers the active entry right, releases the producer's
-claim after linking and recovers that right at retirement. The slot and
-successor permissions span the call to link. A concurrent slot loop still
-has to transfer ownership at the release store and supply those permissions
-to the native consumer dispatch. This one step establishes neither credit
-exhaustion nor a full consumer loop.
+The fixture registers the predecessor's entry right. After staging the
+successor and before storing LINK, `Growing::link` releases the producer's
+claim at a view covered by the release store. It returns a token for
+that exact LINK publication directly to the fixture. Recovering the
+claim consumes the token and requires a matching acquire and its view.
+The consumer can then retire the marker with its own entry token.
+
+The fixture keeps the slot and successor permissions across the call to
+link. A concurrent slot loop still has to transfer these permissions
+and the token through a shared invariant at the store and load. The
+native consumer dispatch still needs those rights. This one step
+establishes neither credit exhaustion nor a full consumer loop.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is

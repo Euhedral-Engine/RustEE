@@ -7,20 +7,25 @@ use super::{Chunk, SlotStorage};
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::borrow_raw;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::{LinkPublication, StagedSuccessor};
+use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::EntryRight;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_access::successor_activation;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::entry_markers::{ActiveClaim, MarkerInvariant, ReleasedClaim, release};
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::store_insert_history;
+use euhedral_weak_memory::thread_view::ViewAt;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use std::ptr;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 verus! {
@@ -47,6 +52,33 @@ impl<T, S: SlotStorage<T>> SlotRight<T, S> {
         &&& self.tag.hist().is_max_timestamp(stamp)
         &&& self.tag.hist().get_value(stamp) == Some(S::link_vacancy())
     }
+}
+
+/// One predecessor claim sealed to the view and receipt of the LINK store.
+#[allow(dead_code, reason = "the marker claim erases from native Rust")]
+pub(in crate::queues) tracked struct LinkedClaim<C, P> {
+    held: ViewAt<C>,
+    source: Ghost<P>,
+}
+
+pub(in crate::queues) closed spec fn claim_for<T, A>(
+    linked: LinkedClaim<ReleasedClaim, LinkPublication<T, A>>, marker: MarkerInvariant, publication: LinkPublication<T, A>,
+) -> bool {
+    &&& linked.source@ == publication
+    &&& linked.held.value().of(marker)
+    &&& publication.receipt().message_view.contains(linked.held.thread_view())
+}
+
+/// Repeated reads of LINK can recover the claim only once.
+pub(in crate::queues) proof fn acquire_claim<T, A>(
+    tracked linked: LinkedClaim<ReleasedClaim, LinkPublication<T, A>>, tracked marker: &MarkerInvariant,
+    tracked publication: &LinkPublication<T, A>, tracked link: &LinkHandoff<T>, tracked seen: ViewSeen,
+) -> (tracked claim: ReleasedClaim)
+    requires claim_for(linked, *marker, *publication), link.acquired_from(publication, seen@),
+    ensures claim.of(*marker),
+{
+    ThreadView::contains_trans(seen@, publication.receipt().message_view, linked.held.thread_view());
+    linked.held.into_inner(seen)
 }
 
 /// Extract the two permissions from a single slot's vacancy at the view that saw it.
@@ -95,9 +127,11 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
         with Tracked(prior): Tracked<&ChunkLease<T, S>>, Tracked(next_lease): Tracked<ChunkLease<T, S>>,
             Tracked(ready): Tracked<ViewSeen>, Tracked(successor): Tracked<&mut AtomicPointsTo<*mut Chunk<T, S>>>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(entry): Tracked<Option<&EntryRight>>,
+            Tracked(active): Tracked<Option<(&MarkerInvariant, ActiveClaim, OpenInvariantCredit)>>,
             Tracked(slot): Tracked<&mut SlotRight<T, S>>, Ghost(empty): Ghost<nat>, Ghost(vacant): Ghost<nat>
             -> linked: (Tracked<StagedSuccessor<T, S>>,
-                Tracked<LinkPublication<Chunk<T, S>, S::MarkerWord>>)
+                Tracked<LinkPublication<Chunk<T, S>, S::MarkerWord>>,
+                Tracked<Option<LinkedClaim<ReleasedClaim, LinkPublication<Chunk<T, S>, S::MarkerWord>>>>)
         requires
             prior.binds(prev), self.target().backed_by(&prior.chunk_value()),
             old(view)@.contains(prior.initialized_at()),
@@ -112,10 +146,18 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             ready@ == next_lease.initialized_at(),
             entry matches Some(right) ==> {
                 &&& right.valid()
+                &&& !right.initial_entered() ==> active.is_some()
                 &&& next_lease.chunk_value().entry_location() == right.activation().0
                 &&& old(view)@.contains(right.reset_seen())
             },
+            active matches Some((marker, claim, _)) ==> {
+                &&& claim.of(*marker)
+                &&& marker.constant().activation.0 == prior.chunk_value().entry_location()
+                &&& marker.constant().head == self.target().head_counter().loc()
+            },
         ensures
+            linked.2@.is_some() == active.is_some(),
+            active matches Some((marker, _, _)) ==> claim_for(linked.2@.unwrap(), *marker, linked.1@),
             final(view)@.contains(old(view)@),
             final(slot).cell == old(slot).cell,
             final(slot).tag.loc() == old(slot).tag.loc(),
@@ -159,7 +201,17 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
         // SAFETY: The caller owns this slot of the old chunk's own ring layout.
         let slot_word = unsafe { self.core().slot_at(chunk, position) };
         proof_decl! { S::physical_is_link_word(*slot_word); }
-        proof_decl! { slot.tag.get_timestamp_monotonic(view@, before); }
+        proof_decl! {
+            let tracked claim = if active.is_some() {
+                let tracked (marker, claim, credit) = active.tracked_unwrap();
+                let tracked (held, seen) = ViewAt::new_incl(release(marker, claim, credit), *view);
+                *view = seen;
+                Some(held)
+            } else {
+                None
+            };
+            slot_right_seen(slot.tag, before, view@, vacant);
+        }
         // SAFETY: The caller owns this slot, which is vacant.
         #[allow(unused_variables, reason = "the receipts are read only by the proof")]
         let (published, _freed) = verus_exec_expr! { unsafe {
@@ -169,8 +221,13 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
         } };
         proof_decl! {
             let tracked publication = published.get();
+            let tracked linked = if claim.is_some() {
+                Some(LinkedClaim { held: claim.tracked_unwrap(), source: Ghost(publication) })
+            } else {
+                None
+            };
         }
-        proof_with! { |= (Tracked(staged), Tracked(publication)) }
+        proof_with! { |= (Tracked(staged), Tracked(publication), Tracked(linked)) }
         ()
     }
 }
