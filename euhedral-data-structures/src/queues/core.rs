@@ -324,7 +324,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 }
                 mp_min_count(wanted, room)
             };
-            if self.tail.mp_claim::<SINGLE>(tail, count).is_ok() {
+            if self
+                .tail
+                .mp_claim_shared::<T, S, SINGLE>(tail, count)
+                .is_ok()
+            {
                 return Reservation::Reserved { chunk, tail, count };
             }
         }

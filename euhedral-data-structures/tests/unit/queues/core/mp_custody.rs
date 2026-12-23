@@ -2,14 +2,15 @@
 //! A winning reservation holds the chunk of the generation it sampled, and a stale sampler
 //! cannot win once another producer has moved the tail.
 
-use crate::queues::chunk::Chunk;
 use crate::queues::chunk::empty_slots::tagged_initialization_matches;
 use crate::queues::chunk::linked_handoff::claimed;
 use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw};
+use crate::queues::chunk::{Chunk, TaggedSlot};
 use crate::queues::queue_utils::{FULL, INCREMENT, RESIZING, rounded_power_of_two};
+use crate::queues::sp_access::verus::multi_producer::shared::Window;
 use crate::queues::sp_access::verus::{ResizeSample, producer_state_valid};
 use crate::queues::verus::growing_physical::life::PosState;
-use crate::queues::verus::growing_physical::shares::guarded_key;
+use crate::queues::verus::growing_physical::shares::{guarded_key, remaining};
 use crate::queues::verus::sp_credit::{represents, sees_latest};
 use crate::queues::{MpmcQueue, Multi};
 use euhedral_weak_memory::atomic_weak::group_view_history;
@@ -23,25 +24,33 @@ broadcast use {group_view_history, group_thread_view_axioms};
 }
 
 #[verus_verify]
-fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool) {
+fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool, serial: bool) {
     proof_decl! { let tracked start; }
     let queue = {
         proof_with! { => Tracked(start) }
         MpmcQueue::<u64>::new(2)
     };
     let writer = queue.producer();
+    let other = writer.clone();
     let consumer_handle = queue.consumer();
     proof_decl! {
         Multi::permits_shared_ownership();
         queue.bind_growing(0, start);
         queue.producer_origin(&writer);
         queue.consumer_origin(&consumer_handle);
+        writer.shared_origin(&other);
+        assert(other.arc() == writer.arc());
         assert(writer.arc() == consumer_handle.arc() && writer.arc() == queue.arc());
     }
     let core = {
         proof_with! { Ghost(0), Tracked(&start) }
         writer.growing_core()
     };
+    let peer = {
+        proof_with! { Ghost(0), Tracked(&start) }
+        other.growing_core()
+    };
+    let peer_tail = peer.tail_word();
     proof_decl! {
         let tracked first = start.slots;
         let tracked cursors = start.owner;
@@ -56,8 +65,8 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool
         let ghost config = core.configuration();
         core.first_slot_custody(first);
         let ghost initial = permissions.snapshot().0.positions();
-        let tracked ((mut tail, mut epoch, Ghost(words), mut progress, mut epochs),
-            (lease, head_chunk, mut chunk_word, successor, Ghost(successor_stamp)), mut ledger, head, entry, seen) =
+        let tracked ((tail, mut epoch, Ghost(words), progress, mut epochs),
+            (lease, head_chunk, mut chunk_word, successor, Ghost(successor_stamp)), ledger, head, entry, seen) =
             core.start_mp(first, permissions, cursors);
         let tracked (_, slots) = first;
         let ghost base = seen@;
@@ -85,7 +94,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool
         let ghost slot_view = seen@;
         let ghost original = lease;
         tagged_initialization_matches(original.chunk_value().slot_values(), slots);
-        let tracked (mut life, Ghost(key), consumer, reader) = claimed::first_life(slots, &mut seen, lease);
+        let tracked (life, Ghost(key), consumer, reader) = claimed::first_life(slots, &mut seen, lease);
         ThreadView::contains_trans(seen@, slot_view, base);
         let tracked reader_view = seen;
         assert(tail.hist().value(initial.tail_stamp) == 0);
@@ -123,46 +132,93 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool
     proof_decl! {
         let ghost prior_tail = tail;
         let ghost prior_view = seen@;
-        let tracked reservation;
-        let ghost claim_event;
-    }
-    let claim = {
-        proof_with! { Tracked(&mut tail), Tracked(&epoch), Tracked(&mut progress), Tracked(&epochs), Tracked(&mut seen),
-        Ghost(first_tail), Ghost(first_epoch), Ghost(words), Ghost((0int, 2int)), Ghost(INCREMENT) => (Tracked(reservation), Ghost(claim_event)) }
-        tail_word.mp_claim::<true>(first, INCREMENT)
-    };
-    proof_decl! {
-        assert(claim == Ok(0));
         let ghost stamp = first_tail.observation().stamp;
         assert(prior_tail.hist().is_max_timestamp(stamp));
         assert(prior_tail.hist().value(stamp) == 0);
         assert(before_read.contains(first_tail.observation().message));
         assert(before_read.contains(base));
         ledger.sampled_generation(chunk_word, prior_tail, stamp, before_read, read.timestamp, sampled);
-        ThreadView::contains_trans(prior_view, before_read, ledger.identity(read.timestamp).initialized_at());
-        ThreadView::contains_trans(seen@, prior_view, ledger.identity(read.timestamp).initialized_at());
-        assert(prior_view.contains(before_read));
-        assert(seen@.contains(base));
-        let ghost sampled_slots = ledger.slots();
-        ledger.advance(chunk_word, prior_tail, tail, prior_view, seen@, 0, 2, claim_event);
-        assert(ledger.knows(read.timestamp));
-        assert(ledger.slots() == sampled_slots);
-        assert(ledger.identity(read.timestamp).chunk_value().slot_values().len() == ledger.slots());
+        assert(ledger.identity(read.timestamp) == original);
+        let ghost window = Window {
+            words, tail: first_tail, credit: first_epoch, position: 0, limit: 2, generation: read.timestamp,
+            chunk: chunk_word, owner: Ghost(original), key, id: consumer.id(), instance: life.instance,
+            sampled: before_read, pointer: sampled,
+        };
+        let tracked active = life.instance.clone();
+        let tracked (claims, mut witness) = window.start(life, tail, progress, ledger, serial);
+        let tracked reservation;
+        let ghost claim_event;
+        assert(window.ready(epoch, epochs, seen@));
+    }
+    let claim = {
+        proof_with! { Tracked(&claims), Tracked(active.clone()), Tracked(&mut witness), Tracked(&epoch),
+        Tracked(&epochs), Tracked(&mut seen), Ghost(window), Ghost(INCREMENT)
+        => (Tracked(reservation), Ghost(claim_event)) }
+        tail_word.mp_claim_shared::<u64, TaggedSlot<u64>, true>(first, INCREMENT)
+    };
+    if !serial && claim.is_err() {
+        proof! { assert(witness.is_none() && reservation.is_none()); }
+        return;
     }
     proof_decl! {
-        assert(ledger.knows(read.timestamp));
-        let tracked winner = reservation.tracked_unwrap();
-        assert(ledger.has_tail(winner.interval().1));
-        assert(ledger.generation_at(winner.interval().1) == read.timestamp);
-        life.first_round_seen();
-        let tracked (grant, cell) = ledger.claim_slot(
-            &winner, read.timestamp, &mut life, key, consumer.id(), seen,
-        );
+        assert(claim == Ok(0));
+        let tracked (winner, mut grants) = reservation.tracked_unwrap();
+        assert(grants.contains_key(0));
+        assert(window.granted(winner, 0, grants[0], seen@));
+        let tracked (grant, cell) = grants.tracked_remove(0);
         let tracked right = grant.slot();
         assert(winner.interval().2 == 2 * right.position && winner.interval().3 == 2 * right.position + 2);
+        assert(grant.issued_for(winner, read.timestamp));
+        assert(grant.right().ticket.instance_id() == key.registry);
+        assert(window.ready(epoch, epochs, stale_seen@));
+        let tracked rejected;
+    }
+    // The peer tries the original ticket while the winner still holds the cell.
+    let stale = {
+        proof_with! { Tracked(&claims), Tracked(active.clone()), Tracked(&mut witness), Tracked(&epoch),
+        Tracked(&epochs), Tracked(&mut stale_seen), Ghost(window), Ghost(INCREMENT)
+        => (Tracked(rejected), _) }
+        peer_tail.mp_claim_shared::<u64, TaggedSlot<u64>, true>(first, INCREMENT)
+    };
+    if !serial {
+        // No exclusive observation and no extraction of the shared invariant. Once the
+        // first claim won, a second winner for its slot would duplicate the allocation share.
+        proof_decl! {
+            assert(witness.is_none());
+            let tracked (ticket, mut share) = grant.into_parts();
+            if stale.is_ok() {
+                let tracked (other_winner, mut batch) = rejected.tracked_unwrap();
+                assert(batch.contains_key(0));
+                assert(window.granted(other_winner, 0, batch[0], stale_seen@));
+                let tracked (other_grant, _) = batch.tracked_remove(0);
+                let tracked (_, duplicate) = other_grant.into_parts();
+                assert(key.index(0) == 0);
+                reveal_with_fuel(remaining, 2);
+                assert(share.frac() + duplicate.frac() == 1 as real);
+                share.combine(duplicate);
+                consumer.bounded();
+                share.bounded_with(&consumer);
+                assert(false);
+            }
+            assert(stale.is_err() && rejected.is_none());
+            assert(ticket.position == 0 && ticket.ticket.instance_id() == key.registry);
+            assert((key.vacant)(0, cell, key.initial));
+        }
+        // SAFETY: This slot's reservation still holds its share of the exact sampled chunk.
+        let live = verus_exec_expr! { unsafe { borrow_raw(sampled, Tracked(share.borrow()), Tracked(&seen)) } };
+        let slot = verus_exec_expr! { unsafe { live.slot_by_index(0) } };
+        proof! { assert(*slot == original.chunk_value().slot_values()[0]); }
+        return;
+    }
+    proof_decl! {
+        assert(stale.is_err() && rejected.is_none());
+        let tracked (mut life, mut tail, mut progress, mut ledger) = window.finish(claims, active, witness);
+        assert(ledger.has_tail(winner.interval().1));
+        assert(ledger.generation_at(winner.interval().1) == read.timestamp);
         let tracked held = ledger.borrow_for_claim(&winner, &grant, read.timestamp);
         assert(ledger.identity(read.timestamp).binds(sampled));
         assert(seen@.contains(ledger.identity(read.timestamp).initialized_at()));
+        ThreadView::contains_trans(seen@, prior_view, base);
     }
     // SAFETY: The claim won at the sampled write, so the pointer is that generation's live chunk.
     let granted = verus_exec_expr! { unsafe {
@@ -170,16 +226,6 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool
     } };
     proof! {
         assert(granted.slot_values().len() == ledger.slots());
-    }
-
-    // A claim that sampled the first write cannot win once another producer has moved the tail.
-    let stale = {
-        proof_with! { Tracked(&mut tail), Tracked(&epoch), Tracked(&mut progress), Tracked(&epochs), Tracked(&mut stale_seen),
-        Ghost(first_tail), Ghost(first_epoch), Ghost(words), Ghost((0int, 2int)), Ghost(INCREMENT) => (_, _) }
-        tail_word.mp_claim::<true>(first, INCREMENT)
-    };
-    proof! {
-        assert(stale.is_err());
     }
     proof_decl! {
         let tracked mut entry_next;
@@ -234,6 +280,8 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(independent: bool
     proof_decl! {
         assert(current == 2 && exhausted == current);
         assert(sampled_tail.observation().stamp == occupied);
+        progress.positions_cover(tail);
+        assert(progress.before_recurrence(occupied));
         assert(sampled_epoch.observation().stamp == initial.epoch_stamp);
         assert(ledger.tip() == occupied);
         assert(ledger.tail() == words.tail());

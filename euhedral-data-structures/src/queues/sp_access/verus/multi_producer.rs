@@ -7,6 +7,7 @@ mod head_boundary;
 mod head_cover;
 mod pre_crossing;
 mod producer_state;
+pub(in crate::queues) mod shared;
 
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, UpdateData, group_view_history,

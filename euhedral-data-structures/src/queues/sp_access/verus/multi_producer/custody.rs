@@ -118,6 +118,22 @@ pub(in crate::queues) proof fn release_update_facts(
 }
 
 impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
+    /// Reconstitute just the identity table alongside the unique current tail word.
+    /// The table has only ghost fields. No slot, pointer or allocation permission is recreated.
+    pub(in crate::queues::sp_access) proof fn with_tail(
+        tracked record: Ghost<Self>, chunk: AtomicPointsTo<*mut Chunk<T, S>>, tracked tail: &AtomicPointsTo<i64>,
+    ) -> (tracked out: Self)
+        requires record@.valid(chunk, *tail),
+        ensures out == record@,
+    {
+        let value = record@;
+        Self {
+            tail: value.tail, chunk: value.chunk, slots: value.slots, base: value.base,
+            first: value.first, start: value.start, tip: value.tip, generation: value.generation,
+            staged: value.staged, identities: value.identities,
+        }
+    }
+
     pub(in crate::queues) closed spec fn tail(self) -> CellId { self.tail }
 
     pub(in crate::queues) closed spec fn chunk(self) -> CellId { self.chunk }

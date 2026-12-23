@@ -323,37 +323,108 @@ impl QueueWord {
         current: i64,
         count: i64,
     ) -> Result<i64, i64> {
-        proof_decl! { let ghost event; }
-        proof! { progress.observed_before_recurrence(*tail, tail_read, view@); }
-        let result = {
-            proof_with! { Tracked(tail), Tracked(view) => Ghost(event) }
-            self.compare_exchange(
-                current,
-                current.wrapping_add(count),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-        };
+        proof_decl! { let ghost before = *tail; let ghost start = view@; }
+        let next = current.wrapping_add(count);
+        let (result, _operation) = claim_tail_word!(self, current, next, &mut *view, &mut *tail);
         proof_decl! {
-            broadcast use tail_reservation;
-            let tracked reservation = if result.is_ok() {
-                assert(old(tail).hist().get_value(event.load_timestamp) == Some(current));
-                assert(old(tail).hist().contains_timestamp(event.load_timestamp));
-                progress.update_is_current(*old(tail), *tail, wrapping_add(current, count), event);
-                reservation_count::<SINGLE>(
-                    current, epoch_credit.observation().ticket, positions, wanted, count, words.window(),
-                );
-                progress.append(*old(tail), *tail, wrapping_add(current, count), event, positions.0 + count);
-                let tracked reserved = TailReservation {
-                    interval: (self.loc(), event.load_timestamp + 1, positions.0, positions.0 + count),
-                };
-                assert(reserved.interval() == reserved.interval);
-                Some(reserved)
-            } else {
-                None
-            };
+            let tracked grant = Self::record_claim::<SINGLE>(before, *tail, *epoch, progress, *epoch_history,
+                start, view@, tail_read, epoch_credit, words, positions, wanted, current, count, result, _operation@);
         }
-        proof_with! { |= (Tracked(reservation), Ghost(event)) }
+        proof_with! { |= (Tracked(grant), _operation) }
         result
     }
 }
+
+verus! {
+
+impl QueueWord {
+    /// Turn the actual strong CAS result into a logical interval.
+    pub(super) proof fn record_claim<const SINGLE: bool>(
+        before: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>, epoch: AtomicPointsTo<i64>,
+        tracked progress: &mut MpTailHistory, epoch_history: MpEpochHistory, start: ThreadView, seen: ThreadView,
+        tail_read: TicketEvidence, epoch_credit: TicketEvidence, words: MpQueueWords, positions: (int, int),
+        wanted: i64, current: i64, count: i64, result: Result<i64, i64>, event: UpdateData,
+    ) -> (tracked granted: Option<TailReservation>)
+        requires
+            before.loc() == words.tail(), old(progress).valid(before),
+            tail_read.recorded(before, start), epoch_credit.recorded(epoch, start),
+            epoch.loc() == words.epoch(),
+            epoch_history.valid(epoch),
+            epoch_history.positions()[epoch_credit.observation().stamp] == positions.1,
+            current == tail_read.observation().ticket, current & RESIZING == 0,
+            old(progress).before_recurrence(tail_read.observation().stamp),
+            old(progress).positions()[tail_read.observation().stamp] == positions.0,
+            0 < words.window(),
+            represents(current, positions.0), represents(epoch_credit.observation().ticket, positions.1),
+            positions.0 % 2 == 0, positions.1 % 2 == 0,
+            0 < wanted, wanted % 2 == 0, SINGLE ==> wanted == INCREMENT,
+            if SINGLE {
+                count == INCREMENT
+            } else {
+                let room = wrapping_sub(epoch_credit.observation().ticket, current);
+                0 < room && count == if wanted < room { wanted } else { room }
+            },
+            before.hist().is_max_timestamp(tail_read.observation().stamp)
+                ==> 0 < positions.1 - positions.0 <= words.window(),
+            event.success_order == Ordering::AcqRel, event.failure_order == Some(Ordering::Relaxed), event.weak == Some(false),
+            match result {
+                Ok(previous) => previous == current && update_success(
+                    before, after, start, seen, current, wrapping_add(current, count), Ordering::AcqRel, event),
+                Err(other) => current != other && update_fail(before, after, start, seen, other, Ordering::Relaxed, event),
+            },
+        ensures
+            final(progress).valid(after), seen.contains(start),
+            event.success_order == Ordering::AcqRel,
+            event.failure_order == Some(Ordering::Relaxed),
+            event.weak == Some(false),
+            granted.is_some() == result.is_ok(),
+            match result {
+                Ok(previous) => {
+                    &&& previous == current
+                    &&& event.load_timestamp == tail_read.observation().stamp
+                    &&& before.hist().is_max_timestamp(event.load_timestamp)
+                    &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+                    &&& old(progress).tip() == event.load_timestamp
+                    &&& final(progress).tip() == event.load_timestamp + 1
+                    &&& final(progress).positions() == old(progress).positions().insert(final(progress).tip(), positions.0 + count)
+                    &&& 0 < count <= wanted && positions.0 + count <= positions.1
+                    &&& count % 2 == 0
+                    &&& count as int == if wanted <= positions.1 - positions.0 { wanted as int } else { positions.1 - positions.0 }
+                    &&& represents(wrapping_add(current, count), positions.0 + count)
+                    &&& granted.unwrap().interval() == (before.loc(), event.load_timestamp + 1,
+                        positions.0, positions.0 + count)
+                    &&& event.store_message_view.contains(tail_read.observation().message)
+                    &&& event.store_message_view.contains(epoch_credit.observation().seen)
+                    &&& update_success(before, after, start, seen,
+                        current, wrapping_add(current, count), Ordering::AcqRel, event)
+                },
+                Err(other) => {
+                    &&& *final(progress) == *old(progress)
+                    &&& other != current
+                    &&& update_fail(before, after, start, seen,
+                        other, Ordering::Relaxed, event)
+                },
+            },
+    {
+        progress.observed_before_recurrence(before, tail_read, start);
+        broadcast use tail_reservation;
+        if result.is_ok() {
+            assert(before.hist().get_value(event.load_timestamp) == Some(current));
+            assert(before.hist().contains_timestamp(event.load_timestamp));
+            progress.update_is_current(before, after, wrapping_add(current, count), event);
+            reservation_count::<SINGLE>(
+                current, epoch_credit.observation().ticket, positions, wanted, count, words.window(),
+            );
+            progress.append(before, after, wrapping_add(current, count), event, positions.0 + count);
+            let tracked reserved = TailReservation {
+                interval: (before.loc(), event.load_timestamp + 1, positions.0, positions.0 + count),
+            };
+            assert(reserved.interval() == reserved.interval);
+            Some(reserved)
+        } else {
+            None
+        }
+    }
+}
+
+} // verus!

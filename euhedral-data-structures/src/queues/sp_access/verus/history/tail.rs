@@ -24,6 +24,16 @@ pub(in crate::queues) tracked struct MpTailHistory {
 }
 
 impl MpTailHistory {
+    /// Unpack the logical positions recorded beside the unique tail word.
+    pub(in crate::queues::sp_access) proof fn with_tail(
+        tracked record: Ghost<Self>, tracked tail: &AtomicPointsTo<i64>,
+    ) -> (tracked out: Self)
+        requires record@.valid(*tail),
+        ensures out == record@,
+    {
+        Self { word: record@.word, positions: record@.positions, tip: record@.tip }
+    }
+
     pub(in crate::queues) closed spec fn word(self) -> CellId { self.word }
 
     pub(in crate::queues) closed spec fn positions(self) -> Map<nat, int> { self.positions }

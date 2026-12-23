@@ -11,6 +11,8 @@ use vstd::prelude::*;
 
 verus! {
 
+pub(in crate::queues) type Marker<S> = <S as LinkWord>::MarkerWord;
+
 pub(in crate::queues) type SelectionInvariant<S> = PhysicalInvariant<
     <S as FrontWord>::Record,
     <S as FrontWord>::Vacancy,
