@@ -13,6 +13,7 @@ mod bounded_retirement;
 mod growing_handoff;
 mod producer_credit;
 mod producer_slot;
+mod slot_selection;
 use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,
