@@ -49,7 +49,8 @@ pub(super) open spec fn startup_bitmap_namespace(base: int) -> int { base + 14 }
 
 pub(super) open spec fn startup_debt_namespace(base: int) -> int { base + 15 }
 
-pub(super) open spec fn startup_actor_census_namespace(base: int) -> int { base + 17 }
+// The epoch inventory and the bank of direct charges use the two namespaces after the epoch bitmap.
+pub(super) open spec fn startup_actor_census_namespace(base: int) -> int { base + 19 }
 
 spec fn startup_namespaces(base: int) -> StartupNamespaces {
     StartupNamespaces {
@@ -255,6 +256,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     pub closed spec fn class_record_operations_ready(&self, class: nat, startup: SizeClassPoolInitial) -> bool {
         &&& class < CLASSES
         &&& self.head_at(class).record_operations_ready(&self.lifo, startup.banked)
+        &&& self.head_at(class).census_ready(&self.lifo, startup.actor_census)
     }
 
     pub proof fn started_class_record_operations(
@@ -631,6 +633,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 head.project_started_cohort_namespace(&lifo, trace[i as int].1, shared_owners,
                     names.links, names.heads, names.inline_epoch, false);
                 assert(head.record_operations_ready(&lifo, startup.banked));
+                assert(head.census_ready(&lifo, startup.actor_census));
             }
             assert(startup.initial_actors.dom() == Set::<nat>::range(0, CLASSES as nat));
             assert(startup.head_rosters.pending().is_empty());

@@ -22,7 +22,9 @@ use crate::pool::banked_lifo::trusted::root_records::exact_debt;
 use crate::pool::banked_lifo::trusted::slot_actor_roster::{
     HeadActorState, RosterInvariant, registered_roster,
 };
-use crate::pool::banked_lifo::trusted::slot_actors::{RawActorRight, RawLane, members_of};
+use crate::pool::banked_lifo::trusted::slot_actors::{
+    RawActorRight, RawLane, SlotActor, members_of,
+};
 use crate::pool::banked_lifo::trusted::{CohortRoots, MetadataKey, lemma_len_subset};
 
 pub(in crate::pool::banked_lifo) use super::member_census::{HeldMember, MemberCensus};
@@ -47,6 +49,7 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
     pub tracked history: Option<PaymentHistory<'a>>,
     pub tracked completed: Option<&'a ReleaseRight>,
     pub tracked holder: Option<HeldMember<'a>>,
+    pub tracked candidate: Option<&'a SlotActor>,
     pub tracked raw: Option<&'a RawActorRight>,
     pub tracked rejected: Option<&'a RejectedRow>,
     pub tracked proposal: Option<&'a SponsoredProposal>,
@@ -106,6 +109,8 @@ impl CensusSource<'_> {
         &&& self.holder.is_some() ==> self.holder.unwrap().registered(backing, catalog)
         &&& self.completed.is_some() ==> self.completed.unwrap().instance_id() == backing
         &&& self.history.is_some() ==> self.history.unwrap().registered(debts, self.records.inventory_id())
+        &&& self.candidate.is_some() ==> self.candidate.unwrap().instance_id() == catalog
+            && self.candidate.unwrap().value().can_sponsor_record()
         &&& self.raw.is_some() ==> self.raw.unwrap().instance_id() == catalog
         &&& self.rejected.is_some() ==> self.rejected.unwrap().instance_id() == backing
         &&& self.proposal.is_some() ==> self.owns_proposal(*self.proposal.unwrap())
@@ -141,6 +146,8 @@ impl CensusSource<'_> {
             self.holder.is_some() ==> self.holder.unwrap().registered(self.backing.constant().1, head.0),
             self.completed.is_some() ==> self.completed.unwrap().instance_id() == self.backing.constant().1,
             self.history.is_some() ==> self.history.unwrap().registered(self.debts.constant().1, self.records.inventory_id()),
+            self.candidate.is_some() ==> self.candidate.unwrap().instance_id() == head.0
+                && self.candidate.unwrap().value().can_sponsor_record(),
             self.raw.is_some() ==> self.raw.unwrap().instance_id() == head.0,
             self.rejected.is_some() ==> self.rejected.unwrap().instance_id() == self.backing.constant().1,
             self.proposal.is_some() ==> self.owns_proposal(*self.proposal.unwrap()),
@@ -196,6 +203,10 @@ impl CensusSource<'_> {
                 reveal(CohortCensus::members_lane_free);
                 reveal(CohortCensus::holder_lane_free);
             });
+            if self.candidate.is_some() {
+                let tracked actor = *self.candidate.tracked_borrow();
+                held.0.candidate_unparked(actor.key(), actor.value(), actor, &current.1);
+            }
             assert(sampled.parked() == current.1.value());
             assert(sampled.available == held.1.dom());
             assert(sampled.proposal_positions_match(capacity));
@@ -205,6 +216,16 @@ impl CensusSource<'_> {
             implies Set::<nat>::range(0, capacity as nat).contains(actor) by {
             assert(held.1.dom().contains(actor));
             assert(actor < capacity);
+        }
+        if self.candidate.is_some() {
+            let actor = self.candidate.unwrap();
+            assert(!sampled.parked().dom().contains(actor.key()));
+            lemma_len_subset(sampled.available(), Set::<nat>::range(0, capacity as nat));
+            if available == capacity {
+                sampled.full_roster(capacity);
+                assert(sampled.parked().get(actor.key()) == Some(head.1));
+                assert(false);
+            }
         }
         sampled
     }
@@ -392,6 +413,8 @@ impl CohortCensus {
         &&& source.holder.is_some() ==> self.memberships().holds(source.holder.unwrap())
         &&& self.members_lane_free()
         &&& self.holder_lane_free(source)
+        &&& source.candidate.is_some() ==> available < capacity
+            && !self.parked().dom().contains(source.candidate.unwrap().key())
         &&& source.raw.is_some() ==> self.holds_lane(*source.raw.unwrap())
         &&& source.rejected.is_some() ==> self.holds_row(*source.rejected.unwrap())
         &&& source.proposal.is_some() ==> self.holds_proposal(*source.proposal.unwrap())
