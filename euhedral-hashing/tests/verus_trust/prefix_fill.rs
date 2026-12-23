@@ -24,7 +24,7 @@ pub(super) fn prefix_fill_source_problems(
             (
                 tokens,
                 "mp_reserve",
-                "d3eb872a09942593a1a56000f87685006638f53aaab04a3132279a2b7e413298",
+                "abd07feacde8133c25ff3c9d816a39b97795b0345e9a84702d728c741a3b53dd",
             ),
         ],
         "euhedral-data-structures/src/queues/vec_prefix.rs" => &[(
@@ -95,14 +95,14 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
         ),
         (
             "core.rs",
-            ".mp_claim_shared::<T, S, SINGLE>(tail, count)",
-            ".mp_claim::<SINGLE>(tail, count)",
+            ".mp_try_claim::<SINGLE>(tail, limit, chunk, wanted)",
+            ".mp_try_claim::<SINGLE>(tail, limit, chunk, INCREMENT)",
             "mp_reserve",
         ),
         (
             "core.rs",
-            "let tail = self.tail.mp_observe();",
-            "let _ = self.shared.pool.pop(); let tail = self.tail.mp_observe();",
+            "let Some((tail, epoch, chunk)) = self.mp_sample() else {",
+            "let _ = self.shared.pool.pop(); let Some((tail, epoch, chunk)) = self.mp_sample() else {",
             "mp_reserve",
         ),
         (
@@ -185,5 +185,62 @@ fn the_shared_and_local_reservations_issue_one_strong_tail_update() {
                     .any(|(_, message)| message.contains("claim_tail_word"))
             );
         }
+    }
+}
+
+#[test]
+fn an_ordinary_reservation_uses_its_own_three_reads_and_the_shared_claim() {
+    use super::rules::cleanup_effect_problems;
+    use super::workspace::workspace;
+    use std::fs;
+
+    for (name, method, from, to) in [
+        (
+            "sp_access/native/shared_sample",
+            "mp_read_tail",
+            "Ordering::Acquire, Tracked(&mut *view), Tracked(&cursor.0)",
+            "Ordering::Relaxed, Tracked(&mut *view), Tracked(&cursor.0)",
+        ),
+        (
+            "sp_access/native/shared_sample",
+            "mp_read_epoch",
+            "Tracked(&words.0)",
+            "Tracked(&cursor.0)",
+        ),
+        (
+            "core/storage/mp_sample",
+            "mp_read_chunk",
+            "pointer = loaded;",
+            "other.load(); pointer = loaded;",
+        ),
+        (
+            "core/storage/mp_sample",
+            "mp_sample",
+            "if tail & RESIZING != 0",
+            "if false",
+        ),
+        (
+            "core/storage/mp_sample",
+            "mp_try_claim",
+            ".mp_claim_shared::<T, S, SINGLE>",
+            ".mp_claim::<SINGLE>",
+        ),
+        (
+            "core/storage/mp_sample",
+            "mp_try_claim",
+            "Ok(_) => Some((chunk, tail, count))",
+            "Ok(_) => Some((chunk, limit, count))",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{name}.rs");
+        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source)).is_empty());
+        assert_eq!(source.matches(from).count(), 1);
+        let changed = source.replace(from, to);
+        assert!(
+            cleanup_effect_problems(&path, &tokens(&changed))
+                .iter()
+                .any(|(_, message)| message.contains(method))
+        );
     }
 }

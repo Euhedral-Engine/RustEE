@@ -13,8 +13,8 @@ use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
 use super::queue::Sink;
 use super::queue_utils::{
-    INCREMENT, RESIZING, SHIFT, mp_fill_count, mp_fill_wanted, mp_min_count, mp_room, mp_used,
-    sp_batch_count, sp_next_ticket, sp_room,
+    INCREMENT, SHIFT, mp_fill_count, mp_fill_wanted, mp_used, sp_batch_count, sp_next_ticket,
+    sp_room,
 };
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
@@ -271,17 +271,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline]
     unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) -> Reservation<T, S> {
         loop {
-            let tail = self.tail.mp_observe();
-            if tail & RESIZING != 0 {
+            let Some((tail, epoch, chunk)) = self.mp_sample() else {
                 // Another producer is installing a chunk and will clear the flag in a moment.
                 #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
                 std::hint::spin_loop();
                 continue;
-            }
-            let epoch = self.producer.epoch.mp_observe();
-            // Acquiring tail sees its chunk publication. Claim CAS checks that the sampled ticket still owns it.
-            let chunk = self.producer.read_chunk();
-
+            };
+            // The CAS below checks that the sampled ticket still owns the chunk.
             let mut limit = epoch;
             // Each published tail carries the epoch that authorized it.
             if epoch == tail {
@@ -315,19 +311,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 limit = next_epoch;
             }
 
-            let count = if SINGLE {
-                INCREMENT
-            } else {
-                let room = mp_room(limit, tail);
-                if room <= 0 {
-                    continue;
-                }
-                mp_min_count(wanted, room)
-            };
-            if self
-                .tail
-                .mp_claim_shared::<T, S, SINGLE>(tail, count)
-                .is_ok()
+            if let Some((chunk, tail, count)) =
+                self.mp_try_claim::<SINGLE>(tail, limit, chunk, wanted)
             {
                 return Reservation::Reserved { chunk, tail, count };
             }
