@@ -103,9 +103,9 @@ fn the_ordered_tagged_handle_poll_returns_the_offered_value(item: u64) {
         assert(observed.slot.word == crate::queues::chunk::FULL);
         consumer.can_release_at(view@);
     }
-    proof_decl! { let ghost handback; }
+    proof_decl! { let ghost handback; let tracked _flag_released; }
     {
-        proof_with! { Tracked(&mut view) => Ghost(handback) }
+        proof_with! { Tracked(&mut view) => (Ghost(handback), Tracked(_flag_released)) }
         consumer.release_claim();
     }
     proof! {

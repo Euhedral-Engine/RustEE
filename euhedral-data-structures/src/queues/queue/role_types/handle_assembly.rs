@@ -193,10 +193,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             self.producer_checkout_at(view@);
         }
         let flag = self.core.role_flags().producer();
-        proof_decl! { let tracked right; let ghost _receipt; let tracked _reader; let tracked writer; }
+        proof_decl! { let tracked right; let ghost _receipt; let tracked _reader; let tracked writer; let tracked _refusal; }
         let _enrollment = verus_exec_expr! { self.core.writer_enrollment() };
         let acquired = {
-            proof_with! { Tracked(view), Tracked(live), _enrollment => (Tracked(right), Ghost(_receipt), Tracked(_reader), Tracked(writer)) }
+            proof_with! { Tracked(view), Tracked(live), _enrollment => (Tracked(right), Ghost(_receipt), Tracked(_reader), Tracked(writer), Tracked(_refusal)) }
             flag.try_take()
         };
         if !acquired {
@@ -244,10 +244,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked right;
             let ghost _receipt;
             let tracked reader;
+            let tracked _refusal;
         }
         proof_decl! { let tracked _writer; }
         let acquired = {
-            proof_with! { Tracked(view), Tracked(live), Tracked(enrollment) => (Tracked(right), Ghost(_receipt), Tracked(reader), Tracked(_writer)) }
+            proof_with! { Tracked(view), Tracked(live), Tracked(enrollment) => (Tracked(right), Ghost(_receipt), Tracked(reader), Tracked(_writer), Tracked(_refusal)) }
             flag.try_take()
         };
         if !acquired {

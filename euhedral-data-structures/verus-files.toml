@@ -250,6 +250,7 @@ proven = [
     "src/queues/chunk/tagged_payload/bounded_release.rs",
     "src/queues/chunk/tagged_payload/physical.rs",
     "src/queues/consumer_claim.rs",
+    "src/queues/consumer_claim/receipt.rs",
     "src/queues/consumer_reader.rs",
     "src/queues/core/assembly.rs",
     "src/queues/core/assembly/activation.rs",

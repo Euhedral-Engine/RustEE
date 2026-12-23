@@ -51,18 +51,18 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
         proof_with! { Tracked(&mut right), Tracked(&lease) => Tracked(enrollment) }
         flag.enroll_reader()
     }
-    proof_decl! { let ghost release; }
+    proof_decl! { let ghost release; let tracked _flag_released; }
     {
-        proof_with! { Tracked(right), Tracked(&mut view), Tracked(Some(lease)), Tracked(None) => Ghost(release) }
+        proof_with! { Tracked(right), Tracked(&mut view), Tracked(Some(lease)), Tracked(None) => (Ghost(release), Tracked(_flag_released)) }
         flag.release()
     }
-    proof_decl! { let tracked checked_out; let ghost observed; let tracked received; let tracked _writer; }
+    proof_decl! { let tracked checked_out; let ghost observed; let tracked received; let tracked _writer; let tracked _refusal; }
     let acquired = {
-        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(checked_out), Ghost(observed), Tracked(received), Tracked(_writer)) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(checked_out), Ghost(observed), Tracked(received), Tracked(_writer), Tracked(_refusal)) }
         flag.try_take()
     };
     if acquired {
-        proof_decl! { let tracked checked_out = checked_out.tracked_unwrap(); let ghost _released; }
+        proof_decl! { let tracked checked_out = checked_out.tracked_unwrap(); let ghost _released; let tracked _flag_released; }
         {
             proof_with! { Tracked(&checked_out), Tracked(&enrollment) }
             flag.authenticate_reader()
@@ -77,7 +77,7 @@ fn a_reissued_consumer_right_authenticates_its_enrolled_reader() {
                 assert(!received.unwrap().matches(flag.id(), release.timestamp));
             }
         }
-        proof_with! { Tracked(checked_out), Tracked(&mut view), Tracked(received), Tracked(None) => Ghost(_released) }
+        proof_with! { Tracked(checked_out), Tracked(&mut view), Tracked(received), Tracked(None) => (Ghost(_released), Tracked(_flag_released)) }
         flag.release();
     }
 }
@@ -99,7 +99,7 @@ fn a_fresh_free_flag_hands_its_reader_to_a_covered_receiver() {
         flag.prepare_free_reader(Ghost(head), Ghost(None), Tracked(Some(reader)))
     };
     proof_decl! { let tracked enrollment = enrollment.get().tracked_unwrap(); }
-    let (acquired, _role, _, _lease, _writer) = verus_exec_expr! {
+    let (acquired, _role, _, _lease, _writer, _) = verus_exec_expr! {
         flag.try_acquire(Tracked(&mut view), Tracked(None), Tracked(Some(&enrollment)))
     };
     if acquired {
@@ -144,7 +144,7 @@ fn an_acquired_producer_role_receives_the_enrolled_writer_view() {
     proof_decl! {
         let tracked mut acquired_view = ViewSeen::new();
     }
-    let (acquired, _right, observed, _reader, received) = verus_exec_expr! {
+    let (acquired, _right, observed, _reader, received, _) = verus_exec_expr! {
         flag.try_acquire(Tracked(&mut acquired_view), Tracked(None), Tracked(Some(&enrollment)))
     };
     if acquired {
@@ -192,7 +192,7 @@ fn an_initially_free_producer_flag_uses_the_explicit_startup_view() {
         ThreadView::contains_refl(receiving@);
         assert(flag.covers_startup(receiving@));
     }
-    let (acquired, _role, observed, _reader, writer) = verus_exec_expr! {
+    let (acquired, _role, observed, _reader, writer, _) = verus_exec_expr! {
         flag.try_acquire(Tracked(&mut receiving), Tracked(None), Tracked(Some(&enrollment)))
     };
     if acquired {
