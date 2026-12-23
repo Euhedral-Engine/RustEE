@@ -129,7 +129,7 @@ impl HookOrder {
 #[cfg(loom)]
 type StoredCallback = Callback;
 #[cfg(all(not(loom), test))]
-type StoredCallback = registration::Entry<Callback>;
+type StoredCallback = progress::Entry<Callback>;
 
 /// What a [`CompletionHook`] runs.
 pub type Callback = Box<dyn FnOnce() + Send>;
@@ -248,7 +248,7 @@ impl CompletionHook {
                 registration::lend_call(&mut call),
                 registration::ghost_of(&callback),
             );
-            let offered = registration::Entry::new(callback, submission, offer);
+            let offered = progress::Entry::new(callback, submission, offer);
             self.register_with_view(
                 slot,
                 offered,

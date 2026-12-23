@@ -2,11 +2,14 @@
 //! Connects the registration decision and slot access to the same acquired view.
 
 #[cfg(verus_keep_ghost)]
-use super::{CallState, Phase, ProtocolKey, progress::RecordedCall};
+use super::{
+    CallState, Phase, ProtocolKey,
+    progress::{RecordedCall, callback_id, callback_set, identity, valid_callback},
+};
 use super::{
     fired::FiredFlag,
     progress::{
-        Call, FirstClaim, FirstFireReceipt, MaybeRan, Offer, Pending, Placed, Progress,
+        Call, Entry, FirstClaim, FirstFireReceipt, MaybeRan, Offer, Pending, Placed, Progress,
         RegistrationDecision, RegistrationStart, Runs, StartedRegistration, Submission,
     },
     slot,
@@ -183,71 +186,9 @@ impl RecheckTrace {
 }
 
 #[verifier::reject_recursive_types(T)]
-pub(super) struct Entry<T> {
-    value: T,
-    permit: Tracked<Submission>,
-    offer: Tracked<Offer<T>>,
-}
-
-impl<T> Entry<T> {
-    pub(super) closed spec fn value(&self) -> T {
-        self.value
-    }
-
-    pub(super) closed spec fn permit(&self) -> Submission {
-        self.permit@
-    }
-
-    pub(super) closed spec fn offer(&self) -> Offer<T> {
-        self.offer@
-    }
-
-    #[inline]
-    pub(super) fn new(value: T, permit: Tracked<Submission>, offer: Tracked<Offer<T>>) -> (entry: Self)
-        ensures entry.value() == value, entry.permit() == permit@, entry.offer() == offer@,
-        opens_invariants none
-        no_unwind
-    {
-        Self { value, permit, offer }
-    }
-
-    #[inline]
-    pub(super) fn into_parts(self) -> (parts: (T, Tracked<Submission>, Tracked<Offer<T>>))
-        ensures parts.0 == self.value(), parts.1@ == self.permit(), parts.2@ == self.offer(),
-        opens_invariants none
-        no_unwind
-    {
-        (self.value, self.permit, self.offer)
-    }
-}
-
-pub(super) open spec fn identity<T>(entry: Option<Entry<T>>) -> Option<(T, nat)> {
-    match entry {
-        Some(item) => Some((item.value(), item.permit().element())),
-        None => None,
-    }
-}
-
-pub(super) open spec fn callback_id<T>(item: Option<Entry<T>>) -> Option<nat> {
-    if item.is_some() { Some(item.unwrap().permit().element()) } else { None }
-}
-
-pub(super) open spec fn callback_set<T>(item: Option<Entry<T>>) -> Set<nat> {
-    if item.is_some() { Set::empty().insert(item.unwrap().permit().element()) } else { Set::empty() }
-}
-
-#[verifier::reject_recursive_types(T)]
 pub(super) struct Hook<T> {
     pub fired: FiredFlag,
     pub slot: ClaimCell<Option<Entry<T>>>,
-}
-
-pub(super) open spec fn valid_callback<T>(owner: InstanceId, item: Option<Entry<T>>) -> bool {
-    item.is_some() ==> {
-        let entry = item.unwrap();
-        &&& entry.permit().instance_id() == owner
-        &&& entry.offer().names(owner, entry.permit().element(), entry.value())
-    }
 }
 
 impl<T> Hook<T> {

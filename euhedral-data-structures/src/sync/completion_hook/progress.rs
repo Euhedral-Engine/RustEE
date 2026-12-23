@@ -9,9 +9,6 @@ use super::Ran;
 use super::progress_journal::{CompletedCalls, TraceJournal, copy_call, save_call, saved_contents};
 #[cfg(verus_keep_ghost)]
 use super::progress_machine::{CompletionProgress, advances};
-use super::registration::Entry;
-#[cfg(verus_keep_ghost)]
-use super::registration::{callback_set, identity, valid_callback};
 pub(super) use super::{
     Call, FirstClaim, FirstFireReceipt, FirstGate, Invoked, MaybeRan, Offer, Pending, Placed,
     RecordedCall, RegistrationDecision, RegistrationStart, Runs, Submission,
@@ -56,6 +53,68 @@ pub(super) struct Progress {
     occupancy: Tracked<SlotRegistry>,
     #[allow(dead_code, reason = "the operation ledger is erased")]
     inv: Tracked<ProgressInvariant>,
+}
+
+#[verifier::reject_recursive_types(T)]
+pub(super) struct Entry<T> {
+    pub(super) value: T,
+    pub(super) permit: Tracked<Submission>,
+    pub(super) offer: Tracked<Offer<T>>,
+}
+
+impl<T> Entry<T> {
+    pub(super) open spec fn value(&self) -> T {
+        self.value
+    }
+
+    pub(super) open spec fn permit(&self) -> Submission {
+        self.permit@
+    }
+
+    pub(super) open spec fn offer(&self) -> Offer<T> {
+        self.offer@
+    }
+
+    #[inline]
+    pub(super) fn new(value: T, permit: Tracked<Submission>, offer: Tracked<Offer<T>>) -> (entry: Self)
+        ensures entry.value() == value, entry.permit() == permit@, entry.offer() == offer@,
+        opens_invariants none
+        no_unwind
+    {
+        Self { value, permit, offer }
+    }
+
+    #[inline]
+    pub(super) fn into_parts(self) -> (parts: (T, Tracked<Submission>, Tracked<Offer<T>>))
+        ensures parts.0 == self.value(), parts.1@ == self.permit(), parts.2@ == self.offer(),
+        opens_invariants none
+        no_unwind
+    {
+        (self.value, self.permit, self.offer)
+    }
+}
+
+pub(super) open spec fn identity<T>(entry: Option<Entry<T>>) -> Option<(T, nat)> {
+    match entry {
+        Some(item) => Some((item.value(), item.permit().element())),
+        None => None,
+    }
+}
+
+pub(super) open spec fn callback_id<T>(item: Option<Entry<T>>) -> Option<nat> {
+    if item.is_some() { Some(item.unwrap().permit().element()) } else { None }
+}
+
+pub(super) open spec fn callback_set<T>(item: Option<Entry<T>>) -> Set<nat> {
+    if item.is_some() { Set::empty().insert(item.unwrap().permit().element()) } else { Set::empty() }
+}
+
+pub(super) open spec fn valid_callback<T>(owner: InstanceId, item: Option<Entry<T>>) -> bool {
+    item.is_some() ==> {
+        let entry = item.unwrap();
+        &&& entry.permit().instance_id() == owner
+        &&& entry.offer().names(owner, entry.permit().element(), entry.value())
+    }
 }
 
 type Delivered<R, T> = (R, Ghost<Option<(T, nat)>>, Tracked<Pending>, Tracked<MaybeRan<T>>);

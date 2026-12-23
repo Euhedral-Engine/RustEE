@@ -2,8 +2,8 @@
 //! Recheck and retry obligations at a final fenced unlock.
 
 use super::fired::FiredFlag;
-use super::progress::{FirstFireReceipt, Offer, RegistrationDecision, Runs};
-use super::registration::{Entry, FireTrace, Hook, RecheckTrace};
+use super::progress::{Entry, FirstFireReceipt, Offer, RegistrationDecision, Runs};
+use super::registration::{FireTrace, Hook, RecheckTrace};
 use super::{ProtocolKey, Ran};
 use crate::sync::ClaimCell;
 use crate::sync::claim_cell::ReleaseOwner;
@@ -268,7 +268,7 @@ pub(super) proof fn sample_terminal<T>(
         slot.registry() == Some(fired.ledger().registry()),
         slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
         forall|item: Option<Entry<T>>| #[trigger] slot.payload_identity(item)
-            == super::registration::callback_id(item),
+            == super::progress::callback_id(item),
         forall|item: Option<Entry<T>>, owner: Option<ReleaseOwner>| #[trigger] slot.valid_release(item, owner)
             ==> (item.is_some() ==> owner.is_some() && owner.unwrap().is_registration()),
         fired.ledger().key().names(slot),
@@ -290,7 +290,7 @@ pub(super) proof fn sample_terminal<T>(
         },
         cut.first_operation.is_some() == first.is_some(),
         first.is_some() ==> cut.first_operation == Some(first.unwrap().element()),
-        cut.active.is_empty() && cut.payload.is_some() ==> cut.unresolved == super::registration::callback_set(cut.payload.unwrap()),
+        cut.active.is_empty() && cut.payload.is_some() ==> cut.unresolved == super::progress::callback_set(cut.payload.unwrap()),
         cut.active.is_empty() && cut.first_operation.is_some() && cut.payload.is_some()
             ==> cut.payload.unwrap().is_none() && cut.unresolved.is_empty(),
         cut.active.is_empty() && cut.first_operation.is_some() && cut.last.is_some()
@@ -361,7 +361,7 @@ pub(super) proof fn sample_terminal<T>(
             assert(occupant.is_some());
             assert(occupant.unwrap().value() == (flag.constant().7)(payload.unwrap()));
             assert((flag.constant().7)(payload.unwrap()) == slot.payload_identity(payload.unwrap()));
-            assert(slot.payload_identity(payload.unwrap()) == super::registration::callback_id(payload.unwrap()));
+            assert(slot.payload_identity(payload.unwrap()) == super::progress::callback_id(payload.unwrap()));
             assert(occupant.unwrap().value().is_none());
             assert(operations.callbacks.is_empty());
         }
