@@ -2,7 +2,10 @@
 //! Capacity and role checkout through the public queue contracts.
 
 use crate::queues::queue_utils::{MAX_SIZE, rounded_power_of_two};
-use crate::queues::{MpmcQueue, MpscQueue, Multi, Queue, Role, SlotStorage, SpmcQueue, SpscQueue};
+use crate::queues::{
+    MpmcQueue, MpscQueue, Multi, PartitionedSpscQueue, Queue, Role, SlotStorage, SpmcQueue,
+    SpscQueue,
+};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::arithmetic::power2::lemma_pow2_pos;
 use vstd::arithmetic::power2::lemma_pow2_unfold;
@@ -196,5 +199,32 @@ fn unbounded_queues_and_handles_report_the_sentinel<T, P: Role, C: Role, S: Slot
     proof! {
         assert(bound == u64::MAX);
         assert(producer_limit == bound && consumer_limit == bound);
+    }
+}
+
+#[verus_verify]
+fn a_refused_checkout_names_a_configured_partition<T>(queue: &PartitionedSpscQueue<T>) {
+    proof_decl! { let tracked producer_refusal; let tracked consumer_refusal; }
+    let producer = {
+        proof_with! { => (_, Tracked(producer_refusal)) }
+        queue.try_producer()
+    };
+    proof! {
+        if producer.is_none() {
+            let refused = producer_refusal.unwrap();
+            assert(0 <= refused.partition() < queue.configured().len());
+            assert(refused.refuses_producer(queue.configured()[refused.partition()]));
+        }
+    }
+    let consumer = {
+        proof_with! { => (_, Tracked(consumer_refusal)) }
+        queue.try_consumer()
+    };
+    proof! {
+        if consumer.is_none() {
+            let refused = consumer_refusal.unwrap();
+            assert(0 <= refused.partition() < queue.configured().len());
+            assert(refused.refuses_consumer(queue.configured()[refused.partition()]));
+        }
     }
 }
