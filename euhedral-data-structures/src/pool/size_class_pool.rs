@@ -21,6 +21,7 @@ mod operations;
 #[cfg(verus_keep_ghost)]
 mod proof;
 mod return_slot;
+mod settle;
 mod value_slots;
 
 #[cfg(verus_keep_ghost)]

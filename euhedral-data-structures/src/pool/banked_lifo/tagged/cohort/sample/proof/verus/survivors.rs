@@ -60,8 +60,7 @@ impl<'a> MemberSurvivor<'a> {
         &&& dependency.snapshot().unwrap().ordinary()
         &&& actor.instance_id() == catalog && idle.instance_id() == catalog
         &&& idle.key() == actor.key() && idle.value().is_none()
-        &&& actor.value() == ActorPhase::Admitted(
-            dependency.member.unwrap().key().pending, dependency.member.unwrap().key().member)
+        &&& actor.value() == ActorPhase::for_member(dependency.member.unwrap().key())
     }
 
     pub(in crate::pool::banked_lifo) proof fn borrow(
@@ -74,8 +73,7 @@ impl<'a> MemberSurvivor<'a> {
             dependency.acquired(dependency.count.key().registry, dependency.count.key().index, view),
             dependency.snapshot().unwrap().ordinary(),
             idle.instance_id() == actor.instance_id() && idle.key() == actor.key() && idle.value().is_none(),
-            actor.value() == ActorPhase::Admitted(
-                dependency.member.unwrap().key().pending, dependency.member.unwrap().key().member),
+            actor.value() == ActorPhase::for_member(dependency.member.unwrap().key()),
         ensures
             authority.actor() == *actor, authority.idle() == *idle,
             authority.dependency() == dependency, authority.debt() == debt, authority.view() == view,

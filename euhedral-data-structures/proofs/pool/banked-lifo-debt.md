@@ -59,10 +59,12 @@ bitmap return for that predecessor's exact occupation.
 
 The returned bitmap sample establishes vacancy at its own revision. The
 same index can later hold a new occupation with a fresh birth. The cohort
-RMW samples outstanding debts and checked-out payments alongside the roster
-and record bitmap. It includes each predecessor only while the bitmap at
-that sample contains its exact inventory, index, and birth. A checked-out
-payment remains live after its last decrement until the bitmap return.
+RMW reads the debt ledger in one step with the roster and record bitmap.
+A checked-out payment, or a commitment with its discharge, supplied to the
+sample is found in that ledger. The sample counts a predecessor only while
+the bitmap at that sample contains its exact inventory, index, and birth.
+A checked-out payment stays counted after its last decrement until the
+bitmap return.
 [Predecessor census](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/predecessors.rs)
 
 When a helper takes a counted predecessor, debt custody holds the

@@ -23,16 +23,19 @@ Dropping or consuming a pool with `close` closes its
 [return gate](../../src/pool/return_gate.rs).
 An operation that holds a temporary strong producer must still pass the
 gate before publishing a return. The successful admission checks the
-word at its compare-and-exchange. Closure permanently rejects later
-admission. An earlier admitted return can finish while holding its
-strong producer. The checked [weak recycler](../../src/pool/recycler.rs)
-distinguishes absence of a live producer, a closed gate, and the actual
-offer result. The offer receipt records the producer, input occurrence,
-and result. When the queue refuses an offer or the recycler cannot enter
-the offer path, the caller keeps the original occurrence. Checked
+word at its compare-and-exchange. A refused admission carries the read it
+made of the gate's history: the gate location and a timestamp at which the
+recorded value is closed. An earlier admitted return can finish while holding
+its strong producer. The checked [weak recycler](../../src/pool/recycler.rs)
+reports a closed gate with that evidence, and records the producer, input
+occurrence, and result of an actual offer. A missing producer rests on the
+trusted weak upgrade, which says nothing when it returns none, so the absence
+of a live producer is not evidenced. When the queue refuses an offer or the
+recycler cannot enter the offer path, the caller keeps the original
+occurrence. Checked
 `close` gives the caller a witness for the gate transition. A retained
 recycler with that witness refuses any new return with its original item.
-Cloning a recycler preserves its producer identity, queue capacity, and gate.
+`SharedPool::new` states the capacity, namespace and queue credential of the new pool and returns the linear `QueueFresh` right tied to that credential. A poll with that right ensures `None`, and offers need `QueueShared`, which only consuming `QueueFresh` makes; `shared_fresh_factory_composition` proves the miss. So emptiness is carried by that right and rests on the trusted queue contract. Whether a producer exists is not evidenced: `upgrade` ensures only the `Some` case. Cloning a recycler preserves its producer identity, queue capacity, and gate.
 
 The [boxed guard](../../src/pool/pooled.rs) keeps the occurrence selected
 by checkout or factory creation, along with the originating queue,

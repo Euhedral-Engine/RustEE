@@ -37,6 +37,8 @@ use super::trusted::link_model::{describes_links, matches_publication};
 use super::trusted::root_records::{RootBudget, has_predecessor};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{CohortAvailability, CohortReady, MarkObservation};
+#[cfg(verus_keep_ghost)]
+use super::trusted::{ActorPhase, SlotActor};
 use super::trusted::{BackingInvariant, DebtInvariant, SlotActorCatalog};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{LinkDirectory, LinkOwner, owns_write};
@@ -49,6 +51,8 @@ use euhedral_weak_memory::atomic_weak::{
 };
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
@@ -174,6 +178,7 @@ impl LifoHead {
         ensures
             self.fast.wf(), self.fast.uses_links(lifo.links@, link_ns),
             lifo.links@.len() == lifo.capacity() < END,
+            lifo.link_directory().dom() == Set::<nat>::range(0, lifo.links@.len()),
             describes_links(lifo.link_directory(), lifo.links@),
             forall|index: int| 0 <= index < lifo.links@.len() ==> {
                 let link = #[trigger] lifo.links@[index];
@@ -362,6 +367,28 @@ impl BankedLifo {
                 }
             }
         }
+    }
+
+    /// Lets an enrolled actor pin again. A departing member still counts its unit and is refused.
+    pub(super) proof fn uncount_released(
+        tracked &self, tracked actor: SlotActor, tracked member: &MemberHandle, tracked credit: OpenInvariantCredit,
+    ) -> (tracked direct: SlotActor)
+        requires
+            self.backing_catalog() == self.slot_actor_id(),
+            member.instance_id() == self.backing_id(), member.value().unit().is_none(),
+            actor.instance_id() == self.slot_actor_id(), actor.value() == ActorPhase::for_member(member.key()),
+        ensures
+            direct.instance_id() == actor.instance_id() && direct.key() == actor.key(),
+            direct.value() == ActorPhase::Direct(member.key()),
+        opens_invariants any
+    {
+        let tracked backing = self.allocator_backing();
+        let tracked direct;
+        open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+            BackingPred::opened(backing.constant(), &registered);
+            direct = BackingPred::uncount(&mut registered, actor, member);
+        });
+        direct
     }
 
     pub(super) proof fn allocator_debts(tracked &self) -> (tracked debts: &DebtInvariant)
@@ -951,7 +978,8 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(inline): Tracked<Option<&EpochLifetime>>,
             Tracked(member): Tracked<MemberHandle>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
-            Tracked(epochs): Tracked<Option<&IdStart::ready>> -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle)>
+            Tracked(epochs): Tracked<Option<&IdStart::ready>>
+            -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle)>
         requires
             member.instance_id() == self.backing_id(), self.epoch_at(id, member.key().epoch),
             self.epoch_charge(id, charge), inline.is_some() == (id == FIRST_EPOCH),
@@ -980,7 +1008,11 @@ impl BankedLifo {
             retained@.1 == member.value().record(),
             retained@.1.is_some() ==> retained@.1.unwrap().acquired(self.records@[record as int].ref_count(), final(vs)@, 1),
             retained@.2.key() == member.key(), retained@.2.instance_id() == member.instance_id(),
-            retained@.2.value() == MemberMode::Direct(if id == FIRST_EPOCH { None } else { Some(retained@.0.pin().unwrap().charge_key()) }),
+            // The row keeps counting the record's unit until its release settles it.
+            retained@.2.value() == {
+                let charge = if id == FIRST_EPOCH { None } else { Some(retained@.0.pin().unwrap().charge_key()) };
+                if record == FIRST_EPOCH { MemberMode::Direct(charge) } else { MemberMode::Departing(retained@.1.unwrap(), charge) }
+            },
             id != FIRST_EPOCH ==> retained@.0.pin().unwrap().permit.is_none(),
         no_unwind
     )]
@@ -996,8 +1028,8 @@ impl BankedLifo {
             }
             proof! {
                 let tracked inline = inline.tracked_unwrap().clone_inline(vs@);
+                let tracked backing = self.backing.borrow();
                 if member.value().record().is_some() {
-                    let tracked backing = self.backing.borrow();
                     open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                         BackingPred::opened(backing.constant(), &registered);
                         let tracked (unit, promoted) = BackingPred::move_to_direct(&mut registered, member, None);

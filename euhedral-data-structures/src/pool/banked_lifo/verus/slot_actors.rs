@@ -5,7 +5,7 @@ use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-use super::backings::MemberId;
+use super::backings::{MemberId, MemberKey};
 use super::id_model::OccupationId;
 use super::metadata::MetadataBinding;
 
@@ -14,6 +14,7 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     actors,
     raw_rights,
     raw_lanes,
+    enrolled,
     parked,
     heads
 });
@@ -24,7 +25,9 @@ pub ghost enum ActorPhase {
     Outside(u32),
     Reserved(u32),
     Available(nat),
-    Admitted(InstanceId, MemberId),
+    Enrolled(MemberKey),
+    /// A member whose record was exchanged for an epoch pin: it holds no counted record.
+    Direct(MemberKey),
     Detached(nat, InstanceId, nat),
     Returning(u32),
 }
@@ -57,16 +60,43 @@ impl HeadRosterValue {
 }
 
 impl ActorPhase {
+    pub open spec fn for_member(member: MemberKey) -> Self {
+        Self::Enrolled(member)
+    }
+
+    #[verifier::opaque]
+    pub open spec fn holds_member(self, member: MemberKey) -> bool {
+        self == Self::Enrolled(member) || self == Self::Direct(member)
+    }
+
+    pub proof fn holds_own_member(member: MemberKey)
+        ensures Self::Enrolled(member).holds_member(member), Self::Direct(member).holds_member(member),
+    {
+        reveal(ActorPhase::holds_member);
+    }
+
+    pub proof fn holds_member_roles(self, member: MemberKey)
+        requires self.holds_member(member),
+        ensures self.can_pay_debt(), matches!(member.member, MemberId::Pop(_)) ==> self.can_sponsor_record(),
+    {
+        reveal(ActorPhase::holds_member);
+    }
+
     pub open spec fn can_pin(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Admitted(_, _))
+        matches!(self, Self::Reserved(_) | Self::Direct(_))
     }
 
     pub open spec fn can_sponsor_record(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Admitted(_, MemberId::Pop(_)))
+        match self {
+            Self::Reserved(_) => true,
+            Self::Enrolled(member) => matches!(member.member, MemberId::Pop(_)),
+            Self::Direct(member) => matches!(member.member, MemberId::Pop(_)),
+            _ => false,
+        }
     }
 
     pub open spec fn can_pay_debt(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Admitted(_, _) | Self::Detached(_, _, _))
+        matches!(self, Self::Reserved(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _))
     }
 
     pub open spec fn can_hold_pin(self) -> bool {
@@ -76,7 +106,7 @@ impl ActorPhase {
     pub open spec fn in_range(self, capacity: u32) -> bool {
         match self {
             Self::Outside(slot) | Self::Reserved(slot) | Self::Returning(slot) => slot < capacity,
-            Self::Available(_) | Self::Admitted(_, _) | Self::Detached(_, _, _) => true,
+            Self::Available(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _) => true,
         }
     }
 }
@@ -94,6 +124,8 @@ tokenized_state_machine! {
             pub raw_rights: Map<nat, Option<RawLane>>,
             #[sharding(variable)]
             pub parked: Map<nat, nat>,
+            #[sharding(variable)]
+            pub enrolled: Map<nat, MemberKey>,
             #[sharding(constant)]
             pub head_count: nat,
             #[sharding(map)]
@@ -137,6 +169,18 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn enrolled_actors(&self) -> bool {
+            &&& self.enrolled.dom().subset_of(self.actors.dom())
+            &&& forall|id: nat| #[trigger] self.actors.dom().contains(id) ==> {
+                &&& self.enrolled.dom().contains(id) == match self.actors[id] {
+                    ActorPhase::Enrolled(_) => true,
+                    _ => false,
+                }
+                &&& self.enrolled.dom().contains(id) ==> self.actors[id] == ActorPhase::for_member(self.enrolled[id])
+            }
+        }
+
+        #[invariant]
         pub fn head_rosters(&self) -> bool {
             &&& self.heads.dom() == Set::<nat>::range(0, self.head_count)
             &&& self.parked.values().subset_of(self.heads.dom())
@@ -152,6 +196,7 @@ tokenized_state_machine! {
                 init heads = Map::new(Set::<nat>::range(0, head_count), |_head: nat| HeadRosterValue::unbound());
                 init capacity = capacity;
                 init parked = Map::empty();
+                init enrolled = Map::empty();
                 init actors = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| ActorPhase::Outside(actor as u32));
                 init raw_rights = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| None);
                 init raw_lanes = Map::empty();
@@ -192,19 +237,20 @@ tokenized_state_machine! {
         }
 
         transition! {
-            grant_pop(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, pending: InstanceId, member: MemberId) {
+            grant_pop(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey) {
+                require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
                 remove heads -= [head => HeadRosterValue::bound(selector, members)];
                 add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
                 remove actors -= [actor => ActorPhase::Available(head)];
                 update parked = pre.parked.remove(actor);
-                add actors += [actor => ActorPhase::Admitted(pending, member)];
+                add actors += [actor => ActorPhase::for_member(member)];
+                update enrolled = pre.enrolled.insert(actor, member);
             }
         }
 
         transition! {
             grant_batch(head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase) {
                 require(match phase {
-                    ActorPhase::Admitted(_, MemberId::Drain) => true,
                     ActorPhase::Detached(detached, history, _) => detached == head && history == selector,
                     _ => false,
                 });
@@ -213,6 +259,18 @@ tokenized_state_machine! {
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
                 add actors += (Map::new(ids, |_id: nat| phase));
+            }
+        }
+
+        transition! {
+            grant_drain_batch(head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey) {
+                require(member.member == MemberId::Drain);
+                remove heads -= [head => HeadRosterValue::bound(selector, ids)];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                update parked = pre.parked.remove_keys(ids);
+                add actors += (Map::new(ids, |_id: nat| ActorPhase::for_member(member)));
+                update enrolled = pre.enrolled.union_prefer_right(Map::new(ids, |_id: nat| member));
             }
         }
 
@@ -228,10 +286,27 @@ tokenized_state_machine! {
         }
 
         transition! {
-            checkout(actor: nat, pending: InstanceId, member: MemberId, slot: u32) {
+            checkout(actor: nat, member: MemberKey, slot: u32) {
                 require(slot < pre.capacity);
-                remove actors -= [actor => ActorPhase::Admitted(pending, member)];
+                remove actors -= [actor => ActorPhase::Direct(member)];
                 add actors += [actor => ActorPhase::Returning(slot)];
+            }
+        }
+
+        transition! {
+            checkout_enrolled(actor: nat, member: MemberKey, slot: u32) {
+                require(slot < pre.capacity);
+                remove actors -= [actor => ActorPhase::for_member(member)];
+                add actors += [actor => ActorPhase::Returning(slot)];
+                update enrolled = pre.enrolled.remove(actor);
+            }
+        }
+
+        transition! {
+            uncount(actor: nat, member: MemberKey) {
+                remove actors -= [actor => ActorPhase::for_member(member)];
+                add actors += [actor => ActorPhase::Direct(member)];
+                update enrolled = pre.enrolled.remove(actor);
             }
         }
 
@@ -282,6 +357,40 @@ tokenized_state_machine! {
                 assert(pre.raw_lanes.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
                 assert(forall|actor: nat| #[trigger] pre.raw_lanes.dom().contains(actor)
                     ==> !pre.parked.dom().contains(actor));
+            }
+        }
+
+        property! {
+            lanes_uncounted_scope() {
+                assert(pre.raw_lanes.dom().disjoint(pre.enrolled.dom()));
+            }
+        }
+
+        property! {
+            enrolled_scope() {
+                assert(pre.enrolled.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
+                assert(pre.enrolled.dom().disjoint(pre.parked.dom()));
+            }
+        }
+
+        property! {
+            enrolled_at(actor: nat, member: MemberKey) {
+                have actors >= [actor => ActorPhase::for_member(member)];
+                assert(pre.enrolled.get(actor) == Some(member));
+            }
+        }
+
+        property! {
+            available_unenrolled(actor: nat, head: nat) {
+                have actors >= [actor => ActorPhase::Available(head)];
+                assert(!pre.enrolled.dom().contains(actor));
+            }
+        }
+
+        property! {
+            batch_unenrolled(head: nat, ids: Set<nat>) {
+                have actors >= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                assert(ids.disjoint(pre.enrolled.dom()));
             }
         }
 
@@ -370,7 +479,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(grant_pop)]
-        fn grant_pop_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, pending: InstanceId, member: MemberId) {
+        fn grant_pop_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey) {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(pre.parked[actor] == head);
@@ -400,6 +509,27 @@ tokenized_state_machine! {
             certify_roster_change(pre, post, head, selector, ids, None);
         }
 
+        #[inductive(grant_drain_batch)]
+        fn grant_drain_batch_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
+                if ids.contains(id) {
+                    post.actors[id] == ActorPhase::for_member(member)
+                        && post.parked.get(id).is_none()
+                        && post.enrolled.get(id) == Some(member)
+                } else {
+                    post.actors[id] == pre.actors[id]
+                        && post.parked.get(id) == pre.parked.get(id)
+                        && post.enrolled.get(id) == pre.enrolled.get(id)
+                }
+            } by {}
+            assert(pre.heads[head].members == ids);
+            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+            certify_roster_change(pre, post, head, selector, ids, None);
+        }
+
         #[inductive(remove_ready)]
         fn remove_ready_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32) {
             assert(post.actors.dom() =~= pre.actors.dom());
@@ -414,7 +544,17 @@ tokenized_state_machine! {
         }
 
         #[inductive(checkout)]
-        fn checkout_inductive(pre: Self, post: Self, actor: nat, pending: InstanceId, member: MemberId, slot: u32) {
+        fn checkout_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(checkout_enrolled)]
+        fn checkout_enrolled_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(uncount)]
+        fn uncount_inductive(pre: Self, post: Self, actor: nat, member: MemberKey) {
             assert(post.actors.dom() =~= pre.actors.dom());
         }
 
@@ -434,6 +574,7 @@ verus! {
 
 pub(in crate::pool) type SlotActor = slot_actors::actors;
 pub(in crate::pool) type RawActorRight = slot_actors::raw_rights;
+pub(in crate::pool::banked_lifo) type EnrolledActors = slot_actors::enrolled;
 pub(in crate::pool::banked_lifo) type RawLaneCensus = slot_actors::raw_lanes;
 pub(in crate::pool) type SlotActorCatalog = slot_actors::Instance;
 

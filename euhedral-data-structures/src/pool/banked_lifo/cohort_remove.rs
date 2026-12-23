@@ -20,7 +20,10 @@ use super::trusted::LinkPublication;
 #[cfg(verus_keep_ghost)]
 use super::trusted::SlotActor;
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::{BackingPred, RecordSupport};
+use super::trusted::backings::{
+    BackingPred, RecordSupport, ReleaseRight, SettledBacking, SettledRow, UnitRow,
+    same_record_units,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{ChainEdit, publication_in};
 #[cfg(verus_keep_ghost)]
@@ -169,7 +172,7 @@ impl BankedLifo {
         let amount = available as u64 + 1;
         proof_decl! { let tracked released; }
         proof_with! {
-            Tracked(&mut *view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(retired.1)), Tracked(None) => Tracked(released)
+            Tracked(&mut *view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(retired.1)), Tracked(None), Tracked(None) => Tracked(released)
         }
         self.release_record(id, amount);
         proof_decl! {
@@ -378,9 +381,16 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(retired): Tracked<Option<ReferenceUnits>>, Tracked(operation): Tracked<Option<ReferenceUnits>>,
-            Ghost(actor): Ghost<Option<nat>>
-            -> receipt: Tracked<(Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>, Option<RawActorRight>)>
+            Ghost(actor): Ghost<Option<nat>>, Tracked(right): Tracked<Option<ReleaseRight>>
+            -> receipt: Tracked<(Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>, Option<RawActorRight>, Option<SettledBacking>)>
         requires
+            right.is_some() ==> {
+                &&& right.unwrap().instance_id() == self.backing_id()
+                &&& right.unwrap().value().is_some() ==> {
+                    &&& retired.is_some()
+                    &&& same_record_units(right.unwrap().value().unwrap(), retired.unwrap())
+                }
+            },
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
             retired.is_some() == (id != FIRST_EPOCH), operation.is_some() == retired.is_some(),
             actor.is_some() ==> operation.is_some(),
@@ -399,6 +409,11 @@ impl BankedLifo {
         ensures
             final(view)@.contains(old(view)@),
             receipt@.0@.0.is_some() == retired.is_some(),
+            receipt@.2.is_some() == right.is_some(),
+            receipt@.2.is_some() ==> {
+                &&& receipt@.2.unwrap().instance_id() == self.backing_id()
+                &&& receipt@.2.unwrap().element() == right.unwrap().key()
+            },
             receipt@.1.is_some() == actor.is_some(),
             receipt@.1.is_some() ==> {
                 let right = receipt@.1.unwrap();
@@ -443,12 +458,14 @@ impl BankedLifo {
                 root.join(pin, count, view@, (available as u64 + 1) as u64, 1);
                 Some(root)
             } else { None };
+            let ghost completed = right;
+            let tracked row = UnitRow::completed(right);
             let tracked released;
         }
         let refs = available as u64 + 2;
-        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None), Tracked(None) => Tracked(released) }
+        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None), Tracked(None), Tracked(row) => Tracked(released) }
         self.release_record(id, refs);
-        proof_decl! { let tracked returned = (released.0, released.1); }
+        proof_decl! { let tracked returned = (released.0, released.1, SettledRow::into_completed(released.7, completed)); }
         proof_with! { |= Tracked(returned) }
         ()
     }

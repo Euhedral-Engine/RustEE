@@ -153,12 +153,14 @@ impl ReturnGate {
     #[verus_spec(accepted =>
         with Tracked(view): Tracked<&mut ViewSeen>,
              Tracked(closed): Tracked<Option<&GhostVar<bool>>>
-             -> receipt: Ghost<(UpdateData, CellId, bool)>
+             -> receipt: Ghost<(UpdateData, CellId, AtomicPointsTo<bool>)>
         requires closed is Some ==> closed.unwrap().id() == self.owner_id() && closed.unwrap()@,
         ensures
             closed is Some ==> !accepted,
             receipt@.1 == self.location(),
-            accepted == !receipt@.2,
+            receipt@.2.loc() == self.location(),
+            receipt@.2.hist().contains_timestamp(receipt@.0.load_timestamp),
+            accepted == !receipt@.2.hist().value(receipt@.0.load_timestamp),
             receipt@.0.success_order == Ordering::Relaxed,
             receipt@.0.failure_order == Some(Ordering::Relaxed),
             receipt@.0.weak == Some(false),
@@ -175,6 +177,7 @@ impl ReturnGate {
                 let tracked (mut perm, authority) = state;
                 let ghost old_history = perm.hist();
                 let ghost was_closed = authority@;
+                let ghost old_perm = perm;
                 let ghost first = self.invariant@.constant().2;
                 let ghost last = choose|last: nat| #[trigger] history_through(old_history, first, last, authority@);
                 proof {
@@ -220,7 +223,9 @@ impl ReturnGate {
                     assert(history_through(state.0.hist(), first, end, state.1@));
                     assert(exists|ts: nat| #[trigger] history_through(state.0.hist(), first, ts, state.1@));
                     assert(GateInvariant::inv(key, state));
-                    receipt = (update, self.location(), was_closed);
+                    assert(old_perm.hist() == old_history);
+                    assert(old_history.contains_timestamp(update.load_timestamp));
+                    receipt = (update, self.location(), old_perm);
                 }
             });
             (accepted, Ghost(receipt))

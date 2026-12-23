@@ -17,6 +17,7 @@ use native::{WeakReturn, clone_weak, downgrade, offer, upgrade};
 use super::queue_boundary::{producer_id, queue_capacity};
 #[cfg(verus_keep_ghost)]
 use crate::queues::ownership::QueueAuthority;
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
@@ -80,7 +81,7 @@ pub struct PoolRecycler<T> {
 #[verifier::reject_recursive_types(T)]
 pub ghost enum RecycleAttempt<T> {
     NoProducer,
-    OwnerClosed { closed_gate: CellId },
+    OwnerClosed { closed_gate: CellId, gate_history: AtomicPointsTo<bool>, read: nat },
     Offered { open_gate: CellId, observed: OfferObservation<T> },
 }
 
@@ -347,7 +348,10 @@ impl<T> PoolRecycler<T> {
             closed is Some ==> result == Err(item),
             match receipt@.attempt {
                 RecycleAttempt::NoProducer => result == Err(item) && final(view)@ == old(view)@,
-                RecycleAttempt::OwnerClosed { closed_gate } => closed_gate == self.gate_location() && result == Err(item),
+                RecycleAttempt::OwnerClosed { closed_gate, gate_history, read } => closed_gate == self.gate_location()
+                    && gate_history.loc() == closed_gate
+                    && gate_history.hist().contains_timestamp(read) && gate_history.hist().value(read)
+                    && result == Err(item),
                 RecycleAttempt::Offered { open_gate, observed } => open_gate == self.gate_location()
                     && observed.producer == self.return_producer()
                     && observed.ledger == self.ledger_id()
@@ -396,7 +400,10 @@ impl<T> PoolRecycler<T> {
             closed is Some ==> result == Err(item),
             match receipt@.attempt {
                 RecycleAttempt::NoProducer => false,
-                RecycleAttempt::OwnerClosed { closed_gate } => closed_gate == self.gate_location() && result == Err(item),
+                RecycleAttempt::OwnerClosed { closed_gate, gate_history, read } => closed_gate == self.gate_location()
+                    && gate_history.loc() == closed_gate
+                    && gate_history.hist().contains_timestamp(read) && gate_history.hist().value(read)
+                    && result == Err(item),
                 RecycleAttempt::Offered { open_gate, observed } => open_gate == self.gate_location()
                     && observed.producer == self.return_producer()
                     && observed.ledger == self.ledger_id()
@@ -434,7 +441,9 @@ impl<T> PoolRecycler<T> {
         } else {
             proof_decl! {
                 let tracked receipt = ReturnReceipt {
-                    attempt: RecycleAttempt::OwnerClosed { closed_gate: admission.1 },
+                    attempt: RecycleAttempt::OwnerClosed {
+                        closed_gate: admission.1, gate_history: admission.2, read: admission.0.load_timestamp,
+                    },
                     rejected: Some(owned),
                 };
             }
