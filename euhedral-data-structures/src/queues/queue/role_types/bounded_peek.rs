@@ -1,7 +1,7 @@
 // verus: proven
 //! Starts a shared compact front borrow with the actual consumer's role and Arc.
 
-use super::{Consumer, Single};
+use super::{Consumer, ReceiverFront, Single};
 use crate::queues::chunk::{CompactPointer, PointerSlot};
 use vstd::prelude::*;
 
@@ -13,6 +13,24 @@ use crate::queues::verus::front_history::BoundedFrontRead;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
+
+verus! {
+
+impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
+    #[inline(always)]
+    #[allow(dead_code, reason = "checked callers borrow the erased front receipt")]
+    pub(in crate::queues) fn borrow_held_compact_front(&self)
+        -> (held: Tracked<&ReceiverFront<PointerSlot<T>>>)
+        requires self.held_front().is_some(),
+        ensures *held@ == self.held_front().unwrap(),
+        opens_invariants none
+        no_unwind
+    {
+        Tracked(self.front.borrow().tracked_borrow())
+    }
+}
+
+} // verus!
 
 #[verus_verify]
 impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {

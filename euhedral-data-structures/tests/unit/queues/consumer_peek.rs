@@ -1,14 +1,21 @@
 // verus: proven
 //! A public checkout refuses while the actual compact receiver owns the front.
 
+use crate::queues::chunk::bounded_consume::{
+    BoundedRead, compact_peek_agrees_with_enqueue, compact_registry_matches_core,
+};
 use crate::queues::chunk::compact_payload::HeldCompactFront;
 use crate::queues::chunk::compact_payload::physical::CompactHistory;
 use crate::queues::core::Core;
+use crate::queues::core::assembly::activation::bounded_slot_namespace;
+use crate::queues::core::assembly::bounded_admission::bounded_offer_ready;
+use crate::queues::queue::role_types::single_requires_exclusive_ownership;
+use crate::queues::queue_utils::MAX_SIZE;
 use crate::queues::verus::bounded_physical::PhysicalReader;
 use crate::queues::verus::front_history::read_after_publication;
 use crate::queues::{CompactPointer, Consumer, PointerSlot, PointerSpscQueue, Single};
 use euhedral_weak_memory::atomic_weak::store_release;
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
@@ -116,7 +123,103 @@ fn a_busy_checkout_preserves_the_actual_compact_front<T: CompactPointer>(
     available
 }
 
+#[verus_verify]
+#[verus_spec(with Tracked(credit): Tracked<OpenInvariantCredit>)]
+fn the_ordered_compact_handle_peek_borrows_the_offered_value<T: CompactPointer>(item: T) {
+    proof! { assert(1 < MAX_SIZE) by (compute); }
+    proof_decl! { let tracked mut sending; let tracked receiving; let tracked start; }
+    let (queue, mut producer, mut consumer) = {
+        proof_with! { => (Tracked(sending), Tracked(receiving), Tracked(start)) }
+        PointerSpscQueue::<T>::bounded_with_handles(1)
+    };
+    proof_decl! {
+        single_requires_exclusive_ownership();
+        producer.can_release_at(sending@);
+        consumer.can_release_at(receiving@);
+        queue.bound_handle_start_at_core(1, &start, &producer, &consumer);
+        let ghost actors = start.attached.unwrap();
+        let ghost core = &*consumer.arc();
+        crate::queues::chunk::empty_slots::compact_bounded_slots_match(
+            core.compact_bounded_protocol(), actors.binding@.slot_values(), actors.key@,
+            bounded_slot_namespace(), actors.reader.id(), actors.writer.id(), actors.slots_seen@);
+        core.bind_original_slots(actors.binding@.pointer(), actors.binding@.slot_values());
+        let ghost reader = consumer.carried_reader().unwrap().physical();
+        let ghost receiving_start = receiving@;
+        let ghost sending_start = sending@;
+        sending = sending.join(start.words_seen).join(start.allocation_seen).join(start.checkout_seen);
+        let ghost before = sending@;
+        let ghost role = producer.carried().unwrap();
+        ThreadView::contains_trans(before, sending_start, role.required_view());
+        assert(bounded_offer_ready(&*producer.arc(), actors, role, before));
+        assert(PointerSlot::<T>::matches_reader(core, reader));
+        let ghost credit_and_write;
+        let ghost published;
+        let tracked enqueued;
+    }
+    // SAFETY: The producer holds this bounded queue's original writer.
+    let offered = unsafe {
+        proof_with! {
+            Ghost(actors), Tracked(&start), Tracked(&mut sending)
+                => (_, Ghost(credit_and_write), Ghost(published), Tracked(enqueued))
+        }
+        producer.offer_bounded_checked(item)
+    };
+    proof_decl! {
+        assert(offered == Ok(()));
+        let tracked enqueued = enqueued.tracked_unwrap();
+        let ghost write = credit_and_write.1.unwrap();
+        let ghost history = write.publication.history();
+        let tracked mut view = sending.join(receiving);
+        let ghost peek_start = view@;
+        ThreadView::contains_trans(peek_start, receiving_start, actors.slots_seen@);
+        ThreadView::contains_trans(peek_start, actors.slots_seen@, actors.allocation_seen@);
+        ThreadView::contains_trans(peek_start, sending@, published);
+        assert(published == write.tail.message_view);
+        ThreadView::contains_trans(peek_start, published, history.release.message_view);
+        consumer.can_release_at(peek_start);
+        let ghost observed;
+        let ghost borrowed_value;
+    }
+    // SAFETY: The consumer owns this exact stationary allocation's enrolled reader.
+    let borrowed = {
+        let peeked = unsafe {
+            proof_with! { Tracked(&mut view), Tracked(credit) => Ghost(observed) }
+            consumer.peek_first_bounded()
+        };
+        proof! {
+            borrowed_value = if let Some(value) = peeked { Some(*value) } else { None };
+        }
+        peeked.is_some()
+    };
+    proof! {
+        let ghost front = observed.slot;
+        assert(front.point.loc() == history.after.loc());
+        ThreadView::contains_trans(write.before_publish, before, reader@.seen);
+        ThreadView::contains_trans(history.seen_before, write.before_publish, reader@.seen);
+        ThreadView::contains_trans(front.before, peek_start, history.release.message_view);
+        read_after_publication(front, core::ptr::null_mut::<u8>(), history.before, history.after,
+            history.seen_before, history.release, reader@.seen);
+        assert(borrowed);
+    }
+    let _held = verus_exec_expr! { consumer.borrow_held_compact_front() };
+    proof! {
+        let ghost sent = PointerSlot::<T>::enqueued(enqueued);
+        let ghost front = observed.slot;
+        let tracked held = _held.get();
+        compact_registry_matches_core(core);
+        assert(held.registry() == sent.registry);
+        assert(front.ticket == sent.ticket);
+        compact_peek_agrees_with_enqueue(held, &enqueued, front);
+        assert(borrowed_value == Some(item));
+        assert(front.point.loc() == sent.cell);
+        assert(front.read.timestamp == history.release.timestamp);
+        assert(front.read.message_view == sent.message.message && front.word == sent.message.word);
+    }
+}
+
 verus! {
+
+broadcast use group_thread_view_axioms;
 
 proof fn an_equal_capacity_core_cannot_authenticate_a_foreign_front<T: CompactPointer>(
     original: &Core<T, PointerSlot<T>>, other: &Core<T, PointerSlot<T>>,

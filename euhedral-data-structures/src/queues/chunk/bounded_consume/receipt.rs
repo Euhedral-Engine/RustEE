@@ -32,7 +32,10 @@ pub(in crate::queues) use types::ObservedItem;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues::chunk) use compact::retain_compact_enqueue;
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues) use compact::{compact_poll_reload, compact_reload_matches};
+pub(in crate::queues) use compact::{
+    compact_peek_agrees_with_enqueue, compact_poll_reload, compact_registry_matches_core,
+    compact_reload_matches,
+};
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues::chunk) use tagged::retain_tagged_enqueue;
 #[cfg(verus_keep_ghost)]
