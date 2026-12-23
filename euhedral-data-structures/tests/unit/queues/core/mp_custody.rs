@@ -177,7 +177,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(
         let tracked (winner, mut grants) = reservation.tracked_unwrap();
         assert(grants.contains_key(0));
         assert(window.granted(winner, 0, grants[0], seen@));
-        let tracked (grant, cell) = grants.tracked_remove(0);
+        let tracked grant = &grants.tracked_borrow(0).0;
         let tracked right = grant.slot();
         assert(winner.interval().2 == 2 * right.position && winner.interval().3 == 2 * right.position + 2);
         assert(grant.issued_for(winner, generation));
@@ -195,10 +195,10 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(
     if !serial {
         // No exclusive observation and no extraction of the shared invariant. Once the
         // first claim won, a second winner for its slot would duplicate the allocation share.
-        proof_decl! {
-            assert(witness.is_none());
-            let tracked (ticket, mut share) = grant.into_parts();
-            if stale.is_some() {
+        if stale.is_some() {
+            proof! {
+                let tracked (grant, _) = grants.tracked_remove(0);
+                let tracked (_, mut share) = grant.into_parts();
                 let tracked (other_winner, mut batch) = rejected.tracked_unwrap();
                 assert(batch.contains_key(0));
                 assert(window.granted(other_winner, 0, batch[0], stale_seen@));
@@ -212,18 +212,35 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(
                 share.bounded_with(&consumer);
                 assert(false);
             }
-            assert(stale.is_none() && rejected.is_none());
-            assert(ticket.position == 0 && ticket.ticket.instance_id() == key.registry);
-            assert((key.vacant)(0, cell, key.initial));
+            return;
         }
-        // SAFETY: This slot's reservation still holds its share of the exact sampled chunk.
-        let live = verus_exec_expr! { unsafe { borrow_raw(claimed_pointer, Tracked(share.borrow()), Tracked(&seen)) } };
-        let slot = verus_exec_expr! { unsafe { live.slot_by_index(0) } };
-        proof! { assert(*slot == original.chunk_value().slot_values()[0]); }
+        proof_decl! {
+            assert(witness.is_none());
+            assert(stale.is_none() && rejected.is_none());
+            assert(grant.right().position == 0 && grant.right().ticket.instance_id() == key.registry);
+            assert((key.vacant)(0, grants[0].1, key.initial));
+            ThreadView::contains_trans(seen@, prior_view, key.initial);
+            assert(core.ring_layout().slots() == pow2(1));
+            let ghost mark = grant.right().mark.id();
+            let tracked sent;
+        }
+        // SAFETY: Only the successful reservation owns this slot, including through the Release.
+        let result = unsafe {
+            proof_with! { Tracked(&claims), Tracked(active), Tracked((winner, grants)), Tracked(&mut seen),
+            Ghost(window), Ghost(left) => Tracked(sent) }
+            core.mp_publish_offer(claimed_pointer, claimed_ticket, 41u64)
+        };
+        proof! {
+            assert(result == Ok::<(),u64>(()));
+            assert(crate::queues::chunk::returned::publication_id(sent) == (winner, generation, 0int));
+            assert(crate::queues::chunk::returned::stored(sent, 0) == (mark, 41u64));
+        }
         return;
     }
     proof_decl! {
         assert(stale.is_none() && rejected.is_none());
+        let tracked (grant, cell) = grants.tracked_remove(0);
+        let tracked right = grant.slot();
         let tracked mut resize_seen = seen;
         let tracked exhausted_sample;
     }

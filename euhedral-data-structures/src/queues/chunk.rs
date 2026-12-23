@@ -46,6 +46,7 @@ pub(super) use boxed_storage::ReceiverFront;
 pub use compact_payload::PointerSlot;
 use reuse::ring_length;
 use ring::Ring;
+pub(in crate::queues) use slot_link::returned;
 use slot_link::{ByteTag, PointerTag};
 use successor::ChunkNext;
 pub use tagged_payload::TaggedSlot;
@@ -125,7 +126,11 @@ pub(super) use empty_slots::sealed;
 /// [`TaggedSlot<T>`] works for any `T` using a separate state byte and value cell.
 /// [`PointerSlot<T>`] packs state and value into a single pointer-sized atomic for
 /// [`CompactPointer`] types.
-pub trait SlotStorage<T>: sealed::Sealed + Sized {
+#[allow(
+    private_bounds,
+    reason = "the publication adapter is internal to the sealed slot types"
+)]
+pub trait SlotStorage<T>: sealed::Sealed + returned::Publisher<T> + Sized {
     #[doc(hidden)]
     fn new_empty() -> Self;
 

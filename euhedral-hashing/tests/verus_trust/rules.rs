@@ -1427,6 +1427,25 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
     }
+    // Preserve the same dispatch for callers outside the active-window theorem.
+    if file == "queues/core/storage/mp_publish.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "mp_publish_offer",
+                    "unsafe { self.mp_publish(chunk, tail, item); } Ok(())",
+                ),
+                (
+                    "mp_publish",
+                    "let _event = verus_exec_expr! { unsafe {
+                        S::publish_reserved(self, chunk, position, item, Tracked(shared), Tracked(request), Tracked(seen))
+                    } }; ()",
+                ),
+            ],
+            "queue reservation",
+        ));
+    }
     // The verified active window excludes a frozen tail and a renewed epoch. Keep the
     // executable branches pinned for callers outside that window too.
     if file == "queues/core/storage/mp_sample.rs" {
@@ -2508,9 +2527,9 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 (
                     "mp_offer",
                     "match unsafe { self.mp_reserve::<true>(INCREMENT) } {
-                        Reservation::Reserved { chunk, tail, .. } => {
-                            unsafe { self.slot_at(&*chunk, tail).publish(item) }; Ok(())
-                        }
+                        Reservation::Reserved { chunk, tail, .. } => unsafe {
+                            self.mp_publish_offer(chunk, tail, item)
+                        },
                         Reservation::Full => Err(item),
                      }",
                 ),

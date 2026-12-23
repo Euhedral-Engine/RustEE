@@ -19,7 +19,7 @@ pub(super) fn prefix_fill_source_problems(
             (
                 tokens,
                 "mp_fill",
-                "9ecbf657734d07a60543ade8db91368a6ac160dbaaf7236c36d421668a756292",
+                "311192aa19c4f99ea50577b959931f8d87d068567f6b25ec24227492c8190ba1",
             ),
             (
                 tokens,
@@ -69,6 +69,12 @@ pub(super) fn prefix_fill_source_problems(
 fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
     let (_, _, sources) = read_workspace();
     for (name, original, replacement, method) in [
+        (
+            "core.rs",
+            "self.mp_publish(chunk, position, item);",
+            "self.mp_publish(chunk, tail, item);",
+            "mp_fill",
+        ),
         (
             "core.rs",
             "let count = mp_fill_count(count);",
@@ -206,6 +212,18 @@ fn an_ordinary_reservation_uses_its_own_three_reads_and_the_shared_claim() {
             "mp_read_epoch",
             "Tracked(&words.0)",
             "Tracked(&cursor.0)",
+        ),
+        (
+            "core/storage/mp_publish",
+            "mp_publish_offer",
+            "self.mp_publish(chunk, tail, item);",
+            "",
+        ),
+        (
+            "core/storage/mp_publish",
+            "mp_publish",
+            "S::publish_reserved(self, chunk, position, item,",
+            "S::publish_reserved(self, chunk, position.wrapping_add(4), item,",
         ),
         (
             "core/storage/mp_sample",

@@ -190,15 +190,14 @@ impl<T: CompactPointer> PointerSlot<T> {
     #[verus_spec(raw =>
         with Tracked(view): Tracked<&mut ViewSeen> -> staged: Tracked<ViewAt<CompactLease<T>>>
         ensures
-            staged@.value().pointer() == raw, staged@.value().value() == value,
+            staged_release(staged@, raw, value),
             final(view)@ == staged@.thread_view(),
-            staged@.thread_view().contains(staged@.value().initialized_at()),
             final(view)@.contains(old(view)@),
             raw.addr() != 0, raw.addr() != LINK_ADDRESS, raw.addr() & 1usize == 0,
         opens_invariants any
         no_unwind
     )]
-    fn stage_payload(value: T) -> *mut u8 {
+    pub(super) fn stage_payload(value: T) -> *mut u8 {
         let (raw, _lease, _seen) = native::encode(value);
         debug_assert!(
             raw.addr() != 0 && raw.addr() != LINK_ADDRESS && (raw.addr() & 1) == 0,
@@ -388,4 +387,34 @@ impl<T: CompactPointer> PointerSlot<T> {
         proof_with! { |= Tracked(dropped) }
         ()
     }
+}
+
+verus! {
+pub(super) closed spec fn staged_release<T: CompactPointer>(
+    owner: ViewAt<CompactLease<T>>, raw: *mut u8, value: T,
+) -> bool {
+    &&& owner.value().pointer() == raw && owner.value().value() == value
+    &&& owner.thread_view().contains(owner.value().initialized_at())
+}
+
+pub(super) proof fn pack_release<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, i: usize, point: AtomicPointsTo<*mut u8>,
+    tracked owner: ViewAt<CompactLease<T>>, tracked write: PeekPublication, raw: *mut u8, value: T,
+) -> (tracked parts: physical::PublicationParts<T>)
+    requires
+        i < slots.len(), point.loc() == slots[i as int].ptr.loc(), write.recorded_by(point),
+        write.value() == raw, staged_release(owner, raw, value),
+        raw.addr() != 0, raw.addr() != LINK_ADDRESS,
+        write.message_view().contains(owner.thread_view()),
+    ensures
+        physical::packed_item(parts) == value,
+        write.receipt().order == Ordering::Release,
+        physical::records(slots, i, parts, point, crate::queues::verus::front_history::FrontMessage {
+            stamp: write.receipt().timestamp, word: raw, message: write.receipt().message_view,
+        }),
+{
+    write.recorded_message(point);
+    let tracked item = CompactPublication { lease: owner, write };
+    item.pack_recorded(slots, i, point)
+}
 }
