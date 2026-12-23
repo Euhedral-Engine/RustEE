@@ -2,7 +2,7 @@
 //! A tagged consumer enters the successor and recycles the previous chunk before the tail moves.
 
 use crate::queues::chunk::assembly::vacancy::packet::{later_vacancy, vacant_chunk};
-use crate::queues::chunk::assembly::vacancy::{entry_owned_by, live_accepts, live_required_view};
+use crate::queues::chunk::assembly::vacancy::{entry_ready, live_accepts, live_required_view};
 use crate::queues::chunk::boxed_storage::VacantChunk;
 use crate::queues::chunk::empty_slots::tagged_vacancy_but_matches;
 use crate::queues::chunk::raw_owner::ChunkLease;
@@ -115,7 +115,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         let ghost original = owner;
     }
     let recycler = {
-        proof_with! { Ghost(live_accepts::<u64, TaggedSlot<u64>>(2, consumer.head_word().loc())), Ghost(live_required_view::<u64, TaggedSlot<u64>>()), Ghost(71) => Tracked(recycle_parts) }
+        proof_with! { Ghost(live_accepts::<u64, TaggedSlot<u64>>(false, 2, consumer.head_word().loc())), Ghost(live_required_view::<u64, TaggedSlot<u64>>()), Ghost(71) => Tracked(recycle_parts) }
         ChunkPool::<u64>::new(1)
     };
     proof_decl! {
@@ -313,7 +313,7 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         }
         let tracked vacancy = (full, next, Ghost(reset.timestamp), packet_entry);
         assert(vacant_chunk(original.chunk_value(), vacancy, seen@));
-        assert(entry_owned_by(vacancy, consumer.head_word().loc()));
+        assert(entry_ready(false, vacancy, consumer.head_word().loc()));
     }
     proof_decl! {
         let tracked mut consumer_view = seen;
@@ -387,8 +387,8 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves() {
         vacant_chunk(original.chunk_value(), vacancy, old(view)@),
         recycler.ring_matches(*ring), recycler.max_spec() == 1,
         original.chunk_value().slot_values().len() == 2,
-        entry_owned_by(vacancy, consumer.head_word().loc()),
-        (ring.constant().accepts) == (live_accepts::<u64, TaggedSlot<u64>>(2, consumer.head_word().loc())),
+        entry_ready(false, vacancy, consumer.head_word().loc()),
+        (ring.constant().accepts) == (live_accepts::<u64, TaggedSlot<u64>>(false, 2, consumer.head_word().loc())),
         (ring.constant().required_view) == (live_required_view::<u64, TaggedSlot<u64>>()),
         old(side).id() == ring.constant().tail_owner, !old(side)@.pending,
         old(side)@.position == 0, old(side)@.peer_position == 0,
@@ -442,7 +442,7 @@ fn enter_and_return_predecessor(
     }
     unsafe {
         proof_with! { Tracked(original), Tracked(vacancy), Tracked(ring), Tracked(side), Tracked(view),
-        Ghost(2), Ghost(consumer.head_word().loc()) => Ghost(inserted) }
+        Ghost(false), Ghost(2), Ghost(consumer.head_word().loc()) => Ghost(inserted) }
         recycler.return_retired(old_pointer);
     }
     proof! {

@@ -67,6 +67,9 @@ pub(in crate::queues) open spec fn successor_entry_completed(
     }
 }
 
+/// Marks the values an existential of the handoff contract names, so that it has a trigger.
+pub(in crate::queues) open spec fn witnesses<A, B, C>(a: A, b: B, c: C, d: bool) -> bool { true }
+
 pub(in crate::queues) open spec fn returned_predecessor<T, S: SlotStorage<T>>(
     ring: RingInvariant<Chunk<T, S>>, max: usize, predecessor: Chunk<T, S>, prior: SideRight,
     current: SideRight, transfer: Option<(int, CellLease<Chunk<T, S>>)>, receiving: ThreadView,
@@ -143,7 +146,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& view.contains(own_entry.reset_seen())
         &&& sees_latest(own_entry.word(), view, own_entry.latest())
         &&& self.growing_recycler().ring_matches(ring)
-        &&& ring.constant().accepts == live_accepts::<T, S>(self.ring_layout().slots(), self.head_counter().loc())
+        &&& exists|mp: bool| {
+            &&& ring.constant().accepts == live_accepts::<T, S>(mp, self.ring_layout().slots(), self.head_counter().loc())
+            &&& mp ==> own_entry.initial_entered()
+        }
         &&& ring.constant().required_view == live_required_view::<T, S>()
         &&& return_side.id() == ring.constant().tail_owner
         &&& !return_side@.pending

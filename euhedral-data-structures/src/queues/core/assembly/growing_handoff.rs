@@ -11,7 +11,7 @@ use crate::queues::chunk::raw_owner::borrow_raw;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::vacancy::vacant_chunk;
+use crate::queues::chunk::vacancy::{live_accepts, vacant_chunk};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::{EntryRight, HeadCursor, HeadRight};
 #[cfg(verus_keep_ghost)]
@@ -31,7 +31,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 mod receipts;
 #[cfg(verus_keep_ghost)]
-use self::receipts::{HandoffEvents, returned_predecessor, successor_entry_completed};
+use self::receipts::{HandoffEvents, returned_predecessor, successor_entry_completed, witnesses};
 
 verus! {
 broadcast use group_thread_view_axioms;
@@ -91,7 +91,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             handoff.1@.tag_clear.order == Ordering::Relaxed,
             link.receipt().timestamp < handoff.1@.tag_clear.timestamp,
             handoff.1@.reset.order == Ordering::Relaxed,
-            exists|tag_after: AtomicPointsTo<S::MarkerWord>, next_after: AtomicPointsTo<*mut Chunk<T, S>>| {
+            exists|tag_after: AtomicPointsTo<S::MarkerWord>, next_after: AtomicPointsTo<*mut Chunk<T, S>>,
+                full: S::Initialization, mp: bool| #![trigger witnesses(tag_after, next_after, full, mp)] {
+                &&& witnesses(tag_after, next_after, full, mp)
                 &&& store_relaxed(tag, tag_after, handoff.1@.followed.after(), handoff.1@.before_reset,
                     S::link_vacancy(), handoff.1@.tag_clear.timestamp, handoff.1@.tag_clear.message_view)
                 &&& tag_after.loc() == tag.loc()
@@ -102,6 +104,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& next_after.loc() == next_word.loc()
                 &&& next_after.hist().get_value(handoff.1@.reset.timestamp) == Some(ptr::null_mut::<Chunk<T, S>>())
                 &&& sees_latest(next_after, final(view)@, handoff.1@.reset.timestamp)
+                &&& handoff.2@ matches Some((_, lease)) ==> {
+                    &&& ring.constant().accepts
+                        == live_accepts::<T, S>(mp, self.ring_layout().slots(), self.head_counter().loc())
+                    &&& S::slots_vacant(predecessor.chunk_value().slot_values(), full)
+                    &&& lease.lease.value().recycle_ready_for(mp, self.ring_layout().slots(), self.head_counter().loc())
+                    &&& lease.lease.value().holds_vacancy((full, next_after, Ghost(handoff.1@.reset.timestamp), own_entry))
+                }
             },
             returned_predecessor(*ring, self.growing_recycler().max_spec(), predecessor.chunk_value(),
                 *old(return_side), *final(return_side), handoff.2@, final(view)@),
@@ -119,6 +128,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked mut tag_value = tag;
             let tracked mut next_word = next_word;
             let ghost before = view@;
+            let ghost mp = choose|mp: bool| ring.constant().accepts
+                == live_accepts::<T, S>(mp, self.ring_layout().slots(), self.head_counter().loc())
+                && (mp ==> own_entry.initial_entered());
             let ghost activation = staged.write().activation;
             publication.expose_record(tag_value);
             let tracked tag = &mut tag_value;
@@ -199,6 +211,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             assert(now@.contains(S::vacancy_view(rest)));
             let tracked full = S::complete_vacancy(predecessor.chunk_value().slot_values(), rest,
                 index, cell, tag_value, tag_clear.timestamp, now);
+            let ghost full_value = full;
             let tracked vacancy = (full, next_word, Ghost(reset.timestamp), own_entry);
             ThreadView::contains_trans(before_return, before, S::vacancy_view(rest));
             ThreadView::contains_trans(before_return, before, own_entry.reset_seen());
@@ -207,7 +220,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         // SAFETY: No reference to the detached predecessor survives into the recycler.
         unsafe {
             proof_with! { Tracked(predecessor), Tracked(vacancy), Tracked(ring), Tracked(return_side),
-            Tracked(view), Ghost(self.ring_layout().slots()), Ghost(self.head_counter().loc()) => Ghost(transfer) }
+            Tracked(view), Ghost(mp), Ghost(self.ring_layout().slots()), Ghost(self.head_counter().loc()) => Ghost(transfer) }
             padded_get(&self.shared).pool.return_retired(chunk_ptr);
         }
         proof_decl! {
@@ -215,6 +228,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ThreadView::contains_trans(view@, before_return, before);
             tag_after.get_timestamp_monotonic(view@, before_return);
             next_after.get_timestamp_monotonic(view@, before_return);
+            assert(witnesses(tag_after, next_after, full_value, mp));
         }
         proof_with! { |= (Tracked(successor), Ghost(HandoffEvents {
             followed: follow_receipt, tag_clear, before_reset, reset, after_reset,

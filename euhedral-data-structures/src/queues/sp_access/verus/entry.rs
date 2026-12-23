@@ -97,6 +97,22 @@ impl EntryRight {
     }
 }
 
+impl EntryRight {
+    /// A chunk that starts entered is never reset or written, so it keeps no entry floor and its
+    /// recorded start is only the position its next owner gives it.
+    pub(in crate::queues) proof fn restart(tracked &mut self, start: int)
+        requires old(self).valid(), old(self).initial_entered(),
+        ensures
+            final(self).valid(), final(self).start() == start,
+            final(self).word() == old(self).word(), final(self).owner() == old(self).owner(),
+            final(self).reset() == old(self).reset(), final(self).reset_seen() == old(self).reset_seen(),
+            final(self).initial_entered(), final(self).entry() == old(self).entry(),
+            final(self).latest() == old(self).latest(), final(self).activation() == old(self).activation(),
+    {
+        self.start = Ghost(start);
+    }
+}
+
 /// The sole producer's credit origin and cached entry for its current activation.
 pub(in crate::queues) tracked struct EntryCache {
     pub(in crate::queues::sp_access) ghost owner: CellId,

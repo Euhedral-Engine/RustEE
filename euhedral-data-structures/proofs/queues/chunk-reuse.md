@@ -104,6 +104,12 @@ packet holds the latest EMPTY history and uninitialized payload of every slot
 of the chunk, the null successor history and the chunk's original entry marker,
 all seen at the view recorded with the seal. The marker belongs to no producer
 or to the queue's head counter, which is what the entry reset needs. The
+recycler's predicate also carries the queue kind, chosen where the queue is
+built. A multi-producer queue never resets an entry marker, so its predicate
+requires the packet's marker to start entered, and the consumer shows that
+from its own predecessor right when it returns a chunk. A single-producer
+queue accepts any marker it may reset. The recorded start of an entered marker
+is only the position its next owner gives it, and a ghost step sets it. The
 consumer builds the packet when it retires the predecessor, and the pop hands the
 chunk out with the view it was sealed at, so the allocator can recover the
 packet for that exact chunk. The allocating caller that restages a recovered
