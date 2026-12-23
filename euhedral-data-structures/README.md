@@ -39,7 +39,8 @@ So `MpscQueue<T>` gives a cloneable `Producer<T, Multi>` and one `Consumer<T, Si
 
 An unbounded queue (`Queue::new(chunk_size)`) may grow when the producer sees no usable slot.
 Space may already exist or become available before the producer links the next chunk. On normal
-return, `offer` accepts the item and `fill` takes the entire input. `with_pool` reuses retired chunks.
+return, `offer` accepts the item and `fill` takes the entire input. `with_pool` enables best-effort
+reuse of retired chunks.
 
 A bounded queue (`Queue::bounded(capacity)`) holds exactly `capacity` elements. When the producer
 sees no free slot, `offer` may return the original item and `fill` may leave an ordered suffix, even
@@ -59,6 +60,8 @@ remains unresolved.
 A consumer inspects the published front with `peek` (single consumer) or `peek_with` (multiple
 consumers), leaving it queued. `poll` removes and returns it. If a producer reserves the front
 but has yet to publish it, these calls return `None` even if a later item is ready.
+Following a chunk link keeps the same logical front. Peek never advances it. Poll and drain
+advance it by the number of items they take.
 
 `drain` hands the published FIFO prefix to a closure up to a limit and returns the count.
 `drain_while` also stops before the first item matching its stop predicate. A consumer publishes
