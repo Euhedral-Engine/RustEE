@@ -358,7 +358,14 @@ impl TaggedHead {
         expected: u64,
         new: u64,
     ) -> Result<u64, u64> {
-        proof_decl! { let tracked evidence; }
+        proof_decl! {
+            assert(proposal_loan.is_some() ==> expected != new) by {
+                if proposal_loan.is_some() && expected == new {
+                    cohort_encoding(self.capacity()).same_word(previous, next);
+                }
+            }
+            let tracked evidence;
+        }
         let out = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
             let tracked debt_credit = create_open_invariant_credit();
@@ -484,10 +491,7 @@ impl TaggedHead {
                         let tracked comparison = publish_comparison(self.record_roots.borrow(), key,
                             before, &point, &mut held, preceding, previous, next, expected, new, step);
                         let raw_actor = if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None };
-                        if proposal_loan.is_some() && expected == new {
-                            encoding.same_word(previous, next);
-                            assert(false);
-                        }
+
                         let tracked (actors, actor_effect, installed) = settle_compared_actors(
                             proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &mut registered,
                             proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action,
