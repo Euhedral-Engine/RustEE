@@ -132,16 +132,32 @@ impl QueueWord {
             initial.2@.origin().stamp == initial.1@.tip(),
             initial.3@@.contains(initial.2@.origin().seen),
             initial.3@@.contains(final(first).reset_seen()),
+            initial.0@.tail_word().hist().thread_view(initial.0@.positions().tail_stamp).contains(
+                initial.0@.epoch_word().hist().thread_view(initial.0@.positions().epoch_stamp)),
+            initial.1@.word().hist().thread_view(initial.1@.tip()).contains(
+                initial.0@.tail_word().hist().thread_view(initial.0@.positions().tail_stamp)),
+            initial.3@@.contains(initial.1@.word().hist().thread_view(initial.1@.tip())),
+            initial.0@.tail_word().get_timestamp(
+                initial.0@.tail_word().hist().thread_view(initial.0@.positions().tail_stamp))
+                == Some(initial.0@.positions().tail_stamp),
+            initial.0@.epoch_word().get_timestamp(
+                initial.0@.epoch_word().hist().thread_view(initial.0@.positions().epoch_stamp))
+                == Some(initial.0@.positions().epoch_stamp),
+            initial.1@.word().get_timestamp(initial.1@.word().hist().thread_view(initial.1@.tip()))
+                == Some(initial.1@.tip()),
     )]
     pub(in crate::queues) fn new_tickets(config: &Config) -> (Self, Self, Self) {
-        let (tail, _tail, _tail_seen, _tail_stamp) = PAtomicWeakI64::new(0);
-        proof_decl! { let tracked head; let tracked head_seen; let ghost floor; }
-        let head_word = {
-            proof_with! { => (Tracked(head), Tracked(head_seen), Ghost(floor)) }
-            Self::new_head()
-        };
+        // Each word is created from the view of the one before it, so a reader of a later word's
+        // first write has seen the earlier words: epoch, then tail, then head.
         let window = config.window();
         let (epoch, _epoch, _epoch_seen, _epoch_stamp) = PAtomicWeakI64::new(window);
+        let (tail, _tail, _tail_seen, _tail_stamp) =
+            verus_exec_expr! { PAtomicWeakI64::new_incl(0, Tracked(_epoch_seen.get())) };
+        proof_decl! { let tracked head; let tracked head_seen; let ghost floor; }
+        let head_word = {
+            proof_with! { Tracked(_tail_seen.get()) => (Tracked(head), Tracked(head_seen), Ghost(floor)) }
+            Self::new_head()
+        };
         proof_decl! {
             let tracked tail_point = _tail.get();
             let tracked epoch_point = _epoch.get();
@@ -178,8 +194,9 @@ impl QueueWord {
 
     #[inline(always)]
     #[verus_spec(result =>
-        with -> initial: (Tracked<HeadRight>, Tracked<ViewSeen>, Ghost<HeadFloor>)
+        with Tracked(seen): Tracked<ViewSeen> -> initial: (Tracked<HeadRight>, Tracked<ViewSeen>, Ghost<HeadFloor>)
         ensures
+            initial.1@@.contains(seen@),
             initial.0@.valid(),
             initial.0@.word().loc() == result.loc(),
             initial.0@.word().hist().is_singleton(initial.0@.tip(), (0, initial.1@@)),
@@ -192,7 +209,8 @@ impl QueueWord {
     )]
     fn new_head() -> Self {
         let value = 0i64;
-        let (atomic, _point, _view, _stamp) = PAtomicWeakI64::new(value);
+        let (atomic, _point, _view, _stamp) =
+            verus_exec_expr! { PAtomicWeakI64::new_incl(value, Tracked(seen)) };
         proof_decl! {
             let ghost floor = HeadFloor {
                 head: _point@.loc(), stamp: _stamp@, position: value as int, seen: _view@@

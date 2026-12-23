@@ -15,20 +15,21 @@ use vstd::prelude::*;
 use vstd::wrapping::i64_specs::wrapping_add;
 
 use super::coherence::{
-    claim_keeps, coherent, coherent_epoch_bounds, epoch_append_keeps, epoch_load_before_recurrence,
-    epoch_no_wrap, epoch_no_wrap_after_gap_write, epoch_no_wrap_at_tip, epoch_no_wrap_later,
-    frozen_append_keeps, read_credit, same_ticket_same_position, seen_by,
-    tail_load_before_recurrence, tail_no_wrap, tail_no_wrap_at_tip, tail_no_wrap_later,
-    tip_sees_install, unfrozen_append_keeps,
+    claim_keeps, coherent, coherent_epoch_bounds, coherent_initial, epoch_append_keeps,
+    epoch_load_before_recurrence, epoch_no_wrap, epoch_no_wrap_after_gap_write,
+    epoch_no_wrap_at_tip, epoch_no_wrap_later, frozen_append_keeps, read_credit,
+    same_ticket_same_position, seen_by, tail_load_before_recurrence, tail_no_wrap,
+    tail_no_wrap_at_tip, tail_no_wrap_later, tip_sees_install, unfrozen_append_keeps,
 };
 use super::head_cover::{
-    head_covered, head_covered_after_tail_write, head_covered_at, head_load_bound, head_no_wrap,
-    head_no_wrap_installed, head_no_wrap_later, head_no_wrap_renewed, head_no_wrap_same_position,
-    renewal_distance, renewal_fits_from_head,
+    head_covered, head_covered_after_tail_write, head_covered_at, head_covered_initial,
+    head_load_bound, head_no_wrap, head_no_wrap_initial, head_no_wrap_installed,
+    head_no_wrap_later, head_no_wrap_renewed, head_no_wrap_same_position, renewal_distance,
+    renewal_fits_from_head,
 };
-use super::{MpEpochHistory, MpTailHistory};
-use crate::queues::queue_utils::{INCREMENT, RESIZING};
-use crate::queues::sp_access::verus::{HeadRight, TicketEvidence};
+use super::{MpEpochHistory, MpQueueWords, MpTailHistory};
+use crate::queues::queue_utils::{INCREMENT, MAX_SIZE, RESIZING};
+use crate::queues::sp_access::verus::{HeadRight, ProducerTickets, TicketEvidence};
 use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents};
 
 verus! {
@@ -46,6 +47,76 @@ pub(in crate::queues) closed spec fn producer_state(
     &&& tail_no_wrap(tails, tail, view)
     &&& epoch_no_wrap(epochs, epoch, view)
     &&& head_no_wrap(epochs, head, view)
+}
+
+/// The first state of the loop, built from the construction's postcondition: the three words
+/// are created in the order epoch, tail, head, each from the view of the one before, and the
+/// creating view is the view the first loop iteration starts from.
+pub(in crate::queues) proof fn producer_state_start(
+    tracked tickets: ProducerTickets, head: HeadRight, view: ThreadView,
+) -> (tracked words: (
+    AtomicPointsTo<i64>, AtomicPointsTo<i64>, Ghost<MpQueueWords>, MpTailHistory, MpEpochHistory,
+))
+    requires
+        tickets.valid(), tickets.positions().pending.is_none(), tickets.positions().current.is_none(),
+        tickets.tail_word().hist().is_singleton(tickets.positions().tail_stamp,
+            (tickets.tail_word().hist().value(tickets.positions().tail_stamp),
+             tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp))),
+        tickets.epoch_word().hist().is_singleton(tickets.positions().epoch_stamp,
+            (tickets.epoch_word().hist().value(tickets.positions().epoch_stamp),
+             tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp))),
+        tickets.positions().tail == 0, tickets.positions().epoch == tickets.positions().window,
+        tickets.positions().window <= 2 * ((MAX_SIZE as int) - 1),
+        head.valid(), head.positions() == Map::empty().insert(head.tip(), 0int),
+        tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp).contains(
+            tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp)),
+        head.word().hist().thread_view(head.tip()).contains(
+            tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp)),
+        view.contains(head.word().hist().thread_view(head.tip())),
+        tickets.tail_word().get_timestamp(
+            tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp))
+            == Some(tickets.positions().tail_stamp),
+        tickets.epoch_word().get_timestamp(
+            tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp))
+            == Some(tickets.positions().epoch_stamp),
+        head.word().get_timestamp(head.word().hist().thread_view(head.tip())) == Some(head.tip()),
+    ensures
+        words.0 == tickets.tail_word(), words.1 == tickets.epoch_word(),
+        words.2@.tail() == words.0.loc(), words.2@.epoch() == words.1.loc(),
+        words.2@.window() == tickets.positions().window,
+        words.2@.bounded() == tickets.positions().bounded,
+        producer_state(words.3, words.0, words.4, words.1, head, words.2@.window() as int, view),
+{
+    let p = tickets.positions();
+    let tail_stamp = p.tail_stamp;
+    let epoch_stamp = p.epoch_stamp;
+    let tail_view = tickets.tail_word().hist().thread_view(tail_stamp);
+    let epoch_view = tickets.epoch_word().hist().thread_view(epoch_stamp);
+    let head_view = head.word().hist().thread_view(head.tip());
+    let tail_point = tickets.tail_word();
+    let epoch_point = tickets.epoch_word();
+    let tracked words = tickets.into_mp();
+    let tails = words.3;
+    let epochs = words.4;
+    // A tail value congruent to position 0 modulo one period is 0.
+    let tail_value = tail_point.hist().value(tail_stamp);
+    assert(represents(tail_value, 0));
+    assert(tail_value == 0);
+    assert(tail_value & RESIZING == 0) by (bit_vector) requires tail_value == 0;
+    epoch_point.get_timestamp_monotonic(tail_view, epoch_view);
+    epoch_point.get_timestamp_monotonic(view, epoch_view);
+    tail_point.get_timestamp_monotonic(view, tail_view);
+    head.word().get_timestamp_monotonic(view, head_view);
+    ThreadView::contains_trans(view, head_view, tail_view);
+    ThreadView::contains_trans(view, tail_view, epoch_view);
+    assert(seen_by(words.1, tail_view, epoch_stamp));
+    coherent_initial(tails, words.0, epochs, words.1, p.window as int, tail_stamp, epoch_stamp);
+    head_covered_initial(tails, words.0, head, head.tip(), tail_stamp);
+    tail_no_wrap_at_tip(tails, words.0, view, tail_stamp);
+    epoch_no_wrap_at_tip(epochs, words.1, view, epoch_stamp);
+    assert(epochs.positions().contains_key(epochs.tip()));
+    head_no_wrap_initial(epochs, head, view, head.tip());
+    words
 }
 
 /// The validity of the three histories, for the native calls that take it.

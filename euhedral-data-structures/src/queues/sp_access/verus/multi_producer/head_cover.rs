@@ -179,6 +179,19 @@ pub(in crate::queues) proof fn head_no_wrap_installed(
     assert(head.positions().contains_key(stamp));
 }
 
+/// A view that has seen the first head write, under an epoch less than one period above it.
+pub(in crate::queues) proof fn head_no_wrap_initial(
+    epochs: MpEpochHistory, head: HeadRight, view: ThreadView, first: nat,
+)
+    requires
+        head.valid(), head.positions().contains_key(first),
+        epochs.positions().contains_key(epochs.tip()),
+        epochs.positions()[epochs.tip()] - head.positions()[first] < TICKET_PERIOD,
+        head.word().get_timestamp(view) matches Some(floor) && first <= floor,
+    ensures head_no_wrap(epochs, head, view),
+{
+}
+
 /// The tail write covering one recorded head write.
 pub(in crate::queues) proof fn head_covered_at(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, head: HeadRight, h: nat,

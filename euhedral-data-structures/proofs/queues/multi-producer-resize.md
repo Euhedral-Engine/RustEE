@@ -193,9 +193,15 @@ The queue-level proof still needs to establish these properties.
   (`tip_sees_install`), which is what the resize needs of its freezer. A claim
   or freeze takes over the view of the write it read, the install is a Release
   store by the thread that holds the frozen tail, and the finishing Release
-  `fetch_add` publishes that view. The first state holds when the initial tail
-  write's view has seen the initial epoch write (`coherent_initial`);
-  construction must supply that.
+  `fetch_add` publishes that view. The first state is built from the
+  construction (`producer_state_start`): the three words are created in the
+  order epoch, tail, head, each from the view of the one before it, so the
+  initial tail write's view has seen the initial epoch write
+  (`coherent_initial`) and the initial head write's view has seen the tail
+  write (`head_covered_initial`). The creating view, which the first loop
+  iteration starts from, has seen all three writes, which gives the three
+  no-wrap premises; the window is below one ticket period because the
+  configuration bounds it by twice the largest queue size.
   OPEN, consumer side: when the consumer publishes a head, its storing view
   contains the view of an unfrozen tail write whose logical position is at least the new
   head (the premise of `head_append_keeps`: the head store's message view
