@@ -11,6 +11,7 @@ mod bounded_protocol;
 mod bounded_refresh;
 mod bounded_retirement;
 mod chunk_allocation;
+mod chunk_link;
 mod growing_handoff;
 mod producer_credit;
 mod producer_slot;

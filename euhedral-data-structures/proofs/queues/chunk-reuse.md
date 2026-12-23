@@ -174,3 +174,34 @@ vacant, seen, index)` is the converse: the vacant rights of every slot but one
 under the view of `seen`) form that remainder. Both live in the sealed trait
 in `chunk/empty_slots.rs`; the entries are checked by `tagged_entry_vacant` and
 `compact_entry_vacant`.
+
+### Linking at a vacant slot
+
+`Core::link` (`core/assembly/chunk_link.rs`) is proven. It takes the chunk's
+lease, the fresh chunk's lease, the old chunk's successor word at its empty
+history, the view, the entry right for a single-producer restage, and one
+`SlotRight`. The slot right is the link cell (the payload permission), the
+link-word permission with the stamp of its latest empty write, and the
+`Initialization` remainder that satisfies `slots_vacant_but` at that slot's
+index; `vacant_at(chunk, index, stamp)` states it. It returns the staged
+successor, the LINK publication and the released-successor receipt. The slot
+reached is `slot_index(position)`, and the receipt's successor write names the
+slot's physical cell, so the receipt names chunk, slot and position.
+
+`S::link` is gone from the slot trait; `S::publish_linked` (tagged: the byte
+tag's `publish_link`; compact: the pointer tag's `publish_link` with the
+marker `null_mut().with_addr(LINK_ADDRESS)`) is the proven dispatch. The
+receipt types have plain stand-ins in `boxed_storage.rs`.
+
+From item "One right per slot": `Sealed::slot_parts` turns one `VacantSlot` into
+its cell, link word and stamp; `slot_right` builds the `SlotRight` from a
+remainder and a vacant slot, and `slot_right_seen` carries the latest-write and
+message-view facts to any later view. The entries of a vacant chunk now record
+that the view they are seen under contains the message view of the latest empty
+write, which `Core::link` needs and `complete_vacancy` now requires.
+
+OPEN: no proven or trusted code mints a `SlotRight` for the live tail slot.
+`sp_make_room` stays native and unproven. The supplier is the growing slot loop
+for a single-producer queue (its ledger cuts the right from the chunk's
+`Initialization` with `take_slot` or `assemble_but`) and the producer link for a
+multi-producer queue.

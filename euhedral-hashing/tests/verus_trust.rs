@@ -1515,12 +1515,6 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "queue core must use its audited growing handoff module",
         ),
         (
-            "chunk.rs",
-            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);",
-            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(2);",
-            "compact LINK must retain its original sentinel",
-        ),
-        (
             "core/assembly/growing_handoff.rs",
             "unsafe fn sc_advance_chunk(",
             "fn sc_advance_chunk(",
@@ -1624,12 +1618,6 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core.rs",
-            "old.next.stage(next);",
-            "old.next.stage(std::ptr::null_mut());",
-            "chunk successor dispatch: link",
-        ),
-        (
-            "core.rs",
             "unsafe { self.producer.observe_tail_entry(waiting_for_entry) };",
             "",
             "chunk successor dispatch: sp_make_room",
@@ -1693,12 +1681,6 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "unsafe { self.link(old, next, tail) };\n        // Clears",
             "self.tail.mp_finish_resize();\n        unsafe { self.link(old, next, tail) };\n        // Clears",
             "chunk successor dispatch: mp_resize",
-        ),
-        (
-            "chunk.rs",
-            "self.state.publish_link::<Chunk<T, Self>>();",
-            "self.state.store(LINK, Ordering::Relaxed)",
-            "chunk LINK handoff: link",
         ),
         (
             "chunk/successor/native.rs",

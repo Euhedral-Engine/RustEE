@@ -1,0 +1,174 @@
+// verus: proven
+//! Ending a chunk at one vacant slot and continuing in its successor.
+
+use super::{Chunk, Core, SlotStorage};
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::raw_owner::ChunkLease;
+use crate::queues::chunk::raw_owner::borrow_raw;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::successor::verus::{LinkPublication, ReleasedSuccessor, StagedSuccessor};
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::EntryRight;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::sp_credit::sees_latest;
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use std::ptr;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+/// The exclusive right to one vacant slot of a chunk: the slot's payload cell, its LINK word and
+/// the initialization of every other slot of the chunk.
+#[verifier::reject_recursive_types(T)]
+#[allow(dead_code, reason = "the right erases from native Rust")]
+pub(in crate::queues) tracked struct SlotRight<T, S: SlotStorage<T>> {
+    pub phantom: core::marker::PhantomData<T>,
+    pub tracked rest: S::Initialization,
+    pub tracked cell: S::LinkCell,
+    pub tracked tag: AtomicPointsTo<S::MarkerWord>,
+}
+
+impl<T, S: SlotStorage<T>> SlotRight<T, S> {
+    /// The right is for the slot at `index` of `chunk`, whose LINK word holds the vacancy
+    /// recorded at `stamp`, the latest write to that word.
+    pub(in crate::queues) open spec fn vacant_at(self, chunk: Chunk<T, S>, index: int, stamp: nat) -> bool {
+        &&& 0 <= index < chunk.slot_values().len()
+        &&& S::slots_vacant_but(chunk.slot_values(), self.rest, index as usize)
+        &&& S::link_cell_vacant(chunk.slot_values(), index as usize, self.cell)
+        &&& self.tag.loc() == chunk.slot_values()[index].link_location()
+        &&& self.tag.hist().is_max_timestamp(stamp)
+        &&& self.tag.hist().get_value(stamp) == Some(S::link_vacancy())
+    }
+}
+
+/// The vacant right of one slot of a chunk, taken with `S::take_slot` or left over from
+/// `S::assemble_but`, is the right to link at that slot.
+pub(in crate::queues) proof fn slot_right<T, S: SlotStorage<T>>(
+    chunk: Chunk<T, S>, index: usize, tracked rest: S::Initialization, tracked slot: S::VacantSlot,
+) -> (tracked built: (SlotRight<T, S>, Ghost<nat>))
+    requires
+        index < chunk.slot_values().len(),
+        S::slots_vacant_but(chunk.slot_values(), rest, index),
+        S::slot_vacant(chunk.slot_values(), index, slot, S::vacancy_view(rest)),
+    ensures
+        built.0.vacant_at(chunk, index as int, built.1@),
+        built.0.rest == rest,
+        sees_latest(built.0.tag, S::vacancy_view(rest), built.1@),
+        S::vacancy_view(rest).contains(built.0.tag.hist().thread_view(built.1@)),
+{
+    let tracked (cell, tag, stamp) = S::slot_parts(chunk.slot_values(), index, slot, S::vacancy_view(rest));
+    (SlotRight { phantom: core::marker::PhantomData, rest, cell, tag }, stamp)
+}
+
+/// A view that contains the one the right is seen under sees the same latest write.
+pub(in crate::queues) proof fn slot_right_seen<M>(
+    tag: AtomicPointsTo<M>, seen: ThreadView, view: ThreadView, stamp: nat,
+)
+    requires
+        view.contains(seen), sees_latest(tag, seen, stamp), seen.contains(tag.hist().thread_view(stamp)),
+    ensures
+        sees_latest(tag, view, stamp), view.contains(tag.hist().thread_view(stamp)),
+{
+    tag.get_timestamp_monotonic(view, seen);
+    ThreadView::contains_trans(view, seen, tag.hist().thread_view(stamp));
+}
+
+} // verus!
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> Core<T, S> {
+    /// Ends `prev` at the slot for `position` and continues in `next`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own that slot, which is free, and `next` must be a fresh chunk.
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the staged and published receipts"
+    )]
+    #[verus_spec(
+        with Tracked(prior): Tracked<&ChunkLease<T, S>>, Tracked(next_lease): Tracked<ChunkLease<T, S>>,
+            Tracked(ready): Tracked<ViewSeen>, Tracked(successor): Tracked<&mut AtomicPointsTo<*mut Chunk<T, S>>>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(entry): Tracked<Option<&EntryRight>>,
+            Tracked(slot): Tracked<&mut SlotRight<T, S>>, Ghost(empty): Ghost<nat>, Ghost(vacant): Ghost<nat>
+            -> linked: (Tracked<StagedSuccessor<T, S>>,
+                Tracked<LinkPublication<Chunk<T, S>, S::MarkerWord>>,
+                Tracked<Option<ReleasedSuccessor<Chunk<T, S>>>>)
+        requires
+            prior.binds(prev), self.backed_by(&prior.chunk_value()),
+            old(view)@.contains(prior.initialized_at()),
+            old(slot).vacant_at(prior.chunk_value(), self.slot_index(position), vacant),
+            sees_latest(old(slot).tag, old(view)@, vacant),
+            old(view)@.contains(old(slot).tag.hist().thread_view(vacant)),
+            old(successor).loc() == prior.chunk_value().successor_location(),
+            old(successor).hist().is_max_timestamp(empty),
+            old(successor).hist().get_value(empty) == Some(ptr::null_mut::<Chunk<T, S>>()),
+            old(successor).get_timestamp(old(view)@) matches Some(seen) && empty <= seen,
+            next_lease.binds(next), next == next_lease.pointer(), next.addr() != 0,
+            ready@ == next_lease.initialized_at(),
+            entry matches Some(right) ==> {
+                &&& right.valid()
+                &&& next_lease.chunk_value().entry_location() == right.activation().0
+                &&& old(view)@.contains(right.reset_seen())
+            },
+        ensures
+            final(view)@.contains(old(view)@),
+            final(slot).rest == old(slot).rest, final(slot).cell == old(slot).cell,
+            final(slot).tag.loc() == old(slot).tag.loc(),
+            final(successor).loc() == old(successor).loc(),
+            linked.0@.matches(*final(successor)),
+            linked.0@.custody() == next_lease,
+            linked.0@.write() == linked.1@.successor(),
+            linked.1@.recorded_by(final(slot).tag),
+            S::is_link(linked.1@.marker()),
+            linked.1@.successor().slot
+                == S::physical_cell(prior.chunk_value().slot_values()[self.slot_index(position)]),
+            sees_latest(final(slot).tag, final(view)@, linked.1@.receipt().timestamp),
+            vacant < linked.1@.receipt().timestamp,
+        opens_invariants any
+    )]
+    pub(in crate::queues) unsafe fn link(
+        &self,
+        prev: *mut Chunk<T, S>,
+        next: *mut Chunk<T, S>,
+        position: i64,
+    ) {
+        proof_decl! {
+            let ghost before = view@;
+            let tracked staged;
+            let tracked staged_link;
+            let ghost stored;
+        }
+        // SAFETY: The caller's lease matches the old chunk, which stays live through the link.
+        let chunk =
+            verus_exec_expr! { unsafe { borrow_raw(prev, Tracked(prior), Tracked(&*view)) } };
+        // SAFETY: The caller owns this slot of the old chunk's own ring layout.
+        let slot_word = unsafe { self.slot_at(chunk, position) };
+        proof_decl! { S::physical_is_link_word(*slot_word); }
+        {
+            proof_with! { Tracked(&mut *successor), Tracked(&mut *view), Tracked(next_lease), Tracked(ready), Tracked(entry),
+            Ghost(slot_word.link_location()), Ghost(empty) => (Tracked(staged), Tracked(staged_link), Ghost(stored)) }
+            // Published by the release store on the slot just below.
+            chunk.successor().stage(next);
+        }
+        proof_decl! { slot.tag.get_timestamp_monotonic(view@, before); }
+        // SAFETY: The caller owns this slot, which is vacant.
+        #[allow(unused_variables, reason = "the receipts are read only by the proof")]
+        let (published, freed) = verus_exec_expr! { unsafe {
+            slot_word.publish_linked::<Chunk<T, S>>(
+                Tracked(&mut slot.tag), Tracked(&mut *view), Tracked(staged_link), Tracked(&*successor), Ghost(vacant),
+            )
+        } };
+        proof_decl! {
+            let tracked publication = published.get();
+            let tracked released = freed.get();
+        }
+        proof_with! { |= (Tracked(staged), Tracked(publication), Tracked(released)) }
+        ()
+    }
+}

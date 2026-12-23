@@ -4,7 +4,7 @@
 pub(in crate::queues) mod sealed {
     #[cfg(verus_keep_ghost)]
     use super::super::compact_payload::ParkingReceipt;
-    use super::super::link_clear::LinkClearance;
+    use super::super::link_clear::{LinkClearance, LinkPublisher};
     use super::super::retirement::sealed::SlotRetirement;
     #[cfg(verus_keep_ghost)]
     use crate::queues::sp_access::verus::HeadFloor;
@@ -104,7 +104,7 @@ pub(in crate::queues) mod sealed {
     }
 
     #[allow(private_bounds, reason = "the slot selection adapter is internal to the sealed queue protocol")]
-    pub trait Sealed: Sized + SlotRetirement + LinkClearance + super::super::front_selection::FrontSelection {
+    pub trait Sealed: Sized + SlotRetirement + LinkClearance + LinkPublisher + super::super::front_selection::FrontSelection {
         type Initialization;
         type BoundedProtocol: FrontStorage<Self>;
 
@@ -156,6 +156,19 @@ pub(in crate::queues) mod sealed {
                 Self::vacancy_view(taken.0) == Self::vacancy_view(full),
                 Self::slot_vacant(slots, index, taken.1, Self::vacancy_view(full));
 
+        /// The vacant right of the slot at `index` is its payload cell, its link word and the stamp of
+        /// the latest empty write to it, all seen under `seen`.
+        proof fn slot_parts(slots: Seq<Self>, index: usize, tracked slot: Self::VacantSlot, seen: ThreadView)
+            -> (tracked parts: (Self::LinkCell, AtomicPointsTo<Self::MarkerWord>, Ghost<nat>))
+            requires index < slots.len(), Self::slot_vacant(slots, index, slot, seen),
+            ensures
+                Self::link_cell_vacant(slots, index, parts.0),
+                parts.1.loc() == slots[index as int].link_location(),
+                parts.1.hist().get_value(parts.2@) == Some(Self::link_vacancy()),
+                parts.1.hist().is_max_timestamp(parts.2@), parts.1.get_timestamp(seen).is_some(),
+                parts.2@ <= parts.1.get_timestamp(seen).unwrap(),
+                seen.contains(parts.1.hist().thread_view(parts.2@));
+
         /// Clearing the link word of the one missing slot completes the vacancy of every slot.
         proof fn complete_vacancy(
             slots: Seq<Self>, tracked rest: Self::Initialization, index: usize,
@@ -170,11 +183,16 @@ pub(in crate::queues) mod sealed {
                 tag.hist().is_max_timestamp(stamp), tag.get_timestamp(seen@).is_some(),
                 stamp <= tag.get_timestamp(seen@).unwrap(),
                 seen@.contains(Self::vacancy_view(rest)),
+                seen@.contains(tag.hist().thread_view(stamp)),
             ensures
                 Self::slots_vacant(slots, full),
                 Self::vacancy_view(full) == seen@;
 
         spec fn physical_cell(slot: Self) -> CellId;
+
+        /// The word the bounded protocol watches is the slot's LINK word.
+        proof fn physical_is_link_word(slot: Self)
+            ensures Self::physical_cell(slot) == slot.link_location();
 
         spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool;
 
@@ -270,6 +288,11 @@ impl<T> Sealed for TaggedSlot<T> {
     type BoundedProtocol = super::tagged_payload::TaggedBoundedState<T>;
 
     closed spec fn physical_cell(slot: Self) -> CellId { slot.bounded_word() }
+
+    proof fn physical_is_link_word(slot: Self) {
+        slot.bounded_word_is_tag();
+        super::link_clear::expose_tagged_link_words(&slot, 0u8);
+    }
 
     closed spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool { true }
 
@@ -373,6 +396,12 @@ impl<T> Sealed for TaggedSlot<T> {
         cell.id() == slots[index as int].value.id() && cell.is_uninit()
     }
 
+    proof fn slot_parts(slots: Seq<Self>, index: usize, tracked slot: Self::VacantSlot, seen: ThreadView)
+        -> (tracked parts: (Self::LinkCell, AtomicPointsTo<u8>, Ghost<nat>)) {
+        super::link_clear::expose_tagged_link_words(&slots[index as int], 0u8);
+        tagged_allocation::tagged_slot_parts(slots[index as int], slot, seen)
+    }
+
     proof fn complete_vacancy(
         slots: Seq<Self>, tracked rest: Self::Initialization, index: usize,
         tracked cell: Self::LinkCell, tracked tag: AtomicPointsTo<u8>, stamp: nat, tracked seen: ViewSeen,
@@ -397,6 +426,11 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
     type BoundedProtocol = super::compact_payload::CompactBoundedState<T>;
 
     closed spec fn physical_cell(slot: Self) -> CellId { slot.bounded_word() }
+
+    proof fn physical_is_link_word(slot: Self) {
+        slot.bounded_word_is_tag();
+        super::link_clear::expose_compact_link_words(&slot, ptr::null_mut::<u8>());
+    }
 
     closed spec fn parking_start_available(protocol: Self::BoundedProtocol) -> bool {
         protocol.has_parking_start()
@@ -505,6 +539,13 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
 
     closed spec fn link_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) -> bool {
         true
+    }
+
+    proof fn slot_parts(slots: Seq<Self>, index: usize, tracked slot: Self::VacantSlot, seen: ThreadView)
+        -> (tracked parts: (Self::LinkCell, AtomicPointsTo<*mut u8>, Ghost<nat>)) {
+        super::link_clear::expose_compact_link_words(&slots[index as int], ptr::null_mut::<u8>());
+        let tracked (point, stamp) = compact_allocation::compact_slot_parts(slots[index as int], slot, seen);
+        ((), point, stamp)
     }
 
     proof fn complete_vacancy(

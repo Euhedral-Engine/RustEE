@@ -1,7 +1,14 @@
 use super::*;
 use std::cell::Cell;
+use std::ptr;
 use std::sync::Arc;
 use std::thread;
+
+/// Publishes the `LINK` marker the way the producer does.
+fn link_slot<T: CompactPointer>(slot: &PointerSlot<T>) {
+    slot.ptr
+        .publish_link::<Chunk<T, PointerSlot<T>>>(ptr::without_provenance_mut(1));
+}
 
 fn marked(len: usize, mark: usize) -> Box<Chunk<u32>> {
     let chunk = Chunk::<u32>::new(len);
@@ -197,7 +204,7 @@ fn pointer_slot_is_8_bytes_and_handles_empty_link_full_transitions_and_drop() {
     assert_eq!(drops.load(Ordering::Acquire), 1);
 
     // EMPTY -> LINK -> clear_link -> EMPTY
-    unsafe { slot.link() };
+    link_slot(&slot);
     assert_eq!(slot.state(), LINK);
     unsafe { slot.clear_link() };
     assert_eq!(slot.state(), EMPTY);
@@ -206,7 +213,7 @@ fn pointer_slot_is_8_bytes_and_handles_empty_link_full_transitions_and_drop() {
     let chunk = Chunk::<AlignedItem, PointerSlot<AlignedItem>>::new(4);
     unsafe {
         chunk.slots[0].publish(AlignedItem::new(1, drops.clone()));
-        chunk.slots[1].link();
+        link_slot(&chunk.slots[1]);
         // slot 2 stays EMPTY
         chunk.slots[3].publish(AlignedItem::new(3, drops.clone()));
     }

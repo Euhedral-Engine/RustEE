@@ -78,6 +78,7 @@ pub(in crate::queues) closed spec fn tagged_entry_vacant<T>(
     &&& point.hist().get_value(clear@.0) == Some(EMPTY)
     &&& sees_latest(point, clear@.1, clear@.0)
     &&& view.contains(clear@.1)
+    &&& clear@.1.contains(point.hist().thread_view(clear@.0))
 }
 
 /// Every physical slot owns its latest EMPTY word and its uninitialized payload.
@@ -126,6 +127,7 @@ pub(in crate::queues::chunk) proof fn add_tagged_vacancy<T>(
         payload.id() == slots[index as int].value.id(), payload.is_uninit(),
         tag.loc() == slots[index as int].state.loc(), tag.hist().get_value(stamp) == Some(EMPTY),
         sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
+        seen@.contains(tag.hist().thread_view(stamp)),
     ensures
         vacant_tagged_except(slots, more, |i: usize| excluded(i) && i != index),
         more.1@ == seen@,
@@ -165,6 +167,7 @@ pub(in crate::queues::chunk) proof fn complete_tagged_vacancy<T>(
         payload.id() == slots[index as int].value.id(), payload.is_uninit(),
         tag.loc() == slots[index as int].state.loc(), tag.hist().get_value(stamp) == Some(EMPTY),
         sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
+        seen@.contains(tag.hist().thread_view(stamp)),
     ensures
         vacant_tagged(slots, full), full.1@ == seen@,
 {
@@ -193,6 +196,24 @@ pub(in crate::queues::chunk) proof fn assemble_tagged_but<T>(
     ensures vacant_tagged_but(slots, rest, index), rest.1@ == seen@,
 {
     (vacant, seen)
+}
+
+/// The parts of one vacant slot: its payload permission, its link word and the stamp of the latest empty write.
+pub(in crate::queues::chunk) proof fn tagged_slot_parts<T>(
+    slot: TaggedSlot<T>, tracked entry: TaggedVacantSlot<T>, seen: ThreadView,
+) -> (tracked parts: (PointsTo<T>, AtomicPointsTo<u8>, Ghost<nat>))
+    requires tagged_entry_vacant(slot, entry, seen),
+    ensures
+        parts.0.id() == slot.value.id(), parts.0.is_uninit(),
+        parts.1.loc() == slot.state.loc(), parts.1.hist().get_value(parts.2@) == Some(EMPTY),
+        parts.1.hist().is_max_timestamp(parts.2@), parts.1.get_timestamp(seen).is_some(),
+        parts.2@ <= parts.1.get_timestamp(seen).unwrap(),
+        seen.contains(parts.1.hist().thread_view(parts.2@)),
+{
+    let tracked (payload, point, clear) = entry;
+    ThreadView::contains_trans(seen, clear@.1, point.hist().thread_view(clear@.0));
+    point.get_timestamp_monotonic(seen, clear@.1);
+    (payload, point, Ghost(clear@.0))
 }
 
 /// The vacant right of the slot at `index` leaves a vacant chunk.

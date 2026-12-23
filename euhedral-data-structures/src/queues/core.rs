@@ -110,18 +110,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         (distance as u64) >> SHIFT
     }
 
-    /// Ends `old` at the slot for `position` and continues in `next`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must own that slot, which is free, and `next` must be a fresh chunk.
-    unsafe fn link(&self, old: *mut Chunk<T, S>, next: *mut Chunk<T, S>, position: i64) {
-        let old = unsafe { &*old };
-        // Published by the release store on the slot just below.
-        old.next.stage(next);
-        unsafe { self.slot_at(old, position).link() };
-    }
-
     // ----- Single producer -----
 
     /// Appends `item`, or hands it back if a bounded queue is full.

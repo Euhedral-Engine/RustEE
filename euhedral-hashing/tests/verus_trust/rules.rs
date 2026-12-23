@@ -1396,25 +1396,13 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             ));
         }
 
-        let compact_link = super::tokens::tokens(
-            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);",
-        );
-        if unconditional_item_start(tokens, &compact_link).is_none() {
-            problems.push((
-                1,
-                "compact LINK must retain its original sentinel".to_owned(),
-            ));
-        }
-
-        for (head, link, clear) in [
+        for (head, clear) in [
             (
                 "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "self.state.publish_link::<Chunk<T, Self>>();",
                 "self.state.clear_link();",
             ),
             (
                 "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "self.ptr.publish_link::<Chunk<T, Self>>(LINK_PTR);",
                 "self.ptr.clear_link();",
             ),
         ] {
@@ -1431,7 +1419,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             }
             problems.extend(required_effects(
                 implementation,
-                &[("link", link), ("clear_link", clear)],
+                &[("clear_link", clear)],
                 "chunk LINK handoff",
             ));
         }
@@ -2032,11 +2020,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.extend(required_effects(
             tokens,
             &[
-                (
-                    "link",
-                    "let old = unsafe { &*old }; old.next.stage(next);
-                     unsafe { self.slot_at(old, position).link() };",
-                ),
                 (
                     "sp_make_room",
                     "if self.config.is_bounded() { return unsafe { self.sp_refresh_credit(tail) }; }
