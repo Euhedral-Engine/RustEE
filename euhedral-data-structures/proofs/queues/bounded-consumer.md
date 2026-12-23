@@ -127,10 +127,14 @@ call `peek_first_bounded`.
 The checked first-peek adapter installs the receiver custody for a
 selection at the published head, and the slot loop proves that selection
 for bounded queues only: its LINK follower states `requires false`, so the
-growing successor step is not proven. A repeated peek must sample the
-advertised head and acquire the same slot, and a poll after a peek must
-restore the word first. The selection contract covers only a reader at the
-published head until those are proven.
+growing successor step is not proven.
+
+For a compact queue a held front carries the Acquire that selected it and the
+reader's claim. `repeat_compact_front` selects it again through the same
+adapter, with the held point as the retained front, and proves that the second
+selection names the same slot and leaves the reader and the held front
+unchanged. The tagged adapter keeps no front. Restoring the held front on
+poll, and the public repeated peek, are not yet wired.
 
 The slot loop's contract needs the slot's key to match the protocol and the
 window cells to equal the link-location view of the slots.

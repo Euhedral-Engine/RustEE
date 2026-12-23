@@ -1,11 +1,14 @@
 // verus: proven
 //! Read access through the consumer-owned claimed word.
 
+use super::CompactBoundedState;
 use super::CompactRead;
 use super::physical::{PublicationParts, packed_item};
 use super::{CompactPointer, PointerSlot};
+use crate::queues::chunk::front_selection::{compact_retains_front, front_repeat_ready};
 use crate::queues::consumer_reader::ClaimedHistory;
 use crate::queues::core::Core;
+use crate::queues::verus::bounded_physical::FrontClaim;
 use crate::queues::verus::bounded_physical::PhysicalReader;
 use crate::queues::verus::bounded_physical::front_loan::FrontWordLoan;
 use crate::queues::verus::front_history::FrontRead;
@@ -24,6 +27,7 @@ pub tracked struct HeldCompactFront<T> {
     tracked word: FrontWordLoan<*mut u8>,
     tracked readable: CompactRead<T>,
     tracked claim: Claim<T>,
+    ghost read: FrontRead<*mut u8>,
 }
 
 impl<T: CompactPointer> HeldCompactFront<T> {
@@ -58,16 +62,19 @@ impl<T: CompactPointer> HeldCompactFront<T> {
     pub(super) proof fn pack(
         tracked word: FrontWordLoan<*mut u8>, tracked readable: CompactRead<T>, tracked claim: Claim<T>,
         slot: &PointerSlot<T>, reader: PhysicalReader, view: euhedral_weak_memory::thread_view::ThreadView,
+        read: FrontRead<*mut u8>, protocol: &CompactBoundedState<T>,
     ) -> (tracked held: Self)
         requires Self::records_claim(word, readable, claim, slot, reader),
             crate::queues::verus::sp_credit::sees_latest(word.cell().0, view, readable.stamp()),
-            view.contains(readable.required_view()),
+            view.contains(readable.required_view()), view.contains(read.after),
+            Self::repeat_facts(read, word.cell().0, protocol, reader),
         ensures held.matches(slot, reader), held.visible(view), held.item() == readable.item(),
+            held.repeats(protocol, reader), held.read() == read,
             held.registry() == claim.registry(),
             held.point() == word.cell().0, held.message() == claim.record().message,
             held.ticket() == claim.record().ticket, held.describes_claim_record(),
     {
-        Self { word, readable, claim }
+        Self { word, readable, claim, read }
     }
 
     pub(in crate::queues) closed spec fn registry(self) -> InstanceId { self.claim.registry() }
@@ -159,11 +166,82 @@ impl<T: CompactPointer> HeldCompactFront<T> {
     pub(in crate::queues) closed spec fn item(self) -> T { self.readable.item() }
 
     pub(in crate::queues) closed spec fn visible(self, view: euhedral_weak_memory::thread_view::ThreadView) -> bool {
-        crate::queues::verus::sp_credit::sees_latest(self.word.cell().0, view, self.readable.stamp())
-            && view.contains(self.readable.required_view())
+        &&& crate::queues::verus::sp_credit::sees_latest(self.word.cell().0, view, self.readable.stamp())
+        &&& view.contains(self.readable.required_view())
+        &&& view.contains(self.read.after)
     }
 
-    pub(super) closed spec fn point(self) -> AtomicPointsTo<*mut u8> { self.word.cell().0 }
+    /// A later view of the same thread still sees the held front.
+    pub(in crate::queues) proof fn visible_later(self, earlier: ThreadView, later: ThreadView)
+        requires self.visible(earlier), later.contains(earlier),
+        ensures self.visible(later),
+    {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        broadcast use euhedral_weak_memory::atomic_weak::AtomicPointsTo::get_timestamp_monotonic;
+    }
+
+    /// The Acquire that selected this front.
+    pub(in crate::queues) closed spec fn read(self) -> FrontRead<*mut u8> { self.read }
+
+    /// What a repeated selection of this front needs from the first one: the reader still
+    /// holds the claim the first Acquire made, and that Acquire read a published payload word
+    /// of the head slot.
+    pub(super) open spec fn repeat_facts(
+        read: FrontRead<*mut u8>, point: AtomicPointsTo<*mut u8>, protocol: &CompactBoundedState<T>,
+        reader: PhysicalReader,
+    ) -> bool {
+        let key = protocol.shared_key();
+        let index = key.index(reader@.published);
+        &&& index < key.window.cells.len()
+        &&& reader@.loaned()
+        &&& reader@.claim == Some(FrontClaim {
+            slot: key.window.cells[index as int], stamp: read.read.timestamp,
+            history: (key.claim_history)(read.point),
+        })
+        &&& read.at(key.window.cells[index as int], reader@.published, index, key.vacancy, read.before, read.after)
+        &&& read.publication.is_some()
+        &&& read.follows_vacancy_floor(reader@.seen)
+        &&& read.point == point
+        &&& (key.payload)(read.word)
+    }
+
+    pub(in crate::queues) closed spec fn repeats(self, protocol: &CompactBoundedState<T>, reader: PhysicalReader) -> bool {
+        Self::repeat_facts(self.read, self.word.cell().0, protocol, reader)
+    }
+
+    /// The held front is the retained front of a repeated selection of the same slot.
+    pub(super) proof fn repeat_ready(
+        tracked &self, protocol: &CompactBoundedState<T>, reader: PhysicalReader, view: ThreadView,
+    )
+        requires self.repeats(protocol, reader), self.visible(view),
+        ensures ({
+            let key = protocol.shared_key();
+            front_repeat_ready::<PointerSlot<T>>(
+                key, key.window.cells[key.index(reader@.published) as int], reader, view,
+                Some(&self.point()), Some(self.read()))
+        }),
+    {
+        compact_retains_front::<T>();
+    }
+
+    /// The reader the front matches may be replaced by one with the same identity and progress.
+    pub(in crate::queues) proof fn matches_same_progress(
+        self, slot: &PointerSlot<T>, before: PhysicalReader, after: PhysicalReader,
+    )
+        requires self.matches(slot, before), before.id() == after.id(), before@ == after@,
+        ensures self.matches(slot, after),
+    {
+        self.word.matches_same_progress(before, after);
+    }
+
+    pub(in crate::queues) proof fn borrow_front_point<'a>(tracked &'a self)
+        -> (tracked point: &'a AtomicPointsTo<*mut u8>)
+        ensures *point == self.point(),
+    {
+        self.word.borrow_point()
+    }
+
+    pub(in crate::queues) closed spec fn point(self) -> AtomicPointsTo<*mut u8> { self.word.cell().0 }
 
     pub(super) proof fn borrow<'a>(
         tracked &'a self, slot: &PointerSlot<T>, tracked reader: &PhysicalReader, view: ThreadView,
