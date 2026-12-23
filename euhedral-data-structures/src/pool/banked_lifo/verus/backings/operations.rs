@@ -61,7 +61,26 @@ impl BackingPred {
         &&& state.1.0.value().released.dom().remove(key).subset_of(state.1.0.value().spent.dom())
     }
 
-    pub open spec fn base_formed(state: BackingState, registry: InstanceId) -> bool {
+    /// Some actor is enrolled under the key.
+    pub open spec fn enrolled_under(enrolled: Map<nat, MemberKey>, key: MemberKey) -> bool {
+        exists|actor: nat| #[trigger] enrolled.dom().contains(actor) && enrolled[actor] == key
+    }
+
+    /// Every live or completed row that holds a record has an enrolled actor under its key,
+    /// except the key installed by the comparison in flight.
+    pub open spec fn covered(state: BackingState) -> bool {
+        let ledger = state.1.0.value();
+        let enrolled = state.1.1.0.1.value();
+        &&& forall|key: MemberKey| #[trigger] ledger.members.dom().contains(key)
+            && ledger.members[key].record.is_some() && ledger.entering != Some(key)
+            ==> Self::enrolled_under(enrolled, key)
+        &&& forall|key: MemberKey| #[trigger] ledger.released.dom().contains(key)
+            && ledger.released[key].record.is_some() && ledger.entering != Some(key)
+            ==> Self::enrolled_under(enrolled, key)
+    }
+
+    /// `base_formed` while the comparison in flight may have installed a member whose actors are not granted yet.
+    pub open spec fn mid_base(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.0.instance_id() == registry
         &&& Self::catalog_matches(state) && Self::accounts_rejected(state)
         &&& state.1.0.value().editing.is_none()
@@ -69,6 +88,18 @@ impl BackingPred {
             let support = state.1.0.value().members[member];
             support.direct.is_some() ==> support.direct.unwrap().instance_id() == registry
         }
+        &&& Self::covered(state)
+    }
+
+    pub open spec fn base_formed(state: BackingState, registry: InstanceId) -> bool {
+        &&& Self::mid_base(state, registry)
+        &&& state.1.0.value().entering.is_none()
+    }
+
+    /// `well_formed` between the install of a member and the grant of its actors.
+    pub open spec fn mid_formed(state: BackingState, registry: InstanceId) -> bool {
+        &&& Self::mid_base(state, registry)
+        &&& state.1.0.value().released.dom().subset_of(state.1.0.value().spent.dom())
     }
 
     pub(in crate::pool::banked_lifo) proof fn opened(key: BackingKey, tracked state: &BackingState)
@@ -157,9 +188,10 @@ impl BackingPred {
 
     pub(in crate::pool::banked_lifo) proof fn drop_root(tracked state: &mut BackingState, tracked hold: RootHold)
         -> (tracked unit: ReferenceUnits)
-        requires Self::well_formed(*old(state), hold.instance_id()),
+        requires Self::mid_formed(*old(state), hold.instance_id()),
         ensures
-            Self::well_formed(*final(state), hold.instance_id()), final(state).0 == old(state).0,
+            Self::mid_formed(*final(state), hold.instance_id()), final(state).0 == old(state).0,
+            final(state).1.0.value().entering == old(state).1.0.value().entering,
             hold.element().matches(unit), unit.ordinary(), unit.acquired_for(hold.element().record, hold.element().origin.view, 1),
             unit.birth == hold.element().birth, unit.publication.value() == hold.element().origin,
     {
@@ -191,7 +223,8 @@ impl BackingPred {
             issue.instance_id() == key.pending && issue.element() == key.member,
             key.epoch.birth.is_none(),
         ensures
-            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            Self::mid_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            final(state).1.0.value().entering == Some(key),
             member.0.instance_id() == final(state).0.id(), member.0.element() == key,
             member.1.instance_id() == final(state).0.id(), member.1.key() == key,
             member.1.value() == MemberMode::Direct(None),
@@ -231,7 +264,8 @@ impl BackingPred {
                 &&& root_key.origin == record.publication.value()
             },
         ensures
-            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            Self::mid_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            final(state).1.0.value().entering == Some(key),
             member.0.instance_id() == final(state).0.id(), member.0.element() == key,
             member.1.instance_id() == final(state).0.id(), member.1.key() == key, member.1.value() == MemberMode::Record(record),
     {
@@ -322,6 +356,7 @@ impl BackingPred {
             old(state).1.0.instance_id() == old(state).0.id(),
             Self::catalog_matches(*old(state)), Self::accounts_rejected(*old(state)),
             old(state).1.0.value().editing == Some(key),
+            old(state).1.0.value().entering.is_none(), Self::covered(*old(state)),
             old(state).1.0.value().members.dom().contains(key),
             old(state).1.0.value().released.dom().subset_of(old(state).1.0.value().spent.dom()),
             support.matches(key), support.record.is_some(),
@@ -391,7 +426,28 @@ impl BackingPred {
             final(state).1.1.0.1.value() == old(state).1.1.0.1.value().remove(actor.key()),
     {
         Self::project_rejected_census(*state);
+        state.0.current_handle(member.key(), member.value(), &state.1.0, member);
+        state.1.1.0.0.enrolled_at(actor.key(), member.key(), &actor, &state.1.1.0.1);
+        let ghost before = state.1.1.0.1.value();
         let tracked direct = state.1.1.0.0.uncount(actor.key(), member.key(), actor, &mut state.1.1.0.1);
+        assert(Self::covered(*state)) by {
+            let ledger = state.1.0.value();
+            let after = state.1.1.0.1.value();
+            assert forall|key: MemberKey| #[trigger] ledger.members.dom().contains(key)
+                && ledger.members[key].record.is_some() && ledger.entering != Some(key)
+                implies Self::enrolled_under(after, key) by {
+                assert(key != member.key());
+                let witness = choose|a: nat| #[trigger] before.dom().contains(a) && before[a] == key;
+                assert(after.dom().contains(witness) && after[witness] == key);
+            }
+            assert forall|key: MemberKey| #[trigger] ledger.released.dom().contains(key)
+                && ledger.released[key].record.is_some() && ledger.entering != Some(key)
+                implies Self::enrolled_under(after, key) by {
+                assert(key != member.key());
+                let witness = choose|a: nat| #[trigger] before.dom().contains(a) && before[a] == key;
+                assert(after.dom().contains(witness) && after[witness] == key);
+            }
+        }
         Self::seal_rejected_census(*state);
         direct
     }
@@ -473,6 +529,53 @@ impl BackingPred {
         state.0.settle(key, &mut state.1.0, right)
     }
 
+    /// A grant that only adds enrolled actors keeps every cover.
+    pub(in crate::pool::banked_lifo) proof fn grant_keeps_cover(before: BackingState, after: BackingState, registry: InstanceId)
+        requires
+            Self::mid_formed(before, registry),
+            after.0 == before.0, after.1.0 == before.1.0, after.1.1.1 == before.1.1.1,
+            after.1.1.0.0 == before.1.1.0.0,
+            after.1.1.0.1.instance_id() == before.1.1.0.1.instance_id(),
+            forall|actor: nat| #[trigger] before.1.1.0.1.value().dom().contains(actor) ==> {
+                &&& after.1.1.0.1.value().dom().contains(actor)
+                &&& after.1.1.0.1.value()[actor] == before.1.1.0.1.value()[actor]
+            },
+        ensures Self::mid_formed(after, registry),
+    {
+        let ledger = after.1.0.value();
+        let enrolled = after.1.1.0.1.value();
+        let prior = before.1.1.0.1.value();
+        assert(Self::accounts_rejected(after) == Self::accounts_rejected(before));
+        assert(Self::covered(after)) by {
+            assert forall|key: MemberKey| #[trigger] ledger.members.dom().contains(key)
+                && ledger.members[key].record.is_some() && ledger.entering != Some(key)
+                implies Self::enrolled_under(enrolled, key) by {
+                let witness = choose|a: nat| #[trigger] prior.dom().contains(a) && prior[a] == key;
+                assert(enrolled.dom().contains(witness) && enrolled[witness] == key);
+            }
+            assert forall|key: MemberKey| #[trigger] ledger.released.dom().contains(key)
+                && ledger.released[key].record.is_some() && ledger.entering != Some(key)
+                implies Self::enrolled_under(enrolled, key) by {
+                let witness = choose|a: nat| #[trigger] prior.dom().contains(a) && prior[a] == key;
+                assert(enrolled.dom().contains(witness) && enrolled[witness] == key);
+            }
+        }
+    }
+
+    /// Closes the entry of the member installed by the comparison once an actor is enrolled under its key.
+    pub(in crate::pool::banked_lifo) proof fn enroll_entered(tracked state: &mut BackingState, key: MemberKey)
+        requires
+            Self::mid_formed(*old(state), old(state).0.id()), old(state).1.0.value().entering == Some(key),
+            Self::enrolled_under(old(state).1.1.0.1.value(), key),
+        ensures
+            Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            final(state).1.0.value().entering.is_none(),
+    {
+        Self::project_rejected_census(*state);
+        state.0.enroll(key, &mut state.1.0);
+        Self::seal_rejected_census(*state);
+    }
+
     /// Sends an enrolled actor to its slot; only a settled member row lets it leave the census.
     pub(in crate::pool::banked_lifo) proof fn checkout_enrolled(
         tracked state: &mut BackingState, tracked actor: SlotActor, tracked settled: &SettledBacking, member: MemberKey, slot: u32,
@@ -490,7 +593,28 @@ impl BackingPred {
             final(state).1.1.0.1.value() == old(state).1.1.0.1.value().remove(actor.key()),
     {
         Self::project_rejected_census(*state);
+        state.0.settled_is_final(member, &state.1.0, settled);
+        state.1.1.0.0.enrolled_at(actor.key(), member, &actor, &state.1.1.0.1);
+        let ghost before = state.1.1.0.1.value();
         let tracked returning = state.1.1.0.0.checkout_enrolled(actor.key(), member, slot, actor, &mut state.1.1.0.1);
+        assert(Self::covered(*state)) by {
+            let ledger = state.1.0.value();
+            let after = state.1.1.0.1.value();
+            assert forall|key: MemberKey| #[trigger] ledger.members.dom().contains(key)
+                && ledger.members[key].record.is_some() && ledger.entering != Some(key)
+                implies Self::enrolled_under(after, key) by {
+                assert(key != member);
+                let witness = choose|a: nat| #[trigger] before.dom().contains(a) && before[a] == key;
+                assert(after.dom().contains(witness) && after[witness] == key);
+            }
+            assert forall|key: MemberKey| #[trigger] ledger.released.dom().contains(key)
+                && ledger.released[key].record.is_some() && ledger.entering != Some(key)
+                implies Self::enrolled_under(after, key) by {
+                assert(key != member);
+                let witness = choose|a: nat| #[trigger] before.dom().contains(a) && before[a] == key;
+                assert(after.dom().contains(witness) && after[witness] == key);
+            }
+        }
         Self::seal_rejected_census(*state);
         returning
     }

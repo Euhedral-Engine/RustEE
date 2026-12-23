@@ -57,7 +57,14 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     tracked actor_credit: OpenInvariantCredit,
 ) -> (tracked moved: (HeldActors, CohortActorEffect, Option<SlotActor>))
     requires
-        edit.actor.is_none(), BackingPred::inv(backing_key, *old(backing)),
+        edit.actor.is_none(),
+        BackingPred::mid_formed(*old(backing), backing_key.1),
+        old(backing).0.budget() == backing_key.0 && old(backing).0.catalog() == backing_key.2,
+        match action {
+            CohortAction::Admit => old(backing).1.0.value().entering == Some(effect.pop.unwrap().1.key()),
+            CohortAction::Drain => old(backing).1.0.value().entering == Some(effect.drain.unwrap().1.key()),
+            _ => old(backing).1.0.value().entering.is_none(),
+        },
         loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
         action.allows(cohort_encoding(key.2), previous, next),
         edit.with_actor(if action == CohortAction::Push { Some(loan.unwrap().1.actor()) } else { None })
@@ -140,10 +147,37 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     } else {
         actor
     };
+    let ghost before = *backing;
     BackingPred::project_rejected_census(*backing);
     let tracked (actors, moved) = move_cohort_actors(action, key.16, key.4, cohort_encoding(key.2), previous, next,
         slot, raw, head.namespace(), backing_ns, effect, actors, edit, ready_actor, actor_credit, &mut backing.1.1.0.1);
     BackingPred::seal_rejected_census(*backing);
+    moved.project_transition(action, key.16.0, key.2, effect, previous.0 as nat);
+    let prior = before.1.1.0.1.value();
+    let after = backing.1.1.0.1.value();
+    if moved.enrolled.is_some() {
+        assert(moved.enrolled == Some((prior, after)));
+    } else {
+        assert(after == prior);
+    }
+    BackingPred::grant_keeps_cover(before, *backing, backing_key.1);
+    if action == CohortAction::Admit {
+        let (actor, _) = moved.member.unwrap();
+        assert(after.dom().contains(actor.key()) && after[actor.key()] == effect.pop.unwrap().1.key());
+        assert(BackingPred::enrolled_under(after, effect.pop.unwrap().1.key()));
+    } else if action == CohortAction::Drain {
+        let ids = moved.drain.unwrap().dom();
+        assert(ids.len() == previous.0 as nat);
+        assert(!ids.is_empty());
+        let id = ids.choose();
+        assert(after.dom().contains(id) && after[id] == effect.drain.unwrap().1.key());
+        assert(BackingPred::enrolled_under(after, effect.drain.unwrap().1.key()));
+    }
+    if action == CohortAction::Admit {
+        BackingPred::enroll_entered(backing, effect.pop.unwrap().1.key());
+    } else if action == CohortAction::Drain {
+        BackingPred::enroll_entered(backing, effect.drain.unwrap().1.key());
+    }
     (actors, moved, installed)
 }
 

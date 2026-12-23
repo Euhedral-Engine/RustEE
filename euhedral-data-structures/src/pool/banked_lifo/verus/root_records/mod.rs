@@ -251,9 +251,10 @@ impl RootBudget {
     ) -> (tracked released: (ReferenceUnits, EscrowRight))
         requires
             self.describes(publication, birth, registry, available, view),
-            BackingPred::well_formed(*old(state), registry),
+            BackingPred::mid_formed(*old(state), registry),
         ensures
-            BackingPred::well_formed(*final(state), registry), final(state).0 == old(state).0,
+            BackingPred::mid_formed(*final(state), registry), final(state).0 == old(state).0,
+            final(state).1.0.value().entering == old(state).1.0.value().entering,
             released.0.acquired_for(publication.binding.key, view, (available as u64 + 1) as u64),
             released.0.birth == birth && released.0.publication.value() == publication,
             released.0.ordinary(), released.1 == self.escrow,

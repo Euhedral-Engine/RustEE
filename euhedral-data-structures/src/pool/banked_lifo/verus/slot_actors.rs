@@ -381,6 +381,20 @@ tokenized_state_machine! {
         }
 
         property! {
+            available_unenrolled(actor: nat, head: nat) {
+                have actors >= [actor => ActorPhase::Available(head)];
+                assert(!pre.enrolled.dom().contains(actor));
+            }
+        }
+
+        property! {
+            batch_unenrolled(head: nat, ids: Set<nat>) {
+                have actors >= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                assert(ids.disjoint(pre.enrolled.dom()));
+            }
+        }
+
+        property! {
             candidate_unparked(actor: nat, phase: ActorPhase) {
                 have actors >= [actor => phase];
                 require(phase.can_sponsor_record());

@@ -264,6 +264,7 @@ impl slot_actors::Instance {
             result.0.value() == ActorPhase::for_member(member),
             final(enrolled).instance_id() == self.id(),
             final(enrolled).value() == old(enrolled).value().insert(result.0.key(), member),
+            !old(enrolled).value().dom().contains(result.0.key()),
             result.1 == old(parked)[result.0.key()].1,
             result.1.instance_id() == self.id(),
             result.1.key() == result.0.key(), result.1.value().is_none(),
@@ -273,6 +274,7 @@ impl slot_actors::Instance {
         let tracked (actor, idle) = self.take_available(head, parked);
         assert(prior.dom().contains(actor.key()));
         assert(actor.key() < self.capacity());
+        self.available_unenrolled(actor.key(), head, &actor, enrolled);
         let tracked (Tracked(granted), Tracked(next)) = self.grant_pop(actor.key(), head, selector, members, member, actor, census, enrolled, ticket);
         self.project_roster(head, selector, *parked, &next, census);
         (granted, idle, next)
@@ -316,6 +318,7 @@ impl slot_actors::Instance {
             actors_held_in(*self, ActorPhase::for_member(member), drained.0),
             final(enrolled).instance_id() == self.id(),
             final(enrolled).value() == old(enrolled).value().union_prefer_right(Map::new(parked.dom(), |_id: nat| member)),
+            parked.dom().disjoint(old(enrolled).value().dom()),
             drained.0.dom() == parked.dom(),
             drained.1.instance_id() == self.id() && drained.1.key() == head,
             drained.1.value() == HeadRosterValue::bound(selector, Set::empty()),
@@ -331,6 +334,7 @@ impl slot_actors::Instance {
         } by { assert(parked.dom().contains(id)); }
         let tracked actors = ActorPermitMap::from_map(self.id(), actors);
         assert(actors.map() =~= Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+        self.batch_unenrolled(head, ids, &actors, enrolled);
         let tracked (Tracked(granted), Tracked(next)) = self.grant_drain_batch(head, selector, ids, member, actors, census, enrolled, ticket);
         let tracked drained = combine_roster(granted.into_map(), rights);
         (drained, next)

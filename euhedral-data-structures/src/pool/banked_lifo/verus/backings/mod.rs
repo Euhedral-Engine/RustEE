@@ -188,6 +188,8 @@ pub ghost struct BackingLedger {
     pub issues: Map<MemberKey, MemberIssue>,
     pub roots: Map<RootKey, ReferenceUnits>,
     pub editing: Option<MemberKey>,
+    /// The member installed by the comparison in flight whose actors are not granted yet.
+    pub entering: Option<MemberKey>,
     pub rejected: Map<RejectedKey, RejectedRecord>,
     pub rejected_origins: Map<RejectedKey, RejectedBirth>,
     pub rejected_edits: Map<(RejectedKey, nat), CoverageUpdate>,
@@ -419,7 +421,7 @@ tokenized_state_machine! {
             new(budget: InstanceId, catalog: InstanceId) {
                 init budget = budget;
                 init catalog = catalog;
-                init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, rejected: Map::empty(),
+                init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, entering: None, rejected: Map::empty(),
                     rejected_origins: Map::empty(), rejected_edits: Map::empty(), retiring_raw: Map::empty(),
                     retired_rejections: Map::empty(), first_positions: Map::empty(),
                     released: Map::empty(), spent: Map::empty() };
@@ -736,6 +738,7 @@ tokenized_state_machine! {
         transition! {
             issue(key: MemberKey, support: MemberSupport, issue: MemberIssue) {
                 require(pre.state.editing.is_none());
+                require pre.state.entering.is_none();
                 require !pre.state.members.dom().contains(key) && support.matches(key) && support.direct.is_none();
                 require !pre.state.spent.dom().contains(key) && !pre.state.released.dom().contains(key);
                 require support.record.is_some() || key.epoch.birth.is_none();
@@ -751,7 +754,14 @@ tokenized_state_machine! {
                 deposit stored_members += [key => support];
                 deposit stored_issues += [key => issue];
                 update state = BackingLedger { members: pre.state.members.insert(key, support),
-                    issues: pre.state.issues.insert(key, issue), ..pre.state };
+                    issues: pre.state.issues.insert(key, issue), entering: Some(key), ..pre.state };
+            }
+        }
+
+        transition! {
+            enroll(key: MemberKey) {
+                require pre.state.entering == Some(key);
+                update state = BackingLedger { entering: None, ..pre.state };
             }
         }
 
@@ -860,6 +870,7 @@ tokenized_state_machine! {
                 assert(pre.state.members[key].mode() == mode);
                 assert(pre.state.members[key].matches(key));
                 assert(pre.state.members[key].record == mode.record());
+                assert(!pre.state.released.dom().contains(key));
             }
         }
 
@@ -1025,6 +1036,9 @@ tokenized_state_machine! {
 
         #[inductive(settle)]
         fn settle_inductive(pre: Self, post: Self, key: MemberKey) {}
+
+        #[inductive(enroll)]
+        fn enroll_inductive(pre: Self, post: Self, key: MemberKey) {}
 
         #[inductive(remove_member)]
         fn remove_member_inductive(pre: Self, post: Self, key: MemberKey, mode: MemberMode) {}

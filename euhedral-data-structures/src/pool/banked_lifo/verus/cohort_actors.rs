@@ -105,12 +105,14 @@ impl CohortActorEffect {
             &&& idle.instance_id() == catalog && idle.key() == actor.key() && idle.value().is_none()
             &&& self.enrolled.is_some() && self.enrolled.unwrap().1
                 == self.enrolled.unwrap().0.insert(actor.key(), root.pop.unwrap().1.key())
+            &&& !self.enrolled.unwrap().0.dom().contains(actor.key())
         }
         &&& self.drain.is_some() ==> {
             let actors = self.drain.unwrap();
             &&& self.enrolled.is_some() && self.enrolled.unwrap().1 == self.enrolled.unwrap().0.union_prefer_right(
                 Map::new(actors.dom(), |_id: nat| root.drain.unwrap().1.key()))
             &&& actors.dom().len() == available
+            &&& actors.dom().disjoint(self.enrolled.unwrap().0.dom())
             &&& actors_accounted(catalog, capacity, ActorPhase::for_member(root.drain.unwrap().1.key()), actors)
         }
     }
@@ -160,6 +162,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
         moved.1.for_transition(action, registration.0, encoding.capacity(), root, previous.0 as nat),
         final(enrolled).instance_id() == old(enrolled).instance_id(),
         moved.1.enrolled.is_some() ==> moved.1.enrolled == Some((old(enrolled).value(), final(enrolled).value())),
+        moved.1.enrolled.is_none() ==> final(enrolled).value() == old(enrolled).value(),
     opens_invariants edit.namespaces()
 {
     if edit.authority.is_some() {
