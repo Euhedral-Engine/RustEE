@@ -18,6 +18,8 @@ use super::super::trusted::chain::owns_write;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::debt_calls::DebtCommitted;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::epoch_charges::epoch_charges;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_refs::{EpochLifetime, RetainOrigin};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::inventory::Revision;
@@ -79,7 +81,9 @@ impl BankedLifo {
             head.record_operations_ready(self, *ready),
             counter.is_some() == (id != FIRST_EPOCH),
             sponsor.instance_id() == self.slot_actor_id(),
-            sponsor.value() == if raw.is_some() { ActorPhase::Direct(member.1.key()) } else { ActorPhase::for_member(member.1.key()) },
+            if raw.is_some() { sponsor.value() == ActorPhase::Direct(member.1.key()) }
+                else if id == FIRST_EPOCH { sponsor.value().holds_member(member.1.key()) }
+                else { sponsor.value() == ActorPhase::for_member(member.1.key()) },
             actor.is_some() ==> actor.unwrap() == sponsor.key(),
             raw.is_some() == actor.is_some(), raw.is_some() ==> counter.is_some(),
             id == FIRST_EPOCH ==> epoch == FIRST_EPOCH,
@@ -309,6 +313,9 @@ impl BankedLifo {
         epoch: usize,
     ) -> Option<u32> {
         proof_decl! {
+            if raw.is_none() && id == FIRST_EPOCH {
+                sponsor.value().holds_member_roles(member.1.key());
+            }
             head.project_cohort(self, link_ns);
             head.project_record_operations(self, *ready);
             head.project_inline_backing(self, link_ns);
@@ -523,5 +530,213 @@ impl BankedLifo {
             proof_with! { |= Tracked(result) }
             None
         }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "proof client of the retry the unverified pop loop performs"
+    )]
+    #[verus_spec(slot =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+            Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
+            Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
+            Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
+            Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>, Ghost(link_ns): Ghost<int>
+        requires
+            head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
+            self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
+            available > 0 && self.encoding.valid(available, id),
+            expected == self.encoding.word(available, id), expected != UNINITIALIZED,
+            observed.instance_id() == head.fast.tagged.record_log_id(),
+            observed.value().describes(self.encoding, self.free_records.start_id(), (available, id)),
+            observed.value().tip_describes(self.encoding, (self.link_directory(), self.capacity()), (available, id)),
+            old(view)@.contains(observed.value().view),
+            tag(mark.element().1.word) == COHORT,
+            head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
+            head.record_operations_ready(self, *ready),
+            counter.is_some() == (id != FIRST_EPOCH),
+            sponsor.instance_id() == self.slot_actor_id(),
+            sponsor.value() == ActorPhase::for_member(member.1.key()),
+            id == FIRST_EPOCH, raw.is_none(), member.1.value() == MemberMode::Direct(None),
+            self.backing_catalog() == self.slot_actor_id(),
+            actor.is_some() ==> actor.unwrap() == sponsor.key(),
+            raw.is_some() == actor.is_some(), raw.is_some() ==> counter.is_some(),
+            id == FIRST_EPOCH ==> epoch == FIRST_EPOCH,
+            {
+                let selected = root_epoch(head.fast.tagged.inline_registration(), observed.value().publication);
+                &&& self.epoch_at(epoch, selected.identity)
+                &&& member.0.epoch() == selected.identity && member.0.instance() == selected.pending
+                &&& member.0.domain() == selected.domain
+                &&& member.1.instance_id() == self.backing_id()
+                &&& member.1.key() == (MemberKey {
+                    epoch: selected.identity, pending: selected.pending, member: MemberId::Pop(member.0.id()),
+                })
+                &&& if epoch == FIRST_EPOCH {
+                    head.initial_epoch.initial_seen(old(view)@)
+                } else {
+                    &&& epoch < self.epochs@.len()
+                    &&& counter.is_some()
+                    &&& counter.unwrap().namespace() != self.epochs@[epoch as int].ref_count().namespace()
+                }
+            },
+            {
+                let held = RecordSupport { raw, member: if raw.is_some() { None } else { Some(member.1) } };
+                &&& self.debt_settlement_input(id, held, 1, commit, old(view)@)
+                &&& raw.is_some() ==> {
+                    &&& member.1.value().record().is_none()
+                    &&& carries_raw(raw.unwrap().token.multiset(), actor)
+                }
+                &&& raw.is_none() && counter.is_some() ==> held.snapshot().unwrap().ordinary()
+                &&& counter.is_some() ==> {
+                    let publication = held.snapshot().unwrap();
+                    &&& self.record_at(id) && id < self.records@.len()
+                    &&& counter.unwrap() == self.records@[id as int].ref_count()
+                    &&& counter.unwrap().namespace() != head.fast.tagged.namespace()
+                    &&& Some(publication.publication.value()) == observed.value().publication
+                    &&& Some((publication.publication.instance_id(), publication.birth)) == observed.value().identity
+                    &&& publication.publication.value().binding.matches(&self.free_records, id)
+                    &&& EpochRegistration::described_by(publication.publication.value())
+                    &&& registered_epoch(publication.publication.value(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
+                }
+            },
+    )]
+    pub(in crate::pool::banked_lifo) fn retry_inline_removal(
+        &self,
+        head: &LifoHead,
+        expected: u64,
+        available: u32,
+        id: usize,
+        epoch: usize,
+    ) -> Option<u32> {
+        proof_decl! {
+            head.project_cohort(self, link_ns);
+            head.project_inline_backing(self, link_ns);
+            let ghost entered = view@;
+            let tracked (ticket, handle) = member;
+            let ghost selected = root_epoch(head.fast.tagged.inline_registration(), observed.value().publication);
+            self.project_epoch_identity(epoch, selected.identity);
+            self.confirm_direct_pop_charge(*ready, id, selected.identity, None);
+            let tracked inline = EpochLifetime::inline(&head.initial_epoch, view@);
+            let tracked retained;
+        }
+        proof_with! { Tracked(&mut *view), Tracked(Some(&inline)), Tracked(handle), Tracked(None), Tracked(None), Tracked(sponsor) => Tracked(retained) }
+        self.retain_epoch_from_record(id, epoch);
+        proof_decl! {
+            head.initial_epoch.forward_initial(entered, view@);
+            mark.element().1.preserve_links(entered, view@);
+            let tracked (_lifetime, _units, handle, direct) = retained;
+            ActorPhase::holds_own_member(handle.key());
+            let tracked removal;
+        }
+        proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(None),
+        Tracked(None), Tracked(commit), Ghost(None), Tracked(direct), Ghost(link_ns) => Tracked(removal) }
+        self.remove_pinned(head, expected, available, id, epoch)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "proof client of the retry the unverified pop loop performs"
+    )]
+    #[verus_spec(slot =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+            Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
+            Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
+            Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
+            Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>, Ghost(link_ns): Ghost<int>,
+            Tracked(charge): Tracked<epoch_charges::slots>
+        requires
+            head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
+            self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
+            available > 0 && self.encoding.valid(available, id),
+            expected == self.encoding.word(available, id), expected != UNINITIALIZED,
+            observed.instance_id() == head.fast.tagged.record_log_id(),
+            observed.value().describes(self.encoding, self.free_records.start_id(), (available, id)),
+            observed.value().tip_describes(self.encoding, (self.link_directory(), self.capacity()), (available, id)),
+            old(view)@.contains(observed.value().view),
+            tag(mark.element().1.word) == COHORT,
+            head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
+            head.record_operations_ready(self, *ready),
+            counter.is_some() == (id != FIRST_EPOCH),
+            sponsor.instance_id() == self.slot_actor_id(),
+            sponsor.value() == ActorPhase::for_member(member.1.key()),
+            raw.is_some(), id != FIRST_EPOCH, epoch != FIRST_EPOCH, record != FIRST_EPOCH,
+            self.backing_catalog() == self.slot_actor_id(), self.record_at(record),
+            member.1.value().record().is_some(),
+            member.1.value().record().unwrap().acquired(self.records@[record as int].ref_count(), old(view)@, 1),
+            member.1.value().record().unwrap().publication.value().epoch == member.1.key().epoch,
+            self.records@[record as int].ref_count().namespace() != self.epochs@[epoch as int].ref_count().namespace(),
+            charge.instance_id() == self.backing_budget(),
+            self.records@.len() <= charge.element() < self.epochs@.len(),
+            actor.is_some() ==> actor.unwrap() == sponsor.key(),
+            raw.is_some() == actor.is_some(), raw.is_some() ==> counter.is_some(),
+            id == FIRST_EPOCH ==> epoch == FIRST_EPOCH,
+            {
+                let selected = root_epoch(head.fast.tagged.inline_registration(), observed.value().publication);
+                &&& self.epoch_at(epoch, selected.identity)
+                &&& member.0.epoch() == selected.identity && member.0.instance() == selected.pending
+                &&& member.0.domain() == selected.domain
+                &&& member.1.instance_id() == self.backing_id()
+                &&& member.1.key() == (MemberKey {
+                    epoch: selected.identity, pending: selected.pending, member: MemberId::Pop(member.0.id()),
+                })
+                &&& if epoch == FIRST_EPOCH {
+                    head.initial_epoch.initial_seen(old(view)@)
+                } else {
+                    &&& epoch < self.epochs@.len()
+                    &&& counter.is_some()
+                    &&& counter.unwrap().namespace() != self.epochs@[epoch as int].ref_count().namespace()
+                }
+            },
+            {
+                let held = RecordSupport { raw, member: if raw.is_some() { None } else { Some(member.1) } };
+                &&& self.debt_settlement_input(id, held, 1, commit, old(view)@)
+                &&& raw.is_some() ==> {
+                    &&& carries_raw(raw.unwrap().token.multiset(), actor)
+                }
+                &&& raw.is_none() && counter.is_some() ==> held.snapshot().unwrap().ordinary()
+                &&& counter.is_some() ==> {
+                    let publication = held.snapshot().unwrap();
+                    &&& self.record_at(id) && id < self.records@.len()
+                    &&& counter.unwrap() == self.records@[id as int].ref_count()
+                    &&& counter.unwrap().namespace() != head.fast.tagged.namespace()
+                    &&& Some(publication.publication.value()) == observed.value().publication
+                    &&& Some((publication.publication.instance_id(), publication.birth)) == observed.value().identity
+                    &&& publication.publication.value().binding.matches(&self.free_records, id)
+                    &&& EpochRegistration::described_by(publication.publication.value())
+                    &&& registered_epoch(publication.publication.value(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
+                }
+            },
+    )]
+    pub(in crate::pool::banked_lifo) fn retry_counted_removal(
+        &self,
+        head: &LifoHead,
+        expected: u64,
+        available: u32,
+        id: usize,
+        epoch: usize,
+        record: usize,
+    ) -> Option<u32> {
+        proof_decl! {
+            head.project_cohort(self, link_ns);
+            head.project_inline_backing(self, link_ns);
+            let ghost entered = view@;
+            let tracked (ticket, handle) = member;
+            let ghost selected = root_epoch(head.fast.tagged.inline_registration(), observed.value().publication);
+            self.project_epoch_identity(epoch, selected.identity);
+            self.epoch_allocation_range(*ready);
+            let tracked epochs = ready.borrow_epochs();
+            self.confirm_direct_pop_charge(*ready, epoch, selected.identity, Some(charge));
+            let tracked retained;
+        }
+        proof_with! { Tracked(&mut *view), Tracked(None), Tracked(handle), Tracked(Some(charge)), Tracked(Some(epochs)), Tracked(sponsor) => Tracked(retained) }
+        self.retain_epoch_from_record(record, epoch);
+        proof_decl! {
+            let tracked (_lifetime, _units, handle, direct) = retained;
+            ActorPhase::holds_own_member(handle.key());
+            let tracked removal;
+        }
+        proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(raw),
+        Tracked(counter), Tracked(commit), Ghost(actor), Tracked(direct), Ghost(link_ns) => Tracked(removal) }
+        self.remove_pinned(head, expected, available, id, epoch)
     }
 }

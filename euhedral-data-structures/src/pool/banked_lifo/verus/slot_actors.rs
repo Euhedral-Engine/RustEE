@@ -64,6 +64,24 @@ impl ActorPhase {
         Self::Enrolled(member)
     }
 
+    #[verifier::opaque]
+    pub open spec fn holds_member(self, member: MemberKey) -> bool {
+        self == Self::Enrolled(member) || self == Self::Direct(member)
+    }
+
+    pub proof fn holds_own_member(member: MemberKey)
+        ensures Self::Enrolled(member).holds_member(member), Self::Direct(member).holds_member(member),
+    {
+        reveal(ActorPhase::holds_member);
+    }
+
+    pub proof fn holds_member_roles(self, member: MemberKey)
+        requires self.holds_member(member),
+        ensures self.can_pay_debt(), matches!(member.member, MemberId::Pop(_)) ==> self.can_sponsor_record(),
+    {
+        reveal(ActorPhase::holds_member);
+    }
+
     pub open spec fn can_pin(self) -> bool {
         matches!(self, Self::Reserved(_) | Self::Direct(_))
     }
