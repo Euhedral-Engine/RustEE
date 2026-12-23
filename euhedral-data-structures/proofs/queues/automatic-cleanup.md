@@ -89,8 +89,10 @@ for each remaining lease and returns a drop receipt for a refused box.
 
 ## Connection to automatic destruction
 
-`RoleFlags::withdraw_free_roles` takes the flag invariants apart and exposes
-the roles, their enrollment identities and the views at handback.
+`RoleFlags::withdraw_free_roles` takes the flag invariants apart and returns
+the roles with their enrollment identities. Each role keeps its handback
+view private. The checked client assumes `visible_in` for both roles.
+Withdrawal alone does not establish that the destructor sees those views.
 `teardown_bounded` uses those roles to install the terminal permissions in
 the original first chunk. The checked client scans the chunk explicitly
 and returns the empty allocation. The native `Drop for Core` path still
