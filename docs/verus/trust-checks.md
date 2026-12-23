@@ -58,6 +58,14 @@ a later bitmap revision. A caller can lose repeatedly while other
 threads change the bitmap. System-wide progress still needs a separate
 argument.
 
+The [cohort push retry](../../euhedral-data-structures/src/pool/banked_lifo/cohort_push/retry.rs)
+uses the decreases exception only on `BankedLifo::push_cohort`. The source
+check requires the verified receiver, exact method signature, one loop,
+and one call to the checked push attempt. A method pin fixes the history
+append and return. Verus checks that every failed attempt supplies the
+next attempt's slot custody and that the final attempt installs the
+reserved slot. This leaves system-wide progress as a separate obligation.
+
 `NextLink::allocate` has one bounded initialization loop in
 `pool/banked_lifo/link.rs`. The source check permits the proof-only loop
 attribute there. The invariant and decreasing number of uninitialized
