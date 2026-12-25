@@ -68,6 +68,8 @@ pub(in crate::queues) ghost struct Window<T, S: SlotStorage<T>> {
     pub instance: TicketInstance,
     pub base: ThreadView,
     pub pointer: *mut Chunk<T, S>,
+    /// A cursor observer records the exact CAS without serializing later slot publications.
+    pub cursor_only: bool,
 }
 
 impl<T, S: SlotStorage<T>> Window<T, S> {
@@ -154,7 +156,8 @@ impl<T, S: SlotStorage<T>> Window<T, S> {
                 &&& words == (self.epoch, self.chunk)
                 &&& observations::recorded(receipts, self.reads, cursor.0, cursor.1.0@)
                 &&& auth.is_some() == observer.is_some()
-                &&& auth matches Some(a) ==> a.id() == observer.unwrap() && a@ == (live, cursor)
+                &&& auth matches Some(a) ==> a.id() == observer.unwrap()
+                    && a@.1 == cursor && (!self.cursor_only ==> a@.0 == live)
             })
     }
 
@@ -223,8 +226,10 @@ impl<T, S: SlotStorage<T>> Window<T, S> {
             let old_state = prior.unwrap()@;
             let state = after.unwrap()@;
             let ledger = state.1.1.1@;
-            &&& state.0.consumed == old_state.0.consumed
-            &&& state.0.points == old_state.0.points && state.0.empties == old_state.0.empties
+            &&& !self.cursor_only ==> {
+                &&& state.0.consumed == old_state.0.consumed
+                &&& state.0.points == old_state.0.points && state.0.empties == old_state.0.empties
+            }
             &&& ledger.slots() == old_state.1.1.1@.slots() && ledger.base() == old_state.1.1.1@.base()
             &&& ledger.has_tail(event.load_timestamp + 1)
             &&& ledger.generation_at(event.load_timestamp + 1) == self.generation
@@ -280,7 +285,8 @@ impl<T, S: SlotStorage<T>> Window<T, S> {
             out.0.valid(), out.0.key == guarded_key(self.key, self.owner@, self.id), out.0.instance == self.instance,
             self.holds(out.0, (out.1, (Ghost(out.2), Ghost(out.3)))),
             out.4 == (self.epoch, self.chunk),
-            witness matches Some(w) ==> w@ == (out.0, (out.1, (Ghost(out.2), Ghost(out.3)))),
+            witness matches Some(w) ==> w@.1 == (out.1, (Ghost(out.2), Ghost(out.3)))
+                && (!self.cursor_only ==> w@.0 == out.0),
         opens_invariants [shared.namespace()]
     {
         let tracked (life, (((tail, (progress, record)), auth), (words, _))) =

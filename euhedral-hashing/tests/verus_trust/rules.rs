@@ -1446,6 +1446,44 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "queue reservation",
         ));
     }
+    if file == "queues/core/storage/mp_batch.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "publish_next",
+                    "let distance = (index as i64) << SHIFT;
+                    let position = tail.wrapping_add(distance);
+                    unsafe {
+                        self.mp_publish(chunk, position, item);
+                    }
+                    verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, events }, seen)) }",
+                ),
+                (
+                    "mp_publish_batch",
+                    "let publish = verus_exec_expr! {
+                        |index: usize, item: T, state: Tracked<BatchProgress<'a, T, S>>|
+                            -> (next: Tracked<BatchProgress<'a, T, S>>)
+                            requires
+                                index < count, plan.valid(self, chunk, tail, index as int, state@),
+                                item == plan.input[plan.cursor + index],
+                            ensures plan.valid(self, chunk, tail, index as int + 1, next@),
+                        {
+                            unsafe {
+                                self.publish_next(chunk, tail, index, item, state)
+                            }
+                        }
+                    };
+                    let start = verus_exec_expr! { Tracked(initial) };
+                    let _done = unsafe {
+                        drain.take_batch(count, start, publish)
+                    };
+                    ()",
+                ),
+            ],
+            "queue reservation",
+        ));
+    }
     // The verified active window excludes a frozen tail and a renewed epoch. Keep the
     // executable branches pinned for callers outside that window too.
     if file == "queues/core/storage/mp_sample.rs" {

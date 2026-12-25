@@ -14,12 +14,12 @@ pub(super) fn prefix_fill_source_problems(
             (
                 tokens,
                 "sp_fill",
-                "64b6178ea3c53a9781b2a41f6d6a3a6156b62bb9d3217375d99372950f28f5a4",
+                "200eab05bccf7c4be78a6c6f7bf42c97d9cbb43a948b3cd10e07f3ec6e39efd7",
             ),
             (
                 tokens,
                 "mp_fill",
-                "311192aa19c4f99ea50577b959931f8d87d068567f6b25ec24227492c8190ba1",
+                "6653f643e94d553498651a9ca8aa0ef72e7a786cb4a9e5a38382619e40471917",
             ),
             (
                 tokens,
@@ -30,7 +30,7 @@ pub(super) fn prefix_fill_source_problems(
         "euhedral-data-structures/src/queues/vec_prefix.rs" => &[(
             tokens,
             "take_batch",
-            "34b95004f0b71287a419b6f19fd4d90912647b02f61f79cd233e94ea4a42a31a",
+            "f13af1ffb890a6bf7b832608cc8fd6e178af2abbcd11ae79f63047b6bf14b914",
         )],
         "euhedral-data-structures/src/queues/queue/spsc.rs" => &[(
             unique_item_body(
@@ -71,8 +71,8 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
     for (name, original, replacement, method) in [
         (
             "core.rs",
-            "self.mp_publish(chunk, position, item);",
-            "self.mp_publish(chunk, tail, item);",
+            "self.mp_publish_batch(chunk, tail, &mut drain, count);",
+            "self.mp_publish_batch(chunk, 0, &mut drain, count);",
             "mp_fill",
         ),
         (
@@ -113,14 +113,14 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
         ),
         (
             "vec_prefix.rs",
-            "publish(index, item);",
-            "publish(0usize, item);",
+            "state = publish(index, item, state);",
+            "state = publish(0usize, item, state);",
             "take_batch",
         ),
         (
             "vec_prefix.rs",
-            "publish(index, item);",
-            "if index != 1 { publish(index, item); }",
+            "state = publish(index, item, state);",
+            "if index != 1 { state = publish(index, item, state); }",
             "take_batch",
         ),
         (
@@ -212,6 +212,30 @@ fn an_ordinary_reservation_uses_its_own_three_reads_and_the_shared_claim() {
             "mp_read_epoch",
             "Tracked(&words.0)",
             "Tracked(&cursor.0)",
+        ),
+        (
+            "core/storage/mp_batch",
+            "publish_next",
+            "tail.wrapping_add(distance)",
+            "tail",
+        ),
+        (
+            "core/storage/mp_batch",
+            "publish_next",
+            "let distance = (index as i64) << SHIFT;",
+            "let distance = index as i64;",
+        ),
+        (
+            "core/storage/mp_batch",
+            "mp_publish_batch",
+            "self.publish_next(chunk, tail, index, item, state)",
+            "state",
+        ),
+        (
+            "core/storage/mp_batch",
+            "mp_publish_batch",
+            "drain.take_batch(count, start, publish)",
+            "start",
         ),
         (
             "core/storage/mp_publish",

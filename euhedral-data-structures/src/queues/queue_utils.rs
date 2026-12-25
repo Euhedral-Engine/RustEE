@@ -376,6 +376,7 @@ pub(super) fn mp_min_count(wanted: i64, room: i64) -> i64 {
         wanted % 2 == 0,
         0 <= wanted <= 2 * remaining as int,
         remaining > 0 ==> wanted >= INCREMENT,
+        2 * remaining as int <= i64::MAX ==> wanted == 2 * remaining as int,
     opens_invariants none
     no_unwind
 )]

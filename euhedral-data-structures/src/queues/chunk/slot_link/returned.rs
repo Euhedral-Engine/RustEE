@@ -3,7 +3,9 @@
 
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod proof;
-pub(in crate::queues) use crate::queues::chunk::boxed_storage::{ClaimWindow, Pending, Published};
+pub(in crate::queues) use crate::queues::chunk::boxed_storage::{
+    BatchProgress, ClaimWindow, Pending, Published,
+};
 use crate::queues::chunk::{Chunk, CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::open_atomic_invariant;

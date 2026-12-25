@@ -33,6 +33,13 @@ impl<'a, T> VecPrefixDrain<'a, T> {
         && self.pending() == self.incoming().skip(self.cursor() as int)
     }
 
+    pub(super) proof fn locate_prefix(&self)
+        requires self.valid(),
+        ensures
+            self.cursor() + self.pending().len() == self.incoming().len(),
+            self.pending() == self.incoming().skip(self.cursor() as int),
+    {}
+
     #[inline]
     pub(super) fn remaining(&self) -> (count: usize)
         requires self.valid(),
@@ -75,15 +82,30 @@ impl<'a, T> VecPrefixDrain<'a, T> {
         item
     }
 
+}
+
+#[allow(dead_code, reason = "the progress predicate is erased from the native batch")]
+pub(super) type Progress<P> = spec_fn(int, P) -> bool;
+
+} // verus!
+
+#[verus_verify]
+impl<T> VecPrefixDrain<'_, T> {
     /// # Safety
     ///
     /// The reservation covers `count` items in the remaining suffix.
     #[inline(always)]
-    pub(super) unsafe fn take_batch<F: FnMut(usize, T)>(&mut self, count: usize, mut publish: F)
+    #[verus_spec(out =>
+        with Ghost(progress): Ghost<Progress<P>>
         requires
             old(self).valid(),
             count <= old(self).pending().len(),
-            forall|index: usize, item: T| #[trigger] call_requires(publish, (index, item)),
+            progress(0, initial),
+            forall |i: usize, item: T, prior: P| i < count && item == old(self).pending()[i as int]
+                && progress(i as int, prior) ==> #[trigger] call_requires(publish, (i, item, prior)),
+            forall |i: usize, item: T, prior: P, next: P| i < count && item == old(self).pending()[i as int]
+                && progress(i as int, prior) && #[trigger] call_ensures(publish, (i, item, prior), next)
+                ==> progress(i as int + 1, next),
         ensures
             final(self).valid(),
             final(self).incoming() == old(self).incoming(),
@@ -91,34 +113,49 @@ impl<'a, T> VecPrefixDrain<'a, T> {
             final(self).cursor() == old(self).cursor() + count,
             final(self).capacity() == old(self).capacity(),
             final(self).restored() == old(self).restored(),
-    {
-        let ghost incoming = self.incoming();
-        let ghost pending = self.pending();
-        let ghost start = self.cursor();
-        let ghost capacity = self.capacity();
-        let ghost restored = self.restored();
+            progress(count as int, out),
+    )]
+    pub(super) unsafe fn take_batch<P, F: FnMut(usize, T, P) -> P>(
+        &mut self,
+        count: usize,
+        initial: P,
+        mut publish: F,
+    ) -> P {
+        let mut state = initial;
         let mut index = 0;
-        while index < count
-            invariant
-                self.valid(),
-                self.incoming() == incoming,
-                self.capacity() == capacity,
-                self.restored() == restored,
-                index <= count <= pending.len(),
-                self.cursor() == start + index,
-                self.pending() == pending.skip(index as int),
-                forall|position: usize, item: T| #[trigger] call_requires(publish, (position, item)),
-            decreases count - index,
-        {
-            // SAFETY: The remaining reservation fits inside the remaining initialized suffix.
-            let item = unsafe { self.take_next() };
-            assert(item == pending[index as int]);
-            publish(index, item);
-            assert(pending.skip(index as int).skip(1) =~= pending.skip(index as int + 1));
-            index += 1;
+        proof_decl! {
+            let ghost incoming = self.incoming();
+            let ghost pending = self.pending();
+            let ghost start = self.cursor();
+            let ghost capacity = self.capacity();
+            let ghost restored = self.restored();
         }
+        verus_exec_expr! {
+            while index < count
+                invariant
+                    self.valid(),
+                    self.incoming() == incoming,
+                    self.capacity() == capacity,
+                    self.restored() == restored,
+                    index <= count <= pending.len(),
+                    self.cursor() == start + index,
+                    self.pending() == pending.skip(index as int),
+                    forall |i: usize, item: T, prior: P| i < count && item == pending[i as int]
+                        && progress(i as int, prior) ==> #[trigger] call_requires(publish, (i, item, prior)),
+                    forall |i: usize, item: T, prior: P, next: P| i < count && item == pending[i as int]
+                        && progress(i as int, prior) && #[trigger] call_ensures(publish, (i, item, prior), next)
+                        ==> progress(i as int + 1, next),
+                    progress(index as int, state),
+                decreases count - index,
+            {
+                // SAFETY: The reservation fits inside the remaining initialized suffix.
+                let item = unsafe { self.take_next() };
+                assert(item == pending[index as int]);
+                state = publish(index, item, state);
+                assert(pending.skip(index as int).skip(1) =~= pending.skip(index as int + 1));
+                index += 1;
+            }
+        }
+        state
     }
-
 }
-
-} // verus!
