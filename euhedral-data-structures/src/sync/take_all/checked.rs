@@ -39,21 +39,25 @@ type SealedObservation<N> = (
 );
 type ReopenOutcome = (Ghost<(nat, ThreadView, nat, EpochPublication)>, Tracked<HeadRead>, Tracked<ViewSeen>);
 
+#[repr(transparent)]
+#[verifier::reject_recursive_types(N)]
+struct TakenCustody<N>(Tracked<Option<TakenLinks<N>>>);
+
 #[verifier::reject_recursive_types(N)]
 #[must_use = "the nodes taken are lost if the list is not iterated"]
 pub struct Taken<N: Linked> {
     next: *mut N,
     #[allow(dead_code, reason = "only the proof reads the chain leases")]
-    links: Tracked<Option<TakenLinks<N>>>,
+    links: TakenCustody<N>,
 }
 
 impl<N: Linked> Taken<N> {
     pub closed spec fn valid(&self) -> bool {
-        let (order, pointers) = self.links@.unwrap().0@;
-        &&& self.links@.is_some()
+        let (order, pointers) = self.links.0@.unwrap().0@;
+        &&& self.links.0@.is_some()
         &&& order.no_duplicates()
         &&& order.to_set().subset_of(pointers.dom())
-        &&& chain_matches(self.links@.unwrap().1, order, pointers, ptr::null_mut(), self.links@.unwrap().2@)
+        &&& chain_matches(self.links.0@.unwrap().1, order, pointers, ptr::null_mut(), self.links.0@.unwrap().2@)
         &&& if order.len() == 0 {
             self.next == ptr::null_mut()
         } else {
@@ -64,11 +68,11 @@ impl<N: Linked> Taken<N> {
     }
 
     pub closed spec fn order(&self) -> Seq<usize> {
-        self.links@.unwrap().0@.0
+        self.links.0@.unwrap().0@.0
     }
 
     pub closed spec fn pointers(&self) -> Map<usize, *mut N> {
-        self.links@.unwrap().0@.1
+        self.links.0@.unwrap().0@.1
     }
 
     pub closed spec fn cursor(&self) -> *mut N {
@@ -76,7 +80,7 @@ impl<N: Linked> Taken<N> {
     }
 
     pub(super) closed spec fn link_binding(&self, address: usize) -> LinkBinding<N> {
-        self.links@.unwrap().1[address].0@
+        self.links.0@.unwrap().1[address].0@
     }
 
     #[inline]
@@ -84,7 +88,7 @@ impl<N: Linked> Taken<N> {
         ensures list.valid(), list.order().len() == 0,
     {
         let tracked links = (Ghost((Seq::empty(), Map::empty())), Map::tracked_empty(), view);
-        Self { next: ptr::null_mut(), links: Tracked(Some(links)) }
+        Self { next: ptr::null_mut(), links: TakenCustody(Tracked(Some(links))) }
     }
 
     #[inline]
@@ -115,19 +119,19 @@ impl<N: Linked> Taken<N> {
         let Some(node) = NonNull::new(self.next) else {
             return (None, Tracked(None));
         };
-        let ghost (order, pointers) = self.links@.unwrap().0@;
+        let ghost (order, pointers) = self.links.0@.unwrap().0@;
         let ghost address = order.last();
         proof {
             assert(order.len() > 0);
-            let (facts, chain, ready) = self.links@.unwrap();
+            let (facts, chain, ready) = self.links.0@.unwrap();
             assert(entry_matches(chain, facts@.0, order.len() - 1, pointers, ptr::null_mut(), ready@));
             assert(chain.dom().contains(address));
         }
         // SAFETY: The winning seal gave this caller the list and the node stays valid until yielded.
         let link = unsafe {
-            raw::borrow_link(node, Tracked(self.links.borrow().tracked_borrow().1.tracked_borrow(address)))
+            raw::borrow_link(node, Tracked(self.links.0.borrow().tracked_borrow().1.tracked_borrow(address)))
         };
-        let tracked (facts, mut leases, view) = self.links.borrow_mut().tracked_take();
+        let tracked (facts, mut leases, view) = self.links.0.borrow_mut().tracked_take();
         let tracked permission = leases.tracked_remove(address);
         // SAFETY: The head's seal acquired the link publication and this call holds the lease.
         let (next, Tracked(handed_back), Tracked(after)) = unsafe { link.read_link(Tracked(permission), Tracked(view)) };
@@ -135,7 +139,7 @@ impl<N: Linked> Taken<N> {
             ThreadView::contains_refl(after@);
             assert(handed_back.0@ == old(self).link_binding(address));
             assert(handed_back.0@.node == node.as_ptr());
-            remove_last_link(old(self).links@.unwrap().1, order, pointers, ptr::null_mut(), view@);
+            remove_last_link(old(self).links.0@.unwrap().1, order, pointers, ptr::null_mut(), view@);
             super::links::chain_visible_at(leases, order.drop_last(), pointers, ptr::null_mut(), view@, after@);
             let kept = order.drop_last();
             assert(kept.to_set().subset_of(order.to_set()));
@@ -147,7 +151,7 @@ impl<N: Linked> Taken<N> {
             }
         }
         self.next = next;
-        self.links = Tracked(Some((Ghost((order.drop_last(), pointers)), leases, after)));
+        self.links = TakenCustody(Tracked(Some((Ghost((order.drop_last(), pointers)), leases, after))));
         (Some(node), Tracked(Some((handed_back, after))))
     }
 }
@@ -417,7 +421,7 @@ pub(super) fn seal<N: Linked>(head: &Head<N>, reason: Sealed, attempt: Tracked<S
             Ok(previous) => {
                 let tracked (receipt, winner, links) = closed.tracked_unwrap();
                 access.close();
-                let taken = Taken { next: previous, links: Tracked(Some(links)) };
+                let taken = Taken { next: previous, links: TakenCustody(Tracked(Some(links))) };
                 return (taken, Tracked(receipt), Tracked(Some(winner)), Ghost(publication), Tracked(view));
             }
             Err(now) => {
@@ -510,3 +514,8 @@ unsafe fn check_handoff<N: Linked>(
 }
 
 } // verus!
+
+// The chain leases are erased proof state; `Taken<N>` inherits its auto traits solely from `next: *mut N`.
+impl<N> Unpin for TakenCustody<N> {}
+impl<N> core::panic::UnwindSafe for TakenCustody<N> {}
+impl<N> core::panic::RefUnwindSafe for TakenCustody<N> {}

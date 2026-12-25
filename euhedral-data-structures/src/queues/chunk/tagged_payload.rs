@@ -21,16 +21,9 @@ pub struct TaggedSlot<T> {
     pub(super) value: TaggedPayload<T>,
 }
 
-} // verus!
-
-// SAFETY: Moving the slot moves its sole storage for T. The raw-pointer marker is zero-sized.
-unsafe impl<T: Send> Send for TaggedSlot<T> {}
-
-verus! {
-
 pub(super) struct TaggedPayload<T> {
     cell: PCell<T>,
-    auto_traits: PhantomData<*mut T>,
+    auto_traits: PhantomData<*const ()>,
 }
 
 impl<T> TaggedPayload<T> {
@@ -38,6 +31,11 @@ impl<T> TaggedPayload<T> {
 }
 
 } // verus!
+
+// SAFETY: Moving the payload moves its sole `PCell<T>` storage for `T`, and `auto_traits` is
+// zero-sized. The raw-unit marker cancels `PCell<T>`'s unconditional `Sync` while leaving
+// `Unpin`, `UnwindSafe`, `!RefUnwindSafe`, and invariance in `T` to `PCell<T>`.
+unsafe impl<T: Send> Send for TaggedPayload<T> {}
 
 #[verus_verify]
 impl<T> TaggedPayload<T> {

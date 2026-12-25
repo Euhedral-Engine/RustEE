@@ -1,7 +1,16 @@
 // verus: trusted
 use super::ListStamp;
+#[cfg(not(verus_keep_ghost))]
+use core::marker::PhantomData;
 use std::sync::Arc;
 use vstd::prelude::*;
+
+// Native iterator auto-traits depend only on the borrowed store and selector.
+// The link projection exists only in Verus proofs.
+#[cfg(verus_keep_ghost)]
+pub(super) type StoredProjection<T> = super::LinkProjection<T>;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type StoredProjection<T> = PhantomData<fn() -> T>;
 
 verus! {
 

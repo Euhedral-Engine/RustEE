@@ -1809,12 +1809,15 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         if !one_pool_item(
             tokens,
             "pub(super) struct TaggedPayload<T> {",
-            "cell: PCell<T>, auto_traits: PhantomData<*mut T>, }",
-        ) || !one_pool_item(tokens, "unsafe impl<T: Send> Send for TaggedSlot<T> {", "}")
-        {
+            "cell: PCell<T>, auto_traits: PhantomData<*const ()>, }",
+        ) || !one_pool_item(
+            tokens,
+            "unsafe impl<T: Send> Send for TaggedPayload<T> {",
+            "}",
+        ) {
             problems.push((
                 1,
-                "tagged payload storage: keep the invariant zero-sized marker and conditional Send"
+                "tagged payload storage: keep the non-Sync zero-sized marker and conditional Send"
                     .to_owned(),
             ));
         }

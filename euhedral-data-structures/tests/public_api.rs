@@ -15,18 +15,24 @@ use euhedral_data_structures::atomics::padded_long_adder::PaddedLongAdder;
 use euhedral_data_structures::atomics::padding::CachePadded;
 use euhedral_data_structures::collections::index_pool::IndexPool;
 use euhedral_data_structures::collections::indexed_heap::IndexedHeap;
-use euhedral_data_structures::collections::intrusive_list::{ListHead, ListLink};
+use euhedral_data_structures::collections::intrusive_list::{
+    ListHead, ListIter, ListLink, SlotStore,
+};
 use euhedral_data_structures::collections::slab::Slab;
 use euhedral_data_structures::collections::u32_slot_map::U32SlotMap;
 use euhedral_data_structures::pool::free_index_stack::FreeIndexStack;
 use euhedral_data_structures::pool::size_class_pool::SizeClassPool;
+use euhedral_data_structures::queues::PartitionedMpmcQueue;
 use euhedral_data_structures::queues::plain_queue::PlainQueue;
 use euhedral_data_structures::sync::claim_cell::ClaimCell;
 use euhedral_data_structures::sync::completion_hook::CompletionHook;
 use euhedral_data_structures::sync::mailbox::Mailbox;
 use euhedral_data_structures::sync::owned::Owned;
 use euhedral_data_structures::sync::waiters::Waiters;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::cell::Cell;
+use std::marker::PhantomPinned;
+use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -446,4 +452,359 @@ fn a_generic_caller_uses_one_slot_type_for_two_queue_parameters() {
 
     let left = downstream::<u64, TaggedSlot<u64>>();
     assert_eq!(round_trip::<u64, u64, TaggedSlot<u64>>(left, 13), (7, 13));
+}
+
+#[test]
+fn partitioned_consumer_peek_accepts_single_return_type_and_non_copy_closures() {
+    let queue = PartitionedMpmcQueue::<u32>::with_partitions(3, 4);
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+
+    let empty_prefix = String::from("unused");
+    assert_eq!(
+        consumer.peek_with::<usize>(move |item| empty_prefix.len() + *item as usize),
+        None
+    );
+    let empty_part = String::from("unused");
+    assert_eq!(
+        consumer.peek_partition_with::<usize>(1, move |item| empty_part.len() + *item as usize),
+        None
+    );
+    assert_eq!(consumer.peek_partition_with::<u32>(9, |item| *item), None);
+
+    producer.offer_to(2, 40).unwrap();
+    assert_eq!(consumer.peek_with::<u32>(|item| *item), Some(40));
+    assert_eq!(
+        consumer.peek_partition_with::<u32>(2, |item| *item),
+        Some(40)
+    );
+
+    // Non-Copy owned capture survives empty earlier partitions and runs once on partition 2.
+    let owned_scan = vec![1u32, 2, 3];
+    let scanned = consumer.peek_with::<usize>(move |item| {
+        let mut owned = owned_scan;
+        owned.push(*item);
+        owned.len() + *item as usize
+    });
+    assert_eq!(scanned, Some(44));
+
+    let owned_target = String::from("tag");
+    let targeted = consumer.peek_partition_with::<usize>(2, move |item| {
+        let bytes = owned_target.into_bytes();
+        bytes.len() + *item as usize
+    });
+    assert_eq!(targeted, Some(43));
+
+    // Peeking leaves the element queued.
+    assert_eq!(consumer.poll_partition(2), Some(40));
+}
+
+#[test]
+fn list_iter_and_plain_queue_auto_traits_match_runtime_fields() {
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    fn assert_unpin<T: Unpin>() {}
+    fn assert_unwind_safe<T: UnwindSafe>() {}
+    fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
+
+    fn check_plain_queue_generic<U: UnwindSafe>() {
+        assert_unwind_safe::<PlainQueue<U>>();
+    }
+
+    fn check_plain_queue_ref<U: RefUnwindSafe>() {
+        assert_ref_unwind_safe::<PlainQueue<U>>();
+    }
+
+    fn check_list_iter_generic<
+        S: SlotStore + RefUnwindSafe + 'static,
+        F: Fn(&S::Item) -> &ListLink + RefUnwindSafe + UnwindSafe + Unpin,
+    >() {
+        assert_unpin::<ListIter<'static, S, F>>();
+        assert_unwind_safe::<ListIter<'static, S, F>>();
+        assert_ref_unwind_safe::<ListIter<'static, S, F>>();
+    }
+
+    fn check_list_iter_send_sync<
+        S: SlotStore + Sync + 'static,
+        F: Fn(&S::Item) -> &ListLink + Send + Sync,
+    >() {
+        assert_send::<ListIter<'static, S, F>>();
+        assert_sync::<ListIter<'static, S, F>>();
+    }
+
+    // Store whose Item lacks Unpin, UnwindSafe, RefUnwindSafe, Send, and Sync while the
+    // store itself is Sync and RefUnwindSafe (items are never shared by reference).
+    struct NonAutoItem {
+        link: ListLink,
+        _pin: PhantomPinned,
+        _cell: Cell<u32>,
+        _rc: Rc<u32>,
+    }
+    struct OpaqueStore;
+    impl SlotStore for OpaqueStore {
+        type Item = NonAutoItem;
+        fn get_slot(&self, _index: usize) -> Option<&Self::Item> {
+            None
+        }
+        fn get_slot_mut(&mut self, _index: usize) -> Option<&mut Self::Item> {
+            None
+        }
+    }
+    fn read_link(item: &NonAutoItem) -> &ListLink {
+        &item.link
+    }
+
+    check_plain_queue_generic::<Cell<u32>>();
+    check_plain_queue_ref::<u32>();
+    assert_unpin::<PlainQueue<PhantomPinned>>();
+    check_list_iter_generic::<OpaqueStore, fn(&NonAutoItem) -> &ListLink>();
+    check_list_iter_send_sync::<OpaqueStore, fn(&NonAutoItem) -> &ListLink>();
+    let mut iter = ListHead::new().iter(&OpaqueStore, read_link as fn(&NonAutoItem) -> &ListLink);
+    assert_eq!(iter.next(), None);
+
+    // Owned PlainQueue<Cell<u32>> crosses catch_unwind without AssertUnwindSafe.
+    let mut owned_queue = PlainQueue::<Cell<u32>>::new(4);
+    owned_queue.offer(Cell::new(7)).unwrap();
+    let unwound = catch_unwind(move || {
+        assert_eq!(owned_queue.peek().map(Cell::get), Some(7));
+        panic!("owned queue unwind");
+    });
+    assert!(unwound.is_err());
+
+    // Callback panic during stop leaves the inspected element queued; panic during consume
+    // leaves the remaining FIFO suffix intact and the queue usable.
+    let mut queue = PlainQueue::<u32>::new(2);
+    for value in 1..=5 {
+        queue.offer(value).unwrap();
+    }
+    let stop_panic = catch_unwind(AssertUnwindSafe(|| {
+        queue.drain_while(
+            |_| {},
+            |item| {
+                if *item == 2 {
+                    panic!("stop panic");
+                }
+                false
+            },
+            5,
+        );
+    }));
+    assert!(stop_panic.is_err());
+    assert_eq!(queue.peek(), Some(&2));
+
+    let consume_panic = catch_unwind(AssertUnwindSafe(|| {
+        queue.drain(
+            |item| {
+                if item == 3 {
+                    panic!("consume panic");
+                }
+            },
+            5,
+        );
+    }));
+    assert!(consume_panic.is_err());
+    assert_eq!(queue.poll(), Some(4));
+    assert_eq!(queue.poll(), Some(5));
+    assert_eq!(queue.poll(), None);
+}
+
+#[test]
+fn list_link_supports_const_pattern_matching_and_preserves_owner_identity() {
+    const EMPTY: ListLink = ListLink::new();
+
+    struct Node {
+        link: ListLink,
+    }
+
+    let fresh = ListLink::new();
+    assert!(matches!(fresh, EMPTY));
+    assert_eq!(fresh, EMPTY);
+
+    let mut slab_a = Slab::with_capacity(2);
+    let slot_a = slab_a
+        .insert(Node {
+            link: ListLink::new(),
+        })
+        .ok()
+        .expect("reserved slot");
+    let mut head_a = ListHead::new();
+    assert!(head_a.push_back(&mut slab_a, slot_a, |node| &mut node.link));
+    assert!(!matches!(slab_a.get(slot_a).unwrap().link, EMPTY));
+
+    // Dropping head_a leaves slot_a's retained owner allocation live; a new head gets a
+    // distinct allocation identity, so linked nodes at identical slot indices stay unequal.
+    drop(head_a);
+    let mut slab_b = Slab::with_capacity(2);
+    let slot_b = slab_b
+        .insert(Node {
+            link: ListLink::new(),
+        })
+        .ok()
+        .expect("reserved slot");
+    let mut head_b = ListHead::new();
+    assert!(head_b.push_back(&mut slab_b, slot_b, |node| &mut node.link));
+
+    let link_a = &slab_a.get(slot_a).unwrap().link;
+    let link_b = &slab_b.get(slot_b).unwrap().link;
+    assert_eq!(slot_a, slot_b);
+    assert_eq!(link_a.prev(), link_b.prev());
+    assert_eq!(link_a.next(), link_b.next());
+    assert_ne!(link_a, link_b);
+    assert!(!matches!(*link_a, EMPTY));
+    assert!(!matches!(*link_b, EMPTY));
+
+    assert!(head_b.unlink(&mut slab_b, slot_b, |node| &mut node.link));
+    assert!(matches!(slab_b.get(slot_b).unwrap().link, EMPTY));
+    assert_eq!(slab_b.get(slot_b).unwrap().link, EMPTY);
+}
+
+#[test]
+fn claim_guard_and_taken_auto_traits_match_runtime_fields() {
+    use euhedral_data_structures::sync::{ClaimGuard, Link, Linked, Sealed, TakeAllStack, Taken};
+    use std::marker::PhantomPinned;
+    use std::mem::{align_of, size_of};
+    use std::panic::{RefUnwindSafe, UnwindSafe};
+    use std::ptr::NonNull;
+
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    fn assert_unpin<T: Unpin>() {}
+    fn assert_unwind_safe<T: UnwindSafe>() {}
+    fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
+
+    fn check_claim_guard_generic<T>() {
+        assert_unpin::<ClaimGuard<'_, T>>();
+    }
+
+    fn check_claim_guard_send_sync<T: Send + Sync>() {
+        assert_send::<ClaimGuard<'_, T>>();
+        assert_sync::<ClaimGuard<'_, T>>();
+    }
+
+    fn check_taken_generic<N: Linked>() {
+        assert_unpin::<Taken<N>>();
+    }
+
+    fn check_taken_unwind<N: Linked + RefUnwindSafe>() {
+        assert_unwind_safe::<Taken<N>>();
+        assert_ref_unwind_safe::<Taken<N>>();
+    }
+
+    #[repr(align(4))]
+    struct PinnedNode {
+        link: Link<Self>,
+        value: u64,
+        _pinned: PhantomPinned,
+    }
+
+    // SAFETY: `PinnedNode` is aligned to at least 4 bytes and always returns its own `link` field.
+    unsafe impl Linked for PinnedNode {
+        fn link(&self) -> &Link<Self> {
+            &self.link
+        }
+    }
+
+    #[repr(align(4))]
+    struct RefUnwindOnlyNode<'a> {
+        link: AssertUnwindSafe<Link<Self>>,
+        // `&mut` is RefUnwindSafe when its target is RefUnwindSafe, but not UnwindSafe.
+        _slot: &'a mut u64,
+    }
+
+    // SAFETY: `RefUnwindOnlyNode` is aligned to at least 4 bytes and always returns its own `link` field.
+    unsafe impl Linked for RefUnwindOnlyNode<'_> {
+        fn link(&self) -> &Link<Self> {
+            &self.link.0
+        }
+    }
+
+    check_claim_guard_generic::<PhantomPinned>();
+    check_claim_guard_send_sync::<u64>();
+    check_taken_generic::<PinnedNode>();
+    check_taken_unwind::<RefUnwindOnlyNode<'static>>();
+
+    assert_eq!(
+        size_of::<ClaimGuard<'_, PhantomPinned>>(),
+        size_of::<&ClaimCell<PhantomPinned>>()
+    );
+    assert_eq!(
+        align_of::<ClaimGuard<'_, PhantomPinned>>(),
+        align_of::<&ClaimCell<PhantomPinned>>()
+    );
+    assert_eq!(size_of::<Taken<PinnedNode>>(), size_of::<*mut PinnedNode>());
+    assert_eq!(
+        align_of::<Taken<PinnedNode>>(),
+        align_of::<*mut PinnedNode>()
+    );
+
+    let cell = ClaimCell::new((42u64, PhantomPinned));
+    let mut guard = cell.try_claim().expect("unclaimed cell");
+    guard.0 = 99;
+    guard.release_seq_cst();
+    assert_eq!(cell.into_inner().0, 99);
+
+    let stack = TakeAllStack::<PinnedNode>::new();
+    let mut node = PinnedNode {
+        link: Link::new(),
+        value: 7,
+        _pinned: PhantomPinned,
+    };
+    let ptr = NonNull::from(&mut node);
+    // SAFETY: `node` stays in place until `Taken` yields it below.
+    assert_eq!(unsafe { stack.push(ptr) }, Ok(()));
+    let mut taken = stack.seal(Sealed::Delivered);
+    let yielded = taken.next().expect("pushed node");
+    assert_eq!(yielded, ptr);
+    assert!(taken.next().is_none());
+    assert_eq!(node.value, 7);
+}
+
+#[test]
+fn tagged_slot_auto_traits_and_layout_match_unsafe_cell() {
+    use euhedral_data_structures::queues::{SpscQueue, TaggedSlot};
+    use std::cell::{Cell, UnsafeCell};
+    use std::mem::{MaybeUninit, align_of, size_of};
+    use std::panic::UnwindSafe;
+    use std::sync::atomic::AtomicU8;
+
+    struct RustLayout<T> {
+        _state: AtomicU8,
+        _value: UnsafeCell<MaybeUninit<T>>,
+    }
+
+    fn assert_send<T: Send>() {}
+    fn assert_unpin<T: Unpin>() {}
+    fn assert_unwind_safe<T: UnwindSafe>() {}
+
+    fn check_send<T: Send>() {
+        assert_send::<TaggedSlot<T>>();
+    }
+
+    fn check_unpin<T: Unpin>() {
+        assert_unpin::<TaggedSlot<T>>();
+    }
+
+    fn check_unwind_safe<U: UnwindSafe>() {
+        assert_unwind_safe::<TaggedSlot<U>>();
+    }
+
+    fn check_layout<T>() {
+        assert_eq!(size_of::<TaggedSlot<T>>(), size_of::<RustLayout<T>>());
+        assert_eq!(align_of::<TaggedSlot<T>>(), align_of::<RustLayout<T>>());
+    }
+
+    check_send::<Cell<u8>>();
+    check_unpin::<Cell<u8>>();
+    check_unwind_safe::<Cell<u8>>();
+
+    check_layout::<u8>();
+    check_layout::<u64>();
+    check_layout::<[u64; 3]>();
+    check_layout::<Cell<u8>>();
+
+    let queue = SpscQueue::<Cell<u8>>::new(4);
+    let mut producer = queue.try_producer().expect("single producer");
+    let mut consumer = queue.try_consumer().expect("single consumer");
+    assert!(producer.offer(Cell::new(19)).is_ok());
+    assert_eq!(consumer.poll().map(Cell::into_inner), Some(19));
 }

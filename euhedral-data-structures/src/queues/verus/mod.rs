@@ -17,3 +17,14 @@ pub(super) mod sp_credit;
 pub(super) mod ticket_period;
 
 pub(in crate::queues) mod producer_writer;
+
+use vstd::prelude::*;
+
+verus! {
+
+#[verifier::opaque]
+pub closed spec fn callback_identity<F>(_look: F) -> int {
+    0
+}
+
+} // verus!
