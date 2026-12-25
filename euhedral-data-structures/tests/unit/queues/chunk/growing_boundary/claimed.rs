@@ -46,13 +46,13 @@ pub(in crate::queues) proof fn first_life(
     tracked initial: TaggedInitialization<u64>, tracked seen: &mut ViewSeen, tracked owner: ChunkLease<u64>,
 ) -> (tracked out: (TaggedLife<u64>, Ghost<LifeKey<PublicationParts<u64>, TaggedCell<u64>, u8>>, Frac<ChunkLease<u64>>, GhostVar<Reader<Record<u64>, Cell<u64>>>))
     requires
-        owner.chunk_value().slot_values().len() == 2, old(seen)@.contains(initial.1@),
+        2 <= owner.chunk_value().slot_values().len() <= usize::MAX, old(seen)@.contains(initial.1@),
         initialized_tagged(owner.chunk_value().slot_values(), initial.0, initial.1@),
     ensures
         final(seen)@.contains(old(seen)@),
         out.2.resource() == owner, out.0.valid(), out.0.key == guarded_key(out.1@, owner, out.2.id()),
-        out.1@.slots() == 2, out.1@.first == 0, out.1@.initial == final(seen)@,
-        forall |i: int| 0 <= i < 2 ==> #[trigger] out.1@.cells[i]
+        out.1@.slots() == owner.chunk_value().slot_values().len(), out.1@.first == 0, out.1@.initial == final(seen)@,
+        forall |i: int| 0 <= i < out.1@.slots() ==> #[trigger] out.1@.cells[i]
             == TaggedSlot::<u64>::physical_cell(owner.chunk_value().slot_values()[i]),
         out.0.end == 0, out.0.consumed == 0, out.0.frozen.is_none(),
         <TaggedSlot<u64> as crate::queues::chunk::returned::Payload<u64>>::accepts(
@@ -65,7 +65,7 @@ pub(in crate::queues) proof fn first_life(
     let ghost slots = owner.chunk_value().slot_values();
     project_initial_tag(slots, initial, 0);
     let tracked (life, reader, consumer) = begin_tagged_life(slots, initial, seen, owner, 0);
-    assert forall |i: int| 0 <= i < 2 implies #[trigger] TaggedSlot::<u64>::physical_cell(slots[i]) == slots[i].state.loc() by {
+    assert forall |i: int| 0 <= i < slots.len() implies #[trigger] TaggedSlot::<u64>::physical_cell(slots[i]) == slots[i].state.loc() by {
         tagged_physical_cell_matches(slots[i]);
         slots[i].bounded_word_is_tag();
     };

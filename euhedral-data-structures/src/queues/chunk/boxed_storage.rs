@@ -62,7 +62,11 @@ pub(in crate::queues) type PriorFront<S> = core::marker::PhantomData<fn() -> S>;
 
 // The producer keeps its grant and the historical result only in Verus.
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues) use super::slot_link::returned::proof::{ClaimWindow, Pending, Published};
+pub(in crate::queues) use super::slot_link::returned::proof::{
+    BatchProgress, ClaimWindow, Pending, Published,
+};
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type BatchProgress<'a, T, S> = core::marker::PhantomData<fn(&'a (), T, S)>;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type Pending<S, C> = core::marker::PhantomData<fn(S, C)>;
 #[cfg(not(verus_keep_ghost))]
