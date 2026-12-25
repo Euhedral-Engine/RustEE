@@ -163,7 +163,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let mut position = tail;
             // SAFETY: The batch count is bounded by the remaining input and producer credit.
             unsafe {
-                drain.take_batch(count, |_, item| {
+                drain.take_batch(count, (), |_, item, ()| {
                     self.slot_at(chunk, position).publish(item);
                     position = sp_next_ticket(position);
                 });
@@ -250,10 +250,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     // is by now: another producer may already have moved on to a newer one.
                     // SAFETY: The reservation is no larger than the remaining input.
                     unsafe {
-                        drain.take_batch(count, |i, item| {
-                            let position = tail.wrapping_add((i as i64) << SHIFT);
-                            self.mp_publish(chunk, position, item);
-                        });
+                        self.mp_publish_batch(chunk, tail, &mut drain, count);
                     }
                 }
             }

@@ -260,33 +260,50 @@ The queue-level proof still needs to establish these properties.
   A failed attempt leaves the rights unchanged and returns no grant.
 - **Publishing a winning ticket.** Within that window, the
   [offer success branch](../../src/queues/core/storage/mp_publish.rs)
-  consumes the one-item grant. It checks the original tail word, allocation,
-  generation and full signed ticket before selecting the ring index.
+  consumes the one-item grant and the
+  [batch success branch](../../src/queues/core/storage/mp_batch.rs)
+  consumes a multi-item grant through
+  [prefix consumption](../../src/queues/vec_prefix.rs).
+  Each step checks the original tail word, allocation, generation and full
+  signed ticket (including wrapping arithmetic across `i64::MAX`) before
+  selecting the ring index.
   The [tagged and compact writes](../../src/queues/chunk/slot_link/returned.rs)
-  keep the slot's share through the Release and return it to the shared
-  ledger in the same atomic step. The receipt identifies the winner,
-  offset, mark and input value at publication. The consumer may already
-  have removed that item by the time the producer returns.
-  Source checks cover the calls from the reservation loop and the fill
-  callback. Proving every fill offset receives its input occurrence
-  still requires carrying the grants through prefix consumption.
-- **A paused winner.**
-  The [checked MP schedule](../../tests/unit/queues/core/mp_custody.rs)
-  calls `MpmcQueue::new(2)`, then `producer()`, `clone()` and
-  `consumer()`. All three handles share the original core. The consumer handle establishes that
-  identity only. The receive step uses slot permissions from startup.
-  The public consumer operation remains open. [Construction](../../src/queues/queue/construction.rs)
-  passes the original permissions through Arc adoption, including the
-  recycler for the selected producer role. On the producer's core,
+  keep each slot's share through the Release and return it to the shared
+  ledger in the same atomic step. The receipts identify the winner,
+  generation, grant offset, slot position, mark and exact input occurrence at
+  publication, excluding unconsumed suffix positions. The consumer may already
+  have removed an item by the time the producer returns.
+  `VecPrefixDrain::take_batch` threads the erased grant and receipt state
+  across the callback so consecutive reservations compose on the same drain
+  and closing restores the exact unconsumed suffix without reallocating.
+  Source checks cover `mp_fill`, `mp_publish_batch`, `publish_next` and
+  `take_batch` on the native path.
+- **A paused winner and multi-entry batches.**
+  The [checked MP schedules](../../tests/unit/queues/core/mp_custody.rs)
+  call `MpmcQueue::new(2)` and `MpmcQueue::new(4)`, then `producer()`,
+  `clone()` and `consumer()`. All three handles share the original core.
+  The consumer handle establishes that identity only. The receive step uses
+  slot permissions from startup. The public consumer operation remains open.
+  [Construction](../../src/queues/queue/construction.rs) passes the original
+  permissions through Arc adoption, including the recycler for the selected
+  producer role. On the producer's core,
   [startup](../../src/queues/core/assembly/activation.rs)
   consumes the initial counters and chunk cursors once. It returns
   the generation ledger, original allocation, cursors and consumer
   head. The caller retains the slot, entry and recycler permissions.
   With no exclusive observation, a tagged winner uses the original
-  one-item grant after the clone tries the stale ticket. The two producers
-  cannot both win it. The caller checks the returned success and the
-  original mark and value without taking the shared invariant apart.
-  To force the initial success in the separate serial case, the
+  one-item grant (through either `mp_publish_offer` or `mp_publish_batch`)
+  after the clone tries the stale ticket. The two producers cannot both win
+  it. The caller checks the returned receipts and the original mark and value
+  without taking the shared invariant apart.
+  In the four-slot schedule with a cursor-only observer, the winner reserves
+  multiple slots in one claim (or composes two consecutive reservations on
+  the same `VecPrefixDrain`), rejects the clone's stale ticket, publishes
+  each offset into its distinct occurrence (distinguishing equal values), and
+  restores the exact unconsumed suffix with its original capacity. A generic
+  `SlotStorage` check covers multi-entry publication across signed `i64`
+  ticket wrap for both tagged and compact storage.
+  To force the initial success in the separate serial resize case, the
   caller keeps an optional witness of the exact invariant contents.
   Either a single request or a fill can win the available slot. After
   the clone loses, a fresh sample in the winner's view sees the new
@@ -296,8 +313,9 @@ The queue-level proof still needs to establish these properties.
   authorize a raw borrow before and after that change. The winner
   publishes through the original slot. On observing FULL the reader
   recovers that share and identifies the original mark, cell and value.
-  This schedule stops short of LINK publication, reopening and
-  [retirement](chunk-reuse.md).
+  These schedules cover a fixed generation and credit window; epoch renewal,
+  chunk change during fill, the public reservation loop, LINK publication,
+  reopening and [retirement](chunk-reuse.md) remain open.
 
 ## Premises of the reservation loop
 

@@ -713,7 +713,7 @@ fn vec_prefix_drain_restores_the_suffix_when_a_batch_callback_panics() {
         let mut drain = VecPrefixDrain::new(&mut items);
         // SAFETY: The four-item reservation fits in the source.
         unsafe {
-            drain.take_batch(4, |index, item| {
+            drain.take_batch(4, (), |index, item, ()| {
                 assert_eq!(index, item.id);
                 if index == 1 {
                     panic!("simulated batch callback failure");

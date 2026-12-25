@@ -35,7 +35,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     pub(in crate::queues) open spec fn publication_window(
         &self, window: Window<T, S>, shared: &Shared<T, S>, instance: TicketInstance,
     ) -> bool {
-        &&& window.active() && shared.constant() == window.context(None) && window.instance == instance
+        &&& window.active() && window.instance == instance
+        &&& (shared.constant() == window.context(None)
+            || (window.cursor_only && exists |id| shared.constant() == #[trigger] window.context(Some(id))))
         &&& self.tail_counter().loc() == window.words.tail()
         &&& self.tail_chunk_loc() == window.chunk.loc() && self.epoch_counter().loc() == window.words.epoch()
         &&& window.key.slots() == self.ring_layout().slots()

@@ -3,6 +3,7 @@
 
 mod boundary;
 mod entry;
+mod mp_batch;
 mod mp_publish;
 mod mp_sample;
 
