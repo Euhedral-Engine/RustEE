@@ -617,6 +617,7 @@ pub(in crate::queues) proof fn frozen_append_keeps(
 
 /// An epoch write keeps the install facts: a renewal lands right above a write that exists, and
 /// an install lands above every write, one window above the logical tail that was frozen.
+#[verifier::spinoff_prover]
 pub(in crate::queues) proof fn installs_seen_after_epoch_write(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
     epoch: AtomicPointsTo<i64>, window: int, after_epochs: MpEpochHistory,
