@@ -36,13 +36,15 @@ pub use waiters::Waiters;
 
 #[cfg(verus_keep_ghost)]
 pub use claim_cell::{
-    ClaimSample, FailedRead, FlagRead, ReleaseData, ReleaseOwner, ReleaseRole, ReleasedMessage,
-    UnsharedClaimCell,
+    ClaimAttempt, ClaimSample, ClaimSnapshot, FailedRead, FlagRead, ReleaseData, ReleaseOwner,
+    ReleaseRole, ReleasedMessage, StandaloneRelease, UnsharedClaimCell, claim_history,
+    failure_precedes_free_tip, ordered_messages, release_still_in_history,
 };
 #[cfg(verus_keep_ghost)]
 pub use completion_hook::{
-    Already, Evidence, FirstClaim, FirstFireReceipt, Hook, MaybeRan, Offer, Placed, ProtocolKey,
-    Publication, Ran, RegistrationDecision, Runs, UnsharedHook,
+    Already, DeliveryCut, Evidence, FirstClaim, FirstFireReceipt, Hook, MaybeRan, Offer, Placed,
+    ProtocolKey, Publication, Ran, RegistrationDecision, Runs, UnsharedHook,
+    accepted_ran_once_refused_never,
 };
 #[cfg(verus_keep_ghost)]
 pub use lifecycle::{
@@ -52,9 +54,10 @@ pub use lifecycle::{
 #[cfg(verus_keep_ghost)]
 pub use mailbox::{
     Action as MailboxAction, Completed as MailboxCompleted, Disposal as MailboxDisposal,
-    Exchange as MailboxExchange, ExchangeStep as MailboxExchangeStep,
-    Observation as MailboxObservation, Published as MailboxPublished, Ticket as MailboxTicket,
-    ValueAuth, ValueWitness,
+    Exchange as MailboxExchange, ExchangeStep as MailboxExchangeStep, Failure as MailboxFailure,
+    Observation as MailboxObservation, Publication as MailboxPublication,
+    Published as MailboxPublished, Recheck as MailboxRecheck, Retired as MailboxRetired,
+    Ticket as MailboxTicket, ValueAuth, ValueWitness, capture_claim, stopped_at_final_release,
 };
 #[cfg(verus_keep_ghost)]
 pub use owned::OwnedPermission;

@@ -55,11 +55,15 @@ mod types {
 #[cfg(verus_keep_ghost)]
 pub use boxes::Disposal;
 #[cfg(verus_keep_ghost)]
-pub use checked::Published;
+pub use checked::{Publication, Published, Recheck, Retired};
+#[cfg(verus_keep_ghost)]
+pub use handoff::{capture_claim, stopped_at_final_release};
 #[cfg(verus_keep_ghost)]
 pub use head::{Action, Completed, Ticket};
 #[cfg(verus_keep_ghost)]
 pub use history::Exchange;
+#[cfg(verus_keep_ghost)]
+pub use protocol::Failure;
 #[cfg(verus_keep_ghost)]
 pub use types::{ExchangeStep, Observation, ValueAuth, ValueWitness};
 

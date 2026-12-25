@@ -4,7 +4,7 @@
 use super::Mailbox;
 use super::checked::Published;
 use super::types::{ClaimSnapshot, ExchangeStep, Observation};
-use crate::sync::claim_cell::{FailedRead, ReleasedMessage};
+use crate::sync::claim_cell::{FailedRead, ReleasedMessage, UnsharedClaimCell};
 use crate::sync::{ClaimCell, ClaimGuard};
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
 #[cfg(verus_keep_ghost)]
@@ -19,7 +19,7 @@ use euhedral_weak_memory::atomic_weak::full_fence::{EventKind, sequenced_before}
 
 verus! {
 
-pub(super) type Failure = (Ghost<Event>, FailedRead);
+pub type Failure = (Ghost<Event>, FailedRead);
 type StopPublication<'a, T, S> = (
     Option<ClaimGuard<'a, S>>, Tracked<Published<T>>, Ghost<Event>,
     Tracked<Option<Failure>>, Option<T>, Tracked<Option<Observation>>,
@@ -91,7 +91,7 @@ fn release_and_recheck<'a, T, S>(
 ) -> ((next, observation, events, released, failure): StopRecheck<'a, S>)
     requires
         mailbox.wf(), slot.wf(),
-        guard.cell() == slot, guard.active(), guard.custody_matches(),
+        guard.cell() == slot, guard.active(),
         slot.valid(*guard.payload_value()),
         slot.valid_release(*guard.payload_value(), Some(ReleaseOwner::standalone())),
     ensures
@@ -154,7 +154,7 @@ fn check_stop_release<'a, T, S>(
 ) -> ((next, observed, released, terminal): StopCut<'a, S>)
     requires
         mailbox.wf(), slot.wf(),
-        guard.cell() == slot, guard.active(), guard.custody_matches(),
+        guard.cell() == slot, guard.active(),
         slot.valid(*guard.payload_value()),
         slot.valid_release(*guard.payload_value(), Some(ReleaseOwner::standalone())),
         published.instance_id() == mailbox.history_id(),
@@ -209,3 +209,32 @@ fn check_stop_release<'a, T, S>(
 }
 
 } // verus!
+
+#[allow(
+    dead_code,
+    reason = "checks UnsharedClaimCell::claim_first -> release_seq_cst outside guard.rs"
+)]
+#[verus_verify]
+fn check_unshared_claim_first_release<T>(initial: T, replacement: T) {
+    let mut fresh = UnsharedClaimCell::new(initial, verus_exec_expr! { Ghost(0int) });
+    let mut order = LocalOrder::begin();
+    proof_decl! {
+        let tracked mut view = ViewSeen::new();
+    }
+    let (mut guard, _, _) = verus_exec_expr! { fresh.claim_first(&mut order, Tracked(&mut view)) };
+    proof! {
+        assert(*guard.payload_value() == initial);
+    }
+    *guard = replacement;
+    proof! {
+        assert(*guard.payload_value() == replacement);
+    }
+    proof_decl! {
+        let tracked rel: (Ghost<Event>, Ghost<Event>, vstd::thread::IsThread, ViewSeen, ReleasedMessage);
+    }
+    {
+        proof_with! { => Tracked(rel) }
+        guard.release_seq_cst();
+    }
+    let _cell = fresh.into_shared();
+}

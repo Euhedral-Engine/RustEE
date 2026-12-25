@@ -92,6 +92,20 @@ source check rejects a second acquisition or wake in that wrapper. Verus proves
 the acquired snapshot is drained and one unpark obligation is consumed per entry.
 The native guard drops before the notifications through Rust destructor dispatch.
 
+The synchronization trust check (`sync_trust_problems` in
+`euhedral-hashing/tests/verus_trust/rules.rs`) pins the exact count of
+`unsafe impl` blocks across `euhedral-data-structures/src/sync/`
+(`claim_cell.rs`: 3, `mailbox.rs`: 2, `owned/trusted.rs`: 1, `take_all.rs`: 2,
+and 0 elsewhere) and pins the `CompletionHook` adapter in
+`euhedral-data-structures/src/sync/completion_hook.rs` so it holds one
+`assume_new`, stores only `protocol: registration::Hook<Callback>` under
+`not(loom)`, delegates `Default` to `Self::new()`, and forwards `new`,
+`register`, and `fire` directly to `registration::Hook`. The CAS retry
+exception also covers `TakeAllStack`'s checked `push` and `seal` loops in
+`euhedral-data-structures/src/sync/take_all/checked.rs`, where a competing
+pusher or sealer can force a retry while Verus still checks every loop body,
+invariant, and postcondition.
+
 The audit accepts the executable termination opt-out on the named integer
 and floating-point CAS retry methods. A competing writer can make any
 attempt lose, and a weak exchange can fail spuriously. The exception

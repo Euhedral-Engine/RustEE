@@ -177,6 +177,14 @@ pub proof fn retry_precludes_a_final_register_unlock(
     }
 }
 
+/// Public terminal cut summary returned by [`accepted_ran_once_refused_never`].
+pub tracked struct DeliveryCut {
+    pub ghost active: Set<nat>,
+    pub ghost completed: Set<nat>,
+    pub ghost started: nat,
+    pub tracked run: Option<Runs>,
+}
+
 /// The hook at one instant. `run` names the finished operation that ran the asked callback.
 pub(super) tracked struct TerminalCut<T> {
     pub ghost active: Set<nat>,
@@ -381,7 +389,7 @@ pub(super) proof fn sample_terminal<T>(
 /// Accepted runs exactly once and as offered, refused never. `decision` and `offer` are what a
 /// `register` of `offered` returned, `first` what the first `fire` returned, and `returned`,
 /// `called` and `ran` what any one `register` or `fire` returned.
-pub(super) proof fn accepted_ran_once_refused_never<T>(
+pub proof fn accepted_ran_once_refused_never<T>(
     tracked hook: &Hook<T>,
     tracked slot_credit: OpenInvariantCredit,
     tracked ledger_credit: OpenInvariantCredit,
@@ -392,16 +400,16 @@ pub(super) proof fn accepted_ran_once_refused_never<T>(
     tracked returned: &Runs,
     called: Option<(T, nat)>,
     tracked ran: Option<&Ran<T>>,
-) -> (tracked cut: TerminalCut<Option<Entry<T>>>)
+) -> (tracked cut: DeliveryCut)
     requires
         hook.wf(),
-        decision.instance_id() == hook.fired.ledger().id(),
-        offer.names(hook.fired.ledger().id(), decision.element().0, offered),
-        first.instance_id() == hook.fired.ledger().id(),
-        returned.instance_id() == hook.fired.ledger().id(),
+        decision.instance_id() == hook.id(),
+        offer.names(hook.id(), decision.element().0, offered),
+        first.instance_id() == hook.id(),
+        returned.instance_id() == hook.id(),
         returned.value() == if called.is_some() { Set::empty().insert(called.unwrap().1) } else { Set::empty() },
         ran.is_some() == called.is_some(),
-        ran.is_some() ==> ran.unwrap().offer.names(hook.fired.ledger().id(), called.unwrap().1, called.unwrap().0),
+        ran.is_some() ==> ran.unwrap().offer.names(hook.id(), called.unwrap().1, called.unwrap().0),
     ensures
         forall|id: nat| #![trigger cut.active.contains(id)] #![trigger cut.completed.contains(id)] {
             &&& (id < cut.started) == (cut.active.contains(id) || cut.completed.contains(id))
@@ -413,7 +421,7 @@ pub(super) proof fn accepted_ran_once_refused_never<T>(
         returned.value().contains(decision.element().0) ==> called == Some((offered, decision.element().0)),
         decision.element().1 && cut.active.is_empty() ==> {
             &&& cut.run.is_some()
-            &&& cut.run.unwrap().instance_id() == hook.fired.ledger().id()
+            &&& cut.run.unwrap().instance_id() == hook.id()
             &&& cut.completed.contains(cut.run.unwrap().key())
             &&& cut.run.unwrap().value().contains(decision.element().0)
             &&& returned.key() == cut.run.unwrap().key() <==> called == Some((offered, decision.element().0))
@@ -435,7 +443,12 @@ pub(super) proof fn accepted_ran_once_refused_never<T>(
     } else {
         ledger.refused_was_not_run(decision, returned);
     }
-    cut
+    DeliveryCut {
+        active: cut.active,
+        completed: cut.completed,
+        started: cut.started,
+        run: cut.run,
+    }
 }
 
 } // verus!

@@ -34,8 +34,8 @@ verus! {
 #[verifier::reject_recursive_types(T)]
 pub(super) struct GuardToken<T>(pub(super) Tracked<Option<(ClaimToken, PayloadPointsTo<T>)>>);
 
-type ClaimAttempt<'a, T> = (Option<ClaimGuard<'a, T>>, Ghost<Event>, Tracked<IsThread>, Tracked<Option<FailedRead>>);
-type StandaloneRelease = (Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>);
+pub type ClaimAttempt<'a, T> = (Option<ClaimGuard<'a, T>>, Ghost<Event>, Tracked<IsThread>, Tracked<Option<FailedRead>>);
+pub type StandaloneRelease = (Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>);
 type FencedRelease = (Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>, Tracked<Option<RecordedSite>>);
 
 /// A freshly constructed [`ClaimCell`] before sharing, certifying that its initial claim succeeds
@@ -171,6 +171,12 @@ impl<T> UnsharedClaimCell<T> {
         requires old(self).unshared(),
         ensures
             final(self).shared(),
+            final(self).cell().wf(),
+            final(self).cell().namespace() == old(self).cell().namespace(),
+            final(self).cell().occupant_owner().is_none(),
+            forall|payload: T| #[trigger] final(self).cell().valid(payload),
+            forall|payload: T, owner: ReleaseOwner| #[trigger] final(self).cell().valid_release(payload, Some(owner)),
+            forall|payload: T| #[trigger] final(self).cell().valid_release(payload, None) == (payload == old(self).initial_value()),
             guard.cell() == final(self).cell(),
             guard.active(),
             *guard.payload_value() == old(self).initial_value(),
@@ -463,8 +469,9 @@ impl<T> ClaimCell<T> {
         &&& attempt.thread() == thread@
     }
 
+    #[doc(hidden)]
     #[inline]
-    pub(in crate::sync) fn try_claim_event<'a>(
+    pub fn try_claim_event<'a>(
         &'a self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
@@ -472,7 +479,6 @@ impl<T> ClaimCell<T> {
         requires self.wf(),
         ensures
             self.claim_outcome((guard, attempt@, thread@, failed@), old(view)@, final(view)@),
-            guard.is_some() ==> guard.unwrap().custody_matches(),
             final(order).last() == Some(attempt@),
             old(order).last().is_some() && old(order).last().unwrap().thread() == attempt@.thread()
                 ==> sequenced_before(old(order).last().unwrap(), attempt@),
@@ -674,12 +680,15 @@ impl<T> ClaimGuard<'_, T> {
         (write, message)
     }
 
+    #[doc(hidden)]
     #[inline]
-    pub(in crate::sync) fn release_seq_cst_event(self, order: &mut LocalOrder)
+    pub fn release_seq_cst_event(self, order: &mut LocalOrder)
         -> ((unlock, fence, thread, view, message): StandaloneRelease)
-        requires self.active(), self.cell().valid(*self.payload_value()),
+        requires
+            self.active(),
+            self.cell().wf(),
+            self.cell().valid(*self.payload_value()),
             self.cell().valid_release(*self.payload_value(), Some(ReleaseOwner::standalone())),
-            self.custody_matches(),
         ensures
             self.cell().witnesses_release(message@, unlock@),
             unlock@.occurred(),
@@ -702,6 +711,7 @@ impl<T> ClaimGuard<'_, T> {
         opens_invariants [self.cell().namespace()]
         no_unwind
     {
+        proof { self.tracker_matches_cell(); }
         let view = self.use_view();
         let tracked mut visit: Visit;
         proof { visit = Tracked(None); }

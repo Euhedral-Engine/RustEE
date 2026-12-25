@@ -53,6 +53,8 @@ mod guard;
 use self::flag_erased::{ClaimToken, FlagInvariant, FlagRead, Instance, SharedMode, UnsharedMode};
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 pub(super) use self::flag_erased::{FailedRead, ReleaseOwner, ReleasedMessage};
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+pub(in crate::sync) use guard::UnsharedClaimCell;
 
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 mod flag_erased {
@@ -68,9 +70,12 @@ mod flag_erased {
 }
 
 #[cfg(verus_keep_ghost)]
-pub use guard::UnsharedClaimCell;
+pub use guard::{ClaimAttempt, StandaloneRelease, UnsharedClaimCell};
 #[cfg(verus_keep_ghost)]
-pub use ownership::{ClaimSample, ReleaseData, ReleaseOwner, ReleaseRole};
+pub use ownership::{
+    ClaimSample, ReleaseData, ReleaseOwner, ReleaseRole, claim_history, failure_precedes_free_tip,
+    ordered_messages, release_still_in_history,
+};
 
 #[cfg(verus_keep_ghost)]
 pub(super) type Instance = ownership::ClaimOwnership::Instance;
@@ -80,6 +85,8 @@ pub(super) type ClaimToken = ownership::ClaimOwnership::guard;
 pub(super) type UnsharedMode = ownership::ClaimOwnership::unshared;
 #[cfg(verus_keep_ghost)]
 pub(super) type SharedMode = ownership::ClaimOwnership::shared;
+#[cfg(verus_keep_ghost)]
+pub type ClaimSnapshot = ownership::ClaimOwnership::samples;
 #[cfg(verus_keep_ghost)]
 pub type FailedRead = ownership::ClaimOwnership::failed_reads;
 #[cfg(verus_keep_ghost)]

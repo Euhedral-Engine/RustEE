@@ -21,12 +21,12 @@ use euhedral_weak_memory::atomic_weak::full_fence::{EventKind, records};
 verus! {
 
 pub type Published<T> = (Observation, ValueWitness<T>);
-pub(super) type Retired<T> = (Tracked<Observation>, Tracked<Option<Disposal<T>>>);
-pub(super) type Publication<T> = (
+pub type Retired<T> = (Tracked<Observation>, Tracked<Option<Disposal<T>>>);
+pub type Publication<T> = (
     Tracked<Published<T>>, Retired<T>, Ghost<Option<Event>>, Tracked<Option<IsThread>>, Tracked<ViewSeen>, Tracked<Completed>,
 );
 pub(super) type Taken<T> = (Option<T>, Tracked<Observation>, Tracked<Option<ValueAuth<T>>>, Tracked<ViewSeen>, Tracked<Completed>);
-pub(super) type Recheck = (bool, Tracked<Observation>, Ghost<Event>, Tracked<IsThread>);
+pub type Recheck = (bool, Tracked<Observation>, Ghost<Event>, Tracked<IsThread>);
 
 #[inline]
 pub(super) fn replace<T, const SC: bool>(

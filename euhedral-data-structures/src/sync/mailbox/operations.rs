@@ -97,8 +97,9 @@ impl<T> Mailbox<T> {
         self.head.begin()
     }
 
+    #[doc(hidden)]
     #[inline]
-    pub(in crate::sync) fn replace_seq_cst_event(
+    pub fn replace_seq_cst_event(
         &self,
         value: T,
         order: &mut LocalOrder,
@@ -126,8 +127,9 @@ impl<T> Mailbox<T> {
         checked::replace::<T, true>(&self.head, value, order, ticket)
     }
 
+    #[doc(hidden)]
     #[inline]
-    pub(in crate::sync) fn is_empty_seq_cst_event(
+    pub fn is_empty_seq_cst_event(
         &self,
         order: &mut LocalOrder,
         prior: Tracked<Option<ViewSeen>>,

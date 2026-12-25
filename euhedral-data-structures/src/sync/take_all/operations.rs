@@ -11,10 +11,12 @@ use super::head::Head;
 use super::head_state::{pointer_origins, sealed_address};
 #[cfg(verus_keep_ghost)]
 use super::links::{next_pointer, owns_link};
-use super::raw::{self, FreshLink};
+use super::raw;
 #[cfg(verus_keep_ghost)]
-use super::types::{Admission, EpochPublication, HeadRead, Seal, Winner};
-use super::types::{LinkLease, Reset, SealAttempt};
+use super::raw::FreshLink;
+#[cfg(verus_keep_ghost)]
+use super::types::{Admission, EpochPublication, HeadRead, LinkLease, Seal, Winner};
+use super::types::{Reset, SealAttempt};
 use super::{Linked, Sealed, TakeAllStack};
 use core::ptr::{self, NonNull};
 #[cfg(verus_keep_ghost)]
@@ -120,6 +122,26 @@ impl<N: Linked> TakeAllStack<N> {
         no_unwind
     {
         self.head.begin_reopen(Tracked(view))
+    }
+
+    /// Discharges the `unsafe` exclusive-quiescence precondition for [`reopen`](Self::reopen) at
+    /// `view`.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[allow(dead_code, reason = "exposed to verified callers in Verus builds")]
+    pub unsafe fn prepare_reopen(
+        &self,
+        Tracked(view): Tracked<&ViewSeen>,
+    ) -> (reset: Tracked<Reset>)
+        requires self.wf(),
+        ensures
+            reset@.instance_id() == self.epoch_id(),
+            reset@.value().1 == view@,
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        // SAFETY: caller upholds `reopen`'s exclusive-quiescence contract at `view`.
+        unsafe { raw::freeze_for_reopen(&self.head, Tracked(view)) }
     }
 
     #[inline(always)]
@@ -343,27 +365,30 @@ impl<N: Linked> Default for TakeAllStack<N> {
 )]
 #[verus_verify]
 #[verus_spec(
-    requires
-        _fresh@.binding() == _lease@.0@,
-        node.as_ptr().addr() >= 4,
-        owns_link(_lease@),
-        _lease@.0@.node == node.as_ptr(),
-        _seen@@.contains(_lease@.1.thread_view()),
+    requires node.as_ptr().addr() >= 4,
     opens_invariants any
 )]
-unsafe fn check_public_stack<N: Linked>(
-    node: NonNull<N>,
-    _lease: Tracked<LinkLease<N>>,
-    _seen: Tracked<ViewSeen>,
-    _fresh: Tracked<FreshLink<N>>,
-) {
-    proof_decl! {
-        let tracked _link_created: (crate::sync::owned::OwnedPermission<super::LinkWord<N>>, ViewSeen);
+unsafe fn check_public_stack<N: Linked>(node: NonNull<N>) {
+    proof! {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
     }
-    let _unused_link = {
-        proof_with! { => Tracked(_link_created) }
+    proof_decl! {
+        let tracked link_created: (crate::sync::owned::OwnedPermission<super::LinkWord<N>>, ViewSeen);
+    }
+    let _link = {
+        proof_with! { => Tracked(link_created) }
         super::Link::<N>::new()
     };
+    proof_decl! {
+        let tracked (perm, link_seen) = link_created;
+        let tracked lease: LinkLease<N> = _link.bind_lease(node.as_ptr(), perm);
+        let tracked fresh: FreshLink<N> = FreshLink::new(&lease);
+    }
+    proof! {
+        ThreadView::contains_refl(link_seen@);
+        assert(owns_link(lease));
+        assert(next_pointer(lease) == ptr::null_mut::<N>());
+    }
     proof_decl! {
         let tracked _init_view: ViewSeen;
     }
@@ -374,9 +399,9 @@ unsafe fn check_public_stack<N: Linked>(
     proof_decl! {
         let tracked push_outcome: (Option<Admission>, Option<Refusal<N>>, Ghost<(EpochPublication, bool)>);
     }
-    // SAFETY: caller supplies the exclusive link lease, view, and freshness token.
+    // SAFETY: caller supplies a live, 4-byte aligned node not currently in any stack.
     let _pushed = unsafe {
-        proof_with! { _lease, _seen, _fresh => Tracked(push_outcome) }
+        proof_with! { Tracked(lease), Tracked(link_seen), Tracked(fresh) => Tracked(push_outcome) }
         stack.push(node)
     };
     proof_decl! {
@@ -388,18 +413,34 @@ unsafe fn check_public_stack<N: Linked>(
     };
     let _yielded = taken.next();
     proof_decl! {
+        let tracked (seal_rec, _seal_win, seal_epoch, seal_view) = seal_outcome;
         let tracked sealed_outcome: (HeadRead, Option<Seal>, Ghost<(EpochPublication, *mut N)>);
-        let tracked prior_seal = seal_outcome.0.clone();
+        let tracked prior_seal = seal_rec.clone();
+        let tracked reopen_view = seal_view;
     }
     let _observed = {
-        proof_with! { Tracked(Some((seal_outcome.3, prior_seal))) => Tracked(sealed_outcome) }
+        proof_with! { Tracked(Some((seal_view, prior_seal))) => Tracked(sealed_outcome) }
         stack.sealed()
     };
     proof! {
-        if _pushed.is_ok() && push_outcome.2@.0.generation == seal_outcome.2@.generation {
+        if _pushed.is_ok() && push_outcome.2@.0.generation == seal_epoch@.generation {
             let tracked admission = push_outcome.0.tracked_unwrap();
-            stack.admission_in_seal(&admission, &seal_outcome.0);
-            assert(seal_outcome.0.element().pushed.contains(node.as_ptr().addr()));
+            stack.admission_in_seal(&admission, &seal_rec);
+            assert(seal_rec.element().pushed.contains(node.as_ptr().addr()));
         }
+    }
+    // SAFETY: exclusive quiescence for reopen is discharged via `prepare_reopen`.
+    let _reset = verus_exec_expr! { unsafe { stack.prepare_reopen(Tracked(&reopen_view)) } };
+    proof_decl! {
+        let tracked reopen_outcome: (Ghost<(nat, ThreadView, nat, EpochPublication)>, HeadRead, ViewSeen);
+    }
+    // SAFETY: caller ensures the stack is empty and quiescent across reopen.
+    unsafe {
+        proof_with! { _reset, Tracked(reopen_view) => Tracked(reopen_outcome) }
+        stack.reopen();
+    }
+    proof! {
+        assert(reopen_outcome.0@.3.generation == reopen_outcome.0@.2 + 1);
+        assert(reopen_outcome.1.element() == version(reopen_outcome.0@.3.first_write, ptr::null_mut::<N>()));
     }
 }

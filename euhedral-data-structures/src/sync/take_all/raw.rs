@@ -33,6 +33,35 @@ impl<N> FreshLink<N> {
     pub closed spec fn binding(self) -> LinkBinding<N> {
         self.binding
     }
+
+    /// Mints one push reservation right for an exclusively owned link lease.
+    pub proof fn new(tracked lease: &LinkLease<N>) -> (tracked fresh: Self)
+        requires
+            owns_link(*lease),
+            lease.0@.node.addr() >= 4,
+        ensures
+            fresh.binding() == lease.0@,
+    {
+        Self { binding: lease.0@ }
+    }
+}
+
+/// Discharges `TakeAllStack::reopen`'s `unsafe` exclusive-quiescence precondition at `view`.
+#[inline(always)]
+#[verifier::external_body]
+pub(super) unsafe fn freeze_for_reopen<N>(
+    head: &Head<N>,
+    Tracked(view): Tracked<&ViewSeen>,
+) -> (reset: Tracked<super::types::Reset>)
+    requires head.wf(),
+    ensures
+        reset@.instance_id() == head.epoch_id(),
+        reset@.value().1 == view@,
+    opens_invariants [head.namespace()]
+    no_unwind
+{
+    let Tracked(reset) = head.begin_reopen(Tracked(view));
+    Tracked(reset.tracked_unwrap())
 }
 
 /// Enforces the four-byte node alignment requirement at compile time.

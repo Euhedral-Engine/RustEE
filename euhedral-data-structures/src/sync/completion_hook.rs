@@ -105,6 +105,8 @@ mod fired_history;
 #[cfg(verus_keep_ghost)]
 #[path = "completion_hook/verus/wake.rs"]
 mod wake;
+#[cfg(verus_keep_ghost)]
+pub use wake::{DeliveryCut, accepted_ran_once_refused_never};
 
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type FireInvariant = ();
