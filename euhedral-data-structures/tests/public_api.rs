@@ -359,3 +359,104 @@ fn owned_drops_its_value_once_after_a_callback_unwinds() {
     drop(cell);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn claim_guard_and_taken_auto_traits_match_runtime_fields() {
+    use euhedral_data_structures::sync::{ClaimGuard, Link, Linked, Sealed, TakeAllStack, Taken};
+    use std::marker::PhantomPinned;
+    use std::mem::{align_of, size_of};
+    use std::panic::{RefUnwindSafe, UnwindSafe};
+    use std::ptr::NonNull;
+
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    fn assert_unpin<T: Unpin>() {}
+    fn assert_unwind_safe<T: UnwindSafe>() {}
+    fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
+
+    fn check_claim_guard_generic<T>() {
+        assert_unpin::<ClaimGuard<'_, T>>();
+    }
+
+    fn check_claim_guard_send_sync<T: Send + Sync>() {
+        assert_send::<ClaimGuard<'_, T>>();
+        assert_sync::<ClaimGuard<'_, T>>();
+    }
+
+    fn check_taken_generic<N: Linked>() {
+        assert_unpin::<Taken<N>>();
+    }
+
+    fn check_taken_unwind<N: Linked + RefUnwindSafe>() {
+        assert_unwind_safe::<Taken<N>>();
+        assert_ref_unwind_safe::<Taken<N>>();
+    }
+
+    #[repr(align(4))]
+    struct PinnedNode {
+        link: Link<Self>,
+        value: u64,
+        _pinned: PhantomPinned,
+    }
+
+    // SAFETY: `PinnedNode` is aligned to at least 4 bytes and always returns its own `link` field.
+    unsafe impl Linked for PinnedNode {
+        fn link(&self) -> &Link<Self> {
+            &self.link
+        }
+    }
+
+    #[repr(align(4))]
+    struct RefUnwindOnlyNode<'a> {
+        link: AssertUnwindSafe<Link<Self>>,
+        // `&mut` is RefUnwindSafe when its target is RefUnwindSafe, but not UnwindSafe.
+        _slot: &'a mut u64,
+    }
+
+    // SAFETY: `RefUnwindOnlyNode` is aligned to at least 4 bytes and always returns its own `link` field.
+    unsafe impl Linked for RefUnwindOnlyNode<'_> {
+        fn link(&self) -> &Link<Self> {
+            &self.link.0
+        }
+    }
+
+    check_claim_guard_generic::<PhantomPinned>();
+    check_claim_guard_send_sync::<u64>();
+    check_taken_generic::<PinnedNode>();
+    check_taken_unwind::<RefUnwindOnlyNode<'static>>();
+
+    assert_eq!(
+        size_of::<ClaimGuard<'_, PhantomPinned>>(),
+        size_of::<&ClaimCell<PhantomPinned>>()
+    );
+    assert_eq!(
+        align_of::<ClaimGuard<'_, PhantomPinned>>(),
+        align_of::<&ClaimCell<PhantomPinned>>()
+    );
+    assert_eq!(size_of::<Taken<PinnedNode>>(), size_of::<*mut PinnedNode>());
+    assert_eq!(
+        align_of::<Taken<PinnedNode>>(),
+        align_of::<*mut PinnedNode>()
+    );
+
+    let cell = ClaimCell::new((42u64, PhantomPinned));
+    let mut guard = cell.try_claim().expect("unclaimed cell");
+    guard.0 = 99;
+    guard.release_seq_cst();
+    assert_eq!(cell.into_inner().0, 99);
+
+    let stack = TakeAllStack::<PinnedNode>::new();
+    let mut node = PinnedNode {
+        link: Link::new(),
+        value: 7,
+        _pinned: PhantomPinned,
+    };
+    let ptr = NonNull::from(&mut node);
+    // SAFETY: `node` stays in place until `Taken` yields it below.
+    assert_eq!(unsafe { stack.push(ptr) }, Ok(()));
+    let mut taken = stack.seal(Sealed::Delivered);
+    let yielded = taken.next().expect("pushed node");
+    assert_eq!(yielded, ptr);
+    assert!(taken.next().is_none());
+    assert_eq!(node.value, 7);
+}
