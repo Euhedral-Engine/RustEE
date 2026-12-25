@@ -92,26 +92,12 @@ pub ghost struct LinkProjection<T> {
 ///
 /// `ListLink` is intentionally neither `Copy` nor `Clone` so linked pointers cannot be duplicated
 /// accidentally across slots.
+#[derive(PartialEq, Eq)]
 pub struct ListLink {
     prev: usize,
     next: usize,
     owner: Option<ListIdentity>,
 }
-
-
-impl PartialEq for ListLink {
-    fn eq(&self, other: &Self) -> (same: bool)
-        ensures same == (*self == *other),
-    {
-        self.prev == other.prev && self.next == other.next && match (&self.owner, &other.owner) {
-            (Some(left), Some(right)) => left == right,
-            (None, None) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for ListLink {}
 
 impl Default for ListLink {
     fn default() -> (link: Self)

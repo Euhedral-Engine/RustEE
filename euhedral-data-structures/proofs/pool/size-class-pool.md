@@ -21,6 +21,27 @@ checks the class before taking a credit and passes the rejected value back
 unchanged. A valid class without capacity returns the full receipt. Successful
 admission carries both the reservation receipt and ownership of the claimed slot.
 
+A full receipt requires more issued calls than the initial capacity plus any
+still-unspent issued calls. Each grant spends one call and one credit.
+Restoring a credit spends another call. Twice the number of grants plus
+outstanding calls and available credits cannot exceed the initial capacity
+plus issued calls. Two grants against one initial slot require at least
+three calls, or at least four when an earlier invalid-class call remains
+unspent.
+
+The [admission clients](../../tests/unit/pool/size_class_pool/admission.rs)
+start from the real constructor. Invalid limits fail construction before
+admission runs. With two independent class arguments and two reserve calls,
+a valid first call gets an in-range slot, and a valid second call gets a
+distinct in-range slot when either the first class was invalid or capacity
+exceeds one. An invalid class is rejected before touching credits, including
+every class in a pool with no heads, leaving its issued call unspent so a
+following valid call still succeeds on a single-slot pool and a third valid
+call refuses when capacity is one. All refusals return the input unchanged.
+A separate client writes the same payload into two simultaneously held slots
+and reads it back from both distinct published slots. Neither value has
+reached a class head yet.
+
 In the [bitmap word proof](../../src/pool/size_class_pool/available_slots/credits/physical_word.rs),
 return publishes the previous owner's view. Each remembered timestamp is the
 last transition that set that slot's bit from zero to one, or the initial
@@ -175,12 +196,19 @@ states that an error returns the pushed value itself. A class out of range
 leaves the pusher's view unchanged and hands back its reserved call, and a
 full pool leaves a receipt of the refusal. Neither grants a checkout, and
 the value write and the class stack push both need one, so a refused push
-publishes nothing. The public push calls the class stack, which is not yet
-proven, so that composition is the plain `?` after the admission and is not
-proven as a whole.
+publishes nothing. The public push in
+[pool operations](../../src/pool/size_class_pool/operations.rs) is not yet
+verified as a whole, so its composition of admission, value write, and class
+stack push remains plain Rust.
 
-The class stack's functions are not yet proven, and a proven function
-cannot call them. The model therefore states what it needs from them:
+[`BankedLifo::push`](../../src/pool/banked_lifo/dispatch.rs) is verified for
+link and slot-actor handoff, while per-slot `PublishedValue` attachment across
+`BankedLifo::push`, [`BankedLifo::pop`](../../src/pool/banked_lifo.rs), and
+[`BankedLifo::detach`](../../src/pool/banked_lifo.rs), together with the
+public `SizeClassPool` entry points in
+[pool operations](../../src/pool/size_class_pool/operations.rs), are not yet
+verified. The custody model therefore states what it needs from the class
+stack:
 
 - Push consumes the payload and the reserved actor of the index, and the
   stack's published view then contains the pusher's view and the previous

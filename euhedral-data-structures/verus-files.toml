@@ -272,6 +272,7 @@ proven = [
     "tests/unit/pool/banked_lifo/custody/raw_release.rs",
     "tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs",
     "tests/unit/pool/free_index_stack/dispatch.rs",
+    "tests/unit/pool/size_class_pool/admission.rs",
     "tests/unit/sync/completion_hook/publication.rs",
 ]
 
@@ -284,7 +285,7 @@ proven = [
 "src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
 "src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
 "src/cleanup/native.rs" = "7b251fe8fde84195579457b684b6940f8131c15c17d40a9d8bf3d315c2b9df84"
-"src/collections/intrusive_list/trusted.rs" = "cfb4d5cb44954f3f2b280698ef8e0a3cacf82b0fe8a8412125e21eafbfeb7926"
+"src/collections/intrusive_list/trusted.rs" = "1582ec77a45622ad12bbf9e71d96586e8ecce175003751699fc95170b794c0eb"
 "src/collections/mod.rs" = "1f30f4eb6883b5545fd88814a8ac2435ea66022e5a52515795ff116b38351b7c"
 "src/collections/u32_slot_map_support.rs" = "782cf44fff3890ac6d75e0012402182b33aa69f8c2386c43c3085230d2a01fb0"
 "src/collections/vec_support.rs" = "d90746aeb0ea5ab7d7c0d3b0baf2e141cd6809204cdbc403f1160d446fb53437"
@@ -302,7 +303,7 @@ proven = [
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
 "src/queues/mod.rs" = "1e01157b3ac1d1daf97b9ec5fc4623d05cbbe5afb88a0a81ff3d520dcb04d301"
 "src/queues/partitioned/trusted.rs" = "5cba46228546eb5de87f1bd057b310dd44d5c8a473fabb88df52896fb1602bc1"
-"src/queues/plain_queue/std_glue.rs" = "1cd745af1c12473f302c933cfd294c238913f3520595cdeeb2885ad9699f044a"
+"src/queues/plain_queue/std_glue.rs" = "17e98610711e5e87b4b746da200035f83bc7d79491417ee67655c3b5de3afea4"
 "src/queues/queue/consumer_claims/trusted.rs" = "6ed476353b113013bae807f56c3e0b99e2478a82c122d2ce3db6a836216b39da"
 "src/sync/claim_cell.rs" = "5eac2e5001d6e6b7409ae375b01ef5125fd0fd3232df765151634c16e0fae7bb"
 "src/sync/completion_hook.rs" = "cf561bc1675f01c748372591553dabebe859b1a8020547b48364ad67a5c76eb4"

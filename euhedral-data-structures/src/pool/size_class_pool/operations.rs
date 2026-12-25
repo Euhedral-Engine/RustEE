@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicU64;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
 
 use super::{BankedLifo, SizeClassPool, SizeClassPoolCapacityError};
+#[path = "../../../tests/unit/pool/size_class_pool/admission.rs"]
+mod admission;
 
 const _: () = assert!(size_of::<PAtomicWeakU64>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<PAtomicWeakU64>() == align_of::<AtomicU64>());
