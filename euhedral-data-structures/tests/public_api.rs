@@ -752,3 +752,53 @@ fn claim_guard_and_taken_auto_traits_match_runtime_fields() {
     assert!(taken.next().is_none());
     assert_eq!(node.value, 7);
 }
+
+#[test]
+fn tagged_slot_auto_traits_and_layout_match_unsafe_cell() {
+    use euhedral_data_structures::queues::{SpscQueue, TaggedSlot};
+    use std::cell::{Cell, UnsafeCell};
+    use std::mem::{MaybeUninit, align_of, size_of};
+    use std::panic::UnwindSafe;
+    use std::sync::atomic::AtomicU8;
+
+    struct RustLayout<T> {
+        _state: AtomicU8,
+        _value: UnsafeCell<MaybeUninit<T>>,
+    }
+
+    fn assert_send<T: Send>() {}
+    fn assert_unpin<T: Unpin>() {}
+    fn assert_unwind_safe<T: UnwindSafe>() {}
+
+    fn check_send<T: Send>() {
+        assert_send::<TaggedSlot<T>>();
+    }
+
+    fn check_unpin<T: Unpin>() {
+        assert_unpin::<TaggedSlot<T>>();
+    }
+
+    fn check_unwind_safe<U: UnwindSafe>() {
+        assert_unwind_safe::<TaggedSlot<U>>();
+    }
+
+    fn check_layout<T>() {
+        assert_eq!(size_of::<TaggedSlot<T>>(), size_of::<RustLayout<T>>());
+        assert_eq!(align_of::<TaggedSlot<T>>(), align_of::<RustLayout<T>>());
+    }
+
+    check_send::<Cell<u8>>();
+    check_unpin::<Cell<u8>>();
+    check_unwind_safe::<Cell<u8>>();
+
+    check_layout::<u8>();
+    check_layout::<u64>();
+    check_layout::<[u64; 3]>();
+    check_layout::<Cell<u8>>();
+
+    let queue = SpscQueue::<Cell<u8>>::new(4);
+    let mut producer = queue.try_producer().expect("single producer");
+    let mut consumer = queue.try_consumer().expect("single consumer");
+    assert!(producer.offer(Cell::new(19)).is_ok());
+    assert_eq!(consumer.poll().map(Cell::into_inner), Some(19));
+}

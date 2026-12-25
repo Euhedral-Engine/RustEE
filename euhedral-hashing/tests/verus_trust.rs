@@ -3036,20 +3036,26 @@ fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
         ),
         (
             "chunk/tagged_payload.rs",
-            "PhantomData<*mut T>",
+            "PhantomData<*const ()>",
             "PhantomData<T>",
-            "tagged payload storage: keep the invariant zero-sized marker",
+            "tagged payload storage: keep the non-Sync zero-sized marker",
         ),
         (
             "chunk/tagged_payload.rs",
-            "unsafe impl<T: Send> Send for TaggedSlot<T>",
-            "unsafe impl<T> Send for TaggedSlot<T>",
-            "tagged payload storage: keep the invariant zero-sized marker",
+            "PhantomData<*const ()>",
+            "PhantomData<*mut T>",
+            "tagged payload storage: keep the non-Sync zero-sized marker",
         ),
         (
             "chunk/tagged_payload.rs",
-            "unsafe impl<T: Send> Send for TaggedSlot<T> {}",
-            "unsafe impl<T: Send> Send for TaggedSlot<T> {} unsafe impl<T> Sync for TaggedSlot<T> {}",
+            "unsafe impl<T: Send> Send for TaggedPayload<T>",
+            "unsafe impl<T> Send for TaggedPayload<T>",
+            "tagged payload storage: keep the non-Sync zero-sized marker",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "unsafe impl<T: Send> Send for TaggedPayload<T> {}",
+            "unsafe impl<T: Send> Send for TaggedPayload<T> {} unsafe impl<T> Sync for TaggedPayload<T> {}",
             "tagged payload storage: do not widen unsafe trait declarations",
         ),
         (
