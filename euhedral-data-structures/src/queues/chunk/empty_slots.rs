@@ -1012,6 +1012,22 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
     }
 }
 
+pub(super) proof fn expose_tagged_cell_vacant<T>(
+    slots: Seq<TaggedSlot<T>>, index: usize, cell: <TaggedSlot<T> as sealed::Sealed>::LinkCell,
+)
+    requires index < slots.len(),
+    ensures
+        <TaggedSlot<T> as sealed::Sealed>::link_cell_vacant(slots, index, cell)
+            == (cell.id() == slots[index as int].value.id() && cell.is_uninit()),
+{}
+
+pub(super) proof fn expose_compact_cell_vacant<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, index: usize, cell: <PointerSlot<T> as sealed::Sealed>::LinkCell,
+)
+    requires index < slots.len(),
+    ensures <PointerSlot<T> as sealed::Sealed>::link_cell_vacant(slots, index, cell),
+{}
+
 /// The parking identity the quiescent contract names is the one the tagged protocol carries.
 pub(in crate::queues) proof fn tagged_reader_parking<T>(protocol: <TaggedSlot<T> as Sealed>::BoundedProtocol)
     ensures TaggedSlot::<T>::reader_parking(protocol) == protocol.reader_parking_id(),

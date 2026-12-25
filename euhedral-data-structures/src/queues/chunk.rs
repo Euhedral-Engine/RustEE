@@ -168,6 +168,19 @@ pub trait SlotSpec<T>: sealed::Sealed + returned::Publisher<T> + Sized {
             Self::readable_item(readable) == Self::published_item(published),
             Self::readable_stamp(readable) == Self::published_receipt(published).timestamp,
             Self::readable_view(readable) == Self::published_receipt(published).message_view;
+
+    proof fn classify_marker_word(&self, word: Self::MarkerWord)
+        ensures
+            !Self::is_payload_word(Self::link_vacancy()),
+            !Self::is_link(Self::link_vacancy()),
+            Self::is_link(word) ==> !Self::is_payload_word(word),
+            Self::is_payload_word(word) ==> word != Self::link_vacancy() && !Self::is_link(word);
+
+    proof fn match_chunk_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell)
+        requires index < slots.len(),
+        ensures
+            Self::slot_cell_vacant(slots[index as int], cell)
+                == Self::link_cell_vacant(slots, index, cell);
 }
 
 /// Sealed per-slot operations backing [`SlotStorage<T>`].
@@ -393,6 +406,15 @@ impl<T> SlotSpec<T> for TaggedSlot<T> {
     ) -> (tracked readable: Self::Readable) {
         published.access(slot, tag, view)
     }
+
+    proof fn classify_marker_word(&self, word: u8) {
+        link_clear::expose_tagged_link_words(self, word);
+        link_clear::expose_tagged_link_words(self, EMPTY);
+    }
+
+    proof fn match_chunk_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) {
+        empty_slots::expose_tagged_cell_vacant(slots, index, cell);
+    }
 }
 
 impl<T: CompactPointer> SlotSpec<T> for PointerSlot<T> {
@@ -452,6 +474,15 @@ impl<T: CompactPointer> SlotSpec<T> for PointerSlot<T> {
         tracked view: ViewSeen,
     ) -> (tracked readable: Self::Readable) {
         published.access(slot, tag, view)
+    }
+
+    proof fn classify_marker_word(&self, word: *mut u8) {
+        link_clear::expose_compact_link_words(self, word);
+        link_clear::expose_compact_link_words(self, ptr::null_mut::<u8>());
+    }
+
+    proof fn match_chunk_cell_vacant(slots: Seq<Self>, index: usize, cell: Self::LinkCell) {
+        empty_slots::expose_compact_cell_vacant(slots, index, cell);
     }
 }
 

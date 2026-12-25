@@ -194,6 +194,7 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedProducer<T, P, S> {
         let views = self.acquired_views();
         forall|i: int| #![trigger handles[i]] #![trigger views.dom().contains(i)] 0 <= i < handles.len() ==>
             views.dom().contains(i) && self.checkout_view().contains(views[i]@)
+                && (P::MULTI ==> handles[i].shared_handle())
                 && (!P::MULTI ==> handles[i].droppable(views[i]@))
     }
 }
@@ -214,6 +215,7 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
         let views = self.acquired_views();
         forall|i: int| #![trigger handles[i]] #![trigger views.dom().contains(i)] 0 <= i < handles.len() ==>
             views.dom().contains(i) && self.checkout_view().contains(views[i]@)
+                && (C::MULTI ==> handles[i].shared_handle())
                 && (!C::MULTI ==> handles[i].droppable(views[i]@))
     }
 }
@@ -532,6 +534,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         };
         proof {
             result.producer_view();
+            assert forall|i: int| 0 <= i < result.producer_partitions().len() && P::MULTI implies
+                (#[trigger] result.producer_partitions()[i]).shared_handle() by {
+                configured[i].producer_origin(&result.producer_partitions()[i]);
+            }
             if configured.no_duplicates() {
                 assert forall|i: int, j: int| 0 <= i < j < result.producer_partitions().len() implies
                     #[trigger] result.producer_partitions()[i] != #[trigger] result.producer_partitions()[j] by {
@@ -625,6 +631,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         };
         proof {
             result.consumer_view();
+            assert forall|i: int| 0 <= i < result.consumer_partitions().len() && C::MULTI implies
+                (#[trigger] result.consumer_partitions()[i]).shared_handle() by {
+                configured[i].consumer_origin(&result.consumer_partitions()[i]);
+            }
             if configured.no_duplicates() {
                 assert forall|i: int, j: int| 0 <= i < j < result.consumer_partitions().len() implies
                     #[trigger] result.consumer_partitions()[i] != #[trigger] result.consumer_partitions()[j] by {
@@ -649,7 +659,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
 
     #[inline]
     pub(super) fn configured_iter(&self) -> (iter: Iter<'_, Queue<T, P, C, S>>)
-        ensures IteratorSpec::remaining(&iter) == self.configured().as_ref(),
+        ensures
+            IteratorSpec::obeys_prophetic_iter_laws(&iter),
+            IteratorSpec::remaining(&iter) == self.configured().as_ref(),
+            IteratorSpec::remaining(&iter).len() == self.configured().len(),
+            IteratorSpec::produces(&iter) == Seq::new(self.configured().len(), |_i: int| true),
+            IteratorSpec::decrease(&iter) is Some,
     {
         self.queues.as_slice().iter()
     }

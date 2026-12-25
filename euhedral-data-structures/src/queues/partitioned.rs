@@ -15,6 +15,8 @@ pub(super) use trusted::CallbackHistory;
 pub use trusted::DispatchHistory;
 pub use trusted::{CallbackReceipt, Dispatch};
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 mod accessors;
 mod drains;
@@ -85,6 +87,7 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
         ensures
             self.shares_producers(&cloned_handle),
             self.checked_out() ==> cloned_handle.checked_out(),
+            self.checked_out() ==> cloned_handle.producer_partitions() == self.producer_partitions(),
     {
         let mut producers = Vec::with_capacity(self.producers.len());
         let mut index = 0usize;
@@ -95,7 +98,9 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
                 forall|i: int| 0 <= i < index ==>
                     (#[trigger] self.producers@[i]).shares_producer(&producers@[i])
                     && producers@[i].requested_bounded_capacity()
-                        == self.producers@[i].requested_bounded_capacity(),
+                        == self.producers@[i].requested_bounded_capacity()
+                    && producers@[i].shared_handle()
+                    && (self.producers@[i].shared_handle() ==> producers@[i] == self.producers@[i]),
             decreases self.producers@.len() - index,
         {
             producers.push(self.producers[index].clone());
@@ -119,10 +124,13 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
                     0 <= i < cloned_handle.producer_partitions().len() implies
                     cloned_handle.acquired_views().dom().contains(i)
                         && cloned_handle.checkout_view().contains(cloned_handle.acquired_views()[i]@)
+                        && (Multi::MULTI ==> cloned_handle.producer_partitions()[i].shared_handle())
                         && (!Multi::MULTI ==> cloned_handle.producer_partitions()[i]
-                            .droppable(cloned_handle.acquired_views()[i]@)) by {
+                            .droppable(cloned_handle.acquired_views()[i]@))
+                        && cloned_handle.producer_partitions()[i] == self.producer_partitions()[i] by {
                     assert(self.producer_partitions()[i] == self.producers@[i]);
                 };
+                assert(cloned_handle.producer_partitions() =~= self.producer_partitions());
             }
         }
         cloned_handle
@@ -145,6 +153,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         ensures
             self.shares_consumers(&cloned_handle),
             self.checked_out() ==> cloned_handle.checked_out(),
+            self.checked_out() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
     {
         let mut consumers = Vec::with_capacity(self.consumers.len());
         let mut index = 0usize;
@@ -155,7 +164,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 forall|i: int| 0 <= i < index ==>
                     (#[trigger] self.consumers@[i]).shares_consumer(&consumers@[i])
                     && consumers@[i].requested_bounded_capacity()
-                        == self.consumers@[i].requested_bounded_capacity(),
+                        == self.consumers@[i].requested_bounded_capacity()
+                    && consumers@[i].shared_handle()
+                    && (self.consumers@[i].shared_handle() ==> consumers@[i] == self.consumers@[i]),
             decreases self.consumers@.len() - index,
         {
             consumers.push(self.consumers[index].clone());
@@ -179,10 +190,13 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                     0 <= i < cloned_handle.consumer_partitions().len() implies
                     cloned_handle.acquired_views().dom().contains(i)
                         && cloned_handle.checkout_view().contains(cloned_handle.acquired_views()[i]@)
+                        && (Multi::MULTI ==> cloned_handle.consumer_partitions()[i].shared_handle())
                         && (!Multi::MULTI ==> cloned_handle.consumer_partitions()[i]
-                            .droppable(cloned_handle.acquired_views()[i]@)) by {
+                            .droppable(cloned_handle.acquired_views()[i]@))
+                        && cloned_handle.consumer_partitions()[i] == self.consumer_partitions()[i] by {
                     assert(self.consumer_partitions()[i] == self.consumers@[i]);
                 };
+                assert(cloned_handle.consumer_partitions() =~= self.consumer_partitions());
             }
         }
         cloned_handle
@@ -195,6 +209,14 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
 impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// Visits every partition in its configured order.
     #[inline]
+    #[verus_spec(iter =>
+        ensures
+            IteratorSpec::obeys_prophetic_iter_laws(&iter),
+            IteratorSpec::remaining(&iter) == self.configured().as_ref(),
+            IteratorSpec::remaining(&iter).len() == self.configured().len(),
+            IteratorSpec::produces(&iter) == Seq::new(self.configured().len(), |_i: int| true),
+            IteratorSpec::decrease(&iter) is Some,
+    )]
     pub fn iter_partitions(
         &self,
     ) -> impl ExactSizeIterator<Item = &Queue<T, P, C, S>> + DoubleEndedIterator {
@@ -208,6 +230,7 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedProducer<T, Multi, S> {
         ensures
             self.shares_producers(&cloned_handle),
             self.checked_out() ==> cloned_handle.checked_out(),
+            self.checked_out() ==> cloned_handle.producer_partitions() == self.producer_partitions(),
     )]
     fn clone(&self) -> Self {
         self.clone_handle()
@@ -220,6 +243,7 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedConsumer<T, Multi, S> {
         ensures
             self.shares_consumers(&cloned_handle),
             self.checked_out() ==> cloned_handle.checked_out(),
+            self.checked_out() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
     )]
     fn clone(&self) -> Self {
         self.clone_handle()

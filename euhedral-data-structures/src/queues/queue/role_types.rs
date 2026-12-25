@@ -123,25 +123,25 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     pub closed spec fn issued_producer(&self, handle: &Producer<T, P, S>) -> bool {
         &&& handle.arc() == self.arc()
-        &&& if P::MULTI { handle.carried().is_none() } else { self.producer_here(handle) }
+        &&& if P::MULTI { handle.shared_handle() } else { self.producer_here(handle) }
     }
 
     pub(in crate::queues) proof fn producer_origin(&self, handle: &Producer<T, P, S>)
         ensures self.issued_producer(handle) == (
             handle.arc() == self.arc() &&
-            (if P::MULTI { handle.carried().is_none() } else { self.producer_here(handle) })
+            (if P::MULTI { handle.shared_handle() } else { self.producer_here(handle) })
         ),
     {}
 
     pub closed spec fn issued_consumer(&self, handle: &Consumer<T, C, S>) -> bool {
         &&& handle.arc() == self.arc()
-        &&& if C::MULTI { handle.carried().is_none() } else { self.consumer_here(handle) }
+        &&& if C::MULTI { handle.shared_handle() } else { self.consumer_here(handle) }
     }
 
     pub(in crate::queues) proof fn consumer_origin(&self, handle: &Consumer<T, C, S>)
         ensures self.issued_consumer(handle) == (
             handle.arc() == self.arc() &&
-            (if C::MULTI { handle.carried().is_none() } else { self.consumer_here(handle) })
+            (if C::MULTI { handle.shared_handle() } else { self.consumer_here(handle) })
         ),
     {}
 
@@ -333,6 +333,14 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
 
     pub(in crate::queues) closed spec fn carried_writer(&self) -> Option<WriterLease> { self.writer@ }
 
+    pub closed spec fn shared_handle(&self) -> bool {
+        self.carried().is_none() && self.carried_writer().is_none()
+    }
+
+    pub(in crate::queues) proof fn bind_shared_handle(&self)
+        ensures self.shared_handle() == (self.carried().is_none() && self.carried_writer().is_none()),
+    {}
+
     proof fn bind_custody(&self)
         ensures self.carried() == self.custody@, self.carried_writer() == self.writer@,
     {}
@@ -459,6 +467,17 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) closed spec fn carried_reader(&self) -> Option<ReaderLease> { self.reader@ }
 
     pub(in crate::queues) closed spec fn held_front(&self) -> Option<ReceiverFront<S>> { self.front@ }
+
+    pub closed spec fn shared_handle(&self) -> bool {
+        self.carried().is_none() && self.carried_reader().is_none() && self.held_front().is_none()
+    }
+
+    pub(in crate::queues) proof fn bind_shared_handle(&self)
+        ensures
+            self.shared_handle()
+                == (self.carried().is_none() && self.carried_reader().is_none()
+                    && self.held_front().is_none()),
+    {}
 
     pub closed spec fn carries_enrolled_reader(&self) -> bool {
         self.matches_reader_enrollment()
