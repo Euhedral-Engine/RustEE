@@ -1,8 +1,10 @@
 // verus: proven
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::LinkProjection;
 use super::trusted::StoredProjection;
-use super::{LinkProjection, ListHead, ListLink, NONE, SlotStore};
+use super::{ListHead, ListLink, NONE, SlotStore};
 
 #[verus_verify]
 impl ListHead {
