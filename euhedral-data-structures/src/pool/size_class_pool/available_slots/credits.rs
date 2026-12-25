@@ -91,6 +91,67 @@ impl InvariantPredicate<Key, Contents> for CountPred {
 
 
 impl Credits {
+    pub(super) proof fn refusal_bound(tracked &self, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt)
+        requires issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
+            event.element().2.full(),
+        ensures self.slots() < issuer.value(),
+    {
+        self.instance.borrow().refusal_bound(event.element(), event, issuer);
+    }
+
+    pub(super) proof fn unspent_refusal_bound(
+        tracked &self,
+        tracked issuer: &CreditIssuer,
+        tracked event: &CreditReceipt,
+        tracked unspent: &CreditCall,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            unspent.instance_id() == self.identity(),
+            event.element().2.full(),
+        ensures self.slots() + 1 < issuer.value(),
+    {
+        self.instance.borrow().unspent_refusal_bound(
+            event.element(), unspent.key(), unspent.value(), event, issuer, unspent,
+        );
+    }
+
+    pub(super) proof fn distinct_grants(
+        tracked &self, tracked issuer: &CreditIssuer, tracked first: &CreditReceipt, tracked second: &CreditReceipt,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            first.instance_id() == self.identity(), second.instance_id() == self.identity(),
+            first.element().2.granted(), second.element().2.granted(), first.element().0 != second.element().0,
+        ensures 4 <= self.slots() + issuer.value(),
+    {
+        self.instance.borrow().distinct_grants(first.element(), second.element(), first, second, issuer);
+    }
+
+    pub(super) proof fn unspent_distinct_grants(
+        tracked &self,
+        tracked issuer: &CreditIssuer,
+        tracked first: &CreditReceipt,
+        tracked second: &CreditReceipt,
+        tracked unspent: &CreditCall,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            first.instance_id() == self.identity(),
+            second.instance_id() == self.identity(),
+            unspent.instance_id() == self.identity(),
+            first.element().2.granted(),
+            second.element().2.granted(),
+            first.element().0 != second.element().0,
+        ensures 5 <= self.slots() + issuer.value(),
+    {
+        self.instance.borrow().unspent_distinct_grants(
+            first.element(), second.element(), unspent.key(), unspent.value(),
+            first, second, issuer, unspent,
+        );
+    }
+
     pub closed spec fn wf(&self) -> bool {
         &&& self.invariant@.constant().0 == self.count.loc()
         &&& self.invariant@.constant().1 == self.instance@.id()

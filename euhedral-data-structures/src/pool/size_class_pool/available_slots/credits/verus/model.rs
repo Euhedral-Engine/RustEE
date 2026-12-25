@@ -40,6 +40,12 @@ impl CreditEvent {
     }
 }
 
+pub type Receipt = (nat, nat, CreditEvent);
+
+pub open spec fn grants(events: Set<Receipt>) -> Set<Receipt> {
+    events.filter(|e: Receipt| e.2.granted())
+}
+
 pub type Stamp = (nat, ThreadView);
 pub type WordStamps = Map<u64, Stamp>;
 
@@ -223,6 +229,20 @@ tokenized_state_machine! {
                     ==> !(#[trigger] is_free(self.words[word], bit))
         }
 
+        // Every decrement consumes a separate call. A credit can only become
+        // available again by consuming another call for its return.
+        #[invariant]
+        pub fn credit_budget(&self) -> bool {
+            &&& self.capacity + self.calls.dom().len() <= self.issued + self.available
+            &&& self.available + self.calls.dom().len() + 2 * grants(self.events).len() <= self.capacity + self.issued
+        }
+
+        #[invariant]
+        pub fn refusal_follows_capacity(&self) -> bool {
+            forall|event: Receipt| #[trigger] self.events.contains(event) && event.2.full()
+                ==> self.capacity + self.calls.dom().len() < self.issued
+        }
+
         #[invariant]
         pub fn issued_calls(&self) -> bool {
             forall|id: nat| #[trigger] self.calls.dom().contains(id) ==> id < self.issued
@@ -358,6 +378,59 @@ tokenized_state_machine! {
         }
 
         property! {
+            refusal_bound(event: Receipt) {
+                have events >= set { event };
+                require event.2.full();
+                assert(pre.capacity < pre.issued);
+            }
+        }
+
+        property! {
+            unspent_refusal_bound(event: Receipt, call: nat, request: CreditRequest) {
+                have events >= set { event };
+                have calls >= [call => request];
+                require event.2.full();
+                assert(pre.capacity + 1 < pre.issued) by {
+                    assert(pre.calls.dom().contains(call));
+                    assert(pre.calls.dom().remove(call).len() + 1 == pre.calls.dom().len());
+                };
+            }
+        }
+
+        property! {
+            distinct_grants(first: Receipt, second: Receipt) {
+                have events >= set { first };
+                have events >= set { second };
+                require first.2.granted() && second.2.granted() && first != second;
+                assert(4 <= pre.capacity + pre.issued) by {
+                    let all = grants(pre.events);
+                    assert(all.contains(first) && all.contains(second));
+                    assert(all.remove(first).contains(second));
+                    assert(all.remove(first).len() + 1 == all.len());
+                    assert(all.remove(first).len() > 0);
+                };
+            }
+        }
+
+        property! {
+            unspent_distinct_grants(first: Receipt, second: Receipt, call: nat, request: CreditRequest) {
+                have events >= set { first };
+                have events >= set { second };
+                have calls >= [call => request];
+                require first.2.granted() && second.2.granted() && first != second;
+                assert(5 <= pre.capacity + pre.issued) by {
+                    assert(pre.calls.dom().contains(call));
+                    assert(pre.calls.dom().remove(call).len() + 1 == pre.calls.dom().len());
+                    let all = grants(pre.events);
+                    assert(all.contains(first) && all.contains(second));
+                    assert(all.remove(first).contains(second));
+                    assert(all.remove(first).len() + 1 == all.len());
+                    assert(all.remove(first).len() > 0);
+                };
+            }
+        }
+
+        property! {
             credit_count_valid() {
                 assert(pre.available <= pre.capacity);
             }
@@ -372,18 +445,28 @@ tokenized_state_machine! {
 
         #[inductive(new)]
         fn new_inductive(post: Self, capacity: nat, words: Map<nat, u64>, first: nat) {
+            assert(grants(post.events) =~= Set::<Receipt>::empty());
             assert(Set::<nat>::empty().len() == 0);
             assert(Multiset::<nat>::empty().len() == 0);
         }
 
         #[inductive(issue)]
-        fn issue_inductive(pre: Self, post: Self, request: CreditRequest) {}
+        fn issue_inductive(pre: Self, post: Self, request: CreditRequest) {
+            assert(post.calls.dom() =~= pre.calls.dom().insert(pre.issued));
+        }
 
         #[inductive(reserve)]
-        fn reserve_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {}
+        fn reserve_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {
+            assert(post.calls.dom() =~= pre.calls.dom().remove(call));
+            let event = (call, timestamp, CreditEvent::admission(pre.available));
+            assert(grants(post.events) =~= grants(pre.events).insert(event));
+        }
 
         #[inductive(refuse)]
-        fn refuse_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {}
+        fn refuse_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {
+            assert(post.calls.dom() =~= pre.calls.dom().remove(call));
+            assert(grants(post.events) =~= grants(pre.events));
+        }
 
         #[inductive(claim)]
         fn claim_inductive(pre: Self, post: Self, idx: nat, old: u64, stamped: WordStamps) {
@@ -465,6 +548,8 @@ tokenized_state_machine! {
         #[inductive(credit_return)]
         fn credit_return_inductive(pre: Self, post: Self, idx: nat, call: nat, timestamp: nat) {
             assert(post.pending_credit.len() + 1 == pre.pending_credit.len());
+            assert(post.calls.dom() =~= pre.calls.dom().remove(call));
+            assert(grants(post.events) =~= grants(pre.events));
         }
     }
 }

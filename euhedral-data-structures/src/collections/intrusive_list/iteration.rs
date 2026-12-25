@@ -1,7 +1,10 @@
 // verus: proven
 use vstd::prelude::*;
 
-use super::{LinkProjection, ListHead, ListLink, NONE, SlotStore};
+#[cfg(verus_keep_ghost)]
+use super::LinkProjection;
+use super::trusted::StoredProjection;
+use super::{ListHead, ListLink, NONE, SlotStore};
 
 #[verus_verify]
 impl ListHead {
@@ -46,7 +49,7 @@ pub struct ListIter<'a, S: SlotStore + ?Sized, F: Fn(&S::Item) -> &ListLink> {
     link: F,
     cursor: ListCursor,
     #[allow(dead_code, reason = "the selected projection is only used in proofs")]
-    projection: Ghost<LinkProjection<S::Item>>,
+    projection: Ghost<StoredProjection<S::Item>>,
 }
 
 struct ListCursor {
