@@ -15,18 +15,24 @@ use euhedral_data_structures::atomics::padded_long_adder::PaddedLongAdder;
 use euhedral_data_structures::atomics::padding::CachePadded;
 use euhedral_data_structures::collections::index_pool::IndexPool;
 use euhedral_data_structures::collections::indexed_heap::IndexedHeap;
-use euhedral_data_structures::collections::intrusive_list::{ListHead, ListLink};
+use euhedral_data_structures::collections::intrusive_list::{
+    ListHead, ListIter, ListLink, SlotStore,
+};
 use euhedral_data_structures::collections::slab::Slab;
 use euhedral_data_structures::collections::u32_slot_map::U32SlotMap;
 use euhedral_data_structures::pool::free_index_stack::FreeIndexStack;
 use euhedral_data_structures::pool::size_class_pool::SizeClassPool;
+use euhedral_data_structures::queues::PartitionedMpmcQueue;
 use euhedral_data_structures::queues::plain_queue::PlainQueue;
 use euhedral_data_structures::sync::claim_cell::ClaimCell;
 use euhedral_data_structures::sync::completion_hook::CompletionHook;
 use euhedral_data_structures::sync::mailbox::Mailbox;
 use euhedral_data_structures::sync::owned::Owned;
 use euhedral_data_structures::sync::waiters::Waiters;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::cell::Cell;
+use std::marker::PhantomPinned;
+use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
