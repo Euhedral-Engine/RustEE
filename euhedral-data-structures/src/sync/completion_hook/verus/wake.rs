@@ -418,8 +418,9 @@ pub(super) proof fn accepted_ran_once_refused_never<T>(
             &&& cut.run.unwrap().value().contains(decision.element().0)
             &&& returned.key() == cut.run.unwrap().key() <==> called == Some((offered, decision.element().0))
         },
-    opens_invariants [hook.fired.namespace(), hook.slot.namespace()]
+    opens_invariants [hook.fired_namespace(), hook.slot_namespace()]
 {
+    hook.reveal_wf();
     let tracked cut = sample_terminal(&hook.fired, &hook.slot, slot_credit, ledger_credit, Some(decision), Some(first));
     hook.fired.protocol_key_agrees();
     let tracked ledger = hook.fired.tracked_ledger();

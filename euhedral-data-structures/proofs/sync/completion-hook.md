@@ -93,12 +93,18 @@ strictly later than the previous call's write, so it returns false. No
 other caller has to finish in between.
 
 The [verified client](../../tests/unit/sync/completion_hook/publication.rs)
-constructs a hook and makes both calls. It proves that they have distinct
-writes and operation ids. When the first call won, the repeat names that
-call as the winner. When both calls lost, they name the same third
-operation as the winner, even if it has yet to return. The shared-reference
-contract supplies no exclusive right to publish first, so the client
-cannot prove that its initial call wins solely from construction.
+constructs an unshared [`UnsharedHook`](../../src/sync/completion_hook/registration.rs),
+calls `fire_first`, and then repeats `fire` on the returned shared `Hook`.
+`CompletionProgress` starts in its exclusive `unshared_mode` token and transitions
+to persistent `shared_mode` either on `UnsharedHook::share` or on `UnsharedHook::fire_first`.
+Because `unshared_mode` excludes every publication and `first_claim` token while
+`Hook::fire` requires `shared_mode`, `UnsharedHook::fire_first` proves `first == true`
+from construction with zero runtime instructions and hands back the transitioned
+shared `Hook` together with its `FirstFireReceipt`, `Publication`, and `ViewSeen`.
+The repeat call passes that view to `Hook::fire`, proving `won && !repeated`,
+distinct writes and operation ids, and that the repeat's `Already` claim names the
+initial winner. Both `UnsharedHook` and `Hook` (along with their proof receipts)
+are re-exported from `euhedral_data_structures::sync` under `#[cfg(verus_keep_ghost)]`.
 
 ## What a caller can derive about delivery
 
@@ -189,24 +195,24 @@ guarantee the caller also needs the following evidence.
 
 ## What is not derived
 
-- Trusted boundary in `completion_hook.rs` (`// verus: trusted`). Production
-  code: `Hook::new(Ghost::assume_new())` builds the hook with an assumed ghost
-  slot namespace. It is harmless because the ghost value is erased in native
-  builds and the proof of `Hook::new` takes the namespace as a free
-  parameter, so nothing relies on which integer it is. Test-only code: the
-  native test entry `register_claimed` and the test read `load_fired` assume an
-  arbitrary `ViewSeen` token, because they have no caller view to pass on. The
-  first-fire claim that `register_with_view` hands to `finish_registration` is
-  the real one that `finish` returns, not an assumed value.
+- Trusted boundary in `completion_hook.rs` (`// verus: trusted`). Under
+  `#[cfg(not(loom))]`, `CompletionHook` holds only `protocol: registration::Hook<Callback>`
+  and forwards `new`, `register`, `fire`, and `Default::default` directly to
+  `registration::Hook`. `Hook::new(Ghost::assume_new())` supplies an arbitrary
+  ghost slot namespace; this is erased in native builds and `Hook::new` quantifies
+  universally over the namespace parameter. `verus_trust` pins the `not(loom)`
+  struct field, the three forwarding methods, `Default::default`, and the single
+  `assume_new` site. White-box interleaving helpers live in
+  `tests/unit/sync/completion_hook.rs` rather than in production source.
 - The public `CompletionHook::register` and `fire` hand out no receipts. Their
   callback type is `Box<dyn FnOnce() + Send>`, which Verus cannot see (a dyn
   with two traits), so no verified function can wrap them without a trusted
-  body. A proven caller reaches the guarantees through the generic `Hook`
-  with a runner it can prove. The native wrappers pass `|callback| callback()`
-  and return the generic decision or Boolean while dropping the receipts.
-  The boxed fire supplies no previous view. The view and the publication
-  evidence are erased in native builds.
-  Native tests exercise the first and repeated returns, callback identity,
+  body. A proven caller reaches the guarantees through the generic `UnsharedHook`
+  and `Hook` (re-exported under `#[cfg(verus_keep_ghost)]`) with a runner it can
+  prove. The native wrappers pass `|callback| callback()` and return the generic
+  decision or Boolean while dropping the receipts. The boxed fire supplies no
+  previous view. The view and the publication evidence are erased in native
+  builds. Native tests exercise the first and repeated returns, callback identity,
   reentrancy, panic propagation and racing calls.
 - The Rust guard lifetime and the boxed dispatch are part of the reviewed
   boundary.

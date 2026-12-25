@@ -1,14 +1,12 @@
 // verus: trusted
-#[cfg(all(not(loom), test))]
-use super::claim_cell::ReleaseSite;
+#[cfg(loom)]
+use super::ClaimCell;
+#[cfg(loom)]
+use super::ClaimGuard;
 #[cfg(loom)]
 use super::loom::AtomicBool;
 #[cfg(loom)]
 use super::loom::Ordering;
-#[cfg(all(not(loom), test))]
-use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
-#[cfg(all(not(loom), test))]
-use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(not(loom))]
 use vstd::prelude::*;
 #[cfg(not(loom))]
@@ -29,7 +27,7 @@ mod slot;
 #[path = "completion_hook/verus/protocol_key.rs"]
 mod protocol_key;
 #[cfg(verus_keep_ghost)]
-use protocol_key::ProtocolKey;
+pub use protocol_key::ProtocolKey;
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProtocolKey = ();
 
@@ -45,10 +43,17 @@ mod progress_machine;
 use progress_journal::TraceReceipt as RecordedCall;
 #[cfg(verus_keep_ghost)]
 use progress_machine::{
-    Call, CallState, FirstClaim, FirstFireReceipt, FirstGate, Instance as ProgressInstance,
-    Invoked, MaybeRan, Offer, Pending, Phase, Placed, ProgressInvariant, ProgressSeed, Publication,
-    PublishPermit, Ran, RegistrationDecision, RegistrationStart, Runs, Submission,
+    Call, CallState, FirstGate, Instance as ProgressInstance, Invoked, Pending, Phase,
+    ProgressInvariant, ProgressSeed, PublishPermit, RegistrationStart, SharedMode, Submission,
+    UnsharedMode,
 };
+#[cfg(verus_keep_ghost)]
+pub use progress_machine::{
+    FirstClaim, FirstFireReceipt, MaybeRan, Offer, Placed, Publication, Ran, RegistrationDecision,
+    Runs,
+};
+#[cfg(verus_keep_ghost)]
+pub use registration::{Already, Evidence, Hook, UnsharedHook};
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type ProgressInstance = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -75,6 +80,10 @@ type PublishPermit = ();
 type Publication = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type FirstClaim = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type UnsharedMode = ();
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
+type SharedMode = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 type Placed = ();
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
@@ -115,13 +124,6 @@ type FireInvariant = euhedral_weak_memory::invariant::ObjectiveInvariant<
     ),
     fired_history::FirePredicate,
 >;
-#[cfg(loom)]
-use super::ClaimCell;
-#[cfg(any(loom, test))]
-use super::ClaimGuard;
-
-#[cfg(all(not(loom), test))]
-type HookOrder = LocalOrder;
 
 #[cfg(loom)]
 struct HookOrder;
@@ -135,8 +137,6 @@ impl HookOrder {
 
 #[cfg(loom)]
 type StoredCallback = Callback;
-#[cfg(all(not(loom), test))]
-type StoredCallback = progress::Entry<Callback>;
 
 /// What a [`CompletionHook`] runs.
 pub type Callback = Box<dyn FnOnce() + Send>;
@@ -206,40 +206,7 @@ impl CompletionHook {
         }
     }
 
-    #[cfg(all(not(loom), test))]
-    #[inline]
-    fn register_with_view(
-        &self,
-        slot: ClaimGuard<'_, Option<StoredCallback>>,
-        callback: StoredCallback,
-        order: &mut HookOrder,
-        view: Tracked<ViewSeen>,
-        (mut call, ticket): (Tracked<Call>, Tracked<Pending>),
-        (site, started): (Tracked<ReleaseSite>, Tracked<RegistrationStart>),
-    ) -> Result<(), Callback> {
-        let (result, callback, _, ticket, trace, recorded, _, fire_claim) = registration::finish(
-            &self.protocol.fired,
-            &self.protocol.slot,
-            slot,
-            callback,
-            order,
-            view,
-            (ticket, site),
-        );
-        registration::finish_registration(
-            self.protocol.fired.progress(),
-            registration::lend_call(&mut call),
-            ticket,
-            result,
-            callback,
-            registration::with_recheck(trace),
-            (recorded, started, registration::claim_ref(&fire_claim)),
-            |callback| callback(),
-        )
-        .0
-    }
-
-    #[cfg(any(loom, test))]
+    #[cfg(loom)]
     #[inline]
     fn register_claimed(
         &self,
@@ -247,35 +214,13 @@ impl CompletionHook {
         callback: Callback,
         order: &mut HookOrder,
     ) -> Result<(), Callback> {
-        #[cfg(not(loom))]
-        {
-            let mut call = self.protocol.fired.progress().open_call();
-            let (ticket, submission, offer, site, started) = registration::start_registration(
-                &self.protocol.fired,
-                registration::lend_call(&mut call),
-                registration::ghost_of(&callback),
-            );
-            let offered = progress::Entry::new(callback, submission, offer);
-            self.register_with_view(
-                slot,
-                offered,
-                order,
-                // Assumed: a fresh view token; the native test entry has no caller view to pass on.
-                Tracked::assume_new(),
-                (call, ticket),
-                (site, started),
-            )
+        let mut slot = slot;
+        let result = slot::register(&mut *slot, callback);
+        slot.release_seq_cst();
+        if self.load_fired(order) {
+            self.run_stored(order);
         }
-        #[cfg(loom)]
-        {
-            let mut slot = slot;
-            let result = slot::register(&mut *slot, callback);
-            slot.release_seq_cst();
-            if self.load_fired(order) {
-                self.run_stored(order);
-            }
-            result
-        }
+        result
     }
 
     /// Marks the hook fired and tries to take the stored callback. An overlapping registration can
@@ -298,26 +243,15 @@ impl CompletionHook {
         }
     }
 
-    #[cfg(any(loom, test))]
+    #[cfg(loom)]
     #[inline]
     fn load_fired(&self, _order: &mut HookOrder) -> bool {
-        #[cfg(not(loom))]
-        {
-            // Assumed: a fresh view token; this test-only read has no caller view to pass on.
-            self.protocol.fired.recheck(_order, Tracked::assume_new()).0
-        }
-        #[cfg(loom)]
         self.fired.load(Ordering::SeqCst)
     }
 
-    #[cfg(any(loom, test))]
+    #[cfg(loom)]
     #[inline]
     fn claim_slot(&self, _order: &mut HookOrder) -> Option<ClaimGuard<'_, Option<StoredCallback>>> {
-        #[cfg(not(loom))]
-        {
-            self.protocol.slot.try_claim()
-        }
-        #[cfg(loom)]
         self.slot.try_claim()
     }
 

@@ -40,6 +40,11 @@ pub use claim_cell::{
     UnsharedClaimCell,
 };
 #[cfg(verus_keep_ghost)]
+pub use completion_hook::{
+    Already, Evidence, FirstClaim, FirstFireReceipt, Hook, MaybeRan, Offer, Placed, ProtocolKey,
+    Publication, Ran, RegistrationDecision, Runs, UnsharedHook,
+};
+#[cfg(verus_keep_ghost)]
 pub use lifecycle::{
     GrantedAccess, LockCall, mutex_owner, mutex_value, poisoned_value, recovered, recovered_try,
     rw_read_owner, rw_read_value, rw_write_owner, rw_write_value,
