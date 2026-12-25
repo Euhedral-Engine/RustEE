@@ -477,6 +477,13 @@ pub(super) fn queue_is_empty<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Que
     (empty, Ghost((*queue, empty)))
 }
 
+#[allow(dead_code, reason = "callback identities exist only in proofs")]
+pub ghost struct CallbackIdentity {
+    tag: int,
+}
+
+pub uninterp spec fn callback_identity<F>(look: F) -> CallbackIdentity;
+
 type ObservedPeek<T, P> = (Option<T>, Ghost<P>);
 type BorrowedPeek<'a, T, P> = ObservedPeek<&'a T, (P, Option<T>)>;
 type CallbackPeek<R, F, P> = ObservedPeek<R, (P, F, Option<R>)>;

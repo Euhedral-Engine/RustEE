@@ -4,12 +4,12 @@ use super::super::queue::consumer_claims::{ClearObservation, attempted_claims};
 use super::drains::PartitionedConsumer;
 #[cfg(verus_keep_ghost)]
 use super::drains::current;
-#[cfg(verus_keep_ghost)]
-use super::trusted::Dispatch;
 use super::trusted::{
-    DispatchHistory, clear_multi, clear_partition_set, clear_single, peek_multi, peek_multi_once,
-    peek_single,
+    CallbackIdentity, DispatchHistory, clear_multi, clear_partition_set, clear_single, peek_multi,
+    peek_multi_once, peek_single,
 };
+#[cfg(verus_keep_ghost)]
+use super::trusted::{Dispatch, callback_identity};
 use super::{Consumer, Multi, Role, Single, SlotStorage};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -34,12 +34,12 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
 pub type Lookup<P> = (usize, P, bool);
 pub type ReadObservation<P, T> = Option<(P, Option<T>)>;
 pub type ScanObservation<P, T> = (Seq<Lookup<P>>, ReadObservation<P, T>);
-pub type CallbackObservation<P, F, R> = Option<(P, F, Option<R>)>;
+pub type CallbackObservation<P, R> = Option<(P, CallbackIdentity, Option<R>)>;
 type ReadResult<'a, T, P> = (Option<&'a T>, Ghost<ReadObservation<P, T>>);
 type ScanResult<'a, T, P> = (Option<&'a T>, Ghost<ScanObservation<P, T>>);
-type CallbackResult<P, F, R> = (Option<R>, Ghost<CallbackObservation<P, F, R>>);
+type CallbackResult<P, R> = (Option<R>, Ghost<CallbackObservation<P, R>>);
 type LookupResult<R, P> = (Option<R>, Ghost<Seq<Lookup<P>>>);
-type CallbackLookupResult<R, P, F> = (Option<R>, Ghost<(Seq<Lookup<P>>, F)>);
+type CallbackLookupResult<R, P> = (Option<R>, Ghost<(Seq<Lookup<P>>, CallbackIdentity)>);
 type SingleHistory<T, S> = DispatchHistory<Consumer<T, Single, S>, T>;
 type MultiHistory<T, S> = DispatchHistory<Consumer<T, Multi, S>, T>;
 type ClearedPartitions<P> = ((), Ghost<Seq<P>>);
@@ -126,8 +126,8 @@ pub open spec fn read_scan_effect<P, T>(
     &&& actions == actions.take(lookups.len() as int) + peek_effect(read)
 }
 
-pub open spec fn callback_effect<P, T, F, R>(
-    observed: CallbackObservation<P, F, R>, actions: Seq<Dispatch<P, T>>,
+pub open spec fn callback_effect<P, T, R>(
+    observed: CallbackObservation<P, R>, actions: Seq<Dispatch<P, T>>,
 ) -> bool {
     match observed {
         Some((selected, _, result)) => actions.len() == 1 && lookup_effect(actions[0], selected, result.is_some()),
@@ -144,16 +144,18 @@ pub open spec fn first_match<P>(consumers: Seq<P>, lookups: Seq<Lookup<P>>, foun
     }
 }
 
-pub open spec fn lookup_consumer<P, F, R>(observation: CallbackObservation<P, F, R>) -> Option<P> {
+pub open spec fn lookup_consumer<P, R>(observation: CallbackObservation<P, R>) -> Option<P> {
     match observation {
         Some((selected, _, _)) => Some(selected),
         None => None,
     }
 }
 
-pub open spec fn observed_callback<P, F, R>(observation: CallbackObservation<P, F, R>, look: F, value: Option<R>) -> bool {
+pub open spec fn observed_callback<P, F, R>(
+    observation: CallbackObservation<P, R>, look: F, value: Option<R>,
+) -> bool {
     match observation {
-        Some((_, callback, result)) => callback == look && result == value,
+        Some((_, callback, result)) => callback == callback_identity(look) && result == value,
         None => value.is_none(),
     }
 }
@@ -330,7 +332,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     fn look_selected<R, F: FnOnce(&T) -> R>(&self, partition: usize, look: F,
         Tracked(history): Tracked<&mut MultiHistory<T, S>>,
     )
-        -> ((value, observation): CallbackResult<Consumer<T, Multi, S>, F, R>)
+        -> ((value, observation): CallbackResult<Consumer<T, Multi, S>, R>)
         requires
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             partition < self.consumer_partitions().len() ==>
@@ -356,14 +358,14 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 && read.is_some() == value.is_some();
             assert(history.events().skip(before.len() as int) =~= seq![Dispatch::Peek(observed.0, read)]);
         }
-        (value, Ghost(Some(observed)))
+        (value, Ghost(Some((observed.0, callback_identity(observed.1), observed.2))))
     }
 
     #[inline]
     fn find_with<R, F: FnOnce(&T) -> R>(&self, look: F,
         Tracked(history): Tracked<&mut MultiHistory<T, S>>,
     )
-        -> ((value, observation): CallbackLookupResult<R, Consumer<T, Multi, S>, F>)
+        -> ((value, observation): CallbackLookupResult<R, Consumer<T, Multi, S>>)
         requires old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
@@ -372,7 +374,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
             lookup_effects(observation@.0, final(history).events().skip(old(history).events().len() as int)),
             first_match(self.consumer_partitions(), observation@.0, value.is_some()),
-            observation@.1 == look,
+            observation@.1 == callback_identity(look),
     {
         proof { self.consumer_view(); }
         let ghost configured = self.consumer_partitions();
@@ -414,11 +416,11 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 assert(lookup_effects(lookups, actions));
             }
             if value.is_some() {
-                return (value, Ghost((lookups, observed.1)));
+                return (value, Ghost((lookups, callback_identity(observed.1))));
             }
             index += 1;
         }
-        (None, Ghost((lookups, look)))
+        (None, Ghost((lookups, callback_identity(look))))
     }
 }
 
@@ -495,7 +497,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     /// Runs `look` on the oldest published element of one partition.
     #[verus_spec(value =>
         with Tracked(history): Tracked<&mut MultiHistory<T, S>>
-        -> observation: Ghost<CallbackObservation<Consumer<T, Multi, S>, F, R>>
+        -> observation: Ghost<CallbackObservation<Consumer<T, Multi, S>, R>>
         requires
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             partition < self.consumer_partitions().len() ==>
@@ -509,10 +511,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             observed_callback(observation@, look, value),
     )]
     #[inline]
-    pub fn peek_partition_with<R, F: FnOnce(&T) -> R>(
+    pub fn peek_partition_with<R>(
         &self,
         partition: usize,
-        look: F,
+        look: impl FnOnce(&T) -> R,
     ) -> Option<R> {
         let (value, _observation) =
             verus_exec_expr!(self.look_selected(partition, look, Tracked(history)));
@@ -523,7 +525,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     /// Runs `look` on the oldest published element of the first partition that has one.
     #[verus_spec(value =>
         with Tracked(history): Tracked<&mut MultiHistory<T, S>>
-        -> observation: Ghost<(Seq<Lookup<Consumer<T, Multi, S>>>, F)>
+        -> observation: Ghost<(Seq<Lookup<Consumer<T, Multi, S>>>, CallbackIdentity)>
         requires old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
@@ -532,10 +534,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
             lookup_effects(observation@.0, final(history).events().skip(old(history).events().len() as int)),
             first_match(self.consumer_partitions(), observation@.0, value.is_some()),
-            observation@.1 == look,
+            observation@.1 == callback_identity(look),
     )]
     #[inline]
-    pub fn peek_with<R, F: FnOnce(&T) -> R>(&self, look: F) -> Option<R> {
+    pub fn peek_with<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
         let (value, _observation) = verus_exec_expr!(self.find_with(look, Tracked(history)));
         proof_with! { |= _observation }
         value

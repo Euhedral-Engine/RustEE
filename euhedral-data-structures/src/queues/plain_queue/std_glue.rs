@@ -3,6 +3,7 @@
 
 use super::ClearGuard;
 use std::collections::LinkedList;
+use std::panic::UnwindSafe;
 use std::vec::Drain;
 use vstd::prelude::*;
 
@@ -155,6 +156,10 @@ pub(super) fn finish_vec_prefix<T>(drain: PrefixDrain<'_, T>)
 }
 
 } // verus!
+
+// ChunkList uniquely owns its private LinkedList nodes and only mutates them through &mut self.
+// The standard LinkedList omits this impl because its internal node pointers are NonNull.
+impl<T: UnwindSafe> UnwindSafe for ChunkList<T> {}
 
 impl<T> Drop for ClearGuard<'_, T> {
     // The verified cleanup may run user destructors, which Verus does not permit in Drop.
