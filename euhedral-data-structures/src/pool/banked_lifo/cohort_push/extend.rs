@@ -23,6 +23,8 @@ use super::super::trusted::rejected_records::covers_handoff;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::root_records::{CohortPin, registered_epoch};
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::slot_actors::RosterAccess;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::{
     ActorPhase, BankedReady, LinkOwner, MarkObservation, RosterInvariant, SlotActor,
 };
@@ -177,10 +179,12 @@ impl BankedLifo {
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(mark): Tracked<&MarkObservation>, Tracked(authority): Tracked<&RosterInvariant>,
             Tracked(pin): Tracked<CohortPin<'a>>, Tracked(owner): Tracked<LinkOwner>, Tracked(actor): Tracked<SlotActor>,
-            Tracked(floor): Tracked<&bitmap_inventory::samples>, Ghost(link_ns): Ghost<int>
+            Tracked(floor): Tracked<&bitmap_inventory::samples>, Ghost(link_ns): Ghost<int>,
+            Tracked(access): Tracked<&mut RosterAccess>
             -> receipt: Tracked<ExtendedPush>
         requires
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *authority),
+            old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.extension_settlement_input(id, ready, pin, actor, slot, available, old(view)@),
             tag(mark.element().1.word) == COHORT, head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
             head.initial_epoch.initial_seen(old(view)@),
@@ -200,6 +204,12 @@ impl BankedLifo {
             }),
         ensures
             final(view)@.contains(old(view)@),
+            if pushed {
+                old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
+                    old(access).count(head.fast.tagged.actor_registration().1) + 1)
+            } else {
+                *final(access) == *old(access)
+            },
             receipt@.retry.is_some() == !pushed,
             !pushed ==> self.holds_slot(slot, receipt@.retry.unwrap(), ActorPhase::Reserved(slot), final(view)@)
                 && receipt@.retry.unwrap().1 == actor,
@@ -302,7 +312,8 @@ impl BankedLifo {
             let ghost link = Some(current.publication());
             let tracked edit = RootEdit { owner: Some(current), fresh: None,
                 ticket: None, observed: Some(paid.observed.message), link: None, adopted: None, read_view: before };
-            let tracked actors = CohortActorEdit { actor: None, idle: paid.idle, authority: Some(authority) };
+            let tracked token = access.take_out();
+            let tracked actors = CohortActorEdit { actor: None, idle: paid.idle, authority: Some(authority), access: Some(token) };
             let tracked guarded = if paid.count.is_some() {
                 Some((paid.count.tracked_unwrap(), paid.support.raw.tracked_unwrap()))
             } else { None };
@@ -314,7 +325,10 @@ impl BankedLifo {
             Tracked(guarded), Tracked(catalog), Tracked(actors), Tracked(loan), Tracked(ready), Tracked(counter) => Tracked(settled) }
             self.settle_push(head, expected, available + 1, proposed)
         };
-        proof_decl! { let ghost settlement = Some(settled); }
+        proof_decl! {
+            let ghost settlement = Some(settled);
+            access.put_back(settled.access.tracked_unwrap());
+        }
         if pushed {
             proof_decl! {
                 let tracked receipt = ExtendedPush {

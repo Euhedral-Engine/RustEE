@@ -187,12 +187,14 @@ impl TaggedHead {
                 evidence@.0.before.get_timestamp(old(vs)@).unwrap() <= evidence@.0.event.load_timestamp,
             if result.is_ok() {
                 &&& evidence@.1.is_none() && evidence@.3.is_none() && evidence@.4.is_some() && evidence@.5.is_none()
-                &&& evidence@.8.for_transition(action, self.actor_registration().0, self.capacity(), evidence@.4.unwrap(), previous.0 as nat)
+                &&& evidence@.8.for_transition(action, self.actor_registration().0, self.capacity(),
+                    self.actor_registration().1, evidence@.4.unwrap(), previous.0 as nat, actor_edit.access)
             } else {
                 evidence@.1 == proposal && evidence@.2.is_none() && evidence@.3 == Some(edit) && evidence@.4.is_none()
                     && evidence@.5 == if push_pin.is_some() { Some(push_pin.unwrap().1) } else { None }
                     && evidence@.6.is_none() && evidence@.0.prior_debt.is_none()
                     && evidence@.8.actor == actor_edit.actor && evidence@.8.idle == actor_edit.idle
+                    && evidence@.8.access == actor_edit.access
                     && evidence@.8.member.is_none() && evidence@.8.drain.is_none() && evidence@.8.direct.is_none()
             },
             evidence@.7@.is_some() == (result.is_ok() && push_pin.is_some()),
@@ -295,6 +297,8 @@ impl TaggedHead {
                 }
                 &&& proposal.is_none() && encoding.record_id(next.1) ==>
                     roots.1 == roots.0 && following.value().identity == prior.value().identity
+                &&& proposal.is_none() && previous.1 == next.1 ==>
+                    following.value().debt == prior.value().debt
                 &&& !encoding.record_id(next.1) ==> roots.1.is_none()
                 &&& prior.value().describes_debt(self.cohort_loc()) && following.value().describes_debt(self.cohort_loc())
                 &&& exact_debt(evidence@.0.prior_debt, prior.value(), self.debt_id())
@@ -476,6 +480,11 @@ impl TaggedHead {
                         let prior = preceding.1.value().snapshot(expected, step.load_message_view);
                         if prior.debt.is_some() {
                             ThreadView::contains_trans(step.store_message_view, step.load_message_view, prior.debt.unwrap().view);
+                        }
+                        if proposal.is_none() && previous.1 == next.1 {
+                            assert(following.debts == preceding.1.value().debts);
+                            assert(following.root == preceding.1.value().root);
+                            assert(following.snapshot(new, step.store_message_view).debt == prior.debt);
                         }
                         assert(following.snapshot(new, step.store_message_view).describes_debt(key.7));
                         if next.1 != encoding.empty_id() {

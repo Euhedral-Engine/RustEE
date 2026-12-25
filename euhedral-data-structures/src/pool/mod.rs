@@ -9,6 +9,8 @@
 
 mod banked_lifo;
 mod capacity;
+#[path = "../../tests/unit/pool/free_index_stack/public_clients.rs"]
+mod free_index_public_clients;
 pub mod free_index_stack;
 mod object;
 mod pooled;

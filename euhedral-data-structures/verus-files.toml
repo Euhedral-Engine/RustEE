@@ -75,7 +75,10 @@ proven = [
     "src/pool/banked_lifo/cohort_push/settlement/proof.rs",
     "src/pool/banked_lifo/cohort_push/settlement/proof/verus.rs",
     "src/pool/banked_lifo/cohort_remove.rs",
+    "src/pool/banked_lifo/cohort_remove/attempt.rs",
     "src/pool/banked_lifo/cohort_remove/operation.rs",
+    "src/pool/banked_lifo/cohort_remove/proof.rs",
+    "src/pool/banked_lifo/cohort_remove/retry.rs",
     "src/pool/banked_lifo/custody.rs",
     "src/pool/banked_lifo/custody/construction.rs",
     "src/pool/banked_lifo/custody/retirement.rs",
@@ -197,6 +200,7 @@ proven = [
     "src/pool/free_index_stack/verus/access.rs",
     "src/pool/free_index_stack/verus/bitmap.rs",
     "src/pool/free_index_stack/verus/construction.rs",
+    "src/pool/free_index_stack/verus/log.rs",
     "src/pool/object.rs",
     "src/pool/pooled.rs",
     "src/pool/recycler.rs",
@@ -247,6 +251,7 @@ proven = [
     "tests/unit/pool/banked_lifo/custody/raw_release.rs",
     "tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs",
     "tests/unit/pool/free_index_stack/dispatch.rs",
+    "tests/unit/pool/free_index_stack/public_clients.rs",
     "tests/unit/pool/size_class_pool/admission.rs",
 ]
 

@@ -1302,6 +1302,9 @@ fn epoch_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
 pub(super) const COHORT_PUSH: &str =
     "euhedral-data-structures/src/pool/banked_lifo/cohort_push/retry.rs";
 
+pub(super) const COHORT_POP: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/cohort_remove/retry.rs";
+
 /// The cohort caller retries exactly one checked attempt with its returned slot custody.
 fn push_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
     let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
@@ -1333,9 +1336,47 @@ fn push_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
         .then_some((attribute, open + 1..end))
 }
 
+/// The cohort pop retries admission and detached fallback through checked single-step helpers.
+fn pop_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::pool::banked_lifo) fn pop_cohort(&self, head: &LifoHead) -> Option<u32> {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "pop_cohort", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let tail = super::tokens::tokens("proof_with! { |= Tracked(outcome) } Some(slot)");
+    (owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && unique_item_start(body, &tail)? + tail.len() == body.len()
+        && unique_item_start(body, &super::tokens::tokens("self.try_admit_pop(head)")).is_some()
+        && unique_item_start(
+            body,
+            &super::tokens::tokens("self.try_retry_pop(head, epoch_id)"),
+        )
+        .is_some()
+        && unique_item_start(
+            body,
+            &super::tokens::tokens("self.finish_detached_pop(head, epoch_id)"),
+        )
+        .is_some()
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 2
+        && body.iter().filter(|token| token.text == "loop").count() == 2)
+        .then_some((attribute, open + 1..end))
+}
+
 fn allows_pool_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
     if path == COHORT_PUSH {
         return push_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
+    if path == COHORT_POP {
+        return pop_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
     }
     if path == EPOCH_ALLOCATION {
         return epoch_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
@@ -1415,6 +1456,10 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
     if path == COHORT_PUSH {
         return suffix.starts_with(&[")", ")", "]", "loop", "{"])
             && push_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
+    if path == COHORT_POP {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && pop_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
     }
     if path == EPOCH_ALLOCATION {
         return suffix.starts_with(&[")", ")", "]", "loop", "{"])

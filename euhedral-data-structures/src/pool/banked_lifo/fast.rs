@@ -125,6 +125,8 @@ impl FastHead {
             initialized@.0@.contains(initial_view@),
             final(rosters).unbound(), final(rosters).catalog() == catalog.id(),
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
+            old(rosters).access_state().advanced(final(rosters).access_state(), ordinal,
+                if actors.is_some() { catalog.capacity() as nat } else { 0nat }),
             initialized@.1@.bound(catalog.id(), ordinal, head.tagged.history_id(), chain.order.len()),
             head.tagged.actor_registration() == (catalog.id(), ordinal),
             initialized@.1@.members() == if actors.is_some() { Set::<nat>::range(0, capacity as nat) } else { Set::<nat>::empty() },
@@ -478,7 +480,8 @@ impl FastHead {
             changed == replaced@.0.is_some(),
             replaced@.1.describes(edit, changed, expected as u32, self.tagged.directory(),
                 if changed { replaced@.0.unwrap().event.store_message_view } else { final(vs)@ }),
-            !changed ==> replaced@.2.single == actor_edit.incoming && replaced@.2.batch.is_none(),
+            !changed ==> replaced@.2.single == actor_edit.incoming && replaced@.2.batch.is_none()
+                && replaced@.2.access == actor_edit.access,
             replaced@.3.is_some() == (changed && tag(expected) >= FROZEN - 2),
             replaced@.3.is_some() ==> replaced@.3.unwrap().during(
                 self.banks[(tag(expected) & 1) as int].loc(), old(vs)@, final(vs)@),
@@ -488,7 +491,8 @@ impl FastHead {
                 let mutation = replaced@.0.unwrap();
                 &&& replaced@.2.describes(edit, self.tagged.actor_registration().0, self.capacity(),
                     self.tagged.actor_registration().1, self.tagged.history_id(), mutation.event.load_timestamp + 1,
-                    expected as u32, if replaced@.1.chain.is_some() { replaced@.1.chain.unwrap().order.len() } else { 0nat })
+                    expected as u32, if replaced@.1.chain.is_some() { replaced@.1.chain.unwrap().order.len() } else { 0nat },
+                    actor_edit.access)
                 &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
                 &&& mutation.previous.element().1.word == expected
                 &&& mutation.published.element().1.word as u32 == slot

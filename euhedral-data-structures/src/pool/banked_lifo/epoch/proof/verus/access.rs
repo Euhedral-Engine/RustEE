@@ -122,6 +122,33 @@ impl Epoch {
         self.access_reset(access).cursor.point.get_timestamp_monotonic(after, before);
     }
 
+    pub(in crate::pool::banked_lifo) proof fn reset_cursor_loc(
+        tracked &self, tracked access: &EpochAccess, view: ThreadView,
+        tracked count_credit: OpenInvariantCredit, tracked fields_credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(), self.can_access(*access, view),
+            matches!(*access, EpochAccess::Permanent | EpochAccess::Counted(_)),
+        ensures
+            self.access_reset(*access).cursor.point.loc() == self.cursor_loc(),
+        opens_invariants [self.ref_count().namespace(), self.namespace()]
+    {
+        let tracked count_inv = self.refs.proof_invariant();
+        let tracked fields_inv = self.fields.borrow();
+        open_atomic_invariant_in_proof!(count_credit => count_inv.inner() => count => {
+            open_atomic_invariant_in_proof!(fields_credit => fields_inv.inner() => fields => {
+                let tracked writer = match access {
+                    EpochAccess::Permanent => self.permanent.borrow().tracked_borrow(),
+                    EpochAccess::Counted(lease) => self.refs.writer(&count, *lease, view),
+                    EpochAccess::Record(..) => proof_from_false(),
+                };
+                fields.1.0.agree(writer);
+                assert(self.access_reset(*access) == fields.1.0@);
+                assert(fields.1.0@.cursor.point.loc() == self.cursor_loc());
+            });
+        });
+    }
+
     pub(in crate::pool::banked_lifo) proof fn agree_retained_record_epoch(
         tracked &self, tracked count: &ReferenceCount, tracked units: &ReferenceUnits,
         tracked retained: &EpochLifetime, view: ThreadView, amount: u64,

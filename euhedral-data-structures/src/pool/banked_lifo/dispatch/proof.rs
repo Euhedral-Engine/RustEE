@@ -3,5 +3,7 @@
 
 mod verus;
 
-pub(super) use verus::CohortPublication;
-pub(in crate::pool) use verus::{Pushed, ReadyOnRollover, SlotCustody, TaggedStep, slot_custody};
+pub(super) use verus::{CohortPopFallback, CohortPublication};
+pub(in crate::pool) use verus::{
+    Popped, Pushed, ReadyOnRollover, SlotCustody, TaggedStep, slot_custody,
+};

@@ -18,7 +18,7 @@ use super::metadata::{MetadataKey, VacantEpoch, record_inventory_namespace};
 use super::pending::PendingEpoch;
 use super::record_fields::VacantRecord;
 use super::slot_actors::{DirectRight, RawActorRight, SlotActor, SuspendedPin};
-use super::slot_actors::{RosterInvariant, RosterStartup, fresh_permits};
+use super::slot_actors::{RosterAccess, RosterInvariant, RosterStartup, fresh_permits};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::OpenInvariantCredit;
 
@@ -167,13 +167,32 @@ impl BankedLifo {
         &&& startup.unbound()
         &&& startup.pending() == Set::<nat>::range(0, self.slot_head_count())
         &&& startup.parked().is_empty()
+        &&& startup.access_state().valid() && startup.access_state().private()
+        &&& startup.access_state().id() == self.slot_actor_id()
+        &&& startup.access_state().head_count() == self.slot_head_count()
+        &&& forall|ordinal: nat| ordinal < self.slot_head_count() ==> #[trigger] startup.access_state().count(ordinal) == 0
     }
 
     pub(in crate::pool) proof fn activate_actor_census(
         tracked &self, tracked startup: RosterStartup, namespace: int,
     ) -> (tracked authority: RosterInvariant)
         requires startup.unbound(), startup.catalog() == self.slot_actor_id(), startup.pending().is_empty(),
-        ensures authority.constant() == (self.slot_actor_id(), self.slot_actor_capacity()), authority.namespace() == namespace,
+        ensures
+            authority.constant() == (self.slot_actor_id(), self.slot_actor_capacity()),
+            authority.namespace() == namespace,
+    {
+        let tracked (authority, _access) = startup.finalize(self.slot_actors.borrow().clone(), namespace);
+        authority
+    }
+
+    pub(in crate::pool) proof fn activate_actor_census_with_access(
+        tracked &self, tracked startup: RosterStartup, namespace: int,
+    ) -> (tracked authority: (RosterInvariant, RosterAccess))
+        requires startup.unbound(), startup.catalog() == self.slot_actor_id(), startup.pending().is_empty(),
+        ensures
+            authority.0.constant() == (self.slot_actor_id(), self.slot_actor_capacity()),
+            authority.0.namespace() == namespace,
+            authority.1 == startup.access_state(),
     {
         startup.finalize(self.slot_actors.borrow().clone(), namespace)
     }
@@ -184,6 +203,10 @@ impl BankedLifo {
         ensures
             startup.catalog() == self.slot_actor_id(), startup.unbound(),
             startup.pending() == Set::<nat>::range(0, self.slot_head_count()),
+            startup.access_state().valid(), startup.access_state().private(),
+            startup.access_state().id() == self.slot_actor_id(),
+            startup.access_state().head_count() == self.slot_head_count(),
+            forall|ordinal: nat| ordinal < self.slot_head_count() ==> #[trigger] startup.access_state().count(ordinal) == 0,
             !self.has_head_startup(*final(ready)),
             final(ready).record_registration() == old(ready).record_registration(),
             final(ready).epoch_registration() == old(ready).epoch_registration(),
@@ -329,6 +352,7 @@ impl BankedLifo {
         requires self.storage_ready(ready),
         ensures self.record_allocation_shape(), self.free_records.started(ready.record_registration().0),
             self.epoch_storage_started(ready), self.record_storage_started(ready), self.owns_debt_registry(),
+            self.slot_actor_capacity() == self.capacity(),
             self.free_records.wf(), self.free_records.capacity() == self.records@.len(),
     {}
 

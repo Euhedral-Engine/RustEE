@@ -11,8 +11,8 @@ use super::backings::{MemberId, MemberKey};
 use super::root_records::CohortAction;
 use super::slot_actor_custody::HeldActors;
 use super::slot_actors::{
-    DirectRight, EnrolledActors, HeadActorState, HeadActors, RosterInvariant, RosterState,
-    actors_accounted, registered_roster,
+    DirectRight, EnrolledActors, HeadActorState, HeadActors, RosterAccess, RosterInvariant,
+    RosterState, actors_accounted, registered_roster,
 };
 use super::tagged_actors::{SlotActors, reserved};
 use super::{ActorPhase, RawActorRight, SlotActor};
@@ -24,6 +24,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortActorEdit<'a> {
     pub tracked authority: Option<&'a RosterInvariant>,
     pub tracked actor: Option<SlotActor>,
     pub tracked idle: Option<RawActorRight>,
+    pub tracked access: Option<RosterAccess>,
 }
 
 impl CohortActorEdit<'_> {
@@ -32,7 +33,7 @@ impl CohortActorEdit<'_> {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn with_actor(self, actor: Option<SlotActor>) -> Self {
-        Self { authority: self.authority, actor, idle: self.idle }
+        Self { authority: self.authority, actor, idle: self.idle, access: self.access }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn accepts(
@@ -40,6 +41,8 @@ impl CohortActorEdit<'_> {
         head_ns: int, backing_ns: int,
     ) -> bool {
         &&& self.authority.is_some() == matches!(action, CohortAction::Push | CohortAction::Admit | CohortAction::Drain)
+        &&& self.access.is_some() == matches!(action, CohortAction::Push | CohortAction::Admit | CohortAction::Drain)
+        &&& self.access.is_some() ==> self.access.unwrap().valid() && self.access.unwrap().id() == catalog
         &&& self.authority.is_some() ==> {
             let authority = self.authority.unwrap();
             &&& authority.constant() == (catalog, capacity)
@@ -56,9 +59,9 @@ impl CohortActorEdit<'_> {
     }
 
     pub(in crate::pool::banked_lifo) proof fn unchanged() -> (tracked edit: Self)
-        ensures edit.authority.is_none() && edit.actor.is_none() && edit.idle.is_none(),
+        ensures edit.authority.is_none() && edit.actor.is_none() && edit.idle.is_none() && edit.access.is_none(),
     {
-        Self { authority: None, actor: None, idle: None }
+        Self { authority: None, actor: None, idle: None, access: None }
     }
 }
 
@@ -68,6 +71,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortActorEffect {
     pub tracked drain: Option<HeadActors>,
     pub tracked actor: Option<SlotActor>,
     pub tracked idle: Option<RawActorRight>,
+    pub tracked access: Option<RosterAccess>,
     /// The enrolled-actor map before and after the move.
     pub ghost enrolled: Option<(Map<nat, MemberKey>, Map<nat, MemberKey>)>,
 }
@@ -75,31 +79,52 @@ pub(in crate::pool::banked_lifo) tracked struct CohortActorEffect {
 impl CohortActorEffect {
     pub(in crate::pool::banked_lifo) proof fn unchanged(tracked edit: CohortActorEdit<'_>) -> (tracked effect: Self)
         ensures effect.direct.is_none() && effect.member.is_none() && effect.drain.is_none() && effect.actor == edit.actor && effect.idle == edit.idle
-            && effect.enrolled.is_none(),
+            && effect.access == edit.access && effect.enrolled.is_none(),
     {
-        Self { member: None, direct: None, drain: None, actor: edit.actor, idle: edit.idle, enrolled: None }
+        Self { member: None, direct: None, drain: None, actor: edit.actor, idle: edit.idle, access: edit.access, enrolled: None }
     }
 
     pub(in crate::pool::banked_lifo) closed spec fn for_transition(
-        self, action: CohortAction, catalog: InstanceId, capacity: u32, root: RootEffect, available: nat,
+        self, action: CohortAction, catalog: InstanceId, capacity: u32, ordinal: nat, root: RootEffect, available: nat,
+        prior_access: Option<RosterAccess>,
     ) -> bool {
-        self.describes(action, catalog, capacity, root, available)
+        self.describes(action, catalog, capacity, ordinal, root, available, prior_access)
     }
 
     pub(in crate::pool::banked_lifo) proof fn project_transition(
-        self, action: CohortAction, catalog: InstanceId, capacity: u32, root: RootEffect, available: nat,
+        self, action: CohortAction, catalog: InstanceId, capacity: u32, ordinal: nat, root: RootEffect, available: nat,
+        prior_access: Option<RosterAccess>,
     )
-        requires self.for_transition(action, catalog, capacity, root, available),
-        ensures self.describes(action, catalog, capacity, root, available),
+        requires self.for_transition(action, catalog, capacity, ordinal, root, available, prior_access),
+        ensures self.describes(action, catalog, capacity, ordinal, root, available, prior_access),
     {}
 
     pub(in crate::pool::banked_lifo) open spec fn describes(
-        self, action: CohortAction, catalog: InstanceId, capacity: u32, root: RootEffect, available: nat,
+        self, action: CohortAction, catalog: InstanceId, capacity: u32, ordinal: nat, root: RootEffect, available: nat,
+        prior_access: Option<RosterAccess>,
     ) -> bool {
         &&& self.actor.is_none() && self.idle.is_none()
+        &&& self.access.is_some() == prior_access.is_some()
         &&& self.direct.is_some() == self.member.is_some()
         &&& self.member.is_some() == (action == CohortAction::Admit)
         &&& self.drain.is_some() == (action == CohortAction::Drain)
+        &&& match action {
+            CohortAction::Push => {
+                let prior = prior_access.unwrap();
+                &&& prior.advanced(self.access.unwrap(), ordinal, prior.count(ordinal) + 1)
+                &&& prior.private() ==> prior.count(ordinal) == available
+            },
+            CohortAction::Admit => {
+                let prior = prior_access.unwrap();
+                &&& prior.private() ==> prior.count(ordinal) == available && prior.count(ordinal) > 0
+                &&& prior.advanced(self.access.unwrap(), ordinal, (prior.count(ordinal) - 1) as nat)
+            },
+            CohortAction::Drain => {
+                let prior = prior_access.unwrap();
+                prior.advanced(self.access.unwrap(), ordinal, 0nat)
+            },
+            _ => self.access == prior_access,
+        }
         &&& (self.member.is_none() && self.drain.is_none()) ==> {
             self.enrolled.is_none() || self.enrolled.unwrap().0 == self.enrolled.unwrap().1
         }
@@ -165,7 +190,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
             &&& registered_roster(held.0, registration.1, selector, held.1, held.2)
             &&& held.1.dom().len() == next.0
         }),
-        moved.1.for_transition(action, registration.0, encoding.capacity(), root, previous.0 as nat),
+        moved.1.for_transition(action, registration.0, encoding.capacity(), registration.1, root, previous.0 as nat, edit.access),
         final(enrolled).instance_id() == old(enrolled).instance_id(),
         moved.1.enrolled.is_some() ==> moved.1.enrolled == Some((old(enrolled).value(), final(enrolled).value())),
         moved.1.enrolled.is_none() ==> final(enrolled).value() == old(enrolled).value(),
@@ -173,6 +198,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
 {
     if edit.authority.is_some() {
         let tracked authority = edit.authority.tracked_unwrap();
+        let tracked access = edit.access.tracked_unwrap();
         let tracked incoming = if action == CohortAction::Push {
             let tracked actor = edit.actor.tracked_unwrap();
             let tracked idle = if returned.is_some() { returned.tracked_unwrap() }
@@ -183,7 +209,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
         let tracked held = storage.take(roster.value().unwrap(), &mut roster);
         let tracked applied;
         open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
-            applied = apply_cohort_actors(action, registration.1, selector, slot, root, held, &mut ledger, incoming, enrolled);
+            applied = apply_cohort_actors(action, registration.1, selector, slot, root, held, &mut ledger, incoming, enrolled, access);
         });
         let tracked (now, effects) = applied;
         storage.put(now, &mut roster, now);
@@ -196,12 +222,13 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
 pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
     action: CohortAction, ordinal: nat, selector: InstanceId, published_slot: u32, root: RootEffect,
     tracked actors: HeadActorState, tracked ledger: &mut RosterState, tracked incoming: Option<SlotActors>,
-    tracked enrolled: &mut EnrolledActors,
+    tracked enrolled: &mut EnrolledActors, tracked access: RosterAccess,
 ) -> (tracked applied: (HeadActorState, CohortActorEffect))
     requires
         matches!(action, CohortAction::Push | CohortAction::Admit | CohortAction::Drain),
         matches!(action, CohortAction::Admit | CohortAction::Drain) ==> old(enrolled).instance_id() == actors.0.id(),
         old(ledger).0.id() == actors.0.id() && old(ledger).1.instance_id() == actors.0.id(),
+        access.valid() && access.id() == actors.0.id(),
         registered_roster(actors.0, ordinal, selector, actors.1, actors.2),
         incoming.is_some() == (action == CohortAction::Push),
         incoming.is_some() ==> reserved(actors.0.id(), published_slot, incoming.unwrap()),
@@ -216,7 +243,7 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
         applied.0.0 == actors.0, final(enrolled).instance_id() == old(enrolled).instance_id(),
         applied.1.enrolled == Some((old(enrolled).value(), final(enrolled).value())),
         registered_roster(applied.0.0, ordinal, selector, applied.0.1, applied.0.2),
-        applied.1.describes(action, actors.0.id(), actors.0.capacity(), root, actors.1.dom().len()),
+        applied.1.describes(action, actors.0.id(), actors.0.capacity(), ordinal, root, actors.1.dom().len(), Some(access)),
         match action {
             CohortAction::Push => applied.0.1.dom().len() == actors.1.dom().len() + 1,
             CohortAction::Admit => applied.0.1.dom().len() + 1 == actors.1.dom().len(),
@@ -225,25 +252,26 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
         },
 {
     let tracked (catalog, mut parked, ticket) = actors;
+    let tracked mut access = access;
     match action {
         CohortAction::Push => {
             let tracked (actor, idle) = incoming.tracked_unwrap();
-            let tracked right = catalog.park_actor(ordinal, selector, published_slot, actor, idle, &mut parked, ticket, &mut ledger.1);
-            ((catalog, parked, right), CohortActorEffect { member: None, direct: None, drain: None, actor: None, idle: None,
+            let tracked right = catalog.park_actor(ordinal, selector, published_slot, actor, idle, &mut parked, ticket, &mut ledger.1, &mut access);
+            ((catalog, parked, right), CohortActorEffect { member: None, direct: None, drain: None, actor: None, idle: None, access: Some(access),
                 enrolled: Some((enrolled.value(), enrolled.value())) })
         },
         CohortAction::Admit => {
             let member = root.pop.unwrap().1.key();
             let ghost before = enrolled.value();
-            let tracked (actor, idle, right, direct) = catalog.grant_actor(ordinal, selector, member, &mut parked, ticket, &mut ledger.1, enrolled);
-            ((catalog, parked, right), CohortActorEffect { member: Some((actor, idle)), direct: Some(direct), drain: None, actor: None, idle: None,
+            let tracked (actor, idle, right, direct) = catalog.grant_actor(ordinal, selector, member, &mut parked, ticket, &mut ledger.1, enrolled, &mut access);
+            ((catalog, parked, right), CohortActorEffect { member: Some((actor, idle)), direct: Some(direct), drain: None, actor: None, idle: None, access: Some(access),
                 enrolled: Some((before, enrolled.value())) })
         },
         CohortAction::Drain => {
             let member = root.drain.unwrap().1.key();
             let ghost before = enrolled.value();
-            let tracked (batch, right) = catalog.grant_drain(ordinal, selector, member, parked, ticket, &mut ledger.1, enrolled);
-            ((catalog, Map::tracked_empty(), right), CohortActorEffect { member: None, direct: None, drain: Some(batch), actor: None, idle: None,
+            let tracked (batch, right) = catalog.grant_drain(ordinal, selector, member, parked, ticket, &mut ledger.1, enrolled, &mut access);
+            ((catalog, Map::tracked_empty(), right), CohortActorEffect { member: None, direct: None, drain: Some(batch), actor: None, idle: None, access: Some(access),
                 enrolled: Some((before, enrolled.value())) })
         },
         _ => proof_from_false(),

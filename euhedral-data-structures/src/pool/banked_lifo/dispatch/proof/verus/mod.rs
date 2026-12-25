@@ -2,6 +2,7 @@
 //! A slot carries the same three exclusive rights through bitmap and head operations.
 
 use crate::pool::banked_lifo::cohort_push::{PushAttempt, PushHistory};
+use crate::pool::banked_lifo::cohort_remove::CohortPop;
 use crate::pool::banked_lifo::trusted::tags::{
     CohortReady, LatestSample, MarkObservation, TaggedMutation,
 };
@@ -35,6 +36,20 @@ pub(in crate::pool) ghost struct Pushed<'a> {
     pub(in crate::pool::banked_lifo::dispatch) tagged: TaggedStep,
     pub(in crate::pool::banked_lifo::dispatch) checked: ThreadView,
     pub(in crate::pool::banked_lifo::dispatch) fallback: Option<CohortPublication<'a>>,
+}
+
+pub(in crate::pool::banked_lifo::dispatch) ghost struct CohortPopFallback {
+    pub(in crate::pool::banked_lifo::dispatch) word: u64,
+    pub(in crate::pool::banked_lifo::dispatch) ready: CohortReady,
+    pub(in crate::pool::banked_lifo::dispatch) entered: ThreadView,
+    pub(in crate::pool::banked_lifo::dispatch) outcome: CohortPop,
+}
+
+/// The tagged selector either resolved the pop directly or rolled over into the cohort.
+pub(in crate::pool) ghost struct Popped {
+    pub(in crate::pool::banked_lifo::dispatch) tagged: TaggedStep,
+    pub(in crate::pool::banked_lifo::dispatch) checked: ThreadView,
+    pub(in crate::pool::banked_lifo::dispatch) fallback: Option<CohortPopFallback>,
 }
 
 pub(in crate::pool) open spec fn slot_custody(

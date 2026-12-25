@@ -2,6 +2,7 @@
 //! Relates the current physical word to exclusive ownership of its checked-out links.
 
 pub(in crate::pool) mod access;
+pub(in crate::pool) mod log;
 
 use std::sync::atomic::Ordering;
 
@@ -14,7 +15,7 @@ use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 use vstd::tokens::UniqueValueToken;
 
-use crate::pool::banked_lifo::dispatch::{Pushed, installed_slot};
+use crate::pool::banked_lifo::dispatch::{Popped, Pushed, installed_slot};
 pub(in crate::pool) use crate::pool::banked_lifo::dispatch::{SlotCustody, slot_custody};
 use crate::pool::banked_lifo::trusted::{
     ActorPhase, LinkDirectory, LinkOwner, SlotActorPermits, owns_write,
@@ -81,7 +82,7 @@ broadcast use group_view_history;
 pub(in crate::pool) type SlotOwners = Map<u32, SlotCustody>;
 pub(in crate::pool) type Owners = (SlotOwners, access::WordRight);
 pub(in crate::pool) type Key = (CellId, nat, nat, u32, LinkDirectory, InstanceId, WordInitialization, InstanceId);
-pub(in crate::pool) type State = (AtomicPointsTo<u64>, (bitmap_owners::resident, access::WordRight));
+pub(in crate::pool) type State = (AtomicPointsTo<u64>, ((bitmap_owners::resident, access::WordRight), (log::bitmap_log::Instance, log::bitmap_log::latest)));
 
 pub(in crate::pool) open spec fn word_count(capacity: nat) -> nat {
     ((capacity + 63) / 64) as nat
@@ -180,11 +181,13 @@ pub(in crate::pool) proof fn join_initial_owners(
 
 pub(in crate::pool) ghost struct WordInitialization {
     pub point: AtomicPointsTo<u64>,
+    pub first: nat,
     pub bits: u64,
     pub view: ThreadView,
     pub owners: SlotOwners,
     pub full: bool,
     pub access: InstanceId,
+    pub log: InstanceId,
 }
 
 pub(in crate::pool) open spec fn initial_value(width: u32, full: bool) -> u64 {
@@ -404,11 +407,12 @@ pub(in crate::pool) ghost struct WordMutation {
     pub observed: u64,
 }
 
-/// The reservation is linked to the selector publication that consumed it.
-pub ghost struct FreeIndexPush<'a> {
-    pub(in crate::pool) bitmap: Option<WordMutation>,
-    pub(in crate::pool) checked: ThreadView,
-    pub(in crate::pool) publication: Option<(SlotCustody, Pushed<'a>)>,
+/// The reservation is linked to the selector publication and unique bitmap modification step.
+pub tracked struct FreeIndexPush<'a> {
+    pub(in crate::pool) ghost bitmap: Option<WordMutation>,
+    pub(in crate::pool) tracked step: Option<log::BitmapStep>,
+    pub(in crate::pool) ghost checked: ThreadView,
+    pub(in crate::pool) ghost publication: Option<(SlotCustody, Pushed<'a>)>,
 }
 
 impl FreeIndexPush<'_> {
@@ -420,8 +424,22 @@ impl FreeIndexPush<'_> {
             self.checked_out() == if self.bitmap.is_some() {
                 Some(set_bit(self.bitmap.unwrap().observed, self.bitmap.unwrap().bit))
             } else { None },
+            self.modification_timestamp() == if self.step.is_some() {
+                Some(self.step.unwrap().timestamp())
+            } else { None },
+            self.word_location() == if self.step.is_some() {
+                Some(self.step.unwrap().loc())
+            } else { None },
+            self.word_log_id() == if self.step.is_some() {
+                Some(self.step.unwrap().log_id())
+            } else { None },
+            self.before_bits() == if self.step.is_some() {
+                Some(self.step.unwrap().step().before)
+            } else { None },
+            self.after_bits() == if self.step.is_some() {
+                Some(self.step.unwrap().step().after)
+            } else { None },
     {}
-
 
     /// The prior checkout bit at the bitmap RMW. Out-of-range requests skip that RMW.
     pub closed spec fn checked_out(self) -> Option<bool> {
@@ -434,6 +452,101 @@ impl FreeIndexPush<'_> {
     /// The tip installed by this push. A concurrent pop can remove it before return.
     pub closed spec fn installed(self) -> Option<u32> {
         if self.publication.is_some() { Some(installed_slot(self.publication.unwrap().1)) } else { None }
+    }
+
+    /// The modification-order timestamp of the bitmap RMW for an in-range push.
+    pub closed spec fn modification_timestamp(self) -> Option<nat> {
+        if self.step.is_some() { Some(self.step.unwrap().timestamp()) } else { None }
+    }
+
+    /// The physical bitmap word location touched by an in-range push.
+    pub closed spec fn word_location(self) -> Option<CellId> {
+        if self.step.is_some() { Some(self.step.unwrap().loc()) } else { None }
+    }
+
+    /// The per-word modification log identity touched by an in-range push.
+    pub closed spec fn word_log_id(self) -> Option<InstanceId> {
+        if self.step.is_some() { Some(self.step.unwrap().log_id()) } else { None }
+    }
+
+    /// The bitmap word value observed immediately before an in-range return RMW.
+    pub closed spec fn before_bits(self) -> Option<u64> {
+        if self.step.is_some() { Some(self.step.unwrap().step().before) } else { None }
+    }
+
+    /// The bitmap word value written by an in-range return RMW.
+    pub closed spec fn after_bits(self) -> Option<u64> {
+        if self.step.is_some() { Some(self.step.unwrap().step().after) } else { None }
+    }
+}
+
+/// Receipt tying a winning stack pop to its unique checkout bit set in the bitmap.
+pub tracked struct FreeIndexPop {
+    pub(in crate::pool) ghost popped: Popped,
+    pub(in crate::pool) ghost custody: Option<SlotCustody>,
+    pub(in crate::pool) ghost removed_at: ThreadView,
+    pub(in crate::pool) ghost index: Option<u32>,
+    pub(in crate::pool) ghost bitmap: Option<WordMutation>,
+    pub(in crate::pool) tracked step: Option<log::BitmapStep>,
+}
+
+impl FreeIndexPop {
+    pub(in crate::pool) proof fn project(self)
+        ensures
+            self.removed() == self.index,
+            self.checked_out_before() == if self.bitmap.is_some() {
+                Some(set_bit(self.bitmap.unwrap().observed, self.bitmap.unwrap().bit))
+            } else { None },
+            self.modification_timestamp() == if self.step.is_some() {
+                Some(self.step.unwrap().timestamp())
+            } else { None },
+            self.word_location() == if self.step.is_some() {
+                Some(self.step.unwrap().loc())
+            } else { None },
+            self.word_log_id() == if self.step.is_some() {
+                Some(self.step.unwrap().log_id())
+            } else { None },
+    {}
+
+    /// The index returned by this pop, if any.
+    pub closed spec fn removed(self) -> Option<u32> {
+        self.index
+    }
+
+    /// The checkout bit immediately before setting it on a successful pop.
+    pub closed spec fn checked_out_before(self) -> Option<bool> {
+        if self.bitmap.is_some() {
+            let event = self.bitmap.unwrap();
+            Some(set_bit(event.observed, event.bit))
+        } else { None }
+    }
+
+    /// The unique modification-order timestamp of the checkout bit set, if a slot was popped.
+    pub closed spec fn modification_timestamp(self) -> Option<nat> {
+        if self.step.is_some() { Some(self.step.unwrap().timestamp()) } else { None }
+    }
+
+    /// The physical bitmap word location updated by this pop.
+    pub closed spec fn word_location(self) -> Option<CellId> {
+        if self.step.is_some() { Some(self.step.unwrap().loc()) } else { None }
+    }
+
+    /// The per-word modification log identity updated by this pop.
+    pub closed spec fn word_log_id(self) -> Option<InstanceId> {
+        if self.step.is_some() { Some(self.step.unwrap().log_id()) } else { None }
+    }
+
+    pub(in crate::pool) proof fn distinct_checkouts(tracked &mut self, tracked other: &Self)
+        requires
+            old(self).step.is_some(), other.step.is_some(),
+            old(self).step.unwrap().ticket.instance_id() == old(self).step.unwrap().instance.id(),
+            other.step.unwrap().ticket.instance_id() == other.step.unwrap().instance.id(),
+            old(self).word_log_id() == other.word_log_id(),
+        ensures
+            *final(self) == *old(self),
+            final(self).modification_timestamp().unwrap() != other.modification_timestamp().unwrap(),
+    {
+        self.step.tracked_borrow_mut().distinct_from(other.step.tracked_borrow());
     }
 }
 

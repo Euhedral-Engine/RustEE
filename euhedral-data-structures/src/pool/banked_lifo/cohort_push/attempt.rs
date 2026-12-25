@@ -15,6 +15,8 @@ use super::super::trusted::refs_model::carries_raw_single;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::root_records::{CohortPin, CohortSample, registered_epoch};
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::slot_actors::RosterAccess;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{ActorPhase, BankedReady, MarkObservation, RosterInvariant};
@@ -45,10 +47,12 @@ impl BankedLifo {
     #[verus_spec(pushed =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(mark): Tracked<&MarkObservation>,
-            Tracked(roster): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>, Ghost(link_ns): Ghost<int>
+            Tracked(roster): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>, Ghost(link_ns): Ghost<int>,
+            Tracked(access): Tracked<&mut RosterAccess>
             -> receipt: Tracked<PushAttempt<'a>>
         requires
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
+            old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), self.quota_layout(self.capacity()),
             cohort.instance_id() == head.fast.tagged.history_id(),
             tag(mark.element().1.word) == COHORT, head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
@@ -57,6 +61,12 @@ impl BankedLifo {
             slot < self.links@.len(), *node == self.links@[slot as int],
         ensures
             final(view)@.contains(old(view)@),
+            if pushed {
+                old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
+                    old(access).count(head.fast.tagged.actor_registration().1) + 1)
+            } else {
+                *final(access) == *old(access)
+            },
             receipt@.witnessed(self, head, slot, input, old(view)@, final(view)@, pushed),
     )]
     #[allow(
@@ -95,7 +105,7 @@ impl BankedLifo {
             proof_decl! { let tracked result; }
             let pushed = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(roster), Tracked(input),
-                Tracked(Some(floor)), Ghost(link_ns) => Tracked(result) }
+                Tracked(Some(floor)), Ghost(link_ns), Tracked(access) => Tracked(result) }
                 self.try_first_push(head, node, slot, expected)
             };
             proof_decl! {
@@ -157,7 +167,7 @@ impl BankedLifo {
         proof_decl! { let tracked result; }
         let pushed = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(roster), Tracked(validated),
-            Tracked(owner), Tracked(actor), Tracked(floor), Ghost(link_ns) => Tracked(result) }
+            Tracked(owner), Tracked(actor), Tracked(floor), Ghost(link_ns), Tracked(access) => Tracked(result) }
             self.try_extend_push(head, node, slot, expected, available, id)
         };
         proof_decl! {
@@ -239,7 +249,7 @@ impl BankedLifo {
             let tracked validated;
         }
         let pinned = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(initial), Tracked(actor),
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(initial), Tracked(None), Tracked(actor),
             Tracked(raw), Ghost(link_ns), Ghost(available) => Tracked(validated) }
             self.pin(head, expected, id)
         };

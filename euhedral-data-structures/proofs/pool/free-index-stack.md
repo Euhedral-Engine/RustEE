@@ -66,20 +66,51 @@ physical selector and supplies storage registrations and the actor
 census. The caller's view covers inline epoch initialization. Those
 rights remain available after a call.
 
-Each constructor also issues one [private bitmap permission](../../src/pool/free_index_stack/verus/access.rs).
-Each word invariant holds the matching token for that word's current
-bits. Checkout and return advance the token at the physical update. In
-the private phase the permission and the tokens agree on all bits. A
-valid first push therefore succeeds on an empty stack and fails on a
-full stack. A second push of that index fails until a checkout sets the
-bit again. Other indices retain their prior bits.
+Each constructor also issues one [private access permission](../../src/pool/free_index_stack/verus/access.rs)
+paired with the head's private roster count. Each word invariant holds the
+matching token for that word's current bits, and the actor catalog tracks
+the private head count alongside parked actors. Checkout and return advance
+both tokens in lockstep so the head count plus the checked-out bit count
+equals the stack capacity throughout the private phase. In the private phase:
+
+- A valid first push succeeds on an empty stack and fails on a full stack.
+- A first pop returns `None` on an empty stack or a zero-capacity stack, and
+  returns `Some(idx)` with `idx < capacity` on an initially full stack with
+  positive capacity or after a successful push, including indices across
+  word boundaries (`>= 64`).
+- Pushing a single index onto an empty stack causes the next pop to return
+  that exact index, setting its checkout bit and enabling reuse on the next
+  push while refusing an immediate duplicate push.
 
 The owner can surrender the private permission immediately or after
-private calls. This gives two shared permissions. Each can split again,
-so concurrent updates need no private owner. A shared permission and a
-private permission for the same bitmap cannot coexist. A shared caller
-uses the bit observed by its own update. Two returns of the same index
-can both succeed if a checkout intervenes.
+private calls via `FreeIndexAccess::share`. This transitions both the bitmap
+and roster access permanently into the shared mode, yielding two shared
+permissions that can split again. A shared permission and a private permission
+for the same stack cannot coexist.
+
+Each physical bitmap word also maintains a per-word
+[modification log](../../src/pool/free_index_stack/verus/log.rs) inside its
+invariant, tying every physical `AtomicPointsTo<u64>` history step to a
+unique modification-order ticket and immutable step prefix:
+
+- Every checkout bit set in `FreeIndexStack::pop` consumes the exact winning
+  slot custody from `BankedLifo::pop` (across both the tagged path and the
+  cohort rollover/retry fallback) and records a unique `WordOp::Checkout` step
+  that transitions the exact bit from clear to set. Two distinct pops on the
+  same word carry distinct modification-order timestamps (`distinct_checkouts`).
+- Every in-range `FreeIndexStack::push` records a unique `WordOp::Return` step.
+  For two distinct successful returns of the same index `idx` to one stack,
+  `FreeIndexStack::intervening_checkout` takes `&mut FreeIndexPush` and
+  `&FreeIndexPush` (enforcing distinct linear receipts without aliasing or a
+  `t1 != t2` premise) and derives an `InterveningCheckout` strictly between
+  their modification-order timestamps on that stack's exact bitmap word and
+  log identity, witnessing an exact `WordOp::Checkout` transition on `idx & 63`
+  in both the modification log and the physical atomic history. Neither an
+  adjacent index nor a different stack or generation can supply that witness,
+  and callers supply no prebuilt history.
+- Without an intervening checkout of `idx`, `FreeIndexStack::no_checkout_refuses_duplicate`
+  proves a later in-range return of `idx` must return `false`, observe a clear
+  bit, install nothing, and leave the bitmap word unchanged.
 
 The bitmap observation is absent for an invalid index. For an in-range
 index the observed checkout bit determines acceptance. Only an accepted
@@ -89,12 +120,16 @@ same reservation and stamped selector observation into the
 path identifies the installed index. A concurrent pop can consume the
 publication before push returns.
 
-[Checked clients](../../tests/unit/pool/free_index_stack/dispatch.rs)
-construct either kind of stack and call the public push with private or
-shared permissions. Separate clients check tagged push and pop through
-rollover preparation and
-successful pop through bitmap checkout. The public pop still needs
-composition through its fallback loop.
+[Checked clients](../../tests/unit/pool/free_index_stack/public_clients.rs)
+and [dispatch checks](../../tests/unit/pool/free_index_stack/dispatch.rs)
+start strictly from the public constructors with no private internal knowledge
+and verify private empty/full pop, cross-word-boundary push/pop/reuse,
+private-to-shared transition, shared intervening-checkout derivation from two
+distinct returns, duplicate refusal without an intervening checkout, and
+distinct checkout timestamps across shared pops.
+
+Remaining gaps: `BankedLifo::detach`, `SizeClassPool` push/pop/drain
+composition, and system-wide progress remain separate obligations.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent

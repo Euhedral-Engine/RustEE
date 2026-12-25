@@ -70,66 +70,6 @@ const _: () = assert!(align_of::<Record>() == align_of::<AtomicU64>());
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
 impl BankedLifo {
-    pub(super) fn pop(&self, head: &LifoHead) -> Option<u32> {
-        let tagged = match self.pop_tagged(head) {
-            Ok(result) => return result,
-            Err(cohort) => cohort,
-        };
-        self.start_cohort(head, tagged);
-        self.pop_cohort(head)
-    }
-
-    fn pop_cohort(&self, head: &LifoHead) -> Option<u32> {
-        let epoch_id = loop {
-            let expected = head.fast.tagged.current();
-            let (available, id) = self.encoding.unpack(expected);
-            if available == 0 {
-                return None;
-            }
-            // Blind admission takes one root reference. A repeated head word is harmless
-            // here: no dependent field has been read and the reference is from the current root.
-            let admitted = self.encoding.pack(available - 1, id);
-            if !self.claim_pop(head, expected, admitted) {
-                continue;
-            }
-            let epoch_id = self.record_epoch(id);
-            if available == 1 {
-                self.clear_admitted_pop(head, admitted, id);
-            } else if let Some(top) =
-                self.remove_pinned(head, admitted, available - 1, id, epoch_id)
-            {
-                return Some(top);
-            }
-            self.retain_epoch_from_record(id, epoch_id);
-            self.release_record(id, 1);
-            break epoch_id;
-        };
-        loop {
-            let expected = head.fast.tagged.current();
-            let (available, id) = self.encoding.unpack(expected);
-            if expected == self.empty() {
-                break;
-            }
-            if !self.pin(head, expected, id) {
-                continue;
-            }
-            if self.record_epoch(id) != epoch_id {
-                self.release_record(id, 1);
-                break;
-            }
-            if available == 0 {
-                self.clear_pinned(head, expected, id);
-                break;
-            }
-            if let Some(top) = self.remove_pinned(head, expected, available, id, epoch_id) {
-                self.release_epoch(epoch_id);
-                return Some(top);
-            }
-            self.release_record(id, 1);
-        }
-        Some(self.finish_detached_pop(head, epoch_id))
-    }
-
     pub(super) fn detach(&self, head: &LifoHead) -> u32 {
         match head.fast.detach_tagged() {
             Ok(slot) => slot,

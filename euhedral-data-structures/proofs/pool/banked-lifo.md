@@ -15,12 +15,15 @@ the slot out of circulation until publication.
 - [Cohort admission](cohort-admission.md) and [cohort removal](cohort-removal.md)
 
 Release verification covers tagged push, pop, and detach, cohort admission,
-root removal and clear, suffix installation, and detached pop.
-The actual head CAS proofs track transfers of slot actors and idle
-raw-pin rights. The actor census still needs to account for occupied
-metadata IDs at the same sampled revision. The shared push connects both
-selector paths to public free-index return. The public pop and drain
-loops and size-class payload handoff still need composition. The
-free-index and size-class bitmap proofs cover their own checkout and
-return boundaries.
+root removal and clear, suffix installation, detached pop, and the full
+`BankedLifo::push` and `BankedLifo::pop` paths including first rollover and
+the cohort retry loops (`push_cohort` and `pop_cohort`).
+The actual head CAS proofs track transfers of slot actors, idle raw-pin
+rights, and private head counts. The actor census still needs to account for
+occupied metadata IDs at the same sampled revision. Both shared push and
+shared pop connect the tagged and cohort selector paths to public
+`FreeIndexStack::push` and `FreeIndexStack::pop`. `BankedLifo::detach`,
+`SizeClassPool` push/pop/drain composition, and system-wide progress remain
+separate obligations. The free-index and size-class bitmap proofs cover their
+own checkout and return boundaries.
 [Free-index bitmap](free-index-stack.md) | [Size-class slot ownership](size-class-pool.md)
