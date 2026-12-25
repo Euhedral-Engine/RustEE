@@ -10,6 +10,7 @@ use std::cell::UnsafeCell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
+#[cfg(loom)]
 use std::ops::{Deref, DerefMut};
 #[cfg(not(loom))]
 use vstd::cell::pcell::PointsTo as PayloadPointsTo;
@@ -49,7 +50,7 @@ mod flag;
 mod guard;
 
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
-use self::flag_erased::{ClaimToken, FlagInvariant, Instance};
+use self::flag_erased::{ClaimToken, FlagInvariant, FlagRead, Instance, SharedMode, UnsharedMode};
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 pub(super) use self::flag_erased::{FailedRead, ReleaseOwner, ReleasedMessage};
 
@@ -57,6 +58,9 @@ pub(super) use self::flag_erased::{FailedRead, ReleaseOwner, ReleasedMessage};
 mod flag_erased {
     pub(super) type Instance = ();
     pub(super) type ClaimToken = ();
+    pub(super) type UnsharedMode = ();
+    pub(super) type SharedMode = ();
+    pub(super) type FlagRead = ();
     pub(in crate::sync) type FailedRead = ();
     pub(in crate::sync) type ReleasedMessage = ();
     pub(in crate::sync) type ReleaseOwner = ();
@@ -64,16 +68,24 @@ mod flag_erased {
 }
 
 #[cfg(verus_keep_ghost)]
-pub(super) use ownership::ReleaseOwner;
+pub use guard::UnsharedClaimCell;
+#[cfg(verus_keep_ghost)]
+pub use ownership::{ClaimSample, ReleaseData, ReleaseOwner, ReleaseRole};
 
 #[cfg(verus_keep_ghost)]
 pub(super) type Instance = ownership::ClaimOwnership::Instance;
 #[cfg(verus_keep_ghost)]
 pub(super) type ClaimToken = ownership::ClaimOwnership::guard;
 #[cfg(verus_keep_ghost)]
-pub(super) type FailedRead = ownership::ClaimOwnership::failed_reads;
+pub(super) type UnsharedMode = ownership::ClaimOwnership::unshared;
 #[cfg(verus_keep_ghost)]
-pub(super) type ReleasedMessage = ownership::ClaimOwnership::released_messages;
+pub(super) type SharedMode = ownership::ClaimOwnership::shared;
+#[cfg(verus_keep_ghost)]
+pub type FailedRead = ownership::ClaimOwnership::failed_reads;
+#[cfg(verus_keep_ghost)]
+pub type FlagRead = ownership::ClaimOwnership::observed_states;
+#[cfg(verus_keep_ghost)]
+pub type ReleasedMessage = ownership::ClaimOwnership::released_messages;
 verus! {
 #[cfg(verus_keep_ghost)]
 pub(super) type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInvariant<
@@ -182,15 +194,19 @@ impl<T> ClaimPayload<T> {
     #[verifier::external_body]
     fn borrow_mut<'a>(
         &'a self,
-        Tracked(held): Tracked<&'a mut (ClaimToken, PayloadPointsTo<T>)>,
+        _token: &'a mut guard::GuardToken<T>,
         Tracked(view): Tracked<ViewSeen>,
     ) -> (value: &'a mut T)
-        requires old(held).1.id() == self.id(), view@.contains(old(held).0.value().1),
+        requires
+            old(_token).0@.is_some(),
+            old(_token).0@.unwrap().1.id() == self.id(),
+            view@.contains(old(_token).0@.unwrap().0.value().1),
         ensures
-            final(held).0 == old(held).0,
-            final(held).1.id() == self.id(),
-            *value == *old(held).1.value(),
-            *final(value) == *final(held).1.value(),
+            final(_token).0@.is_some(),
+            final(_token).0@.unwrap().0 == old(_token).0@.unwrap().0,
+            final(_token).0@.unwrap().1.id() == self.id(),
+            *value == *old(_token).0@.unwrap().1.value(),
+            *final(value) == *final(_token).0@.unwrap().1.value(),
         opens_invariants none
         no_unwind
     {
@@ -199,12 +215,18 @@ impl<T> ClaimPayload<T> {
     }
 
     #[verifier::external_body]
-    fn get_mut(&mut self) -> &mut T {
+    fn get_mut(&mut self) -> &mut T
+        opens_invariants none
+        no_unwind
+    {
         self.raw.0.get_mut()
     }
 
     #[verifier::external_body]
-    fn into_inner(self) -> T {
+    fn into_inner(self) -> T
+        opens_invariants none
+        no_unwind
+    {
         self.raw.0.into_inner()
     }
 }
@@ -239,15 +261,9 @@ pub struct ClaimCell<T> {
 // sharing the cell moves the `T` between threads without ever aliasing it.
 unsafe impl<T: Send> Sync for ClaimCell<T> {}
 
+#[cfg(loom)]
 impl<T> ClaimCell<T> {
     /// A free cell holding `value`.
-    #[cfg(not(loom))]
-    pub const fn new(value: T) -> Self {
-        Self::new_with_namespace(value, Ghost::assume_new())
-    }
-
-    /// A free cell holding `value`.
-    #[cfg(loom)]
     pub fn new(value: T) -> Self {
         Self {
             claimed: AtomicBool::new(false),
@@ -259,11 +275,6 @@ impl<T> ClaimCell<T> {
     /// the call returns. Never waits.
     #[inline]
     pub fn try_claim(&self) -> Option<ClaimGuard<'_, T>> {
-        #[cfg(not(loom))]
-        {
-            self.try_claim_ordered(&mut LocalOrder::begin())
-        }
-        #[cfg(loom)]
         self.claimed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
@@ -273,21 +284,9 @@ impl<T> ClaimCell<T> {
             })
     }
 
-    #[cfg(not(loom))]
-    #[inline]
-    pub(super) fn try_claim_ordered(&self, order: &mut LocalOrder) -> Option<ClaimGuard<'_, T>> {
-        let (guard, _, _, _) = self.try_claim_event(order, Tracked::assume_new());
-        guard
-    }
-
     /// Whether a claim is held now; a hint, since it may change before the caller acts on it.
     #[inline]
     pub fn is_claimed(&self) -> bool {
-        #[cfg(not(loom))]
-        {
-            self.claimed.is_claimed()
-        }
-        #[cfg(loom)]
         self.claimed.load(Ordering::Relaxed)
     }
 
@@ -304,6 +303,7 @@ impl<T> ClaimCell<T> {
     }
 }
 
+#[cfg(loom)]
 impl<T: Default> Default for ClaimCell<T> {
     fn default() -> Self {
         Self::new(T::default())
@@ -346,39 +346,35 @@ unsafe impl<T: Send> Send for ClaimGuard<'_, T> {}
 // SAFETY: a shared reference to the guard gives `&T`, which is `Send` exactly when `T` is `Sync`.
 unsafe impl<T: Sync> Sync for ClaimGuard<'_, T> {}
 
+#[cfg(loom)]
 impl<T> ClaimGuard<'_, T> {
     /// Gives the claim back with a release store followed by a sequentially consistent fence.
     /// The fence orders the release before later rechecks.
     #[inline]
     pub fn release_seq_cst(self) {
-        #[cfg(not(loom))]
-        {
-            self.release_seq_cst_ordered(&mut LocalOrder::begin());
-        }
-        #[cfg(loom)]
-        {
-            let cell = self.cell;
-            mem::forget(self);
-            cell.claimed.store(false, Ordering::Release);
-            fence(Ordering::SeqCst);
-        }
-    }
-
-    #[cfg(not(loom))]
-    #[inline]
-    pub(super) fn release_seq_cst_ordered(self, order: &mut LocalOrder) {
-        self.release_seq_cst_event(order);
+        let cell = self.cell;
+        mem::forget(self);
+        cell.claimed.store(false, Ordering::Release);
+        fence(Ordering::SeqCst);
     }
 }
 
 #[cfg(not(loom))]
 verus! {
 
-impl<T> ClaimGuard<'_, T> {
+impl<'a, T> ClaimGuard<'a, T> {
+    #[verifier::type_invariant]
+    pub(super) closed spec fn holds_payload(&self) -> bool {
+        &&& self.cell.intact()
+        &&& self.token.0@.is_some()
+        &&& self.cell.claimed.owns(self.token.0@.unwrap().0)
+        &&& self.token.0@.unwrap().1.id() == self.cell.value.id()
+    }
+
     #[inline(always)]
     #[verifier::external_body]
     fn use_view(&self) -> (view: Tracked<ViewSeen>)
-        requires self.active(),
+        requires self.holds_payload(),
         ensures self.ready(view@@),
         opens_invariants none
         no_unwind
@@ -389,46 +385,42 @@ impl<T> ClaimGuard<'_, T> {
 
     #[inline(always)]
     #[verifier::external_body]
-    fn finish_release(self)
-        requires self.token.0@.is_none(),
+    fn into_parts(self) -> (parts: (&'a ClaimCell<T>, guard::GuardToken<T>, Tracked<Option<SlotToken>>))
+        requires self.holds_payload(),
+        ensures
+            parts.0 == self.cell,
+            parts.1 == self.token,
+            parts.2 == self.occupancy,
         opens_invariants none
         no_unwind
     {
+        let cell = self.cell;
+        let token = guard::GuardToken(Tracked::assume_new());
+        let occupancy = Tracked::assume_new();
         mem::forget(self);
+        (cell, token, occupancy)
     }
 }
 
 } // verus!
 
+#[cfg(loom)]
 impl<T> Deref for ClaimGuard<'_, T> {
     type Target = T;
 
     #[inline]
     fn deref(&self) -> &T {
-        #[cfg(not(loom))]
-        {
-            self.borrow_payload()
-        }
-        #[cfg(loom)]
         // SAFETY: the guard holds the cell's claim, so it is the only access to the value.
-        unsafe {
-            &*self.cell.value.get()
-        }
+        unsafe { &*self.cell.value.get() }
     }
 }
 
+#[cfg(loom)]
 impl<T> DerefMut for ClaimGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        #[cfg(not(loom))]
-        {
-            self.borrow_payload_mut()
-        }
-        #[cfg(loom)]
         // SAFETY: as in `deref`, and `&mut self` makes the borrow exclusive.
-        unsafe {
-            &mut *self.cell.value.get()
-        }
+        unsafe { &mut *self.cell.value.get() }
     }
 }
 
@@ -438,7 +430,14 @@ impl<T> Drop for ClaimGuard<'_, T> {
         #[cfg(not(loom))]
         {
             let mut order = LocalOrder::begin();
-            self.release_inner(&mut order);
+            let view = self.use_view();
+            guard::release_parts(
+                self.cell,
+                &mut self.token,
+                &mut self.occupancy,
+                view,
+                &mut order,
+            );
         }
         #[cfg(loom)]
         self.cell.claimed.store(false, Ordering::Release);

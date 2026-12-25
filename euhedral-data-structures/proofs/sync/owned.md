@@ -1,10 +1,11 @@
 # Owned state
 
-A verified [`Owned`](../../src/sync/owned.rs) caller holds a permission for the cell
+A verified [`Owned`](../../src/sync/owned.rs) caller holds an [`OwnedPermission`](../../src/sync/mod.rs) for the cell
 and a thread view. Each access requires the caller's view to include the prior
 owner's access. Reads use a positive share and writes require the full
 permission. A write callback's result and final mutable reference value agree
-with the returned proof state. Each access supplies the view for the next handoff.
+with the returned proof state. Each access supplies the view for the next handoff,
+and `get` is proven `no_unwind`.
 
 Plain Rust callers establish the ordering required by the safety contract.
 During a write, access goes through the callback's reference, including access

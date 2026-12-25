@@ -99,6 +99,9 @@ tokenized_state_machine!(ClaimOwnership {
         #[sharding(constant)]
         pub atomic: AtomicPointsTo<bool>,
 
+        #[sharding(constant)]
+        pub initial_stamp: nat,
+
         #[sharding(variable)]
         pub current: (nat, bool, ThreadView, AtomicHistory<bool>, Option<ReleaseData>),
 
@@ -113,26 +116,70 @@ tokenized_state_machine!(ClaimOwnership {
 
         #[sharding(persistent_set)]
         pub samples: Set<ClaimSample>,
+
+        #[sharding(option)]
+        pub unshared: Option<()>,
+
+        #[sharding(persistent_option)]
+        pub shared: Option<()>,
+
+        #[sharding(persistent_set)]
+        pub observed_states: Set<(nat, bool)>,
     }
 
     init! {
         start(initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {
+            require atomic.hist().is_singleton(initial, (false, message));
             init atomic = atomic;
+            init initial_stamp = initial;
             init current = (initial, false, message, atomic.hist(), None);
             init failed_reads = Set::empty();
             init released_messages = Set::empty();
             init guard = None;
             init samples = Set::empty();
+            init unshared = Some(());
+            init shared = None;
+            init observed_states = Set::empty();
+        }
+    }
+
+    transition! {
+        share() {
+            remove unshared -= Some(());
+            add shared (union)= Some(());
         }
     }
 
     transition! {
         claim(source: nat, message: ThreadView) {
+            have shared >= Some(());
             require pre.current.0 == source && !pre.current.1;
             require !pre.current.3.contains_timestamp(source + 1);
             require forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t <= source;
             update current = (source + 1, true, message, pre.current.3.insert(source + 1, true, message), None);
             add guard += Some((source + 1, message));
+        }
+    }
+
+    transition! {
+        claim_initial(source: nat, message: ThreadView) {
+            remove unshared -= Some(());
+            add shared (union)= Some(());
+            require pre.current.0 == source && !pre.current.1;
+            require !pre.current.3.contains_timestamp(source + 1);
+            require forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t <= source;
+            update current = (source + 1, true, message, pre.current.3.insert(source + 1, true, message), None);
+            add guard += Some((source + 1, message));
+        }
+    }
+
+    property! {
+        unshared_is_initial() {
+            have unshared >= Some(());
+            assert pre.current.0 == pre.initial_stamp
+                && !pre.current.1
+                && pre.current.4.is_none()
+                && (forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t == pre.initial_stamp);
         }
     }
 
@@ -198,6 +245,41 @@ tokenized_state_machine!(ClaimOwnership {
         }
     }
 
+    transition! {
+        observe_state(stamp: nat, claimed: bool) {
+            require pre.current.3.get_value(stamp) == Some(claimed);
+            add observed_states (union)= set { (stamp, claimed) };
+        }
+    }
+
+    property! {
+        observed_state_in_history(entry: (nat, bool)) {
+            have observed_states >= set { entry };
+            assert pre.current.3.get_value(entry.0) == Some(entry.1);
+        }
+    }
+
+    #[invariant]
+    pub fn unshared_excludes_claims(&self) -> bool {
+        &&& self.unshared.is_some() != self.shared.is_some()
+        &&& self.unshared.is_some() ==> {
+            &&& self.current.0 == self.initial_stamp
+            &&& !self.current.1
+            &&& self.current.3.get_value(self.initial_stamp) == Some(false)
+            &&& self.current.4.is_none()
+            &&& self.guard.is_none()
+            &&& self.released_messages.is_empty()
+            &&& self.failed_reads.is_empty()
+            &&& forall|t: nat| #[trigger] self.current.3.contains_timestamp(t) ==> t == self.initial_stamp
+        }
+    }
+
+    #[invariant]
+    pub fn observed_states_stay_in_history(&self) -> bool {
+        forall|entry: (nat, bool)| #[trigger] self.observed_states.contains(entry)
+            ==> self.current.3.get_value(entry.0) == Some(entry.1)
+    }
+
     #[invariant]
     pub fn release_messages_stay_in_history(&self) -> bool {
         forall|released: ReleaseData| #[trigger] self.released_messages.contains(released)
@@ -227,7 +309,12 @@ tokenized_state_machine!(ClaimOwnership {
     }
 
     #[inductive(start)]
-    fn start_inductive(post: Self, initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {}
+    fn start_inductive(post: Self, initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {
+        broadcast use group_view_history;
+    }
+
+    #[inductive(share)]
+    fn share_inductive(pre: Self, post: Self) {}
 
     #[inductive(claim)]
     fn claim_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {
@@ -238,6 +325,27 @@ tokenized_state_machine!(ClaimOwnership {
             assert(pre.current.3.contains_timestamp(old.stamp));
             retain_release(pre.current.3, old, source + 1, true, message);
         }
+        assert forall|entry: (nat, bool)| #[trigger] post.observed_states.contains(entry)
+            implies post.current.3.get_value(entry.0) == Some(entry.1) by {
+            assert(pre.current.3.get(entry.0).is_some());
+            assert(pre.current.3.contains_timestamp(entry.0));
+        }
+    }
+
+    #[inductive(claim_initial)]
+    fn claim_initial_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {
+        broadcast use group_view_history;
+        assert forall|old: ReleaseData| #[trigger] post.released_messages.contains(old)
+            implies release_still_in_history(post.current.3, old) by {
+            assert(pre.current.3.get(old.stamp).is_some());
+            assert(pre.current.3.contains_timestamp(old.stamp));
+            retain_release(pre.current.3, old, source + 1, true, message);
+        }
+        assert forall|entry: (nat, bool)| #[trigger] post.observed_states.contains(entry)
+            implies post.current.3.get_value(entry.0) == Some(entry.1) by {
+            assert(pre.current.3.get(entry.0).is_some());
+            assert(pre.current.3.contains_timestamp(entry.0));
+        }
     }
 
     #[inductive(release)]
@@ -247,6 +355,11 @@ tokenized_state_machine!(ClaimOwnership {
             implies post.current.3.get_value(source) == Some(true) by {
             assert(pre.current.3.get(source).is_some());
             assert(pre.current.3.contains_timestamp(source));
+        }
+        assert forall|entry: (nat, bool)| #[trigger] post.observed_states.contains(entry)
+            implies post.current.3.get_value(entry.0) == Some(entry.1) by {
+            assert(pre.current.3.get(entry.0).is_some());
+            assert(pre.current.3.contains_timestamp(entry.0));
         }
         let history = post.current.3;
         assert forall|t: nat| #[trigger] history.contains_timestamp(t) && t < data.stamp
@@ -266,10 +379,20 @@ tokenized_state_machine!(ClaimOwnership {
     fn sample_after_release_inductive(pre: Self, post: Self, released: ReleaseData) {}
 
     #[inductive(observe_failure)]
-    fn observe_failure_inductive(pre: Self, post: Self, source: nat) {}
+    fn observe_failure_inductive(pre: Self, post: Self, source: nat) {
+        broadcast use group_view_history;
+        if pre.unshared.is_some() {
+            assert(pre.current.3.get(source).is_some());
+            assert(pre.current.3.contains_timestamp(source));
+            assert(source == pre.initial_stamp);
+        }
+    }
+
+    #[inductive(observe_state)]
+    fn observe_state_inductive(pre: Self, post: Self, stamp: nat, claimed: bool) {}
 });
 
-objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messages, samples });
+objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messages, samples, unshared, shared, observed_states });
 
 pub struct FlagPredicate;
 

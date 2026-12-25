@@ -106,6 +106,18 @@ impl<T> LifecycleRwLock<T> {
 
 }
 
+impl<T: Default> Default for LifecycleMutex<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T: Default> Default for LifecycleRwLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
 } // verus!
 
 #[verus_verify]

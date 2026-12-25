@@ -268,6 +268,8 @@ euhedral-data-structures/src/queues/verus/ownership.rs Slot objective
 euhedral-data-structures/src/queues/verus/ownership.rs Window objective
 euhedral-data-structures/src/sync/lifecycle.rs GrantedAccess objective
 euhedral-data-structures/src/sync/lifecycle.rs LockCall objective
+euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExColdGuard objective
+euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExHotGuard objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExMutex objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExMutexGuard objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExPoisonError objective

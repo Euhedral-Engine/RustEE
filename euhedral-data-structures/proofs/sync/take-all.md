@@ -1,18 +1,26 @@
 # TakeAllStack
 
 An intrusive push owns its node's link until its release compare-and-exchange
-publishes that node. A failed exchange gives the next observed head and leaves
-the link with the push. If the push discovers a seal, it restores the original
-link before handing back the node. Per-node link ownership excludes aliasing
-among in-flight offers and admitted nodes. Each push receives one reservation
-right with its incoming link and spends it on its single offer, so one lease
-cannot be offered twice.
+publishes that node. Under `not(loom)`, all public [`Link`](../../src/sync/take_all/link_access.rs),
+[`TakeAllStack`](../../src/sync/take_all/operations.rs), and [`Taken`](../../src/sync/take_all/checked.rs)
+operational methods (`Link::{new, default}`, `TakeAllStack::{new, default, reopen, sealed, push, seal}`,
+`Taken::{next_owned, Iterator::next}`) are verified directly in `proven` code. Verified callers of
+`unsafe fn push` supply the node's `LinkLease`, `ViewSeen`, and `FreshLink` reservation right via
+ghost/tracked arguments, and callers of `unsafe fn reopen` supply the epoch `Reset` and `ViewSeen`
+directly rather than conjuring them inside a trusted wrapper. A failed exchange gives the next
+observed head and leaves the link with the push. If the push discovers a seal, it restores the
+original link before handing back the node. Per-node link ownership excludes aliasing among
+in-flight offers and admitted nodes. Each push spends its reservation right on its single offer,
+so one lease cannot be offered twice.
 
 The winning acquire-release compare-and-exchange closes the stack and acquires
 all the link permissions in the admitted chain. Each intervening pointer
 update carries the view it read as well as the newly published link. The
-taken list reads each link before releasing that node and yields the nodes
-newest first. The owner must iterate the list to recover its intrusive nodes.
+taken list carries a type invariant over its owned chain, borrows the node's link
+before mutating its state so unwinding in `Linked::link` leaves the list valid,
+reads each link under `no_unwind` permission access before releasing that node,
+and yields the nodes newest first via both `Iterator::next` and `next_owned`.
+The owner must iterate the list to recover its intrusive nodes.
 
 Every seal attempt holds an exclusive ticket. A successful exchange consumes
 that ticket, records its identity in the durable receipt, and hands the chain

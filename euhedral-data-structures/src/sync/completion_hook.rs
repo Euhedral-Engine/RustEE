@@ -315,7 +315,7 @@ impl CompletionHook {
     fn claim_slot(&self, _order: &mut HookOrder) -> Option<ClaimGuard<'_, Option<StoredCallback>>> {
         #[cfg(not(loom))]
         {
-            self.protocol.slot.try_claim_ordered(_order)
+            self.protocol.slot.try_claim()
         }
         #[cfg(loom)]
         self.slot.try_claim()

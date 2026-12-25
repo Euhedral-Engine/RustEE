@@ -1,7 +1,7 @@
 // verus: proven
 //! A stop publication has a successor exchange at the final claim release.
 
-use super::head::Head;
+use super::Mailbox;
 use super::protocol::Failure;
 use super::types::{ClaimSnapshot, ExchangeStep, Observation};
 use crate::sync::ClaimCell;
@@ -56,7 +56,7 @@ proof fn flag_at_capture(tracked sample: &ClaimSnapshot) -> (flag: (nat, bool))
 }
 
 pub(super) proof fn stopped_at_final_release<T, S>(
-    tracked mailbox: &Head<T>,
+    tracked mailbox: &Mailbox<T>,
     claim: &ClaimCell<S>,
     tracked credit: OpenInvariantCredit,
     tracked published: &Observation,

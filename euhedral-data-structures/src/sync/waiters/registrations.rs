@@ -6,8 +6,10 @@ use super::notification::unpark;
 #[cfg(verus_keep_ghost)]
 use super::specifications::same_thread_spec;
 use super::{Registration, Waiters, same_live_registration, same_thread};
+use crate::collections::vec_support::vec_remove;
 use acquisition::WakeRemaining;
 pub(super) use acquisition::{LockedList, WakeOne};
+use core::mem::replace;
 #[cfg(verus_keep_ghost)]
 use progress::WakeProgress;
 pub use progress::WakeReceipt;
@@ -15,7 +17,8 @@ use std::sync::Arc;
 use std::thread::Thread;
 use vstd::prelude::*;
 
-pub(super) use completion::{DrainReceipt, JoinReceipt, MembershipObservation, ReleaseReceipt};
+pub use completion::DrainReceipt;
+pub(super) use completion::{JoinReceipt, MembershipObservation, ReleaseReceipt};
 
 mod completion {
     use super::{Arc, Registration, Registrations, Waiters};
@@ -567,6 +570,33 @@ impl Registrations {
         Self { entries: Vec::new() }
     }
 
+    #[allow(
+        clippy::mem_replace_with_default,
+        reason = "Verus specifies core::mem::replace"
+    )]
+    pub(super) fn drain_storage(&mut self) -> (entries: Vec<Arc<Registration>>)
+        ensures
+            entries@ == old(self).entries(),
+            final(self).entries().len() == 0,
+            final(self).unique_threads(),
+    {
+        replace(&mut self.entries, Vec::new())
+    }
+
+    fn remove_storage(&mut self, index: usize) -> (removed: Arc<Registration>)
+        requires
+            index < old(self).entries().len(),
+            Registrations::unique(old(self).entries().remove(index as int)),
+        ensures
+            removed == old(self).entries()[index as int],
+            final(self).entries() == old(self).entries().remove(index as int),
+            final(self).unique_threads(),
+        opens_invariants none
+        no_unwind
+    {
+        vec_remove(&mut self.entries, index)
+    }
+
     fn register(&mut self, thread: &Thread) -> (out: (Arc<Registration>, bool, Tracked<Option<RemovalAuthority>>))
         requires old(self).unique_threads(),
         ensures
@@ -718,7 +748,7 @@ impl Registrations {
                         assert(first < second);
                     }
             }
-            self.remove_storage(index);
+            let _removed = self.remove_storage(index);
             proof {
                 assert forall|i: int| 0 <= i < self.entries().len() implies
                     !same_registration(#[trigger] self.entries()[i], *registration) by {
@@ -736,6 +766,21 @@ impl Registrations {
         } else {
             Ghost(None)
         }
+    }
+}
+
+impl Waiters {
+    /// Creates an empty waiter list.
+    pub const fn new() -> Self {
+        Self {
+            threads: super::LifecycleMutex::new(Registrations::new()),
+        }
+    }
+}
+
+impl Default for Waiters {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

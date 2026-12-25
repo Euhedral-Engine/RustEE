@@ -6,7 +6,7 @@
     reason = "LIFECYCLE(C16): specifications of the standard lifecycle lock primitives"
 )]
 
-use super::HotScope;
+use super::{ColdGuard, HotGuard, HotScope, LifecycleMutex, LifecycleRwLock};
 use std::ops::{Deref, DerefMut};
 use std::sync::{
     Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
@@ -123,7 +123,40 @@ pub proof fn disjoint_rw_writers<T>(
         rw_write_owner(*old(writer)) != rw_write_owner(*other),
 {}
 
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExHotGuard(HotGuard);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExColdGuard(ColdGuard);
+
+pub assume_specification[HotScope::enter]() -> HotGuard
+    opens_invariants none
+    no_unwind
+;
+
+pub assume_specification[HotScope::leave]() -> ColdGuard
+    opens_invariants none
+    no_unwind
+;
+
+pub assume_specification[HotScope::active]() -> bool
+    opens_invariants none
+    no_unwind
+;
+
 pub assume_specification[HotScope::check_lifecycle_lock]()
+    opens_invariants none
+    no_unwind
+;
+
+pub assume_specification<T>[LifecycleMutex::<T>::new](value: T) -> LifecycleMutex<T>
+    opens_invariants none
+    no_unwind
+;
+
+pub assume_specification<T>[LifecycleRwLock::<T>::new](value: T) -> LifecycleRwLock<T>
     opens_invariants none
     no_unwind
 ;

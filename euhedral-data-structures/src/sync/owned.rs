@@ -171,6 +171,7 @@ impl<T: Copy> Owned<T> {
             updated@.0.fraction() == permission.fraction(),
             updated@.0.thread_view() == updated@.1@,
             updated@.1@.contains(seen@),
+        no_unwind
     )]
     pub unsafe fn get(&self) -> T {
         proof_decl! {
