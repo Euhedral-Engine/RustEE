@@ -197,7 +197,8 @@ impl BankedLifo {
         ensures
             final(view)@.contains(old(view)@), closed == receipt@.1.is_some(), closed == receipt@.2.is_some(),
             if closed {
-                old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 0nat)
+                &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == prior.0
+                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 0nat)
             } else {
                 *final(access) == *old(access)
             },
@@ -241,7 +242,10 @@ impl BankedLifo {
                     &&& actors_accounted(self.slot_actor_id(), self.capacity(),
                         ActorPhase::for_member(held.key()), receipt@.2.unwrap())
                     &&& previous.value().describes_debt(tagged.cohort_loc())
+                    &&& following.value().describes_debt(tagged.cohort_loc())
+                    &&& following.value().debt == previous.value().debt
                     &&& exact_debt(cas.prior_debt, previous.value(), self.debt_id())
+                    &&& exact_debt(cas.prior_debt, following.value(), self.debt_id())
                     &&& cas.prior_debt.is_some() ==> debt_on_head(
                         cas.prior_debt.unwrap().value(), self.encoding, self.free_records.keys(),
                         self.backing_id(), self.free_epochs.keys(), tagged.inline_registration())

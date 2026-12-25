@@ -122,6 +122,7 @@ pub(in crate::pool) open spec fn outside(
     owner: SlotCustody, directory: LinkDirectory, catalog: InstanceId, slot: nat, view: ThreadView,
 ) -> bool {
     slot_custody(owner, directory, catalog, slot, ActorPhase::Outside(slot as u32), view)
+        && owner.0.payload.is_none()
 }
 
 pub(in crate::pool) open spec fn valid_owners(
@@ -439,6 +440,15 @@ impl FreeIndexPush<'_> {
             self.after_bits() == if self.step.is_some() {
                 Some(self.step.unwrap().step().after)
             } else { None },
+            self.word_step() == if self.step.is_some() {
+                Some(self.step.unwrap().step())
+            } else { None },
+            self.word_steps() == if self.step.is_some() {
+                Some(self.step.unwrap().steps())
+            } else { None },
+            self.word_history() == if self.bitmap.is_some() {
+                Some(self.bitmap.unwrap().after.hist())
+            } else { None },
     {}
 
     /// The prior checkout bit at the bitmap RMW. Out-of-range requests skip that RMW.
@@ -478,6 +488,21 @@ impl FreeIndexPush<'_> {
     pub closed spec fn after_bits(self) -> Option<u64> {
         if self.step.is_some() { Some(self.step.unwrap().step().after) } else { None }
     }
+
+    /// The modification-order step recorded by an in-range return RMW.
+    pub closed spec fn word_step(self) -> Option<log::WordStep> {
+        if self.step.is_some() { Some(self.step.unwrap().step()) } else { None }
+    }
+
+    /// The per-word modification-order prefix recorded up to an in-range return RMW.
+    pub closed spec fn word_steps(self) -> Option<Map<nat, log::WordStep>> {
+        if self.step.is_some() { Some(self.step.unwrap().steps()) } else { None }
+    }
+
+    /// The physical bitmap word history immediately after an in-range return RMW.
+    pub closed spec fn word_history(self) -> Option<AtomicHistory<u64>> {
+        if self.bitmap.is_some() { Some(self.bitmap.unwrap().after.hist()) } else { None }
+    }
 }
 
 /// Receipt tying a winning stack pop to its unique checkout bit set in the bitmap.
@@ -505,6 +530,21 @@ impl FreeIndexPop {
             } else { None },
             self.word_log_id() == if self.step.is_some() {
                 Some(self.step.unwrap().log_id())
+            } else { None },
+            self.before_bits() == if self.step.is_some() {
+                Some(self.step.unwrap().step().before)
+            } else { None },
+            self.after_bits() == if self.step.is_some() {
+                Some(self.step.unwrap().step().after)
+            } else { None },
+            self.word_step() == if self.step.is_some() {
+                Some(self.step.unwrap().step())
+            } else { None },
+            self.word_steps() == if self.step.is_some() {
+                Some(self.step.unwrap().steps())
+            } else { None },
+            self.word_history() == if self.bitmap.is_some() {
+                Some(self.bitmap.unwrap().after.hist())
             } else { None },
     {}
 
@@ -534,6 +574,31 @@ impl FreeIndexPop {
     /// The per-word modification log identity updated by this pop.
     pub closed spec fn word_log_id(self) -> Option<InstanceId> {
         if self.step.is_some() { Some(self.step.unwrap().log_id()) } else { None }
+    }
+
+    /// The bitmap word value observed immediately before setting the checkout bit.
+    pub closed spec fn before_bits(self) -> Option<u64> {
+        if self.step.is_some() { Some(self.step.unwrap().step().before) } else { None }
+    }
+
+    /// The bitmap word value written when setting the checkout bit.
+    pub closed spec fn after_bits(self) -> Option<u64> {
+        if self.step.is_some() { Some(self.step.unwrap().step().after) } else { None }
+    }
+
+    /// The modification-order step recorded by a winning checkout RMW.
+    pub closed spec fn word_step(self) -> Option<log::WordStep> {
+        if self.step.is_some() { Some(self.step.unwrap().step()) } else { None }
+    }
+
+    /// The per-word modification-order prefix recorded up to a winning checkout RMW.
+    pub closed spec fn word_steps(self) -> Option<Map<nat, log::WordStep>> {
+        if self.step.is_some() { Some(self.step.unwrap().steps()) } else { None }
+    }
+
+    /// The physical bitmap word history immediately after a winning checkout RMW.
+    pub closed spec fn word_history(self) -> Option<AtomicHistory<u64>> {
+        if self.bitmap.is_some() { Some(self.bitmap.unwrap().after.hist()) } else { None }
     }
 
     pub(in crate::pool) proof fn distinct_checkouts(tracked &mut self, tracked other: &Self)

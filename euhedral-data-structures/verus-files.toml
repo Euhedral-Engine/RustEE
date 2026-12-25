@@ -52,6 +52,10 @@ proven = [
     "src/pool/banked_lifo/cohort_clear_admitted.rs",
     "src/pool/banked_lifo/cohort_clear_pinned.rs",
     "src/pool/banked_lifo/cohort_clear_pinned/proof.rs",
+    "src/pool/banked_lifo/cohort_detach.rs",
+    "src/pool/banked_lifo/cohort_detach/attempt.rs",
+    "src/pool/banked_lifo/cohort_detach/proof.rs",
+    "src/pool/banked_lifo/cohort_detach/retry.rs",
     "src/pool/banked_lifo/cohort_detached.rs",
     "src/pool/banked_lifo/cohort_detached/finish.rs",
     "src/pool/banked_lifo/cohort_detached/pop.rs",
@@ -90,6 +94,7 @@ proven = [
     "src/pool/banked_lifo/custody/settlement/trace.rs",
     "src/pool/banked_lifo/dispatch.rs",
     "src/pool/banked_lifo/dispatch/proof.rs",
+    "src/pool/banked_lifo/dispatch/proof/verus/attachment.rs",
     "src/pool/banked_lifo/dispatch/proof/verus/mod.rs",
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/epoch.rs",
@@ -216,9 +221,12 @@ proven = [
     "src/pool/size_class_pool/available_slots/credits/verus/reads.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/values.rs",
     "src/pool/size_class_pool/construction.rs",
+    "src/pool/size_class_pool/dispatch.rs",
     "src/pool/size_class_pool/proof.rs",
     "src/pool/size_class_pool/proof/verus/custody.rs",
     "src/pool/size_class_pool/proof/verus/mod.rs",
+    "src/pool/size_class_pool/proof/verus/vault.rs",
+    "src/pool/size_class_pool/proof/verus/vault_storage.rs",
     "src/pool/size_class_pool/return_slot.rs",
     "src/pool/size_class_pool/settle.rs",
     "src/pool/size_class_pool/value_slots.rs",
@@ -253,6 +261,7 @@ proven = [
     "tests/unit/pool/free_index_stack/dispatch.rs",
     "tests/unit/pool/free_index_stack/public_clients.rs",
     "tests/unit/pool/size_class_pool/admission.rs",
+    "tests/unit/pool/size_class_pool/public_clients.rs",
 ]
 
 [trusted]
@@ -277,6 +286,7 @@ proven = [
 "src/pool/return_drop/native.rs" = "81e19cc2416152ce83a751fae2485bb4643f149252e553fe80446c75470b63ba"
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
+"src/pool/size_class_pool/drain_guard.rs" = "31a20e86b1924cd3181bbcde406c49197ed1cc92cc7c48719a0882103b9a7fd3"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
 "src/queues/mod.rs" = "1e01157b3ac1d1daf97b9ec5fc4623d05cbbe5afb88a0a81ff3d520dcb04d301"
 "src/queues/partitioned/trusted.rs" = "5cba46228546eb5de87f1bd057b310dd44d5c8a473fabb88df52896fb1602bc1"

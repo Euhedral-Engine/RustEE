@@ -121,7 +121,8 @@ impl CohortActorEffect {
             },
             CohortAction::Drain => {
                 let prior = prior_access.unwrap();
-                prior.advanced(self.access.unwrap(), ordinal, 0nat)
+                &&& prior.private() ==> prior.count(ordinal) == available
+                &&& prior.advanced(self.access.unwrap(), ordinal, 0nat)
             },
             _ => self.access == prior_access,
         }

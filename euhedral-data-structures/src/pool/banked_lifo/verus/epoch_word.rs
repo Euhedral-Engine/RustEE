@@ -13,7 +13,7 @@ pub(in crate::pool::banked_lifo) use super::epoch_segments::{
 
 use super::super::references::ReferenceCount;
 use super::super::word::INIT;
-use super::backings::{BackingInvariant, RecordSupport};
+use super::backings::{BackingInvariant, MemberHandle, RecordSupport};
 use super::chain::LinkDirectory;
 use super::epoch_refs::EpochLease;
 use super::record_fields::FieldStamp;
@@ -75,13 +75,28 @@ pub(in crate::pool::banked_lifo) tracked enum EpochAccess<'a> {
     Permanent,
     Counted(tracked &'a EpochLease),
     Record(tracked &'a ReferenceCount, tracked &'a RecordSupport, tracked &'a BackingInvariant, ghost u64),
+    DrainRecord {
+        tracked count: &'a ReferenceCount,
+        tracked backing: &'a BackingInvariant,
+        ghost handle: MemberHandle,
+        ghost amount: u64,
+    },
 }
 
 impl EpochAccess<'_> {
     pub(in crate::pool::banked_lifo) open spec fn namespaces(self) -> ISet<int> {
         match self {
-            Self::Record(count, _, backing, _) => iset![count.namespace(), backing.namespace()],
+            Self::Record(count, _, backing, _)
+            | Self::DrainRecord { count, backing, .. } =>
+                iset![count.namespace(), backing.namespace()],
             _ => ISet::empty(),
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn drain_handle(self) -> Option<MemberHandle> {
+        match self {
+            Self::DrainRecord { handle, .. } => Some(handle),
+            _ => None,
         }
     }
 }

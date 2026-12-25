@@ -123,6 +123,11 @@ impl TaggedHead {
                 &&& encoding.valid(next.0, next.1) && encoding.word(next.0, next.1) == new
                 &&& CohortRecords::proposed_root(encoding, previous, next, self.record_registry(), action, proposal, old(vs)@, self.backing_id())
                 &&& edit.offered(action, self.inline_registration(), previous, encoding, self.record_log_id(), self.record_registry(), proposal, old(vs)@)
+                &&& action == CohortAction::Push ==> {
+                    let slot = proposal.unwrap().0.value().fields.slot;
+                    edit.owner.unwrap().attached_to(
+                        self.attachment(), slot.point.hist().value(slot.last) as nat, self.actor_registration().1, old(vs)@)
+                }
                 &&& proposal.is_some() ==> {
                     &&& registered_publication(proposal.unwrap().0.value(), self.registered_records())
                     &&& registered_epoch(proposal.unwrap().0.value(), self.registered_epochs(), self.inline_registration())
@@ -285,6 +290,8 @@ impl TaggedHead {
                     }
                     &&& effect.owner.is_some() ==> {
                         &&& owns_write(self.directory(), prior.value().tip.0 as nat, effect.owner.unwrap(), final(vs)@)
+                        &&& effect.owner.unwrap().attached_to(
+                            self.attachment(), prior.value().tip.0 as nat, self.actor_registration().1, final(vs)@)
                         &&& prior.value().tip.1 == Some(effect.owner.unwrap().publication())
                         &&& effect.owner.unwrap().write.value().at == edit.link.unwrap().load.timestamp
                         &&& effect.owner.unwrap().write.value().successor == following.value().tip.0

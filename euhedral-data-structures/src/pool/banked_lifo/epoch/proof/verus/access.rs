@@ -4,7 +4,7 @@
 use crate::pool::banked_lifo::epoch::Epoch;
 use crate::pool::banked_lifo::epoch_count::{EpochPred, State as CountState};
 use crate::pool::banked_lifo::references::ReferenceCount;
-use crate::pool::banked_lifo::trusted::backings::BackingPred;
+use crate::pool::banked_lifo::trusted::backings::{BackingPred, MemberHandle};
 use crate::pool::banked_lifo::trusted::chain::LinkDirectory;
 use crate::pool::banked_lifo::trusted::epoch_refs::{
     EpochIdentity, EpochLifetime, EpochPublication,
@@ -59,6 +59,18 @@ impl Epoch {
                 &&& unit.unwrap().publication.value().epoch.key == self.key()
                 &&& unit.unwrap().publication.value().epoch.birth.is_some()
             },
+            EpochAccess::DrainRecord { count, backing, handle, amount } => {
+                let unit = handle.value().record();
+                &&& !self.permanent()
+                &&& count.wf() && self.ref_count().owns_backing(*backing)
+                &&& count.backing_id() == backing.constant().1
+                &&& count.namespace() != backing.namespace()
+                &&& count.namespace() != self.ref_count().namespace()
+                &&& handle.instance_id() == backing.constant().1
+                &&& unit.is_some() && unit.unwrap().acquired(count, view, amount)
+                &&& unit.unwrap().publication.value().epoch.key == self.key()
+                &&& unit.unwrap().publication.value().epoch.birth.is_some()
+            },
         }
     }
 
@@ -74,6 +86,9 @@ impl Epoch {
             EpochAccess::Record(count, support, _, amount) => {
                 support.snapshot().unwrap().forward(count, before, after, amount);
             },
+            EpochAccess::DrainRecord { count, handle, amount, .. } => {
+                handle.value().record().unwrap().forward(count, before, after, amount);
+            },
         }
     }
 
@@ -83,7 +98,7 @@ impl Epoch {
     {
         match access {
             EpochAccess::Permanent => { assert(self.permanent@.is_some()); },
-            EpochAccess::Counted(_) | EpochAccess::Record(..) => {},
+            EpochAccess::Counted(_) | EpochAccess::Record(..) | EpochAccess::DrainRecord { .. } => {},
         }
     }
 
@@ -94,6 +109,7 @@ impl Epoch {
                 EpochAccess::Permanent => None,
                 EpochAccess::Counted(lease) => Some(lease.pin.element().1),
                 EpochAccess::Record(_, support, _, _) => support.snapshot().unwrap().publication.value().epoch.birth,
+                EpochAccess::DrainRecord { handle, .. } => handle.value().record().unwrap().publication.value().epoch.birth,
             },
         }
     }
@@ -140,7 +156,7 @@ impl Epoch {
                 let tracked writer = match access {
                     EpochAccess::Permanent => self.permanent.borrow().tracked_borrow(),
                     EpochAccess::Counted(lease) => self.refs.writer(&count, *lease, view),
-                    EpochAccess::Record(..) => proof_from_false(),
+                    EpochAccess::Record(..) | EpochAccess::DrainRecord { .. } => proof_from_false(),
                 };
                 fields.1.0.agree(writer);
                 assert(self.access_reset(*access) == fields.1.0@);
@@ -181,7 +197,8 @@ impl Epoch {
         tracked &'a self, tracked count: &'a CountState, tracked access: &EpochAccess, view: ThreadView,
         tracked backing_credit: OpenInvariantCredit, tracked record_credit: OpenInvariantCredit,
     ) -> (tracked writer: &'a EpochWriter)
-        requires self.wf(), self.can_access(*access, view), EpochPred::inv(self.ref_count().key(), *count),
+        requires self.wf(), self.can_access(*access, view), !matches!(*access, EpochAccess::DrainRecord { .. }),
+            EpochPred::inv(self.ref_count().key(), *count),
         ensures writer.id() == self.key().writer, writer@.seen(view), writer@.live(),
             writer@ == self.access_reset(*access), writer@.birth == self.access_identity(*access).birth,
             writer@.pending.is_some(), writer@.domain.is_some(),
@@ -205,6 +222,43 @@ impl Epoch {
                 });
                 writer
             },
+            EpochAccess::DrainRecord { .. } => proof_from_false(),
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn live_writer_for_drain<'a>(
+        tracked &'a self, tracked count: &'a CountState, tracked access: &EpochAccess,
+        tracked member: Option<&MemberHandle>, view: ThreadView,
+        tracked backing_credit: OpenInvariantCredit, tracked record_credit: OpenInvariantCredit,
+    ) -> (tracked writer: &'a EpochWriter)
+        requires
+            self.wf(), self.can_access(*access, view),
+            matches!(*access, EpochAccess::DrainRecord { .. }) ==>
+                member.is_some() && access.drain_handle() == Some(*member.unwrap()),
+            EpochPred::inv(self.ref_count().key(), *count),
+        ensures writer.id() == self.key().writer, writer@.seen(view), writer@.live(),
+            writer@ == self.access_reset(*access), writer@.birth == self.access_identity(*access).birth,
+            writer@.pending.is_some(), writer@.domain.is_some(),
+        opens_invariants access.namespaces()
+    {
+        match access {
+            EpochAccess::DrainRecord { count: record, backing, amount, .. } => {
+                let tracked record_inv = record.proof_invariant();
+                let tracked handle = member.tracked_unwrap();
+                let tracked writer;
+                open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
+                    BackingPred::opened(backing.constant(), &registered);
+                    let tracked unit = BackingPred::member_record(&registered, handle);
+                    open_atomic_invariant_in_proof!(record_credit => record_inv.inner() => record_state => {
+                        let tracked lease = record.live_record(&record_state, unit, view, *amount);
+                        let tracked epoch = lease.borrow_epoch(view);
+                        let tracked pin = epoch.borrow_pin(view);
+                        writer = self.refs.writer(count, pin, view);
+                    });
+                });
+                writer
+            },
+            _ => self.live_writer(count, access, view, backing_credit, record_credit),
         }
     }
 }

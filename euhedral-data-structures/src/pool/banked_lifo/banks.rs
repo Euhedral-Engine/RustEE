@@ -254,6 +254,7 @@ impl FastHead {
                         let owner = outcome@.0.unwrap().effect.owner.unwrap();
                         let seen = outcome@.0.unwrap().seen;
                         &&& owns_write(self.tagged.directory(), slot as nat, owner, final(vs)@)
+                        &&& owner.attached_to(self.tagged.attachment(), slot as nat, self.tagged.actor_registration().1, final(vs)@)
                         &&& owner.publication().id == links@[slot as int].history_id()
                         &&& owner.publication().point.loc() == links@[slot as int].loc()
                         &&& owner.write.value().at == seen.load.timestamp
@@ -378,6 +379,7 @@ impl FastHead {
                     let tracked mutation = changed_at.0.tracked_unwrap();
                     mutation.extend(self.tagged.loc(), self.tagged.history_id(), before_change, after_change, initial, vs@);
                     owner.publication().preserve(mutation.event.store_message_view, vs@);
+                    owner.preserve_attachment(self.tagged.attachment(), slot as nat, self.tagged.actor_registration().1, mutation.event.store_message_view, vs@);
                     let tracked replaced = Some(TaggedPop { slot, mutation, seen: observed, effect });
                     let tracked granted = changed_at.2.single;
                 }
@@ -422,6 +424,9 @@ impl FastHead {
             changed ==> returning(self.tagged.actor_registration().0, expected as u32, result@.2.single.unwrap()),
             result@.1.describes(ChainEdit::Pop(seen, read_view), changed, expected as u32,
                 self.tagged.directory(), if changed { result@.0.unwrap().event.store_message_view } else { final(vs)@ }),
+            changed ==> result@.1.owner.unwrap().attached_to(
+                self.tagged.attachment(), expected as u32 as nat, self.tagged.actor_registration().1,
+                result@.0.unwrap().event.store_message_view),
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), authority.namespace()]
         no_unwind
     )]
@@ -538,6 +543,7 @@ impl FastHead {
             slot < self.capacity(),
             self.uses_link(node, slot),
             node.current_write_seen(input_owner, old(vs)@),
+            input_owner.attached_to(self.tagged.attachment(), slot as nat, self.tagged.actor_registration().1, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
             out.is_err() == returned@.0.is_some(),
@@ -564,6 +570,7 @@ impl FastHead {
                     &&& in_range(word, self.capacity())
                     &&& self.tagged.observes(word, returned@.1.unwrap(), final(vs)@)
                     &&& node.current_write_seen(returned@.0.unwrap(), final(vs)@)
+                    &&& returned@.0.unwrap().attached_to(self.tagged.attachment(), slot as nat, self.tagged.actor_registration().1, final(vs)@)
                 },
             },
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace(), node.namespace(), authority.namespace()]
@@ -588,6 +595,7 @@ impl FastHead {
                 slot < self.capacity(),
                 self.uses_link(node, slot),
                 node.current_write_seen(owner, vs@),
+                owner.attached_to(self.tagged.attachment(), slot as nat, self.tagged.actor_registration().1, vs@),
                 initial_write == input_owner.write.value().at,
                 owner.write.value().at >= initial_write,
         ))]
@@ -599,7 +607,10 @@ impl FastHead {
                 self.current_tagged()
             };
             proof_decl! { let tracked (receipt, _attempts) = current_receipt; }
-            proof! { owner.publication().preserve(earlier, vs@); }
+            proof! {
+                owner.publication().preserve(earlier, vs@);
+                owner.preserve_attachment(self.tagged.attachment(), slot as nat, self.tagged.actor_registration().1, earlier, vs@);
+            }
             let word = match current {
                 Ok(word) => word,
                 Err(cohort) => {
@@ -652,6 +663,7 @@ impl FastHead {
                 owner = chain_res.owner.tracked_unwrap();
                 actors = eff_single.tracked_unwrap();
                 owner.publication().preserve(last_write_view, vs@);
+                owner.preserve_attachment(self.tagged.attachment(), slot as nat, self.tagged.actor_registration().1, last_write_view, vs@);
             }
         }
     }
@@ -674,8 +686,10 @@ impl FastHead {
                     &&& outcome@.0.is_some() ==> {
                         let chain = outcome@.0.unwrap();
                         let mutation = outcome@.3.unwrap();
+                        &&& old(access).private() ==> old(access).count(self.tagged.actor_registration().1) == chain.order.len()
                         &&& old(access).advanced(*final(access), self.tagged.actor_registration().1, 0nat)
                         &&& chain.valid(self.tagged.directory(), final(vs)@)
+                        &&& chain.attached(self.tagged.attachment(), self.tagged.actor_registration().1, final(vs)@)
                         &&& top(chain.order) == slot
                         &&& outcome@.4.unwrap().dom().len() == chain.order.len()
                         &&& actors_accounted(self.tagged.actor_registration().0, self.capacity(),
@@ -780,6 +794,7 @@ impl FastHead {
                 proof! {
                     mutation.extend(self.tagged.loc(), self.tagged.history_id(), prior, vs@, initial, vs@);
                     removed.unwrap().preserve_view(self.tagged.directory(), mutation.event.store_message_view, vs@);
+                    removed.unwrap().preserve_attached(self.tagged.attachment(), self.tagged.actor_registration().1, mutation.event.store_message_view, vs@);
                 }
                 return {
                     proof_with! { |= Tracked((removed, None, None, Some(mutation), detached_actors)) }

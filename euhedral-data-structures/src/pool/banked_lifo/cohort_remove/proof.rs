@@ -13,6 +13,8 @@ use super::super::trusted::slot_actors::DirectRight;
 use super::super::trusted::tagged_actors::SlotActors;
 use super::super::trusted::{ActorPhase, CohortRoots};
 use super::super::{BankedLifo, LifoHead};
+use core::sync::atomic::Ordering;
+use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
@@ -90,8 +92,45 @@ impl<'a> RetainedPop<'a> {
     }
 }
 
+pub(in crate::pool::banked_lifo) tracked struct CohortEmptySample {
+    pub tracked sample: CohortSample,
+    pub ghost id: usize,
+    pub ghost entered: ThreadView,
+    pub ghost exited: ThreadView,
+}
+
+impl CohortEmptySample {
+    pub(in crate::pool::banked_lifo) open spec fn witnessed(
+        self, lifo: &BankedLifo, head: &LifoHead, min_view: ThreadView, max_view: ThreadView,
+    ) -> bool {
+        let sample = self.sample;
+        let word = sample.message.value().word;
+        &&& self.entered.contains(min_view)
+        &&& self.exited.contains(self.entered)
+        &&& max_view.contains(self.exited)
+        &&& sample.before.loc() == head.fast.tagged.cohort_loc()
+        &&& sample.after.loc() == head.fast.tagged.cohort_loc()
+        &&& sample.message.instance_id() == head.fast.tagged.record_log_id()
+        &&& sample.stored.instance_id() == head.fast.tagged.record_log_id()
+        &&& sample.message.key() == sample.event.load_timestamp
+        &&& sample.stored.key() == sample.event.load_timestamp + 1
+        &&& sample.stored.value().word == word
+        &&& sample.before.hist().is_max_timestamp(sample.event.load_timestamp)
+        &&& sample.after.hist().is_max_timestamp(sample.event.load_timestamp + 1)
+        &&& sample.event.success_order == Ordering::Acquire
+        &&& sample.event.failure_order.is_none()
+        &&& sample.event.weak.is_none()
+        &&& update_success(
+            sample.before, sample.after, self.entered, self.exited,
+            word, word, Ordering::Acquire, sample.event,
+        )
+        &&& lifo.encoding.valid(0, self.id)
+        &&& word == lifo.encoding.word(0, self.id)
+    }
+}
+
 pub(super) tracked struct AdmitOutcome<'a> {
-    pub tracked empty: Option<(CohortSample, Ghost<usize>)>,
+    pub tracked empty: Option<CohortEmptySample>,
     pub tracked removed: Option<SlotCustody>,
     pub tracked retained: Option<RetainedPop<'a>>,
 }
@@ -102,7 +141,7 @@ pub(super) tracked struct RetryOutcome<'a> {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortPop {
-    pub tracked empty: Option<(CohortSample, Ghost<usize>)>,
+    pub tracked empty: Option<CohortEmptySample>,
     pub tracked custody: Option<SlotCustody>,
 }
 

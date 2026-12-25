@@ -6,7 +6,11 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 use super::available_slots::AvailableSlots;
 #[cfg(verus_keep_ghost)]
@@ -141,8 +145,39 @@ impl ValueSlots {
     }
 
     pub(super) open spec fn owns_link(&self, idx: u32, link: LinkOwner, view: ThreadView) -> bool {
-        owns_write(self.link_directory(), idx as nat, link, view)
+        owns_write(self.link_directory(), idx as nat, link, view) && link.payload.is_none()
     }
+
+    pub(super) closed spec fn value_locations(&self) -> Seq<CellId> {
+        self.admission.value_locations()
+    }
+
+    pub(super) open spec fn published_at(
+        slots_id: InstanceId, value_locs: Seq<CellId>, idx: u32, value: PublishedValue,
+    ) -> bool {
+        &&& (idx as nat) < value_locs.len()
+        &&& value.lease.instance_id() == slots_id
+        &&& value.lease.element() == idx
+        &&& value.lease.value_owner().valid(value_locs[idx as int])
+        &&& value.lease.valid_publication()
+        &&& value.lease.value_owner().seen(value.view)
+        &&& value.view.contains(value.lease.released_view())
+    }
+
+    pub(super) proof fn published_to_at(&self, bitmap_ns: int, idx: u32, value: PublishedValue)
+        requires self.well_formed(bitmap_ns), self.published(idx, value),
+        ensures Self::published_at(self.identity(), self.value_locations(), idx, value),
+    {}
+
+    pub(super) proof fn published_from_at(&self, bitmap_ns: int, idx: u32, value: PublishedValue)
+        requires self.well_formed(bitmap_ns), Self::published_at(self.identity(), self.value_locations(), idx, value),
+        ensures self.published(idx, value),
+    {}
+
+    pub(super) proof fn project_value_locations_len(&self, bitmap_ns: int)
+        requires self.well_formed(bitmap_ns),
+        ensures self.value_locations().len() == self.capacity(),
+    {}
 
     pub(super) open spec fn checked_out(&self, idx: u32, checkout: SlotCheckout, view: ThreadView) -> bool {
         &&& self.owns(idx, checkout.lease)
@@ -247,6 +282,7 @@ impl ValueSlots {
                 let slots = result->Ok_0;
                 &&& slots.well_formed(bitmap_ns)
                 &&& slots.capacity() == capacity
+                &&& slots.value_locations().len() == capacity
                 &&& slots.link_directory() == directory
                 &&& slots.slot_actor_id() == catalog.id()
                 &&& slots.credit_ns() == credit_ns

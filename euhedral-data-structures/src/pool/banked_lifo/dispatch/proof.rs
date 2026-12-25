@@ -3,7 +3,10 @@
 
 mod verus;
 
-pub(super) use verus::{CohortPopFallback, CohortPublication};
+pub(in crate::pool) use verus::attachment::{SlotAttachment, slot_attachment};
+pub(super) use verus::{
+    CohortDetachFallback, CohortPopFallback, CohortPublication, checkout_detached_actors,
+};
 pub(in crate::pool) use verus::{
-    Popped, Pushed, ReadyOnRollover, SlotCustody, TaggedStep, slot_custody,
+    Detached, Popped, Pushed, ReadyOnRollover, SlotCustody, TaggedStep, slot_custody,
 };

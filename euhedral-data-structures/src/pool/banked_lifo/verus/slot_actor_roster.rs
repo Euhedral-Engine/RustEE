@@ -507,6 +507,7 @@ impl slot_actors::Instance {
             old(access).valid(), old(access).id() == self.id(),
         ensures
             actors_held_in(*self, ActorPhase::for_member(member), drained.0),
+            old(access).private() ==> old(access).count(head) == parked.dom().len(),
             old(access).advanced(*final(access), head, 0nat),
             final(enrolled).instance_id() == self.id(),
             final(enrolled).value() == old(enrolled).value().union_prefer_right(Map::new(parked.dom(), |_id: nat| member)),
@@ -558,6 +559,7 @@ impl slot_actors::Instance {
             },
         ensures
             actors_held_in(*self, phase, drained.0),
+            old(access).private() ==> old(access).count(head) == parked.dom().len(),
             old(access).advanced(*final(access), head, 0nat),
             drained.0.dom() == parked.dom(),
             drained.1.instance_id() == self.id() && drained.1.key() == head,

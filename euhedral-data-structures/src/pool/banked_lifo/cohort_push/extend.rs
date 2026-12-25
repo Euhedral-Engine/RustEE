@@ -56,6 +56,7 @@ impl BankedLifo {
         &&& finished.contains(entered)
         &&& receipt.retry.is_some() == !pushed
         &&& !pushed ==> self.holds_slot(slot, receipt.retry.unwrap(), ActorPhase::Reserved(slot), finished)
+            && receipt.retry.unwrap().0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), finished)
             && receipt.retry.unwrap().1 == actor
         &&& receipt.paid.contains(entered) && receipt.reserved.contains(receipt.paid)
         &&& receipt.compared_from.contains(receipt.reserved)
@@ -190,7 +191,9 @@ impl BankedLifo {
             head.initial_epoch.initial_seen(old(view)@),
             expected == self.encoding.word(available, id), expected != UNINITIALIZED,
             slot < self.capacity(), slot < self.links@.len(), *node == self.links@[slot as int],
-            node.current_write_seen(owner, old(view)@), floor.instance_id() == self.free_records.inventory_id(),
+            node.current_write_seen(owner, old(view)@),
+            owner.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
+            floor.instance_id() == self.free_records.inventory_id(),
             ({
                 let observed = pin.sample.unwrap().message;
                 &&& observed.instance_id() == head.fast.tagged.record_log_id()
@@ -212,6 +215,7 @@ impl BankedLifo {
             },
             receipt@.retry.is_some() == !pushed,
             !pushed ==> self.holds_slot(slot, receipt@.retry.unwrap(), ActorPhase::Reserved(slot), final(view)@)
+                && receipt@.retry.unwrap().0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                 && receipt@.retry.unwrap().1 == actor,
             self.extended_push_result(head, node, slot, expected, available, id, pin, owner, actor, floor,
                 old(view)@, final(view)@, pushed, receipt@),
@@ -249,6 +253,7 @@ impl BankedLifo {
             mark.element().1.preserve_links(entered, before);
             head.initial_epoch.forward_initial(entered, before);
             owner.point.get_timestamp_monotonic(before, entered);
+            owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), entered, before);
             let tracked mut current = owner;
             let ghost root = paid.observed.message.value();
             let ghost epoch = root_epoch(head.fast.tagged.inline_registration(), root.publication).identity;
@@ -295,6 +300,7 @@ impl BankedLifo {
             proof_decl! {
                 let tracked raw = if paid.idle.is_some() { paid.idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
                 current.point.get_timestamp_monotonic(view@, compared_from);
+                current.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), before, view@);
                 let tracked missed = ExtendedPush {
                     payment: paid.payment, paid: before, allocation, reserved, link: None, compared_from, settlement: None,
                     retry: Some((current, attempt.2.tracked_unwrap(), raw)), revision: None, handoff: None, released_from: compared_from,
@@ -310,6 +316,7 @@ impl BankedLifo {
             let tracked (loan, proposal, counter) = attempt.1.tracked_unwrap();
             self.project_record_at(proposed);
             let ghost link = Some(current.publication());
+            current.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), before, compared_from);
             let tracked edit = RootEdit { owner: Some(current), fresh: None,
                 ticket: None, observed: Some(paid.observed.message), link: None, adopted: None, read_view: before };
             let tracked token = access.take_out();
@@ -355,6 +362,7 @@ impl BankedLifo {
         proof_decl! {
             let tracked raw = if settled.idle.is_some() { settled.idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
             retry.point.get_timestamp_monotonic(view@, compared_from);
+            retry.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), compared_from, view@);
             let tracked receipt = ExtendedPush {
                 payment: paid.payment, paid: before, allocation, reserved, link, compared_from, settlement,
                 retry: Some((retry, returned_actor, raw)), revision: settled.revision, handoff: settled.handoff, released_from,

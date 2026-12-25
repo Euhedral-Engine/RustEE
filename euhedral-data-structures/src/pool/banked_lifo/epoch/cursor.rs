@@ -43,7 +43,8 @@ impl Epoch {
             Tracked(user): Tracked<&CursorUser>
             -> observed: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, CursorObservation)>
         requires
-            self.wf(), self.can_access(*access, old(vs)@), self.cursor_published(*access, old(vs)@),
+            self.wf(), self.can_access(*access, old(vs)@), !matches!(*access, EpochAccess::DrainRecord { .. }),
+            self.cursor_published(*access, old(vs)@),
             user.permits(self.access_identity(*access), self.access_pending_id(*access),
                 self.access_domain(*access), mask, order),
         ensures
@@ -56,6 +57,7 @@ impl Epoch {
             update_success(observed@.0@.0, observed@.0@.1, old(vs)@, final(vs)@,
                 result, result | mask, order, observed@.0@.2),
             observed@.1.ready(self, *access, final(vs)@), observed@.1.word == result | mask,
+            mask != 0 ==> ((result | mask) >> 32) as u32 == (mask >> 32) as u32,
             observed@.1.point == observed@.0@.1, observed@.1.at() == observed@.0@.2.load_timestamp + 1,
             self.cursor_published(*access, final(vs)@),
             (observed@.1.binding.value().directory, observed@.1.binding.value().limit) == user.domain(),
@@ -121,7 +123,8 @@ impl Epoch {
                 Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, Option<ReleasedBacking>)>
         requires
             self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(),
-            self.wf(), self.can_access(*access, old(vs)@), self.cursor_published(*access, old(vs)@),
+            self.wf(), self.can_access(*access, old(vs)@), !matches!(*access, EpochAccess::DrainRecord { .. }),
+            self.cursor_published(*access, old(vs)@),
             observed.ready(self, *access, read_view), observed.word == expected, old(vs)@.contains(read_view),
             pop.0.epoch() == self.access_identity(*access), Some(pop.0.instance()) == self.access_pending_id(*access),
             Some(pop.0.domain()) == self.access_domain(*access),
@@ -160,6 +163,8 @@ impl Epoch {
                         &&& effect@.1.unwrap().write.value().successor == next as u32
                         &&& owns_write(observed.binding.value().directory, expected as u32 as nat,
                             effect@.1.unwrap(), final(vs)@)
+                        &&& effect@.1.unwrap().attached_to(observed.binding.value().attachment,
+                            expected as u32 as nat, observed.binding.value().ordinal, final(vs)@)
                     },
                     Err(actual) => {
                         &&& actual != expected && before == after

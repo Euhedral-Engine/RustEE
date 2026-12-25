@@ -58,6 +58,7 @@ impl BankedLifo {
             tag(mark.element().1.word) == COHORT, head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
             head.initial_epoch.initial_seen(old(view)@),
             self.holds_slot(slot, input, ActorPhase::Reserved(slot), old(view)@),
+            input.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
             slot < self.links@.len(), *node == self.links@[slot as int],
         ensures
             final(view)@.contains(old(view)@),
@@ -99,6 +100,7 @@ impl BankedLifo {
             let ghost pair = (available, id);
             let tracked floor = initial.census.tracked_borrow().record_snapshot();
             input.0.point.get_timestamp_monotonic(sampled, entered);
+            input.0.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), entered, sampled);
             assert(id == self.encoding.empty_id() ==> available == 0);
         }
         if expected == self.empty() {
@@ -134,6 +136,7 @@ impl BankedLifo {
             let ghost checked = view@;
             let ghost pin = Some(validated);
             owner.point.get_timestamp_monotonic(checked, sampled);
+            owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), sampled, checked);
         }
         if !pinned {
             proof_decl! {
@@ -154,6 +157,7 @@ impl BankedLifo {
             self.clear_pinned(head, expected, id);
             proof_decl! {
                 owner.point.get_timestamp_monotonic(view@, checked);
+                owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), checked, view@);
                 let tracked attempt = PushAttempt {
                     initial, sampled, pair, pin, checked, first: None, clear: Some(cleared), extension: None,
                     retry: Some((owner, cleared.actors.0, cleared.actors.1)),

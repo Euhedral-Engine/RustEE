@@ -150,7 +150,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     let ghost before = *backing;
     let ghost prior_access = edit.access;
     BackingPred::project_rejected_census(*backing);
-    let tracked (actors, moved) = move_cohort_actors(action, key.16, key.4, cohort_encoding(key.2), previous, next,
+    let tracked (actors, moved) = move_cohort_actors(action, (key.16.0, key.16.1, key.16.2), key.4, cohort_encoding(key.2), previous, next,
         slot, raw, head.namespace(), backing_ns, effect, actors, edit, ready_actor, actor_credit, &mut backing.1.1.0.1);
     BackingPred::seal_rejected_census(*backing);
     moved.project_transition(action, key.16.0, key.2, key.16.1, effect, previous.0 as nat, prior_access);

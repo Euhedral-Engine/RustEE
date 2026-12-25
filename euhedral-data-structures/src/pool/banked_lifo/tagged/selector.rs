@@ -140,9 +140,14 @@ impl TaggedHead {
             published.contains(caller), published.contains(loaded),
             stored.instance_id() == self.chain_storage@.id(), stored.value().is_some(),
             stored.value().unwrap().valid(self.directory(), loaded),
+            stored.value().unwrap().attached(self.attachment(), self.actor_registration().1, loaded),
             top(stored.value().unwrap().order) == expected as u32,
             edit.valid(self.directory(), caller, expected as u32, new as u32,
                 stored.value().unwrap().top_publication()),
+            match edit {
+                ChainEdit::Push(owner) => owner.attached_to(self.attachment(), new as u32 as nat, self.actor_registration().1, caller),
+                _ => true,
+            },
             actor_edit.accepts(edit, self.actor_registration().0, self.capacity(), self.namespace(), new as u32),
             actors.1.instance_id() == actors.0.id(),
             actors.1.value().is_some(),
@@ -161,6 +166,7 @@ impl TaggedHead {
                 let roster = changed.1.1.value().unwrap();
                 let successor = chain.top_publication();
                 &&& chain.valid(self.directory(), published) && top(chain.order) == new as u32
+                &&& chain.attached(self.attachment(), self.actor_registration().1, published)
                 &&& publication_in(self.directory(), new as u32, successor)
                 &&& successor.is_some() ==> successor.unwrap().seen(published)
                 &&& matches!(edit, ChainEdit::Push(_)) ==> successor == match edit {
@@ -172,6 +178,13 @@ impl TaggedHead {
                 &&& roster.1.dom().len() == chain.order.len()
             },
             changed.2.describes(edit, true, expected as u32, self.directory(), published),
+            match edit {
+                ChainEdit::Pop(_, _) => changed.2.owner.unwrap().attached_to(
+                    self.attachment(), expected as u32 as nat, self.actor_registration().1, published),
+                ChainEdit::Detach => changed.2.chain.unwrap().attached(
+                    self.attachment(), self.actor_registration().1, published),
+                _ => true,
+            },
             changed.3.describes(edit, self.actor_registration().0, self.capacity(),
                 self.actor_registration().1, self.history_id(), revision, expected as u32,
                 if changed.2.chain.is_some() { changed.2.chain.unwrap().order.len() } else { 0nat },
@@ -182,10 +195,24 @@ impl TaggedHead {
         let tracked mut actors = actors;
         let shape = stored.value().unwrap();
         shape.preserve_view(self.directory(), loaded, published);
+        shape.preserve_attached(self.attachment(), self.actor_registration().1, loaded, published);
         let tracked owners = self.chain_storage.borrow().take(shape, &mut stored);
         let tracked chain = OwnedChain { order: shape.order, owners };
         let original_edit = edit;
         let tracked (applied, effect) = chain.apply(edit, self.directory(), caller, published, new as u32);
+        match original_edit {
+            ChainEdit::Push(owner) => {
+                OwnedChain::attached_after_push(
+                    shape, applied, owner, new as u32, self.attachment(), self.actor_registration().1, caller, published,
+                );
+            },
+            ChainEdit::Pop(_, _) => {
+                OwnedChain::attached_after_pop(
+                    shape, applied, effect.owner.unwrap(), self.attachment(), self.actor_registration().1, published,
+                );
+            },
+            _ => {},
+        }
         let tracked actor_effect;
         if matches!(original_edit, ChainEdit::Preserve) {
             actor_effect = TaggedActorEffect::lost(actor_edit);
@@ -378,6 +405,7 @@ impl TaggedHead {
                     mark.preserve_links(step.load_message_view, step.store_message_view);
                     if stored.value().is_some() {
                         stored.value().unwrap().preserve_view(self.directory(), step.load_message_view, step.store_message_view);
+                        stored.value().unwrap().preserve_attached(self.attachment(), self.actor_registration().1, step.load_message_view, step.store_message_view);
                     }
                     if tag(word) < FROZEN && word as u32 == END {
                         if let Some(acc) = access {
@@ -421,6 +449,11 @@ impl TaggedHead {
             dependency.is_some() ==> self.valid_dependency(expected, dependency.unwrap()),
             edit.valid(self.directory(), old(vs)@, expected as u32, new as u32,
                 if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
+            match edit {
+                ChainEdit::Push(owner) => owner.attached_to(
+                    self.attachment(), new as u32 as nat, self.actor_registration().1, old(vs)@),
+                _ => true,
+            },
         ensures ({
             let observation = receipt@.0;
             let returned = receipt@.1;
@@ -448,6 +481,13 @@ impl TaggedHead {
                         _ => true,
                     })
                     &&& edited.describes(edit, true, expected as u32, self.directory(), observation@.2.store_message_view)
+                    &&& (match edit {
+                        ChainEdit::Pop(_, _) => edited.owner.unwrap().attached_to(
+                            self.attachment(), expected as u32 as nat, self.actor_registration().1, observation@.2.store_message_view),
+                        ChainEdit::Detach => edited.chain.unwrap().attached(
+                            self.attachment(), self.actor_registration().1, observation@.2.store_message_view),
+                        _ => true,
+                    })
                     &&& receipt@.5.describes(edit, self.actor_registration().0, self.capacity(), self.actor_registration().1,
                         self.history_id(), observation@.2.load_timestamp + 1, expected as u32,
                         if edited.chain.is_some() { edited.chain.unwrap().order.len() } else { 0nat },

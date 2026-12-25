@@ -39,6 +39,7 @@ impl PushAttempt<'_> {
         &&& finished.contains(self.checked) && self.checked.contains(self.sampled) && self.sampled.contains(entered)
         &&& self.retry.is_some() == !pushed
         &&& !pushed ==> lifo.holds_slot(slot, self.retry.unwrap(), ActorPhase::Reserved(slot), finished)
+            && self.retry.unwrap().0.attached_to(lifo.attachment(), slot as nat, head.actor_ordinal(), finished)
             && self.retry.unwrap().1 == original.1
         &&& self.sampled_head(lifo, head, original, entered)
         &&& self.revalidated(lifo, head, original, finished, pushed)

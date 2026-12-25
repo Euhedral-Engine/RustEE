@@ -99,15 +99,21 @@ unique modification-order ticket and immutable step prefix:
   that transitions the exact bit from clear to set. Two distinct pops on the
   same word carry distinct modification-order timestamps (`distinct_checkouts`).
 - Every in-range `FreeIndexStack::push` records a unique `WordOp::Return` step.
-  For two distinct successful returns of the same index `idx` to one stack,
-  `FreeIndexStack::intervening_checkout` takes `&mut FreeIndexPush` and
-  `&FreeIndexPush` (enforcing distinct linear receipts without aliasing or a
-  `t1 != t2` premise) and derives an `InterveningCheckout` strictly between
-  their modification-order timestamps on that stack's exact bitmap word and
-  log identity, witnessing an exact `WordOp::Checkout` transition on `idx & 63`
-  in both the modification log and the physical atomic history. Neither an
-  adjacent index nor a different stack or generation can supply that witness,
-  and callers supply no prebuilt history.
+  Public projections (`project_pushed`, `project_popped`, `word_step`,
+  `word_steps`, `word_history`, prefix agreement lemmas, and happens-before
+  timestamp ordering lemmas `push_before_push_timestamp`,
+  `push_before_pop_timestamp`, `pop_before_push_timestamp`,
+  `pop_before_pop_timestamp`) let external callers derive modification-order
+  relationships and `no_checkout_between` directly from observed receipts
+  without assuming it. For two distinct successful returns of the same index
+  `idx` to one stack, `FreeIndexStack::intervening_checkout` takes
+  `&mut FreeIndexPush` and `&FreeIndexPush` (enforcing distinct linear receipts
+  without aliasing or a `t1 != t2` premise) and derives an `InterveningCheckout`
+  strictly between their modification-order timestamps on that stack's exact
+  bitmap word and log identity, witnessing an exact `WordOp::Checkout`
+  transition on `idx & 63` in both the modification log and the physical atomic
+  history. Neither an adjacent index nor a different stack or generation can
+  supply that witness, and callers supply no prebuilt history.
 - Without an intervening checkout of `idx`, `FreeIndexStack::no_checkout_refuses_duplicate`
   proves a later in-range return of `idx` must return `false`, observe a clear
   bit, install nothing, and leave the bitmap word unchanged.
@@ -125,11 +131,12 @@ and [dispatch checks](../../tests/unit/pool/free_index_stack/dispatch.rs)
 start strictly from the public constructors with no private internal knowledge
 and verify private empty/full pop, cross-word-boundary push/pop/reuse,
 private-to-shared transition, shared intervening-checkout derivation from two
-distinct returns, duplicate refusal without an intervening checkout, and
-distinct checkout timestamps across shared pops.
+distinct returns, derived duplicate refusal without assuming
+`no_checkout_between` (for both adjacent timestamps and intervening same-word
+operations on another index), and distinct checkout timestamps across shared
+pops.
 
-Remaining gaps: `BankedLifo::detach`, `SizeClassPool` push/pop/drain
-composition, and system-wide progress remain separate obligations.
+Remaining gaps: system-wide lock-free progress remains a separate obligation.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent

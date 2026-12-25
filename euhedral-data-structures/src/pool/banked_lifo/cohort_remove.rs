@@ -7,7 +7,7 @@ mod operation;
 mod proof;
 mod retry;
 #[cfg(verus_keep_ghost)]
-pub(super) use proof::CohortPop;
+pub(super) use proof::{CohortEmptySample, CohortPop};
 
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]

@@ -102,12 +102,14 @@ impl FastHead {
             Ghost(directory): Ghost<LinkDirectory>, Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Ghost(debt): Ghost<InstanceId>, Ghost(epochs): Ghost<Map<nat, MetadataKey>>,
             Tracked(pending): Tracked<PendingEpoch>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>,
             Ghost(ordinal): Ghost<nat>, Tracked(catalog): Tracked<&SlotActorCatalog>,
-            Tracked(rosters): Tracked<&mut RosterStartup>, Tracked(actors): Tracked<Option<SlotActorPermits>>
+            Tracked(rosters): Tracked<&mut RosterStartup>, Tracked(actors): Tracked<Option<SlotActorPermits>>,
+            Ghost(attachment): Ghost<Option<InstanceId>>
             -> initialized: Tracked<(ViewSeen, Ghost<InitialHeadActors>)>
         requires
             slot < capacity || slot == END,
             cohort_encoding(capacity).wf(),
             chain.valid(directory, initial_view@),
+            chain.attached(attachment, ordinal, initial_view@),
             forall|slot: nat| #[trigger] directory.dom().contains(slot) ==> slot < capacity,
             inline.registered(pending), pristine(pending), inline.identity.birth.is_none(), pending.covered(backing),
             inline.domain == (directory, capacity),
@@ -129,6 +131,7 @@ impl FastHead {
                 if actors.is_some() { catalog.capacity() as nat } else { 0nat }),
             initialized@.1@.bound(catalog.id(), ordinal, head.tagged.history_id(), chain.order.len()),
             head.tagged.actor_registration() == (catalog.id(), ordinal),
+            head.tagged.attachment() == attachment,
             initialized@.1@.members() == if actors.is_some() { Set::<nat>::range(0, capacity as nat) } else { Set::<nat>::empty() },
     )]
     pub(super) fn new(slot: u32) -> Self {
@@ -139,6 +142,7 @@ impl FastHead {
         };
         proof_decl! {
             let tracked (head_init, initialized) = started;
+            chain.preserve_attached(attachment, ordinal, initial_view@, head_init.point.hist().thread_view(head_init.time));
             let ghost identity = (atomic.0.loc(), head_init.identity());
             let tracked roster = rosters.install(catalog, ordinal, identity.1, actors);
             range_set_properties(0nat, capacity as nat);
@@ -160,7 +164,7 @@ impl FastHead {
             let tracked models = (zero.model(), one.model());
         }
         let tagged = {
-            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Ghost(backing), Ghost(debt), Ghost(epochs), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation), Ghost(catalog.id()), Ghost(ordinal), Tracked(initial_actors) }
+            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Ghost(backing), Ghost(debt), Ghost(epochs), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation), Ghost(catalog.id()), Ghost(ordinal), Tracked(initial_actors), Ghost(attachment) }
             TaggedHead::finish(atomic)
         };
         proof_with! { |= Tracked((initialized, Ghost(initial_roster))) }
@@ -475,11 +479,25 @@ impl FastHead {
             dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),
             edit.valid(self.tagged.directory(), old(vs)@, expected as u32, slot,
                 if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
+            match edit {
+                ChainEdit::Push(owner) => owner.attached_to(
+                    self.tagged.attachment(), slot as nat, self.tagged.actor_registration().1, old(vs)@),
+                _ => true,
+            },
         ensures
             final(vs)@.contains(old(vs)@),
             changed == replaced@.0.is_some(),
             replaced@.1.describes(edit, changed, expected as u32, self.tagged.directory(),
                 if changed { replaced@.0.unwrap().event.store_message_view } else { final(vs)@ }),
+            changed ==> (match edit {
+                ChainEdit::Pop(_, _) => replaced@.1.owner.unwrap().attached_to(
+                    self.tagged.attachment(), expected as u32 as nat, self.tagged.actor_registration().1,
+                    replaced@.0.unwrap().event.store_message_view),
+                ChainEdit::Detach => replaced@.1.chain.unwrap().attached(
+                    self.tagged.attachment(), self.tagged.actor_registration().1,
+                    replaced@.0.unwrap().event.store_message_view),
+                _ => true,
+            }),
             !changed ==> replaced@.2.single == actor_edit.incoming && replaced@.2.batch.is_none()
                 && replaced@.2.access == actor_edit.access,
             replaced@.3.is_some() == (changed && tag(expected) >= FROZEN - 2),

@@ -196,32 +196,70 @@ states that an error returns the pushed value itself. A class out of range
 leaves the pusher's view unchanged and hands back its reserved call, and a
 full pool leaves a receipt of the refusal. Neither grants a checkout, and
 the value write and the class stack push both need one, so a refused push
-publishes nothing. The public push in
-[pool operations](../../src/pool/size_class_pool/operations.rs) is not yet
-verified as a whole, so its composition of admission, value write, and class
-stack push remains plain Rust.
+publishes nothing.
 
-[`BankedLifo::push`](../../src/pool/banked_lifo/dispatch.rs) is verified for
-link and slot-actor handoff, while per-slot `PublishedValue` attachment across
-`BankedLifo::push`, [`BankedLifo::pop`](../../src/pool/banked_lifo.rs), and
-[`BankedLifo::detach`](../../src/pool/banked_lifo.rs), together with the
-public `SizeClassPool` entry points in
-[pool operations](../../src/pool/size_class_pool/operations.rs), are not yet
-verified. The custody model therefore states what it needs from the class
-stack:
+## End-to-end public operations and value vault
 
-- Push consumes the payload and the reserved actor of the index, and the
-  stack's published view then contains the pusher's view and the previous
-  chain's view.
-- Pop acquires and detach acquires and releases. The returned view
-  contains the stack's published view, and the payload returned for an index
-  is the payload stored for that index.
-- The stack carries the published value as an opaque per-index payload beside
-  its own link owner; the payload holds no link owner. Detach returns the
-  payloads in chain order, and each index's actor arrives as returning, ready
-  for the checked slot return.
-- Detach states that the chain is no longer than the pool's capacity, since
-  the drain needs its rights before it knows the chain's length.
+The [dispatch module](../../src/pool/size_class_pool/dispatch.rs) verifies
+the full public `SizeClassPool` entry points: `new`, `Default::default`,
+`push`, `pop`, and `drain_class`. Only `Display`, `Error`, `Debug`, and
+static assertions remain in
+[pool operations](../../src/pool/size_class_pool/operations.rs), while the
+unwind `Drop` for `DrainGuard`, `panic_default_pool`, and the erased native
+proof aliases live in the pinned trusted file
+[drain guard](../../src/pool/size_class_pool/drain_guard.rs).
+
+To keep `BankedLifo` free of any dependency on `SizeClassPool`, the banked
+stack carries only a generic per-slot
+[attachment receipt](../../src/pool/banked_lifo/dispatch/proof/verus/attachment.rs)
+(`SlotAttachment`) tagged with an optional attachment instance ID and the
+owning head's `actor_ordinal` (class index). `BankedLifo::push`,
+`BankedLifo::pop`, and `BankedLifo::detach` (across both the tagged path
+and cohort rollover/retry) preserve per-slot attachment isolation per head.
+
+Inside `SizeClassPool`, the
+[value vault](../../src/pool/size_class_pool/proof/verus/vault.rs) holds an
+objective invariant coupling the pool's `slot_attachment` instance,
+per-slot `PublishedValue` storage (`vault_storage`), and a publication and
+withdrawal history (`value_history`):
+
+- `push` reserves a slot, writes the physical `u64` value, deposits the
+  `PublishedValue` into the vault to mint a linear `SlotAttachment` for
+  `(slot, class)` and a persistent `ValuePublication` (carrying a unique
+  publication stamp), and pushes `(slot, attachment)` onto `heads[class]`.
+- `pop` pops `(slot, attachment)` from `heads[class]`, withdraws the exact
+  `PublishedValue` for `(slot, class)` from the vault together with an
+  exclusive linear `WithdrawnEntry` for that stamp, reads the value through
+  the published lease, and recycles the slot with one preissued return right.
+- `drain_class` detaches the full chain from `heads[class]`, withdraws
+  every detached slot's `PublishedValue` and `WithdrawnEntry` in chain order
+  to form a `PairChain`, and runs `drain_walk` so every detached value is
+  read, recycled, and passed to the callback `f` in chain order.
+- Each `WithdrawnEntry` is backed by a unique stamp token in `value_history`,
+  so two distinct withdrawals (`pop` or `drain_class`) have distinct stamps
+  (`WithdrawnEntry::distinct_from`) and every withdrawal matches its
+  originating push's `(class, value, slot, stamp)` (`agrees_with_publication`).
+- The constructor issues one `SizeClassPoolAccess` permission paired with
+  the private head roster counts and live per-class slot map. In private
+  mode, `SizeClassPoolAccess` tracks the exact live slots and values per
+  class, proving empty pop, class isolation, full-capacity refusal
+  (`live_bound`), slot reuse, and duplicate-value draining. Calling
+  `SizeClassPoolAccess::share` permanently transitions the permission into
+  shared concurrent mode, where distinct withdrawals still prove distinct
+  publication stamps and exact class/value agreement.
+
+[External public clients](../../tests/unit/pool/size_class_pool/public_clients.rs)
+start strictly from public constructors (`with_max_entries`, `new`, `default`)
+with only public imports from `crate::pool::size_class_pool` and prove
+private round-trip across two classes (`0u64` and `u64::MAX`), invalid-class
+refusal, full-capacity refusal (`max_entries == 1`), zero-class behavior
+(`CLASSES == 0`), slot reuse, duplicate-value draining, and shared concurrent
+distinct withdrawals across pops and drains.
+
+Remaining gaps: multi-element LIFO ordering in private mode beyond
+single-element and duplicate-value sets, system-wide lock-free progress,
+and runtime unwind handoff into `DrainGuard::drop` remain outside the
+current Verus model.
 
 ## Drain return rights
 

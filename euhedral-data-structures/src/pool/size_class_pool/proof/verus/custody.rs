@@ -348,29 +348,6 @@ pub(in crate::pool::size_class_pool) proof fn values_step(
     assert(after =~= values0.skip(done + 1));
 }
 
-/// One more callback call, with the next value of the chain, extends the record of calls.
-pub(in crate::pool::size_class_pool) proof fn record_call<F: FnMut(u64)>(
-    calls: Seq<F>, callback: F, values0: Seq<u64>, value: u64,
-) -> (recorded: Seq<F>)
-    requires
-        calls.len() < values0.len(),
-        values0[calls.len() as int] == value,
-        forall|k: int| 0 <= k < calls.len() ==> #[trigger] call_ensures(calls[k], (values0[k],), ()),
-        call_ensures(callback, (value,), ()),
-    ensures
-        recorded.len() == calls.len() + 1,
-        forall|k: int| 0 <= k < recorded.len() ==> #[trigger] call_ensures(recorded[k], (values0[k],), ()),
-{
-    let recorded = calls.push(callback);
-    assert forall|k: int| 0 <= k < recorded.len() implies
-        #[trigger] call_ensures(recorded[k], (values0[k],), ()) by {
-        if k < calls.len() {
-            assert(recorded[k] == calls[k]);
-        }
-    }
-    recorded
-}
-
 impl PairChain {
     /// Each index of `order` has one pair held at `view`, and each pair's link names the next
     /// index of the chain as its successor. No other pair is present.

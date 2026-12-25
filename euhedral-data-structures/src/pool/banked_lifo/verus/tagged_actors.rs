@@ -92,6 +92,7 @@ impl TaggedActorEffect {
                 let prior = prior_access.unwrap();
                 &&& self.single.is_none() && self.batch.is_some() && actors.dom().len() == previous_len
                 &&& actors_accounted(catalog, capacity, ActorPhase::Detached(ordinal, selector, revision), actors)
+                &&& prior.private() ==> prior.count(ordinal) == previous_len
                 &&& prior.advanced(self.access.unwrap(), ordinal, 0nat)
             },
         }

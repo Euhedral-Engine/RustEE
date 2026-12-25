@@ -288,9 +288,11 @@ impl RootChain {
         before: ThreadView, caller: ThreadView, after: ThreadView,
         tracked backing: &mut BackingState, registry: InstanceId,
         tracked member_unit: Option<ReferenceUnits>, tracked root_hold: Option<&RootHold>,
+        attachment: Option<InstanceId>, ordinal: nat,
     ) -> (tracked result: (RootChain, RootEffect))
         requires
             if empty { self.vacant() && available == 0 } else { self.ready(prior_epoch, available, before) },
+            self.active.is_some() ==> self.active.unwrap().chain.attached(attachment, ordinal, before),
             after.contains(before), after.contains(caller),
             BackingPred::well_formed(*old(backing), registry),
             self.active.is_some() ==> self.active.unwrap().pending.covered(registry),
@@ -302,6 +304,7 @@ impl RootChain {
             if action == CohortAction::Push {
                 let owner = edit.owner.unwrap();
                 &&& edit.owner.is_some()
+                &&& owner.attached_to(attachment, next_slot as nat, ordinal, caller)
                 &&& if empty {
                     edit.fresh.is_some() && new_epoch.registered(edit.fresh.unwrap()) && pristine(edit.fresh.unwrap())
                 } else { available > 0 && new_epoch == prior_epoch }
@@ -333,6 +336,7 @@ impl RootChain {
         action == CohortAction::Drain ==> final(backing).1.0.value().entering == Some(result.1.drain.unwrap().1.key()),
         action != CohortAction::Admit && action != CohortAction::Drain ==> final(backing).1.0.value().entering.is_none(),
             result.0.active.is_some() ==> result.0.active.unwrap().pending.covered(registry),
+            result.0.active.is_some() ==> result.0.active.unwrap().chain.attached(attachment, ordinal, after),
             result.0.active.is_some() == (action != CohortAction::Clear),
             match action {
                 CohortAction::Push => {
@@ -344,6 +348,7 @@ impl RootChain {
                     &&& result.0.ready(prior_epoch, available, after)
                     &&& result.0.tip().0 == next_slot
                     &&& owns_write(prior_epoch.domain.0, self.tip().0 as nat, owner, after)
+                    &&& owner.attached_to(attachment, self.tip().0 as nat, ordinal, after)
                     &&& self.tip().1 == Some(owner.publication())
                     &&& owner.write.value().at == edit.link.unwrap().load.timestamp
                     &&& owner.write.value().successor == next_slot
@@ -386,11 +391,16 @@ impl RootChain {
                     ActiveChain { chain, pending: ledger }
                 } else {
                     self.forward(prior_epoch, available, before, after);
-                    self.active.tracked_unwrap()
+                    let tracked prior = self.active.tracked_unwrap();
+                    prior.chain.preserve_attached(attachment, ordinal, before, after);
+                    prior
                 };
+                let ghost prior_chain = base.chain;
                 let tracked incoming = edit.owner.tracked_unwrap();
                 incoming.point.get_timestamp_monotonic(after, caller);
+                incoming.preserve_attachment(attachment, next_slot as nat, ordinal, caller, after);
                 let tracked inserted = base.push(new_epoch.identity, new_epoch.domain, incoming, next_slot, available, after, after);
+                OwnedChain::attached_after_push(prior_chain, inserted.chain, incoming, next_slot, attachment, ordinal, after, after);
                 assert(inserted.chain.order[0] == next_slot);
                 assert(inserted.chain.order.len() > 0);
                 assert(new_epoch.registered(inserted.pending));
@@ -403,10 +413,13 @@ impl RootChain {
             CohortAction::Remove => {
                 self.forward(prior_epoch, available, before, after);
                 let tracked base = self.active.tracked_unwrap();
+                base.chain.preserve_attached(attachment, ordinal, before, after);
+                let ghost prior_chain = base.chain;
                 let tracked ticket = edit.ticket.tracked_unwrap();
                 let tracked link = edit.link.tracked_unwrap();
                 let tracked (updated, removed, payment) = base.remove(prior_epoch.identity, prior_epoch.domain, ticket, link,
                     available, next_slot, backing, registry, edit.read_view, after, after);
+                OwnedChain::attached_after_pop(prior_chain, updated.chain, removed, attachment, ordinal, after);
                 released = Some(payment);
                 assert(updated.chain.order.len() > 0);
                 assert(prior_epoch.registered(updated.pending));
@@ -417,6 +430,7 @@ impl RootChain {
             },
             CohortAction::Admit => {
                 let tracked mut base = self.active.tracked_unwrap();
+                base.chain.preserve_attached(attachment, ordinal, before, after);
                 let tracked (ticket, issue) = base.issue_pop(prior_epoch.identity, prior_epoch.domain, available, before, after);
                 let tracked handle = base.install_backing(backing, registry, MemberId::Pop(ticket.id()), issue, member_unit, root_hold);
                 assert(base.observed(prior_epoch.identity, prior_epoch.domain, (available - 1) as u32, after));
@@ -432,6 +446,7 @@ impl RootChain {
             },
             CohortAction::Drain => {
                 let tracked mut base = self.active.tracked_unwrap();
+                base.chain.preserve_attached(attachment, ordinal, before, after);
                 let tracked (right, issue) = base.drain(prior_epoch.identity, prior_epoch.domain, available, before, after);
                 let tracked handle = base.install_backing(backing, registry, MemberId::Drain, issue, member_unit, root_hold);
                 assert(base.observed(prior_epoch.identity, prior_epoch.domain, 0, after));
@@ -580,6 +595,7 @@ impl ActiveChain {
         ensures
             updated.observed(identity, domain, (available + 1) as u32, after),
             updated.pending == self.pending, updated.chain.order == seq![slot] + self.chain.order,
+            updated.chain.owners == self.chain.owners.insert(slot as nat, link),
             updated.chain.top_publication() == Some(link.publication()),
     {
         self.chain.preserve_view(domain.0, before, after);
@@ -607,6 +623,8 @@ impl ActiveChain {
             BackingPred::well_formed(*final(backing), registry), old(backing).0 == final(backing).0,
             released_for(updated.2, pop.1),
             updated.0.chain.order == self.chain.order.drop_first(), top(updated.0.chain.order) == next,
+            updated.0.chain.owners == self.chain.owners.remove(self.chain.order[0] as nat),
+            updated.1 == self.chain.owners[self.chain.order[0] as nat],
             owns_write(domain.0, top(self.chain.order) as nat, updated.1, after),
             self.chain.top_publication() == Some(updated.1.publication()),
             updated.1.write.value().at == seen.load.timestamp, updated.1.write.value().successor == next,

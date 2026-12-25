@@ -31,7 +31,7 @@ use super::super::trusted::{ActorPhase, BankedReady, RosterInvariant};
 use super::super::word::COHORT;
 use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
-use super::proof::{AdmitOutcome, RetainedPop, RetryOutcome};
+use super::proof::{AdmitOutcome, CohortEmptySample, RetainedPop, RetryOutcome};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
@@ -72,7 +72,7 @@ impl BankedLifo {
         &&& head.initial_epoch.initial_seen(view)
     }
 
-    pub(super) proof fn carry_cohort_pop_ready(
+    pub(in crate::pool::banked_lifo) proof fn carry_cohort_pop_ready(
         &self, head: &LifoHead, ready: BankedReady, cohort: CohortReady,
         mark: MarkObservation, roster: RosterInvariant, link_ns: int,
         earlier: ThreadView, later: ThreadView,
@@ -113,14 +113,7 @@ impl BankedLifo {
                     &&& outcome@.empty.is_some()
                     &&& outcome@.removed.is_none()
                     &&& outcome@.retained.is_none()
-                    &&& {
-                        let (sample, id) = outcome@.empty.unwrap();
-                        let word = sample.message.value().word;
-                        &&& sample.before.loc() == head.fast.tagged.cohort_loc()
-                        &&& sample.after.loc() == head.fast.tagged.cohort_loc()
-                        &&& self.encoding.valid(0, id@)
-                        &&& word == self.encoding.word(0, id@)
-                    }
+                    &&& outcome@.empty.unwrap().witnessed(self, head, old(view)@, final(view)@)
                 },
                 AdmitStep::Retry => {
                     &&& *final(access) == *old(access)
@@ -134,6 +127,8 @@ impl BankedLifo {
                     &&& outcome@.removed.is_some()
                     &&& outcome@.retained.is_none()
                     &&& self.holds_slot(slot, outcome@.removed.unwrap(), ActorPhase::Returning(slot), final(view)@)
+                    &&& outcome@.removed.unwrap().0.attached_to(
+                        self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                 },
                 AdmitStep::Retained(epoch_id) => {
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
@@ -171,7 +166,8 @@ impl BankedLifo {
             return {
                 proof_decl! {
                     assert(cohort_encoding(head.fast.tagged.capacity()).word(0, id) == expected);
-                    let tracked outcome = AdmitOutcome { empty: Some((initial, Ghost(id))), removed: None, retained: None };
+                    let tracked empty = CohortEmptySample { sample: initial, id, entered, exited: view@ };
+                    let tracked outcome = AdmitOutcome { empty: Some(empty), removed: None, retained: None };
                 }
                 proof_with! { |= Tracked(outcome) }
                 AdmitStep::Empty
@@ -448,6 +444,8 @@ impl BankedLifo {
                     &&& outcome@.removed.is_some()
                     &&& outcome@.retained.is_none()
                     &&& self.holds_slot(slot, outcome@.removed.unwrap(), ActorPhase::Returning(slot), final(view)@)
+                    &&& outcome@.removed.unwrap().0.attached_to(
+                        self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                 },
             },
     )]
@@ -704,6 +702,7 @@ impl BankedLifo {
                 assert(top < catalog.capacity());
                 let tracked returning = catalog.checkout(direct_actor.key(), key, top, direct_actor, right);
                 owner.point.get_timestamp_monotonic(view@, removed_at);
+                owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), removed_at, view@);
                 let tracked outcome = RetryOutcome { removed: Some((owner, returning, returned_idle)), retained: None };
             }
             return {

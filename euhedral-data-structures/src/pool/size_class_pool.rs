@@ -17,6 +17,8 @@ use value_slots::ValueSlots;
 
 mod available_slots;
 mod construction;
+mod dispatch;
+mod drain_guard;
 mod operations;
 #[cfg(verus_keep_ghost)]
 mod proof;
@@ -25,11 +27,14 @@ mod settle;
 mod value_slots;
 
 #[cfg(verus_keep_ghost)]
-pub use available_slots::{CreditCall, CreditRequest};
+pub use available_slots::{CreditCall, CreditReceipt, CreditRequest, SlotReturn};
 #[cfg(verus_keep_ghost)]
 pub use construction::{SizeClassPoolInitial, class_link_namespace};
 #[cfg(verus_keep_ghost)]
-pub use proof::ReturnRights;
+pub use proof::{
+    DrainReceipt, PopReceipt, PushReceipt, ReturnRights, SizeClassPoolAccess, ValuePublication,
+    WithdrawnEntry, class_slots_of,
+};
 
 verus! {
 
@@ -51,6 +56,8 @@ pub struct SizeClassPool<const CLASSES: usize> {
     heads: [CachePadded<LifoHead>; CLASSES],
     lifo: BankedLifo,
     slots: ValueSlots,
+    #[allow(dead_code, reason = "value vault is used only in proofs")]
+    vault: Tracked<drain_guard::ValueVault>,
 }
 
 exec const MAX_CLASS_ENTRIES: usize
@@ -81,6 +88,11 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 
     pub closed spec fn slots(&self) -> nat {
         self.slots.capacity()
+    }
+
+    /// Identity of the proof value vault and history backing this pool.
+    pub closed spec fn vault_id(&self) -> vstd::tokens::InstanceId {
+        self.vault@.history_id()
     }
 
     spec fn head_at(&self, class: nat) -> LifoHead

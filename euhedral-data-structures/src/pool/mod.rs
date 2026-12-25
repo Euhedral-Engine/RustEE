@@ -19,6 +19,8 @@ mod recycler;
 mod return_drop;
 mod return_gate;
 pub mod size_class_pool;
+#[path = "../../tests/unit/pool/size_class_pool/public_clients.rs"]
+mod size_class_public_clients;
 mod trusted;
 mod verus;
 

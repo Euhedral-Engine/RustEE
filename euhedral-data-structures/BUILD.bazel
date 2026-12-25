@@ -62,6 +62,7 @@ rust_library(
             "tests/unit/pool/size_class_pool.rs",
             "tests/unit/pool/size_class_pool/admission.rs",
             "tests/unit/pool/size_class_pool/available_slots.rs",
+            "tests/unit/pool/size_class_pool/public_clients.rs",
             "tests/unit/queues/chunk.rs",
             "tests/unit/queues/chunk_loom.rs",
             "tests/unit/queues/core.rs",

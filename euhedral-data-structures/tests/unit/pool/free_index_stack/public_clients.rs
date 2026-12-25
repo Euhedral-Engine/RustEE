@@ -2,8 +2,8 @@
 #![cfg(verus_keep_ghost)]
 //! Checked public clients for FreeIndexStack starting strictly from public constructors.
 
-use crate::pool::free_index_stack::{FreeIndexStack, InterveningCheckout};
-use euhedral_weak_memory::thread_view::ViewSeen;
+use crate::pool::free_index_stack::{FreeIndexPush, FreeIndexStack, InterveningCheckout, WordOp};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 /// Private empty stack: initial pop is None, pushing an index past word 0 makes pop return
@@ -208,13 +208,25 @@ pub(super) fn shared_intervening_checkout_from_two_returns(
     }
     proof! {
         if left && right {
+            ThreadView::contains_refl(first_out);
+            stack.push_before_push_timestamp(
+                idx, true, first_in, first_out, first_receipt,
+                idx, true, second_in, second_out, second_receipt,
+            );
             let Ghost(w) = stack.intervening_checkout(
                 namespace, idx, first_in, first_out, second_in, second_out,
                 &mut first_receipt, &second_receipt,
             );
+            assert(w.earlier_timestamp() == first_receipt.modification_timestamp().unwrap());
+            assert(w.later_timestamp() == second_receipt.modification_timestamp().unwrap());
             assert(w.location() == stack.bitmap_word_location(idx));
             assert(w.log_id() == stack.word_log_id(idx));
+            assert(w.checkout_step().op == WordOp::Checkout);
+            assert(w.checkout_step().bit == (idx & 63));
             assert(stack.witnessed_intervening_checkout(idx, first_receipt, second_receipt, w));
+            let k = w.checkout_timestamp();
+            assert(second_receipt.word_steps().unwrap()[k] == w.checkout_step());
+            assert(second_receipt.word_history().unwrap().value(k) == w.after_bits());
             derived = Some(w);
         } else {
             if left && !right {
@@ -230,8 +242,9 @@ pub(super) fn shared_intervening_checkout_from_two_returns(
     Some((left, right))
 }
 
-/// Shared callers distinguish a duplicate return without an intervening checkout from a valid
-/// return after a concurrent checkout, and two distinct pops on one word have distinct timestamps.
+/// Shared callers derive `no_checkout_between` and duplicate refusal without assuming it:
+/// both when two returns are adjacent in modification order (`t2 == t1 + 1`) and when the sole
+/// intermediate step (`t1 + 1`) is an observed same-word operation on a different index.
 #[verus_verify]
 #[verus_spec(out =>
     with Ghost(namespace): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
@@ -239,6 +252,7 @@ pub(super) fn shared_intervening_checkout_from_two_returns(
 pub(super) fn shared_duplicate_and_distinct_checkouts(
     capacity: u32,
     idx: u32,
+    other_idx: u32,
 ) -> Option<(Option<u32>, Option<u32>)> {
     proof_decl! { let tracked state; }
     let built = {
@@ -253,7 +267,8 @@ pub(super) fn shared_duplicate_and_distinct_checkouts(
         let tracked (mut view, startup, _, permission) = state;
         let tracked start = startup.tracked_unwrap();
         let tracked (mut left_access, peer) = permission.tracked_unwrap().share();
-        let tracked (mut right_access, mut push_access) = peer.share();
+        let tracked (mut right_access, peer2) = peer.share();
+        let tracked (mut push_access, mut mid_access) = peer2.share();
         let ghost p1_in = view@;
         let tracked mut pop1;
     }
@@ -281,6 +296,15 @@ pub(super) fn shared_duplicate_and_distinct_checkouts(
     };
     proof_decl! {
         let ghost r1_out = view@;
+        let ghost mid_in = view@;
+        let tracked mid_ret;
+    }
+    let mid_ok = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut mid_access), Tracked(&start) => Tracked(mid_ret) }
+        stack.push(other_idx)
+    };
+    proof_decl! {
+        let ghost mid_out = view@;
         let ghost r2_in = view@;
         let tracked ret2;
     }
@@ -292,16 +316,134 @@ pub(super) fn shared_duplicate_and_distinct_checkouts(
         let r2_out = view@;
         if let (Some(a), Some(b)) = (first, second) {
             if a / 64 == b / 64 {
+                ThreadView::contains_refl(p1_out);
                 stack.distinct_checkouts(namespace, a, b, p1_in, p1_out, p2_in, p2_out, &mut pop1, &pop2);
-                assert(pop1.modification_timestamp().unwrap() != pop2.modification_timestamp().unwrap());
+                stack.pop_before_pop_timestamp(a, p1_in, p1_out, pop1, b, p2_in, p2_out, pop2);
+                assert(pop1.modification_timestamp().unwrap() < pop2.modification_timestamp().unwrap());
             }
         }
-        if ok1 && stack.no_checkout_between(idx, ret1, ret2) {
-            stack.no_checkout_refuses_duplicate(
-                namespace, idx, r1_in, r1_out, r2_in, r2_out, ok2, &ret1, &ret2,
-            );
-            assert(!ok2);
+        if ok1 {
+            // Case 1: adjacent timestamps (t2 == t1 + 1) immediately derive no_checkout_between.
+            stack.project_pushed(idx, true, r1_in, r1_out, ret1);
+            stack.project_pushed(idx, ok2, r2_in, r2_out, ret2);
+            let t1 = ret1.modification_timestamp().unwrap();
+            let t2 = ret2.modification_timestamp().unwrap();
+            if t2 == t1 + 1 {
+                assert(stack.no_checkout_between(idx, ret1, ret2));
+                stack.no_checkout_refuses_duplicate(
+                    namespace, idx, r1_in, r1_out, r2_in, r2_out, ok2, &ret1, &ret2,
+                );
+                assert(!ok2);
+            }
+            // Case 2: single intermediate step at t1 + 1 is an observed same-word return on other_idx.
+            if other_idx < capacity && other_idx / 64 == idx / 64 {
+                ThreadView::contains_refl(r1_out);
+                ThreadView::contains_refl(mid_out);
+                stack.push_before_push_timestamp(
+                    idx, true, r1_in, r1_out, ret1,
+                    other_idx, mid_ok, mid_in, mid_out, mid_ret,
+                );
+                stack.push_before_push_timestamp(
+                    other_idx, mid_ok, mid_in, mid_out, mid_ret,
+                    idx, ok2, r2_in, r2_out, ret2,
+                );
+                let tm = mid_ret.modification_timestamp().unwrap();
+                assert(t1 < tm < t2);
+                if t2 == t1 + 2 {
+                    assert(tm == t1 + 1);
+                    stack.project_pushed(other_idx, mid_ok, mid_in, mid_out, mid_ret);
+                    stack.agree_push_steps(
+                        other_idx, mid_ok, mid_in, mid_out,
+                        idx, ok2, r2_in, r2_out, &mid_ret, &ret2,
+                    );
+                    assert(ret2.word_steps().unwrap()[tm] == mid_ret.word_step().unwrap());
+                    assert(ret2.word_steps().unwrap()[tm].op == WordOp::Return);
+                    assert(stack.no_checkout_between(idx, ret1, ret2));
+                    stack.no_checkout_refuses_duplicate(
+                        namespace, idx, r1_in, r1_out, r2_in, r2_out, ok2, &ret1, &ret2,
+                    );
+                    assert(!ok2);
+                }
+            }
         }
     }
     Some((first, second))
 }
+
+verus! {
+
+/// External lemma: happens-before on same-word pushes orders modification timestamps and
+/// adjacent timestamps derive `no_checkout_between` and duplicate refusal without assumptions.
+proof fn external_same_word_adjacent_push_refuses_duplicate(
+    stack: &FreeIndexStack, namespace: int, idx: u32,
+    r1_in: ThreadView, r1_out: ThreadView,
+    r2_in: ThreadView, r2_out: ThreadView,
+    ok2: bool,
+    tracked ret1: &FreeIndexPush<'_>, tracked ret2: &FreeIndexPush<'_>,
+)
+    requires
+        stack.wf(namespace),
+        idx < stack.slots(),
+        stack.pushed(idx, true, r1_in, r1_out, *ret1),
+        stack.pushed(idx, ok2, r2_in, r2_out, *ret2),
+        r2_in.contains(r1_out),
+        ret2.modification_timestamp() == Some((ret1.modification_timestamp().unwrap() + 1) as nat),
+    ensures
+        ret1.modification_timestamp().is_some(),
+        ret2.modification_timestamp().is_some(),
+        ret1.modification_timestamp().unwrap() < ret2.modification_timestamp().unwrap(),
+        stack.no_checkout_between(idx, *ret1, *ret2),
+        !ok2,
+{
+    stack.project_pushed(idx, true, r1_in, r1_out, *ret1);
+    stack.project_pushed(idx, ok2, r2_in, r2_out, *ret2);
+    stack.push_before_push_timestamp(idx, true, r1_in, r1_out, *ret1, idx, ok2, r2_in, r2_out, *ret2);
+    assert(stack.no_checkout_between(idx, *ret1, *ret2));
+    stack.no_checkout_refuses_duplicate(namespace, idx, r1_in, r1_out, r2_in, r2_out, ok2, ret1, ret2);
+}
+
+/// External lemma: a single intermediate checkout of a DIFFERENT index `other != idx` in the
+/// same word still derives `no_checkout_between(idx, ...)` and refuses duplicate return of `idx`.
+proof fn external_same_word_other_bit_checkout_still_refuses_duplicate(
+    stack: &FreeIndexStack, namespace: int, idx: u32, other: u32,
+    r1_in: ThreadView, r1_out: ThreadView,
+    p_in: ThreadView, p_out: ThreadView,
+    r2_in: ThreadView, r2_out: ThreadView,
+    ok2: bool,
+    tracked ret1: &FreeIndexPush<'_>,
+    tracked mid_pop: &crate::pool::free_index_stack::FreeIndexPop,
+    tracked ret2: &FreeIndexPush<'_>,
+)
+    requires
+        stack.wf(namespace),
+        idx < stack.slots(),
+        other != idx,
+        other / 64 == idx / 64,
+        stack.pushed(idx, true, r1_in, r1_out, *ret1),
+        stack.popped(Some(other), p_in, p_out, *mid_pop),
+        stack.pushed(idx, ok2, r2_in, r2_out, *ret2),
+        p_in.contains(r1_out),
+        r2_in.contains(p_out),
+        ret2.modification_timestamp() == Some((ret1.modification_timestamp().unwrap() + 2) as nat),
+    ensures
+        stack.no_checkout_between(idx, *ret1, *ret2),
+        !ok2,
+{
+    stack.project_pushed(idx, true, r1_in, r1_out, *ret1);
+    stack.project_popped(Some(other), p_in, p_out, *mid_pop);
+    stack.project_pushed(idx, ok2, r2_in, r2_out, *ret2);
+    stack.push_before_pop_timestamp(idx, true, r1_in, r1_out, *ret1, other, p_in, p_out, *mid_pop);
+    stack.pop_before_push_timestamp(other, p_in, p_out, *mid_pop, idx, ok2, r2_in, r2_out, *ret2);
+    let t1 = ret1.modification_timestamp().unwrap();
+    let tm = mid_pop.modification_timestamp().unwrap();
+    let t2 = ret2.modification_timestamp().unwrap();
+    assert(tm == t1 + 1);
+    assert((other & 63) != (idx & 63)) by (bit_vector)
+        requires other != idx, other / 64 == idx / 64;
+    stack.agree_pop_push_steps(other, p_in, p_out, idx, ok2, r2_in, r2_out, mid_pop, ret2);
+    assert(ret2.word_steps().unwrap()[tm] == mid_pop.word_step().unwrap());
+    assert(stack.no_checkout_between(idx, *ret1, *ret2));
+    stack.no_checkout_refuses_duplicate(namespace, idx, r1_in, r1_out, r2_in, r2_out, ok2, ret1, ret2);
+}
+
+} // verus!

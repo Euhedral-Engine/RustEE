@@ -33,6 +33,12 @@ impl EpochPrefix {
 
     pub(in crate::pool::banked_lifo) open spec fn owner(self, slot: nat) -> LinkOwner { self.links.owners[slot] }
 
+    pub(in crate::pool::banked_lifo) open spec fn attached(
+        self, attachment: Option<InstanceId>, ordinal: nat, view: ThreadView,
+    ) -> bool {
+        self.links.attached(attachment, ordinal, view)
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn valid(self, directory: LinkDirectory, view: ThreadView) -> bool {
         let order = self.order();
         &&& order.no_duplicates()
@@ -146,6 +152,7 @@ impl EpochPrefix {
         (kept, detached)
     }
 
+    #[verifier::rlimit(15)]
     pub(in crate::pool::banked_lifo) proof fn pop(
         tracked self, directory: LinkDirectory, view: ThreadView,
     ) -> (tracked result: (Self, LinkOwner))
@@ -153,6 +160,7 @@ impl EpochPrefix {
         ensures
             result.0.valid(directory, view),
             result.0.order() == self.order().drop_first(),
+            result.0.links.owners == self.links.owners.remove(self.front() as nat),
             result.0.terminal() == self.terminal(),
             forall|slot: u32| #[trigger] result.0.order().contains(slot) ==> self.order().contains(slot),
             owns_write(directory, self.front() as nat, result.1, view),
@@ -207,13 +215,15 @@ pub ghost struct EpochBinding {
     pub origin: ThreadView,
     pub cut: u32,
     pub limit: u32,
+    pub attachment: Option<InstanceId>,
+    pub ordinal: nat,
 }
 
 impl EpochBinding {
     pub(in crate::pool::banked_lifo) open spec fn data(self) -> PendingBindingData {
         PendingBindingData {
             identity: self.identity, directory: self.directory, origin: self.origin,
-            cut: self.cut, limit: self.limit,
+            cut: self.cut, limit: self.limit, attachment: self.attachment, ordinal: self.ordinal,
         }
     }
 
@@ -300,6 +310,7 @@ impl EpochLinks {
         if self.whole.is_some() {
             &&& self.prefix.is_none() && self.suffix.is_none() && self.witness.is_none()
             &&& self.whole.unwrap().valid(binding.directory, binding.origin)
+            &&& self.whole.unwrap().attached(binding.attachment, binding.ordinal, binding.origin)
             &&& binding.cut <= self.whole.unwrap().order.len()
         } else {
             let prefix = self.prefix.unwrap();
@@ -307,10 +318,12 @@ impl EpochLinks {
             &&& self.prefix.is_some() && self.witness.is_some()
             &&& binding.cut > 0 && witness.identity == binding.identity
             &&& prefix.valid(binding.directory, binding.origin)
+            &&& prefix.attached(binding.attachment, binding.ordinal, binding.origin)
             &&& prefix.terminal() == witness.slot
             &&& self.suffix.is_some() ==> {
                 let suffix = self.suffix.unwrap();
                 &&& suffix.valid(binding.directory, binding.origin)
+                &&& suffix.attached(binding.attachment, binding.ordinal, binding.origin)
                 &&& suffix.order.len() == binding.cut
                 &&& top(suffix.order) == witness.slot
                 &&& forall|slot: u32| #[trigger] prefix.order().contains(slot) ==> !suffix.order.contains(slot)
@@ -360,6 +373,21 @@ impl EpochLinks {
             chain, binding.cut as nat, binding.directory, binding.origin,
         );
         assert(suffix.order[0] == chain.order[(chain.order.len() - binding.cut) as int]);
+        assert forall|at: int| 0 <= at < prefix.order().len() implies {
+            let slot = (#[trigger] prefix.order()[at]) as nat;
+            prefix.owner(slot).attached_to(binding.attachment, slot, binding.ordinal, binding.origin)
+        } by {
+            assert(prefix.order()[at] == chain.order[at]);
+        }
+        assert forall|at: int| 0 <= at < suffix.order.len() implies {
+            let slot = (#[trigger] suffix.order[at]) as nat;
+            suffix.owners[slot].attached_to(binding.attachment, slot, binding.ordinal, binding.origin)
+        } by {
+            let split = (chain.order.len() - binding.cut) as int;
+            assert(suffix.order[at] == chain.order[split + at]);
+            assert(suffix.order.contains(suffix.order[at]));
+            assert(suffix.owners.dom().contains(suffix.order[at] as nat));
+        }
         let witness = SuffixWitness { identity: binding.identity, slot: prefix.terminal(), timestamp: at };
         Self { whole: None, prefix: Some(prefix), suffix: Some(suffix), witness: Some(witness) }
     }
@@ -392,6 +420,7 @@ impl EpochLinks {
         assert(depth == expected);
     }
 
+    #[verifier::rlimit(15)]
     pub(in crate::pool::banked_lifo) proof fn pop(
         tracked mut self, binding: EpochBinding, tracked read: &SeenLink, initial: ThreadView, view: ThreadView,
     ) -> (tracked result: (Self, LinkOwner))
@@ -414,25 +443,33 @@ impl EpochLinks {
             result.1.write.value().at == read.load.timestamp,
             result.1.write.value().successor == read.receipt.element().1,
             owns_write(binding.directory, self.front() as nat, result.1, view),
+            result.1.attached_to(binding.attachment, self.front() as nat, binding.ordinal, view),
     {
         let directory = binding.directory;
         let origin = binding.origin;
+        let ghost popped = self.front();
         let tracked owner;
         if self.whole.is_some() {
             let tracked chain = self.whole.tracked_take();
+            let ghost prior = chain;
             let tracked (next, taken) = chain.pop(directory, origin);
+            OwnedChain::attached_after_pop(prior, next, taken, binding.attachment, binding.ordinal, origin);
             self.whole = Some(next);
             owner = taken;
         } else {
             let tracked prefix = self.prefix.tracked_take();
+            let ghost prior = prefix.links;
             let tracked (next, taken) = prefix.pop(directory, origin);
+            OwnedChain::attached_after_pop(prior, next.links, taken, binding.attachment, binding.ordinal, origin);
             self.prefix = Some(next);
             owner = taken;
         }
+        ThreadView::contains_trans(view, initial, origin);
         owner.point.get_timestamp_monotonic(initial, origin);
         read.point.get_timestamp_loc(owner.point, initial);
         matches_publication(&owner, read, initial);
         owner.point.get_timestamp_monotonic(view, origin);
+        owner.preserve_attachment(binding.attachment, popped as nat, binding.ordinal, origin, view);
         (self, owner)
     }
 
@@ -448,6 +485,7 @@ impl EpochLinks {
             result.0.front() == self.front(), result.0.installed() == self.installed(),
             self.suffix_custody() == Some(result.1), result.0.suffix_custody().is_none(),
             result.1.valid(binding.directory, binding.origin),
+            result.1.attached(binding.attachment, binding.ordinal, binding.origin),
             result.1.order.len() == binding.cut, top(result.1.order) == self.installed().unwrap().slot,
     {
         let tracked suffix = self.suffix.tracked_take();

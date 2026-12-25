@@ -56,7 +56,6 @@ use vstd::invariant::OpenInvariantCredit;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
@@ -108,6 +107,8 @@ pub(in crate::pool) struct BankedLifo {
     pub(super) backing: Tracked<BackingInvariant>,
     #[allow(dead_code, reason = "only proofs use the predecessor debt custody")]
     pub(super) debt_custody: Tracked<DebtInvariant>,
+    #[allow(dead_code, reason = "optional per-slot attachment identity is proof-only")]
+    pub(super) attachment: Ghost<Option<InstanceId>>,
 }
 
 pub(in crate::pool) struct LifoHead {
@@ -125,6 +126,7 @@ impl LifoHead {
         &&& lifo.links@.len() == lifo.capacity() < END
         &&& self.fast.wf()
         &&& self.fast.tagged.actor_registration().0 == lifo.slot_actor_id()
+        &&& self.fast.tagged.attachment() == lifo.attachment()
         &&& self.fast.tagged.record_registry() == lifo.free_records.start_id()
         &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
         &&& self.fast.tagged.registered_epochs() == lifo.free_epochs.keys()
@@ -154,6 +156,7 @@ impl LifoHead {
             lifo.encoding.wf(), self.fast.tagged.directory() == lifo.link_directory(),
             lifo.capacity() == self.fast.tagged.capacity(),
             self.fast.tagged.actor_registration().0 == lifo.slot_actor_id(),
+            self.fast.tagged.attachment() == lifo.attachment(),
             self.fast.tagged.record_registry() == lifo.free_records.start_id(),
             self.fast.tagged.registered_records() == lifo.free_records.keys(),
             self.fast.tagged.registered_epochs() == lifo.free_epochs.keys(),
@@ -446,12 +449,15 @@ impl BankedLifo {
 
     pub(in crate::pool) closed spec fn capacity(&self) -> u32 { self.encoding.capacity() }
 
+    pub(in crate::pool) closed spec fn attachment(&self) -> Option<InstanceId> { self.attachment@ }
+
     pub(in crate::pool) open spec fn initial_loose_links(
         &self, owners: Map<nat, LinkOwner>, view: ThreadView, full: bool,
     ) -> bool {
         &&& forall|index: nat| #[trigger] owners.dom().contains(index) <==> !full && index < self.capacity()
         &&& forall|index: nat| #[trigger] owners.dom().contains(index)
             ==> owns_write(self.link_directory(), index, owners[index], view)
+                && owners[index].payload.is_none()
     }
 
     pub(in crate::pool) closed spec fn link_directory(&self) -> LinkDirectory {

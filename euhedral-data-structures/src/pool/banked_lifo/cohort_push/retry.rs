@@ -85,12 +85,15 @@ impl BankedLifo {
             tag(mark.element().1.word) == COHORT, head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
             head.initial_epoch.initial_seen(old(view)@),
             self.holds_slot(slot, input, ActorPhase::Reserved(slot), old(view)@),
+            input.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
         ensures
             final(view)@.contains(result@.1@), result@.1@.contains(old(view)@),
             old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
                 old(access).count(head.fast.tagged.actor_registration().1) + 1),
             self.push_retries(head, slot, input, old(view)@, result@.0@, result@.2@, result@.1@),
-            self.holds_slot(slot, result@.2@, ActorPhase::Reserved(slot), result@.1@), result@.2@.1 == input.1,
+            self.holds_slot(slot, result@.2@, ActorPhase::Reserved(slot), result@.1@),
+            result@.2@.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), result@.1@),
+            result@.2@.1 == input.1,
             result@.3.witnessed(self, head, slot, result@.2@, result@.1@, final(view)@, true),
     )]
     #[allow(
@@ -119,7 +122,9 @@ impl BankedLifo {
                 head.initial_epoch.initial_seen(view@),
                 slot < self.links@.len(), *node == self.links@[slot as int],
                 entered == old(view)@, view@.contains(entered), original == input,
-                self.holds_slot(slot, held, ActorPhase::Reserved(slot), view@), held.1 == original.1,
+                self.holds_slot(slot, held, ActorPhase::Reserved(slot), view@),
+                held.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), view@),
+                held.1 == original.1,
                 self.push_retries(head, slot, original, entered, retries, held, view@),
         ))]
         loop {

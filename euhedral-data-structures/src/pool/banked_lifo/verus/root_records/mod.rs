@@ -600,6 +600,8 @@ impl CohortRecords {
 tokenized_state_machine! {
     cohort_roots {
         fields {
+            #[sharding(constant)]
+            pub head_tag: (Option<InstanceId>, nat),
             #[sharding(variable)]
             pub state: CohortRecords,
             #[sharding(storage_map)]
@@ -637,6 +639,8 @@ tokenized_state_machine! {
             &&& forall|epoch: EpochRegistration| #[trigger] self.adopted.dom().contains(epoch) ==>
                 self.state.adoptions[epoch] == (self.adopted[epoch], self.bindings[epoch])
                 && self.bindings[epoch].binding.instance_id() == epoch.pending
+                && self.bindings[epoch].binding.value().attachment == self.head_tag.0
+                && self.bindings[epoch].binding.value().ordinal == self.head_tag.1
                 && self.bindings[epoch].present.instance_id() == epoch.presence
                 && self.bindings[epoch].present.element() == epoch.reset_at
                 && self.adopted[epoch] == epoch.reset_at + 1
@@ -657,12 +661,13 @@ tokenized_state_machine! {
         }
 
         init! {
-            start(backing: InstanceId, debt_registry: InstanceId, cohort_location: vstd::cell::CellId) {
+            start(backing: InstanceId, debt_registry: InstanceId, cohort_location: vstd::cell::CellId, head_tag: (Option<InstanceId>, nat)) {
                 let records = CohortRecords {
                     used: Map::empty(), root: None, budget: None, messages: Map::empty(), backing,
                     debts: Map::empty(), debt_registry, cohort_location,
                     inline: false, inline_tip: None, tips: Map::empty(), adoptions: Map::empty(), closure: None,
                 };
+                init head_tag = head_tag;
                 init state = records;
                 init consumed = Map::empty();
                 init budget = None;
@@ -812,7 +817,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(start)]
-        fn start_inductive(post: Self, backing: InstanceId, debt_registry: InstanceId, cohort_location: vstd::cell::CellId) {}
+        fn start_inductive(post: Self, backing: InstanceId, debt_registry: InstanceId, cohort_location: vstd::cell::CellId, head_tag: (Option<InstanceId>, nat)) {}
 
         #[inductive(publish)]
         fn publish_inductive(pre: Self, post: Self, publication: RootPublication, tip: CohortTip) {
@@ -833,6 +838,8 @@ tokenized_state_machine! {
             adopt(epoch: EpochRegistration, at: nat, binding: EpochAdoption) {
                 require(!pre.state.adoptions.dom().contains(epoch));
                 require(binding.binding.instance_id() == epoch.pending);
+                require(binding.binding.value().attachment == pre.head_tag.0);
+                require(binding.binding.value().ordinal == pre.head_tag.1);
                 require(binding.present.instance_id() == epoch.presence);
                 require(binding.present.element() == epoch.reset_at);
                 require(at == epoch.reset_at + 1);
@@ -854,6 +861,8 @@ tokenized_state_machine! {
                 require(pre.state.adoptions[epoch].1 == binding);
                 guard bindings >= [epoch => binding];
                 assert(binding.binding.instance_id() == epoch.pending);
+                assert(binding.binding.value().attachment == pre.head_tag.0);
+                assert(binding.binding.value().ordinal == pre.head_tag.1);
                 assert(binding.present.instance_id() == epoch.presence);
                 assert(binding.present.element() == epoch.reset_at);
             }

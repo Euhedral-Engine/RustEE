@@ -40,6 +40,7 @@ impl DetachedCheckout {
         &&& self.owner.write.value().successor == self.after_word as u32
         &&& (self.before_word >> 32) as u32 == (self.after_word >> 32) as u32
         &&& owns_write(lifo.link_directory(), slot as nat, self.owner, finished)
+        &&& self.owner.attached_to(lifo.attachment(), slot as nat, head.actor_ordinal(), finished)
         &&& returning(lifo.slot_actor_id(), slot, self.actors)
         &&& self.actors.0.key() == actor.0.key() && self.actors.1 == actor.1
         &&& self.retired.is_some() == (id != FIRST_EPOCH)

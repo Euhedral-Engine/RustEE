@@ -8,7 +8,7 @@ use bits::low_bits;
 pub use credits::CreditCall;
 #[cfg(verus_keep_ghost)]
 pub(super) use credits::CreditIssuer;
-pub(super) use credits::CreditReceipt;
+pub use credits::CreditReceipt;
 #[cfg(verus_keep_ghost)]
 pub use credits::CreditRequest;
 use credits::Credits;
@@ -207,6 +207,7 @@ impl AvailableSlots {
         &&& lease.value_owner().seen(view)
         &&& view.contains(lease.released_view())
         &&& owns_write(self.link_directory(), idx as nat, checkout.link, view)
+        &&& checkout.link.payload.is_none()
         &&& checkout.actors.matches(self.slot_actor_id(), ActorPhase::Reserved(idx))
     }
 
@@ -451,6 +452,7 @@ impl AvailableSlots {
             slot.value_owner().valid(self.value_locations()[idx as int]),
             slot.value_owner().seen(vs@),
             owns_write(self.link_directory(), idx as nat, link, vs@),
+            link.payload.is_none(),
             actors.matches(self.slot_actor_id(), ActorPhase::Returning(idx)),
             call.instance_id() == self.identity(),
             call.value() == CreditRequest::Return,

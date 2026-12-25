@@ -353,7 +353,7 @@ tokenized_state_machine! {
                 remove heads -= [head => HeadRosterValue::bound(selector, ids)];
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 remove private_count -= Some(counts);
-                assert(counts.dom().contains(head));
+                assert(counts.dom().contains(head) && counts[head] == ids.len());
                 add private_count += Some(counts.insert(head, 0nat));
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
@@ -382,7 +382,7 @@ tokenized_state_machine! {
                 remove heads -= [head => HeadRosterValue::bound(selector, ids)];
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 remove private_count -= Some(counts);
-                assert(counts.dom().contains(head));
+                assert(counts.dom().contains(head) && counts[head] == ids.len());
                 add private_count += Some(counts.insert(head, 0nat));
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);

@@ -87,10 +87,12 @@ impl BankedLifo {
 
     #[verus_spec(result =>
         with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
-            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(head_count): Ghost<nat>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(head_count): Ghost<nat>,
+            Ghost(attachment): Ghost<Option<InstanceId>>, Tracked(initial): Tracked<ViewSeen>
             -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
         requires
             capacity < u32::MAX,
+            full ==> attachment.is_none(),
             record_ns.0 != record_ns.1, record_ns.0 != record_ns.2, record_ns.1 != record_ns.2,
             epoch_ns.0 != epoch_ns.1,
         ensures
@@ -100,6 +102,7 @@ impl BankedLifo {
                 &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
                 &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
                 &&& result.unwrap().capacity() == capacity
+                &&& result.unwrap().attachment() == attachment
                 &&& result.unwrap().debt_namespace() == debt_ns
                 &&& result.unwrap().slot_head_count() == head_count
                 &&& result.unwrap().owns_debt_registry()
@@ -119,7 +122,7 @@ impl BankedLifo {
         };
         proof_decl! { let tracked built; }
         let lifo = {
-            proof_with! { Ghost(record_ns), Ghost(epoch_ns), Ghost(link_ns), Ghost(debt_ns), Ghost(head_count), Tracked(initial) => Tracked(built) }
+            proof_with! { Ghost(record_ns), Ghost(epoch_ns), Ghost(link_ns), Ghost(debt_ns), Ghost(head_count), Ghost(attachment), Tracked(initial) => Tracked(built) }
             Self::allocate(capacity, full, records, epochs)
         };
         proof_with! { |= Tracked(built) }
@@ -128,10 +131,12 @@ impl BankedLifo {
 
     #[verus_spec(result =>
         with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
-            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(head_count): Ghost<nat>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Ghost(head_count): Ghost<nat>,
+            Ghost(attachment): Ghost<Option<InstanceId>>, Tracked(initial): Tracked<ViewSeen>
             -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
         requires
             capacity < u32::MAX, 2 * (capacity as int) + 1 < usize::MAX,
+            full ==> attachment.is_none(),
             record_count == 2 * (capacity as int), epoch_count == 3 * (capacity as int),
             epoch_count < FIRST_EPOCH && epoch_count <= u64::MAX,
             record_ns.0 != record_ns.1, record_ns.0 != record_ns.2, record_ns.1 != record_ns.2,
@@ -143,6 +148,7 @@ impl BankedLifo {
                 &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
                 &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
                 &&& result.unwrap().capacity() == capacity
+                &&& result.unwrap().attachment() == attachment
                 &&& result.unwrap().debt_namespace() == debt_ns
                 &&& result.unwrap().slot_head_count() == head_count
                 &&& result.unwrap().owns_debt_registry()
@@ -221,6 +227,7 @@ impl BankedLifo {
             slot_actors: Tracked(catalog),
             backing: Tracked(backing),
             debt_custody: Tracked(debts),
+            attachment: Ghost(attachment),
         } };
         proof_decl! {
             let tracked built = BankedInitial {
@@ -243,6 +250,7 @@ impl BankedLifo {
             Tracked(actors): Tracked<Option<SlotActorPermits>>
             -> built: Tracked<(Map<nat, LinkOwner>, ViewSeen, Ghost<InitialHeadActors>)>
         requires self.head_input(owners, initial@, link_ns, full), epoch_ns.0 != epoch_ns.1,
+            full ==> self.attachment().is_none(),
             self.slot_actor_capacity() == self.capacity(), old(rosters).catalog() == self.slot_actor_id(),
             old(rosters).unbound(), old(rosters).pending().contains(ordinal), actors.is_some() == full,
             full ==> self.fresh_slot_actors(actors.unwrap()),
@@ -304,7 +312,7 @@ impl BankedLifo {
         let fast = {
             proof_with! { Ghost((self.free_records.start_id(), self.free_records.keys())), Ghost(capacity), Ghost(head_ns), Ghost(directory),
             Ghost(inline), Ghost(self.backing_id()), Ghost(self.debt_id()), Ghost(self.free_epochs.keys()), Tracked(pending), Tracked(chain), Tracked(ready_view),
-            Ghost(ordinal), Tracked(catalog), Tracked(rosters), Tracked(actors) => Tracked(fast_ready) }
+            Ghost(ordinal), Tracked(catalog), Tracked(rosters), Tracked(actors), Ghost(self.attachment()) => Tracked(fast_ready) }
             FastHead::new(slot)
         };
         proof! {
@@ -315,7 +323,8 @@ impl BankedLifo {
             if !full {
                 keep_initialized_links_in_view(self.links@, remaining, initial@, fast_ready.0@, capacity, false, link_ns);
                 assert forall|index: nat| #[trigger] remaining.dom().contains(index) implies
-                    owns_write(self.link_directory(), index, remaining[index], fast_ready.0@) by {
+                    owns_write(self.link_directory(), index, remaining[index], fast_ready.0@)
+                    && remaining[index].payload.is_none() by {
                     let link = self.links@[index as int];
                     assert(link.current_write_seen(remaining[index], fast_ready.0@));
                     assert(self.link_directory()[index] == (link.loc(), link.history_id()));

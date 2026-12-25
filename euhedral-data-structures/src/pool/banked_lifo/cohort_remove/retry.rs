@@ -42,16 +42,13 @@ impl BankedLifo {
                     &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
                         (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
                     &&& self.holds_slot(slot, outcome@.custody.unwrap(), ActorPhase::Returning(slot), final(view)@)
+                    &&& outcome@.custody.unwrap().0.attached_to(
+                        self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                 },
                 None => {
-                    let (sample, id) = outcome@.empty.unwrap();
-                    let word = sample.message.value().word;
                     &&& *final(access) == *old(access)
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == 0
-                    &&& sample.before.loc() == head.cohort_location()
-                    &&& sample.after.loc() == head.cohort_location()
-                    &&& self.encoding.valid(0, id@)
-                    &&& word == self.encoding.word(0, id@)
+                    &&& outcome@.empty.unwrap().witnessed(self, head, old(view)@, final(view)@)
                 },
             },
     )]
@@ -174,12 +171,12 @@ impl BankedLifo {
         }
         proof_decl! {
             self.record_allocation_range(*ready);
-            let tracked RetainedPop { lifetime, pop, actors, direct, floor: _, epoch_cell: _ } = detached_opt.tracked_unwrap();
+            let tracked RetainedPop { lifetime, pop, actors, direct, floor, epoch_cell: _ } = detached_opt.tracked_unwrap();
             let tracked finished;
         }
         let slot = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(lifetime), Tracked(pop),
-            Tracked(actors), Ghost(link_ns), Tracked(direct) => Tracked(finished) }
+            Tracked(actors), Ghost(link_ns), Tracked(direct), Tracked(&floor) => Tracked(finished) }
             self.finish_detached_pop(head, epoch_id)
         };
         proof_decl! {

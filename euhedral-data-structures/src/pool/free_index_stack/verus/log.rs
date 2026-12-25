@@ -203,6 +203,8 @@ tokenized_state_machine! {
                 assert(valid_prefix(p1, pre.first, pre.initial, t1));
                 assert(valid_prefix(p2, pre.first, pre.initial, t2));
                 assert(t1 <= t2 ==> p2.dom().contains(t1) && p2[t1] == p1[t1]);
+                assert(forall|k: nat| pre.first < k <= t1 && t1 <= t2 ==>
+                    p2.dom().contains(k) && #[trigger] p2[k] == p1[k]);
             }
         }
 
@@ -319,6 +321,53 @@ impl BitmapStep {
     }
 }
 
+pub(in crate::pool) proof fn agree_prefix_steps(
+    tracked first: &BitmapStep, tracked second: &BitmapStep,
+)
+    requires
+        first.instance.id() == second.instance.id(),
+        first.ticket.instance_id() == first.instance.id(),
+        first.prefix.instance_id() == first.instance.id(),
+        first.prefix.key() == first.timestamp(),
+        second.ticket.instance_id() == second.instance.id(),
+        second.prefix.instance_id() == second.instance.id(),
+        second.prefix.key() == second.timestamp(),
+    ensures
+        first.first() == second.first(),
+        first.first() < first.timestamp(),
+        first.first() < second.timestamp(),
+        first.timestamp() <= second.timestamp() ==> {
+            &&& second.steps().dom().contains(first.timestamp())
+            &&& second.steps()[first.timestamp()] == first.step()
+            &&& forall|k: nat| first.first() < k <= first.timestamp() ==>
+                second.steps().dom().contains(k) && #[trigger] second.steps()[k] == first.steps()[k]
+        },
+        second.timestamp() <= first.timestamp() ==> {
+            &&& first.steps().dom().contains(second.timestamp())
+            &&& first.steps()[second.timestamp()] == second.step()
+            &&& forall|k: nat| second.first() < k <= second.timestamp() ==>
+                first.steps().dom().contains(k) && #[trigger] first.steps()[k] == second.steps()[k]
+        },
+{
+    first.instance.agree_prefix(
+        first.timestamp(), first.steps(), second.timestamp(), second.steps(),
+        &first.prefix, &second.prefix,
+    );
+    first.instance.agree_prefix(
+        second.timestamp(), second.steps(), first.timestamp(), first.steps(),
+        &second.prefix, &first.prefix,
+    );
+    second.instance.prefix_valid(second.timestamp(), second.steps(), &second.prefix);
+    if first.first() < second.first() {
+        assert(second.steps().dom().contains(second.first()));
+        assert(false);
+    }
+    if second.first() < first.first() {
+        assert(second.steps().dom().contains(first.first()));
+        assert(false);
+    }
+}
+
 /// Witness of an intervening checkout strictly between two successful returns of one index
 /// in bitmap modification order.
 pub ghost struct InterveningCheckout {
@@ -365,8 +414,15 @@ impl InterveningCheckout {
         &&& self.after_bits() == self.before_bits() | (1u64 << self.bit())
     }
 
-    pub closed spec fn is_checkout_operation(self) -> bool {
-        self.step == (WordStep { op: WordOp::Checkout, bit: self.bit(), before: self.before, after: self.after })
+    pub closed spec fn checkout_step(self) -> WordStep { self.step }
+
+    pub open spec fn is_checkout_operation(self) -> bool {
+        self.checkout_step() == (WordStep {
+            op: WordOp::Checkout,
+            bit: self.bit(),
+            before: self.before_bits(),
+            after: self.after_bits(),
+        })
     }
 }
 
@@ -459,10 +515,12 @@ proof fn derive_intervening_checkout_ordered(
         witness.log_id() == log_id,
         witness.is_checkout_operation(),
         witness.sets_exact_bit(),
+        witness.checkout_step() == witness.step,
         witness.step.before == witness.before_bits(),
         witness.step.after == witness.after_bits(),
         witness.strictly_between(lo.timestamp(), hi.timestamp()),
         hi.first() < witness.checkout_timestamp() <= hi.timestamp(),
+        hi.steps().dom().contains(witness.checkout_timestamp()),
         hi.steps()[witness.checkout_timestamp()] == witness.step,
 {
     let bit = idx & 63;
@@ -514,12 +572,14 @@ pub(in crate::pool) proof fn derive_intervening_checkout(
         witness.log_id() == log_id,
         witness.is_checkout_operation(),
         witness.sets_exact_bit(),
+        witness.checkout_step() == witness.step,
         witness.step.before == witness.before_bits(),
         witness.step.after == witness.after_bits(),
         witness.strictly_between(old(first).timestamp(), second.timestamp()),
         ({
             let later = if old(first).timestamp() < second.timestamp() { *second } else { *old(first) };
             &&& later.first() < witness.checkout_timestamp() <= later.timestamp()
+            &&& later.steps().dom().contains(witness.checkout_timestamp())
             &&& later.steps()[witness.checkout_timestamp()] == witness.step
         }),
 {

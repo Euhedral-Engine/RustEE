@@ -68,6 +68,11 @@ impl BankedLifo {
             CohortAction::Push, Some(proposal), view, self.backing_id())
         &&& edit.offered(CohortAction::Push, head.fast.tagged.inline_registration(), previous, self.encoding,
             head.fast.tagged.record_log_id(), self.free_records.start_id(), Some(proposal), view)
+        &&& ({
+            let slot = proposal.0.value().fields.slot;
+            edit.owner.unwrap().attached_to(
+                self.attachment(), slot.point.hist().value(slot.last) as nat, head.actor_ordinal(), view)
+        })
         &&& edit.fresh.is_some() ==> edit.fresh.unwrap().covered(self.backing_id())
         &&& registered_publication(proposal.0.value(), self.free_records.keys())
         &&& registered_epoch(proposal.0.value(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
@@ -196,6 +201,7 @@ impl BankedLifo {
         proof_decl! {
             let ghost prior_access = actors.access;
             head.project_cohort(self, link_ns);
+            head.project_actor_ordinal();
             head.project_inline_backing(self, link_ns);
             self.project_record_at(following.1);
             let tracked backing = self.allocator_backing();
