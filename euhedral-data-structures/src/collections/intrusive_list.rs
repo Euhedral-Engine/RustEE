@@ -11,7 +11,7 @@ use vstd::resource::Loc;
 
 use super::Slab;
 use super::vec_support::vec_as_mut_slice;
-use trusted::same_allocation;
+use trusted::{StoredProjection, same_allocation};
 
 mod debug;
 mod trusted;
@@ -230,26 +230,12 @@ where
 ///
 /// `ListLink` is intentionally neither `Copy` nor `Clone` so linked pointers cannot be duplicated
 /// accidentally across slots.
+#[derive(PartialEq, Eq)]
 pub struct ListLink {
     prev: usize,
     next: usize,
     owner: Option<ListIdentity>,
 }
-
-
-impl PartialEq for ListLink {
-    fn eq(&self, other: &Self) -> (same: bool)
-        ensures same == (*self == *other),
-    {
-        self.prev == other.prev && self.next == other.next && match (&self.owner, &other.owner) {
-            (Some(left), Some(right)) => left == right,
-            (None, None) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for ListLink {}
 
 impl Default for ListLink {
     fn default() -> (link: Self)
@@ -1829,7 +1815,7 @@ pub struct ListIter<'a, S: SlotStore + ?Sized, F: Fn(&S::Item) -> &ListLink> {
     link: F,
     cursor: ListCursor,
     #[allow(dead_code, reason = "the selected projection is only used in proofs")]
-    projection: Ghost<LinkProjection<S::Item>>,
+    projection: Ghost<StoredProjection<S::Item>>,
 }
 
 struct ListCursor {
