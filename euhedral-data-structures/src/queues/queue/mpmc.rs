@@ -54,12 +54,6 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
     }
 }
 
-impl<T, S: SlotStorage<T>> Clone for Consumer<T, Multi, S> {
-    fn clone(&self) -> Self {
-        self.clone_handle()
-    }
-}
-
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Removes and returns the first item if it has been published.
     /// Returns `None` if the front item is unavailable or another consumer is active.

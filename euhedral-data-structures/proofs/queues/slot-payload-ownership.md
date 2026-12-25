@@ -33,6 +33,13 @@ parks the existing `ViewAt` owner in an objective invariant before
 the consumer activates it with an acquire. Its separate release
 receipt ties restoration to the exact original publication.
 
+The [slot storage trait](../../src/queues/chunk.rs) carries the verified
+slot-level contracts directly on `SlotStorage<T>`, backed by the sealed
+`SlotSpec<T>` and `SlotOps<T>` implementations for `TaggedSlot<T>` and
+`PointerSlot<T>`. Destructor dispatch (`Drop` for `Chunk` and `ChunkPool`),
+`ChunkPool` `Send`/`Sync` declarations, Loom switching, and layout assertions
+live in the minimal [trusted drop boundary](../../src/queues/chunk/trusted_drop.rs).
+
 Queue initialization, role handoff, chunk linking and cursor
 advancement must supply physical authority and the access views in
 the same Core invariant. See

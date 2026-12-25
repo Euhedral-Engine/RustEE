@@ -1409,7 +1409,7 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
 fn native_queue_cleanup_requires_unconditional_destructors() {
     for (file, heads) in [
         (
-            "chunk.rs",
+            "chunk/trusted_drop.rs",
             &[
                 "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S>",
                 "impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S>",
@@ -1518,9 +1518,9 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
     };
     for (file, original, replacement, diagnostic) in [
         (
-            "chunk.rs",
-            "mod access;",
-            "#[cfg(any())] mod access;",
+            "chunk/trusted_drop.rs",
+            "pub(super) mod access;",
+            "#[cfg(any())] pub(super) mod access;",
             "checked native access and Loom instrumentation",
         ),
         (
@@ -1579,7 +1579,7 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
             "observe must execute",
         ),
         (
-            "chunk.rs",
+            "chunk/trusted_drop.rs",
             "self.ring.destroy(self.ring_mask);",
             "",
             "Drop for ChunkPool",
@@ -1765,9 +1765,9 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "chunk.rs",
-            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);",
-            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(2);",
-            "compact LINK must retain its original sentinel",
+            "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);",
+            "let marker = ptr::null_mut::<u8>().with_addr(2);",
+            "chunk LINK handoff: link_slot",
         ),
         (
             "core/assembly/growing_handoff.rs",
@@ -2077,9 +2077,9 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "chunk.rs",
-            "self.state.publish_link::<Chunk<T, Self>>();",
+            "self.state.publish_link::<C>();",
             "self.state.store(LINK, Ordering::Relaxed)",
-            "chunk LINK handoff: link",
+            "chunk LINK handoff: link_slot",
         ),
         (
             "chunk/successor/native.rs",
@@ -2865,12 +2865,7 @@ fn the_public_slot_dispatch_preserves_its_single_acquire() {
         let source = sources.iter().find(|source| source.path == path).unwrap();
         assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
         let sites = source.text.match_indices(original).collect::<Vec<_>>();
-        let expected = if file == "chunk/slot_link/bounded_consumer.rs" {
-            1
-        } else {
-            2
-        };
-        assert_eq!(sites.len(), expected);
+        assert_eq!(sites.len(), 1);
         for (position, _) in sites {
             let mut mutant = source.text.clone();
             mutant.replace_range(position..position + original.len(), replacement);
@@ -2878,6 +2873,27 @@ fn the_public_slot_dispatch_preserves_its_single_acquire() {
             assert_eq!(problems.len(), 1, "{file}: {problems:?}");
             assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
         }
+    }
+    let chunk_path = "euhedral-data-structures/src/queues/chunk.rs";
+    let chunk = sources
+        .iter()
+        .find(|source| source.path == chunk_path)
+        .unwrap();
+    for empty_impl in [
+        "impl<T> SlotStorage<T> for TaggedSlot<T> {}",
+        "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {}",
+    ] {
+        assert_eq!(chunk.text.matches(empty_impl).count(), 1);
+        let override_state = empty_impl.replace("{}", "{ fn state(&self) -> u8 { EMPTY } }");
+        let mutant = chunk.text.replacen(empty_impl, &override_state, 1);
+        let problems = cleanup_effect_problems(chunk_path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{empty_impl}: {problems:?}");
+        assert!(
+            problems[0]
+                .1
+                .contains("must inherit the checked SlotStorage defaults"),
+            "{empty_impl}: {problems:?}"
+        );
     }
 }
 
@@ -3075,8 +3091,8 @@ fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
         let source = sources.iter().find(|source| source.path == path).unwrap();
         assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
         let mutant = if file == "chunk.rs" {
-            let tagged = "impl<T> SlotStorage<T> for TaggedSlot<T> {";
-            let compact = "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {";
+            let tagged = "impl<T> SlotOps<T> for TaggedSlot<T> {";
+            let compact = "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {";
             let (prefix, payloads) = source.text.split_once(tagged).unwrap();
             let (tagged_dispatch, compact_dispatch) = payloads.split_once(compact).unwrap();
             assert_eq!(tagged_dispatch.matches(before).count(), 1, "{file}");
@@ -3265,7 +3281,7 @@ fn queue_raw_chunk_ownership_uses_one_box_conversion_and_a_shared_borrow() {
 fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
     const HANDLE_ASSEMBLY: &str =
         "euhedral-data-structures/src/queues/queue/role_types/handle_assembly.rs";
-    const CHUNK: &str = "euhedral-data-structures/src/queues/chunk.rs";
+    const CHUNK: &str = "euhedral-data-structures/src/queues/chunk/trusted_drop.rs";
     const SCAN: &str = "euhedral-data-structures/src/queues/chunk/assembly/retirement.rs";
     const LEAF: &str = "euhedral-data-structures/src/queues/chunk/retirement/slots.rs";
     const CORE: &str = "euhedral-data-structures/src/queues/core.rs";

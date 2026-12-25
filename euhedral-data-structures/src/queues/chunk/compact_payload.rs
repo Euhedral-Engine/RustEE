@@ -64,14 +64,14 @@ pub struct PointerSlot<T: CompactPointer> {
 
 #[allow(dead_code, reason = "publication custody erases from native Rust")]
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues) tracked struct CompactPublication<T> {
+pub tracked struct CompactPublication<T> {
     tracked lease: ViewAt<CompactLease<T>>,
     tracked write: PeekPublication,
 }
 
 #[allow(dead_code, reason = "the readable right erases from native Rust")]
 #[verifier::reject_recursive_types(T)]
-pub(super) tracked struct CompactRead<T> {
+pub tracked struct CompactRead<T> {
     tracked lease: CompactLease<T>,
     tracked write: PeekPublication,
 }

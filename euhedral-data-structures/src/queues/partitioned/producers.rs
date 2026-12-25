@@ -2,7 +2,7 @@
 use super::super::queue_utils::unsigned_multiply_high;
 #[cfg(verus_keep_ghost)]
 use super::trusted::Dispatch;
-use super::trusted::{DispatchHistory, offer_multi, offer_single, partition_seed};
+use super::trusted::{DispatchHistory, offer_multi, offer_single};
 use super::{Multi, Producer, Role, Single, SlotStorage, TaggedSlot};
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
@@ -170,7 +170,11 @@ macro_rules! partition_offers {
             )]
             #[inline]
             pub fn offer(self: $recv, item: T) -> Result<(), T> {
-                let seed = verus_exec_expr!(partition_seed::<Producer<T, $role, S>, T>(Tracked(&mut *history)));
+                proof_decl! { let ghost _step; }
+                let seed = {
+                    proof_with! { Tracked(&mut *history) => Ghost(_step) }
+                    super::partition_seed::<Producer<T, $role, S>, T>()
+                };
                 let (result, _observation) = verus_exec_expr!(self.offer_seed(seed, item, Tracked(&mut *history)));
                 proof_decl! { let ghost selected = (seed, _observation@); }
                 proof_with! { |= Ghost(selected) }

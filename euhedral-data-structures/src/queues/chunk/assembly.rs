@@ -303,6 +303,12 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
         self.ring.matches(invariant.constant(), self.max, self.ring_mask)
     }
 
+    pub(super) proof fn ring_matches_parts(&self, invariant: RingInvariant<Chunk<T, S>>)
+        ensures
+            self.ring_matches(invariant) == self.ring.matches(invariant.constant(), self.max, self.ring_mask),
+            self.max_spec() == self.max,
+    {}
+
     pub(in crate::queues) closed spec fn max_spec(&self) -> usize { self.max }
 
     /// The most retired chunks the pool keeps.

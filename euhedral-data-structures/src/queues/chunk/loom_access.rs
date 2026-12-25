@@ -5,10 +5,10 @@ use core::ops::Deref;
 use core::ptr;
 use core::sync::atomic::Ordering;
 
-pub(super) struct Cursor(shim::AtomicUsize);
+pub(in crate::queues::chunk) struct Cursor(shim::AtomicUsize);
 
 impl Cursor {
-    pub(super) fn new(value: usize) -> Self {
+    pub(in crate::queues::chunk) fn new(value: usize) -> Self {
         Self(shim::AtomicUsize::new(value))
     }
 
@@ -17,7 +17,7 @@ impl Cursor {
         clippy::extra_unused_type_parameters,
         reason = "the native proof uses the chunk type"
     )]
-    pub(super) fn sample<T>(&self, order: Ordering) -> usize {
+    pub(in crate::queues::chunk) fn sample<T>(&self, order: Ordering) -> usize {
         self.0.load(order)
     }
 
@@ -26,7 +26,7 @@ impl Cursor {
         clippy::extra_unused_type_parameters,
         reason = "the native proof uses the chunk type"
     )]
-    pub(super) fn observe<T>(&self) -> usize {
+    pub(in crate::queues::chunk) fn observe<T>(&self) -> usize {
         self.0.load(Ordering::Acquire)
     }
 
@@ -35,7 +35,7 @@ impl Cursor {
         clippy::extra_unused_type_parameters,
         reason = "the native proof uses the chunk type"
     )]
-    pub(super) fn publish<T>(&self, next: usize) {
+    pub(in crate::queues::chunk) fn publish<T>(&self, next: usize) {
         self.0.store(next, Ordering::Release);
     }
 }
@@ -49,27 +49,27 @@ impl Deref for Cursor {
     }
 }
 
-pub(super) struct Cell<T>(shim::AtomicPtr<T>);
+pub(in crate::queues::chunk) struct Cell<T>(shim::AtomicPtr<T>);
 
 impl<T> Cell<T> {
-    pub(super) fn new() -> Self {
+    pub(in crate::queues::chunk) fn new() -> Self {
         Self(shim::AtomicPtr::new(ptr::null_mut()))
     }
 
-    pub(super) fn stage(&self, raw: *mut T) {
+    pub(in crate::queues::chunk) fn stage(&self, raw: *mut T) {
         self.0.store(raw, Ordering::Relaxed);
     }
 
-    pub(super) fn read(&self) -> *mut T {
+    pub(in crate::queues::chunk) fn read(&self) -> *mut T {
         self.0.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
-    pub(super) fn read_detached(&self) -> *mut T {
+    pub(in crate::queues::chunk) fn read_detached(&self) -> *mut T {
         self.read()
     }
 
-    pub(super) unsafe fn recover(raw: *mut T) -> Box<T> {
+    pub(in crate::queues::chunk) unsafe fn recover(raw: *mut T) -> Box<T> {
         // SAFETY: the caller transfers the original pointer with exclusive custody.
         unsafe { Box::from_raw(raw) }
     }

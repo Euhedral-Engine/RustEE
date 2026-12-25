@@ -39,21 +39,21 @@ broadcast use {
 };
 
 #[repr(transparent)]
-pub(super) struct Cursor {
+pub(in crate::queues::chunk) struct Cursor {
     atomic: PAtomicWeakUsize,
 }
 
 impl Cursor {
-    pub(super) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
+    pub(in crate::queues::chunk) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
 }
 
 #[repr(transparent)]
-pub(super) struct Cell<T> {
+pub(in crate::queues::chunk) struct Cell<T> {
     atomic: PAtomicWeakPtr<T>,
 }
 
 impl<T> Cell<T> {
-    pub(super) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
+    pub(in crate::queues::chunk) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
 }
 
 } // verus!
@@ -67,7 +67,7 @@ impl Cursor {
             initial.0@.hist().is_singleton(initial.2@, (value, initial.1@@)),
             initial.0@.get_timestamp(initial.1@@) == Some(initial.2@),
     )]
-    pub(super) fn new(value: usize) -> Self {
+    pub(in crate::queues::chunk) fn new(value: usize) -> Self {
         let (atomic, _point, _view, _stamp) = PAtomicWeakUsize::new(value);
         proof_with! { |= (_point, _view, _stamp) }
         Self { atomic }
@@ -112,7 +112,7 @@ impl Cursor {
         opens_invariants [invariant.namespace()]
         no_unwind
     )]
-    pub(super) fn sample<T>(&self, order: Ordering) -> usize {
+    pub(in crate::queues::chunk) fn sample<T>(&self, order: Ordering) -> usize {
         verus_exec_expr! {{
             let value;
             open_atomic_invariant!(invariant.inner() => state => {
@@ -175,7 +175,7 @@ impl Cursor {
         opens_invariants [invariant.namespace()]
         no_unwind
     )]
-    pub(super) fn publish<T>(&self, next: usize) {
+    pub(in crate::queues::chunk) fn publish<T>(&self, next: usize) {
         verus_exec_expr! {{
             open_atomic_invariant!(invariant.inner() => state => {
                 let ghost key = invariant.constant();
@@ -235,7 +235,7 @@ impl Cursor {
         opens_invariants [invariant.namespace()]
         no_unwind
     )]
-    pub(super) fn observe<T>(&self) -> usize {
+    pub(in crate::queues::chunk) fn observe<T>(&self) -> usize {
         proof_decl! { let ghost observed; }
         let value = verus_exec_expr! {{
             let raw;
@@ -287,7 +287,7 @@ impl Cursor {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn load(&self, order: Ordering) -> usize {
+    pub(in crate::queues::chunk) fn load(&self, order: Ordering) -> usize {
         let (value, _observation) = verus_exec_expr! {
             self.atomic.load(order, Tracked(view), Tracked(point))
         };
@@ -317,7 +317,7 @@ impl Cursor {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn store(&self, value: usize, order: Ordering) {
+    pub(in crate::queues::chunk) fn store(&self, value: usize, order: Ordering) {
         let _publication = verus_exec_expr! {
             self.atomic.store(value, order, Tracked(view), Tracked(point))
         };
@@ -335,7 +335,7 @@ impl<T> Cell<T> {
             initial.0@.hist().is_singleton(initial.2@, (ptr::null_mut::<T>(), initial.1@@)),
             initial.0@.get_timestamp(initial.1@@) == Some(initial.2@),
     )]
-    pub(super) fn new() -> Self {
+    pub(in crate::queues::chunk) fn new() -> Self {
         let (atomic, _point, _view, _stamp) = PAtomicWeakPtr::new(ptr::null_mut());
         proof_with! { |= (_point, _view, _stamp) }
         Self { atomic }
@@ -373,7 +373,7 @@ impl<T> Cell<T> {
         opens_invariants [invariant.namespace()]
         no_unwind
     )]
-    pub(super) fn stage(&self, raw: *mut T) {
+    pub(in crate::queues::chunk) fn stage(&self, raw: *mut T) {
         proof_decl! { let ghost staged; }
         verus_exec_expr! {{
             open_atomic_invariant!(invariant.inner() => state => {
@@ -457,7 +457,7 @@ impl<T> Cell<T> {
         opens_invariants [invariant.namespace()]
         no_unwind
     )]
-    pub(super) fn read(&self) -> *mut T {
+    pub(in crate::queues::chunk) fn read(&self) -> *mut T {
         proof_decl! { let tracked owned; let ghost receipt; }
         let result = verus_exec_expr! {{
             let raw;
@@ -525,7 +525,7 @@ impl<T> Cell<T> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn read_detached(&self) -> *mut T {
+    pub(in crate::queues::chunk) fn read_detached(&self) -> *mut T {
         proof_decl! { let tracked owned; }
         let raw = verus_exec_expr! {{
             let (value, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));
@@ -549,7 +549,7 @@ impl<T> Cell<T> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) unsafe fn recover(raw: *mut T) -> Box<T> {
+    pub(in crate::queues::chunk) unsafe fn recover(raw: *mut T) -> Box<T> {
         // SAFETY: the caller transfers the original pointer with exclusive custody.
         verus_exec_expr! { unsafe { box_lease::into_box(raw, Tracked(lease), Tracked(view)) } }
     }

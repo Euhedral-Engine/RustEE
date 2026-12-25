@@ -1209,7 +1209,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         .count();
     let expected_chunk_drop_sites = usize::from(matches!(
         file,
-        "queues/chunk.rs" | "queues/chunk/assembly/retirement.rs"
+        "queues/chunk/trusted_drop.rs" | "queues/chunk/assembly/retirement.rs"
     ));
     if chunk_drop_sites != expected_chunk_drop_sites {
         problems.push((1, "chunk slot scan belongs to Chunk::drop".to_owned()));
@@ -1218,7 +1218,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         .windows(2)
         .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
         .count();
-    if (file == "queues/chunk.rs" && unsafe_impl_count != 2)
+    if (file == "queues/chunk.rs" && unsafe_impl_count != 0)
+        || (file == "queues/chunk/trusted_drop.rs" && unsafe_impl_count != 2)
         || (file == "queues/chunk/tagged_payload.rs" && unsafe_impl_count != 1)
         || (file == "queues/chunk/tagged_payload/drop.rs" && unsafe_impl_count != 0)
     {
@@ -1539,7 +1540,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     let implementations: &[(&str, &str)] = match file {
-        "queues/chunk.rs" => &[
+        "queues/chunk/trusted_drop.rs" => &[
             (
                 "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
                 "fn drop(&mut self) { self.drop_slots(); } }",
@@ -1585,17 +1586,30 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 )
             }),
     );
+    if file == "queues/chunk/trusted_drop.rs" {
+        let dispatch = super::tokens::tokens(concat!(
+            "#[cfg(not(loom))] ",
+            "#[path = \"access.rs\"] pub(super) mod access; ",
+            "#[cfg(loom)] ",
+            "#[path = \"loom_access.rs\"] pub(super) mod loom_access; ",
+            "#[cfg(not(loom))] pub(super) use access::{Cell, Cursor}; ",
+            "#[cfg(loom)] pub(super) use loom_access::{Cell, Cursor};",
+        ));
+        if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
+            prefix
+                .iter()
+                .map(|token| &token.text)
+                .eq(dispatch.iter().map(|token| &token.text))
+        }) {
+            problems.push((
+                1,
+                "chunk reuse must use checked native access and Loom instrumentation".to_owned(),
+            ));
+        }
+    }
     if file == "queues/chunk.rs" {
         let dispatch = super::tokens::tokens(
-            "#[cfg(not(loom))]
-             mod access;
-             #[cfg(loom)]
-             mod loom_access;
-             #[cfg(not(loom))]
-             use access::{Cell, Cursor};
-             #[cfg(loom)]
-             use loom_access::{Cell, Cursor};
-             mod assembly;
+            "mod assembly;
              mod boxed_storage;
              pub(super) mod compact_allocation;
              pub(super) mod compact_payload;
@@ -1609,7 +1623,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              mod slot_link;
              pub(super) mod successor;
              pub(super) mod tagged_allocation;
-             pub(super) mod tagged_payload;",
+             pub(super) mod tagged_payload;
+             mod trusted_drop;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
             prefix
@@ -1627,91 +1642,166 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             unique_item_body(tokens, "impl<T, S: SlotStorage<T>> ChunkPool<T, S> {").unwrap_or(&[]);
         problems.extend(required_effects(
             pool,
-            &[("len", "self.ring.len(self.max)")],
+            &[("len", "let count = { self.ring.len(self.max) }; count")],
             "chunk reuse dispatch",
         ));
 
+        let slot_storage = unique_item_body(
+            tokens,
+            "pub trait SlotStorage<T>: sealed::Sealed + returned::Publisher<T> + SlotOps<T> + Sized {",
+        )
+        .unwrap_or(&[]);
+        let expected_state = super::tokens::tokens(
+            "proof_decl! { let tracked observed; }
+             let state = {
+                 proof_with! { Tracked(shared), Tracked(reader), Tracked(view), Tracked(retained), Ghost(previous) => Tracked(observed) }
+                 front_selection::observe(self)
+             };
+             proof_with! { |= Tracked(observed) }
+             state",
+        );
+        if !method_body(slot_storage, "state").is_some_and(|body| {
+            body.iter()
+                .map(|token| token.text.as_str())
+                .eq(expected_state.iter().map(|token| token.text.as_str()))
+        }) {
+            problems.push((
+                1,
+                "chunk LINK handoff: state must use the original slot observer".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            slot_storage,
+            &[
+                (
+                    "new_empty",
+                    "let (slot, _cell, _tag, _view, _stamp) = Self::initialize_slot(); slot",
+                ),
+                (
+                    "publish",
+                    "let _published = verus_exec_expr! { unsafe { self.publish_slot(value, Tracked(cell), Tracked(tag), Tracked(view), Ghost(empty_stamp)) } }; ()",
+                ),
+                (
+                    "link",
+                    "let _published = verus_exec_expr! { unsafe { self.link_slot::<Chunk<T, Self>>(Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant)) } }; ()",
+                ),
+                (
+                    "peek",
+                    "verus_exec_expr! { unsafe { self.peek_slot(Tracked(readable), Tracked(tag), Tracked(view)) } }",
+                ),
+                (
+                    "take",
+                    "let (value, _cell, _store, _before, _after) = verus_exec_expr! { unsafe { self.take_slot(Tracked(readable), Tracked(tag), Tracked(view)) } }; value",
+                ),
+                (
+                    "clear_link",
+                    "let _cleared = verus_exec_expr! { unsafe { self.clear_link_slot(Tracked(tag), Tracked(view)) } }; ()",
+                ),
+                (
+                    "drop_if_full",
+                    "let _dropped = verus_exec_expr! { unsafe { self.drop_slot_if_full(Tracked(tag), Tracked(readable), Tracked(view), Ghost(tip)) } }; ()",
+                ),
+            ],
+            "slot storage dispatch",
+        ));
+
+        for head in [
+            "impl<T> SlotStorage<T> for TaggedSlot<T> {",
+            "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
+        ] {
+            if !one_pool_item(tokens, head, "}") {
+                problems.push((
+                    1,
+                    format!("{head}: must inherit the checked SlotStorage defaults"),
+                ));
+            }
+        }
+
         for (head, expected) in [
             (
-                "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "self.drop_payload_if_full();",
+                "impl<T> SlotOps<T> for TaggedSlot<T> {",
+                "{ self.drop_payload_if_full(); } verus_exec_expr! { Tracked(dropped) }",
             ),
             (
-                "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "self.drop_payload_if_full();",
+                "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {",
+                "{ self.drop_payload_if_full(); } verus_exec_expr! { Tracked(dropped) }",
             ),
         ] {
             let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
             problems.extend(required_effects(
                 implementation,
-                &[("drop_if_full", expected)],
+                &[("drop_slot_if_full", expected)],
                 head,
-            ));
-        }
-
-        let compact_link = super::tokens::tokens(
-            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);",
-        );
-        if unconditional_item_start(tokens, &compact_link).is_none() {
-            problems.push((
-                1,
-                "compact LINK must retain its original sentinel".to_owned(),
             ));
         }
 
         for (head, link, clear) in [
             (
-                "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "self.state.publish_link::<Chunk<T, Self>>();",
-                "self.state.clear_link();",
+                "impl<T> SlotOps<T> for TaggedSlot<T> {",
+                "{ self.state.publish_link::<C>(); } verus_exec_expr! { (Tracked(published), Tracked(released)) }",
+                "{ self.state.clear_link(); } verus_exec_expr! { Ghost(cleared) }",
             ),
             (
-                "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "self.ptr.publish_link::<Chunk<T, Self>>(LINK_PTR);",
-                "self.ptr.clear_link();",
+                "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {",
+                "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);
+                 { self.ptr.publish_link::<C>(marker); }
+                 verus_exec_expr! { (Tracked(published), Tracked(released)) }",
+                "{ self.ptr.clear_link(); } verus_exec_expr! { Ghost(cleared) }",
             ),
         ] {
             let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
-            if !unconditional_module_item(
-                implementation,
-                "#[inline] fn state(&self) -> u8 {",
-                "front_selection::observe(self) }",
-            ) {
-                problems.push((
-                    1,
-                    "chunk LINK handoff: state must use the original slot observer".to_owned(),
-                ));
-            }
             problems.extend(required_effects(
                 implementation,
-                &[("link", link), ("clear_link", clear)],
+                &[("link_slot", link), ("clear_link_slot", clear)],
                 "chunk LINK handoff",
             ));
         }
         let tagged_slot =
-            unique_item_body(tokens, "impl<T> SlotStorage<T> for TaggedSlot<T> {").unwrap_or(&[]);
+            unique_item_body(tokens, "impl<T> SlotOps<T> for TaggedSlot<T> {").unwrap_or(&[]);
         problems.extend(required_effects(
             tagged_slot,
             &[
-                ("new_empty", "Self::initialize_payload()"),
-                ("publish", "self.publish_payload(value);"),
-                ("peek", "self.peek_payload()"),
-                ("take", "self.take_payload()"),
+                (
+                    "initialize_slot",
+                    "let slot = { Self::initialize_payload() };
+                     verus_exec_expr! { (slot, Tracked(value), Tracked(tag), Tracked(view), Ghost(stamp)) }",
+                ),
+                (
+                    "publish_slot",
+                    "{ self.publish_payload(value); } verus_exec_expr! { Tracked(published) }",
+                ),
+                ("peek_slot", "self.peek_payload()"),
+                (
+                    "take_slot",
+                    "let value = { self.take_payload() };
+                     verus_exec_expr! { (value, Tracked(retired_cell), Ghost(store), Ghost(before_store), Ghost(after_store)) }",
+                ),
             ],
             "tagged payload dispatch",
         ));
         let pointer_slot = unique_item_body(
             tokens,
-            "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
+            "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {",
         )
         .unwrap_or(&[]);
         problems.extend(required_effects(
             pointer_slot,
             &[
-                ("new_empty", "Self::initialize_payload()"),
-                ("publish", "self.publish_payload(value);"),
-                ("peek", "self.peek_payload()"),
-                ("take", "self.take_payload()"),
+                (
+                    "initialize_slot",
+                    "let slot = { Self::initialize_payload() };
+                     verus_exec_expr! { (slot, Tracked(()), Tracked(point), Tracked(view), Ghost(stamp)) }",
+                ),
+                (
+                    "publish_slot",
+                    "{ self.publish_payload(value); } verus_exec_expr! { Tracked(published) }",
+                ),
+                ("peek_slot", "self.peek_payload()"),
+                (
+                    "take_slot",
+                    "let value = { self.take_payload() };
+                     verus_exec_expr! { (value, Tracked(retired_cell), Ghost(store), Ghost(loaded), Ghost(after_store)) }",
+                ),
             ],
             "compact pointer dispatch",
         ));

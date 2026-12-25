@@ -648,11 +648,31 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
     {}
 }
 
+impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
+    pub closed spec fn shares_consumer(&self, other: &Self) -> bool {
+        self.arc() == other.arc() && other.carried().is_none() && other.carried_reader().is_none()
+    }
+
+    pub(in crate::queues) proof fn shared_origin(&self, other: &Self)
+        requires self.shares_consumer(other),
+        ensures self.arc() == other.arc(), other.carried().is_none(), other.carried_reader().is_none(),
+    {}
+}
+
 } // verus!
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
     #[verus_spec(handle => ensures self.shares_producer(&handle),
+        handle.requested_bounded_capacity() == self.requested_bounded_capacity())]
+    fn clone(&self) -> Self {
+        self.clone_handle()
+    }
+}
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> Clone for Consumer<T, Multi, S> {
+    #[verus_spec(handle => ensures self.shares_consumer(&handle),
         handle.requested_bounded_capacity() == self.requested_bounded_capacity())]
     fn clone(&self) -> Self {
         self.clone_handle()

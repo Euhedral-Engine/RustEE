@@ -183,6 +183,12 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedProducer<T, P, S> {
 
     pub closed spec fn checkout_view(&self) -> ThreadView { self._views.1@@ }
 
+    pub(super) proof fn expose_views(&self)
+        ensures
+            self.acquired_views() == self._views.0@,
+            self.checkout_view() == self._views.1@@,
+    {}
+
     pub open spec fn checked_out(&self) -> bool {
         let handles = self.producer_partitions();
         let views = self.acquired_views();
@@ -196,6 +202,12 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
     pub closed spec fn acquired_views(&self) -> Map<int, ViewSeen> { self._views.0@ }
 
     pub closed spec fn checkout_view(&self) -> ThreadView { self._views.1@@ }
+
+    pub(super) proof fn expose_views(&self)
+        ensures
+            self.acquired_views() == self._views.0@,
+            self.checkout_view() == self._views.1@@,
+    {}
 
     pub open spec fn checked_out(&self) -> bool {
         let handles = self.consumer_partitions();
