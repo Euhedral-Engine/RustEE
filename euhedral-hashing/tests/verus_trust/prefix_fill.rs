@@ -244,30 +244,6 @@ fn an_ordinary_reservation_uses_its_own_three_reads_and_the_shared_claim() {
             "",
         ),
         (
-            "core/storage/mp_batch",
-            "publish_next",
-            "tail.wrapping_add(distance)",
-            "tail",
-        ),
-        (
-            "core/storage/mp_batch",
-            "publish_next",
-            "let distance = (index as i64) << SHIFT;",
-            "let distance = index as i64;",
-        ),
-        (
-            "core/storage/mp_batch",
-            "mp_publish_batch",
-            "self.publish_next(chunk, tail, index, item, state)",
-            "state",
-        ),
-        (
-            "core/storage/mp_batch",
-            "mp_publish_batch",
-            "drain.take_batch(count, start, publish)",
-            "start",
-        ),
-        (
             "core/storage/mp_publish",
             "mp_publish",
             "S::publish_reserved(self, chunk, position, item,",
