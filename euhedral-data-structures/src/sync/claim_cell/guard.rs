@@ -5,8 +5,8 @@ use super::flag::{ClaimFlag, FlagRelease};
 #[cfg(verus_keep_ghost)]
 use super::slot_occupancy::SlotSide;
 use super::{
-    ClaimCell, ClaimGuard, ClaimPayload, FailedRead, IsThread, RecordedSite, ReleaseOwner,
-    ReleaseSite, ReleasedMessage,
+    ClaimCell, ClaimGuard, ClaimPayload, ClaimToken, FailedRead, IsThread, PayloadPointsTo,
+    RecordedSite, ReleaseOwner, ReleaseSite, ReleasedMessage,
 };
 use super::{SlotToken, Visit};
 use core::marker::PhantomData;
@@ -26,6 +26,10 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 verus! {
+
+#[repr(transparent)]
+#[verifier::reject_recursive_types(T)]
+pub(super) struct GuardToken<T>(pub(super) Tracked<Option<(ClaimToken, PayloadPointsTo<T>)>>);
 
 type ClaimAttempt<'a, T> = (Option<ClaimGuard<'a, T>>, Ghost<Event>, Tracked<IsThread>, Tracked<Option<FailedRead>>);
 type StandaloneRelease = (Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>);
@@ -283,7 +287,7 @@ impl<T> ClaimCell<T> {
     {
         let (claimed, token, attempt, thread, failed, occupancy) = self.claimed.claim(order, Tracked(view), Tracked(visit));
         if claimed {
-            (Some(ClaimGuard { cell: self, marker: PhantomData, token, occupancy }), attempt, thread, failed)
+            (Some(ClaimGuard { cell: self, marker: PhantomData, token: GuardToken(token), occupancy }), attempt, thread, failed)
         } else {
             (None, attempt, thread, failed)
         }
@@ -297,9 +301,9 @@ impl<T> ClaimGuard<'_, T> {
 
     pub(in crate::sync) closed spec fn active(&self) -> bool {
         &&& self.cell.intact()
-        &&& self.token@.is_some()
-        &&& self.cell.claimed.owns(self.token@.unwrap().0)
-        &&& self.token@.unwrap().1.id() == self.cell.value.id()
+        &&& self.token.0@.is_some()
+        &&& self.cell.claimed.owns(self.token.0@.unwrap().0)
+        &&& self.token.0@.unwrap().1.id() == self.cell.value.id()
         &&& self.occupancy@.is_some() == self.cell.occupant_owner().is_some()
         &&& self.occupancy@.is_some() ==> self.occupancy@.unwrap().holds_slot(self.cell.occupant_owner().unwrap())
     }
@@ -338,15 +342,15 @@ impl<T> ClaimGuard<'_, T> {
     }
 
     pub(in crate::sync) closed spec fn payload_value(&self) -> &T {
-        self.token@.unwrap().1.value()
+        self.token.0@.unwrap().1.value()
     }
 
     pub(in crate::sync) closed spec fn claim_timestamp(&self) -> nat {
-        self.token@.unwrap().0.value().0
+        self.token.0@.unwrap().0.value().0
     }
 
     pub(in crate::sync) closed spec fn claim_view(&self) -> ThreadView {
-        self.token@.unwrap().0.value().1
+        self.token.0@.unwrap().0.value().1
     }
 
     pub(in crate::sync) proof fn acquire_includes_release(
@@ -362,7 +366,7 @@ impl<T> ClaimGuard<'_, T> {
         ensures self.claim_view().contains(message.element().view),
         opens_invariants [self.cell().namespace()]
     {
-        let tracked (ref held, _) = *self.token.borrow().tracked_borrow();
+        let tracked (ref held, _) = *self.token.0.borrow().tracked_borrow();
         self.cell.claimed.acquire_includes_release(credit, held, message, write);
     }
 
@@ -375,12 +379,12 @@ impl<T> ClaimGuard<'_, T> {
     #[inline]
     pub(super) fn borrow_payload(&self) -> (value: &T)
         requires self.active(),
-        ensures *value == *self.token@.unwrap().1.value(),
+        ensures *value == *self.token.0@.unwrap().1.value(),
         opens_invariants none
         no_unwind
     {
         let view = self.use_view();
-        let tracked held = self.token.borrow().tracked_borrow();
+        let tracked held = self.token.0.borrow().tracked_borrow();
         self.cell.value.borrow(Tracked(held), view)
     }
 
@@ -392,8 +396,8 @@ impl<T> ClaimGuard<'_, T> {
             final(self).cell() == old(self).cell(),
             final(self).claim_timestamp() == old(self).claim_timestamp(),
             final(self).claim_view() == old(self).claim_view(),
-            *value == *old(self).token@.unwrap().1.value(),
-            *final(value) == *final(self).token@.unwrap().1.value(),
+            *value == *old(self).token.0@.unwrap().1.value(),
+            *final(value) == *final(self).token.0@.unwrap().1.value(),
         opens_invariants none
         no_unwind
     {
@@ -419,7 +423,7 @@ impl<T> ClaimGuard<'_, T> {
         opens_invariants none
         no_unwind
     {
-        let tracked held = self.token.borrow_mut().tracked_borrow_mut();
+        let tracked held = self.token.0.borrow_mut().tracked_borrow_mut();
         self.cell.value.borrow_mut(Tracked(held), Tracked(view))
     }
 
@@ -430,7 +434,7 @@ impl<T> ClaimGuard<'_, T> {
             old(self).cell().valid_release(*old(self).payload_value(), Some(ReleaseOwner::standalone())),
             old(self).custody_matches(),
         ensures
-            final(self).token@.is_none(),
+            final(self).token.0@.is_none(),
             final(self).cell() == old(self).cell(),
             unlock@.occurred(),
             unlock@.execution() == execution(),
@@ -439,7 +443,7 @@ impl<T> ClaimGuard<'_, T> {
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
                     location == old(self).cell().claimed.loc()
-                    && old(self).token@.unwrap().0.value().0 < timestamp
+                    && old(self).token.0@.unwrap().0.value().0 < timestamp
                     && !seq_cst
                     && old(self).cell().timestamp(view@@).is_some()
                     && timestamp <= old(self).cell().timestamp(view@@).unwrap(),
@@ -465,7 +469,7 @@ impl<T> ClaimGuard<'_, T> {
             old(self).cell().valid_release(*old(self).payload_value(), Some(owner)),
             old(self).cell().valid_site(owner, site@), old(self).custody_matches(),
         ensures
-            final(self).token@.is_none(),
+            final(self).token.0@.is_none(),
             final(self).cell().lends(final(self).occupancy()),
             final(view)@.contains(old(view)@),
             old(self).cell().witnesses_release(message@, unlock@),
@@ -486,7 +490,7 @@ impl<T> ClaimGuard<'_, T> {
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
                     location == old(self).cell().claimed.loc()
-                    && old(self).token@.unwrap().0.value().0 < timestamp
+                    && old(self).token.0@.unwrap().0.value().0 < timestamp
                     && !seq_cst
                     && old(self).cell().timestamp(final(view)@).is_some()
                     && timestamp <= old(self).cell().timestamp(final(view)@).unwrap(),
@@ -495,7 +499,7 @@ impl<T> ClaimGuard<'_, T> {
         opens_invariants [old(self).cell().namespace()]
         no_unwind
     {
-        let tracked custody = self.token.borrow_mut().tracked_take();
+        let tracked custody = self.token.0.borrow_mut().tracked_take();
         self.cell.claimed.release(order, Tracked(view), Tracked(custody), Ghost(owner), site, Tracked(&mut self.occupancy))
     }
 
@@ -624,3 +628,6 @@ impl<T> ClaimGuard<'_, T> {
 }
 
 } // verus!
+
+// The guard token is erased proof state; moving `ClaimGuard` moves only `&ClaimCell<T>` and never moves `T`.
+impl<T> Unpin for GuardToken<T> {}

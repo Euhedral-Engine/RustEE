@@ -69,7 +69,7 @@ pub(super) use ownership::ReleaseOwner;
 #[cfg(verus_keep_ghost)]
 pub(super) type Instance = ownership::ClaimOwnership::Instance;
 #[cfg(verus_keep_ghost)]
-type ClaimToken = ownership::ClaimOwnership::guard;
+pub(super) type ClaimToken = ownership::ClaimOwnership::guard;
 #[cfg(verus_keep_ghost)]
 pub(super) type FailedRead = ownership::ClaimOwnership::failed_reads;
 #[cfg(verus_keep_ghost)]
@@ -332,7 +332,7 @@ pub struct ClaimGuard<'a, T> {
     marker: PhantomData<*const ()>,
     #[cfg(not(loom))]
     #[allow(dead_code, reason = "the claim token is erased")]
-    token: Tracked<Option<(ClaimToken, PayloadPointsTo<T>)>>,
+    token: guard::GuardToken<T>,
     #[cfg(not(loom))]
     #[allow(dead_code, reason = "the slot authority is erased")]
     occupancy: Tracked<Option<SlotToken>>,
@@ -390,7 +390,7 @@ impl<T> ClaimGuard<'_, T> {
     #[inline(always)]
     #[verifier::external_body]
     fn finish_release(self)
-        requires self.token@.is_none(),
+        requires self.token.0@.is_none(),
         opens_invariants none
         no_unwind
     {
