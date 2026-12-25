@@ -17,8 +17,8 @@ use super::available_slots::values::{
 };
 #[cfg(verus_keep_ghost)]
 pub(super) use super::available_slots::{
-    CreditCall, CreditIssuer, CreditRequest, LinkDirectory, LinkOwner, PushAdmission, SlotActors,
-    SlotCheckout, SlotLease, SlotReturn,
+    CreditCall, CreditIssuer, CreditReceipt, CreditRequest, LinkDirectory, LinkOwner,
+    PushAdmission, SlotActors, SlotCheckout, SlotLease, SlotReturn,
 };
 use crate::pool::banked_lifo::StorageError;
 #[cfg(verus_keep_ghost)]
@@ -36,6 +36,66 @@ pub(super) struct ValueSlots {
 }
 
 impl ValueSlots {
+    pub(super) proof fn refusal_bound(tracked &self, bitmap_ns: int, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt)
+        requires self.well_formed(bitmap_ns), issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
+            event.element().2.full(),
+        ensures self.capacity() < issuer.value(),
+    {
+        self.admission.refusal_bound(issuer, event);
+    }
+
+    pub(super) proof fn unspent_refusal_bound(
+        tracked &self,
+        bitmap_ns: int,
+        tracked issuer: &CreditIssuer,
+        tracked event: &CreditReceipt,
+        tracked unspent: &CreditCall,
+    )
+        requires
+            self.well_formed(bitmap_ns),
+            issuer.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            unspent.instance_id() == self.identity(),
+            event.element().2.full(),
+        ensures self.capacity() + 1 < issuer.value(),
+    {
+        self.admission.unspent_refusal_bound(issuer, event, unspent);
+    }
+
+    pub(super) proof fn distinct_grants(
+        tracked &self, bitmap_ns: int, tracked issuer: &CreditIssuer, tracked first: &CreditReceipt, tracked second: &CreditReceipt,
+    )
+        requires
+            self.well_formed(bitmap_ns), issuer.instance_id() == self.identity(),
+            first.instance_id() == self.identity(), second.instance_id() == self.identity(),
+            first.element().2.granted(), second.element().2.granted(), first.element().0 != second.element().0,
+        ensures 4 <= self.capacity() + issuer.value(),
+    {
+        self.admission.distinct_grants(issuer, first, second);
+    }
+
+    pub(super) proof fn unspent_distinct_grants(
+        tracked &self,
+        bitmap_ns: int,
+        tracked issuer: &CreditIssuer,
+        tracked first: &CreditReceipt,
+        tracked second: &CreditReceipt,
+        tracked unspent: &CreditCall,
+    )
+        requires
+            self.well_formed(bitmap_ns),
+            issuer.instance_id() == self.identity(),
+            first.instance_id() == self.identity(),
+            second.instance_id() == self.identity(),
+            unspent.instance_id() == self.identity(),
+            first.element().2.granted(),
+            second.element().2.granted(),
+            first.element().0 != second.element().0,
+        ensures 5 <= self.capacity() + issuer.value(),
+    {
+        self.admission.unspent_distinct_grants(issuer, first, second, unspent);
+    }
+
     pub(super) closed spec fn capacity(&self) -> nat {
         self.values@.len()
     }
@@ -52,6 +112,24 @@ impl ValueSlots {
         &&& lease.element() == idx
         &&& lease.value_owner().valid(self.values@[idx as int].loc())
         &&& lease.valid_publication()
+    }
+
+    pub(super) proof fn distinct_slots(
+        &self, left: u32, right: u32, tracked first: &mut SlotLease, tracked second: &SlotLease,
+    )
+        requires self.owns(left, *old(first)), self.owns(right, *second),
+        ensures left != right, *final(first) == *old(first),
+    {
+        first.word.point.disjoint(&second.word.point);
+    }
+
+    pub(super) proof fn distinct_published(
+        &self, left: u32, right: u32, tracked first: &mut PublishedValue, tracked second: &PublishedValue,
+    )
+        requires self.published(left, *old(first)), self.published(right, *second),
+        ensures left != right, *final(first) == *old(first),
+    {
+        self.distinct_slots(left, right, &mut first.lease, &second.lease);
     }
 
     pub(super) closed spec fn link_directory(&self) -> LinkDirectory {
@@ -87,6 +165,12 @@ impl ValueSlots {
     pub(super) closed spec fn credit_ns(&self) -> int {
         self.admission.credit_ns()
     }
+
+    /// An owned slot lease belongs to an index inside the storage.
+    pub(super) proof fn owns_in_range(&self, idx: u32, lease: SlotLease)
+        requires self.owns(idx, lease),
+        ensures idx < self.capacity(),
+    {}
 
     /// A published value belongs to an index inside the storage.
     pub(super) proof fn published_in_range(&self, idx: u32, value: PublishedValue)
@@ -289,16 +373,30 @@ impl ValueSlots {
         ensures
             final(vs)@.contains(old(vs)@),
             result is Err ==> result->Err_0 == value,
-            match admission_witness@ {
-                PushAdmission::Invalid(right) => class >= CLASSES && result is Err
-                    && right == call && final(vs)@ == old(vs)@,
-                PushAdmission::Full(receipt) => class < CLASSES && result is Err
-                    && receipt.instance_id() == self.identity()
-                    && receipt.element().0 == call.key() && receipt.element().2.full(),
-                PushAdmission::Granted(checkout, receipt) => class < CLASSES && result is Ok
-                    && self.checked_out(result->Ok_0, checkout, final(vs)@)
-                    && receipt.instance_id() == self.identity()
-                    && receipt.element().0 == call.key() && receipt.element().2.granted(),
+            result is Ok ==> class < CLASSES && result->Ok_0 < self.capacity(),
+            class >= CLASSES ==> {
+                &&& result is Err
+                &&& final(vs)@ == old(vs)@
+                &&& admission_witness@.invalid == Some(call)
+                &&& admission_witness@.receipt is None
+                &&& admission_witness@.checkout is None
+            },
+            class < CLASSES && result is Err ==> {
+                &&& admission_witness@.invalid is None
+                &&& admission_witness@.checkout is None
+                &&& admission_witness@.receipt is Some
+                &&& admission_witness@.receipt->Some_0.instance_id() == self.identity()
+                &&& admission_witness@.receipt->Some_0.element().0 == call.key()
+                &&& admission_witness@.receipt->Some_0.element().2.full()
+            },
+            class < CLASSES && result is Ok ==> {
+                &&& admission_witness@.invalid is None
+                &&& admission_witness@.checkout is Some
+                &&& self.checked_out(result->Ok_0, admission_witness@.checkout->Some_0, final(vs)@)
+                &&& admission_witness@.receipt is Some
+                &&& admission_witness@.receipt->Some_0.instance_id() == self.identity()
+                &&& admission_witness@.receipt->Some_0.element().0 == call.key()
+                &&& admission_witness@.receipt->Some_0.element().2.granted()
             },
     )]
     pub(super) fn acquire<const CLASSES: usize>(

@@ -70,13 +70,69 @@ pub tracked struct SlotReturn {
 }
 
 #[allow(dead_code, reason = "admission evidence is used only in proofs")]
-pub tracked enum PushAdmission {
-    Invalid(CreditCall),
-    Full(CreditReceipt),
-    Granted(SlotCheckout, CreditReceipt),
+pub tracked struct PushAdmission {
+    pub tracked invalid: Option<CreditCall>,
+    pub tracked receipt: Option<CreditReceipt>,
+    pub tracked checkout: Option<SlotCheckout>,
 }
 
 impl AvailableSlots {
+    pub(super) proof fn refusal_bound(tracked &self, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt)
+        requires issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
+            event.element().2.full(),
+        ensures self.slots() < issuer.value(),
+    {
+        self.credits.refusal_bound(issuer, event);
+    }
+
+    pub(super) proof fn unspent_refusal_bound(
+        tracked &self,
+        tracked issuer: &CreditIssuer,
+        tracked event: &CreditReceipt,
+        tracked unspent: &CreditCall,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            unspent.instance_id() == self.identity(),
+            event.element().2.full(),
+        ensures self.slots() + 1 < issuer.value(),
+    {
+        self.credits.unspent_refusal_bound(issuer, event, unspent);
+    }
+
+    pub(super) proof fn distinct_grants(
+        tracked &self, tracked issuer: &CreditIssuer, tracked first: &CreditReceipt, tracked second: &CreditReceipt,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            first.instance_id() == self.identity(), second.instance_id() == self.identity(),
+            first.element().2.granted(), second.element().2.granted(), first.element().0 != second.element().0,
+        ensures 4 <= self.slots() + issuer.value(),
+    {
+        self.credits.distinct_grants(issuer, first, second);
+    }
+
+    pub(super) proof fn unspent_distinct_grants(
+        tracked &self,
+        tracked issuer: &CreditIssuer,
+        tracked first: &CreditReceipt,
+        tracked second: &CreditReceipt,
+        tracked unspent: &CreditCall,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            first.instance_id() == self.identity(),
+            second.instance_id() == self.identity(),
+            unspent.instance_id() == self.identity(),
+            first.element().2.granted(),
+            second.element().2.granted(),
+            first.element().0 != second.element().0,
+        ensures 5 <= self.slots() + issuer.value(),
+    {
+        self.credits.unspent_distinct_grants(issuer, first, second, unspent);
+    }
+
     pub proof fn issue(
         tracked &self,
         tracked issuer: &mut CreditIssuer,
@@ -191,29 +247,31 @@ impl AvailableSlots {
         ensures
             final(vs)@.contains(old(vs)@),
             result is Err ==> result->Err_0 == value,
-            match witness@ {
-                PushAdmission::Invalid(right) => {
-                    &&& class >= CLASSES
-                    &&& result is Err
-                    &&& right == call
-                    &&& final(vs)@ == old(vs)@
-                },
-                PushAdmission::Full(receipt) => {
-                    &&& class < CLASSES
-                    &&& result is Err
-                    &&& receipt.instance_id() == self.identity()
-                    &&& receipt.element().0 == call.key()
-                    &&& receipt.element().2.full()
-                },
-                PushAdmission::Granted(slot, receipt) => {
-                    &&& class < CLASSES
-                    &&& result is Ok
-                    &&& self.owns_checkout(result->Ok_0, slot, final(vs)@)
-                    &&& receipt.instance_id() == self.identity()
-                    &&& receipt.element().0 == call.key()
-                    &&& receipt.element().2.granted()
-                },
-            }
+            result is Ok ==> class < CLASSES && result->Ok_0 < self.slots(),
+            class >= CLASSES ==> {
+                &&& result is Err
+                &&& final(vs)@ == old(vs)@
+                &&& witness@.invalid == Some(call)
+                &&& witness@.receipt is None
+                &&& witness@.checkout is None
+            },
+            class < CLASSES && result is Err ==> {
+                &&& witness@.invalid is None
+                &&& witness@.checkout is None
+                &&& witness@.receipt is Some
+                &&& witness@.receipt->Some_0.instance_id() == self.identity()
+                &&& witness@.receipt->Some_0.element().0 == call.key()
+                &&& witness@.receipt->Some_0.element().2.full()
+            },
+            class < CLASSES && result is Ok ==> {
+                &&& witness@.invalid is None
+                &&& witness@.checkout is Some
+                &&& self.owns_checkout(result->Ok_0, witness@.checkout->Some_0, final(vs)@)
+                &&& witness@.receipt is Some
+                &&& witness@.receipt->Some_0.instance_id() == self.identity()
+                &&& witness@.receipt->Some_0.element().0 == call.key()
+                &&& witness@.receipt->Some_0.element().2.granted()
+            },
     )]
     #[inline]
     pub(super) fn acquire_for_class<const CLASSES: usize>(
@@ -223,18 +281,29 @@ impl AvailableSlots {
     ) -> Result<u32, u64> {
         proof_decl! { let tracked witness; }
         let result = if class >= CLASSES {
-            proof! { witness = PushAdmission::Invalid(call); }
+            proof! {
+                witness = PushAdmission {
+                    invalid: Some(call),
+                    receipt: None,
+                    checkout: None,
+                };
+            }
             Err(value)
         } else {
             let (acquired, _admission) = verus_exec_expr! {
                 self.acquire_with_tokens(Tracked(vs), Ghost(bitmap_ns), Tracked(call))
             };
-            proof_decl! { let tracked (slot, receipt) = _admission.get(); }
+            proof_decl! {
+                let tracked (checkout, receipt) = _admission.get();
+                witness = PushAdmission {
+                    invalid: None,
+                    receipt: Some(receipt),
+                    checkout,
+                };
+            }
             if let Some(idx) = acquired {
-                proof! { witness = PushAdmission::Granted(slot.tracked_unwrap(), receipt); }
                 Ok(idx)
             } else {
-                proof! { witness = PushAdmission::Full(receipt); }
                 Err(value)
             }
         };
