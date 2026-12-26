@@ -275,6 +275,9 @@ euhedral-data-structures/src/queues/queue/consumer_claims.rs ClearReceipt object
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Claim contains-negative
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Progress objective
 euhedral-data-structures/src/queues/role_access.rs RoleRight objective
+euhedral-data-structures/src/queues/sp_access/native/counter_limits.rs LiveEpochObs objective
+euhedral-data-structures/src/queues/sp_access/native/counter_limits.rs LiveHeadObs objective
+euhedral-data-structures/src/queues/sp_access/native/counter_limits.rs LiveTailObs objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs BoundaryHead objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs ConsumerPosition objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadCursor objective

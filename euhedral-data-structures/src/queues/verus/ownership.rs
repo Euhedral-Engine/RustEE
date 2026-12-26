@@ -562,7 +562,8 @@ impl<T> Refusal<T> {
         &&& self.at_check.valid()
         &&& self.at_check.queue == queue && self.at_check.capacity == capacity
         &&& self.head_read <= self.at_check.head && self.tail_read <= self.at_check.tail()
-        &&& self.epoch_read <= self.tail_read
+        &&& self.tail_read <= self.epoch_read
+        &&& ((2 * self.epoch_read - 2 * self.tail_read) % 0x1_0000_0000_0000_0000int) == 0
         &&& self.head_read + capacity <= self.tail_read
     }
 }

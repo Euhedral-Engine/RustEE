@@ -2,7 +2,6 @@
 //! Checked queue access state, partitioned by role and atomic history.
 
 mod consumer;
-pub(in crate::queues) mod counter_limits;
 mod entry;
 mod history;
 pub(in crate::queues) mod multi_producer;

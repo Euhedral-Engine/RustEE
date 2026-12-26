@@ -876,8 +876,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.ring_layout() == config.ring_layout(),
             core.bounded_capacity() == if config.bounded_mode() { Some(config.configured_capacity()) } else { None },
             initial.7@.matches(config, core.tail_counter(), core.head_counter(), core.epoch_counter()),
-            initial.7@.epoch_view().contains(initial.8@@),
-            initial.7@.words_seen_view().contains(initial.8@@),
+            config.bounded_mode() ==> initial.7@.epoch_view().contains(initial.8@@),
+            config.bounded_mode() ==> initial.7@.words_seen_view().contains(initial.8@@),
             initial.14@.is_some() == mc_reader,
             initial.14@ matches Some(auth) ==> {
                 &&& core.mc_reader_enrolled(auth.id())
@@ -916,31 +916,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_with! { => (Tracked(entry), Tracked(entry_seen), Tracked(slot_custody), Tracked(next), Tracked(next_ready), Ghost(next_stamp)) }
             Chunk::new(config.ring().len())
         };
-        let owner = {
-            proof_with! { => Tracked(ready) }
-            DetachedChunk::from_box(first)
-        };
-        let first = {
-            proof_with! { => Tracked(lease) }
-            owner.into_raw_parts()
-        };
         proof_decl! {
+            let ghost initial_chunk = *first;
             let tracked (raw_init, unpacked_init, slots_seen) = if config.bounded_mode() && mp {
-                let tracked unpacked = S::unpack_initial_slots(lease.chunk_value().slot_values(), slot_custody);
+                let tracked unpacked = S::unpack_initial_slots(initial_chunk.slot_values(), slot_custody);
                 let tracked seen = unpacked.3;
                 (None, Some(unpacked), seen)
             } else {
                 let tracked seen = S::vacancy_seen(&slot_custody);
                 (Some(slot_custody), None, seen)
             };
-            let tracked startup_seen = entry_seen.join(ready).join(next_ready).join(slots_seen);
-            euhedral_weak_memory::thread_view::ThreadView::join_contains(entry_seen@, ready@);
-            euhedral_weak_memory::thread_view::ThreadView::join_contains(entry_seen@.join(ready@), next_ready@);
-            euhedral_weak_memory::thread_view::ThreadView::join_contains(entry_seen@.join(ready@).join(next_ready@), slots_seen@);
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_seen@, entry_seen@.join(ready@).join(next_ready@), entry_seen@.join(ready@));
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_seen@, entry_seen@.join(ready@), entry_seen@);
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_seen@, entry_seen@.join(ready@), ready@);
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_seen@, entry_seen@.join(ready@).join(next_ready@), next_ready@);
             let tracked credits;
             let tracked head;
             let tracked entry_cache;
@@ -949,15 +934,65 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost binding;
             let tracked pending;
             let tracked growing_owner;
+            let ghost startup_view;
         }
-        let tickets = {
-            proof_with! { Tracked(&mut entry), Tracked(startup_seen) => (Tracked(credits), Tracked(head), Tracked(entry_cache), Tracked(words_seen)) }
-            QueueWord::new_tickets(&config)
-        };
-        // The recycler keys on the head counter, so it is built once the tickets exist.
-        let pool = {
-            proof_with! { Ghost(live_accepts::<T, S>(mp, config.ring_layout().slots(), tickets.1.loc())), Ghost(live_required_view::<T, S>()), Ghost(1) => Tracked(recycler) }
-            ChunkPool::new(max_pooled_chunks)
+        let (first, tickets, pool) = if config.is_bounded() {
+            let owner = {
+                proof_with! { => Tracked(ready) }
+                DetachedChunk::from_box(first)
+            };
+            let first = {
+                proof_with! { => Tracked(lease) }
+                owner.into_raw_parts()
+            };
+            proof_decl! {
+                let tracked startup_seen = entry_seen.join(ready).join(next_ready).join(slots_seen);
+                startup_view = startup_seen@;
+                euhedral_weak_memory::thread_view::ThreadView::join_contains(entry_seen@, ready@);
+                euhedral_weak_memory::thread_view::ThreadView::join_contains(entry_seen@.join(ready@), next_ready@);
+                euhedral_weak_memory::thread_view::ThreadView::join_contains(entry_seen@.join(ready@).join(next_ready@), slots_seen@);
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_view, entry_seen@.join(ready@).join(next_ready@), entry_seen@.join(ready@));
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_view, entry_seen@.join(ready@), entry_seen@);
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_view, entry_seen@.join(ready@), ready@);
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_view, entry_seen@.join(ready@).join(next_ready@), next_ready@);
+            }
+            let tickets = {
+                proof_with! { Tracked(&mut entry), Tracked(startup_seen) => (Tracked(credits), Tracked(head), Tracked(entry_cache), Tracked(words_seen)) }
+                QueueWord::new_tickets(&config)
+            };
+            // The recycler keys on the head counter, so it is built once the tickets exist.
+            let pool = {
+                proof_with! { Ghost(live_accepts::<T, S>(mp, config.ring_layout().slots(), tickets.1.loc())), Ghost(live_required_view::<T, S>()), Ghost(1) => Tracked(recycler) }
+                ChunkPool::new(max_pooled_chunks)
+            };
+            (first, tickets, pool)
+        } else {
+            proof_decl! {
+                let tracked startup_seen = entry_seen.join(next_ready).join(slots_seen);
+                startup_view = startup_seen@;
+                euhedral_weak_memory::thread_view::ThreadView::join_contains(entry_seen@, next_ready@);
+                euhedral_weak_memory::thread_view::ThreadView::join_contains(entry_seen@.join(next_ready@), slots_seen@);
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_view, entry_seen@.join(next_ready@), entry_seen@);
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(startup_view, entry_seen@.join(next_ready@), next_ready@);
+            }
+            let tickets = {
+                proof_with! { Tracked(&mut entry), Tracked(startup_seen) => (Tracked(credits), Tracked(head), Tracked(entry_cache), Tracked(words_seen)) }
+                QueueWord::new_tickets(&config)
+            };
+            // Keep `first` boxed across the fallible chunk pool allocation so unwind cannot leak it.
+            let pool = {
+                proof_with! { Ghost(live_accepts::<T, S>(mp, config.ring_layout().slots(), tickets.1.loc())), Ghost(live_required_view::<T, S>()), Ghost(1) => Tracked(recycler) }
+                ChunkPool::new(max_pooled_chunks)
+            };
+            let owner = {
+                proof_with! { => Tracked(ready) }
+                DetachedChunk::from_box(first)
+            };
+            let first = {
+                proof_with! { => Tracked(lease) }
+                owner.into_raw_parts()
+            };
+            (first, tickets, pool)
         };
         // Bind the role flags to the head while the first chunk is still boxed.
         proof_decl! { let ghost defer_writer = defer_free && writer_role; }
@@ -994,13 +1029,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost ep_view = credits.epoch_word().hist().thread_view(credits.positions().epoch_stamp);
             let ghost tail_view = credits.tail_word().hist().thread_view(credits.positions().tail_stamp);
             let ghost head_view = head.word().hist().thread_view(head.tip());
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(ep_view, startup_seen@, ready@);
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(ep_view, startup_seen@, slots_seen@);
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(tail_view, ep_view, ready@);
+            if config.bounded_mode() {
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(ep_view, startup_view, ready@);
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(tail_view, ep_view, ready@);
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(head_view, tail_view, ready@);
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(words_seen@, head_view, ready@);
+            }
+            euhedral_weak_memory::thread_view::ThreadView::contains_trans(ep_view, startup_view, slots_seen@);
             euhedral_weak_memory::thread_view::ThreadView::contains_trans(tail_view, ep_view, slots_seen@);
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(head_view, tail_view, ready@);
             euhedral_weak_memory::thread_view::ThreadView::contains_trans(head_view, tail_view, slots_seen@);
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(words_seen@, head_view, ready@);
             euhedral_weak_memory::thread_view::ThreadView::contains_trans(words_seen@, head_view, slots_seen@);
             let tracked initial_words = InitialQueueWords { producer: credits, head, entry: entry_cache, seen: words_seen };
             initial_words.expose_snapshot();

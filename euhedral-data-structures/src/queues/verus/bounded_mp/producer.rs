@@ -2,7 +2,7 @@
 //! Multi-producer sampling, refusal, epoch renewal, claim, and slot publication transitions.
 
 use super::logs::{
-    CounterEntry, counter_log_authenticate, counter_log_preserve, counter_log_record,
+    CounterEntry, CounterSnap, counter_log_authenticate, counter_log_preserve, counter_log_record,
     window_log_advance, window_log_relates, window_log_snapshot, window_publish_facts,
     window_reserve_facts,
 };
@@ -14,7 +14,9 @@ use super::state::{
 use crate::queues::chunk::bounded_mp_slot::{BoundedMpSlotSpec, LinkWord};
 use crate::queues::chunk::empty_slots::sealed::Sealed;
 use crate::queues::queue_utils::{INCREMENT, RESIZING};
-use crate::queues::sp_access::verus::counter_limits;
+use crate::queues::sp_access::counter_limits::{
+    LiveEpochObs, LiveHeadObs, LiveTailObs, epoch_grounded, tail_step_bounded,
+};
 use crate::queues::sp_access::verus::multi_producer::{
     claim_keeps, coherent, coherent_epoch_bounds, covering_in_view,
     distinct_tickets_differ_in_position, epoch_append_keeps, epoch_value_fixes_position_from,
@@ -35,8 +37,7 @@ use crate::queues::verus::sp_credit::{
     TICKET_PERIOD, exact_wrapping_credit, represents, sees_latest,
 };
 use crate::queues::verus::ticket_period::{
-    bounded_full_distance, exact_observed_head_distance, same_position_before_recurrence,
-    unsigned_ticket_distance,
+    bounded_full_distance, exact_observed_head_distance, unsigned_ticket_distance,
 };
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
@@ -44,6 +45,8 @@ use euhedral_weak_memory::atomic_weak::{
     store_release, update_success,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
+use vstd::arithmetic::div_mod::lemma_fundamental_div_mod;
+use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::wrapping::i64_specs::wrapping_add;
@@ -113,6 +116,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         tracked state: BoundedMpState<T, S>,
         val: i64,
         load: LoadData,
+        tracked live: LiveTailObs,
         old_view: ThreadView,
         new_view: ThreadView,
     ) -> (tracked out: (BoundedMpState<T, S>, TailSample))
@@ -120,6 +124,13 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             BoundedMpPred::inv(self.key(), state),
             load.order == Ordering::Acquire,
             load_acquire(state.1.0.0.0.0, old_view, new_view, val, load.timestamp, load.message_view),
+            live.observation() == (TicketObservation {
+                word: self.key().tail_loc,
+                ticket: val,
+                stamp: load.timestamp,
+                message: load.message_view,
+                seen: new_view,
+            }),
         ensures
             BoundedMpPred::inv(self.key(), out.0),
             out.1.valid(self, val, new_view),
@@ -154,7 +165,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             &mut tail_log, &self.tail_log, tail_pt, tails.positions(), None, entry,
         );
         ThreadView::contains_trans(new_view, load.message_view, key.base_view);
-        let tracked sample = TailSample { snap, evidence, at_load: tail_pt };
+        let tracked sample = TailSample { snap, live, evidence, at_load: tail_pt };
         let tracked new_state = (
             ledger_state,
             ((words, ((tail_log, (epoch_log, head_log)), meta)), life_state),
@@ -185,6 +196,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         tail_val: i64,
         val: i64,
         load: LoadData,
+        tracked live: LiveEpochObs,
         mid: ThreadView,
         new_view: ThreadView,
     ) -> (tracked out: (BoundedMpState<T, S>, EpochSample))
@@ -193,6 +205,13 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             tail_sample.valid(self, tail_val, mid),
             load.order == Ordering::Acquire,
             load_acquire(state.1.0.0.1.0.0, mid, new_view, val, load.timestamp, load.message_view),
+            live.observation() == (TicketObservation {
+                word: self.key().epoch_loc,
+                ticket: val,
+                stamp: load.timestamp,
+                message: load.message_view,
+                seen: new_view,
+            }),
         ensures
             BoundedMpPred::inv(self.key(), out.0),
             out.1.valid(self, val, new_view),
@@ -243,7 +262,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             &mut epoch_log, &self.epoch_log, epoch_pt, epochs.positions(), Some(epoch_source), entry,
         );
         ThreadView::contains_trans(new_view, load.message_view, key.base_view);
-        let tracked sample = EpochSample { snap, evidence, at_load: epoch_pt };
+        let tracked sample = EpochSample { snap, live, evidence, at_load: epoch_pt };
         let tracked new_state = (
             ledger_state,
             ((words, ((tail_log, (epoch_log, head_log)), meta)), life_state),
@@ -273,6 +292,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         tracked state: BoundedMpState<T, S>,
         val: i64,
         load: LoadData,
+        tracked live: LiveHeadObs,
         old_view: ThreadView,
         new_view: ThreadView,
     ) -> (tracked out: (BoundedMpState<T, S>, HeadObs))
@@ -280,6 +300,13 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             BoundedMpPred::inv(self.key(), state),
             load.order == Ordering::Acquire,
             load_acquire(state.1.0.0.1.1.0, old_view, new_view, val, load.timestamp, load.message_view),
+            live.observation() == (TicketObservation {
+                word: self.key().head_loc,
+                ticket: val,
+                stamp: load.timestamp,
+                message: load.message_view,
+                seen: new_view,
+            }),
         ensures
             BoundedMpPred::inv(self.key(), out.0),
             out.1.valid(self, val, new_view),
@@ -315,7 +342,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             &mut head_log, &self.head_log, head.word(), head.positions(), None, entry,
         );
         ThreadView::contains_trans(new_view, load.message_view, key.base_view);
-        let tracked sample = HeadObs { snap, evidence, at_load: head.word() };
+        let tracked sample = HeadObs { snap, live, evidence, at_load: head.word() };
         let tracked new_state = (
             ledger_state,
             ((words, ((tail_log, (epoch_log, head_log)), meta)), life_state),
@@ -324,23 +351,125 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         (new_state, sample)
     }
 
+    pub(in crate::queues) proof fn prepare_bounded_full(
+        tracked &self,
+        tracked state: BoundedMpState<T, S>,
+        tracked tail_snap: &CounterSnap,
+        tracked epoch_snap: &CounterSnap,
+        tracked head_snap: &CounterSnap,
+        tail_ev: TicketEvidence,
+        epoch_ev: TicketEvidence,
+        head_ev: TicketEvidence,
+        tail_at_load: AtomicPointsTo<i64>,
+        epoch_at_load: AtomicPointsTo<i64>,
+        head_at_load: AtomicPointsTo<i64>,
+        tail_val: i64,
+        head_val: i64,
+        seen: ThreadView,
+    ) -> (tracked out: (
+        BoundedMpState<T, S>,
+        Ghost<(MpTailHistory, AtomicPointsTo<i64>, MpEpochHistory, AtomicPointsTo<i64>, HeadRight)>,
+    ))
+        requires
+            BoundedMpPred::inv(self.key(), state),
+            TailSample::valid_parts(*tail_snap, tail_ev, tail_at_load, self, tail_val, seen),
+            EpochSample::valid_parts(*epoch_snap, epoch_ev, epoch_at_load, self, tail_val, seen),
+            HeadObs::valid_parts(*head_snap, head_ev, head_at_load, self, head_val, seen),
+        ensures
+            BoundedMpPred::inv(self.key(), out.0),
+            ({
+                let (tails, tail_pt, epochs, epoch_pt, head) = out.1@;
+                &&& tails.valid(tail_pt)
+                &&& epochs.valid(epoch_pt)
+                &&& head.valid()
+                &&& coherent(tails, tail_pt, epochs, epoch_pt, self.key().window_width())
+                &&& head_covered(tails, tail_pt, head)
+                &&& 0 < self.key().window_width() < TICKET_PERIOD
+                &&& tail_step_bounded(tails)
+                &&& epoch_grounded(epochs, head, self.key().window_width())
+                &&& tail_ev.recorded(tail_pt, seen)
+                &&& epoch_ev.recorded(epoch_pt, seen)
+                &&& head_ev.recorded(head.word(), seen)
+                &&& tails.positions().contains_key(tail_ev.observation().stamp)
+                &&& tails.positions()[tail_ev.observation().stamp] == tail_snap.1@.pos
+                &&& epochs.positions().contains_key(epoch_ev.observation().stamp)
+                &&& epochs.positions()[epoch_ev.observation().stamp] == epoch_snap.1@.pos
+                &&& head.positions().contains_key(head_ev.observation().stamp)
+                &&& head.positions()[head_ev.observation().stamp] == head_snap.1@.pos
+            }),
+    {
+        self.expose_fields();
+        let ghost key = self.inv.constant();
+        expose_pred(key, state);
+        reveal(counter_words_inv);
+        let tracked (ledger_state, ((words, (logs, meta)), life_state)) = state;
+        let tracked (mut tail_log, (mut epoch_log, mut head_log)) = logs;
+        let ghost tail_pt = words.0.0;
+        let ghost tails = words.0.1@;
+        let ghost epoch_pt = words.1.0.0;
+        let ghost epochs = words.1.0.1@;
+        let ghost epoch_source = meta.0@;
+        let ghost head = HeadRight::from_parts(words.1.1);
+
+        counter_log_authenticate(&mut tail_log, &self.tail_log, tail_snap, tail_pt, tails.positions(), None);
+        counter_log_authenticate(&mut epoch_log, &self.epoch_log, epoch_snap, epoch_pt, epochs.positions(), Some(epoch_source));
+        counter_log_authenticate(&mut head_log, &self.head_log, head_snap, head.word(), head.positions(), None);
+
+        tail_at_load.get_timestamp_loc(tail_pt, tail_ev.observation().seen);
+        tail_pt.get_timestamp_monotonic(seen, tail_ev.observation().seen);
+        epoch_at_load.get_timestamp_loc(epoch_pt, epoch_ev.observation().seen);
+        epoch_pt.get_timestamp_monotonic(seen, epoch_ev.observation().seen);
+        head_at_load.get_timestamp_loc(head.word(), head_ev.observation().seen);
+        head.word().get_timestamp_monotonic(seen, head_ev.observation().seen);
+
+        assert(epoch_grounded(epochs, head, key.window_width())) by {
+            assert forall|e: nat| #[trigger] epochs.positions().contains_key(e) implies (
+                epochs.positions()[e] == key.window_width()
+                || exists|h: nat| #[trigger] head.positions().contains_key(h)
+                    && epochs.positions()[e] == head.positions()[h] + key.window_width()
+            ) by {
+                match epoch_source[e] {
+                    None => {}
+                    Some(h) => {
+                        assert(head.positions().contains_key(h));
+                        assert(epochs.positions()[e] == head.positions()[h] + key.window_width());
+                    }
+                }
+            };
+        };
+
+        let tracked new_state = (
+            ledger_state,
+            ((words, ((tail_log, (epoch_log, head_log)), meta)), life_state),
+        );
+        expose_pred(key, new_state);
+        (new_state, Ghost((tails, tail_pt, epochs, epoch_pt, head)))
+    }
+
     pub(in crate::queues) proof fn finish_bounded_full(
         tracked &self,
         tracked state: BoundedMpState<T, S>,
-        tracked tail_sample: &TailSample,
-        tracked epoch_sample: &EpochSample,
-        tracked head_obs: &HeadObs,
+        tracked tail_snap: &CounterSnap,
+        tracked epoch_snap: &CounterSnap,
+        tracked head_snap: &CounterSnap,
+        tail_ev: TicketEvidence,
+        epoch_ev: TicketEvidence,
+        head_ev: TicketEvidence,
+        tail_at_load: AtomicPointsTo<i64>,
+        epoch_at_load: AtomicPointsTo<i64>,
+        head_at_load: AtomicPointsTo<i64>,
         tail_val: i64,
         head_val: i64,
         seen: ThreadView,
     ) -> (tracked out: (BoundedMpState<T, S>, Ghost<Refusal<T>>))
         requires
             BoundedMpPred::inv(self.key(), state),
-            tail_sample.valid(self, tail_val, seen),
-            epoch_sample.valid(self, tail_val, seen),
-            head_obs.valid(self, head_val, seen),
-            tail_sample.snap.1@.pos <= epoch_sample.snap.1@.pos,
+            TailSample::valid_parts(*tail_snap, tail_ev, tail_at_load, self, tail_val, seen),
+            EpochSample::valid_parts(*epoch_snap, epoch_ev, epoch_at_load, self, tail_val, seen),
+            HeadObs::valid_parts(*head_snap, head_ev, head_at_load, self, head_val, seen),
+            tail_snap.1@.pos <= epoch_snap.1@.pos,
             unsigned_ticket_distance(tail_val, head_val) as int == self.key().window_width(),
+            head_snap.1@.pos - tail_snap.1@.pos < TICKET_PERIOD - self.key().window_width(),
         ensures
             BoundedMpPred::inv(self.key(), out.0),
             out.1@.observes(self.ledger_id(), self.queue_id(), self.capacity()),
@@ -363,42 +492,40 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         assert(0 <= rp.published <= life.consumed) by { reveal(life_inv); };
         let ghost items = ledger_state.1.1.1@;
 
-        counter_log_authenticate(&mut tail_log, &self.tail_log, &tail_sample.snap, tail_pt, tails.positions(), None);
-        counter_log_authenticate(&mut epoch_log, &self.epoch_log, &epoch_sample.snap, epoch_pt, epochs.positions(), Some(epoch_source));
-        counter_log_authenticate(&mut head_log, &self.head_log, &head_obs.snap, head.word(), head.positions(), None);
+        counter_log_authenticate(&mut tail_log, &self.tail_log, tail_snap, tail_pt, tails.positions(), None);
+        counter_log_authenticate(&mut epoch_log, &self.epoch_log, epoch_snap, epoch_pt, epochs.positions(), Some(epoch_source));
+        counter_log_authenticate(&mut head_log, &self.head_log, head_snap, head.word(), head.positions(), None);
 
-        tail_sample.at_load.get_timestamp_loc(tail_pt, tail_sample.evidence.observation().seen);
-        tail_pt.get_timestamp_monotonic(seen, tail_sample.evidence.observation().seen);
-        epoch_sample.at_load.get_timestamp_loc(epoch_pt, epoch_sample.evidence.observation().seen);
-        epoch_pt.get_timestamp_monotonic(seen, epoch_sample.evidence.observation().seen);
-        head_obs.at_load.get_timestamp_loc(head.word(), head_obs.evidence.observation().seen);
-        head.word().get_timestamp_monotonic(seen, head_obs.evidence.observation().seen);
+        let ghost tail_pos = tail_snap.1@.pos;
+        let ghost epoch_pos = epoch_snap.1@.pos;
+        let ghost head_pos = head_snap.1@.pos;
 
-        counter_limits::observed_bounded_refusal_distance(
-            tails, tail_pt, epochs, epoch_pt, head, key.window_width(),
-            tail_sample.evidence, epoch_sample.evidence, head_obs.evidence, seen,
-        );
-        let ghost tail_pos = tail_sample.snap.1@.pos;
-        let ghost epoch_pos = epoch_sample.snap.1@.pos;
-        let ghost head_pos = head_obs.snap.1@.pos;
-
-        same_position_before_recurrence(tail_val, tail_pos, epoch_pos);
-        assert(epoch_pos == tail_pos);
+        assert(((epoch_pos - tail_pos) % TICKET_PERIOD) == 0) by {
+            lemma_fundamental_div_mod(tail_pos - tail_val as int, TICKET_PERIOD);
+            lemma_fundamental_div_mod(epoch_pos - tail_val as int, TICKET_PERIOD);
+            let q1 = (tail_pos - tail_val as int) / TICKET_PERIOD;
+            let q2 = (epoch_pos - tail_val as int) / TICKET_PERIOD;
+            assert(epoch_pos - tail_pos == TICKET_PERIOD * (q2 - q1) + 0) by (nonlinear_arith)
+                requires
+                    tail_pos - tail_val as int == TICKET_PERIOD * q1,
+                    epoch_pos - tail_val as int == TICKET_PERIOD * q2;
+            lemma_fundamental_div_mod_converse_mod(epoch_pos - tail_pos, TICKET_PERIOD, q2 - q1, 0);
+        };
 
         assert(0 < key.window_width() <= i64::MAX);
         bounded_full_distance(tail_val, head_val, key.window_width() as i64, tail_pos, head_pos);
         assert(key.window_width() <= tail_pos - head_pos);
 
         tails.positions_cover(tail_pt);
-        assert(tail_sample.evidence.observation().stamp <= tails.tip());
-        if tail_sample.evidence.observation().stamp < tails.tip() {
+        assert(tail_ev.observation().stamp <= tails.tip());
+        if tail_ev.observation().stamp < tails.tip() {
             assert(tail_pos < tails.positions()[tails.tip()]);
         }
         assert(tail_pos <= 2 * life.end);
 
-        assert(head.word().hist().contains_timestamp(head_obs.evidence.observation().stamp));
-        assert(head_obs.evidence.observation().stamp <= head.tip());
-        if head_obs.evidence.observation().stamp < head.tip() {
+        assert(head.word().hist().contains_timestamp(head_ev.observation().stamp));
+        assert(head_ev.observation().stamp <= head.tip());
+        if head_ev.observation().stamp < head.tip() {
             assert(head_pos <= head.positions()[head.tip()]);
         }
         assert(head_pos <= 2 * rp.published);
@@ -481,6 +608,9 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             euhedral_weak_memory::atomic_weak::update_success(
                 old_epoch_pt, epoch_pt, old_view, new_view, current, next_epoch, Ordering::AcqRel, event,
             ),
+            old_epochs.before_recurrence(epoch_ev.observation().stamp),
+            old_epochs.positions().contains_key(event.load_timestamp),
+            old_epochs.positions()[event.load_timestamp] - head_pos < TICKET_PERIOD,
         ensures ({
             let write_stamp = event.load_timestamp + 1;
             let new_pos = head_pos + key.window_width();
@@ -498,7 +628,6 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         let ghost write_stamp = read_stamp + 1;
         let ghost new_pos = head_pos + key.window_width();
 
-        counter_limits::observed_epoch_before_recurrence(*epochs, old_epoch_pt, epoch_ev, old_view);
         old_epochs.positions_cover(old_epoch_pt);
         assert(old_epoch_pt.hist().get_value(read_stamp) == Some(current));
         assert(es <= read_stamp);
@@ -518,9 +647,6 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         assert(head_pos <= tails.positions()[covering]);
         assert(head_pos <= epoch_pos);
 
-        counter_limits::observed_renewal_head_distance(
-            old_epochs, old_epoch_pt, head, current, read_stamp, head_ev, old_view,
-        );
         assert(epoch_pos - head_pos < TICKET_PERIOD);
         exact_observed_head_distance(current, head_val, epoch_pos, head_pos);
         assert(0 <= epoch_pos - head_pos < key.window_width());
@@ -578,8 +704,13 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         life: MpLife<T, S>,
         rp: crate::queues::consumer_reader::ReaderProgress,
         tracked tail_sample: &TailSample,
-        tracked epoch_sample: &EpochSample,
-        tracked head_obs: &HeadObs,
+        tracked epoch_snap: &CounterSnap,
+        epoch_ev: TicketEvidence,
+        epoch_at_load: AtomicPointsTo<i64>,
+        tracked head_snap: &CounterSnap,
+        head_ev: TicketEvidence,
+        head_at_load: AtomicPointsTo<i64>,
+        tracked new_live: LiveEpochObs,
     ) -> (tracked out: (EpochSample, Ghost<Map<nat, Option<nat>>>))
         requires
             key == self.key(),
@@ -588,9 +719,9 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             self.epoch_log == key.epoch_log,
             self.head_log == key.head_log,
             tail_sample.valid(self, current, old_view),
-            epoch_sample.valid(self, current, old_view),
-            head_obs.valid(self, head_val, old_view),
-            tail_sample.snap.1@.pos <= epoch_sample.snap.1@.pos,
+            EpochSample::valid_parts(*epoch_snap, epoch_ev, epoch_at_load, self, current, old_view),
+            HeadObs::valid_parts(*head_snap, head_ev, head_at_load, self, head_val, old_view),
+            tail_sample.snap.1@.pos <= epoch_snap.1@.pos,
             (unsigned_ticket_distance(current, head_val) as int) < key.window_width(),
             next_epoch == wrapping_add(head_val, key.window_width() as i64),
             *old(epochs) == old_epochs,
@@ -610,6 +741,16 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             euhedral_weak_memory::atomic_weak::update_success(
                 old_epoch_pt, epoch_pt, old_view, new_view, current, next_epoch, Ordering::AcqRel, event,
             ),
+            old_epochs.before_recurrence(epoch_ev.observation().stamp),
+            old_epochs.positions().contains_key(event.load_timestamp),
+            old_epochs.positions()[event.load_timestamp] - head_snap.1@.pos < TICKET_PERIOD,
+            new_live.observation() == (TicketObservation {
+                word: key.epoch_loc,
+                ticket: next_epoch,
+                stamp: event.load_timestamp + 1,
+                message: event.store_message_view,
+                seen: new_view,
+            }),
         ensures
             out.0.valid(self, next_epoch, new_view),
             tail_sample.snap.1@.pos < out.0.snap.1@.pos,
@@ -631,35 +772,35 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         reveal(counter_words_inv);
         let ghost head = HeadRight::from_parts(head_parts);
         counter_log_authenticate(tail_log, &self.tail_log, &tail_sample.snap, tail_pt, tails.positions(), None);
-        counter_log_authenticate(epoch_log, &self.epoch_log, &epoch_sample.snap, old_epoch_pt, old_epochs.positions(), Some(old_epoch_source));
-        counter_log_authenticate(head_log, &self.head_log, &head_obs.snap, head.word(), head.positions(), None);
+        counter_log_authenticate(epoch_log, &self.epoch_log, epoch_snap, old_epoch_pt, old_epochs.positions(), Some(old_epoch_source));
+        counter_log_authenticate(head_log, &self.head_log, head_snap, head.word(), head.positions(), None);
 
         tail_sample.at_load.get_timestamp_loc(tail_pt, tail_sample.evidence.observation().seen);
         tail_pt.get_timestamp_monotonic(old_view, tail_sample.evidence.observation().seen);
-        epoch_sample.at_load.get_timestamp_loc(old_epoch_pt, epoch_sample.evidence.observation().seen);
-        old_epoch_pt.get_timestamp_monotonic(old_view, epoch_sample.evidence.observation().seen);
-        head_obs.at_load.get_timestamp_loc(head.word(), head_obs.evidence.observation().seen);
-        head.word().get_timestamp_monotonic(old_view, head_obs.evidence.observation().seen);
+        epoch_at_load.get_timestamp_loc(old_epoch_pt, epoch_ev.observation().seen);
+        old_epoch_pt.get_timestamp_monotonic(old_view, epoch_ev.observation().seen);
+        head_at_load.get_timestamp_loc(head.word(), head_ev.observation().seen);
+        head.word().get_timestamp_monotonic(old_view, head_ev.observation().seen);
 
-        let ghost hs = head_obs.evidence.observation().stamp;
+        let ghost hs = head_ev.observation().stamp;
         let ghost write_stamp = event.load_timestamp + 1;
-        let ghost new_pos = head_obs.snap.1@.pos + key.window_width();
+        let ghost new_pos = head_snap.1@.pos + key.window_width();
 
         Self::renew_epoch_step_proof(
             key, current, head_val, next_epoch, old_view, new_view, event,
             tail_pt, tails, old_epoch_pt, epoch_pt, old_epochs, epochs, head,
-            tail_sample.evidence, epoch_sample.evidence, head_obs.evidence,
-            tail_sample.snap.1@.pos, epoch_sample.snap.1@.pos, head_obs.snap.1@.pos,
+            tail_sample.evidence, epoch_ev, head_ev,
+            tail_sample.snap.1@.pos, epoch_snap.1@.pos, head_snap.1@.pos,
         );
 
         ThreadView::contains_strict_contains(new_view, event.intermediate_thread_view);
         ThreadView::contains_trans(event.store_message_view, new_view, event.intermediate_thread_view);
         ThreadView::contains_trans(event.store_message_view, event.intermediate_thread_view, old_view);
         ThreadView::contains_trans(event.store_message_view, old_view, key.base_view);
-        ThreadView::contains_trans(event.store_message_view, old_view, head_obs.evidence.observation().seen);
+        ThreadView::contains_trans(event.store_message_view, old_view, head_ev.observation().seen);
         ThreadView::contains_trans(
             event.store_message_view,
-            head_obs.evidence.observation().seen,
+            head_ev.observation().seen,
             head.word().hist().thread_view(hs),
         );
         ThreadView::contains_trans(new_view, old_view, key.base_view);
@@ -691,6 +832,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         );
         let tracked sample = EpochSample {
             snap: new_snap,
+            live: new_live,
             evidence: new_ev,
             at_load: epoch_pt,
         };
@@ -746,6 +888,126 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         (epoch_pt, (ledger_state, ((tail_pair, (epochs, head_parts)), logs_meta, life_state)))
     }
 
+    pub(in crate::queues) proof fn prepare_renew_epoch(
+        tracked &self,
+        tracked rest: EpochCasRest<T, S>,
+        old_epoch_pt: AtomicPointsTo<i64>,
+        current: i64,
+        head_val: i64,
+        old_view: ThreadView,
+        tracked epoch_snap: &CounterSnap,
+        epoch_ev: TicketEvidence,
+        epoch_at_load: AtomicPointsTo<i64>,
+        tracked head_snap: &CounterSnap,
+        head_ev: TicketEvidence,
+        head_at_load: AtomicPointsTo<i64>,
+    ) -> (tracked out: (
+        EpochCasRest<T, S>,
+        Ghost<(MpTailHistory, AtomicPointsTo<i64>, MpEpochHistory, HeadRight)>,
+    ))
+        requires
+            BoundedMpPred::inv(
+                self.key(),
+                (
+                    rest.0,
+                    (
+                        ((rest.1.0.0, ((old_epoch_pt, Ghost(rest.1.0.1.0)), rest.1.0.1.1)), rest.1.1),
+                        rest.1.2,
+                    ),
+                ),
+            ),
+            EpochSample::valid_parts(*epoch_snap, epoch_ev, epoch_at_load, self, current, old_view),
+            HeadObs::valid_parts(*head_snap, head_ev, head_at_load, self, head_val, old_view),
+        ensures
+            BoundedMpPred::inv(
+                self.key(),
+                (
+                    out.0.0,
+                    (
+                        ((out.0.1.0.0, ((old_epoch_pt, Ghost(out.0.1.0.1.0)), out.0.1.0.1.1)), out.0.1.1),
+                        out.0.1.2,
+                    ),
+                ),
+            ),
+            ({
+                let (tails, tail_pt, old_epochs, head) = out.1@;
+                &&& tails == out.0.1.0.0.1@
+                &&& tail_pt == out.0.1.0.0.0
+                &&& old_epochs == out.0.1.0.1.0
+                &&& head == HeadRight::from_parts(out.0.1.0.1.1)
+                &&& tails.valid(tail_pt)
+                &&& old_epochs.valid(old_epoch_pt)
+                &&& head.valid()
+                &&& coherent(tails, tail_pt, old_epochs, old_epoch_pt, self.key().window_width())
+                &&& head_covered(tails, tail_pt, head)
+                &&& 0 < self.key().window_width() < TICKET_PERIOD
+                &&& tail_step_bounded(tails)
+                &&& epoch_grounded(old_epochs, head, self.key().window_width())
+                &&& epoch_ev.recorded(old_epoch_pt, old_view)
+                &&& head_ev.recorded(head.word(), old_view)
+                &&& old_epochs.positions().contains_key(epoch_ev.observation().stamp)
+                &&& head.positions().contains_key(head_ev.observation().stamp)
+                &&& head.positions()[head_ev.observation().stamp] == head_snap.1@.pos
+            }),
+    {
+        self.expose_fields();
+        let ghost key = self.inv.constant();
+        let tracked (ledger_state, ((tail_pair, (epochs, head_parts)), (logs, meta), life_state)) = rest;
+        let ghost old_epochs = epochs;
+        let tracked (tail_pt, Ghost(tails)) = tail_pair;
+        let tracked (tail_log, (mut epoch_log, mut head_log)) = logs;
+        let ghost epoch_source = meta.0@;
+        let ghost head = HeadRight::from_parts(head_parts);
+        expose_pred(
+            key,
+            (
+                ledger_state,
+                (
+                    (((tail_pt, Ghost(tails)), ((old_epoch_pt, Ghost(old_epochs)), head_parts)),
+                     ((tail_log, (epoch_log, head_log)), meta)),
+                    life_state,
+                ),
+            ),
+        );
+        reveal(counter_words_inv);
+        counter_log_authenticate(&mut epoch_log, &self.epoch_log, epoch_snap, old_epoch_pt, old_epochs.positions(), Some(epoch_source));
+        counter_log_authenticate(&mut head_log, &self.head_log, head_snap, head.word(), head.positions(), None);
+        epoch_at_load.get_timestamp_loc(old_epoch_pt, epoch_ev.observation().seen);
+        old_epoch_pt.get_timestamp_monotonic(old_view, epoch_ev.observation().seen);
+        head_at_load.get_timestamp_loc(head.word(), head_ev.observation().seen);
+        head.word().get_timestamp_monotonic(old_view, head_ev.observation().seen);
+        assert(epoch_grounded(old_epochs, head, key.window_width())) by {
+            assert forall|e: nat| #[trigger] old_epochs.positions().contains_key(e) implies (
+                old_epochs.positions()[e] == key.window_width()
+                || exists|h: nat| #[trigger] head.positions().contains_key(h)
+                    && old_epochs.positions()[e] == head.positions()[h] + key.window_width()
+            ) by {
+                match epoch_source[e] {
+                    None => {}
+                    Some(h) => {
+                        assert(head.positions().contains_key(h));
+                        assert(old_epochs.positions()[e] == head.positions()[h] + key.window_width());
+                    }
+                }
+            };
+        };
+        let tracked new_rest: EpochCasRest<T, S> = (
+            ledger_state,
+            (((tail_pt, Ghost(tails)), (epochs, head_parts)), ((tail_log, (epoch_log, head_log)), meta), life_state),
+        );
+        expose_pred(
+            key,
+            (
+                new_rest.0,
+                (
+                    ((new_rest.1.0.0, ((old_epoch_pt, Ghost(new_rest.1.0.1.0)), new_rest.1.0.1.1)), new_rest.1.1),
+                    new_rest.1.2,
+                ),
+            ),
+        );
+        (new_rest, Ghost((tails, tail_pt, old_epochs, head)))
+    }
+
     pub(in crate::queues) proof fn finish_renew_epoch_cas(
         tracked &self,
         tracked rest: EpochCasRest<T, S>,
@@ -759,8 +1021,13 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         cas_ok: bool,
         event: UpdateData,
         tracked tail_sample: &TailSample,
-        tracked epoch_sample: &EpochSample,
-        tracked head_obs: &HeadObs,
+        tracked epoch_snap: &CounterSnap,
+        epoch_ev: TicketEvidence,
+        epoch_at_load: AtomicPointsTo<i64>,
+        tracked head_snap: &CounterSnap,
+        head_ev: TicketEvidence,
+        head_at_load: AtomicPointsTo<i64>,
+        tracked new_live_ep: Option<LiveEpochObs>,
     ) -> (tracked out: (BoundedMpState<T, S>, Option<EpochSample>))
         requires
             BoundedMpPred::inv(
@@ -774,15 +1041,28 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
                 ),
             ),
             tail_sample.valid(self, current, old_view),
-            epoch_sample.valid(self, current, old_view),
-            head_obs.valid(self, head_val, old_view),
-            tail_sample.snap.1@.pos <= epoch_sample.snap.1@.pos,
+            EpochSample::valid_parts(*epoch_snap, epoch_ev, epoch_at_load, self, current, old_view),
+            HeadObs::valid_parts(*head_snap, head_ev, head_at_load, self, head_val, old_view),
+            tail_sample.snap.1@.pos <= epoch_snap.1@.pos,
             self.key().window_width() <= i64::MAX,
             (unsigned_ticket_distance(current, head_val) as int) < self.key().window_width(),
             next_epoch == wrapping_add(head_val, self.key().window_width() as i64),
-            cas_ok ==> update_success(
-                old_epoch_pt, epoch_pt, old_view, new_view, current, next_epoch, Ordering::AcqRel, event,
-            ),
+            cas_ok == new_live_ep.is_some(),
+            cas_ok ==> {
+                &&& update_success(
+                    old_epoch_pt, epoch_pt, old_view, new_view, current, next_epoch, Ordering::AcqRel, event,
+                )
+                &&& rest.1.0.1.0.before_recurrence(epoch_ev.observation().stamp)
+                &&& rest.1.0.1.0.positions().contains_key(event.load_timestamp)
+                &&& rest.1.0.1.0.positions()[event.load_timestamp] - head_snap.1@.pos < TICKET_PERIOD
+                &&& new_live_ep.unwrap().observation() == (TicketObservation {
+                    word: self.key().epoch_loc,
+                    ticket: next_epoch,
+                    stamp: event.load_timestamp + 1,
+                    message: event.store_message_view,
+                    seen: new_view,
+                })
+            },
             !cas_ok ==> (epoch_pt == old_epoch_pt && new_view.contains(old_view)),
         ensures
             BoundedMpPred::inv(self.key(), out.0),
@@ -814,12 +1094,14 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         let ghost mut next_epochs = old_epochs;
         let tracked mut out_sample: Option<EpochSample> = None;
         if cas_ok {
+            let tracked live = new_live_ep.tracked_unwrap();
             let tracked (sample, Ghost(new_source)) = self.finish_renew_epoch_proof(
                 key, current, head_val, next_epoch, old_view, new_view, event,
                 tail_pt, tails, old_epoch_pt, epoch_pt, old_epochs, &mut epochs, head_parts,
                 &mut tail_log, &mut epoch_log, &mut head_log, epoch_source, tail_meta,
                 Life::from_parts(life_state.0), life_state.1.1@,
-                tail_sample, epoch_sample, head_obs,
+                tail_sample, epoch_snap, epoch_ev, epoch_at_load, head_snap, head_ev, head_at_load,
+                live,
             );
             epoch_source = new_source;
             out_sample = Some(sample);
@@ -864,6 +1146,81 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         (tail_pt, (ledger_state, ((tails, ep_head), logs_meta, life_state)))
     }
 
+    pub(in crate::queues) proof fn prepare_claim(
+        tracked &self,
+        tracked rest: TailCasRest<T, S>,
+        old_tail_pt: AtomicPointsTo<i64>,
+        tail_val: i64,
+        old_view: ThreadView,
+        tracked tail_snap: &CounterSnap,
+        tail_ev: TicketEvidence,
+        tail_at_load: AtomicPointsTo<i64>,
+    ) -> (tracked out: (TailCasRest<T, S>, Ghost<MpTailHistory>))
+        requires
+            BoundedMpPred::inv(
+                self.key(),
+                (
+                    rest.0,
+                    (
+                        (((old_tail_pt, Ghost(rest.1.0.0)), rest.1.0.1), rest.1.1),
+                        rest.1.2,
+                    ),
+                ),
+            ),
+            TailSample::valid_parts(*tail_snap, tail_ev, tail_at_load, self, tail_val, old_view),
+        ensures
+            BoundedMpPred::inv(
+                self.key(),
+                (
+                    out.0.0,
+                    (
+                        (((old_tail_pt, Ghost(out.0.1.0.0)), out.0.1.0.1), out.0.1.1),
+                        out.0.1.2,
+                    ),
+                ),
+            ),
+            out.1@ == out.0.1.0.0,
+            out.1@.valid(old_tail_pt),
+            tail_step_bounded(out.1@),
+            tail_ev.recorded(old_tail_pt, old_view),
+            out.1@.positions().contains_key(tail_ev.observation().stamp),
+    {
+        self.expose_fields();
+        let ghost key = self.inv.constant();
+        let tracked (ledger_state, ((tails, ep_head), (logs, meta), life_state)) = rest;
+        let ghost old_tails = tails;
+        let tracked (mut tail_log, rest_logs) = logs;
+        expose_pred(
+            key,
+            (
+                ledger_state,
+                (
+                    (((old_tail_pt, Ghost(old_tails)), ep_head), ((tail_log, rest_logs), meta)),
+                    life_state,
+                ),
+            ),
+        );
+        reveal(counter_words_inv);
+        counter_log_authenticate(&mut tail_log, &self.tail_log, tail_snap, old_tail_pt, old_tails.positions(), None);
+        tail_at_load.get_timestamp_loc(old_tail_pt, tail_ev.observation().seen);
+        old_tail_pt.get_timestamp_monotonic(old_view, tail_ev.observation().seen);
+        let tracked new_rest: TailCasRest<T, S> = (
+            ledger_state,
+            ((tails, ep_head), ((tail_log, rest_logs), meta), life_state),
+        );
+        expose_pred(
+            key,
+            (
+                new_rest.0,
+                (
+                    (((old_tail_pt, Ghost(new_rest.1.0.0)), new_rest.1.0.1), new_rest.1.1),
+                    new_rest.1.2,
+                ),
+            ),
+        );
+        (new_rest, Ghost(old_tails))
+    }
+
     #[verifier::spinoff_prover]
     pub(in crate::queues) proof fn finish_claim_cas(
         tracked &self,
@@ -877,7 +1234,9 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         new_view: ThreadView,
         cas_ok: bool,
         event: UpdateData,
-        tracked tail_sample: &TailSample,
+        tracked tail_snap: &CounterSnap,
+        tail_ev: TicketEvidence,
+        tail_at_load: AtomicPointsTo<i64>,
         tracked epoch_sample: &EpochSample,
         tracked shared_cred: &QueueShared,
         tracked owned: OwnsOccurrence<T>,
@@ -898,14 +1257,17 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
                 ),
             ),
             shared_cred.id() == self.credential_id(),
-            tail_sample.valid(self, tail_val, old_view),
+            TailSample::valid_parts(*tail_snap, tail_ev, tail_at_load, self, tail_val, old_view),
             epoch_sample.valid(self, epoch_val, old_view),
-            tail_sample.snap.1@.pos <= epoch_sample.snap.1@.pos,
+            tail_snap.1@.pos <= epoch_sample.snap.1@.pos,
             tail_val != epoch_val,
             next_tail == wrapping_add(tail_val, INCREMENT),
-            cas_ok ==> update_success(
-                old_tail_pt, tail_pt, old_view, new_view, tail_val, next_tail, Ordering::AcqRel, event,
-            ),
+            cas_ok ==> {
+                &&& update_success(
+                    old_tail_pt, tail_pt, old_view, new_view, tail_val, next_tail, Ordering::AcqRel, event,
+                )
+                &&& rest.1.0.0.before_recurrence(tail_ev.observation().stamp)
+            },
             !cas_ok ==> (tail_pt == old_tail_pt && new_view.contains(old_view)),
         ensures
             BoundedMpPred::inv(self.key(), out.0),
@@ -951,21 +1313,20 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             let ghost rp = consumer_auth@;
             let tracked mut life = Life::unpack(next_life_parts, self.life_instance.clone());
 
-            counter_log_authenticate(&mut tail_log, &self.tail_log, &tail_sample.snap, old_tail_pt, old_tails.positions(), None);
+            counter_log_authenticate(&mut tail_log, &self.tail_log, tail_snap, old_tail_pt, old_tails.positions(), None);
             counter_log_authenticate(&mut epoch_log, &self.epoch_log, &epoch_sample.snap, epoch_pt, epochs.positions(), Some(epoch_source));
 
-            tail_sample.at_load.get_timestamp_loc(old_tail_pt, tail_sample.evidence.observation().seen);
-            old_tail_pt.get_timestamp_monotonic(old_view, tail_sample.evidence.observation().seen);
+            tail_at_load.get_timestamp_loc(old_tail_pt, tail_ev.observation().seen);
+            old_tail_pt.get_timestamp_monotonic(old_view, tail_ev.observation().seen);
             epoch_sample.at_load.get_timestamp_loc(epoch_pt, epoch_sample.evidence.observation().seen);
             epoch_pt.get_timestamp_monotonic(old_view, epoch_sample.evidence.observation().seen);
 
-            let ghost ts = tail_sample.evidence.observation().stamp;
+            let ghost ts = tail_ev.observation().stamp;
             let ghost es = epoch_sample.evidence.observation().stamp;
-            let ghost tail_pos = tail_sample.snap.1@.pos;
+            let ghost tail_pos = tail_snap.1@.pos;
             let ghost epoch_pos = epoch_sample.snap.1@.pos;
 
-            counter_limits::observed_tail_before_recurrence(tails, old_tail_pt, tail_sample.evidence, old_view);
-            tails.observed_before_recurrence(old_tail_pt, tail_sample.evidence, old_view);
+            tails.observed_before_recurrence(old_tail_pt, tail_ev, old_view);
             assert(old_tail_pt.hist().get_value(event.load_timestamp) == Some(tail_val));
             assert(ts <= event.load_timestamp);
             assert(event.load_timestamp == ts);
@@ -1164,6 +1525,38 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             assert(epoch_pt.loc() == key.epoch_loc);
             assert(head.word().loc() == key.head_loc);
             assert(tails.valid(tail_pt));
+            assert(tail_step_bounded(tails)) by {
+                let base = choose|base: nat| #[trigger] old_tails.positions().contains_key(base)
+                    && old_tails.positions()[base] == 0
+                    && forall|s: nat| #[trigger] old_tails.positions().contains_key(s) ==> base <= s;
+                assert(tails.positions().contains_key(base));
+                assert(base != write_stamp);
+                assert(tails.positions()[base] == 0);
+                assert forall|s: nat| #[trigger] tails.positions().contains_key(s) implies base <= s by {
+                    if s == write_stamp {
+                        assert(old_tails.positions().contains_key(old_tails.tip()));
+                        assert(base <= old_tails.tip());
+                    } else {
+                        assert(old_tails.positions().contains_key(s));
+                    }
+                };
+                assert forall|s: nat| #[trigger] tails.positions().contains_key(s)
+                    && tails.positions().contains_key(s + 1)
+                    implies 1 <= tails.positions()[s + 1] - tails.positions()[s] <= 2 by {
+                    if s + 1 == write_stamp {
+                        assert(s == old_tails.tip());
+                        assert(tails.positions()[s] == tail_pos);
+                        assert(tails.positions()[write_stamp] == tail_pos + 2);
+                    } else {
+                        tails.positions_cover(tail_pt);
+                        assert(tail_pt.hist().contains_timestamp(s + 1));
+                        assert(s + 1 <= tails.tip());
+                        assert(s != write_stamp);
+                        assert(old_tails.positions().contains_key(s));
+                        assert(old_tails.positions().contains_key(s + 1));
+                    }
+                };
+            };
             assert(epochs.valid(epoch_pt));
             assert(head.valid());
             assert(coherent(tails, tail_pt, epochs, epoch_pt, key.window_width()));

@@ -105,8 +105,8 @@ impl<T, S: BoundedMpSlotSpec<T>> Core<T, S> {
                 if used >= window as u64 {
                     if used == window as u64 {
                         let Ghost(refusal) = QueueWord::mp_bounded_full_refusal::<T, S>(
-                            Tracked(access), Tracked(&tail_sample), Tracked(&limit_sample),
-                            Tracked(&head_obs), Ghost(tail), Ghost(head), Tracked(&*view),
+                            Tracked(access), Tracked(tail_sample), Tracked(limit_sample),
+                            Tracked(head_obs), Ghost(tail), Ghost(head), Tracked(&*view),
                         );
                         return (None, Tracked(None), Ghost(Some(refusal)), Tracked(pending_owned));
                     }
@@ -115,7 +115,7 @@ impl<T, S: BoundedMpSlotSpec<T>> Core<T, S> {
                 let next_epoch = head.wrapping_add(window);
                 let (refresh, Tracked(new_ep)) = self.epoch_word().mp_renew_epoch_bounded::<T, S>(
                     epoch, next_epoch, Tracked(access),
-                    Tracked(&tail_sample), Tracked(&limit_sample), Tracked(&head_obs),
+                    Tracked(&tail_sample), Tracked(limit_sample), Tracked(head_obs),
                     Ghost(head), Tracked(view),
                 );
                 if let Err(_) = refresh {
@@ -133,7 +133,7 @@ impl<T, S: BoundedMpSlotSpec<T>> Core<T, S> {
             let (claimed, Tracked(claim_opt), Tracked(ret_opt)) =
                 self.tail_word().mp_claim_bounded::<T, S>(
                     tail, next_tail, Tracked(access),
-                    Tracked(&tail_sample), Tracked(&limit_sample), Ghost(limit),
+                    Tracked(tail_sample), Tracked(&limit_sample), Ghost(limit),
                     Tracked(shared_cred), Tracked(cur_owned), Tracked(view),
                 );
             if let Ok(_) = claimed {

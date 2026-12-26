@@ -2,6 +2,7 @@
 //! Native-compiled counter operations for bounded multi-producer queues under `BoundedMpAccess`.
 
 use super::QueueWord;
+use super::counter_limits;
 use crate::queues::chunk::bounded_mp_slot::BoundedMpSlotSpec;
 use crate::queues::chunk::bounded_mp_types::{
     BoundedMpAccess, ClaimReceipt, EpochSample, HeadObs, OwnsOccurrence, QueueEvent, QueueRead,
@@ -58,12 +59,14 @@ impl QueueWord {
         let tracked sample: TailSample;
         open_atomic_invariant!(inv.inner() => state => {
             let ghost old_view = view@;
-            let (val, Ghost(load)) = self.0.load(
-                Ordering::Acquire, Tracked(view), Tracked(access.borrow_tail_pt(&state)),
+            let (val, Ghost(load), Tracked(live)) = counter_limits::load_tail_obs(
+                self, Tracked(view), Tracked(access.borrow_tail_pt(&state)),
             );
             ticket = val;
             proof {
-                let tracked (new_state, s) = access.finish_sample_tail(state, val, load, old_view, view@);
+                let tracked (new_state, s) = access.finish_sample_tail(
+                    state, val, load, live, old_view, view@,
+                );
                 state = new_state;
                 sample = s;
             }
@@ -95,13 +98,13 @@ impl QueueWord {
         let tracked sample: EpochSample;
         open_atomic_invariant!(inv.inner() => state => {
             let ghost mid = view@;
-            let (val, Ghost(load)) = self.0.load(
-                Ordering::Acquire, Tracked(view), Tracked(access.borrow_epoch_pt(&state)),
+            let (val, Ghost(load), Tracked(live)) = counter_limits::load_epoch_obs(
+                self, Tracked(view), Tracked(access.borrow_epoch_pt(&state)),
             );
             ticket = val;
             proof {
                 let tracked (new_state, s) = access.finish_sample_epoch(
-                    state, tail_sample, tail_val, val, load, mid, view@,
+                    state, tail_sample, tail_val, val, load, live, mid, view@,
                 );
                 state = new_state;
                 sample = s;
@@ -129,12 +132,14 @@ impl QueueWord {
         let tracked sample: HeadObs;
         open_atomic_invariant!(inv.inner() => state => {
             let ghost old_view = view@;
-            let (val, Ghost(load)) = self.0.load(
-                Ordering::Acquire, Tracked(view), Tracked(access.borrow_head_pt(&state)),
+            let (val, Ghost(load), Tracked(live)) = counter_limits::load_head_obs(
+                self, Tracked(view), Tracked(access.borrow_head_pt(&state)),
             );
             ticket = val;
             proof {
-                let tracked (new_state, s) = access.finish_observe_head(state, val, load, old_view, view@);
+                let tracked (new_state, s) = access.finish_observe_head(
+                    state, val, load, live, old_view, view@,
+                );
                 state = new_state;
                 sample = s;
             }
@@ -145,9 +150,9 @@ impl QueueWord {
     #[inline(always)]
     pub(in crate::queues) fn mp_bounded_full_refusal<T, S: BoundedMpSlotSpec<T>>(
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
-        Tracked(tail_sample): Tracked<&TailSample>,
-        Tracked(epoch_sample): Tracked<&EpochSample>,
-        Tracked(head_obs): Tracked<&HeadObs>,
+        Tracked(tail_sample): Tracked<TailSample>,
+        Tracked(epoch_sample): Tracked<EpochSample>,
+        Tracked(head_obs): Tracked<HeadObs>,
         Ghost(tail_val): Ghost<i64>,
         Ghost(head_val): Ghost<i64>,
         Tracked(view): Tracked<&ViewSeen>,
@@ -166,9 +171,34 @@ impl QueueWord {
         let tracked inv = access.inner_invariant();
         let ghost refusal_val: Refusal<T>;
         open_atomic_invariant!(inv.inner() => state => {
+            let tracked (tail_snap, live_tail, Ghost(tail_ev), Ghost(tail_at_load)) =
+                tail_sample.into_parts();
+            let tracked (epoch_snap, live_epoch, Ghost(epoch_ev), Ghost(epoch_at_load)) =
+                epoch_sample.into_parts();
+            let tracked (head_snap, live_head, Ghost(head_ev), Ghost(head_at_load)) =
+                head_obs.into_parts();
+            let ghost prepared;
+            proof {
+                let tracked (st, prep) = access.prepare_bounded_full(
+                    state, &tail_snap, &epoch_snap, &head_snap,
+                    tail_ev, epoch_ev, head_ev,
+                    tail_at_load, epoch_at_load, head_at_load,
+                    tail_val, head_val, view@,
+                );
+                state = st;
+                prepared = prep@;
+            }
+            counter_limits::bounded_refusal_head_no_wrap(
+                Ghost(prepared.0), Ghost(prepared.1), Ghost(prepared.2), Ghost(prepared.3),
+                Ghost(prepared.4), Ghost(access.key().window_width()),
+                Tracked(live_tail), Tracked(live_epoch), Tracked(live_head), Tracked(view),
+            );
             proof {
                 let tracked (new_state, r) = access.finish_bounded_full(
-                    state, tail_sample, epoch_sample, head_obs, tail_val, head_val, view@,
+                    state, &tail_snap, &epoch_snap, &head_snap,
+                    tail_ev, epoch_ev, head_ev,
+                    tail_at_load, epoch_at_load, head_at_load,
+                    tail_val, head_val, view@,
                 );
                 state = new_state;
                 refusal_val = r@;
@@ -185,8 +215,8 @@ impl QueueWord {
         next_epoch: i64,
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
         Tracked(tail_sample): Tracked<&TailSample>,
-        Tracked(epoch_sample): Tracked<&EpochSample>,
-        Tracked(head_obs): Tracked<&HeadObs>,
+        Tracked(epoch_sample): Tracked<EpochSample>,
+        Tracked(head_obs): Tracked<HeadObs>,
         Ghost(head_val): Ghost<i64>,
         Tracked(view): Tracked<&mut ViewSeen>,
     ) -> (out: (Result<i64, i64>, Tracked<Option<EpochSample>>))
@@ -217,10 +247,28 @@ impl QueueWord {
             let tracked (mut epoch_pt, rest) = access.extract_epoch_pt(state);
             let ghost old_epoch_pt = epoch_pt;
             let ghost old_view = view@;
-            let (cas_res, Ghost(event)) = self.0.compare_exchange(
-                current, next_epoch, Ordering::AcqRel, Ordering::Relaxed,
-                Tracked(view), Tracked(&mut epoch_pt),
-            );
+            let tracked (epoch_snap, live_epoch, Ghost(epoch_ev), Ghost(epoch_at_load)) =
+                epoch_sample.into_parts();
+            let tracked (head_snap, live_head, Ghost(head_ev), Ghost(head_at_load)) =
+                head_obs.into_parts();
+            let tracked rest_prepared;
+            let ghost prepared;
+            proof {
+                let tracked (r, prep) = access.prepare_renew_epoch(
+                    rest, old_epoch_pt, current, head_val, old_view,
+                    &epoch_snap, epoch_ev, epoch_at_load,
+                    &head_snap, head_ev, head_at_load,
+                );
+                rest_prepared = r;
+                prepared = prep@;
+            }
+            let (cas_res, Ghost(event), Tracked(new_live_ep)) =
+                counter_limits::epoch_renewal_cas_no_wrap(
+                    self, current, next_epoch, Tracked(view), Tracked(&mut epoch_pt),
+                    Ghost(prepared.0), Ghost(prepared.1), Ghost(prepared.2), Ghost(prepared.3),
+                    Ghost(access.key().window_width()),
+                    Tracked(live_epoch), Tracked(live_head),
+                );
             res = cas_res;
             proof {
                 if cas_res.is_ok() {
@@ -228,9 +276,10 @@ impl QueueWord {
                     ThreadView::contains_trans(view@, event.intermediate_thread_view, old_view);
                 }
                 let tracked (new_state, sample) = access.finish_renew_epoch_cas(
-                    rest, old_epoch_pt, epoch_pt, current, head_val, next_epoch,
+                    rest_prepared, old_epoch_pt, epoch_pt, current, head_val, next_epoch,
                     old_view, view@, cas_res.is_ok(), event,
-                    tail_sample, epoch_sample, head_obs,
+                    tail_sample, &epoch_snap, epoch_ev, epoch_at_load,
+                    &head_snap, head_ev, head_at_load, new_live_ep,
                 );
                 state = new_state;
                 out_sample = sample;
@@ -246,7 +295,7 @@ impl QueueWord {
         tail_val: i64,
         next_tail: i64,
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
-        Tracked(tail_sample): Tracked<&TailSample>,
+        Tracked(tail_sample): Tracked<TailSample>,
         Tracked(epoch_sample): Tracked<&EpochSample>,
         Ghost(epoch_val): Ghost<i64>,
         Tracked(shared_cred): Tracked<&QueueShared>,
@@ -282,9 +331,21 @@ impl QueueWord {
             let tracked (mut tail_pt, rest) = access.extract_tail_pt(state);
             let ghost old_tail_pt = tail_pt;
             let ghost old_view = view@;
-            let (cas_res, Ghost(event)) = self.0.compare_exchange(
-                tail_val, next_tail, Ordering::AcqRel, Ordering::Relaxed,
-                Tracked(view), Tracked(&mut tail_pt),
+            let tracked (tail_snap, live_tail, Ghost(tail_ev), Ghost(tail_at_load)) =
+                tail_sample.into_parts();
+            let tracked rest_prepared;
+            let ghost old_tails;
+            proof {
+                let tracked (r, t) = access.prepare_claim(
+                    rest, old_tail_pt, tail_val, old_view,
+                    &tail_snap, tail_ev, tail_at_load,
+                );
+                rest_prepared = r;
+                old_tails = t@;
+            }
+            let (cas_res, Ghost(event)) = counter_limits::tail_cas_no_wrap(
+                self, tail_val, next_tail, Tracked(view), Tracked(&mut tail_pt),
+                Ghost(old_tails), Tracked(live_tail),
             );
             res = cas_res;
             proof {
@@ -293,9 +354,9 @@ impl QueueWord {
                     ThreadView::contains_trans(view@, event.intermediate_thread_view, old_view);
                 }
                 let tracked (new_state, claim, returned) = access.finish_claim_cas(
-                    rest, old_tail_pt, tail_pt, tail_val, next_tail, epoch_val,
+                    rest_prepared, old_tail_pt, tail_pt, tail_val, next_tail, epoch_val,
                     old_view, view@, cas_res.is_ok(), event,
-                    tail_sample, epoch_sample, shared_cred, owned,
+                    &tail_snap, tail_ev, tail_at_load, epoch_sample, shared_cred, owned,
                 );
                 state = new_state;
                 claim_out = claim;

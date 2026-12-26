@@ -11,6 +11,9 @@ use crate::queues::consumer_reader::ReaderProgress;
 use crate::queues::core::assembly::activation::{BoundedStart, UnpackedInitialSlots};
 use crate::queues::core::assembly::{Core, FirstChunkBinding};
 use crate::queues::queue_utils::RESIZING;
+use crate::queues::sp_access::counter_limits::{
+    LiveEpochObs, LiveHeadObs, LiveTailObs, tail_step_bounded,
+};
 use crate::queues::sp_access::verus::multi_producer::{
     coherent, coherent_initial, head_covered, head_covered_initial, seen_by,
 };
@@ -210,6 +213,7 @@ pub(in crate::queues) open spec fn counter_words_inv<T, S: BoundedMpSlotSpec<T>>
     &&& epoch.loc() == key.epoch_loc
     &&& head.word().loc() == key.head_loc
     &&& tails.valid(tail)
+    &&& tail_step_bounded(tails)
     &&& epochs.valid(epoch)
     &&& head.valid()
     &&& coherent(tails, tail, epochs, epoch, key.window_width())
@@ -749,6 +753,13 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
 
         assert(0i64 & RESIZING == 0) by (compute);
         assert(tails.positions().dom() =~= set![tail_stamp]);
+        assert(tail_step_bounded(tails)) by {
+            assert(tails.positions().contains_key(tail_stamp));
+            assert(tails.positions()[tail_stamp] == 0);
+            assert forall|s: nat| #[trigger] tails.positions().contains_key(s) implies tail_stamp <= s by {
+                assert(s == tail_stamp);
+            };
+        };
         assert(epochs.positions().dom() =~= set![epoch_stamp]);
         assert(head.positions().dom() =~= set![head_stamp]);
         epoch_pt.get_timestamp_monotonic(tail_pt.hist().thread_view(tail_stamp), base_view);
@@ -844,24 +855,42 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
 /// Producer's authenticated sample of the tail counter.
 pub(in crate::queues) tracked struct TailSample {
     pub snap: CounterSnap,
+    pub live: LiveTailObs,
     pub ghost evidence: TicketEvidence,
     pub ghost at_load: AtomicPointsTo<i64>,
 }
 
 impl TailSample {
-    pub(in crate::queues) open spec fn valid<T, S: BoundedMpSlotSpec<T>>(
-        self, access: &BoundedMpAccess<T, S>, ticket: i64, view: ThreadView,
+    pub(in crate::queues) proof fn into_parts(
+        tracked self,
+    ) -> (tracked out: (CounterSnap, LiveTailObs, Ghost<TicketEvidence>, Ghost<AtomicPointsTo<i64>>))
+        ensures
+            out.0 == self.snap,
+            out.1 == self.live,
+            out.2@ == self.evidence,
+            out.3@ == self.at_load,
+    {
+        (self.snap, self.live, Ghost(self.evidence), Ghost(self.at_load))
+    }
+
+    pub(in crate::queues) open spec fn valid_parts<T, S: BoundedMpSlotSpec<T>>(
+        snap: CounterSnap,
+        evidence: TicketEvidence,
+        at_load: AtomicPointsTo<i64>,
+        access: &BoundedMpAccess<T, S>,
+        ticket: i64,
+        view: ThreadView,
     ) -> bool {
-        let obs = self.evidence.observation();
-        let entry = self.snap.1@;
-        &&& super::logs::counter_snap_valid(self.snap, access.key().tail_log)
+        let obs = evidence.observation();
+        let entry = snap.1@;
+        &&& super::logs::counter_snap_valid(snap, access.key().tail_log)
         &&& obs.word == access.key().tail_loc
         &&& obs.ticket == ticket
         &&& obs.stamp == entry.stamp
         &&& obs.ticket == entry.ticket
         &&& obs.message == entry.message
-        &&& self.at_load.loc() == obs.word
-        &&& self.at_load.get_timestamp(obs.seen) matches Some(s) && obs.stamp <= s
+        &&& at_load.loc() == obs.word
+        &&& at_load.get_timestamp(obs.seen) matches Some(s) && obs.stamp <= s
         &&& obs.seen.contains(obs.message)
         &&& view.contains(obs.seen)
         &&& obs.seen.contains(access.key().base_view)
@@ -870,64 +899,121 @@ impl TailSample {
         &&& 0 <= entry.pos
         &&& represents(ticket, entry.pos)
     }
+
+    pub(in crate::queues) open spec fn valid<T, S: BoundedMpSlotSpec<T>>(
+        self, access: &BoundedMpAccess<T, S>, ticket: i64, view: ThreadView,
+    ) -> bool {
+        &&& self.live.observation() == self.evidence.observation()
+        &&& Self::valid_parts(self.snap, self.evidence, self.at_load, access, ticket, view)
+    }
 }
 
 /// Producer's authenticated sample of the epoch counter (either loaded or renewed).
 pub(in crate::queues) tracked struct EpochSample {
     pub snap: CounterSnap,
+    pub live: LiveEpochObs,
     pub ghost evidence: TicketEvidence,
     pub ghost at_load: AtomicPointsTo<i64>,
 }
 
 impl EpochSample {
-    pub(in crate::queues) open spec fn valid<T, S: BoundedMpSlotSpec<T>>(
-        self, access: &BoundedMpAccess<T, S>, ticket: i64, view: ThreadView,
+    pub(in crate::queues) proof fn into_parts(
+        tracked self,
+    ) -> (tracked out: (CounterSnap, LiveEpochObs, Ghost<TicketEvidence>, Ghost<AtomicPointsTo<i64>>))
+        ensures
+            out.0 == self.snap,
+            out.1 == self.live,
+            out.2@ == self.evidence,
+            out.3@ == self.at_load,
+    {
+        (self.snap, self.live, Ghost(self.evidence), Ghost(self.at_load))
+    }
+
+    pub(in crate::queues) open spec fn valid_parts<T, S: BoundedMpSlotSpec<T>>(
+        snap: CounterSnap,
+        evidence: TicketEvidence,
+        at_load: AtomicPointsTo<i64>,
+        access: &BoundedMpAccess<T, S>,
+        ticket: i64,
+        view: ThreadView,
     ) -> bool {
-        let obs = self.evidence.observation();
-        let entry = self.snap.1@;
-        &&& super::logs::counter_snap_valid(self.snap, access.key().epoch_log)
+        let obs = evidence.observation();
+        let entry = snap.1@;
+        &&& super::logs::counter_snap_valid(snap, access.key().epoch_log)
         &&& obs.word == access.key().epoch_loc
         &&& obs.ticket == ticket
         &&& obs.stamp == entry.stamp
         &&& obs.ticket == entry.ticket
         &&& obs.message == entry.message
-        &&& self.at_load.loc() == obs.word
-        &&& self.at_load.get_timestamp(obs.seen) matches Some(s) && obs.stamp <= s
+        &&& at_load.loc() == obs.word
+        &&& at_load.get_timestamp(obs.seen) matches Some(s) && obs.stamp <= s
         &&& obs.seen.contains(obs.message)
         &&& view.contains(obs.seen)
         &&& obs.seen.contains(access.key().base_view)
         &&& entry.pos % 2 == 0
         &&& represents(ticket, entry.pos)
     }
+
+    pub(in crate::queues) open spec fn valid<T, S: BoundedMpSlotSpec<T>>(
+        self, access: &BoundedMpAccess<T, S>, ticket: i64, view: ThreadView,
+    ) -> bool {
+        &&& self.live.observation() == self.evidence.observation()
+        &&& Self::valid_parts(self.snap, self.evidence, self.at_load, access, ticket, view)
+    }
 }
 
 /// Producer's authenticated sample of the head counter.
 pub(in crate::queues) tracked struct HeadObs {
     pub snap: CounterSnap,
+    pub live: LiveHeadObs,
     pub ghost evidence: TicketEvidence,
     pub ghost at_load: AtomicPointsTo<i64>,
 }
 
 impl HeadObs {
-    pub(in crate::queues) open spec fn valid<T, S: BoundedMpSlotSpec<T>>(
-        self, access: &BoundedMpAccess<T, S>, ticket: i64, view: ThreadView,
+    pub(in crate::queues) proof fn into_parts(
+        tracked self,
+    ) -> (tracked out: (CounterSnap, LiveHeadObs, Ghost<TicketEvidence>, Ghost<AtomicPointsTo<i64>>))
+        ensures
+            out.0 == self.snap,
+            out.1 == self.live,
+            out.2@ == self.evidence,
+            out.3@ == self.at_load,
+    {
+        (self.snap, self.live, Ghost(self.evidence), Ghost(self.at_load))
+    }
+
+    pub(in crate::queues) open spec fn valid_parts<T, S: BoundedMpSlotSpec<T>>(
+        snap: CounterSnap,
+        evidence: TicketEvidence,
+        at_load: AtomicPointsTo<i64>,
+        access: &BoundedMpAccess<T, S>,
+        ticket: i64,
+        view: ThreadView,
     ) -> bool {
-        let obs = self.evidence.observation();
-        let entry = self.snap.1@;
-        &&& super::logs::counter_snap_valid(self.snap, access.key().head_log)
+        let obs = evidence.observation();
+        let entry = snap.1@;
+        &&& super::logs::counter_snap_valid(snap, access.key().head_log)
         &&& obs.word == access.key().head_loc
         &&& obs.ticket == ticket
         &&& obs.stamp == entry.stamp
         &&& obs.ticket == entry.ticket
         &&& obs.message == entry.message
-        &&& self.at_load.loc() == obs.word
-        &&& self.at_load.get_timestamp(obs.seen) matches Some(s) && obs.stamp <= s
+        &&& at_load.loc() == obs.word
+        &&& at_load.get_timestamp(obs.seen) matches Some(s) && obs.stamp <= s
         &&& obs.seen.contains(obs.message)
         &&& view.contains(obs.seen)
         &&& obs.seen.contains(access.key().base_view)
         &&& entry.pos % 2 == 0
         &&& 0 <= entry.pos
         &&& represents(ticket, entry.pos)
+    }
+
+    pub(in crate::queues) open spec fn valid<T, S: BoundedMpSlotSpec<T>>(
+        self, access: &BoundedMpAccess<T, S>, ticket: i64, view: ThreadView,
+    ) -> bool {
+        &&& self.live.observation() == self.evidence.observation()
+        &&& Self::valid_parts(self.snap, self.evidence, self.at_load, access, ticket, view)
     }
 }
 

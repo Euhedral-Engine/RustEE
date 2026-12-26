@@ -23,11 +23,15 @@ observed write instead of timing the pause.
 
 The [reservation proof](multi-producer-resize.md) and the stationary bounded
 multi-producer protocol (`src/queues/verus/bounded_mp/`) rely on these
-per-observation bounds, stated as four trusted axioms in
-[counter_limits.rs](../../src/queues/sp_access/verus/counter_limits.rs)
-(`tail_cas_no_wrap`, `epoch_cas_no_wrap`, `renewal_head_no_wrap`, and
-`bounded_refusal_head_no_wrap`). The queue does not enforce them at runtime.
-Safe operation outside the bounds remains unproved.
+per-observation bounds, discharged at the exact executable atomic operations in
+[counter_limits.rs](../../src/queues/sp_access/native/counter_limits.rs):
+`load_tail_obs`, `load_epoch_obs`, and `load_head_obs` mint linear tracked
+observation tokens (`LiveTailObs`, `LiveEpochObs`, and `LiveHeadObs`, with no
+`Copy`, `Clone`, or `proof` constructors), and `tail_cas_no_wrap`,
+`epoch_renewal_cas_no_wrap`, and `bounded_refusal_head_no_wrap` consume those
+tokens by value under same-queue `coherent`, `head_covered`,
+`tail_step_bounded`, and `epoch_grounded` premises. The queue does not enforce
+these bounds at runtime. Safe operation outside the bounds remains unproved.
 
 ## Observed head distance
 
