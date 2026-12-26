@@ -185,6 +185,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 &&& receipt@.credit->Some_0.instance_id() == self.credit_id()
                 &&& receipt@.credit->Some_0.element().0 == call.key()
                 &&& receipt@.credit->Some_0.element().2.full()
+                &&& forall|ts: nat| #[trigger] self.credit_seen(old(view)@, ts)
+                    ==> ts < receipt@.credit->Some_0.element().1
             },
             class < CLASSES && result is Ok ==> {
                 &&& receipt@.invalid is None
@@ -192,6 +194,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 &&& receipt@.credit->Some_0.instance_id() == self.credit_id()
                 &&& receipt@.credit->Some_0.element().0 == call.key()
                 &&& receipt@.credit->Some_0.element().2.granted()
+                &&& forall|ts: nat| #[trigger] self.credit_seen(old(view)@, ts)
+                    ==> ts < receipt@.credit->Some_0.element().1
                 &&& receipt@.publication is Some
                 &&& receipt@.slot is Some
                 &&& {
@@ -225,6 +229,12 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             Err(rejected) => {
                 return {
                     proof_decl! {
+                        if class < CLASSES {
+                            assert forall|ts: nat| #[trigger] self.credit_seen(before_view, ts)
+                                implies ts < admission.receipt->Some_0.element().1 by {
+                                self.project_credit_seen(before_view, ts);
+                            };
+                        }
                         self.carry_ready(max_entries, base, before_view, view@, *startup);
                         let tracked failed = PushReceipt {
                             invalid: admission.invalid,
@@ -243,6 +253,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.carry_ready(max_entries, base, before_view, mid_view, *startup);
             let tracked checkout = admission.checkout.tracked_unwrap();
             let tracked credit = admission.receipt;
+            assert forall|ts: nat| #[trigger] self.credit_seen(before_view, ts)
+                implies ts < credit->Some_0.element().1 by {
+                self.project_credit_seen(before_view, ts);
+            };
             let tracked pub_rec;
         }
         {
@@ -394,6 +408,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                         &&& ret.receipt.instance_id() == self.credit_id()
                         &&& ret.receipt.element().0 == rights.next_id()
                         &&& ret.receipt.element().2.returned_slot == Some(e.slot() as nat)
+                        &&& self.credit_seen(final(view)@, ret.receipt.element().1)
                         &&& ret.publication.instance_id() == self.credit_id()
                         &&& ret.publication.element().0 == e.slot()
                         &&& old(access).after_pop(*final(access), e.slot() as nat, e.stamp(), class as nat, v)
@@ -503,7 +518,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             old(access).capacity() == self.slots(),
             old(access).classes() == CLASSES as nat,
             rights.valid_for(self.credit_id()),
-            class < CLASSES ==> rights.next_id() + self.slots() <= rights.end_id(),
+            class < CLASSES ==> rights.next_id()
+                + (if old(access).private() { old(access).class_count(class as nat) } else { self.slots() })
+                <= rights.end_id(),
             forall|v: u64| #[trigger] call_requires(f, (v,)),
         ensures
             final(view)@.contains(old(view)@),
@@ -539,6 +556,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                     &&& receipt@.returns[(rights.next_id() + k) as nat].receipt.instance_id() == self.credit_id()
                     &&& receipt@.returns[(rights.next_id() + k) as nat].receipt.element().0 == rights.next_id() + k
                     &&& receipt@.returns[(rights.next_id() + k) as nat].receipt.element().2.returned_slot == Some(slot)
+                    &&& self.credit_seen(final(view)@, receipt@.returns[(rights.next_id() + k) as nat].receipt.element().1)
                 }
             },
     )]
@@ -642,6 +660,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 &&& returns[(rights.next_id() + k) as nat].receipt.instance_id() == self.credit_id()
                 &&& returns[(rights.next_id() + k) as nat].receipt.element().0 == rights.next_id() + k
                 &&& returns[(rights.next_id() + k) as nat].receipt.element().2.returned_slot == Some(slot)
+                &&& self.credit_seen(view@, returns[(rights.next_id() + k) as nat].receipt.element().1)
             } by {
                 assert(order.contains(order[k]));
                 assert(returns.dom().contains((rights.next_id() + k) as nat));

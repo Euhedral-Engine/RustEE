@@ -2,8 +2,8 @@
 #![cfg(verus_keep_ghost)]
 //! Checked external-style public clients for SizeClassPool starting strictly from public constructors.
 
-use crate::pool::size_class_pool::{CreditRequest, SizeClassPool};
-use euhedral_weak_memory::thread_view::ViewSeen;
+use crate::pool::size_class_pool::{CreditRequest, SizeClassPool, SizeClassPoolCapacityError};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 /// Private round-trip across two classes, invalid class refusal, full u64 domain (0 and u64::MAX),
@@ -591,4 +591,226 @@ pub(super) fn shared_concurrent_distinct_withdrawals(
         }
     }
     Some((first, second))
+}
+
+/// Public `MAX_ENTRIES` is usable in specs and exec code; zero, `usize::MAX`, and any
+/// `req > MAX_ENTRIES` are rejected with `SizeClassPoolCapacityError { requested }`.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    requires req > SizeClassPool::<2>::MAX_ENTRIES,
+    ensures
+        out == (
+            SizeClassPoolCapacityError { requested: 0 },
+            SizeClassPoolCapacityError { requested: usize::MAX },
+            SizeClassPoolCapacityError { requested: req },
+        ),
+        SizeClassPool::<2>::supported_entries() == SizeClassPool::<2>::MAX_ENTRIES as nat,
+)]
+pub(super) fn capacity_limit_rejects_zero_and_above_max_entries(
+    req: usize,
+) -> (
+    SizeClassPoolCapacityError,
+    SizeClassPoolCapacityError,
+    SizeClassPoolCapacityError,
+) {
+    proof_decl! { let tracked state0; }
+    let r0 = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(state0) }
+        SizeClassPool::<2>::with_max_entries(0)
+    };
+    proof_decl! {
+        assert(r0.is_err());
+        let tracked (view0, _, _) = state0;
+        let tracked state_max;
+    }
+    let r_max = {
+        proof_with! { Ghost(base + 100), Tracked(view0) => Tracked(state_max) }
+        SizeClassPool::<2>::with_max_entries(usize::MAX)
+    };
+    proof_decl! {
+        assert(r_max.is_err());
+        let tracked (view_max, _, _) = state_max;
+        let tracked state_req;
+    }
+    let r_req = {
+        proof_with! { Ghost(base + 200), Tracked(view_max) => Tracked(state_req) }
+        SizeClassPool::<2>::with_max_entries(req)
+    };
+    proof_decl! {
+        assert(r_req.is_err());
+    }
+    (r0.unwrap_err(), r_max.unwrap_err(), r_req.unwrap_err())
+}
+
+/// True 1-slot (`max_entries == 1`) reuse across both `pop` and `drain_class`, exercising
+/// `credit_seen`, `carry_credit_seen`, `return_recorded`, `distinct_return_timestamps`,
+/// `recycled_refusal_bound`, `unspent_recycled_refusal_bound`, and exact private `drain_class`
+/// return rights (`class_count`).
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    ensures
+        out.is_some() ==> out == Some((Ok(()), Some(v1), Ok(()), Err(v3), Ok(()), Some(v3))),
+)]
+pub(super) fn private_one_slot_reuse_after_pop_and_drain(
+    v1: u64,
+    v2: u64,
+    v3: u64,
+) -> Option<(
+    Result<(), u64>,
+    Option<u64>,
+    Result<(), u64>,
+    Result<(), u64>,
+    Result<(), u64>,
+    Option<u64>,
+)> {
+    proof_decl! { let tracked built_state; }
+    let built = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(built_state) }
+        SizeClassPool::<1>::with_max_entries(1)
+    };
+    if built.is_err() {
+        return None;
+    }
+    let pool = built.unwrap();
+    proof_decl! {
+        let tracked (mut view, startup_opt, _) = built_state;
+        let tracked mut startup = startup_opt.tracked_unwrap();
+        pool.project_started(1, base, view@, startup);
+        let ghost bt = startup;
+        let tracked mut access = startup.take_access();
+        pool.ready_after_take_access(1, base, view@, bt, startup);
+
+        let ghost b1 = startup;
+        let tracked c1 = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(1, base, view@, b1, startup);
+        let tracked p1_rec;
+    }
+    let p1 = {
+        proof_with! { Ghost(1usize), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(c1) => Tracked(p1_rec) }
+        pool.push(0, v1)
+    };
+    proof_decl! {
+        if p1.is_err() {
+            pool.refusal_bound(base, &startup, p1_rec.credit.tracked_borrow());
+            assert(false);
+        }
+        let ghost slot1 = p1_rec.slot.unwrap();
+        assert(slot1 == 0);
+        let ghost b2 = startup;
+        let tracked r1 = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(1, base, view@, b2, startup);
+        let tracked pop1_rec;
+    }
+    let pop1 = {
+        proof_with! { Ghost(1usize), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(r1) => Tracked(pop1_rec) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        assert(pop1 == Some(v1));
+        assert(access.total_live() == 0);
+        let tracked ret1 = pop1_rec.returned.tracked_unwrap();
+        let ghost ts1 = ret1.receipt.element().1;
+        let ghost view_after_pop1 = view@;
+        assert(pool.credit_seen(view_after_pop1, ts1));
+
+        // Reuse #1 after pop on the 1-slot pool.
+        let ghost b3 = startup;
+        let tracked c2 = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(1, base, view@, b3, startup);
+        let tracked p2_rec;
+    }
+    let p2 = {
+        proof_with! { Ghost(1usize), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(c2) => Tracked(p2_rec) }
+        pool.push(0, v2)
+    };
+    proof_decl! {
+        if p2.is_err() {
+            let tracked full_ev = p2_rec.credit.tracked_borrow();
+            assert(ts1 < full_ev.element().1);
+            pool.return_recorded(base, &startup, &ret1.receipt, full_ev);
+            let ghost stamps = Set::<nat>::empty().insert(ts1);
+            pool.recycled_refusal_bound(base, &startup, full_ev, stamps);
+            assert(false);
+        }
+        assert(p2 == Ok(()));
+        let ghost slot2 = p2_rec.slot.unwrap();
+        assert(slot2 == slot1);
+        access.unique_class_entry(0, 0);
+        let ghost view_after_p2 = view@;
+
+        // Drain the 1-slot pool using exact private class_count (1 return right).
+        let ghost b4 = startup;
+        let tracked dr1 = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(1, base, view@, b4, startup);
+        let tracked mut drain_rec;
+    }
+    let sink = verus_exec_expr! { |_x: u64| {} };
+    {
+        proof_with! { Ghost(1usize), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(dr1) => Tracked(drain_rec) }
+        pool.drain_class(0, sink);
+    }
+    proof_decl! {
+        assert(drain_rec.order.len() == 1);
+        let ghost d0 = drain_rec.order[0];
+        assert(d0 == 0);
+        assert(drain_rec.values =~= seq![v2]);
+        let tracked ret2 = drain_rec.returns.tracked_remove(3nat);
+        let ghost ts2 = ret2.receipt.element().1;
+        ThreadView::contains_trans(view@, view_after_p2, view_after_pop1);
+        pool.carry_credit_seen(view_after_pop1, view@, ts1);
+        assert(pool.credit_seen(view@, ts1));
+        assert(pool.credit_seen(view@, ts2));
+        pool.distinct_return_timestamps(base, &startup, &ret1.receipt, &ret2.receipt);
+        assert(ts1 != ts2);
+
+        // Invalid-class push leaves one unspent call; reuse #2 after drain_class proves Ok(())
+        // via unspent_recycled_refusal_bound.
+        let ghost b_inv = startup;
+        let tracked inv_call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(1, base, view@, b_inv, startup);
+        let tracked inv_rec;
+    }
+    let inv_push = {
+        proof_with! { Ghost(1usize), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(inv_call) => Tracked(inv_rec) }
+        pool.push(1, v3)
+    };
+    proof_decl! {
+        assert(inv_push == Err(v3));
+        let tracked unspent = inv_rec.invalid.tracked_unwrap();
+
+        let ghost b5 = startup;
+        let tracked c3 = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(1, base, view@, b5, startup);
+        let tracked p3_rec;
+    }
+    let p3 = {
+        proof_with! { Ghost(1usize), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(c3) => Tracked(p3_rec) }
+        pool.push(0, v3)
+    };
+    proof_decl! {
+        if p3.is_err() {
+            let tracked full_ev = p3_rec.credit.tracked_borrow();
+            assert(ts1 < full_ev.element().1);
+            assert(ts2 < full_ev.element().1);
+            pool.return_recorded(base, &startup, &ret1.receipt, full_ev);
+            pool.return_recorded(base, &startup, &ret2.receipt, full_ev);
+            let ghost stamps = Set::<nat>::empty().insert(ts1).insert(ts2);
+            assert(stamps.len() == 2);
+            pool.unspent_recycled_refusal_bound(base, &startup, full_ev, &unspent, stamps);
+            assert(false);
+        }
+        assert(p3 == Ok(()));
+        assert(p3_rec.slot.unwrap() == slot1);
+        let ghost b6 = startup;
+        let tracked r3 = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(1, base, view@, b6, startup);
+        let tracked pop3_rec;
+    }
+    let pop3 = {
+        proof_with! { Ghost(1usize), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(r3) => Tracked(pop3_rec) }
+        pool.pop(0)
+    };
+    Some((p1, pop1, p2, inv_push, p3, pop3))
 }

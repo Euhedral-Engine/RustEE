@@ -101,6 +101,75 @@ impl AvailableSlots {
         self.credits.unspent_refusal_bound(issuer, event, unspent);
     }
 
+    pub(super) proof fn return_recorded(
+        tracked &self,
+        tracked returned: &CreditReceipt,
+        tracked event: &CreditReceipt,
+    )
+        requires
+            returned.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            returned.element().2.returned_slot.is_some(),
+            returned.element().1 < event.element().1,
+        ensures
+            event.element().2.completed_returns.contains(returned.element().1),
+    {
+        self.credits.return_recorded(returned, event);
+    }
+
+    pub(super) proof fn distinct_return_timestamps(
+        tracked &self,
+        tracked first: &CreditReceipt,
+        tracked second: &CreditReceipt,
+    )
+        requires
+            first.instance_id() == self.identity(),
+            second.instance_id() == self.identity(),
+            first.element().0 != second.element().0,
+        ensures
+            first.element().1 != second.element().1,
+    {
+        self.credits.distinct_return_timestamps(first, second);
+    }
+
+    pub(super) proof fn recycled_refusal_bound(
+        tracked &self,
+        tracked issuer: &CreditIssuer,
+        tracked event: &CreditReceipt,
+        stamps: Set<nat>,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            event.element().2.full(),
+            stamps.subset_of(event.element().2.completed_returns),
+        ensures
+            self.slots() + 2 * event.element().2.completed_returns.len() < issuer.value(),
+            self.slots() + 2 * stamps.len() < issuer.value(),
+    {
+        self.credits.recycled_refusal_bound(issuer, event, stamps);
+    }
+
+    pub(super) proof fn unspent_recycled_refusal_bound(
+        tracked &self,
+        tracked issuer: &CreditIssuer,
+        tracked event: &CreditReceipt,
+        tracked unspent: &CreditCall,
+        stamps: Set<nat>,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            unspent.instance_id() == self.identity(),
+            event.element().2.full(),
+            stamps.subset_of(event.element().2.completed_returns),
+        ensures
+            self.slots() + 2 * event.element().2.completed_returns.len() + 1 < issuer.value(),
+            self.slots() + 2 * stamps.len() + 1 < issuer.value(),
+    {
+        self.credits.unspent_recycled_refusal_bound(issuer, event, unspent, stamps);
+    }
+
     pub(super) proof fn distinct_grants(
         tracked &self, tracked issuer: &CreditIssuer, tracked first: &CreditReceipt, tracked second: &CreditReceipt,
     )
@@ -179,6 +248,20 @@ impl AvailableSlots {
 
     pub closed spec fn slots(&self) -> nat {
         self.credits.slots()
+    }
+
+    pub closed spec fn credit_seen(&self, view: ThreadView, at: nat) -> bool {
+        self.credits.seen(view, at)
+    }
+
+    pub proof fn carry_credit_seen(&self, earlier: ThreadView, later: ThreadView, at: nat)
+        requires
+            self.credit_seen(earlier, at),
+            later.contains(earlier),
+        ensures
+            self.credit_seen(later, at),
+    {
+        self.credits.carry_seen(earlier, later, at);
     }
 
     pub(super) closed spec fn layout_fits(capacity: u32) -> bool {
@@ -263,6 +346,8 @@ impl AvailableSlots {
                 &&& witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& witness@.receipt->Some_0.element().0 == call.key()
                 &&& witness@.receipt->Some_0.element().2.full()
+                &&& forall|ts: nat| #[trigger] self.credit_seen(old(vs)@, ts)
+                    ==> ts < witness@.receipt->Some_0.element().1
             },
             class < CLASSES && result is Ok ==> {
                 &&& witness@.invalid is None
@@ -272,6 +357,8 @@ impl AvailableSlots {
                 &&& witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& witness@.receipt->Some_0.element().0 == call.key()
                 &&& witness@.receipt->Some_0.element().2.granted()
+                &&& forall|ts: nat| #[trigger] self.credit_seen(old(vs)@, ts)
+                    ==> ts < witness@.receipt->Some_0.element().1
             },
     )]
     #[inline]
@@ -464,6 +551,7 @@ impl AvailableSlots {
             returned@.publication.instance_id() == self.identity(),
             returned@.publication.element().0 == idx,
             returned@.publication.element().1.1.contains(old(vs)@),
+            self.credit_seen(final(vs)@, returned@.receipt.element().1),
         no_unwind
     )]
     #[cfg_attr(
@@ -564,6 +652,7 @@ impl AvailableSlots {
             out.1@.1.element().0 == call.key(),
             out.0 is None <==> out.1@.1.element().2.full(),
             out.0 is Some ==> out.1@.1.element().2.granted(),
+            forall|ts: nat| #[trigger] self.credit_seen(old(vs)@, ts) ==> ts < out.1@.1.element().1,
     {
         let (available, Tracked(reservation), Tracked(receipt)) =
             self.credits.reserve_with_progress(Tracked(vs), Tracked(call));

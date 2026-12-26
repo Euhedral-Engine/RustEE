@@ -426,6 +426,91 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         self.slots.unspent_refusal_bound(startup_bitmap_namespace(base), &startup.issuer, event, unspent);
     }
 
+    /// Any return completed strictly before a later credit event is recorded in that event's completed returns.
+    pub proof fn return_recorded(
+        tracked &self,
+        base: int,
+        tracked startup: &SizeClassPoolInitial,
+        tracked returned: &CreditReceipt,
+        tracked event: &CreditReceipt,
+    )
+        requires
+            self.can_issue_credit(base, *startup),
+            returned.instance_id() == self.credit_id(),
+            event.instance_id() == self.credit_id(),
+            returned.element().2.returned_slot.is_some(),
+            returned.element().1 < event.element().1,
+        ensures
+            event.element().2.completed_returns.contains(returned.element().1),
+    {
+        self.slots.return_recorded(startup_bitmap_namespace(base), returned, event);
+    }
+
+    /// Two credit events with distinct call identifiers occur at distinct timestamps.
+    pub proof fn distinct_return_timestamps(
+        tracked &self,
+        base: int,
+        tracked startup: &SizeClassPoolInitial,
+        tracked first: &CreditReceipt,
+        tracked second: &CreditReceipt,
+    )
+        requires
+            self.can_issue_credit(base, *startup),
+            first.instance_id() == self.credit_id(),
+            second.instance_id() == self.credit_id(),
+            first.element().0 != second.element().0,
+        ensures
+            first.element().1 != second.element().1,
+    {
+        self.slots.distinct_return_timestamps(startup_bitmap_namespace(base), first, second);
+    }
+
+    /// A full refusal after `stamps` completed returns requires strictly more than
+    /// `slots() + 2 * stamps.len()` issued credit calls.
+    pub proof fn recycled_refusal_bound(
+        tracked &self,
+        base: int,
+        tracked startup: &SizeClassPoolInitial,
+        tracked event: &CreditReceipt,
+        stamps: Set<nat>,
+    )
+        requires
+            self.can_issue_credit(base, *startup),
+            event.instance_id() == self.credit_id(),
+            event.element().2.full(),
+            stamps.subset_of(event.element().2.completed_returns),
+        ensures
+            self.slots() + 2 * event.element().2.completed_returns.len() < startup.credit_calls(),
+            self.slots() + 2 * stamps.len() < startup.credit_calls(),
+    {
+        self.slots.recycled_refusal_bound(startup_bitmap_namespace(base), &startup.issuer, event, stamps);
+    }
+
+    /// A full refusal after `stamps` completed returns alongside one unspent credit call requires
+    /// strictly more than `slots() + 2 * stamps.len() + 1` issued credit calls.
+    pub proof fn unspent_recycled_refusal_bound(
+        tracked &self,
+        base: int,
+        tracked startup: &SizeClassPoolInitial,
+        tracked event: &CreditReceipt,
+        tracked unspent: &CreditCall,
+        stamps: Set<nat>,
+    )
+        requires
+            self.can_issue_credit(base, *startup),
+            event.instance_id() == self.credit_id(),
+            unspent.instance_id() == self.credit_id(),
+            event.element().2.full(),
+            stamps.subset_of(event.element().2.completed_returns),
+        ensures
+            self.slots() + 2 * event.element().2.completed_returns.len() + 1 < startup.credit_calls(),
+            self.slots() + 2 * stamps.len() + 1 < startup.credit_calls(),
+    {
+        self.slots.unspent_recycled_refusal_bound(
+            startup_bitmap_namespace(base), &startup.issuer, event, unspent, stamps,
+        );
+    }
+
     /// The pool and startup receipt are ready for class operations at `view`.
     /// Preserved across `take_access`, `issue_credit`, `issue_return_rights`, and view advances.
     pub closed spec fn ready(&self, max_entries: usize, base: int, view: ThreadView,

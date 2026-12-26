@@ -42,6 +42,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             out@.0.publication.element().0 == idx,
             out@.0.publication.element().1.1.contains(old(view)@),
             final(view)@.contains(old(view)@),
+            self.credit_seen(final(view)@, out@.0.receipt.element().1),
         no_unwind
     )]
     pub(super) fn return_next_slot(&self, idx: u32) {
@@ -57,6 +58,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             Tracked(link), Tracked(actors), Tracked(call) => Tracked(returned)
         }
         self.slots.release(idx);
+        proof_decl! { self.project_credit_seen(view@, returned.receipt.element().1); }
         proof_with! { |= Tracked((returned, remaining)) }
         ()
     }

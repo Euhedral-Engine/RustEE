@@ -171,9 +171,9 @@ proof asserts that again directly before each callback call. Code placed
 between that assertion and the call is outside what the proof can see, so the
 cursor during the callback rests on those two lines being adjacent. The callback
 is called after the slot return, with the value recorded in the pair, and
-the proof gives a ghost record of the callback's state before each call,
-one entry for each pair in chain order, each with the call's postcondition
-for that pair's value. A call that is skipped leaves its entry unproven.
+the proof states that `call_ensures(f, (receipt@.values[k],), ())` holds for
+every index `k` of the detached chain in chain order. A call that is skipped
+leaves its entry unproven.
 Verus does not count calls of a mutable closure, so a second call of the
 callback for the same pair is not excluded by the proof; that rests on the
 single call in the source. The proof assumes the callback may be called
@@ -248,13 +248,27 @@ withdrawal history (`value_history`):
   shared concurrent mode, where distinct withdrawals still prove distinct
   publication stamps and exact class/value agreement.
 
+- `SizeClassPool::MAX_ENTRIES` is a dual-mode constant equal to the open
+  specification `SizeClassPool::supported_entries()`, so external callers can
+  prove `with_max_entries` rejects `0`, `usize::MAX`, and any request above
+  `MAX_ENTRIES` with `SizeClassPoolCapacityError { requested }`.
+- `Availability` tracks exact credit conservation across grants, refusals, and
+  completed return timestamps. `pop` and `drain_class` establish
+  `credit_seen` on each return timestamp, and `push` records every earlier seen
+  return before its admission timestamp, letting callers prove slot reuse past
+  initial capacity via `return_recorded`, `distinct_return_timestamps`,
+  `recycled_refusal_bound`, and `unspent_recycled_refusal_bound`. In private
+  mode, `drain_class` requires only `access.class_count(class)` return rights.
+
 [External public clients](../../tests/unit/pool/size_class_pool/public_clients.rs)
 start strictly from public constructors (`with_max_entries`, `new`, `default`)
 with only public imports from `crate::pool::size_class_pool` and prove
+capacity-limit rejection (`0`, `usize::MAX`, `req > MAX_ENTRIES`),
 private round-trip across two classes (`0u64` and `u64::MAX`), invalid-class
 refusal, full-capacity refusal (`max_entries == 1`), zero-class behavior
-(`CLASSES == 0`), slot reuse, duplicate-value draining, and shared concurrent
-distinct withdrawals across pops and drains.
+(`CLASSES == 0`), true 1-slot reuse after both `pop` and `drain_class`,
+duplicate-value draining, and shared concurrent distinct withdrawals across
+pops and drains.
 
 Remaining gaps: multi-element LIFO ordering in private mode beyond
 single-element and duplicate-value sets, system-wide lock-free progress,

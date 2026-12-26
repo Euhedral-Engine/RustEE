@@ -5,6 +5,8 @@ use core::sync::atomic::Ordering;
 
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 #[cfg(verus_keep_ghost)]
@@ -38,7 +40,7 @@ pub(super) use model::initial_words;
 #[cfg(verus_keep_ghost)]
 pub(super) use model::{
     AvailabilityState, bit_of, initial_bitmap, initial_bitmap_valid, is_free,
-    reserved_has_free_bit, word_of, word_value,
+    reserved_has_free_bit, subset_len_le, word_of, word_value,
 };
 #[cfg(verus_keep_ghost)]
 pub use model::{CreditEvent, CreditRequest};
@@ -81,7 +83,7 @@ impl InvariantPredicate<Key, Contents> for CountPred {
         &&& content.0.loc() == key.0
         &&& content.1.0.0.instance_id() == key.1
         &&& content.1.0.1.instance_id() == key.1
-        &&& content.1.0.1.value() == last_of(content.0, key.2)
+        &&& content.1.0.1.value().0 == last_of(content.0, key.2)
         &&& content.1.1.0.id() == key.3
         &&& read_log(content.0.hist(), content.1.1, |v: u32| v as u64)
         &&& contiguous(content.0.hist(), key.2, last_of(content.0, key.2))
@@ -115,6 +117,81 @@ impl Credits {
         self.instance.borrow().unspent_refusal_bound(
             event.element(), unspent.key(), unspent.value(), event, issuer, unspent,
         );
+    }
+
+    pub(super) proof fn return_recorded(
+        tracked &self,
+        tracked returned: &CreditReceipt,
+        tracked event: &CreditReceipt,
+    )
+        requires
+            returned.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            returned.element().2.returned_slot.is_some(),
+            returned.element().1 < event.element().1,
+        ensures
+            event.element().2.completed_returns.contains(returned.element().1),
+    {
+        self.instance.borrow().return_recorded(returned.element(), event.element(), returned, event);
+    }
+
+    pub(super) proof fn distinct_return_timestamps(
+        tracked &self,
+        tracked first: &CreditReceipt,
+        tracked second: &CreditReceipt,
+    )
+        requires
+            first.instance_id() == self.identity(),
+            second.instance_id() == self.identity(),
+            first.element().0 != second.element().0,
+        ensures
+            first.element().1 != second.element().1,
+    {
+        self.instance.borrow().distinct_event_timestamps(
+            first.element(), second.element(), first, second,
+        );
+    }
+
+    pub(super) proof fn recycled_refusal_bound(
+        tracked &self,
+        tracked issuer: &CreditIssuer,
+        tracked event: &CreditReceipt,
+        stamps: Set<nat>,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            event.element().2.full(),
+            stamps.subset_of(event.element().2.completed_returns),
+        ensures
+            self.slots() + 2 * event.element().2.completed_returns.len() < issuer.value(),
+            self.slots() + 2 * stamps.len() < issuer.value(),
+    {
+        self.instance.borrow().recycled_refusal_bound(event.element(), event, issuer);
+        subset_len_le(stamps, event.element().2.completed_returns);
+    }
+
+    pub(super) proof fn unspent_recycled_refusal_bound(
+        tracked &self,
+        tracked issuer: &CreditIssuer,
+        tracked event: &CreditReceipt,
+        tracked unspent: &CreditCall,
+        stamps: Set<nat>,
+    )
+        requires
+            issuer.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            unspent.instance_id() == self.identity(),
+            event.element().2.full(),
+            stamps.subset_of(event.element().2.completed_returns),
+        ensures
+            self.slots() + 2 * event.element().2.completed_returns.len() + 1 < issuer.value(),
+            self.slots() + 2 * stamps.len() + 1 < issuer.value(),
+    {
+        self.instance.borrow().unspent_recycled_refusal_bound(
+            event.element(), unspent.key(), unspent.value(), event, issuer, unspent,
+        );
+        subset_len_le(stamps, event.element().2.completed_returns);
     }
 
     pub(super) proof fn distinct_grants(
@@ -210,6 +287,28 @@ impl Credits {
     pub closed spec fn slots(&self) -> nat {
         self.instance@.capacity()
     }
+
+    pub closed spec fn seen(&self, view: ThreadView, at: nat) -> bool {
+        exists|pt: AtomicPointsTo<u32>|
+            pt.loc() == self.loc()
+                && (#[trigger] pt.get_timestamp(view)).is_some()
+                && at <= pt.get_timestamp(view).unwrap()
+    }
+
+    pub proof fn carry_seen(&self, earlier: ThreadView, later: ThreadView, at: nat)
+        requires
+            self.seen(earlier, at),
+            later.contains(earlier),
+        ensures
+            self.seen(later, at),
+    {
+        let pt = choose|pt: AtomicPointsTo<u32>|
+            pt.loc() == self.loc()
+                && (#[trigger] pt.get_timestamp(earlier)).is_some()
+                && at <= pt.get_timestamp(earlier).unwrap();
+        pt.get_timestamp_monotonic(later, earlier);
+        assert(pt.get_timestamp(later).is_some() && at <= pt.get_timestamp(later).unwrap());
+    }
 }
 
 } // verus!
@@ -232,6 +331,7 @@ impl Credits {
             receipt@.instance_id() == self.identity(),
             receipt@.element().0 == call.key(),
             receipt@.element().2.returned_slot == Some(idx),
+            self.seen(final(vs)@, receipt@.element().1),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -261,6 +361,10 @@ impl Credits {
                 last_is_unique(pt, self.invariant@.constant().2, step.load_timestamp + 1);
                 extend_read_log(prior.hist(), pt.hist(), reads, |v: u32| v as u64,
                     step.load_timestamp + 1, after, step.store_message_view);
+                assert(pt.loc() == self.loc()
+                    && pt.get_timestamp(vs@).is_some()
+                    && receipt.element().1 <= pt.get_timestamp(vs@).unwrap());
+                assert(self.seen(vs@, receipt.element().1));
                 content = (pt, ((credits, timestamp), reads));
             }
         });
@@ -331,7 +435,9 @@ impl Credits {
                 && result.1@.unwrap().instance_id() == self.identity(),
             result.2@.instance_id() == self.identity(),
             result.2@.element().0 == call.key(),
-            result.2@.element().2 == CreditEvent::admission(result.0 as nat),
+            result.2@.element().2.before == result.0 as nat,
+            result.2@.element().2.returned_slot.is_none(),
+            forall|ts: nat| #[trigger] self.seen(old(vs)@, ts) ==> ts < result.2@.element().1,
         opens_invariants [self.namespace()]
         no_unwind
     {
@@ -374,7 +480,9 @@ impl Credits {
                 receipt is Some,
                 receipt->0.instance_id() == self.identity(),
                 receipt->0.element().0 == call.key(),
-                receipt->0.element().2 == CreditEvent::admission(available as nat),
+                receipt->0.element().2.before == available as nat,
+                receipt->0.element().2.returned_slot.is_none(),
+                forall|ts: nat| #[trigger] self.seen(initial_view, ts) ==> ts < receipt->0.element().1,
         {
             let next = if available == 0 { 0 } else { available - 1 };
             let result;
@@ -396,7 +504,7 @@ impl Credits {
                         let tracked held = right.tracked_unwrap();
                         right = None;
                         assert(held == call);
-                        assert(timestamp.value() == step.load_timestamp);
+                        assert(timestamp.value().0 == step.load_timestamp);
                         if available != 0 {
                             let tracked (Tracked(reservation), Tracked(event)) = self.instance.borrow()
                                 .reserve(call.key(), step.load_timestamp + 1, &mut credits, &mut timestamp, held);
@@ -406,6 +514,17 @@ impl Credits {
                             receipt = Some(self.instance.borrow()
                                 .refuse(call.key(), step.load_timestamp + 1, &credits, &mut timestamp, held));
                         }
+                        assert forall|ts: nat| #[trigger] self.seen(initial_view, ts)
+                            implies ts < receipt->0.element().1 by {
+                            let obs = choose|p: AtomicPointsTo<u32>|
+                                p.loc() == self.loc()
+                                    && (#[trigger] p.get_timestamp(initial_view)).is_some()
+                                    && ts <= p.get_timestamp(initial_view).unwrap();
+                            obs.get_timestamp_loc(prior, initial_view);
+                            prior.get_timestamp_monotonic(before_view, initial_view);
+                            assert(prior.get_timestamp(before_view).is_some());
+                            assert(prior.get_timestamp(before_view).unwrap() <= step.load_timestamp);
+                        };
                         extend_read_log(prior.hist(), pt.hist(), reads, |v: u32| v as u64,
                             step.load_timestamp + 1, next, step.store_message_view);
                         last_is_unique(pt, key.2, step.load_timestamp + 1);

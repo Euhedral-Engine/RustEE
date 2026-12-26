@@ -24,11 +24,12 @@ pub ghost enum CreditRequest {
 pub ghost struct CreditEvent {
     pub before: nat,
     pub returned_slot: Option<nat>,
+    pub completed_returns: Set<nat>,
 }
 
 impl CreditEvent {
-    pub open spec fn admission(before: nat) -> Self {
-        Self { before, returned_slot: None }
+    pub open spec fn admission(before: nat, completed_returns: Set<nat>) -> Self {
+        Self { before, returned_slot: None, completed_returns }
     }
 
     pub open spec fn full(self) -> bool {
@@ -183,7 +184,13 @@ tokenized_state_machine! {
             pub events: Set<(nat, nat, CreditEvent)>,
 
             #[sharding(variable)]
-            pub last_credit: nat,
+            pub last_credit: (nat, Set<nat>),
+
+            #[sharding(not_tokenized)]
+            pub grant_count: nat,
+
+            #[sharding(not_tokenized)]
+            pub refusal_count: nat,
 
             #[sharding(variable)]
             pub issued: nat,
@@ -244,6 +251,51 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn return_history_valid(&self) -> bool {
+            forall|t: nat| #[trigger] self.last_credit.1.contains(t) ==> t <= self.last_credit.0
+        }
+
+        #[invariant]
+        pub fn exact_credit_conservation(&self) -> bool {
+            &&& self.calls.dom().len() + self.grant_count + self.refusal_count + self.last_credit.1.len()
+                == self.issued
+            &&& self.available + self.grant_count == self.capacity + self.last_credit.1.len()
+        }
+
+        #[invariant]
+        pub fn event_timestamps_unique(&self) -> bool {
+            &&& forall|e: Receipt| #[trigger] self.events.contains(e) ==> e.1 <= self.last_credit.0
+            &&& forall|a: Receipt, b: Receipt|
+                #[trigger] self.events.contains(a) && #[trigger] self.events.contains(b) && a.1 == b.1
+                    ==> a == b
+        }
+
+        #[invariant]
+        pub fn event_returns_recorded(&self) -> bool {
+            forall|e: Receipt| #[trigger] self.events.contains(e) ==> {
+                &&& e.2.completed_returns.subset_of(self.last_credit.1)
+                &&& (forall|t: nat| #[trigger] self.last_credit.1.contains(t) && t < e.1
+                    ==> e.2.completed_returns.contains(t))
+                &&& (e.2.returned_slot.is_some() ==> self.last_credit.1.contains(e.1))
+            }
+        }
+
+        #[invariant]
+        pub fn returns_before_later_events(&self) -> bool {
+            forall|ret: Receipt, later: Receipt|
+                #[trigger] self.events.contains(ret) && #[trigger] self.events.contains(later)
+                    && ret.2.returned_slot.is_some() && ret.1 < later.1
+                    ==> later.2.completed_returns.contains(ret.1)
+        }
+
+        #[invariant]
+        pub fn refusal_follows_recycled_capacity(&self) -> bool {
+            forall|event: Receipt| #[trigger] self.events.contains(event) && event.2.full()
+                ==> self.capacity + 2 * event.2.completed_returns.len() + self.calls.dom().len()
+                    < self.issued
+        }
+
+        #[invariant]
         pub fn issued_calls(&self) -> bool {
             forall|id: nat| #[trigger] self.calls.dom().contains(id) ==> id < self.issued
         }
@@ -270,7 +322,9 @@ tokenized_state_machine! {
                 init words = words;
                 init pending_credit = Multiset::empty();
                 init events = Set::empty();
-                init last_credit = first;
+                init last_credit = (first, Set::empty());
+                init grant_count = 0;
+                init refusal_count = 0;
                 init issued = 0;
                 init calls = Map::empty();
                 init stamps = words.map_values(|_: u64| Map::empty());
@@ -287,23 +341,25 @@ tokenized_state_machine! {
 
         transition! {
             reserve(call: nat, timestamp: nat) {
-                require timestamp == pre.last_credit + 1;
-                update last_credit = timestamp;
+                require timestamp == pre.last_credit.0 + 1;
+                update last_credit = (timestamp, pre.last_credit.1);
                 remove calls -= [call => CreditRequest::Reserve];
                 require pre.available > 0;
                 update available = (pre.available - 1) as nat;
+                update grant_count = pre.grant_count + 1;
                 add reserved += (1);
-                add events (union)= set { (call, timestamp, CreditEvent::admission(pre.available)) };
+                add events (union)= set { (call, timestamp, CreditEvent::admission(pre.available, pre.last_credit.1)) };
             }
         }
 
         transition! {
             refuse(call: nat, timestamp: nat) {
-                require timestamp == pre.last_credit + 1;
-                update last_credit = timestamp;
+                require timestamp == pre.last_credit.0 + 1;
+                update last_credit = (timestamp, pre.last_credit.1);
                 remove calls -= [call => CreditRequest::Reserve];
                 require pre.available == 0;
-                add events (union)= set { (call, timestamp, CreditEvent::admission(0)) };
+                update refusal_count = pre.refusal_count + 1;
+                add events (union)= set { (call, timestamp, CreditEvent::admission(0, pre.last_credit.1)) };
             }
         }
 
@@ -335,12 +391,16 @@ tokenized_state_machine! {
 
         transition! {
             credit_return(idx: nat, call: nat, timestamp: nat) {
-                require timestamp == pre.last_credit + 1;
-                update last_credit = timestamp;
+                require timestamp == pre.last_credit.0 + 1;
+                update last_credit = (timestamp, pre.last_credit.1.insert(timestamp));
                 remove calls -= [call => CreditRequest::Return];
                 remove pending_credit -= (Multiset::singleton(idx));
                 update available = pre.available + 1;
-                add events (union)= set { (call, timestamp, CreditEvent { before: pre.available, returned_slot: Some(idx) }) };
+                add events (union)= set { (call, timestamp, CreditEvent {
+                    before: pre.available,
+                    returned_slot: Some(idx),
+                    completed_returns: pre.last_credit.1,
+                }) };
             }
         }
 
@@ -391,6 +451,45 @@ tokenized_state_machine! {
                 have calls >= [call => request];
                 require event.2.full();
                 assert(pre.capacity + 1 < pre.issued) by {
+                    assert(pre.calls.dom().contains(call));
+                    assert(pre.calls.dom().remove(call).len() + 1 == pre.calls.dom().len());
+                };
+            }
+        }
+
+        property! {
+            return_recorded(ret: Receipt, event: Receipt) {
+                have events >= set { ret };
+                have events >= set { event };
+                require ret.2.returned_slot.is_some();
+                require ret.1 < event.1;
+                assert(event.2.completed_returns.contains(ret.1));
+            }
+        }
+
+        property! {
+            distinct_event_timestamps(first: Receipt, second: Receipt) {
+                have events >= set { first };
+                have events >= set { second };
+                require first.0 != second.0;
+                assert(first.1 != second.1);
+            }
+        }
+
+        property! {
+            recycled_refusal_bound(event: Receipt) {
+                have events >= set { event };
+                require event.2.full();
+                assert(pre.capacity + 2 * event.2.completed_returns.len() < pre.issued);
+            }
+        }
+
+        property! {
+            unspent_recycled_refusal_bound(event: Receipt, call: nat, request: CreditRequest) {
+                have events >= set { event };
+                have calls >= [call => request];
+                require event.2.full();
+                assert(pre.capacity + 2 * event.2.completed_returns.len() + 1 < pre.issued) by {
                     assert(pre.calls.dom().contains(call));
                     assert(pre.calls.dom().remove(call).len() + 1 == pre.calls.dom().len());
                 };
@@ -458,14 +557,33 @@ tokenized_state_machine! {
         #[inductive(reserve)]
         fn reserve_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {
             assert(post.calls.dom() =~= pre.calls.dom().remove(call));
-            let event = (call, timestamp, CreditEvent::admission(pre.available));
+            let event = (call, timestamp, CreditEvent::admission(pre.available, pre.last_credit.1));
             assert(grants(post.events) =~= grants(pre.events).insert(event));
+            assert forall|ret: Receipt, later: Receipt|
+                #[trigger] post.events.contains(ret) && #[trigger] post.events.contains(later)
+                    && ret.2.returned_slot.is_some() && ret.1 < later.1
+                implies later.2.completed_returns.contains(ret.1) by {
+                if later == event {
+                    assert(pre.events.contains(ret));
+                    assert(pre.last_credit.1.contains(ret.1));
+                }
+            };
         }
 
         #[inductive(refuse)]
         fn refuse_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {
             assert(post.calls.dom() =~= pre.calls.dom().remove(call));
             assert(grants(post.events) =~= grants(pre.events));
+            let event = (call, timestamp, CreditEvent::admission(0, pre.last_credit.1));
+            assert forall|ret: Receipt, later: Receipt|
+                #[trigger] post.events.contains(ret) && #[trigger] post.events.contains(later)
+                    && ret.2.returned_slot.is_some() && ret.1 < later.1
+                implies later.2.completed_returns.contains(ret.1) by {
+                if later == event {
+                    assert(pre.events.contains(ret));
+                    assert(pre.last_credit.1.contains(ret.1));
+                }
+            };
         }
 
         #[inductive(claim)]
@@ -550,6 +668,36 @@ tokenized_state_machine! {
             assert(post.pending_credit.len() + 1 == pre.pending_credit.len());
             assert(post.calls.dom() =~= pre.calls.dom().remove(call));
             assert(grants(post.events) =~= grants(pre.events));
+            assert(!pre.last_credit.1.contains(timestamp));
+            assert(post.last_credit.1.len() == pre.last_credit.1.len() + 1);
+            let event = (call, timestamp, CreditEvent {
+                before: pre.available,
+                returned_slot: Some(idx),
+                completed_returns: pre.last_credit.1,
+            });
+            assert forall|e: Receipt| #[trigger] post.events.contains(e) implies {
+                &&& e.2.completed_returns.subset_of(post.last_credit.1)
+                &&& (forall|t: nat| #[trigger] post.last_credit.1.contains(t) && t < e.1
+                    ==> e.2.completed_returns.contains(t))
+                &&& (e.2.returned_slot.is_some() ==> post.last_credit.1.contains(e.1))
+            } by {
+                if e == event {
+                    assert(e.2.completed_returns.subset_of(post.last_credit.1));
+                } else {
+                    assert(pre.events.contains(e));
+                    assert(e.1 <= pre.last_credit.0);
+                    assert(e.2.completed_returns.subset_of(post.last_credit.1));
+                }
+            };
+            assert forall|ret: Receipt, later: Receipt|
+                #[trigger] post.events.contains(ret) && #[trigger] post.events.contains(later)
+                    && ret.2.returned_slot.is_some() && ret.1 < later.1
+                implies later.2.completed_returns.contains(ret.1) by {
+                if later == event {
+                    assert(pre.events.contains(ret));
+                    assert(pre.last_credit.1.contains(ret.1));
+                }
+            };
         }
     }
 }
@@ -569,6 +717,20 @@ objective_tokens!(Availability {
 verus! {
 
 pub type AvailabilityState = Availability::State;
+
+pub proof fn subset_len_le(a: Set<nat>, b: Set<nat>)
+    requires
+        a.subset_of(b),
+    ensures
+        a.len() <= b.len(),
+    decreases b.len(),
+{
+    if !a.is_empty() {
+        let x = a.choose();
+        assert(b.contains(x));
+        subset_len_le(a.remove(x), b.remove(x));
+    }
+}
 
 pub proof fn reserved_has_free_bit(state: AvailabilityState)
     requires
