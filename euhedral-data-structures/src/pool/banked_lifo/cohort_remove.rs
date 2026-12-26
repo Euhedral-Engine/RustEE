@@ -1,7 +1,13 @@
 // verus: proven
 //! Preparing and recycling a conditional cohort removal.
 
+mod attempt;
 mod operation;
+#[cfg(verus_keep_ghost)]
+mod proof;
+mod retry;
+#[cfg(verus_keep_ghost)]
+pub(super) use proof::{CohortEmptySample, CohortPop};
 
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]

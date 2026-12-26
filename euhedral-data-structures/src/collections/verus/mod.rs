@@ -1,4 +1,5 @@
 // verus: proven
+mod atomics_clients;
 pub(super) mod index_pool;
 pub(super) mod indexed_heap;
 pub(super) mod indexed_heap_std;

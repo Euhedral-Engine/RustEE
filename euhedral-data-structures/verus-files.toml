@@ -14,11 +14,15 @@ proven = [
     "src/atomics/padded_index.rs",
     "src/atomics/padded_long_adder.rs",
     "src/atomics/padded_slots.rs",
+    "src/atomics/padding.rs",
+    "src/atomics/padding/get.rs",
     "src/atomics/thread_random.rs",
     "src/atomics/verus/closable_count.rs",
+    "src/atomics/verus/collections_clients.rs",
     "src/atomics/verus/float.rs",
     "src/atomics/verus/mod.rs",
     "src/atomics/verus/padded_index.rs",
+    "src/atomics/verus/padding.rs",
     "src/atomics/verus/word.rs",
     "src/cleanup.rs",
     "src/cleanup/receipt.rs",
@@ -36,6 +40,7 @@ proven = [
     "src/collections/slab/iter.rs",
     "src/collections/slab/iter_mut.rs",
     "src/collections/u32_slot_map.rs",
+    "src/collections/verus/atomics_clients.rs",
     "src/collections/verus/index_pool.rs",
     "src/collections/verus/indexed_heap.rs",
     "src/collections/verus/intrusive_list.rs",
@@ -48,6 +53,10 @@ proven = [
     "src/pool/banked_lifo/cohort_clear_admitted.rs",
     "src/pool/banked_lifo/cohort_clear_pinned.rs",
     "src/pool/banked_lifo/cohort_clear_pinned/proof.rs",
+    "src/pool/banked_lifo/cohort_detach.rs",
+    "src/pool/banked_lifo/cohort_detach/attempt.rs",
+    "src/pool/banked_lifo/cohort_detach/proof.rs",
+    "src/pool/banked_lifo/cohort_detach/retry.rs",
     "src/pool/banked_lifo/cohort_detached.rs",
     "src/pool/banked_lifo/cohort_detached/finish.rs",
     "src/pool/banked_lifo/cohort_detached/pop.rs",
@@ -71,7 +80,10 @@ proven = [
     "src/pool/banked_lifo/cohort_push/settlement/proof.rs",
     "src/pool/banked_lifo/cohort_push/settlement/proof/verus.rs",
     "src/pool/banked_lifo/cohort_remove.rs",
+    "src/pool/banked_lifo/cohort_remove/attempt.rs",
     "src/pool/banked_lifo/cohort_remove/operation.rs",
+    "src/pool/banked_lifo/cohort_remove/proof.rs",
+    "src/pool/banked_lifo/cohort_remove/retry.rs",
     "src/pool/banked_lifo/custody.rs",
     "src/pool/banked_lifo/custody/construction.rs",
     "src/pool/banked_lifo/custody/retirement.rs",
@@ -83,6 +95,7 @@ proven = [
     "src/pool/banked_lifo/custody/settlement/trace.rs",
     "src/pool/banked_lifo/dispatch.rs",
     "src/pool/banked_lifo/dispatch/proof.rs",
+    "src/pool/banked_lifo/dispatch/proof/verus/attachment.rs",
     "src/pool/banked_lifo/dispatch/proof/verus/mod.rs",
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/epoch.rs",
@@ -193,6 +206,7 @@ proven = [
     "src/pool/free_index_stack/verus/access.rs",
     "src/pool/free_index_stack/verus/bitmap.rs",
     "src/pool/free_index_stack/verus/construction.rs",
+    "src/pool/free_index_stack/verus/log.rs",
     "src/pool/object.rs",
     "src/pool/pooled.rs",
     "src/pool/recycler.rs",
@@ -208,9 +222,12 @@ proven = [
     "src/pool/size_class_pool/available_slots/credits/verus/reads.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/values.rs",
     "src/pool/size_class_pool/construction.rs",
+    "src/pool/size_class_pool/dispatch.rs",
     "src/pool/size_class_pool/proof.rs",
     "src/pool/size_class_pool/proof/verus/custody.rs",
     "src/pool/size_class_pool/proof/verus/mod.rs",
+    "src/pool/size_class_pool/proof/verus/vault.rs",
+    "src/pool/size_class_pool/proof/verus/vault_storage.rs",
     "src/pool/size_class_pool/return_slot.rs",
     "src/pool/size_class_pool/settle.rs",
     "src/pool/size_class_pool/value_slots.rs",
@@ -272,22 +289,22 @@ proven = [
     "tests/unit/pool/banked_lifo/custody/raw_release.rs",
     "tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs",
     "tests/unit/pool/free_index_stack/dispatch.rs",
+    "tests/unit/pool/free_index_stack/public_clients.rs",
     "tests/unit/pool/size_class_pool/admission.rs",
+    "tests/unit/pool/size_class_pool/public_clients.rs",
     "tests/unit/sync/completion_hook/publication.rs",
 ]
 
 [trusted]
 "src/atomics/closable_count/trusted.rs" = "36db73a4f47cb5b27347fe95a439849595bd5501de5c35e2410d8d0897ddc762"
-"src/atomics/mod.rs" = "bae6acd22a6de0a860916011a833a6015926ab31716224ec72b8341b776c33be"
-"src/atomics/padding/get.rs" = "57c5c3e6ce8c0127ddf955b21c145668048caa35ea08fc8e551ecca5804b701b"
+"src/atomics/mod.rs" = "201fee43b60de7b151a990ebabbb75e31846d6a1946f7e2686c4bf2d27818727"
 "src/atomics/parallelism.rs" = "f96f4e5d560a5179fd48a38c2d00d526ed04fdb59a8c2085e1f52d5462d4f340"
 "src/atomics/thread_random/state.rs" = "6269805c59d311ca1fbbc5605737e3ed03d549b3710dbd4dbfa41333243a4576"
 "src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
-"src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
 "src/cleanup/native.rs" = "7b251fe8fde84195579457b684b6940f8131c15c17d40a9d8bf3d315c2b9df84"
 "src/collections/intrusive_list/trusted.rs" = "1582ec77a45622ad12bbf9e71d96586e8ecce175003751699fc95170b794c0eb"
-"src/collections/mod.rs" = "1f30f4eb6883b5545fd88814a8ac2435ea66022e5a52515795ff116b38351b7c"
-"src/collections/u32_slot_map_support.rs" = "782cf44fff3890ac6d75e0012402182b33aa69f8c2386c43c3085230d2a01fb0"
+"src/collections/mod.rs" = "63ce2b48e89c04b48be5df1a99187c000b6a64f371c3c41fb98cfaff797416dc"
+"src/collections/u32_slot_map_support.rs" = "154015b83ecde050ca56d40fa870e517d88b4b3d6ef557cb1f76a144a9501cb1"
 "src/collections/vec_support.rs" = "d90746aeb0ea5ab7d7c0d3b0baf2e141cd6809204cdbc403f1160d446fb53437"
 "src/collections/verus/indexed_heap_std.rs" = "21142fb5fedb75bc61cb44dbb5752672a75a6bc4630c7902b66f00176393bb0c"
 "src/collections/verus/std_specs.rs" = "5c49bcb7ea9115ed7e9e74716548f2d80ff4be9971e23911a360ce82cf33e404"
@@ -300,6 +317,7 @@ proven = [
 "src/pool/return_drop/native.rs" = "4ffedb14db7a6bcace2dfa2d1ededa1b3f586249276504b1e4d093cb555564d5"
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
+"src/pool/size_class_pool/drain_guard.rs" = "31a20e86b1924cd3181bbcde406c49197ed1cc92cc7c48719a0882103b9a7fd3"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
 "src/queues/mod.rs" = "1e01157b3ac1d1daf97b9ec5fc4623d05cbbe5afb88a0a81ff3d520dcb04d301"
 "src/queues/partitioned/trusted.rs" = "5cba46228546eb5de87f1bd057b310dd44d5c8a473fabb88df52896fb1602bc1"

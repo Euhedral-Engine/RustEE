@@ -66,6 +66,32 @@ append and return. Verus checks that every failed attempt supplies the
 next attempt's slot custody and that the final attempt installs the
 reserved slot. This leaves system-wide progress as a separate obligation.
 
+The [cohort pop retry](../../euhedral-data-structures/src/pool/banked_lifo/cohort_remove/retry.rs)
+uses the decreases exception only on `BankedLifo::pop_cohort`. The source
+check requires the verified receiver, exact method signature, two loops,
+and calls to the checked admission, retry, and detached fallback helpers.
+A method pin (`POP_RETRY_SHA256`) fixes the loop control flow and return
+handling. Verus checks that an empty return carries an observed empty
+cohort sample and that a non-empty return supplies slot custody and its
+head attachment. System-wide progress remains a separate obligation.
+
+The [cohort detach retry](../../euhedral-data-structures/src/pool/banked_lifo/cohort_detach/retry.rs)
+uses the decreases exception only on `BankedLifo::detach_cohort`. The source
+check requires the verified receiver, exact method signature, one loop,
+and one call to the checked detach attempt. A method pin (`DETACH_RETRY_SHA256`)
+fixes the loop and return handling. Verus checks that an empty return carries
+an observed empty cohort sample and that a non-empty return supplies the
+owned detached chain, its per-slot head attachments, and its returning actors.
+System-wide progress remains a separate obligation.
+
+The [size-class drain guard](../../euhedral-data-structures/src/pool/size_class_pool/drain_guard.rs)
+holds the `Drop` implementation for `DrainGuard`, the cold default-capacity
+panic helper, and the erased native aliases for `ValueVault` and
+`SizeClassPoolAccess`. It is labeled `trusted` and pinned as a whole in both
+`euhedral-data-structures/verus-files.toml` and `SIZE_CLASS_DRAIN_GUARD_SHA256`
+in `euhedral-hashing/tests/verus_trust.rs`. Review changes to that file and
+its SHA-256 pin together.
+
 `NextLink::allocate` has one bounded initialization loop in
 `pool/banked_lifo/link.rs`. The source check permits the proof-only loop
 attribute there. The invariant and decreasing number of uninitialized

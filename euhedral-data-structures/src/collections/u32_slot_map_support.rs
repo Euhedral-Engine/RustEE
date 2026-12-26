@@ -17,13 +17,10 @@ pub(super) fn boxed_slots(slots: Vec<Slot>) -> (boxed: Box<[Slot]>)
     slots.into_boxed_slice()
 }
 
-pub uninterp spec fn supported_table_capacity() -> usize;
+} // verus!
 
-/// Returns the layout-dependent table limit, also exposed as the associated constant.
-#[verifier::external_body]
-pub const fn max_supported_table_capacity() -> (capacity: usize)
-    ensures capacity == supported_table_capacity(), 0 < capacity <= isize::MAX as usize,
-{
+/// Layout-dependent table limit, checked at compile time against `U32SlotMap::MAX_ENTRIES`.
+const fn max_supported_table_capacity() -> usize {
     let max_by_layout = (isize::MAX as usize) / size_of::<Slot>();
     let layout_pow2 = 1usize << (usize::BITS - 1 - max_by_layout.leading_zeros());
     let capacity = if usize::BITS > 32 {
@@ -40,7 +37,7 @@ pub const fn max_supported_table_capacity() -> (capacity: usize)
     capacity
 }
 
-} // verus!
+const _: () = assert!(U32SlotMap::MAX_ENTRIES == max_supported_table_capacity() / 2);
 
 impl fmt::Display for SlotMapCapacityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

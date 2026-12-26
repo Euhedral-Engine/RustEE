@@ -3,6 +3,12 @@ use super::{
 };
 use std::fmt;
 
+impl<T: fmt::Debug> fmt::Debug for CachePadded<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_tuple("CachePadded").field(&self.0).finish()
+    }
+}
+
 impl fmt::Debug for PaddedAtomicLong {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

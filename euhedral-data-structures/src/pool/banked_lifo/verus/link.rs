@@ -2,11 +2,12 @@
 //! Associating a current successor write with all physical reads of one link.
 
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData};
-use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::super::dispatch::SlotAttachment;
 use super::super::link::NextLink;
 use super::super::word::END;
 use super::chain::{ChainEditResult, LinkDirectory, OwnedChain, owns_write, successor, top};
@@ -96,10 +97,13 @@ tokenized_state_machine! {
 
 verus! {
 
+broadcast use group_thread_view_axioms;
+
 pub(in crate::pool) tracked struct LinkOwner {
     pub tracked write: link_log::current,
     pub tracked log: link_log::Instance,
     pub ghost point: AtomicPointsTo<u32>,
+    pub tracked payload: Option<SlotAttachment>,
 }
 
 pub ghost struct LinkPublication {
@@ -115,6 +119,46 @@ impl LinkOwner {
 
     pub(in crate::pool) open spec fn publication(self) -> LinkPublication {
         LinkPublication { id: self.write.instance_id(), write: self.write.value(), point: self.point }
+    }
+
+    pub(in crate::pool) open spec fn attached_to(
+        self, attachment: Option<InstanceId>, slot: nat, ordinal: nat, view: ThreadView,
+    ) -> bool {
+        match attachment {
+            None => self.payload.is_none(),
+            Some(id) => {
+                &&& self.payload.is_some()
+                &&& self.payload.unwrap().instance_id() == id
+                &&& self.payload.unwrap().key() == slot
+                &&& self.payload.unwrap().value().1 == ordinal
+                &&& view.contains(self.payload.unwrap().value().2)
+            }
+        }
+    }
+
+    pub(in crate::pool) proof fn preserve_attachment(
+        self, attachment: Option<InstanceId>, slot: nat, ordinal: nat,
+        before: ThreadView, after: ThreadView,
+    )
+        requires self.attached_to(attachment, slot, ordinal, before), after.contains(before),
+        ensures self.attached_to(attachment, slot, ordinal, after),
+    {
+    }
+
+    pub(in crate::pool) proof fn attach(tracked &mut self, tracked ticket: SlotAttachment)
+        requires old(self).payload.is_none(),
+        ensures *final(self) == (LinkOwner { payload: Some(ticket), ..*old(self) }),
+    {
+        self.payload = Some(ticket);
+    }
+
+    pub(in crate::pool) proof fn take_attachment(tracked &mut self) -> (tracked ticket: SlotAttachment)
+        requires old(self).payload.is_some(),
+        ensures
+            ticket == old(self).payload.unwrap(),
+            *final(self) == (LinkOwner { payload: None, ..*old(self) }),
+    {
+        self.payload.tracked_take()
     }
 }
 

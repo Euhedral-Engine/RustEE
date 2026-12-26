@@ -26,7 +26,7 @@ use super::super::trusted::slot_actors::DirectRight;
 use super::super::trusted::tagged_actors::SlotActors;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{
-    ActorPhase, BankedReady, UniqueKeyValueToken, create_open_invariant_credit,
+    ActorPhase, BankedReady, CohortRoots, UniqueKeyValueToken, create_open_invariant_credit,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::word::END;
@@ -54,10 +54,13 @@ impl BankedLifo {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(lifetime): Tracked<EpochLifetime>, Tracked(pop): Tracked<BackedPop>,
             Tracked(actors): Tracked<SlotActors>, Ghost(link_ns): Ghost<int>,
-            Tracked(direct): Tracked<Option<DirectRight>>
+            Tracked(direct): Tracked<Option<DirectRight>>, Tracked(floor): Tracked<&CohortRoots::messages>
             -> result: Tracked<DetachedCheckout>
         requires
             head.uses(self, link_ns), self.epoch_storage_started(*ready),
+            floor.instance_id() == head.fast.tagged.record_log_id(),
+            floor.value().rooted_epoch(head.fast.tagged.inline_registration()).is_some(),
+            floor.value().rooted_epoch(head.fast.tagged.inline_registration()).unwrap().pending == pop.0.instance(),
             self.slot_actor_capacity() == self.capacity(), self.backing_catalog() == self.slot_actor_id(),
             lifetime.seen(old(vs)@), self.epoch_at(id, lifetime.identity()),
             {
@@ -127,6 +130,10 @@ impl BankedLifo {
         };
         proof_decl! {
             let ghost checkout = vs@;
+            head.project_actor_ordinal();
+            head.fast.tagged.confirm_adopted_binding(
+                floor, &removed.observed.binding, create_open_invariant_credit(),
+            );
             retained.forward(entered, checkout);
             let ghost cursor = removed.compare;
             let ghost before_word = removed.observed.word;
@@ -158,6 +165,7 @@ impl BankedLifo {
             };
             let tracked returning = catalog.checkout(actor.key(), pop.1.key(), slot, actor, right);
             owner.point.get_timestamp_monotonic(vs@, checkout);
+            owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), checkout, vs@);
             let tracked result = DetachedCheckout {
                 owner, actors: (returning, idle), retired,
                 cursor, before_word, after_word,
@@ -178,6 +186,7 @@ impl BankedLifo {
         requires
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
             epoch.wf(), epoch.can_access(*access, old(vs)@), epoch.cursor_published(*access, old(vs)@),
+            matches!(*access, EpochAccess::DrainRecord { .. }) ==> access.drain_handle() == Some(drain.1),
             epoch.ref_count().owns_backing(self.backing@), self.backing_namespace() != epoch.namespace(),
             observed.ready(epoch, *access, old(vs)@), observed.word == sealed, (sealed >> 32) as u32 > 0,
             observed.binding.value().directory == self.link_directory(),

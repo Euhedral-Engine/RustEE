@@ -143,7 +143,10 @@ impl<T: Clone> Clone for Slab<T> {
 impl<T> Default for Slab<T> {
     fn default() -> (slab: Self)
         ensures
-            slab.well_formed(), slab.slots_model().len() == 0, slab.size() == 0, slab.vacancy_order().len() == 0,
+            slab.well_formed(),
+            slab.slots_model().len() == 0,
+            slab.size() == 0,
+            slab.vacancy_order().len() == 0,
             slab.reserved_slots() == 0,
     {
         Self::new()

@@ -4,10 +4,12 @@
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-use super::slot_actor_roster::{HeadActorState, RosterInvariant, RosterPred, registered_roster};
+use super::slot_actor_roster::{
+    HeadActorState, RosterAccess, RosterInvariant, RosterPred, registered_roster,
+};
 use super::slot_actors::{
     ActorPhase, HeadActors, HeadRoster, HeadRosterValue, ParkedActors, RawActorRight, SlotActor,
-    SlotActorCatalog,
+    SlotActorCatalog, slot_actors,
 };
 use super::{HeadPermitMap, SlotActorPermits};
 
@@ -76,6 +78,7 @@ impl InitialHeadActors {
 pub(in crate::pool) tracked struct RosterStartup {
     tracked heads: HeadPermitMap,
     tracked census: ParkedActors,
+    tracked access: RosterAccess,
 }
 
 impl RosterStartup {
@@ -85,25 +88,40 @@ impl RosterStartup {
 
     pub(in crate::pool::banked_lifo) closed spec fn parked(self) -> Map<nat, nat> { self.census.value() }
 
+    pub(in crate::pool) closed spec fn access_state(self) -> RosterAccess { self.access }
+
     pub(in crate::pool) closed spec fn unbound(self) -> bool {
         &&& self.census.instance_id() == self.catalog()
-        &&& forall|ordinal: nat| #[trigger] self.pending().contains(ordinal) ==>
-            self.heads.map()[ordinal] == HeadRosterValue::unbound()
+        &&& self.access.valid() && self.access.private() && self.access.id() == self.catalog()
+        &&& forall|ordinal: nat| #[trigger] self.pending().contains(ordinal) ==> {
+            &&& self.heads.map()[ordinal] == HeadRosterValue::unbound()
+            &&& self.access.counts().dom().contains(ordinal)
+            &&& self.access.count(ordinal) == 0
+        }
     }
 
     pub(in crate::pool::banked_lifo) proof fn new(
-        tracked heads: HeadPermitMap, tracked census: ParkedActors, catalog: SlotActorCatalog,
+        tracked heads: HeadPermitMap, tracked census: ParkedActors,
+        tracked private_count: Option<slot_actors::private_count>, tracked catalog: SlotActorCatalog,
     ) -> (tracked startup: Self)
         requires
             heads.instance_id() == catalog.id(), census.instance_id() == catalog.id(),
             heads.map() == Map::new(Set::<nat>::range(0, catalog.head_count()), |_ordinal: nat| HeadRosterValue::unbound()),
             census.value() == Map::<nat, nat>::empty(),
+            private_count.is_some(),
+            private_count.unwrap().instance_id() == catalog.id(),
+            private_count.unwrap().value() == Map::new(Set::<nat>::range(0, catalog.head_count()), |_ordinal: nat| 0nat),
         ensures
             startup.unbound(), startup.catalog() == catalog.id(),
             startup.pending() == Set::<nat>::range(0, catalog.head_count()),
             startup.parked().is_empty(),
+            startup.access_state().valid(), startup.access_state().private(),
+            startup.access_state().id() == catalog.id(),
+            startup.access_state().head_count() == catalog.head_count(),
+            forall|ordinal: nat| ordinal < catalog.head_count() ==> #[trigger] startup.access_state().count(ordinal) == 0,
     {
-        Self { heads, census }
+        let tracked access = RosterAccess::start(catalog, private_count);
+        Self { heads, census, access }
     }
 
     pub(in crate::pool::banked_lifo) proof fn bind(
@@ -113,6 +131,7 @@ impl RosterStartup {
         ensures
             final(self).unbound(), final(self).catalog() == old(self).catalog(),
             final(self).pending() == old(self).pending().remove(ordinal), final(self).parked() == old(self).parked(),
+            final(self).access_state() == old(self).access_state(),
             right.instance_id() == catalog.id() && right.key() == ordinal,
             right.value() == HeadRosterValue::bound(selector, Set::empty()),
     {
@@ -128,8 +147,10 @@ impl RosterStartup {
             old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
             permits.is_some() ==> fresh_permits(*catalog, permits.unwrap()),
         ensures
-            final(self).unbound(), final(self).catalog() == catalog.id(),
+            final(self).unbound(), final(self).catalog() == old(self).catalog(),
             final(self).pending() == old(self).pending().remove(ordinal),
+            old(self).access_state().advanced(final(self).access_state(), ordinal,
+                if permits.is_some() { catalog.capacity() as nat } else { 0nat }),
             registered_roster(*catalog, ordinal, selector, parked.0, parked.1),
             parked.0.dom() == if permits.is_some() { Set::<nat>::range(0, catalog.capacity() as nat) }
                 else { Set::<nat>::empty() },
@@ -137,19 +158,24 @@ impl RosterStartup {
         let tracked ticket = self.bind(catalog, ordinal, selector);
         if permits.is_some() {
             let tracked (actors, rights) = permits.tracked_unwrap();
-            catalog.park_initial_actors(ordinal, selector, actors.into_map(), rights.into_map(), ticket, &mut self.census)
+            let tracked res = catalog.park_initial_actors(ordinal, selector, actors.into_map(), rights.into_map(), ticket, &mut self.census, &mut self.access);
+            vstd::set_lib::range_set_properties(0nat, catalog.capacity() as nat);
+            res
         } else {
+            assert(self.access.counts().insert(ordinal, 0nat) =~= self.access.counts());
             (Map::tracked_empty(), ticket)
         }
     }
 
     pub(in crate::pool::banked_lifo) proof fn finalize(
         tracked self, tracked catalog: SlotActorCatalog, namespace: int,
-    ) -> (tracked roster: RosterInvariant)
+    ) -> (tracked roster: (RosterInvariant, RosterAccess))
         requires self.unbound(), self.catalog() == catalog.id(), self.pending().is_empty(),
-        ensures roster.constant() == (catalog.id(), catalog.capacity()), roster.namespace() == namespace,
+        ensures
+            roster.0.constant() == (catalog.id(), catalog.capacity()), roster.0.namespace() == namespace,
+            roster.1 == self.access_state(),
     {
-        RosterPred::initialize(catalog, self.census, namespace)
+        (RosterPred::initialize(catalog, self.census, namespace), self.access)
     }
 }
 

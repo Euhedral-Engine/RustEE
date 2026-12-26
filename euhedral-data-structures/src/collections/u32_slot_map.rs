@@ -9,9 +9,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
 
-#[cfg(verus_keep_ghost)]
-use super::u32_slot_map_support::supported_table_capacity;
-use super::u32_slot_map_support::{boxed_slots, max_supported_table_capacity};
+use super::u32_slot_map_support::boxed_slots;
 #[cfg(verus_keep_ghost)]
 use super::verus::u32_slot_map::*;
 
@@ -88,17 +86,14 @@ pub struct U32SlotMap {
 impl U32SlotMap {
     /// Maximum `max_entries` supported by [`with_max_entries`](Self::with_max_entries) on this
     /// target.
-    pub exec const MAX_ENTRIES: usize
-        ensures
-            Self::MAX_ENTRIES == Self::maximum_entry_limit(),
-            2 * Self::maximum_entry_limit() <= isize::MAX as usize,
+    pub const MAX_ENTRIES: usize = if usize::MAX > u32::MAX as usize {
+        0x8000_0000usize
+    } else {
+        0x0400_0000usize
+    };
 
-    {
-        max_supported_table_capacity() / 2
-    }
-
-    pub closed spec fn maximum_entry_limit() -> usize {
-        (supported_table_capacity() / 2) as usize
+    pub open spec fn maximum_entry_limit() -> usize {
+        Self::MAX_ENTRIES
     }
 
     pub closed spec fn entries(&self) -> ISet<(u32, usize)> {
@@ -376,7 +371,9 @@ impl U32SlotMap {
     pub fn iter(&self) -> (iter: U32SlotMapIter<'_>)
         ensures
             iter.slot_entries() == self.entries_in_slot_order(),
+            iter.reported_len() == self.entry_count(),
             iter.verified_source() == self.well_formed(),
+            self.well_formed() ==> iter.slot_entries().len() == self.entry_count(),
             self.well_formed() ==> iter.slot_entries().no_duplicates(),
             forall|pair: (u32, usize)| #[trigger] iter.slot_entries().contains(pair)
                 == self.entries().contains(pair),
@@ -605,7 +602,9 @@ impl<'a> IntoIterator for &'a U32SlotMap {
     fn into_iter(self) -> (iter: Self::IntoIter)
         ensures
             iter.slot_entries() == self.entries_in_slot_order(),
+            iter.reported_len() == self.entry_count(),
             iter.verified_source() == self.well_formed(),
+            self.well_formed() ==> iter.slot_entries().len() == self.entry_count(),
             self.well_formed() ==> iter.slot_entries().no_duplicates(),
             forall|pair: (u32, usize)| #[trigger] iter.slot_entries().contains(pair)
                 == self.entries().contains(pair),
@@ -644,7 +643,10 @@ impl<'a> U32SlotMapIter<'a> {
 
 impl Clone for U32SlotMapIter<'_> {
     fn clone(&self) -> (cloned: Self)
-        ensures cloned.slot_entries() == self.slot_entries(), cloned.verified_source() == self.verified_source(),
+        ensures
+            cloned.slot_entries() == self.slot_entries(),
+            cloned.reported_len() == self.reported_len(),
+            cloned.verified_source() == self.verified_source(),
     {
         proof { use_type_invariant(self); }
         Self {

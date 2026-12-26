@@ -52,9 +52,11 @@ impl TaggedHead {
             point.loc() == self.loc(),
             tags::valid(ledger.value(), point.hist(), last_of(point, self.invariant@.constant().1), known),
             self.observes(frozen, *stamp, before), tag(frozen) == COHORT,
-            ledger.value().marks[last_of(point, self.invariant@.constant().1)].cohort_view.is_some() ==>
-                old(stored).value().unwrap().valid(self.directory(),
-                    ledger.value().marks[last_of(point, self.invariant@.constant().1)].cohort_view.unwrap()),
+            ledger.value().marks[last_of(point, self.invariant@.constant().1)].cohort_view.is_some() ==> {
+                let frozen_view = ledger.value().marks[last_of(point, self.invariant@.constant().1)].cohort_view.unwrap();
+                &&& old(stored).value().unwrap().valid(self.directory(), frozen_view)
+                &&& old(stored).value().unwrap().attached(self.attachment(), self.actor_registration().1, frozen_view)
+            },
             top(old(stored).value().unwrap().order) == point.hist().value(last_of(point, self.invariant@.constant().1)) as u32,
             trace.from_links(links, frozen as u32, before), trace.length_result(links.len(), result),
             describes_links(self.directory(), links),
@@ -64,6 +66,7 @@ impl TaggedHead {
             final(stored).instance_id() == old(stored).instance_id(),
             final(stored).value().is_none(),
             chain.valid(self.directory(), before),
+            chain.attached(self.attachment(), self.actor_registration().1, before),
             chain.order == old(stored).value().unwrap().order,
             chain.top_publication() == old(stored).value().unwrap().top_publication(),
             top(chain.order) == frozen as u32,
@@ -84,6 +87,7 @@ impl TaggedHead {
         assert(before.contains(published));
         let shape = stored.value().unwrap();
         shape.preserve_view(self.directory(), published, before);
+        shape.preserve_attached(self.attachment(), self.actor_registration().1, published, before);
         let tracked owners = self.chain_storage.borrow().take(shape, stored);
         let tracked chain = OwnedChain { owners, order: shape.order };
         chain.bound_to_directory(self.directory(), before, self.capacity());
@@ -160,6 +164,7 @@ impl TaggedHead {
                         assert(cohort_encoding(self.capacity()).valid_word(word));
                         assert(step.store_message_view.contains(walk_view));
                         chain.preserve_view(self.directory(), walk_view, step.store_message_view);
+                        chain.preserve_attached(self.attachment(), self.actor_registration().1, walk_view, step.store_message_view);
                         let origin = CohortOrigin { at: last + 1, word, count: length, order: chain.order };
                         let preceding = records.value();
                         assert(preceding.matches_word(encoding, self.record_registry(), UNINITIALIZED));

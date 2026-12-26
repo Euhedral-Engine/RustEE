@@ -179,6 +179,7 @@ impl Epoch {
             EpochAccess::Permanent => self.permanent@.unwrap()@,
             EpochAccess::Counted(lease) => lease.origin.value().reset,
             EpochAccess::Record(_, support, _, _) => support.snapshot().unwrap().publication.value().epoch_reset,
+            EpochAccess::DrainRecord { handle, .. } => handle.value().record().unwrap().publication.value().epoch_reset,
         }
     }
 
@@ -192,6 +193,11 @@ impl Epoch {
             match access {
                 EpochAccess::Record(_, support, _, _) => {
                     let publication = support.snapshot().unwrap().publication.value();
+                    &&& self.access_identity(access) == publication.epoch
+                    &&& self.access_reset(access) == publication.epoch_reset
+                },
+                EpochAccess::DrainRecord { handle, .. } => {
+                    let publication = handle.value().record().unwrap().publication.value();
                     &&& self.access_identity(access) == publication.epoch
                     &&& self.access_reset(access) == publication.epoch_reset
                 },

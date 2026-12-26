@@ -23,6 +23,8 @@ mod verus;
 
 pub use index_pool::IndexPool;
 pub use indexed_heap::{IndexedHeap, IndexedHeapIter};
+#[cfg(verus_keep_ghost)]
+pub use intrusive_list::LinkProjection;
 pub use intrusive_list::{ListHead, ListIter, ListLink, SlotStore};
 pub use slab::{Slab, SlabDrain, SlabIter, SlabIterMut};
 pub use u32_slot_map::{SlotMapCapacityError, SlotMapFull, U32SlotMap, U32SlotMapIter};

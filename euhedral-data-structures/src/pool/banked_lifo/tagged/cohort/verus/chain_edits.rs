@@ -58,6 +58,10 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn apply_comparison_chain
         old(ledger).value().matches(cohort_encoding(key.2), key.10.0, previous.1),
         after.contains(before), after.contains(caller),
         edit.offered(action, key.9, previous, cohort_encoding(key.2), key.11, key.10.0, proposal, caller),
+        action == CohortAction::Push ==> {
+            let slot = proposal.unwrap().0.value().fields.slot;
+            edit.owner.unwrap().attached_to(key.16.3, slot.point.hist().value(slot.last) as nat, key.16.1, caller)
+        },
         edit.observed.is_some() ==> {
             &&& edit.observed.unwrap().value().identity == old(ledger).value().root
             &&& edit.observed.unwrap().value().publication == old(ledger).value().publication()
@@ -73,6 +77,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn apply_comparison_chain
         action == CohortAction::Drain ==> final(backing).1.0.value().entering == Some(updated.1.drain.unwrap().1.key()),
         action != CohortAction::Admit && action != CohortAction::Drain ==> final(backing).1.0.value().entering.is_none(),
         updated.0.active.is_some() ==> updated.0.active.unwrap().pending.covered(key.13),
+        updated.0.active.is_some() ==> updated.0.active.unwrap().chain.attached(key.16.3, key.16.1, after),
         edit.observed.is_some() ==> edit.observed.unwrap().value().tip == chain.tip(),
         action == CohortAction::Push ==> updated.0.tip().1 == Some(edit.owner.unwrap().publication()),
         updated.1.pop.is_some() == (action == CohortAction::Admit),
@@ -105,6 +110,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn apply_comparison_chain
         },
         updated.1.owner.is_some() ==> {
             &&& owns_write(key.5, chain.tip().0 as nat, updated.1.owner.unwrap(), after)
+            &&& updated.1.owner.unwrap().attached_to(key.16.3, chain.tip().0 as nat, key.16.1, after)
             &&& chain.tip().1 == Some(updated.1.owner.unwrap().publication())
             &&& updated.1.owner.unwrap().write.value().at == edit.link.unwrap().load.timestamp
             &&& updated.1.owner.unwrap().write.value().successor == updated.0.tip().0
@@ -174,6 +180,10 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn apply_root_chain(
         ledger.value().matches(cohort_encoding(key.2), key.10.0, previous.1),
         after.contains(before), after.contains(caller),
         edit.offered(action, key.9, previous, cohort_encoding(key.2), key.11, key.10.0, proposal, caller),
+        action == CohortAction::Push ==> {
+            let slot = proposal.unwrap().0.value().fields.slot;
+            edit.owner.unwrap().attached_to(key.16.3, slot.point.hist().value(slot.last) as nat, key.16.1, caller)
+        },
         edit.observed.is_some() ==> {
             &&& edit.observed.unwrap().value().identity == ledger.value().root
             &&& edit.observed.unwrap().value().publication == ledger.value().publication()
@@ -184,6 +194,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn apply_root_chain(
         action == CohortAction::Drain ==> final(backing).1.0.value().entering == Some(updated.1.drain.unwrap().1.key()),
         action != CohortAction::Admit && action != CohortAction::Drain ==> final(backing).1.0.value().entering.is_none(),
         updated.0.active.is_some() ==> updated.0.active.unwrap().pending.covered(key.13),
+        updated.0.active.is_some() ==> updated.0.active.unwrap().chain.attached(key.16.3, key.16.1, after),
         edit.observed.is_some() ==> edit.observed.unwrap().value().tip == chain.tip(),
         action == CohortAction::Push ==> updated.0.tip().1 == Some(edit.owner.unwrap().publication()),
         updated.1.pop.is_some() == (action == CohortAction::Admit),
@@ -214,6 +225,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn apply_root_chain(
         },
         updated.1.owner.is_some() ==> {
             &&& owns_write(key.5, chain.tip().0 as nat, updated.1.owner.unwrap(), after)
+            &&& updated.1.owner.unwrap().attached_to(key.16.3, chain.tip().0 as nat, key.16.1, after)
             &&& chain.tip().1 == Some(updated.1.owner.unwrap().publication())
             &&& updated.1.owner.unwrap().write.value().at == edit.link.unwrap().load.timestamp
             &&& updated.1.owner.unwrap().write.value().successor == updated.0.tip().0
@@ -296,7 +308,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn apply_root_chain(
         assert(proposal.is_none());
         assert(!empty && previous.0 > 0 && new_epoch == prior_epoch);
     }
-    let tracked (updated, effect) = chain.edit(edit, action, prior_epoch, new_epoch, slot, previous.0, empty, before, caller, after, backing, key.13, member_unit, root_hold);
+    let tracked (updated, effect) = chain.edit(edit, action, prior_epoch, new_epoch, slot, previous.0, empty, before, caller, after, backing, key.13, member_unit, root_hold, key.16.3, key.16.1);
     if action == CohortAction::Admit {
         assert(updated.ready(prior_epoch, (previous.0 - 1) as u32, after));
         let active = updated.active.unwrap();

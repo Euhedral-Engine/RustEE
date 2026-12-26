@@ -1,0 +1,744 @@
+// verus: proven
+//! One admission attempt and one retry step for cohort removal.
+
+#[cfg(verus_keep_ghost)]
+use super::super::dispatch::SlotCustody;
+#[cfg(verus_keep_ghost)]
+use super::super::encoding::FIRST_EPOCH;
+#[cfg(verus_keep_ghost)]
+use super::super::tagged::{cohort_encoding, tag};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::active_chain::root_epoch;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::backings::{BackingPred, RecordSupport, UnitRow};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::epoch_refs::EpochLifetime;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::epoch_word::EpochAccess;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::refs_model::{carries_raw, carries_raw_single};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::root_records::CohortPin;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::slot_actors::RosterAccess;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::tags::{CohortReady, MarkObservation};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::{ActorPhase, BankedReady, RosterInvariant};
+#[cfg(verus_keep_ghost)]
+use super::super::word::COHORT;
+use super::super::{BankedLifo, LifoHead};
+#[cfg(verus_keep_ghost)]
+use super::proof::{AdmitOutcome, CohortEmptySample, RetainedPop, RetryOutcome};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::group_view_history;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms};
+
+pub(super) enum AdmitStep {
+    Empty,
+    Retry,
+    Removed(u32),
+    Retained(usize),
+}
+
+pub(super) enum RetryStep {
+    Retry,
+    Detached,
+    Removed(u32),
+}
+
+impl BankedLifo {
+    pub(in crate::pool::banked_lifo) open spec fn cohort_pop_ready(
+        &self, head: &LifoHead, ready: BankedReady, cohort: CohortReady,
+        mark: MarkObservation, roster: RosterInvariant, link_ns: int, view: ThreadView,
+    ) -> bool {
+        &&& head.uses(self, link_ns)
+        &&& head.record_operations_ready(self, ready)
+        &&& head.census_ready(self, roster)
+        &&& self.storage_ready(ready)
+        &&& cohort.instance_id() == head.fast.tagged.history_id()
+        &&& tag(mark.element().1.word) == COHORT
+        &&& head.fast.tagged.observes(mark.element().1.word, mark, view)
+        &&& head.initial_epoch.initial_seen(view)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn carry_cohort_pop_ready(
+        &self, head: &LifoHead, ready: BankedReady, cohort: CohortReady,
+        mark: MarkObservation, roster: RosterInvariant, link_ns: int,
+        earlier: ThreadView, later: ThreadView,
+    )
+        requires
+            self.cohort_pop_ready(head, ready, cohort, mark, roster, link_ns, earlier),
+            later.contains(earlier),
+        ensures
+            self.cohort_pop_ready(head, ready, cohort, mark, roster, link_ns, later),
+    {
+        mark.element().1.preserve_links(earlier, later);
+        head.initial_epoch.forward_initial(earlier, later);
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl BankedLifo {
+    #[inline(always)]
+    #[verus_verify(rlimit(25))]
+    #[verus_verify(spinoff_prover)]
+    #[verus_spec(step =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+            Tracked(cohort): Tracked<&CohortReady>, Tracked(mark): Tracked<&MarkObservation>,
+            Tracked(roster): Tracked<&RosterInvariant>, Ghost(link_ns): Ghost<int>,
+            Tracked(access): Tracked<&mut RosterAccess>
+            -> outcome: Tracked<AdmitOutcome<'a>>
+        requires
+            self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
+            old(access).valid(), old(access).id() == self.slot_actor_id(),
+        ensures
+            final(view)@.contains(old(view)@),
+            match step {
+                AdmitStep::Empty => {
+                    &&& *final(access) == *old(access)
+                    &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == 0
+                    &&& outcome@.empty.is_some()
+                    &&& outcome@.removed.is_none()
+                    &&& outcome@.retained.is_none()
+                    &&& outcome@.empty.unwrap().witnessed(self, head, old(view)@, final(view)@)
+                },
+                AdmitStep::Retry => {
+                    &&& *final(access) == *old(access)
+                    &&& outcome@.empty.is_none() && outcome@.removed.is_none() && outcome@.retained.is_none()
+                },
+                AdmitStep::Removed(slot) => {
+                    &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
+                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
+                        (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
+                    &&& outcome@.empty.is_none()
+                    &&& outcome@.removed.is_some()
+                    &&& outcome@.retained.is_none()
+                    &&& self.holds_slot(slot, outcome@.removed.unwrap(), ActorPhase::Returning(slot), final(view)@)
+                    &&& outcome@.removed.unwrap().0.attached_to(
+                        self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
+                },
+                AdmitStep::Retained(epoch_id) => {
+                    &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
+                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
+                        (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
+                    &&& outcome@.empty.is_none()
+                    &&& outcome@.removed.is_none()
+                    &&& outcome@.retained.is_some()
+                    &&& outcome@.retained.unwrap().valid(self, head, epoch_id, final(view)@)
+                },
+            },
+    )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof returns a borrowed counted epoch in the retained state"
+    )]
+    pub(super) fn try_admit_pop<'a>(&'a self, head: &LifoHead) -> AdmitStep {
+        proof_decl! {
+            head.project_cohort(self, link_ns);
+            head.project_cohort_namespace();
+            head.project_record_operations(self, *ready);
+            head.project_inline_backing(self, link_ns);
+            head.project_inline_namespaces();
+            self.record_allocation_range(*ready);
+            self.epoch_allocation_range(*ready);
+            let ghost entered = view@;
+            let tracked initial;
+        }
+        let expected = {
+            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(Some(&*access)) => Tracked(initial) }
+            head.fast.tagged.current()
+        };
+        let (available, id) = self.encoding.unpack(expected);
+        if available == 0 {
+            return {
+                proof_decl! {
+                    assert(cohort_encoding(head.fast.tagged.capacity()).word(0, id) == expected);
+                    let tracked empty = CohortEmptySample { sample: initial, id, entered, exited: view@ };
+                    let tracked outcome = AdmitOutcome { empty: Some(empty), removed: None, retained: None };
+                }
+                proof_with! { |= Tracked(outcome) }
+                AdmitStep::Empty
+            };
+        }
+        let claimed_word = self.encoding.pack(available - 1, id);
+        proof_decl! { let tracked admission; }
+        let claimed = {
+            proof_with! { Tracked(&mut *view), Ghost(link_ns), Ghost((available, id)), Tracked(roster), Tracked(access) => Tracked(admission) }
+            self.claim_pop(head, expected, claimed_word)
+        };
+        if !claimed {
+            return {
+                proof_decl! { let tracked outcome = AdmitOutcome { empty: None, removed: None, retained: None }; }
+                proof_with! { |= Tracked(outcome) }
+                AdmitStep::Retry
+            };
+        }
+        proof_decl! {
+            let ghost claimed_at = view@;
+            mark.element().1.preserve_links(entered, claimed_at);
+            head.initial_epoch.forward_initial(entered, claimed_at);
+            let tracked (cas, pop_opt, actors_opt, direct_opt) = admission;
+            let tracked (_observed, following) = cas.roots.tracked_unwrap();
+            let tracked prior_debt = cas.prior_debt;
+            let tracked (mut ticket, handle_in) = pop_opt.tracked_unwrap();
+            let tracked (mut actor, mut idle) = actors_opt.tracked_unwrap();
+            let tracked direct = direct_opt.tracked_unwrap();
+            let ghost selected = root_epoch(head.fast.tagged.inline_registration(), following.value().publication);
+            if id != FIRST_EPOCH {
+                self.project_record_at(id);
+                self.record_startup_namespaces(*ready, id);
+                let ghost pub_val = following.value().publication.unwrap();
+                if pub_val.epoch.birth.is_some() {
+                    self.confirm_counted_epoch_at(*ready, pub_val.epoch);
+                } else {
+                    self.permanent_epoch_at(pub_val.epoch);
+                }
+                let ghost units = handle_in.value().record().unwrap();
+                assert(units.acquired(self.records@[id as int].ref_count(), claimed_at, 1));
+            }
+            let tracked (support_opt, handle_keep) = if id != FIRST_EPOCH {
+                (Some(RecordSupport { raw: None, member: Some(handle_in) }), None)
+            } else { (None, Some(handle_in)) };
+            let tracked read_epoch;
+        }
+        let epoch_id = {
+            proof_decl! {
+                let tracked support_ref = if id != FIRST_EPOCH { Some(support_opt.tracked_borrow()) } else { None };
+            }
+            proof_with! { Tracked(&mut *view), Tracked(support_ref), Ghost(1u64) => Tracked(read_epoch) }
+            self.record_epoch(id)
+        };
+        proof_decl! {
+            let tracked mut handle = if id != FIRST_EPOCH {
+                support_opt.tracked_unwrap().member.tracked_unwrap()
+            } else {
+                handle_keep.tracked_unwrap()
+            };
+            let ghost after_epoch = view@;
+            mark.element().1.preserve_links(claimed_at, after_epoch);
+            head.initial_epoch.forward_initial(claimed_at, after_epoch);
+            let ghost key = handle.key();
+            if id != FIRST_EPOCH {
+                let ghost pub_val = following.value().publication.unwrap();
+                if epoch_id != FIRST_EPOCH {
+                    self.confirm_counted_epoch_at(*ready, pub_val.epoch);
+                    self.epoch_allocation_entry(*ready, epoch_id);
+                    self.project_counted_epoch(epoch_id, pub_val.epoch);
+                } else {
+                    self.permanent_epoch_at(pub_val.epoch);
+                    self.project_epoch_identity(epoch_id, pub_val.epoch);
+                }
+                handle.value().record().unwrap().forward(self.records@[id as int].ref_count(), claimed_at, after_epoch, 1);
+                if prior_debt.is_some() {
+                    let ghost debt = prior_debt.unwrap().value();
+                    debt.project_install();
+                    if debt.units.is_some() {
+                        let ghost prior = debt.units.unwrap().publication.value();
+                        let ghost p_idx = prior.binding.key.index;
+                        self.free_records.registered_key(p_idx);
+                        self.project_record_at(p_idx);
+                        if prior.epoch.birth.is_some() {
+                            self.confirm_counted_epoch_at(*ready, prior.epoch);
+                        } else {
+                            self.permanent_epoch_at(prior.epoch);
+                        }
+                    }
+                }
+            } else {
+                self.permanent_epoch_at(selected.identity);
+                self.project_epoch_identity(FIRST_EPOCH, selected.identity);
+            }
+            let tracked commit = if prior_debt.is_some() { Some(prior_debt.tracked_borrow()) } else { None };
+        }
+        proof! {
+            if id != FIRST_EPOCH {
+                let tracked credit = create_open_invariant_credit();
+                let tracked backing = self.allocator_backing();
+                let tracked records = ready.borrow_records();
+                open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                    BackingPred::opened(backing.constant(), &registered);
+                    let tracked units = BackingPred::member_record(&registered, &handle);
+                    units.publication.value().binding.matches_directory(&self.free_records, id, &units.registry, records);
+                });
+            }
+        }
+        if available == 1 {
+            proof_decl! { let tracked cleared; }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&following),
+            Tracked((ticket, handle)), Tracked((actor, idle)), Tracked(commit), Ghost(link_ns) => Tracked(cleared) }
+            self.clear_admitted_pop(head, claimed_word, id);
+            proof_decl! {
+                let tracked ((ret_ticket, ret_handle), (ret_actor, ret_idle), _, _, _, _) = cleared;
+                ticket = ret_ticket;
+                handle = ret_handle;
+                actor = ret_actor;
+                idle = ret_idle;
+            }
+        } else {
+            proof_decl! {
+                let tracked counter = read_epoch.1;
+                ActorPhase::holds_own_member(key);
+                let tracked removal;
+            }
+            let removed = {
+                proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&following),
+                Tracked((ticket, handle)), Tracked(None), Tracked(counter), Tracked(commit),
+                Ghost(None), Tracked(actor), Ghost(link_ns) => Tracked(removal) }
+                self.remove_pinned(head, claimed_word, available - 1, id, epoch_id)
+            };
+            if let Some(top) = removed {
+                proof_decl! {
+                    let tracked credit = create_open_invariant_credit();
+                    let tracked backing = self.allocator_backing();
+                    let tracked catalog = self.slot_actor_catalog();
+                    let tracked settled = removal.settled.tracked_unwrap();
+                    let tracked enrolled = removal.actor.tracked_unwrap();
+                    let tracked moved;
+                }
+                proof! {
+                    open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
+                        BackingPred::opened(backing.constant(), &registered);
+                        moved = BackingPred::checkout_enrolled(&mut registered, catalog, enrolled, &settled, key, top, Some(direct));
+                    });
+                }
+                proof_decl! {
+                    let tracked custody = (removal.owner.tracked_unwrap(), moved, idle);
+                    let tracked outcome = AdmitOutcome { empty: None, removed: Some(custody), retained: None };
+                }
+                return {
+                    proof_with! { |= Tracked(outcome) }
+                    AdmitStep::Removed(top)
+                };
+            }
+            proof_decl! {
+                let tracked ((ret_ticket, ret_handle), _) = removal.retry.tracked_unwrap();
+                ticket = ret_ticket;
+                handle = ret_handle;
+                actor = removal.actor.tracked_unwrap();
+            }
+        }
+        proof_decl! {
+            let ghost before_retain = view@;
+            head.initial_epoch.forward_initial(after_epoch, before_retain);
+            let tracked (retained_pop) = {
+                let tracked mut charge_opt = None;
+                let tracked mut direct_keep = None;
+                let tracked mut inline_opt = None;
+                let tracked epochs_ref = ready.borrow_epochs();
+                let tracked epochs_opt = if epoch_id != FIRST_EPOCH { Some(epochs_ref) } else { None };
+                if epoch_id != FIRST_EPOCH {
+                    let tracked charge = self.take_epoch_charge(ready, direct, create_open_invariant_credit());
+                    self.confirm_direct_pop_charge(*ready, epoch_id, handle.key().epoch, Some(charge));
+                    charge_opt = Some(charge);
+                } else {
+                    self.confirm_direct_pop_charge(*ready, FIRST_EPOCH, handle.key().epoch, None);
+                    inline_opt = Some(EpochLifetime::inline(&head.initial_epoch, before_retain));
+                    direct_keep = Some(direct);
+                    if id != FIRST_EPOCH {
+                        let ghost permanent = head.initial_epoch.inline_publication(before_retain);
+                        assert(permanent.reset == head.fast.tagged.inline_registration().inline_reset.unwrap());
+                    }
+                }
+                (charge_opt, direct_keep, inline_opt, epochs_opt)
+            };
+            let tracked (charge_opt, direct_keep, inline_opt, epochs_opt) = retained_pop;
+            let tracked inline_ref = if epoch_id == FIRST_EPOCH { Some(inline_opt.tracked_borrow()) } else { None };
+            let tracked retained;
+        }
+        proof_with! { Tracked(&mut *view), Tracked(inline_ref), Tracked(handle), Tracked(charge_opt), Tracked(epochs_opt) => Tracked(retained) }
+        self.retain_epoch_from_record(id, epoch_id);
+        proof_decl! {
+            let tracked (mut lifetime, units_opt, departing_handle, epoch_cell) = retained;
+            let ghost retained_at = view@;
+            let tracked records = ready.borrow_records();
+            let tracked epochs = ready.borrow_epochs();
+            let tracked (row_opt, direct_handle) = if id != FIRST_EPOCH {
+                (Some(UnitRow { release: None, departing: Some(departing_handle) }), None)
+            } else { (None, Some(departing_handle)) };
+            let tracked released;
+        }
+        proof_with! { Tracked(&mut *view), Tracked(units_opt), Tracked(records), Tracked(epochs),
+        Ghost(None), Tracked(None), Tracked(None), Tracked(row_opt) => Tracked(released) }
+        self.release_record(id, 1);
+        proof_decl! {
+            let tracked final_handle = if id != FIRST_EPOCH {
+                released.7.tracked_unwrap().direct.tracked_unwrap()
+            } else {
+                direct_handle.tracked_unwrap()
+            };
+            lifetime.forward(retained_at, view@);
+            head.initial_epoch.forward_initial(before_retain, view@);
+            ActorPhase::holds_own_member(final_handle.key());
+            let tracked direct_actor = self.uncount_released(actor, &final_handle, create_open_invariant_credit());
+            self.project_epoch_identity(epoch_id, lifetime.identity());
+            let tracked state = RetainedPop {
+                lifetime, pop: (ticket, final_handle), actors: (direct_actor, idle),
+                direct: direct_keep, floor: following, epoch_cell,
+            };
+        }
+        proof! {
+            if epoch_id == FIRST_EPOCH {
+                let tracked perm = EpochAccess::Permanent;
+                head.initial_epoch.reset_cursor_loc(&perm, view@,
+                    create_open_invariant_credit(), create_open_invariant_credit());
+                let ghost permanent = head.initial_epoch.inline_publication(view@);
+                assert(permanent.reset == head.fast.tagged.inline_registration().inline_reset.unwrap());
+            } else {
+                let tracked cell = *state.epoch_cell.tracked_borrow();
+                self.project_counted_epoch(epoch_id, state.lifetime.identity());
+                let tracked pin = state.lifetime.borrow_pin(view@);
+                cell.project_counted_reset(pin);
+                let tracked access = EpochAccess::Counted(pin);
+                cell.reset_cursor_loc(&access, view@,
+                    create_open_invariant_credit(), create_open_invariant_credit());
+            }
+            assert(state.valid(self, head, epoch_id, view@));
+        }
+        proof_decl! {
+            let tracked outcome = AdmitOutcome { empty: None, removed: None, retained: Some(state) };
+        }
+        proof_with! { |= Tracked(outcome) }
+        AdmitStep::Retained(epoch_id)
+    }
+
+    #[inline(always)]
+    #[verus_verify(rlimit(35))]
+    #[verus_verify(spinoff_prover)]
+    #[verus_spec(step =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+            Tracked(cohort): Tracked<&CohortReady>, Tracked(mark): Tracked<&MarkObservation>,
+            Tracked(roster): Tracked<&RosterInvariant>, Tracked(state): Tracked<RetainedPop<'a>>,
+            Ghost(link_ns): Ghost<int>
+            -> outcome: Tracked<RetryOutcome<'a>>
+        requires
+            self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
+            state.valid(self, head, epoch_id, old(view)@),
+        ensures
+            final(view)@.contains(old(view)@),
+            match step {
+                RetryStep::Retry => {
+                    &&& outcome@.removed.is_none()
+                    &&& outcome@.retained.is_some()
+                    &&& outcome@.retained.unwrap().valid(self, head, epoch_id, final(view)@)
+                },
+                RetryStep::Detached => {
+                    &&& outcome@.removed.is_none()
+                    &&& outcome@.retained.is_some()
+                    &&& outcome@.retained.unwrap().valid(self, head, epoch_id, final(view)@)
+                    &&& outcome@.retained.unwrap().cursor_visible(final(view)@)
+                },
+                RetryStep::Removed(slot) => {
+                    &&& outcome@.removed.is_some()
+                    &&& outcome@.retained.is_none()
+                    &&& self.holds_slot(slot, outcome@.removed.unwrap(), ActorPhase::Returning(slot), final(view)@)
+                    &&& outcome@.removed.unwrap().0.attached_to(
+                        self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
+                },
+            },
+    )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof threads a borrowed counted epoch across retries"
+    )]
+    pub(super) fn try_retry_pop<'a>(&'a self, head: &LifoHead, epoch_id: usize) -> RetryStep {
+        proof_decl! {
+            head.project_cohort(self, link_ns);
+            head.project_cohort_namespace();
+            head.project_record_operations(self, *ready);
+            head.project_inline_backing(self, link_ns);
+            head.project_inline_namespaces();
+            self.record_allocation_range(*ready);
+            self.epoch_allocation_range(*ready);
+            let ghost entered = view@;
+            let tracked RetainedPop { mut lifetime, pop, actors, direct, floor, epoch_cell } = state;
+            let tracked (actor, idle) = actors;
+            let tracked initial;
+        }
+        let expected = {
+            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(Some(&floor)), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(None) => Tracked(initial) }
+            head.fast.tagged.current()
+        };
+        let (available, id) = self.encoding.unpack(expected);
+        if expected == self.empty() {
+            proof_decl! {
+                self.encoding.same_word((available, id), (0u32, self.encoding.empty_id()));
+                initial.message.value().decode(self.encoding, self.free_records.start_id(), (0u32, self.encoding.empty_id()));
+                assert(initial.message.value().rooted_epoch(head.fast.tagged.inline_registration()).is_none());
+                assert(initial.departed.is_some());
+                lifetime.forward(entered, view@);
+                head.initial_epoch.forward_initial(entered, view@);
+                let tracked next = RetainedPop { lifetime, pop, actors: (actor, idle), direct, floor, epoch_cell };
+                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+            }
+            return {
+                proof_with! { |= Tracked(outcome) }
+                RetryStep::Detached
+            };
+        }
+        proof_decl! {
+            let ghost sampled_at = view@;
+            initial.message.value().decode(self.encoding, self.free_records.start_id(), (available, id));
+            if id != FIRST_EPOCH {
+                self.project_record_at(id);
+                self.record_startup_namespaces(*ready, id);
+            }
+            let tracked confirmed;
+        }
+        let pinned = {
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial),
+            Tracked(Some(&floor)), Tracked(&actor), Tracked(idle), Ghost(link_ns), Ghost(available) => Tracked(confirmed) }
+            self.pin(head, expected, id)
+        };
+        if !pinned {
+            proof_decl! {
+                lifetime.forward(entered, view@);
+                head.initial_epoch.forward_initial(entered, view@);
+                let tracked next = RetainedPop { lifetime, pop, actors: (actor, confirmed.idle.tracked_unwrap()), direct, floor, epoch_cell };
+                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+            }
+            return {
+                proof_with! { |= Tracked(outcome) }
+                RetryStep::Retry
+            };
+        }
+        proof_decl! {
+            let ghost pinned_at = view@;
+            let tracked CohortPin { mut pin, sample, sampled, idle: pin_idle, raw: pin_raw, released: pin_released, zero: pin_zero } = confirmed;
+            let tracked mut raw_support_opt = if id != FIRST_EPOCH {
+                let tracked mut raw_pin = pin.tracked_unwrap();
+                let tracked units = raw_pin.units;
+                raw_pin.units = None;
+                pin = Some(raw_pin);
+                Some(RecordSupport { raw: units, member: None })
+            } else { None };
+            let tracked read_epoch;
+        }
+        let found = {
+            proof_decl! {
+                let tracked support_ref = if id != FIRST_EPOCH { Some(raw_support_opt.tracked_borrow()) } else { None };
+            }
+            proof_with! { Tracked(&mut *view), Tracked(support_ref), Ghost(1u64) => Tracked(read_epoch) }
+            self.record_epoch(id)
+        };
+        proof_decl! {
+            let ghost after_epoch = view@;
+            let tracked mut raw_units_opt = if id != FIRST_EPOCH {
+                raw_support_opt.tracked_unwrap().raw
+            } else { None };
+            let tracked records = ready.borrow_records();
+            let tracked epochs = ready.borrow_epochs();
+        }
+        if found != epoch_id {
+            proof_decl! {
+                let tracked sample_val = sample.tracked_unwrap();
+                let ghost inline = head.fast.tagged.inline_registration();
+                let ghost floor_epoch = floor.value().rooted_epoch(inline).unwrap();
+                sample_val.message.value().decode(self.encoding, self.free_records.start_id(), (available, id));
+                self.project_epoch_identity(epoch_id, lifetime.identity());
+                if id == FIRST_EPOCH {
+                    self.permanent_epoch_at(inline.identity);
+                    self.project_epoch_identity(FIRST_EPOCH, inline.identity);
+                }
+                assert(sample_val.message.value().rooted_epoch(inline).is_some());
+                assert(sample_val.message.value().rooted_epoch(inline).unwrap().identity.index() == found);
+                assert(floor_epoch.identity.index() == epoch_id);
+                assert(sample_val.departed.is_some());
+                floor_epoch.forward_cursor(sampled.unwrap().1, after_epoch);
+                let ghost raw_actor = if id != FIRST_EPOCH { Some(actor.key()) } else { None };
+                if id != FIRST_EPOCH {
+                    let tracked units = raw_units_opt.tracked_borrow();
+                    units.forward(self.records@[id as int].ref_count(), pinned_at, after_epoch, 1);
+                    let ghost ep = units.publication.value().epoch;
+                    if ep.birth.is_some() {
+                        self.confirm_counted_epoch_at(*ready, ep);
+                    } else {
+                        self.permanent_epoch_at(ep);
+                    }
+                    carries_raw_single(units.token.multiset(), raw_actor);
+                }
+                let tracked released;
+            }
+            proof_with! { Tracked(&mut *view), Tracked(raw_units_opt), Tracked(records), Tracked(epochs),
+            Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
+            self.release_record(id, 1);
+            proof_decl! {
+                let tracked returned_idle = if id == FIRST_EPOCH { pin_idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
+                floor_epoch.forward_cursor(after_epoch, view@);
+                lifetime.forward(entered, view@);
+                head.initial_epoch.forward_initial(entered, view@);
+                let tracked next = RetainedPop { lifetime, pop, actors: (actor, returned_idle), direct, floor, epoch_cell };
+                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+            }
+            return {
+                proof_with! { |= Tracked(outcome) }
+                RetryStep::Detached
+            };
+        }
+        proof_decl! {
+            lifetime.forward(entered, after_epoch);
+            mark.element().1.preserve_links(entered, after_epoch);
+            head.initial_epoch.forward_initial(entered, after_epoch);
+            let tracked sample_val = sample.tracked_unwrap();
+            sample_val.message.value().decode(self.encoding, self.free_records.start_id(), (available, id));
+            sample_val.message.value().decode_tip(self.encoding, (self.link_directory(), self.capacity()), (available, id));
+            sample_val.message.value().decode_closure(self.encoding, head.fast.tagged.inline_registration(), (available, id));
+            if id != FIRST_EPOCH {
+                let tracked units = raw_units_opt.tracked_borrow();
+                units.forward(self.records@[id as int].ref_count(), pinned_at, after_epoch, 1);
+                carries_raw_single(units.token.multiset(), Some(actor.key()));
+                units.publication.value().binding.matches_directory(&self.free_records, id, &units.registry, records);
+                self.published_epoch_at(ready, units);
+                if epoch_id != FIRST_EPOCH {
+                    self.epoch_allocation_entry(*ready, epoch_id);
+                    self.project_counted_epoch(epoch_id, units.publication.value().epoch);
+                    let tracked cell = *epoch_cell.tracked_borrow();
+                    let tracked count = *read_epoch.1.tracked_borrow();
+                    cell.agree_retained_record_epoch(count, units, &lifetime,
+                        after_epoch, 1, create_open_invariant_credit(), create_open_invariant_credit());
+                } else {
+                    self.permanent_epoch_at(units.publication.value().epoch);
+                }
+            }
+            if sample_val.debt.is_some() {
+                let ghost debt = sample_val.debt.unwrap().value();
+                debt.project_install();
+                if debt.units.is_some() {
+                    let ghost prior = debt.units.unwrap().publication.value();
+                    let ghost p_idx = prior.binding.key.index;
+                    self.free_records.registered_key(p_idx);
+                    self.project_record_at(p_idx);
+                    if prior.epoch.birth.is_some() {
+                        self.confirm_counted_epoch_at(*ready, prior.epoch);
+                    } else {
+                        self.permanent_epoch_at(prior.epoch);
+                    }
+                }
+            }
+        }
+        if available == 0 {
+            proof_decl! {
+                if id != FIRST_EPOCH {
+                    let tracked mut raw_pin = pin.tracked_unwrap();
+                    raw_pin.units = raw_units_opt;
+                    pin = Some(raw_pin);
+                }
+                let tracked restored_pin = CohortPin {
+                    pin, sample: Some(sample_val), sampled, idle: pin_idle,
+                    raw: pin_raw, released: pin_released, zero: pin_zero,
+                };
+                let tracked cleared;
+            }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(restored_pin),
+            Tracked(actor), Tracked(Some((pop, lifetime))), Ghost(None), Ghost(link_ns) => Tracked(cleared) }
+            self.clear_pinned(head, expected, id);
+            proof_decl! {
+                let tracked (ret_pop, ret_lifetime) = cleared.retry.tracked_unwrap();
+                head.initial_epoch.forward_initial(after_epoch, view@);
+                let tracked next = RetainedPop {
+                    lifetime: ret_lifetime, pop: ret_pop, actors: cleared.actors, direct, floor, epoch_cell,
+                };
+                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+            }
+            return {
+                proof_with! { |= Tracked(outcome) }
+                RetryStep::Detached
+            };
+        }
+        proof_decl! {
+            let tracked commit = if sample_val.debt.is_some() { Some(sample_val.debt.tracked_borrow()) } else { None };
+            let tracked counter = read_epoch.1;
+            let ghost raw_actor = if id != FIRST_EPOCH { Some(actor.key()) } else { None };
+            let ghost key = pop.1.key();
+            ActorPhase::holds_own_member(key);
+            let tracked removal;
+        }
+        let removed = {
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&sample_val.message),
+            Tracked(pop), Tracked(raw_units_opt), Tracked(counter), Tracked(commit),
+            Ghost(raw_actor), Tracked(actor), Ghost(link_ns) => Tracked(removal) }
+            self.remove_pinned(head, expected, available, id, epoch_id)
+        };
+        if let Some(top) = removed {
+            proof_decl! {
+                let ghost removed_at = view@;
+                let tracked owner = removal.owner.tracked_unwrap();
+                let tracked direct_actor = removal.actor.tracked_unwrap();
+                let tracked returned_idle = if id == FIRST_EPOCH {
+                    pin_idle.tracked_unwrap()
+                } else {
+                    removal.raw_permit.tracked_unwrap()
+                };
+                lifetime.forward(after_epoch, removed_at);
+                if epoch_id != FIRST_EPOCH {
+                    let tracked prior = lifetime.replace_permit(removal.epoch_permit, removed_at);
+                    assert(prior.is_none());
+                }
+                let tracked released_epoch;
+            }
+            proof_with! { Tracked(&mut *view), Tracked(lifetime), Tracked(epochs) => Tracked(released_epoch) }
+            self.release_epoch(epoch_id);
+            proof_decl! {
+                let tracked right = if epoch_id == FIRST_EPOCH {
+                    direct.tracked_unwrap()
+                } else {
+                    let tracked charge = released_epoch.tracked_unwrap().into_charge();
+                    self.restore_epoch_charge(ready, charge, direct_actor.key(), create_open_invariant_credit())
+                };
+                let tracked catalog = self.slot_actor_catalog();
+                catalog.expose(&direct_actor);
+                assert(top < catalog.capacity());
+                let tracked returning = catalog.checkout(direct_actor.key(), key, top, direct_actor, right);
+                owner.point.get_timestamp_monotonic(view@, removed_at);
+                owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), removed_at, view@);
+                let tracked outcome = RetryOutcome { removed: Some((owner, returning, returned_idle)), retained: None };
+            }
+            return {
+                proof_with! { |= Tracked(outcome) }
+                RetryStep::Removed(top)
+            };
+        }
+        proof_decl! {
+            let ghost after_remove = view@;
+            let tracked (retry_pop, retry_units) = removal.retry.tracked_unwrap();
+            let tracked retry_actor = removal.actor.tracked_unwrap();
+            if id != FIRST_EPOCH {
+                let tracked units = retry_units.tracked_borrow();
+                let ghost ep = units.publication.value().epoch;
+                if ep.birth.is_some() {
+                    self.confirm_counted_epoch_at(*ready, ep);
+                } else {
+                    self.permanent_epoch_at(ep);
+                }
+                carries_raw(units.token.multiset(), raw_actor);
+            }
+            let tracked released;
+        }
+        proof_with! { Tracked(&mut *view), Tracked(retry_units), Tracked(records), Tracked(epochs),
+        Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
+        self.release_record(id, 1);
+        proof_decl! {
+            let tracked returned_idle = if id == FIRST_EPOCH { pin_idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
+            lifetime.forward(after_epoch, view@);
+            head.initial_epoch.forward_initial(after_epoch, view@);
+            let tracked next = RetainedPop {
+                lifetime, pop: retry_pop, actors: (retry_actor, returned_idle), direct, floor, epoch_cell,
+            };
+            let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+        }
+        proof_with! { |= Tracked(outcome) }
+        RetryStep::Retry
+    }
+}

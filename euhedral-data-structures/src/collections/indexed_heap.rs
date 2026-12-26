@@ -851,7 +851,14 @@ impl<'a, K> Iterator for IndexedHeapIter<'a, K> {
     }
 }
 
-impl<K> ExactSizeIterator for IndexedHeapIter<'_, K> {}
+impl<K> ExactSizeIterator for IndexedHeapIter<'_, K> {
+    #[inline]
+    fn len(&self) -> (len: usize)
+        ensures len == self.remaining_pairs().len(),
+    {
+        self.inner.len()
+    }
+}
 
 } // verus!
 
