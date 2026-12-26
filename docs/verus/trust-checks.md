@@ -139,6 +139,23 @@ matches the file, direct implementation, and method name. The VIR check
 still covers the entire method body, including every attempt's bounds,
 effects, and return contract.
 
+The same scoped decreases exception applies to three bounded multi-producer
+queue loops at their exact paths and declarations:
+`Core::mp_claim_bounded_loop` in `queues/core/mp_reserve.rs` (tail and epoch
+CAS retry under concurrent producers), `Consumer::clear_bounded` in
+`queues/queue/role_types/spsc_drain.rs`, and `Consumer::clear_bounded_single`
+in `queues/queue/role_types/mpmc_ops.rs` (draining batches until a pass
+observes an empty front under concurrent producers). Verus checks their
+executable bodies, invariants, and partial-correctness contracts; no
+starvation-freedom or termination bound under unbounded concurrent offers is
+claimed. The per-observation counter-cycle bounds used by
+`Core::mp_claim_bounded_loop` live in the trusted boundary
+`queues/sp_access/native/counter_limits.rs` (`load_tail_obs`, `load_epoch_obs`,
+`load_head_obs`, `tail_cas_no_wrap`, `epoch_renewal_cas_no_wrap`, and
+`bounded_refusal_head_no_wrap`), coupled to linear tracked observation tokens
+(`LiveTailObs`, `LiveEpochObs`, and `LiveHeadObs`) consumed by value at each
+dependent executable step rather than proof-callable axioms.
+
 Slot selection proves bounded queues only. Its LINK follower,
 `follow_selected_link` in `slot_selection.rs`, states `requires false`, so a
 proven caller can reach it only from code Verus shows dead, and the growing

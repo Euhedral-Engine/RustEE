@@ -244,6 +244,7 @@ impl RingLayout {
             index < self.slots(),
             index as int == (position as int / 2) % self.slots() as int,
         opens_invariants none
+        no_unwind
     {
         let bits = position as u64;
         proof { use_type_invariant(self); }
@@ -280,6 +281,7 @@ fn ring_index(position: u64, mask: u64) -> (slot: usize)
         forall|shift: nat| shift <= 30 && mask as int == 2 * (#[trigger] pow2(shift) - 1)
             ==> slot < pow2(shift) && slot as nat == (position as nat / 2) % pow2(shift),
     opens_invariants none
+    no_unwind
 {
     let wrapped = (position & mask) >> SHIFT;
     proof {

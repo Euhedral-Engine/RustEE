@@ -30,10 +30,16 @@ use verus::producer_writer::{WriterLease, WriterState};
 type WriterLease = std::marker::PhantomData<fn()>;
 #[cfg(not(verus_keep_ghost))]
 type WriterState = std::marker::PhantomData<fn()>;
+pub(crate) use self::chunk::bounded_mp_types as pool_types;
 #[cfg(verus_keep_ghost)]
 pub(crate) use verus::ownership;
 #[cfg(verus_keep_ghost)]
 pub use verus::ownership::{OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
+#[cfg(verus_keep_ghost)]
+pub(crate) type BoundedMpQueueAccess<T> =
+    vstd::shared::Shared<verus::bounded_mp::BoundedMpAccess<T, TaggedSlot<T>>>;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) type BoundedMpQueueAccess<T> = std::marker::PhantomData<fn() -> T>;
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 #[cfg(verus_keep_ghost)]
@@ -45,8 +51,6 @@ pub use partitioned::{
     PartitionedSpscQueue,
 };
 pub use plain_queue::PlainQueue;
-#[cfg(not(verus_keep_ghost))]
-pub(crate) use queue::consumer_claims::ClearReceipt;
 #[cfg(verus_keep_ghost)]
 pub use queue::consumer_claims::ClearReceipt;
 #[cfg(verus_keep_ghost)]

@@ -6,6 +6,12 @@ producer and consumer handles in configuration order and selects a queue for
 each checked size and emptiness query. A missing partition makes
 no lower-level call.
 
+The [partitioned facade](../../src/queues/partitioned.rs) proves
+thread-local seed sampling (`partition_seed` via `thread_random::next_u64`),
+configured-order partition iteration (`iter_partitions`), and `Multi` handle
+cloning (`PartitionedProducer::clone` and `PartitionedConsumer::clone`,
+preserving shared partition origins, bounded capacities, and checkout state).
+
 The [producer entry points](../../src/queues/partitioned/producers.rs) select the
 named partition or map the supplied seed to the partition range. A named
 offer to an invalid partition returns the original item with no dispatch.

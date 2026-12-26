@@ -772,47 +772,86 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
     let methods: &[(&str, &str)] = match file {
         "queue_boundary.rs" => &[
             (
-                "bounded_native",
-                "let (_, producer, consumer) = Queue::<T, Multi, C>::bounded_with_handles(capacity); (consumer, producer)",
+                "bounded_pair",
+                "proof {
+                    assert(MAX_CAPACITY < MAX_SIZE) by (compute);
+                }
+                let (consumer, producer, shared, fresh) =
+                    Queue::<T, Multi, C>::bounded_mp_pair(capacity, Ghost(namespace));
+                (consumer, producer, QueueAccess { shared }, fresh)",
             ),
             (
-                "bounded_pair",
-                "let (consumer, producer) = bounded_native::<T, C>(capacity);
-                let tracked (authority, fresh) = QueueAuthority::new(producer_id(producer), capacity, namespace);
-                let tracked shared = Shared::new(authority);
-                (consumer, producer, QueueAccess { #[cfg(verus_keep_ghost)] shared: Tracked(shared), _item: PhantomData, }, Tracked(fresh))",
+                "offer",
+                "let (result, Ghost(transfer), Ghost(refused), remaining) = producer.offer_bounded_tagged(
+                    item, Tracked(_access.shared.borrow().borrow()), Tracked(shared), Tracked(owned),
+                );
+                let ghost observed = OfferObservation {
+                    producer: *producer,
+                    ledger: _access.ledger_id(),
+                    original: owned.occurrence(),
+                    result,
+                    transfer,
+                    refused,
+                };
+                (result, Ghost(observed), remaining)",
             ),
             (
                 "refill",
-                "consumer.drain(|item| vec_push_reserved(buffer, item), limit as u64); (Ghost::assume_new(), Tracked::assume_new())",
+                "let (removed, owned, Ghost(empty_read)) = consumer.drain_bounded_into(
+                    buffer, limit, Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                proof {
+                    if let Some(witness) = empty_read {
+                        assert(_access.witnesses_empty_front(witness, removed@.stopped));
+                    }
+                }
+                (removed, owned)",
             ),
             (
                 "poll",
-                "let item = consumer.poll(); (item, Ghost::assume_new(), Tracked::assume_new())",
+                "let (item, observed, owned, Ghost(empty_read)) = consumer.poll_bounded_tagged(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                proof {
+                    if let Some(witness) = empty_read {
+                        assert(_access.witnesses_empty_front(witness, observed@.unwrap().stopped));
+                    }
+                }
+                (item, observed, owned)",
             ),
             (
                 "clear_single",
-                "consumer.clear(); Ghost::assume_new()",
+                "let (observed, Ghost(empty_read)) = consumer.clear_bounded(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                proof {
+                    assert(_access.witnesses_empty_front(empty_read, observed@.stopped));
+                }
+                observed",
             ),
             (
                 "clear_shared_batch",
-                "let (cleared, observed, _receipt) = clear_shared(consumer); (cleared, observed, Ghost::assume_new())",
-            ),
-            (
-                "clear_shared",
-                "let (cleared, Ghost(claims), receipt) = consumer.clear_single_evidence();
-                (cleared, Ghost(SharedClear { queue: consumer_id(*consumer), attempts: claims.0,
-                    discarded: claims.1, released: claims.2, }), receipt)",
+                "let (cleared, batch, Ghost(empty_read)) = consumer.clear_bounded_single(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                let ghost observed = SharedClear {
+                    queue: consumer_id(*consumer),
+                    attempts: seq![(*consumer, cleared)],
+                    discarded: if cleared { seq![*consumer] } else { Seq::empty() },
+                    released: if cleared { seq![*consumer] } else { Seq::empty() },
+                };
+                proof {
+                    if let Some(witness) = empty_read {
+                        assert(_access.witnesses_empty_front(witness, batch@.unwrap().stopped));
+                    }
+                }
+                (cleared, Ghost(observed), batch)",
             ),
         ],
         "recycler/native.rs" => &[
             ("downgrade", "WeakReturn(Arc::downgrade(strong))"),
             ("clone_weak", "WeakReturn(Weak::clone(&weak.0))"),
             ("upgrade", "weak.0.upgrade()"),
-            (
-                "offer",
-                "let result = producer.offer(item); (result, Ghost::assume_new(), Tracked::assume_new())",
-            ),
         ],
         "return_drop/native.rs" => &[
             (
@@ -1210,7 +1249,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         .count();
     let expected_chunk_drop_sites = usize::from(matches!(
         file,
-        "queues/chunk.rs" | "queues/chunk/assembly/retirement.rs"
+        "queues/chunk/trusted_drop.rs" | "queues/chunk/assembly/retirement.rs"
     ));
     if chunk_drop_sites != expected_chunk_drop_sites {
         problems.push((1, "chunk slot scan belongs to Chunk::drop".to_owned()));
@@ -1219,7 +1258,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         .windows(2)
         .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
         .count();
-    if (file == "queues/chunk.rs" && unsafe_impl_count != 2)
+    if (file == "queues/chunk.rs" && unsafe_impl_count != 0)
+        || (file == "queues/chunk/trusted_drop.rs" && unsafe_impl_count != 2)
         || (file == "queues/chunk/tagged_payload.rs" && unsafe_impl_count != 1)
         || (file == "queues/chunk/tagged_payload/drop.rs" && unsafe_impl_count != 0)
     {
@@ -1572,7 +1612,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     let implementations: &[(&str, &str)] = match file {
-        "queues/chunk.rs" => &[
+        "queues/chunk/trusted_drop.rs" => &[
             (
                 "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
                 "fn drop(&mut self) { self.drop_slots(); } }",
@@ -1618,17 +1658,30 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 )
             }),
     );
+    if file == "queues/chunk/trusted_drop.rs" {
+        let dispatch = super::tokens::tokens(concat!(
+            "#[cfg(not(loom))] ",
+            "#[path = \"access.rs\"] pub(super) mod access; ",
+            "#[cfg(loom)] ",
+            "#[path = \"loom_access.rs\"] pub(super) mod loom_access; ",
+            "#[cfg(not(loom))] pub(super) use access::{Cell, Cursor}; ",
+            "#[cfg(loom)] pub(super) use loom_access::{Cell, Cursor};",
+        ));
+        if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
+            prefix
+                .iter()
+                .map(|token| &token.text)
+                .eq(dispatch.iter().map(|token| &token.text))
+        }) {
+            problems.push((
+                1,
+                "chunk reuse must use checked native access and Loom instrumentation".to_owned(),
+            ));
+        }
+    }
     if file == "queues/chunk.rs" {
         let dispatch = super::tokens::tokens(
-            "#[cfg(not(loom))]
-             mod access;
-             #[cfg(loom)]
-             mod loom_access;
-             #[cfg(not(loom))]
-             use access::{Cell, Cursor};
-             #[cfg(loom)]
-             use loom_access::{Cell, Cursor};
-             mod assembly;
+            "mod assembly;
              mod boxed_storage;
              pub(super) mod compact_allocation;
              pub(super) mod compact_payload;
@@ -1642,7 +1695,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
              mod slot_link;
              pub(super) mod successor;
              pub(super) mod tagged_allocation;
-             pub(super) mod tagged_payload;",
+             pub(super) mod tagged_payload;
+             mod trusted_drop;",
         );
         if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
             prefix
@@ -1660,91 +1714,166 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             unique_item_body(tokens, "impl<T, S: SlotStorage<T>> ChunkPool<T, S> {").unwrap_or(&[]);
         problems.extend(required_effects(
             pool,
-            &[("len", "self.ring.len(self.max)")],
+            &[("len", "let count = { self.ring.len(self.max) }; count")],
             "chunk reuse dispatch",
         ));
 
+        let slot_storage = unique_item_body(
+            tokens,
+            "pub trait SlotStorage<T>: sealed::Sealed + returned::Publisher<T> + SlotOps<T> + Sized {",
+        )
+        .unwrap_or(&[]);
+        let expected_state = super::tokens::tokens(
+            "proof_decl! { let tracked observed; }
+             let state = {
+                 proof_with! { Tracked(shared), Tracked(reader), Tracked(view), Tracked(retained), Ghost(previous) => Tracked(observed) }
+                 front_selection::observe(self)
+             };
+             proof_with! { |= Tracked(observed) }
+             state",
+        );
+        if !method_body(slot_storage, "state").is_some_and(|body| {
+            body.iter()
+                .map(|token| token.text.as_str())
+                .eq(expected_state.iter().map(|token| token.text.as_str()))
+        }) {
+            problems.push((
+                1,
+                "chunk LINK handoff: state must use the original slot observer".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            slot_storage,
+            &[
+                (
+                    "new_empty",
+                    "let (slot, _cell, _tag, _view, _stamp) = Self::initialize_slot(); slot",
+                ),
+                (
+                    "publish",
+                    "let _published = verus_exec_expr! { unsafe { self.publish_slot(value, Tracked(cell), Tracked(tag), Tracked(view), Ghost(empty_stamp)) } }; ()",
+                ),
+                (
+                    "link",
+                    "let _published = verus_exec_expr! { unsafe { self.link_slot::<Chunk<T, Self>>(Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant)) } }; ()",
+                ),
+                (
+                    "peek",
+                    "verus_exec_expr! { unsafe { self.peek_slot(Tracked(readable), Tracked(tag), Tracked(view)) } }",
+                ),
+                (
+                    "take",
+                    "let (value, _cell, _store, _before, _after) = verus_exec_expr! { unsafe { self.take_slot(Tracked(readable), Tracked(tag), Tracked(view)) } }; value",
+                ),
+                (
+                    "clear_link",
+                    "let _cleared = verus_exec_expr! { unsafe { self.clear_link_slot(Tracked(tag), Tracked(view)) } }; ()",
+                ),
+                (
+                    "drop_if_full",
+                    "let _dropped = verus_exec_expr! { unsafe { self.drop_slot_if_full(Tracked(tag), Tracked(readable), Tracked(view), Ghost(tip)) } }; ()",
+                ),
+            ],
+            "slot storage dispatch",
+        ));
+
+        for head in [
+            "impl<T> SlotStorage<T> for TaggedSlot<T> {",
+            "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
+        ] {
+            if !one_pool_item(tokens, head, "}") {
+                problems.push((
+                    1,
+                    format!("{head}: must inherit the checked SlotStorage defaults"),
+                ));
+            }
+        }
+
         for (head, expected) in [
             (
-                "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "self.drop_payload_if_full();",
+                "impl<T> SlotOps<T> for TaggedSlot<T> {",
+                "{ self.drop_payload_if_full(); } verus_exec_expr! { Tracked(dropped) }",
             ),
             (
-                "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "self.drop_payload_if_full();",
+                "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {",
+                "{ self.drop_payload_if_full(); } verus_exec_expr! { Tracked(dropped) }",
             ),
         ] {
             let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
             problems.extend(required_effects(
                 implementation,
-                &[("drop_if_full", expected)],
+                &[("drop_slot_if_full", expected)],
                 head,
-            ));
-        }
-
-        let compact_link = super::tokens::tokens(
-            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);",
-        );
-        if unconditional_item_start(tokens, &compact_link).is_none() {
-            problems.push((
-                1,
-                "compact LINK must retain its original sentinel".to_owned(),
             ));
         }
 
         for (head, link, clear) in [
             (
-                "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "self.state.publish_link::<Chunk<T, Self>>();",
-                "self.state.clear_link();",
+                "impl<T> SlotOps<T> for TaggedSlot<T> {",
+                "{ self.state.publish_link::<C>(); } verus_exec_expr! { (Tracked(published), Tracked(released)) }",
+                "{ self.state.clear_link(); } verus_exec_expr! { Ghost(cleared) }",
             ),
             (
-                "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "self.ptr.publish_link::<Chunk<T, Self>>(LINK_PTR);",
-                "self.ptr.clear_link();",
+                "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {",
+                "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);
+                 { self.ptr.publish_link::<C>(marker); }
+                 verus_exec_expr! { (Tracked(published), Tracked(released)) }",
+                "{ self.ptr.clear_link(); } verus_exec_expr! { Ghost(cleared) }",
             ),
         ] {
             let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
-            if !unconditional_module_item(
-                implementation,
-                "#[inline] fn state(&self) -> u8 {",
-                "front_selection::observe(self) }",
-            ) {
-                problems.push((
-                    1,
-                    "chunk LINK handoff: state must use the original slot observer".to_owned(),
-                ));
-            }
             problems.extend(required_effects(
                 implementation,
-                &[("link", link), ("clear_link", clear)],
+                &[("link_slot", link), ("clear_link_slot", clear)],
                 "chunk LINK handoff",
             ));
         }
         let tagged_slot =
-            unique_item_body(tokens, "impl<T> SlotStorage<T> for TaggedSlot<T> {").unwrap_or(&[]);
+            unique_item_body(tokens, "impl<T> SlotOps<T> for TaggedSlot<T> {").unwrap_or(&[]);
         problems.extend(required_effects(
             tagged_slot,
             &[
-                ("new_empty", "Self::initialize_payload()"),
-                ("publish", "self.publish_payload(value);"),
-                ("peek", "self.peek_payload()"),
-                ("take", "self.take_payload()"),
+                (
+                    "initialize_slot",
+                    "let slot = { Self::initialize_payload() };
+                     verus_exec_expr! { (slot, Tracked(value), Tracked(tag), Tracked(view), Ghost(stamp)) }",
+                ),
+                (
+                    "publish_slot",
+                    "{ self.publish_payload(value); } verus_exec_expr! { Tracked(published) }",
+                ),
+                ("peek_slot", "self.peek_payload()"),
+                (
+                    "take_slot",
+                    "let value = { self.take_payload() };
+                     verus_exec_expr! { (value, Tracked(retired_cell), Ghost(store), Ghost(before_store), Ghost(after_store)) }",
+                ),
             ],
             "tagged payload dispatch",
         ));
         let pointer_slot = unique_item_body(
             tokens,
-            "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
+            "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {",
         )
         .unwrap_or(&[]);
         problems.extend(required_effects(
             pointer_slot,
             &[
-                ("new_empty", "Self::initialize_payload()"),
-                ("publish", "self.publish_payload(value);"),
-                ("peek", "self.peek_payload()"),
-                ("take", "self.take_payload()"),
+                (
+                    "initialize_slot",
+                    "let slot = { Self::initialize_payload() };
+                     verus_exec_expr! { (slot, Tracked(()), Tracked(point), Tracked(view), Ghost(stamp)) }",
+                ),
+                (
+                    "publish_slot",
+                    "{ self.publish_payload(value); } verus_exec_expr! { Tracked(published) }",
+                ),
+                ("peek_slot", "self.peek_payload()"),
+                (
+                    "take_slot",
+                    "let value = { self.take_payload() };
+                     verus_exec_expr! { (value, Tracked(retired_cell), Ghost(store), Ghost(loaded), Ghost(after_store)) }",
+                ),
             ],
             "compact pointer dispatch",
         ));
@@ -3806,6 +3935,17 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
             is_declared(&["fn"])
                 && matches!(name(1), Some("scan_after_miss" | "claim_from_word"))
                 && implementation_item(tokens, start, &["impl", "AvailableSlots", "{"])
+        }
+        "euhedral-data-structures/src/queues/core/mp_reserve.rs" => {
+            is_declared(&["pub", "(", "in", "crate", "::", "queues", ")", "fn"])
+                && name(8) == Some("mp_claim_bounded_loop")
+        }
+        "euhedral-data-structures/src/queues/queue/role_types/mpmc_ops.rs" => {
+            is_declared(&["pub", "(", "crate", ")", "fn"])
+                && name(5) == Some("clear_bounded_single")
+        }
+        "euhedral-data-structures/src/queues/queue/role_types/spsc_drain.rs" => {
+            is_declared(&["pub", "(", "crate", ")", "fn"]) && name(5) == Some("clear_bounded")
         }
         _ => false,
     }

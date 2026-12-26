@@ -32,9 +32,11 @@ macro_rules! claim_tail_word {
 }
 
 mod bounded_head;
+mod bounded_mp;
 mod bounded_refresh;
 mod bounded_tail;
 mod consumer;
+pub(in crate::queues) mod counter_limits;
 mod entry;
 mod multi_producer;
 mod resize;
@@ -143,6 +145,7 @@ impl QueueWord {
             initial.2@.origin().stamp == initial.1@.tip(),
             initial.3@@.contains(initial.2@.origin().seen),
             initial.3@@.contains(final(first).reset_seen()),
+            initial.0@.epoch_word().hist().thread_view(initial.0@.positions().epoch_stamp).contains(first_seen@),
             initial.0@.tail_word().hist().thread_view(initial.0@.positions().tail_stamp).contains(
                 initial.0@.epoch_word().hist().thread_view(initial.0@.positions().epoch_stamp)),
             initial.1@.word().hist().thread_view(initial.1@.tip()).contains(
@@ -161,7 +164,8 @@ impl QueueWord {
         // Each word is created from the view of the one before it, so a reader of a later word's
         // first write has seen the earlier words: epoch, then tail, then head.
         let window = config.window();
-        let (epoch, _epoch, _epoch_seen, _epoch_stamp) = PAtomicWeakI64::new(window);
+        let (epoch, _epoch, _epoch_seen, _epoch_stamp) =
+            verus_exec_expr! { PAtomicWeakI64::new_incl(window, Tracked(first_seen)) };
         let (tail, _tail, _tail_seen, _tail_stamp) =
             verus_exec_expr! { PAtomicWeakI64::new_incl(0, Tracked(_epoch_seen.get())) };
         proof_decl! { let tracked head; let tracked head_seen; let ghost floor; }

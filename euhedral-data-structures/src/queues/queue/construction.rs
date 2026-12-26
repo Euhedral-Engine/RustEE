@@ -1,13 +1,19 @@
 // verus: proven
 //! Public construction through the actual initialized shared Core.
 
-use super::{Consumer, Core, Producer, Queue, Role, SlotStorage};
+use super::{Consumer, Core, Multi, Producer, Queue, Role, SlotStorage, TaggedSlot};
+use crate::queues::BoundedMpQueueAccess;
+use crate::queues::chunk::bounded_mp_types::QueueFresh;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::{BoundedHandleStart, BoundedStart, GrowingStart};
 use crate::queues::core::initial_chunk::InitialChunk;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::{MAX_SIZE, rounded_slots};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_mp::BoundedMpAccess;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::shared::Shared;
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_reuse::capacity_fits;
@@ -26,6 +32,18 @@ type BornHandles<T, P, C, S> = (
     Tracked<InitialChunk<T, S>>,
     Tracked<ViewSeen>,
     Tracked<ViewSeen>,
+);
+
+#[allow(
+    dead_code,
+    clippy::type_complexity,
+    reason = "ghost receipts erase from native Rust"
+)]
+pub(crate) type BoundedMpPair<T, C> = (
+    Consumer<T, C, TaggedSlot<T>>,
+    Producer<T, Multi, TaggedSlot<T>>,
+    Tracked<BoundedMpQueueAccess<T>>,
+    Tracked<QueueFresh>,
 );
 
 verus! {
@@ -154,6 +172,21 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ) -> bool {
         &&& self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, startup)
         &&& self.arc().reader_matches_start(startup, consumer.carried_reader())
+    }
+
+    pub closed spec fn starts_bounded_mp(
+        &self, capacity: u64, startup: BoundedHandleStart<T, S>, consumer: &Consumer<T, C, S>,
+    ) -> bool {
+        &&& P::MULTI
+        &&& self.starts_bounded_with_handles(capacity, startup, consumer)
+        &&& startup.detached.is_some()
+        &&& startup.detached.unwrap().has_unpacked_slots()
+        &&& startup.detached.unwrap().reader_authority().is_some()
+        &&& if C::MULTI {
+            consumer.shared_mp_ready(startup.detached_reader_id().unwrap())
+        } else {
+            consumer.single_mp_ready(startup.detached_reader_id().unwrap())
+        }
     }
 
     pub closed spec fn writer_starts_here(
@@ -424,6 +457,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.pool_limit() == 0,
             out.0.issued_producer(&out.1),
             out.0.issued_consumer(&out.2),
+            P::MULTI ==> out.1.shared_handle(),
+            C::MULTI ==> out.2.shared_handle(),
             out.0.requested_bounded_capacity().is_none(),
             out.1.requested_bounded_capacity().is_none(),
             out.2.requested_bounded_capacity().is_none(),
@@ -462,6 +497,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.pool_limit() == max_pooled_chunks,
             out.0.issued_producer(&out.1),
             out.0.issued_consumer(&out.2),
+            P::MULTI ==> out.1.shared_handle(),
+            C::MULTI ==> out.2.shared_handle(),
             out.0.requested_bounded_capacity().is_none(),
             out.1.requested_bounded_capacity().is_none(),
             out.2.requested_bounded_capacity().is_none(),
@@ -523,12 +560,19 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<BoundedHandleStart<T, S>>)
         requires 1 <= capacity < MAX_SIZE,
         ensures
+            out.0.issued_producer(&out.1),
+            out.0.issued_consumer(&out.2),
+            P::MULTI ==> out.1.shared_handle(),
+            C::MULTI ==> out.2.shared_handle(),
+            out.1.queue_id() == out.0.queue_id(),
+            out.2.queue_id() == out.0.queue_id(),
             out.0.requested_bounded_capacity() == Some(capacity as u64),
             out.1.requested_bounded_capacity() == Some(capacity as u64),
             out.2.requested_bounded_capacity() == Some(capacity as u64),
             out.0.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             out.0.configured_ring_slots() > capacity,
             out.0.starts_bounded_with_handles(capacity as u64, seen.2@, &out.2),
+            P::MULTI ==> out.0.starts_bounded_mp(capacity as u64, seen.2@, &out.2),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
             out.0.writer_starts_here(seen.2@, &out.1),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@) && out.2.droppable(seen.1@@),
@@ -540,6 +584,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked producer;
             let tracked producer_seen;
             let ghost attach = !P::MULTI && !C::MULTI;
+            let ghost mp_single = P::MULTI && !C::MULTI;
+            let ghost mc_reader = P::MULTI && C::MULTI;
             let tracked consumer;
             let tracked consumer_seen;
             let tracked start;
@@ -547,8 +593,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked access;
         }
         let mut core = {
-            proof_with! { Ghost(attach) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
-            Core::bounded(capacity, !P::MULTI, !C::MULTI)
+            proof_with! { Ghost(attach), Ghost(mc_reader), Ghost(P::MULTI) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+            Core::bounded_for_handles(capacity, !P::MULTI, !C::MULTI)
         };
         proof_decl! {
             let ghost requested = capacity as u64;
@@ -568,22 +614,40 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             } else {
                 producer_seen
             };
-            let tracked consumer_seen = if attach {
+            let tracked consumer_seen = if attach || mp_single {
                 let tracked joined = consumer_seen.join(startup.checkout_seen);
                 ThreadView::join_contains(consumer_seen@, startup.checkout_seen@);
+                ThreadView::contains_refl(startup.checkout_seen@);
                 if let Some(right) = &consumer {
                     ThreadView::contains_trans(joined@, consumer_seen@, right.required_view());
+                }
+                if let Some(lease) = &reader {
+                    ThreadView::contains_trans(joined@, startup.checkout_seen@, lease.required_view());
                 }
                 joined
             } else {
                 consumer_seen
             };
         }
-        let out = {
+        #[allow(
+            unused_mut,
+            reason = "the proof attaches the initial single-consumer view in place"
+        )]
+        let mut out = {
             proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(reader), Tracked(writer), Tracked(access) }
             Self::from_core_with_handles(core)
         };
         proof! {
+            if mp_single {
+                out.2.attach_single_view(consumer_seen);
+            }
+            out.0.producer_binding_fact(&out.1);
+            out.0.consumer_binding_fact(&out.2);
+            out.0.producer_origin(&out.1);
+            out.0.consumer_origin(&out.2);
+            if P::MULTI {
+                out.2.expose_mp_ready(startup.detached_reader_id().unwrap());
+            }
             out.1.can_use_at(producer_seen@);
             out.1.can_release_at(producer_seen@);
             out.0.bind_writer_start(startup, &out.1);
@@ -592,5 +656,52 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         }
         proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(startup)) }
         out
+    }
+}
+
+#[verus_verify]
+impl<T, C: Role> Queue<T, Multi, C, TaggedSlot<T>> {
+    /// Creates a bounded multi-producer handle pair together with its verified shared access invariant.
+    #[inline]
+    #[verus_spec(out =>
+        requires 1 <= capacity < MAX_SIZE,
+        ensures
+            out.0.queue_id() == out.1.queue_id(),
+            out.2@@.queue_id() == out.1.queue_id(),
+            out.2@@.capacity() == capacity,
+            out.2@@.namespace() == _namespace@,
+            out.3@.id() == out.2@@.credential_id(),
+            out.2@@.matches_producer(&out.1),
+            out.2@@.matches_consumer(&out.0),
+    )]
+    pub(crate) fn bounded_mp_pair(capacity: usize, _namespace: Ghost<int>) -> BoundedMpPair<T, C> {
+        proof_decl! {
+            let tracked _producer_seen;
+            let tracked _consumer_seen;
+            let tracked startup;
+        }
+        let (_queue, producer, consumer) = {
+            proof_with! { => (Tracked(_producer_seen), Tracked(_consumer_seen), Tracked(startup)) }
+            Self::bounded_with_handles(capacity)
+        };
+        proof_decl! {
+            Multi::permits_shared_ownership();
+            _queue.bind_arc();
+            _queue.producer_origin(&producer);
+            _queue.consumer_origin(&consumer);
+            let tracked start = startup.into_detached();
+            let tracked (access, fresh) = BoundedMpAccess::from_start(
+                &_queue.arc(), capacity, producer.queue_id(), _namespace@, start,
+            );
+            access.expose_producer_match(&producer);
+            access.expose_consumer_match(&consumer);
+            let tracked shared = Shared::new(access);
+        }
+        (
+            consumer,
+            producer,
+            verus_exec_expr! { Tracked(shared) },
+            verus_exec_expr! { Tracked(fresh) },
+        )
     }
 }

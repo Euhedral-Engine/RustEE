@@ -123,7 +123,7 @@ pub(in crate::queues) use super::boxed_storage::TaggedBoundedState;
 verus! {
 
 #[allow(dead_code, reason = "the publication is erased from native Rust")]
-pub(in crate::queues) tracked struct PublishedValue<T> {
+pub tracked struct PublishedValue<T> {
     tracked value: ViewAt<PointsTo<T>>,
     ghost release: StoreData,
     ghost tag: vstd::cell::CellId,
@@ -182,7 +182,7 @@ impl<T> PublishedValue<T> {
 }
 
 #[allow(dead_code, reason = "the acquired payload right is erased from native Rust")]
-pub(super) tracked struct ReadableValue<T> {
+pub tracked struct ReadableValue<T> {
     tracked value: PointsTo<T>,
     ghost release: StoreData,
     ghost tag: vstd::cell::CellId,
@@ -247,6 +247,7 @@ impl<T> TaggedSlot<T> {
         ensures published@.matches(self, *final(tag)), published@.item() == value,
             published@.staged_view().contains(old(view)@),
             final(view)@.contains(old(view)@),
+            published@.receipt().order == Ordering::Release,
             sees_latest(*final(tag), final(view)@, published@.receipt().timestamp),
             store_release(*old(tag), *final(tag), published@.staged_view(), final(view)@,
                 FULL, published@.receipt().timestamp, published@.receipt().message_view),
@@ -313,7 +314,8 @@ impl<T> TaggedSlot<T> {
         requires readable.matches(self, *old(tag)),
             sees_latest(*old(tag), old(view)@, readable.receipt().timestamp),
             old(view)@.contains(readable.receipt().message_view),
-        ensures result == readable.item(), retired.0@.value().id() == self.value.id(),
+        ensures result == readable.item(), final(tag).loc() == self.state.loc(),
+            retired.0@.value().id() == self.value.id(),
             retired.0@.value().is_uninit(), final(view)@.contains(retired.0@.thread_view()),
             retired.1@.order == Ordering::Relaxed,
             final(view)@.contains(retired.2@), final(view)@.contains(old(view)@),

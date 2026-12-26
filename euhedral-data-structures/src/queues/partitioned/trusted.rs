@@ -1,8 +1,6 @@
 // verus: trusted
 //! Concurrent queue operations used by the verified partition wrappers.
 
-#[cfg(verus_keep_ghost)]
-use super::super::chunk::sealed::Sealed as SlotSealed;
 use super::super::partition_traversal::PartitionEvent;
 #[cfg(verus_keep_ghost)]
 use super::super::queue::consumer_claims::{ClearObservation, ClearReceipt, clear_observed};
@@ -11,7 +9,6 @@ use super::drains::callbacks_ready;
 #[cfg(verus_keep_ghost)]
 use super::layout::DispatchIssuer;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
-use crate::atomics::thread_random;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
@@ -74,6 +71,14 @@ impl<H, T> DispatchHistory<H, T> {
     {
         self._events = self._events.push(event);
     }
+
+    pub(super) proof fn append_seed(tracked &mut self, seed: u64)
+        ensures
+            final(self).matches(old(self).identity(), old(self).handles()),
+            final(self).events() == old(self).events().push(Dispatch::Seed(seed)),
+    {
+        self.append(Dispatch::Seed(seed));
+    }
 }
 
 impl<T, S: SlotStorage<T>> DispatchHistory<Consumer<T, Multi, S>, T> {
@@ -114,12 +119,6 @@ impl<T, S: SlotStorage<T>> DispatchHistory<Consumer<T, Multi, S>, T> {
         receipt.record((self.identity(), self.events().len(), true));
         self.append(Dispatch::ClearAll(observed.0, observed.1, observed.2, cleared));
     }
-}
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_trait_specification]
-pub trait ExSlotStorage<T>: SlotSealed + super::super::chunk::returned::Publisher<T> + Sized {
-    type ExternalTraitSpecificationFor: SlotStorage<T>;
 }
 
 #[verifier::reject_recursive_types(C)]
@@ -326,20 +325,6 @@ pub(super) fn poll_multi<T, S: SlotStorage<T>>(
     let result = consumer.poll();
     proof { history.append(Dispatch::Poll(*consumer, result)); }
     (result, Ghost((*consumer, result)))
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn partition_seed<H, T>(
-    Tracked(history): Tracked<&mut DispatchHistory<H, T>>,
-) -> (seed: u64)
-    ensures
-        final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Seed(seed)),
-{
-    let seed = thread_random::next_u64();
-    proof { history.append(Dispatch::Seed(seed)); }
-    seed
 }
 
 type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T, Result<(), T>)>);

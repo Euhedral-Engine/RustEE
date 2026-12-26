@@ -64,14 +64,14 @@ pub struct PointerSlot<T: CompactPointer> {
 
 #[allow(dead_code, reason = "publication custody erases from native Rust")]
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues) tracked struct CompactPublication<T> {
+pub tracked struct CompactPublication<T> {
     tracked lease: ViewAt<CompactLease<T>>,
     tracked write: PeekPublication,
 }
 
 #[allow(dead_code, reason = "the readable right erases from native Rust")]
 #[verifier::reject_recursive_types(T)]
-pub(super) tracked struct CompactRead<T> {
+pub tracked struct CompactRead<T> {
     tracked lease: CompactLease<T>,
     tracked write: PeekPublication,
 }
@@ -301,6 +301,19 @@ impl<T: CompactPointer> PointerSlot<T> {
 
     #[inline(always)]
     #[verus_spec(value =>
+        with Tracked(lease): Tracked<CompactLease<T>>, Tracked(view): Tracked<&ViewSeen>
+        requires raw == lease_pointer(lease), view@.contains(lease_initialized_at(lease)),
+        ensures value == lease.value(),
+        opens_invariants any
+        no_unwind
+    )]
+    pub(super) unsafe fn recover_payload(raw: *mut u8) -> T {
+        // SAFETY: The caller holds the exclusive compact lease matching `raw`.
+        verus_exec_expr! { unsafe { native::recover(raw, Tracked(lease), Tracked(view)) } }
+    }
+
+    #[inline(always)]
+    #[verus_spec(value =>
         with Tracked(readable): Tracked<CompactRead<T>>, Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>,
             Tracked(view): Tracked<&mut ViewSeen> -> retired: (Ghost<StoreData>, Ghost<LoadData>, Ghost<ThreadView>)
         requires readable.matches(self, *old(point)),
@@ -390,12 +403,30 @@ impl<T: CompactPointer> PointerSlot<T> {
 }
 
 verus! {
+pub(super) closed spec fn lease_pointer<T>(lease: CompactLease<T>) -> *mut u8 {
+    lease.pointer()
+}
+
+pub(super) closed spec fn lease_initialized_at<T>(lease: CompactLease<T>) -> ThreadView {
+    lease.initialized_at()
+}
+
 pub(super) closed spec fn staged_release<T: CompactPointer>(
     owner: ViewAt<CompactLease<T>>, raw: *mut u8, value: T,
 ) -> bool {
     &&& owner.value().pointer() == raw && owner.value().value() == value
     &&& owner.thread_view().contains(owner.value().initialized_at())
 }
+
+pub(super) proof fn expose_staged_release<T: CompactPointer>(
+    owner: ViewAt<CompactLease<T>>, raw: *mut u8, value: T,
+)
+    requires staged_release(owner, raw, value),
+    ensures
+        lease_pointer(owner.value()) == raw,
+        owner.value().value() == value,
+        owner.thread_view().contains(lease_initialized_at(owner.value())),
+{}
 
 pub(super) proof fn pack_release<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, i: usize, point: AtomicPointsTo<*mut u8>,

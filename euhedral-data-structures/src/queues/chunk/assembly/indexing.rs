@@ -12,11 +12,11 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
     #[verus_spec(slot =>
         requires index < self.slot_values().len(),
         ensures *slot == self.slot_values()[index as int],
-        opens_invariants any
+        opens_invariants none
+        no_unwind
     )]
     pub(in crate::queues) unsafe fn slot_by_index(&self, index: usize) -> &S {
-        debug_assert!(index < self.slots.len());
         // SAFETY: The caller proved this index is in the slot array.
-        unsafe { self.slots.get_unchecked(index) }
+        unsafe { crate::queues::chunk::trusted_drop::slice_get_unchecked(&self.slots, index) }
     }
 }

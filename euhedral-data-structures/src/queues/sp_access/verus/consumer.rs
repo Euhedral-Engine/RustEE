@@ -56,7 +56,7 @@ impl HeadRight {
         &self.point
     }
 
-    pub(in crate::queues::sp_access) proof fn record_head_release(
+    pub(in crate::queues) proof fn record_head_release(
         tracked &mut self, prior: Self, value: i64, position: int,
         before: ThreadView, after: ThreadView, write: StoreData,
     )

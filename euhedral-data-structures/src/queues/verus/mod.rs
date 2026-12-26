@@ -1,5 +1,6 @@
 // verus: proven
 pub(super) mod bounded_fifo;
+pub(in crate::queues) mod bounded_mp;
 pub(super) mod bounded_physical;
 pub(super) mod bounded_reuse_view;
 pub(super) mod bounded_spsc;

@@ -419,6 +419,36 @@ impl ReaderLease {
         requires self.stamp() != prior,
         ensures !self.matches(flag, prior),
     {}
+
+    pub(in crate::queues) proof fn into_plain_physical(tracked self, flag: Loc, stamp: nat)
+        -> (tracked reader: PhysicalReader)
+        requires
+            self.matches(flag, stamp),
+            self.parking_id().is_none(),
+            self.parking_receipt().is_none(),
+        ensures
+            reader == self.physical(),
+            !reader@.parked,
+            reader@.seen == self.required_view(),
+    {
+        self.reader
+    }
+
+    pub(super) proof fn rebind_head(tracked self, flag: Loc, stamp: nat, head: CellId) -> (tracked lease: Self)
+        requires self.matches(flag, stamp),
+        ensures
+            lease.head() == head,
+            lease.physical() == self.physical(),
+            lease.flag() == self.flag(),
+            lease.stamp() == self.stamp(),
+            lease.parking_id() == self.parking_id(),
+            lease.parking_receipt() == self.parking_receipt(),
+            lease.matches(flag, stamp),
+            lease.ready_to_return() == self.ready_to_return(),
+            lease.required_view() == self.required_view(),
+    {
+        Self { head, flag: self.flag, stamp: self.stamp, parking_id: self.parking_id, reader: self.reader, parking: self.parking }
+    }
 }
 
 } // verus!

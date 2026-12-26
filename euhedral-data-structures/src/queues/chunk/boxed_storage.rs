@@ -150,6 +150,45 @@ pub(super) mod bounded_offer_types {
     pub(in crate::queues::chunk) type TaggedVacancy<T> = PhantomData<fn() -> T>;
 }
 
+#[cfg(verus_keep_ghost)]
+pub(crate) mod bounded_mp_types {
+    pub(crate) use crate::queues::verus::bounded_mp::{BoundedMpAccess, EmptyFrontRead};
+    pub(in crate::queues) use crate::queues::verus::bounded_mp::{
+        ClaimReceipt, EpochSample, HeadObs, LoanReceipt, TailSample, WindowSnap,
+    };
+    pub(in crate::queues) use crate::queues::verus::front_history::FrontMessage;
+    pub(crate) use crate::queues::verus::ownership::{
+        Occurrence, OwnsOccurrence, QueueEvent, QueueFresh, QueueRead, QueueShared, ReadBatch,
+        Refusal, Removal, Reservation, Window,
+    };
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) mod bounded_mp_types {
+    use core::marker::PhantomData;
+
+    pub(crate) type BoundedMpAccess<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ClaimReceipt<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(crate) type EmptyFrontRead<W> = PhantomData<fn() -> W>;
+    pub(in crate::queues) type EpochSample = PhantomData<fn()>;
+    pub(in crate::queues) type HeadObs = PhantomData<fn()>;
+    pub(in crate::queues) type LoanReceipt<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type TailSample = PhantomData<fn()>;
+    pub(in crate::queues) type WindowSnap<T> = PhantomData<fn() -> T>;
+    pub(in crate::queues) type FrontMessage<W> = PhantomData<fn() -> W>;
+    pub(crate) type Occurrence<T> = PhantomData<fn() -> T>;
+    pub(crate) type OwnsOccurrence<T> = PhantomData<fn() -> T>;
+    pub(crate) type QueueEvent = PhantomData<fn()>;
+    pub(crate) type QueueFresh = PhantomData<fn()>;
+    pub(crate) type QueueRead<'a> = PhantomData<fn() -> &'a ()>;
+    pub(crate) type QueueShared = PhantomData<fn()>;
+    pub(crate) type ReadBatch<T> = PhantomData<fn() -> T>;
+    pub(crate) type Refusal<T> = PhantomData<fn() -> T>;
+    pub(crate) type Removal<T> = PhantomData<fn() -> T>;
+    pub(crate) type Reservation<T> = PhantomData<fn() -> T>;
+    pub(crate) type Window<T> = PhantomData<fn() -> T>;
+}
+
 // The successor link receipts have no native payload.
 #[cfg(verus_keep_ghost)]
 pub(super) mod link_types {

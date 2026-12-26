@@ -25,7 +25,7 @@ pub(in crate::queues) tracked struct MpTailHistory {
 
 impl MpTailHistory {
     /// Unpack the logical positions recorded beside the unique tail word.
-    pub(in crate::queues::sp_access) proof fn with_tail(
+    pub(in crate::queues) proof fn with_tail(
         tracked record: Ghost<Self>, tracked tail: &AtomicPointsTo<i64>,
     ) -> (tracked out: Self)
         requires record@.valid(*tail),
@@ -106,7 +106,7 @@ impl MpTailHistory {
         history
     }
 
-    pub(in crate::queues::sp_access) proof fn observed_before_recurrence(
+    pub(in crate::queues) proof fn observed_before_recurrence(
         tracked &self, point: AtomicPointsTo<i64>, receipt: TicketEvidence, seen: ThreadView,
     )
         requires self.valid(point), receipt.recorded(point, seen), self.before_recurrence(receipt.observation().stamp),
@@ -129,7 +129,7 @@ impl MpTailHistory {
         same_ticket_before_recurrence(receipt, point, seen, positions);
     }
 
-    pub(in crate::queues::sp_access) proof fn update_is_current(
+    pub(in crate::queues) proof fn update_is_current(
         tracked &self, prior: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>,
         value: i64, event: UpdateData,
     )
@@ -144,7 +144,7 @@ impl MpTailHistory {
         mp_tail_step(prior, after, value, event);
     }
 
-    pub(in crate::queues::sp_access) proof fn append(
+    pub(in crate::queues) proof fn append(
         tracked &mut self, prior: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>,
         value: i64, event: UpdateData, position: int,
     )

@@ -9,7 +9,9 @@ pub(in crate::queues) use handles::{
     BoundedActors, BoundedHandleStart, bounded_slot_namespace, initial_producer_state,
 };
 
-use super::{Config, Core, FirstChunkSlots, QueueWord, RecyclerStart};
+use super::{Config, Core, FirstChunkBinding, FirstChunkSlots, QueueWord, RecyclerStart};
+use crate::queues::chunk::bounded_mp_slot::LinkWord;
+use crate::queues::chunk::empty_slots::sealed::Sealed;
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::{Chunk, SlotStorage};
 use crate::queues::core::initial_chunk::InitialChunk;
@@ -20,14 +22,39 @@ use crate::queues::sp_access::verus::{
     ChunkGenerations, EntryCache, EntryRight, HeadRight, MpEpochHistory, MpQueueWords,
     MpTailHistory, ProducerTickets, producer_state, state_later,
 };
+use crate::queues::verus::bounded_physical::ReaderProgress;
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
 use std::ptr;
 use vstd::prelude::*;
+use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
+
+pub(in crate::queues) type UnpackedInitialSlots<S> = (
+    Map<usize, ViewAt<<S as Sealed>::LinkCell>>,
+    Map<usize, AtomicPointsTo<<S as LinkWord>::MarkerWord>>,
+    Ghost<Map<usize, nat>>,
+    ViewSeen,
+);
+
+pub(in crate::queues) open spec fn unpacked_slots_valid<S: Sealed>(
+    slots: Seq<S>, unpacked: UnpackedInitialSlots<S>,
+) -> bool {
+    &&& slots.len() <= usize::MAX
+    &&& forall|i: usize| #[trigger] unpacked.0.contains_key(i) <==> i < slots.len()
+    &&& forall|i: usize| #[trigger] unpacked.1.contains_key(i) <==> i < slots.len()
+    &&& forall|i: usize| #[trigger] unpacked.2@.contains_key(i) <==> i < slots.len()
+    &&& forall|i: usize| #![trigger unpacked.0[i]] #![trigger unpacked.1[i]] i < slots.len() ==> {
+        &&& S::link_cell_vacant(slots, i, unpacked.0[i].value())
+        &&& unpacked.3@.contains(unpacked.0[i].thread_view())
+        &&& unpacked.1[i].loc() == slots[i as int].link_location()
+        &&& unpacked.1[i].hist().is_singleton(unpacked.2@[i], (S::link_vacancy(), unpacked.1[i].hist().thread_view(unpacked.2@[i])))
+        &&& unpacked.1[i].get_timestamp(unpacked.3@) matches Some(seen) && unpacked.2@[i] <= seen
+    }
+}
 
 #[allow(dead_code, reason = "the queue-word permissions are erased from the native constructor")]
 pub(in crate::queues) tracked struct InitialQueueWords {
@@ -77,7 +104,7 @@ impl InitialQueueWords {
     pub(super) open spec fn matches(
         &self, config: Config, tail: QueueWord, head: QueueWord, epoch: QueueWord,
     ) -> bool {
-        &&& !config.bounded_mode() ==> ready_for_mp(self.producer, self.head, self.seen@)
+        &&& ready_for_mp(self.producer, self.head, self.seen@)
         &&& self.producer.valid()
         &&& self.head.valid()
         &&& self.head.word().loc() == head.loc()
@@ -98,6 +125,14 @@ impl InitialQueueWords {
         &&& self.entry.origin().position == 0
         &&& covers_head_message(self.head, self.entry.origin())
         &&& self.seen@.contains(self.entry.origin().seen)
+    }
+
+    pub(super) open spec fn epoch_view(&self) -> ThreadView {
+        self.producer.epoch_word().hist().thread_view(self.producer.positions().epoch_stamp)
+    }
+
+    pub(super) open spec fn words_seen_view(&self) -> ThreadView {
+        self.seen@
     }
 }
 
@@ -240,20 +275,38 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
 pub tracked struct BoundedStart<T, S: SlotStorage<T>> {
-    pub(super) tracked slots: FirstChunkSlots<T, S>,
+    pub(super) ghost binding: FirstChunkBinding<T, S>,
+    pub(super) tracked raw_init: Option<S::Initialization>,
+    pub(super) tracked unpacked: Option<UnpackedInitialSlots<S>>,
     pub(super) tracked words: InitialQueueWords,
     pub(super) tracked allocation_seen: ViewSeen,
+    pub(in crate::queues) tracked reader_auth: Option<GhostVarAuth<ReaderProgress>>,
 }
 
 impl<T, S: SlotStorage<T>> BoundedStart<T, S> {
     pub(in crate::queues) closed spec fn binding(&self) -> super::FirstChunkBinding<T, S> {
-        self.slots.0@
+        self.binding
+    }
+
+    pub(in crate::queues) closed spec fn has_unpacked_slots(&self) -> bool {
+        self.unpacked.is_some()
     }
 
     pub(in crate::queues) closed spec fn entry_cache(&self) -> EntryCache { self.words.entry }
 
+    pub(in crate::queues) closed spec fn words_seen(&self) -> ThreadView { self.words.seen@ }
+
+    pub(in crate::queues) closed spec fn reader_authority(&self) -> Option<GhostVarAuth<ReaderProgress>> {
+        self.reader_auth
+    }
+
     pub(super) proof fn entry_is_original(&self)
-        ensures self.entry_cache() == self.words.entry, self.binding() == self.slots.0@,
+        ensures
+            self.entry_cache() == self.words.entry,
+            self.binding() == self.binding,
+            self.has_unpacked_slots() == self.unpacked.is_some(),
+            self.words_seen() == self.words.seen@,
+            self.reader_authority() == self.reader_auth,
     {}
 }
 

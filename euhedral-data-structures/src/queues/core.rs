@@ -23,11 +23,15 @@ use crate::atomics::CachePadded;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 pub(super) mod assembly;
+pub(super) mod consumer_lock;
 mod indexing;
 pub(super) mod initial_chunk;
 #[path = "../../tests/unit/queues/core/linked_handoff.rs"]
 mod linked_handoff;
+mod mp_reserve;
+mod sc_consume;
 mod storage;
+pub(super) mod trusted_drop;
 pub(crate) use assembly::Core;
 pub(super) use storage::{ConsumerState, ProducerState};
 

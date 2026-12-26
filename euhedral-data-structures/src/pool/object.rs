@@ -21,7 +21,7 @@ use super::recycler::{PoolRecycler, ReturnOwner};
 use super::return_drop::Reset;
 
 #[cfg(verus_keep_ghost)]
-use super::queue_boundary::{Occurrence, SharedClear, consumer_id, producer_id, queue_capacity};
+use super::queue_boundary::{Occurrence, SharedClear, consumer_id, producer_id};
 #[cfg(verus_keep_ghost)]
 use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
@@ -253,7 +253,8 @@ impl<T> SinglePool<T> {
         &&& self.buffer().len() <= self.batch <= allocated_capacity(self.buffer.0)
         &&& self.occurrences@.map_values(|item: OwnsOccurrence<T>| item.occurrence().value) =~= self.buffer()
         &&& consumer_id(self.consumer) == producer_id(self.producer.producer())
-        &&& queue_capacity(consumer_id(self.consumer)) == self.capacity
+        &&& self.access.matches_producer(&self.producer.producer())
+        &&& self.access.matches_consumer(&self.consumer)
         &&& self.access.id() == self.queue_id() && self.access.capacity() == self.queue_bound()
         &&& self.access.namespace() == self.namespace() && self.access.authority() == self.producer.authority()
     }
@@ -289,7 +290,8 @@ impl<T> SharedPool<T> {
         &&& 1 <= self.capacity <= MAX_CAPACITY
         &&& !self.producer.is_closed()
         &&& consumer_id(self.consumer) == producer_id(self.producer.producer())
-        &&& queue_capacity(consumer_id(self.consumer)) == self.capacity
+        &&& self.access.matches_producer(&self.producer.producer())
+        &&& self.access.matches_consumer(&self.consumer)
         &&& self.access.id() == self.queue_id() && self.access.capacity() == self.queue_bound()
         &&& self.access.namespace() == self.namespace() && self.access.authority() == self.producer.authority()
     }

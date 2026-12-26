@@ -213,11 +213,18 @@ The queue-level proof still needs to establish these properties.
   iteration starts from, has seen all three writes, which gives the three
   no-wrap premises; the window is below one ticket period because the
   configuration bounds it by twice the largest queue size.
-  OPEN, consumer side: when the consumer publishes a head, its storing view
-  contains the view of an unfrozen tail write whose logical position is at least the new
-  head (the premise of `head_append_keeps`: the head store's message view
-  contains `tail.hist().thread_view(covering)`). The consumer proof has not
-  discharged it yet.
+  OPEN for growing queues, CLOSED for stationary bounded multi-producer queues:
+  when the consumer publishes a head, its storing view contains the view of an
+  unfrozen tail write whose logical position is at least the new head (the
+  premise of `head_append_keeps`: the head store's message view contains
+  `tail.hist().thread_view(covering)`). The stationary bounded multi-producer
+  proof (`src/queues/verus/bounded_mp/`, `src/queues/core/{mp_reserve,sc_consume}.rs`,
+  `src/queues/queue/role_types/{mpmc_ops,spsc_drain}.rs`, discharging
+  `src/pool/queue_boundary.rs`) discharges this consumer head-cover obligation,
+  coherence across tail/epoch/head, slot lifecycle, and `queue_ledger` ownership
+  end-to-end under the four per-observation axioms in
+  `src/queues/sp_access/verus/counter_limits.rs`. Growing-queue consumer proof
+  and resize loop discharge remain open for subsequent milestones.
   The renewed epoch is above the tail position the renewer read and at most a
   window above it (`renewal_above_tail`), which is the credit bound the claim
   needs.
