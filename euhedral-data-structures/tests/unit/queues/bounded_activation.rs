@@ -199,7 +199,7 @@ fn the_multi_producer_constructor_keeps_its_detached_start() {
         assert(start.detached.is_some() && start.attached.is_none());
         let tracked detached = start.detached.tracked_unwrap();
         assert(queue.arc().without_bounded_protocol());
-        let tracked (_, producer, head, _, _, _) = queue.arc().into_bounded_start(3, detached);
+        let tracked (_, _, producer, head, _, _, _, _) = queue.arc().into_bounded_mp_start(3, detached);
         assert(producer.positions().head == head.word().loc());
         assert(producer.positions().window == 6);
     }

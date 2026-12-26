@@ -82,6 +82,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         proof_decl! {
             use_type_invariant(&*self);
             let ghost prior = *self;
+            let ghost old_start = start;
             let ghost head = self.head_counter().loc();
             let tracked (protocol, prepared, reader, writer) = if attach {
                 let tracked (protocol, actors, reader) =
@@ -121,6 +122,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             *self.bounded_reader_enrollment.borrow_mut() = _receipt.get();
             self.retain_pending_adoption(&prior, pending);
             self.expose_bounded_state();
+            if !attach {
+                prior.starts_bounded_slot_mode(capacity, old_start);
+                self.preserve_starts_bounded(&prior, capacity, old_start, prepared.detached.unwrap());
+            }
             assert(self.starts_with_handles(capacity, attach, prepared));
             assert(self.role_fields().consumer_flag().ready());
             if attach {
