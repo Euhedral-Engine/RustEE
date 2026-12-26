@@ -361,6 +361,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& self.points[i].loc() == self.key.cells[i as int]
             &&& front_history(self.points[i], self.empties[i], self.key.empty, self.messages[i])
             &&& seen_at(self.points[i], self.floor, self.empties[i])
+            &&& self.floor.contains(self.points[i].hist().thread_view(self.empties[i]))
             &&& self.vacated.contains_key(i) ==> self.floor.contains(self.vacated[i].seen)
         }
         &&& forall |p: int| #[trigger] self.marks.contains_key(p) && self.live(p) ==>
@@ -379,6 +380,7 @@ impl<R, E, V> Life<R, E, V> {
             && (self.state(p) is Claimed || self.state(p) is Freezing) ==> {
             &&& self.marks[p]@.seen == self.vacated[self.key.index(p)].seen
             &&& seen_at(self.points[self.key.index(p)], self.marks[p]@.seen, self.empties[self.key.index(p)])
+            &&& self.marks[p]@.seen.contains(self.points[self.key.index(p)].hist().thread_view(self.empties[self.key.index(p)]))
         }
     }
 
@@ -391,6 +393,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& self.vacated[i].ticket % self.key.slots() == i as int
             &&& self.vacated[i].ticket < self.key.first ==> self.vacated[i].seen == self.key.initial
             &&& seen_at(self.points[i], self.vacated[i].seen, self.empties[i])
+            &&& self.vacated[i].seen.contains(self.points[i].hist().thread_view(self.empties[i]))
             &&& self.messages[i] is None
         }
     }
@@ -400,6 +403,32 @@ impl<R, E, V> Life<R, E, V> {
         &&& self.records_valid()
         &&& self.words_valid()
         &&& self.vacancies_valid()
+    }
+
+    /// Valid after freezing the LINK position and delegating that slot's tag word to the LINK exchange.
+    /// Every other live claimed slot retains its word in `self.points` so paused winners can publish.
+    pub(in crate::queues) open spec fn valid_except_link(self, link_point: AtomicPointsTo<V>) -> bool {
+        &&& self.frozen matches Some(link_pos)
+        &&& !self.points.contains_key(self.key.index(link_pos))
+        &&& self.marks.contains_key(link_pos)
+        &&& self.state(link_pos) is Freezing
+        &&& (Life { points: self.points.insert(self.key.index(link_pos), link_point), ..self }).valid()
+    }
+
+    /// Either a complete active life or a frozen life whose LINK word is held by the LINK exchange.
+    pub(in crate::queues) open spec fn valid_with_link(self, link_point: Option<AtomicPointsTo<V>>) -> bool {
+        match link_point {
+            None => self.valid(),
+            Some(lp) => self.valid_except_link(lp),
+        }
+    }
+
+    /// The complete snapshot of `self` with any delegated LINK word restored in ghost view.
+    pub(in crate::queues) open spec fn with_link_word(self, link_point: Option<AtomicPointsTo<V>>) -> Self {
+        match link_point {
+            None => self,
+            Some(lp) => Life { points: self.points.insert(self.key.index(self.frozen.unwrap()), lp), ..self },
+        }
     }
 
     /// What the life holds of a slot word.
@@ -426,13 +455,14 @@ impl<R, E, V> Life<R, E, V> {
             self.messages.contains_key(slot), self.vacated.contains_key(slot),
             front_history(self.points[slot], self.empties[slot], self.key.empty, self.messages[slot]),
             seen_at(self.points[slot], self.floor, self.empties[slot]),
+            self.floor.contains(self.points[slot].hist().thread_view(self.empties[slot])),
     {
         assert(self.points.contains_key(slot));
         assert(self.empties.contains_key(slot) && self.messages.contains_key(slot) && self.vacated.contains_key(slot));
     }
 
     /// The slot at the next claim was last used one ring earlier, or never used in this life.
-    pub(in crate::queues) proof fn next_slot_is_vacant(tracked &self)
+    pub(in crate::queues) proof fn next_slot_is_vacant(&self)
         requires self.valid(), self.end - self.consumed < self.key.slots(),
         ensures
             self.vacant.contains_key(self.key.index(self.end)),
@@ -505,6 +535,7 @@ impl<R, E, V> Life<R, E, V> {
                 &&& points[i].loc() == key.cells[i as int]
                 &&& front_history(points[i], empties[i], key.empty, None)
                 &&& seen_at(points[i], key.initial, empties[i])
+                &&& key.initial.contains(points[i].hist().thread_view(empties[i]))
             },
         ensures
             life.instance == instance,
@@ -533,6 +564,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& life.vacated[i].ticket % slots == i as int
             &&& life.vacated[i].ticket < key.first ==> life.vacated[i].seen == key.initial
             &&& seen_at(life.points[i], life.vacated[i].seen, life.empties[i])
+            &&& life.vacated[i].seen.contains(life.points[i].hist().thread_view(life.empties[i]))
             &&& life.messages[i] is None
         } by {
             assert(i < slots);
@@ -558,6 +590,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& life.points[i].loc() == key.cells[i as int]
             &&& front_history(life.points[i], life.empties[i], key.empty, life.messages[i])
             &&& seen_at(life.points[i], life.floor, life.empties[i])
+            &&& life.floor.contains(life.points[i].hist().thread_view(life.empties[i]))
             &&& life.vacated.contains_key(i) ==> life.floor.contains(life.vacated[i].seen)
         } by {
             assert(life.vacant.contains_key(i));

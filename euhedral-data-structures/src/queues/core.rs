@@ -8,14 +8,15 @@
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
 
 use self::assembly::growth::Growing;
+#[cfg(test)]
+use self::assembly::mp_reserve::Reservation;
 use super::chunk::{Chunk, ChunkPool, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
 use super::queue::Sink;
-use super::queue_utils::{
-    INCREMENT, SHIFT, mp_fill_count, mp_fill_wanted, mp_used, sp_batch_count, sp_next_ticket,
-    sp_room,
-};
+#[cfg(test)]
+use super::queue_utils::INCREMENT;
+use super::queue_utils::{SHIFT, sp_batch_count, sp_next_ticket, sp_room};
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
 use super::vec_prefix::VecPrefixDrain;
@@ -215,109 +216,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             .refresh(&self.producer.epoch, tail, self.config.window())
     }
 
-    // ----- Multiple producers -----
-
-    /// Appends `item`, or returns it when a bounded queue has no visible space.
-    ///
-    /// # Safety
-    ///
-    /// The `mp_*` methods may run on any number of threads at once, but never on a queue that is also
-    /// used through the `sp_*` methods.
-    #[inline]
-    pub(crate) unsafe fn mp_offer(&self, item: T) -> Result<(), T> {
-        match unsafe { self.mp_reserve::<true>(INCREMENT) } {
-            Reservation::Reserved { chunk, tail, .. } => unsafe {
-                self.mp_publish_offer(chunk, tail, item)
-            },
-            Reservation::Full => Err(item),
-        }
-    }
-
-    /// Moves the available prefix and leaves any unaccepted suffix in order.
-    ///
-    /// # Safety
-    ///
-    /// As for [`mp_offer`](Self::mp_offer).
-    #[inline]
-    pub(crate) unsafe fn mp_fill(&self, items: &mut Vec<T>) -> usize {
-        if items.is_empty() {
-            return 0;
-        }
-        let mut drain = VecPrefixDrain::new(items);
-        while drain.remaining() > 0 {
-            let wanted = mp_fill_wanted(drain.remaining());
-            match unsafe { self.mp_reserve::<false>(wanted) } {
-                Reservation::Full => break,
-                Reservation::Reserved { chunk, tail, count } => {
-                    let count = mp_fill_count(count);
-                    // Write through the chunk the reservation came from, not whatever the tail chunk
-                    // is by now: another producer may already have moved on to a newer one.
-                    // SAFETY: The reservation is no larger than the remaining input.
-                    unsafe {
-                        self.mp_publish_batch(chunk, tail, &mut drain, count);
-                    }
-                }
-            }
-        }
-        let taken = drain.taken();
-        drain.close();
-        taken
-    }
-
-    /// Claims between one slot and `wanted` counter units of room at the tail, never more than the
-    /// current epoch allows. An unbounded producer that sees no room can start a new chunk
-    /// and claim its first slot.
-    #[inline]
-    unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) -> Reservation<T, S> {
-        loop {
-            let Some((tail, epoch, chunk)) = self.mp_sample() else {
-                // Another producer is installing a chunk and will clear the flag in a moment.
-                #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
-                std::hint::spin_loop();
-                continue;
-            };
-            // The CAS below checks that the sampled ticket still owns the chunk.
-            let mut limit = epoch;
-            // Each published tail carries the epoch that authorized it.
-            if epoch == tail {
-                let head = self.consumer.head.mp_observe();
-                let used = mp_used(tail, head);
-                if used >= self.config.window() as u64 {
-                    let Some(growing) = self.growing() else {
-                        if !self.tail.mp_bounded_full(used, self.config.window()) {
-                            // Another producer advanced tail before the consumer passed this sample.
-                            continue;
-                        }
-                        return Reservation::Full;
-                    };
-                    if growing.core().tail.mp_freeze(tail).is_ok() {
-                        let chunk = unsafe { growing.mp_resize(chunk, tail) };
-                        return Reservation::Reserved {
-                            chunk,
-                            tail,
-                            count: INCREMENT,
-                        };
-                    }
-                    continue;
-                }
-                let (next_epoch, refresh) =
-                    self.producer
-                        .epoch
-                        .mp_renew_epoch(epoch, head, self.config.window());
-                if refresh.is_err() {
-                    continue;
-                }
-                limit = next_epoch;
-            }
-
-            if let Some((chunk, tail, count)) =
-                self.mp_try_claim::<SINGLE>(tail, limit, chunk, wanted)
-            {
-                return Reservation::Reserved { chunk, tail, count };
-            }
-        }
-    }
-
     // ----- Single consumer -----
 
     /// Removes and returns the first item if its slot is published.
@@ -429,18 +327,6 @@ impl Drop for ConsumerLock<'_> {
     fn drop(&mut self) {
         self.release();
     }
-}
-
-/// What a producer got from [`Core::mp_reserve`].
-enum Reservation<T, S: SlotStorage<T>> {
-    /// `count` counter units starting at `tail`, all in `chunk`.
-    Reserved {
-        chunk: *mut Chunk<T, S>,
-        tail: i64,
-        count: i64,
-    },
-    /// The producer observed no room in a bounded queue.
-    Full,
 }
 
 /// Publishes the consumer's head when a drain finishes or unwinds.

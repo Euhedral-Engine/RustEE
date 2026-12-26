@@ -53,7 +53,7 @@ impl<T, S: SlotStorage<T>> ChunkLease<T, S> {
         ensures pointer == self.pointer(), pointer.addr() != 0,
     {}
 
-    pub(in crate::queues::chunk) proof fn expose_allocation_identity(&self)
+    pub(in crate::queues) proof fn expose_allocation_identity(&self)
         ensures
             self.allocation_identity().pointer() == self.pointer(),
             self.allocation_identity().initialized_at() == self.initialized_at(),

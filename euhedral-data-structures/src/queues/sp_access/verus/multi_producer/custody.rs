@@ -120,6 +120,19 @@ pub(in crate::queues) proof fn release_update_facts(
 impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
     /// Reconstitute just the identity table alongside the unique current tail word.
     /// The table has only ghost fields. No slot, pointer or allocation permission is recreated.
+    pub(in crate::queues::sp_access) proof fn unpack_ledger(
+        tracked record: Ghost<Self>,
+    ) -> (tracked out: Self)
+        ensures out == record@,
+    {
+        let value = record@;
+        Self {
+            tail: value.tail, chunk: value.chunk, slots: value.slots, base: value.base,
+            first: value.first, start: value.start, tip: value.tip, generation: value.generation,
+            staged: value.staged, identities: value.identities,
+        }
+    }
+
     pub(in crate::queues::sp_access) proof fn with_tail(
         tracked record: Ghost<Self>, chunk: AtomicPointsTo<*mut Chunk<T, S>>, tracked tail: &AtomicPointsTo<i64>,
     ) -> (tracked out: Self)
@@ -182,6 +195,15 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
             assert(middle.identity(at) == prior.identity(at));
             assert(self.identity(at) == middle.identity(at));
         };
+    }
+
+    pub(in crate::queues) proof fn tip_has_tail(
+        &self, chunk: AtomicPointsTo<*mut Chunk<T, S>>, tail: AtomicPointsTo<i64>,
+    )
+        requires self.valid(chunk, tail),
+        ensures self.has_tail(self.tip()),
+    {
+        assert(self.start <= self.tip);
     }
 
     pub(in crate::queues) closed spec fn same_words(self, other: Self) -> bool {
@@ -292,6 +314,45 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
     {
         chunk.get_timestamp_monotonic(base, chunk_view);
         let identities = Map::<nat, ChunkLease<T, S>>::empty().insert(chunk_stamp, *lease);
+        let tracked ledger = Self {
+            tail: tail.loc(), chunk: chunk.loc(), slots: identities[chunk_stamp].chunk_value().slot_values().len() as nat,
+            base, first: chunk_stamp, start: tail_stamp, tip: tail_stamp,
+            generation: Map::empty().insert(tail_stamp, chunk_stamp), staged: None, identities,
+        };
+        assert forall |stamp: nat| #[trigger] tail.hist().contains_timestamp(stamp)
+            <==> ledger.start <= stamp && stamp <= ledger.tip by {};
+        assert forall |stamp: nat| #[trigger] ledger.generation.contains_key(stamp)
+            <==> ledger.start <= stamp && stamp <= ledger.tip by {};
+        assert forall |at: nat| #![trigger chunk.hist().contains_timestamp(at)] #![trigger ledger.identities.contains_key(at)]
+            chunk.hist().contains_timestamp(at) <==> ledger.identities.contains_key(at) by {};
+        assert forall |at: nat| #[trigger] chunk.hist().contains_timestamp(at)
+            implies at <= ledger.generation[ledger.tip] by {};
+        ledger
+    }
+
+    /// Starts the ledger from a ghost allocation identity (for bounded stationary chunks
+    /// retained inside `Core`).
+    pub(in crate::queues) proof fn start_ghost(
+        chunk: AtomicPointsTo<*mut Chunk<T, S>>, tail: AtomicPointsTo<i64>, chunk_stamp: nat, tail_stamp: nat,
+        pointer: *mut Chunk<T, S>, chunk_view: ThreadView, base: ThreadView, lease: ChunkLease<T, S>,
+    ) -> (tracked ledger: Self)
+        requires
+            chunk.hist().is_singleton(chunk_stamp, (pointer, chunk_view)),
+            chunk.get_timestamp(chunk_view) == Some(chunk_stamp),
+            tail.hist().is_singleton(tail_stamp, (tail.hist().value(tail_stamp), tail.hist().thread_view(tail_stamp))),
+            lease.binds(pointer),
+            tail.hist().value(tail_stamp) & RESIZING == 0,
+            base.contains(lease.initialized_at()),
+            base.contains(chunk_view),
+        ensures
+            ledger.valid(chunk, tail),
+            ledger.tail() == tail.loc(), ledger.chunk() == chunk.loc(), ledger.base() == base,
+            ledger.slots() == lease.chunk_value().slot_values().len(),
+            ledger.tip() == tail_stamp, ledger.generation_at(tail_stamp) == chunk_stamp,
+            ledger.staged().is_none(), ledger.knows(chunk_stamp), ledger.identity(chunk_stamp) == lease,
+    {
+        chunk.get_timestamp_monotonic(base, chunk_view);
+        let identities = Map::<nat, ChunkLease<T, S>>::empty().insert(chunk_stamp, lease);
         let tracked ledger = Self {
             tail: tail.loc(), chunk: chunk.loc(), slots: identities[chunk_stamp].chunk_value().slot_values().len() as nat,
             base, first: chunk_stamp, start: tail_stamp, tip: tail_stamp,
@@ -622,6 +683,64 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
         assert(self.identities.contains_key(owned));
     }
 
+    /// Lend the next FIFO cell and its live allocation share only inside a winning interval.
+    /// In growing mode `owner.0 == Some(owner.1@)`; in bounded mode `owner.0.is_none()` and `Core` retains the lease.
+    pub(in crate::queues) proof fn claim_live_slot<R, E, V>(
+        tracked &self, tracked winner: &TailReservation, stamp: nat,
+        owner: (Option<ChunkLease<T, S>>, Ghost<ChunkLease<T, S>>),
+        tracked life: &mut Life<
+            Guarded<R, (Option<ChunkLease<T, S>>, Ghost<ChunkLease<T, S>>)>,
+            Guarded<E, (Option<ChunkLease<T, S>>, Ghost<ChunkLease<T, S>>)>,
+            V,
+        >,
+        key: LifeKey<R, E, V>, id: Loc, tracked seen: ViewSeen,
+    ) -> (tracked out: (SlotGrant<(Option<ChunkLease<T, S>>, Ghost<ChunkLease<T, S>>)>, E))
+        requires
+            winner.interval().0 == self.tail(), self.has_tail(winner.interval().1),
+            self.generation_at(winner.interval().1) == stamp, self.knows(stamp),
+            owner.1@ == self.identity(stamp),
+            winner.interval().2 <= 2 * old(life).end,
+            2 * old(life).end + 2 <= winner.interval().3,
+            old(life).valid(), old(life).frozen.is_none(),
+            old(life).key == guarded_key(key, owner, id),
+            old(life).end - old(life).consumed < key.slots(),
+            seen@.contains(old(life).next_seen()),
+            key.slots() == self.identity(stamp).chunk_value().slot_values().len(),
+            key.cells[key.index(old(life).end) as int] ==
+                S::physical_cell(self.identity(stamp).chunk_value().slot_values()[key.index(old(life).end) as int]),
+        ensures
+            final(life).valid(), final(life).key == old(life).key, final(life).instance == old(life).instance,
+            final(life).consumed == old(life).consumed, final(life).end == old(life).end + 1, final(life).frozen.is_none(),
+            final(life).points == old(life).points, final(life).empties == old(life).empties,
+            final(life).messages == old(life).messages,
+            final(life).records == old(life).records,
+            final(life).vacated == old(life).vacated,
+            final(life).floor == old(life).floor,
+            final(life).link_view == old(life).link_view,
+            final(life).reader@ == old(life).reader@,
+            final(life).vacant == old(life).vacant.remove(key.index(old(life).end)),
+            final(life).marks.dom() == old(life).marks.dom().insert(old(life).end),
+            forall |p: int| old(life).marks.contains_key(p) ==> #[trigger] final(life).marks[p] == old(life).marks[p],
+            final(life).marks[out.0.right().position].id() == out.0.right().mark.id(),
+            final(life).marks[out.0.right().position]@ == out.0.right().mark@,
+            out.0.issued_for(*winner, stamp),
+            out.0.right().position == old(life).end, out.0.right().ticket.instance_id() == key.registry,
+            out.0.right().mark@.seen == old(life).next_seen(), out.0.right().mark@.granted == seen@,
+            (key.vacant)(key.index(out.0.right().position), out.1, out.0.right().mark@.seen),
+            out.0.share().resource() == owner, out.0.share().valid(id, remaining((key.index(out.0.right().position) + 1) as nat)),
+            final(life).state(out.0.right().position) == PosState::Claimed,
+    {
+        let tracked (right, (payload, guard)) = life.claim(seen@);
+        ThreadView::contains_trans(seen@, right.mark@.seen, guard.0.thread_view());
+        let tracked grant = SlotGrant {
+            right,
+            share: loan::receive(guard, seen),
+            winner: *winner,
+            generation: stamp,
+        };
+        (grant, payload)
+    }
+
     /// Lend the next FIFO cell and its allocation share only inside a winning interval.
     pub(in crate::queues) proof fn claim_slot<R, E, V>(
         tracked &self, tracked winner: &TailReservation, stamp: nat,
@@ -644,8 +763,17 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
             final(life).valid(), final(life).key == old(life).key, final(life).instance == old(life).instance,
             final(life).consumed == old(life).consumed, final(life).end == old(life).end + 1, final(life).frozen.is_none(),
             final(life).points == old(life).points, final(life).empties == old(life).empties,
+            final(life).messages == old(life).messages,
+            final(life).records == old(life).records,
             final(life).vacated == old(life).vacated,
+            final(life).floor == old(life).floor,
+            final(life).link_view == old(life).link_view,
+            final(life).reader@ == old(life).reader@,
             final(life).vacant == old(life).vacant.remove(key.index(old(life).end)),
+            final(life).marks.dom() == old(life).marks.dom().insert(old(life).end),
+            forall |p: int| old(life).marks.contains_key(p) ==> #[trigger] final(life).marks[p] == old(life).marks[p],
+            final(life).marks[out.0.right().position].id() == out.0.right().mark.id(),
+            final(life).marks[out.0.right().position]@ == out.0.right().mark@,
             out.0.issued_for(*winner, stamp),
             out.0.right().position == old(life).end, out.0.right().ticket.instance_id() == key.registry,
             out.0.right().mark@.seen == old(life).next_seen(), out.0.right().mark@.granted == seen@,

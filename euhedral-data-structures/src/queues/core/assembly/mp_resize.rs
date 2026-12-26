@@ -1,47 +1,46 @@
 // verus: proven
-//! A frozen MP tail reopens only after publishing its staged successor.
+//! A frozen MP tail reopens only after publishing its staged successor and constructing
+//! the new generation's `Life` from its `VacantChunk`, claiming the resizer's first slot.
 
-#[cfg(verus_keep_ghost)]
-use super::chunk_link::{SlotRight, slot_right_seen};
 use super::growth::Growing;
 use super::{Chunk, SlotStorage};
 use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::raw_owner::ChunkLease;
+use crate::queues::chunk::returned::Payload;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::exchange::{Exchange, Progress, writer_publication};
-#[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::{LinkPublication, StagedSuccessor};
+use crate::queues::chunk::successor::verus::exchange::{reclaim_published, writer_publication};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::vacancy::{
-    VacantChunk, later_vacancy, live_accepts, live_required_view, vacant_chunk,
+    later_vacancy, live_accepts, live_required_view, vacant_chunk,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::queue_utils::{INCREMENT, RESIZING};
+use crate::queues::queue_utils::{INCREMENT, MAX_SIZE, RESIZING};
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::{
-    ChunkGenerations, HeadRight, MpEpochHistory, MpTailHistory, ResizeClaim, TicketEvidence,
-    producer_state, state_later,
+use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
+    CycleBudgetTok, budget_count, budget_id,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents, sees_latest};
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, UpdateData, group_view_history, update_success,
+use crate::queues::sp_access::verus::multi_producer::live::{
+    FreezeCustody, FrozenLinkHandoff, GenFixed, LiveBatch, LiveLease, LiveShared, LiveWitness,
+    witness_id,
 };
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use crate::queues::sp_access::verus::multi_producer::observations::{self, StartBound, TailRead};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::chunk_window::RingInvariant;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_physical::loan::Loan;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::sp_credit::sees_latest;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{UpdateData, group_view_history};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use std::ptr;
 #[cfg(verus_keep_ghost)]
-use std::sync::atomic::Ordering;
-#[cfg(verus_keep_ghost)]
-use vstd::invariant::OpenInvariantCredit;
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::wrapping::i64_specs::wrapping_add;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
@@ -49,7 +48,9 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 #[verus_verify]
 impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
-    /// Installs a new tail chunk after the caller sets the resizing flag for `tail`.
+    /// Installs a new tail chunk after the caller sets the resizing flag for `tail`,
+    /// builds the new generation's `Life` pre-reopen, reopens `tail`, and returns the
+    /// resizer's own 1-item `LiveBatch` at `(tail / 2) % slots`.
     ///
     /// # Safety
     ///
@@ -57,104 +58,103 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
     #[cold]
     #[inline(never)]
     #[verus_spec(next =>
-        with Tracked(claim): Tracked<ResizeClaim>,
-            Tracked(counter): Tracked<&mut AtomicPointsTo<i64>>, Tracked(progress): Tracked<&mut MpTailHistory>,
-            Tracked(epoch): Tracked<&mut AtomicPointsTo<i64>>, Tracked(epochs): Tracked<&mut MpEpochHistory>,
-            Tracked(head): Tracked<&HeadRight>, Ghost(head_read): Ghost<TicketEvidence>,
-            Tracked(ledger): Tracked<&mut ChunkGenerations<T, S>>,
-            Tracked(chunk): Tracked<&mut AtomicPointsTo<*mut Chunk<T, S>>>,
-            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ring): Tracked<&RingInvariant<Chunk<T, S>>>,
-            Tracked(take): Tracked<&mut SideRight>, Tracked(prior): Tracked<&ChunkLease<T, S>>,
-            Tracked(successor): Tracked<&mut AtomicPointsTo<*mut Chunk<T, S>>>,
-            Tracked(shared): Tracked<&Exchange<Chunk<T, S>, S::MarkerWord>>,
-            Tracked(writer): Tracked<&mut Progress<Chunk<T, S>, S::MarkerWord>>,
-            Tracked(cell): Tracked<&S::LinkCell>, Tracked(credit): Tracked<OpenInvariantCredit>,
-            Ghost(empty): Ghost<nat>, Ghost(vacant): Ghost<nat>
-            -> linked: (Tracked<StagedSuccessor<T, S>>, Tracked<VacantChunk<T, S>>,
-                Ghost<LinkPublication<Chunk<T, S>, S::MarkerWord>>, Ghost<UpdateData>)
+        with Tracked(shared): Tracked<&LiveShared<T, S>>,
+            Tracked(ring): Tracked<&RingInvariant<Chunk<T, S>>>,
+            Tracked(budget): Tracked<&mut CycleBudgetTok>,
+            Tracked(custody): Tracked<FreezeCustody<T, S>>,
+            Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
+            Tracked(view): Tracked<&mut ViewSeen>
+            -> out: (Tracked<LiveBatch<T, S>>, Tracked<StartBound>, Tracked<TailRead>, Ghost<UpdateData>)
         requires
-            old(counter).loc() == self.target().tail_counter().loc(),
-            old(epoch).loc() == self.target().epoch_counter().loc(),
-            head.word().loc() == self.target().head_counter().loc(),
-            old(chunk).loc() == self.target().tail_chunk_loc(),
-            claim.head() == head.word().loc(), claim.sample().epoch == old(epoch).loc(),
-            claim.frozen(*old(counter), old(view)@),
-            claim.installed().is_none(), claim.linked().is_none(),
-            claim.sample().ticket == tail, tail & RESIZING == 0,
-            claim.sample().window == self.target().configuration().credit_window(),
-            2 <= claim.sample().window, claim.sample().window % 2 == 0,
-            claim.sample().logical_tail % 2 == 0, represents(tail, claim.sample().logical_tail),
-            producer_state(*old(progress), *old(counter), *old(epochs), *old(epoch), *head,
-                claim.sample().window as int, old(view)@),
-            old(progress).tip() == claim.freeze().load_timestamp + 1,
-            old(progress).positions()[old(progress).tip()] == claim.sample().logical_tail + RESIZING,
-            old(epochs).sees_install(*old(epoch), old(view)@),
-            old(epochs).positions()[claim.sample().epoch_stamp] == claim.sample().logical_tail,
-            old(epoch).hist().get_value(claim.sample().epoch_stamp) == Some(tail),
-            old(epoch).get_timestamp(old(view)@) matches Some(seen) && claim.sample().epoch_stamp <= seen,
-            head_read.recorded(head.word(), old(view)@),
-            head.positions().contains_key(head_read.observation().stamp),
-            claim.sample().logical_tail + claim.sample().window
-                - head.positions()[head_read.observation().stamp] < TICKET_PERIOD,
-            old(ledger).valid(*old(chunk), *old(counter)), old(ledger).staged().is_none(),
-            old(ledger).tip() == old(progress).tip(),
-            old(ledger).identity(old(ledger).generation_at(old(ledger).tip())) == *prior,
-            old(ledger).slots() == self.target().ring_layout().slots(),
-            old(view)@.contains(old(ledger).base()),
+            !shared.constant().words.bounded(),
+            shared.constant().observer == witness_id(*old(witness)),
+            self.target().tail_counter().loc() == shared.constant().words.tail(),
+            self.target().epoch_counter().loc() == shared.constant().words.epoch(),
+            self.target().head_counter().loc() == shared.constant().words.head(),
+            self.target().tail_chunk_loc() == shared.constant().chunk_loc,
+            self.target().ring_layout().slots() == shared.constant().slots,
+            2 <= shared.constant().slots <= MAX_SIZE,
+            0 <= self.target().slot_index(tail) < shared.constant().slots,
+            self.target().configuration().credit_window() == shared.constant().words.window(),
+            shared.constant().ring == Some(*ring),
+            shared.constant().take_id == Some(ring.constant().head_owner),
             self.target().growing_recycler().ring_matches(*ring),
-            ring.constant().accepts == live_accepts::<T, S>(true, self.target().ring_layout().slots(), claim.head()),
+            ring.constant().accepts == live_accepts::<T, S>(true, self.target().ring_layout().slots(), shared.constant().words.head()),
             ring.constant().required_view == live_required_view::<T, S>(),
-            old(take).id() == ring.constant().head_owner, !old(take)@.pending,
-            old(view)@.contains(old(take)@.view),
-            prior.binds(prev), self.target().backed_by(&prior.chunk_value()),
-            old(view)@.contains(prior.initialized_at()),
-            old(writer).id() == shared.constant().sender, old(writer)@.is_none(),
-            shared.constant().link == SlotRight::<T, S>::link_test(), shared.constant().marker.is_none(),
-            shared.constant().prior.loc() == claim.sample().link_slot,
-            (SlotRight::<T, S> { phantom: core::marker::PhantomData, cell: *cell, tag: shared.constant().prior })
-                .vacant_at(prior.chunk_value(), self.target().slot_index(tail), vacant),
-            sees_latest(shared.constant().prior, old(view)@, vacant),
-            old(view)@.contains(shared.constant().prior.hist().thread_view(vacant)),
-            old(successor).loc() == prior.chunk_value().successor_location(),
-            old(successor).loc() == claim.sample().successor_cell,
-            old(successor).hist().is_max_timestamp(empty),
-            old(successor).hist().get_value(empty) == Some(ptr::null_mut::<Chunk<T, S>>()),
-            old(successor).get_timestamp(old(view)@) matches Some(seen) && empty <= seen,
+            budget_id(*old(budget)) == shared.constant().cycle.id(),
+            budget_count(*old(budget)) >= RESIZING as nat,
+            old(view)@.contains(shared.constant().base),
+            old(view)@.contains(custody.claim.freeze().store_message_view),
+            custody.claim.sample().tail == shared.constant().words.tail(),
+            custody.claim.sample().epoch == shared.constant().words.epoch(),
+            custody.claim.sample().ticket == tail,
+            tail & RESIZING == 0,
+            custody.claim.sample().window == shared.constant().words.window(),
+            custody.claim.head() == shared.constant().words.head(),
+            custody.claim.installed().is_none(),
+            custody.claim.linked().is_none(),
+            crate::queues::verus::sp_credit::represents(tail, custody.claim.sample().logical_tail),
+            custody.claim.sample().logical_tail % 2 == 0,
+            custody.phase.id() == shared.constant().phase_id,
+            custody.phase@.frozen_at == Some(custody.claim.sample().logical_tail),
+            custody.phase@.freeze_stamp == Some(custody.claim.freeze().load_timestamp + 1),
+            custody.phase@.freeze_ticket == Some(tail),
+            custody.phase@.freeze_view == Some(custody.claim.freeze().store_message_view),
+            custody.phase@.freeze_epoch_stamp == Some(custody.claim.sample().epoch_stamp),
+            custody.phase@.freeze_link_point == Some(custody.exchange.constant().prior),
+            custody.phase@.freeze_successor_loc == Some(custody.claim.sample().successor_cell),
+            custody.phase@.installed_epoch.is_none(),
+            custody.phase@.staged_gen.is_none(),
+            custody.phase@.staged_lease.is_none(),
+            custody.phase@.staged_view.is_none(),
+            custody.old_meta.pointer == prev,
+            custody.old_meta.owner.0 == Some(custody.old_meta.owner.1@),
+            custody.old_meta.owner.1@.binds(prev),
+            custody.old_meta.owner.1@.chunk_value().slot_values().len() == shared.constant().slots,
+            old(view)@.contains(custody.old_meta.owner.1@.initialized_at()),
+            custody.take.id() == shared.constant().take_id.unwrap(),
+            !custody.take@.pending,
+            old(view)@.contains(custody.take@.view),
+            custody.share.resource() == custody.old_meta.owner,
+            custody.link_right.position == custody.claim.sample().logical_tail / 2,
+            S::link_cell_vacant(
+                custody.old_meta.owner.1@.chunk_value().slot_values(),
+                self.target().slot_index(tail) as usize,
+                custody.cell,
+            ),
+            custody.successor.loc() == custody.old_meta.owner.1@.chunk_value().successor_location(),
+            custody.successor.loc() == custody.claim.sample().successor_cell,
+            custody.successor.hist().is_max_timestamp(custody.successor_empty),
+            custody.successor.hist().get_value(custody.successor_empty) == Some(ptr::null_mut::<Chunk<T, S>>()),
+            sees_latest(custody.successor, old(view)@, custody.successor_empty),
+            custody.exchange.namespace() == shared.constant().exchange_ns,
+            custody.exchange.constant().link == super::chunk_link::SlotRight::<T, S>::link_test(),
+            custody.exchange.constant().marker.is_none(),
+            custody.exchange.constant().prior.loc() == custody.claim.sample().link_slot,
+            custody.exchange.constant().prior.loc()
+                == custody.old_meta.owner.1@.chunk_value().slot_values()[self.target().slot_index(tail) as int].link_location(),
+            custody.exchange.constant().prior.hist().get_value(custody.vacant_stamp) == Some(S::link_vacancy()),
+            sees_latest(custody.exchange.constant().prior, old(view)@, custody.vacant_stamp),
+            old(view)@.contains(custody.exchange.constant().prior.hist().thread_view(custody.vacant_stamp)),
+            custody.writer.id() == custody.exchange.constant().sender,
+            custody.writer@.is_none(),
+            custody.reader.id() == custody.exchange.constant().receiver,
+            custody.reader@.is_none(),
+            observations::start_bound_issued(custody.start_bound, shared.constant().start_bounds),
+            shared.namespace() != custody.exchange.namespace(),
         ensures
+            witness_id(*final(witness)) == witness_id(*old(witness)),
             final(view)@.contains(old(view)@),
-            final(view)@.contains(final(take)@.view),
-            final(take).id() == old(take).id(), !final(take)@.pending,
-            final(counter).loc() == old(counter).loc(), final(epoch).loc() == old(epoch).loc(),
-            final(chunk).loc() == old(chunk).loc(),
-            producer_state(*final(progress), *final(counter), *final(epochs), *final(epoch), *head,
-                claim.sample().window as int, final(view)@),
-            final(ledger).valid(*final(chunk), *final(counter)), final(ledger).staged().is_none(),
-            final(ledger).tip() == old(ledger).tip() + 1,
-            final(ledger).tip() == final(progress).tip(),
-            final(ledger).slots() == old(ledger).slots(), final(ledger).base() == old(ledger).base(),
-            final(ledger).knows(final(ledger).generation_at(final(ledger).tip())),
-            final(ledger).identity(final(ledger).generation_at(final(ledger).tip())) == linked.0@.custody(),
-            final(ledger).extends(*old(ledger)),
-            linked.0@.custody().binds(next), linked.0@.matches(*final(successor)),
-            linked.0@.write() == linked.2@.successor(),
-            vacant_chunk(linked.0@.custody().chunk_value(), linked.1@, final(view)@),
-            linked.1@.3.initial_entered(), linked.1@.3.start() == claim.sample().logical_tail,
-            final(writer).id() == old(writer).id(), final(writer)@.is_some(),
-            final(writer)@.unwrap().0 == linked.2@,
-            linked.2@.recorded_by(final(writer)@.unwrap().1),
-            S::is_link(linked.2@.marker()),
-            linked.2@.receipt().order == Ordering::Release,
-            linked.2@.receipt().timestamp > vacant,
-            linked.2@.successor().slot == claim.sample().link_slot,
-            linked.2@.successor().cell.loc() == claim.sample().successor_cell,
-            linked.2@.receipt().message_view.contains(old(view)@),
-            linked.3@.store_message_view.contains(linked.2@.receipt().message_view),
-            linked.3@.load_timestamp == claim.freeze().load_timestamp + 1,
-            update_success(*old(counter), *final(counter), linked.2@.receipt().message_view, final(view)@,
-                tail | RESIZING, wrapping_add(tail | RESIZING, RESIZING), Ordering::Release, linked.3@),
-            final(epochs).positions()[final(epochs).installed()] == claim.sample().logical_tail + claim.sample().window,
-            final(progress).positions().contains_key(final(progress).tip()),
-            final(progress).positions()[final(progress).tip()] == claim.sample().logical_tail + INCREMENT,
+            budget_id(*final(budget)) == shared.constant().cycle.id(),
+            budget_count(*final(budget)) == budget_count(*old(budget)) - RESIZING as nat,
+            shared.constant().batch_ok(
+                out.0@, next, custody.claim.sample().logical_tail, INCREMENT as int, final(view)@,
+            ),
+            out.1@ == custody.start_bound,
+            observations::start_bound_issued(out.1@, shared.constant().start_bounds),
+            observations::issued(out.2@, shared.constant().tail_reads),
+            out.2@.1@.0.observation().seen == final(view)@,
+            out.2@.1@.1 == custody.claim.sample().logical_tail + RESIZING,
         opens_invariants any
     )]
     pub(in crate::queues::core) unsafe fn mp_resize(
@@ -165,90 +165,158 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
         let core = self.core();
         proof_decl! {
             let ghost before = view@;
-            let ghost original = *ledger;
+            let tracked FreezeCustody {
+                mut claim, mut phase, mut take, share, link_right, cell,
+                vacant_stamp, mut successor, successor_empty, exchange, mut writer, reader,
+                head_read: _, start_bound, old_gen: _, old_meta,
+            } = custody;
             let ghost sample = claim.sample();
-            let ghost window = sample.window as int;
-            let tracked mut claim = claim;
             let tracked mut tickets = None;
             let tracked lease;
             let tracked packet;
         }
         let next = {
-            proof_with! { Tracked(ring), Tracked(&mut *take), Tracked(&mut *view),
+            proof_with! { Tracked(ring), Tracked(&mut take), Tracked(&mut *view),
             Tracked(&mut tickets), Tracked(None), Ghost(sample.logical_tail) => (Tracked(lease), Tracked(packet)) }
             self.allocate_chunk::<true>()
         };
         proof_decl! {
             let ghost allocated = view@;
-            let ghost previous = *chunk;
+            ThreadView::contains_trans(allocated, before, shared.constant().base);
+            ThreadView::contains_trans(allocated, before, claim.freeze().store_message_view);
             let ghost wrote;
         }
         {
-            proof_with! { Tracked(&mut *chunk), Tracked(&mut *view) => Ghost(wrote) }
-            padded_get(&core.producer).write_chunk(next);
+            proof_with! { Tracked(shared), Tracked(&mut phase), Tracked(&lease), Tracked(&claim),
+            Tracked(&mut *witness), Tracked(&mut *view) => Ghost(wrote) }
+            padded_get(&core.producer).mp_write_chunk(next);
         }
         proof_decl! {
             let ghost staged_view = view@;
             ThreadView::contains_trans(staged_view, allocated, before);
-            counter.get_timestamp_monotonic(allocated, before);
-            ledger.stage_chunk(&lease, &claim, *counter, previous, *chunk, allocated, staged_view, next, wrote);
-            state_later(*progress, *counter, *epochs, *epoch, *head, window, before, staged_view);
-            head.word().get_timestamp_monotonic(staged_view, before);
-            epoch.get_timestamp_monotonic(staged_view, before);
-            counter.get_timestamp_monotonic(staged_view, before);
+            ThreadView::contains_trans(staged_view, before, shared.constant().base);
+            ThreadView::contains_trans(staged_view, before, claim.freeze().store_message_view);
             let ghost installed;
         }
         {
-            proof_with! { Tracked(&mut claim), Tracked(&mut *epoch), Tracked(&mut *epochs), Tracked(&*counter),
-            Tracked(&*progress), Tracked(head), Tracked(&mut *view), Ghost(head_read), Ghost(window) => Ghost(installed) }
+            proof_with! { Tracked(shared), Tracked(&mut claim), Tracked(&mut phase),
+            Tracked(&mut *witness), Tracked(&mut *view) => Ghost(installed) }
             core.epoch_word()
-                .mp_install_won(tail, padded_get(&core.config).window());
+                .mp_install_shared::<T, S>(tail, padded_get(&core.config).window());
         }
         proof_decl! {
             let ghost installed_view = view@;
+            ThreadView::contains_trans(installed_view, staged_view, allocated);
+            ThreadView::contains_trans(installed_view, allocated, before);
+            ThreadView::contains_trans(installed_view, allocated, lease.initialized_at());
+            ThreadView::contains_trans(installed_view, before, old_meta.owner.1@.initialized_at());
             let tracked ready = view.weaken(lease.initialized_at());
             successor.get_timestamp_monotonic(installed_view, before);
-            slot_right_seen(shared.constant().prior, before, installed_view, vacant);
+            super::chunk_link::slot_right_seen(exchange.constant().prior, before, installed_view, vacant_stamp);
             lease.binds_pointer(next);
+            let tracked prior_lease = share.borrow().0.tracked_borrow();
             let tracked staged;
             let ghost published;
             let ghost written;
         }
         // SAFETY: The frozen producer has the live predecessor and its vacant LINK slot.
         unsafe {
-            proof_with! { Tracked(prior), Tracked(lease), Tracked(ready), Tracked(&mut *successor),
-            Tracked(&mut *view), Tracked(None), Tracked(None), Tracked(shared), Tracked(&mut *writer),
-            Tracked(cell), Ghost(empty), Ghost(vacant) => (Tracked(staged), Ghost(published), Ghost(written)) }
+            proof_with! { Tracked(prior_lease), Tracked(lease), Tracked(ready), Tracked(&mut successor),
+            Tracked(&mut *view), Tracked(None), Tracked(None), Tracked(&exchange), Tracked(&mut writer),
+            Tracked(&cell), Ghost(successor_empty), Ghost(vacant_stamp) => (Tracked(staged), Ghost(published), Ghost(written)) }
             self.link(prev, next, tail);
         }
         proof_decl! {
             let ghost linked_view = view@;
-            let tracked receipt = writer_publication(shared, writer, credit);
+            let tracked credit = create_open_invariant_credit();
+            let tracked receipt = writer_publication(&exchange, &writer, credit);
             receipt.expose_record(written);
-            assert(staged.custody() == ledger.identity(ledger.staged().unwrap()));
-            assert(receipt.successor() == staged.write());
             claim.record_link(&receipt, written);
-            state_later(*progress, *counter, *epochs, *epoch, *head, window, installed_view, linked_view);
-            counter.get_timestamp_monotonic(linked_view, installed_view);
-            chunk.get_timestamp_monotonic(linked_view, staged_view);
-            let ghost frozen = *counter;
-            let ghost staged_ledger = *ledger;
+            let tracked lease_new = staged.into_mp_lease(successor, *view);
+            later_vacancy(lease_new.chunk_value(), packet, allocated, linked_view);
+            let tracked (slots_vac, succ_new, Ghost(succ_empty_new), entry_new) = packet;
+            let ghost slots_new = lease_new.chunk_value().slot_values();
+            let ghost owner_new: LiveLease<T, S> = (Some(lease_new), Ghost(lease_new));
+            let tracked (life_new, consumer_share_new, reader_new, Ghost(key_new)) =
+                S::begin_vacant_life::<LiveLease<T, S>>(
+                    slots_new, slots_vac, (Some(lease_new), Ghost(lease_new)), sample.logical_tail / 2, view,
+                );
+            let ghost after_life = view@;
+            ThreadView::contains_trans(after_life, linked_view, installed_view);
+            ThreadView::contains_trans(after_life, installed_view, staged_view);
+            ThreadView::contains_trans(after_life, staged_view, allocated);
+            ThreadView::contains_trans(after_life, allocated, before);
+            let tracked (consumer_start_new, after_cs) = ViewAt::new_incl(
+                (consumer_share_new, reader_new, entry_new), *view,
+            );
+            *view = after_cs;
+            let tracked link_share = Loan::start(share, view).finish();
+            let tracked (cell_va, after_cell) = ViewAt::new_incl(cell, *view);
+            *view = after_cell;
+            let tracked link_word = reclaim_published(exchange, &writer, &reader);
+            let ghost succ_stamp = published.successor().cell.stamp();
+            let ghost succ_stored_at = published.successor().cell.stored_at();
+            let tracked (link_handoff, after_handoff) = ViewAt::new_incl(
+                FrozenLinkHandoff {
+                    link_right, link_share, cell: cell_va,
+                    successor, succ_stamp, succ_stored_at,
+                    publication: Ghost(published),
+                    next_gen: wrote.timestamp,
+                    freeze_stamp: claim.freeze().load_timestamp + 1,
+                },
+                *view,
+            );
+            *view = after_handoff;
+            ThreadView::contains_trans(view@, after_cell@, after_cs@);
+            ThreadView::contains_trans(view@, after_cs@, after_life);
+            ThreadView::contains_trans(view@, after_life, key_new.initial);
+            ThreadView::contains_trans(view@, after_life, linked_view);
+            ThreadView::contains_trans(view@, linked_view, installed_view);
+            ThreadView::contains_trans(view@, installed_view, staged_view);
+            ThreadView::contains_trans(view@, staged_view, allocated);
+            ThreadView::contains_trans(view@, allocated, before);
+            ThreadView::contains_trans(view@, before, claim.freeze().store_message_view);
+            ThreadView::contains_trans(view@, linked_view, claim.linked().unwrap().message_view);
+            ThreadView::contains_trans(view@, linked_view, published.receipt().message_view);
+            ThreadView::contains_trans(view@, linked_view, succ_stored_at);
+            ThreadView::contains_trans(view@, allocated, lease_new.initialized_at());
+            ThreadView::contains_trans(view@, allocated, take@.view);
+            succ_new.get_timestamp_monotonic(view@, linked_view);
+            link_word.get_timestamp_monotonic(view@, linked_view);
+            assert(successor.hist().contains_timestamp(succ_stamp));
+            lease_new.expose_allocation_identity();
+            lease_new.binds_pointer(next);
+            assert(published.successor().cell.lease.pointer() == next);
+            assert(successor.hist().get_value(succ_stamp) == Some(next));
+            let ghost meta_new = GenFixed {
+                key: key_new,
+                owner: owner_new,
+                share_id: consumer_share_new.id(),
+                instance: life_new.instance,
+                pointer: next,
+                born_tail_stamp: claim.freeze().load_timestamp + 2,
+                born_epoch_stamp: installed.timestamp,
+                successor_empty: succ_empty_new,
+            };
+            let tracked batch;
+            let tracked end_read;
             let ghost event;
         }
         // Reopen the tail after LINK and take the first slot of the successor.
         let _previous = {
-            proof_with! { Tracked(claim), Tracked(&mut *counter), Tracked(&mut *progress),
-            Tracked(&*epoch), Tracked(&*epochs), Tracked(head), Tracked(&mut *view), Ghost(window) => Ghost(event) }
-            core.tail_word().mp_finish_won()
+            proof_with! {
+                Tracked(shared), Tracked(&mut *budget), Tracked(claim), Tracked(phase),
+                Tracked(take), Tracked(link_word), Tracked(link_handoff), Tracked(life_new), Tracked(succ_new),
+                Ghost(succ_empty_new), Tracked(consumer_start_new), Ghost(meta_new),
+                Ghost(wrote.timestamp), Ghost(staged_view), Tracked(&mut *witness), Tracked(&mut *view)
+                => (Tracked(batch), Tracked(end_read), Ghost(event))
+            }
+            core.tail_word().mp_finish_shared::<T, S>()
         };
         proof_decl! {
-            ledger.reopen(*chunk, frozen, *counter, linked_view, view@, _previous,
-                wrapping_add(_previous, RESIZING), event);
-            assert(ledger.knows(wrote.timestamp));
-            ledger.extends_transitive(original, staged_ledger);
-            later_vacancy(staged.custody().chunk_value(), packet, allocated, view@);
+            ThreadView::contains_trans(view@, after_handoff@, before);
         }
-        proof_with! { |= (Tracked(staged), Tracked(packet), Ghost(published), Ghost(event)) }
+        proof_with! { |= (Tracked(batch), Tracked(start_bound), Tracked(end_read), Ghost(event)) }
         next
     }
 }

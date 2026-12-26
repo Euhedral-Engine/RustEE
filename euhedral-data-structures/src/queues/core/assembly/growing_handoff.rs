@@ -15,7 +15,13 @@ use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, Stage
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::vacancy::{live_accepts, vacant_chunk};
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::{EntryRight, HeadCursor, HeadRight};
+use crate::queues::sp_access::verus::multi_producer::head_cover::{
+    head_append_keeps_from_link, head_covered,
+};
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::{
+    EntryRight, HeadCursor, HeadRight, MpTailHistory, ResizeClaim,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_access::CellLease;
 #[cfg(verus_keep_ghost)]
@@ -86,6 +92,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             handoff.1@.boundary.activation() == old(entry).activation(),
             store_release(old(right).word(), final(right).word(), handoff.1@.after_reset,
                 handoff.1@.boundary.floor().seen, head, handoff.1@.head.timestamp, handoff.1@.head.message_view),
+            handoff.1@.head.message_view.contains(publication.receipt().message_view),
             successor_entry_completed(*old(entry), *final(entry), handoff.1@.boundary,
                 handoff.1@.entry, handoff.1@.after_entry, final(view)@),
             handoff.1@.followed.before() == old(view)@,
@@ -200,7 +207,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(view), Tracked(&successor), Ghost(follow_receipt) => (Tracked(boundary), Ghost(head_write)) }
             padded_get(&self.consumer).advance_chunk_boundary(next, head);
         }
-        proof_decl! { let ghost head_view = view@; let ghost boundary_receipt = boundary; }
+        proof_decl! {
+            let ghost head_view = view@;
+            let ghost boundary_receipt = boundary;
+            ThreadView::contains_trans(head_write.message_view, follow_receipt.after(), before);
+            ThreadView::contains_trans(head_write.message_view, before, publication.receipt().message_view);
+        }
         // SAFETY: The successor is installed in the exact cursor owned by this consumer.
         unsafe {
             proof_with! { Tracked(&*pointer), Tracked(&successor), Tracked(entry), Tracked(view),
@@ -251,3 +263,48 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ()
     }
 }
+
+verus! {
+
+/// Discharges `head_covered` across `Core::sc_advance_chunk`'s boundary head store at position `L`
+/// using the pre-freeze unfrozen tail write `t_unfrozen = claim.freeze().load_timestamp`, without
+/// requiring the resizer's reopening `mp_finish_won` / `mp_finish_shared` to have executed yet.
+pub(in crate::queues) proof fn sc_advance_chunk_keeps_head_covered<T, S: SlotStorage<T>>(
+    tails: MpTailHistory,
+    tail: AtomicPointsTo<i64>,
+    prior_head: HeadRight,
+    after_head: HeadRight,
+    head_word: i64,
+    handoff: HandoffEvents<Chunk<T, S>>,
+    publication: LinkPublication<Chunk<T, S>, S::MarkerWord>,
+    claim: ResizeClaim,
+    boundary_pos: int,
+)
+    requires
+        head_covered(tails, tail, prior_head),
+        prior_head.valid(),
+        after_head.valid(),
+        after_head.positions() == prior_head.positions().insert(handoff.head.timestamp, boundary_pos),
+        !prior_head.positions().contains_key(handoff.head.timestamp),
+        store_release(
+            prior_head.word(), after_head.word(), handoff.after_reset,
+            handoff.boundary.floor().seen, head_word, handoff.head.timestamp, handoff.head.message_view,
+        ),
+        handoff.head.message_view.contains(publication.receipt().message_view),
+        boundary_pos <= claim.sample().logical_tail,
+        tails.positions().contains_key(claim.freeze().load_timestamp),
+        tails.positions()[claim.freeze().load_timestamp] == claim.sample().logical_tail,
+        tail.hist().value(claim.freeze().load_timestamp) & crate::queues::queue_utils::RESIZING == 0,
+        claim.freeze().store_message_view.contains(tail.hist().thread_view(claim.freeze().load_timestamp)),
+        publication.receipt().message_view.contains(claim.freeze().store_message_view),
+    ensures
+        head_covered(tails, tail, after_head),
+{
+    assert(after_head.positions().dom() =~= prior_head.positions().dom().insert(handoff.head.timestamp));
+    head_append_keeps_from_link(
+        tails, tail, prior_head, after_head, head_word,
+        handoff.head.timestamp, handoff.head.message_view, publication.receipt().message_view, claim,
+    );
+}
+
+} // verus!

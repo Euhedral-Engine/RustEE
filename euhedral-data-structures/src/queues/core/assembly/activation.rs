@@ -44,6 +44,7 @@ pub(in crate::queues) open spec fn unpacked_slots_valid<S: Sealed>(
     slots: Seq<S>, unpacked: UnpackedInitialSlots<S>,
 ) -> bool {
     &&& slots.len() <= usize::MAX
+    &&& S::slots_unpacked(slots, unpacked.0, unpacked.1, unpacked.2@, unpacked.3@)
     &&& forall|i: usize| #[trigger] unpacked.0.contains_key(i) <==> i < slots.len()
     &&& forall|i: usize| #[trigger] unpacked.1.contains_key(i) <==> i < slots.len()
     &&& forall|i: usize| #[trigger] unpacked.2@.contains_key(i) <==> i < slots.len()
@@ -53,6 +54,9 @@ pub(in crate::queues) open spec fn unpacked_slots_valid<S: Sealed>(
         &&& unpacked.1[i].loc() == slots[i as int].link_location()
         &&& unpacked.1[i].hist().is_singleton(unpacked.2@[i], (S::link_vacancy(), unpacked.1[i].hist().thread_view(unpacked.2@[i])))
         &&& unpacked.1[i].get_timestamp(unpacked.3@) matches Some(seen) && unpacked.2@[i] <= seen
+        &&& unpacked.3@.contains(unpacked.1[i].hist().thread_view(unpacked.2@[i]))
+        &&& unpacked.1[i].hist().is_max_timestamp(unpacked.2@[i])
+        &&& unpacked.1[i].get_timestamp(unpacked.1[i].hist().thread_view(unpacked.2@[i])) matches Some(ts) && unpacked.2@[i] <= ts
     }
 }
 
@@ -206,6 +210,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let stamp = tickets.positions().tail_stamp;
         let limit = tickets.positions().epoch_stamp;
         &&& head == initial_head && entry == marker && entry.current_for(tickets) && entry.entered(head)
+        &&& head.valid() && head.positions().contains_key(head.tip()) && head.positions()[head.tip()] == 0
         &&& tail == tickets.tail_word() && epoch == tickets.epoch_word()
         &&& tail.loc() == self.tail_counter().loc() && epoch.loc() == self.epoch_counter().loc()
         &&& head.word().loc() == self.head_counter().loc()
@@ -216,6 +221,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& epochs.positions() == Map::empty().insert(limit, words@.window() as int)
         &&& tail.hist().is_singleton(stamp, (0, tail.hist().thread_view(stamp)))
         &&& epoch.hist().is_singleton(limit, (words@.window(), epoch.hist().thread_view(limit)))
+        &&& tail.get_timestamp(tail.hist().thread_view(stamp)) == Some(stamp)
+        &&& epoch.get_timestamp(epoch.hist().thread_view(limit)) == Some(limit)
         &&& producer_state(tails, tail, epochs, epoch, head, words@.window() as int, seen@)
         &&& seen@.contains(before) && seen@.contains(lease.initialized_at())
         &&& lease.binds(first.0@.pointer()) && lease.chunk_value().slot_values() == first.0@.slot_values()
@@ -229,6 +236,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& sees_latest(chunk, seen@, ledger.generation_at(stamp))
         &&& sees_latest(tail, seen@, stamp) && sees_latest(epoch, seen@, limit)
         &&& sees_latest(head.word(), seen@, head.tip())
+        &&& seen@.contains(tail.hist().thread_view(stamp))
+        &&& seen@.contains(head.word().hist().thread_view(head.tip()))
         &&& ledger.valid(chunk, tail) && ledger.tail() == tail.loc() && ledger.chunk() == chunk.loc()
         &&& ledger.base() == seen@ && ledger.slots() == self.ring_layout().slots()
         &&& ledger.tip() == stamp && ledger.staged().is_none()
@@ -266,7 +275,96 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         epoch.get_timestamp_monotonic(seen@, before@);
         head.word().get_timestamp_monotonic(seen@, before@);
         ThreadView::contains_trans(seen@, ready@, lease.initialized_at());
+        ThreadView::contains_trans(seen@, before@, head.word().hist().thread_view(head.tip()));
+        ThreadView::contains_trans(seen@, head.word().hist().thread_view(head.tip()), tail.hist().thread_view(stamp));
         (counters, (lease, front, chunk, next, vacant), ledger, head, entry, seen)
+    }
+
+    /// Consume the initial words and slots of a bounded multi-producer Core while the Core retains
+    /// its stationary first chunk.
+    pub(in crate::queues) proof fn start_bounded_mp(
+        &self, capacity: u64, tracked start: BoundedStart<T, S>,
+    ) -> (tracked out: (
+        FirstChunkSlots<T, S>,
+        MpCounters,
+        ChunkGenerations<T, S>,
+        HeadRight,
+        EntryCache,
+        ViewSeen,
+    ))
+        requires self.starts_bounded(capacity, start) || self.starts_bounded_unpacked(capacity, start),
+        ensures
+            ({
+                let (slots, (tail, epoch, words, tails, epochs), ledger, head, entry, seen) = out;
+                let stamp = tails.tip();
+                let limit = epochs.tip();
+                let lease = self.bounded_lease();
+                let chunk = self.bounded_tail_word();
+                let generation = self.bounded_tail_stamp();
+                &&& self.has_bounded_chunk()
+                &&& self.owns_first_chunk_slots(slots)
+                &&& slots.0@ == start.binding()
+                &&& self.retains_first_chunk(slots.0@.pointer(), slots.0@.slot_values())
+                &&& lease.binds(slots.0@.pointer())
+                &&& lease.chunk_value().slot_values() == slots.0@.slot_values()
+                &&& tail.loc() == self.tail_counter().loc() && epoch.loc() == self.epoch_counter().loc()
+                &&& head.word().loc() == self.head_counter().loc()
+                &&& words@.tail() == tail.loc() && words@.epoch() == epoch.loc() && words@.head() == head.word().loc()
+                &&& words@.bounded() && self.configuration().bounded_mode()
+                &&& self.configuration().valid_credit_window()
+                &&& words@.window() == self.configuration().credit_window()
+                &&& words@.window() as int == 2 * capacity as int
+                &&& words@.window() as int <= 2 * (self.ring_layout().slots() as int - 1)
+                &&& self.ring_layout().slots() == crate::queues::queue_utils::rounded_slots((capacity + 1) as u64)
+                &&& chunk.loc() == self.tail_chunk_loc()
+                &&& tails.positions() == Map::empty().insert(stamp, 0int)
+                &&& epochs.installed() == limit && epochs.positions() == Map::empty().insert(limit, words@.window() as int)
+                &&& tail.hist().is_singleton(stamp, (0, tail.hist().thread_view(stamp)))
+                &&& epoch.hist().is_singleton(limit, (words@.window(), epoch.hist().thread_view(limit)))
+                &&& tail.get_timestamp(tail.hist().thread_view(stamp)) == Some(stamp)
+                &&& epoch.get_timestamp(epoch.hist().thread_view(limit)) == Some(limit)
+                &&& head.valid() && head.positions().contains_key(head.tip()) && head.positions()[head.tip()] == 0
+                &&& producer_state(tails, tail, epochs, epoch, head, words@.window() as int, seen@)
+                &&& seen@.contains(lease.initialized_at())
+                &&& seen@.contains(self.bounded_tail_view())
+                &&& sees_latest(chunk, seen@, generation)
+                &&& sees_latest(tail, seen@, stamp) && sees_latest(epoch, seen@, limit)
+                &&& sees_latest(head.word(), seen@, head.tip())
+                &&& seen@.contains(tail.hist().thread_view(stamp))
+                &&& seen@.contains(head.word().hist().thread_view(head.tip()))
+                &&& ledger.valid(chunk, tail) && ledger.tail() == tail.loc() && ledger.chunk() == chunk.loc()
+                &&& ledger.base() == seen@ && ledger.slots() == self.ring_layout().slots()
+                &&& ledger.tip() == stamp && ledger.staged().is_none()
+                &&& ledger.generation_at(stamp) == generation
+                &&& ledger.knows(generation) && ledger.identity(generation) == lease
+                &&& chunk.hist().is_singleton(generation, (slots.0@.pointer(), chunk.hist().thread_view(generation)))
+            }),
+    {
+        broadcast use {group_view_history, group_thread_view_axioms};
+        let tracked (slots, tickets, head, entry, words_seen, alloc_seen, tail_view) =
+            self.into_bounded_start_with_tail_view(capacity, start);
+        self.first_slot_custody(slots);
+        let pointer = slots.0@.pointer();
+        self.expose_bounded_tail(pointer, slots.0@.slot_values());
+        let ghost lease = self.bounded_lease();
+        let ghost chunk = self.bounded_tail_word();
+        let ghost chunk_stamp = self.bounded_tail_stamp();
+        let tracked counters = producer_state_start(tickets, head, words_seen@);
+        let tracked seen = words_seen.join(alloc_seen).join(tail_view);
+        let (tail, epoch, words, tails, epochs) = counters;
+        state_later(tails, tail, epochs, epoch, head, words@.window() as int, words_seen@, seen@);
+        let stamp = tickets.positions().tail_stamp;
+        assert(tail.hist().value(stamp) == 0);
+        assert(0i64 & RESIZING == 0) by (compute);
+        ThreadView::contains_trans(seen@, alloc_seen@, lease.initialized_at());
+        let tracked ledger = ChunkGenerations::start_ghost(chunk, tail, chunk_stamp, stamp, pointer, tail_view@, seen@, lease);
+        chunk.get_timestamp_monotonic(seen@, tail_view@);
+        tail.get_timestamp_monotonic(seen@, words_seen@);
+        epoch.get_timestamp_monotonic(seen@, words_seen@);
+        head.word().get_timestamp_monotonic(seen@, words_seen@);
+        ThreadView::contains_trans(seen@, words_seen@, head.word().hist().thread_view(head.tip()));
+        ThreadView::contains_trans(seen@, head.word().hist().thread_view(head.tip()), tail.hist().thread_view(stamp));
+        (slots, counters, ledger, head, entry, seen)
     }
 }
 
@@ -281,6 +379,7 @@ pub tracked struct BoundedStart<T, S: SlotStorage<T>> {
     pub(super) tracked words: InitialQueueWords,
     pub(super) tracked allocation_seen: ViewSeen,
     pub(in crate::queues) tracked reader_auth: Option<GhostVarAuth<ReaderProgress>>,
+    pub(super) tracked tail_view: ViewSeen,
 }
 
 impl<T, S: SlotStorage<T>> BoundedStart<T, S> {

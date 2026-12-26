@@ -9,13 +9,15 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::returned::{
-    Pending, Published, delivered, occurrence, publication, ready,
+    Pending, Published, authenticated, delivered, occurrence, publication, ready,
 };
+#[cfg(verus_keep_ghost)]
+use crate::queues::queue_utils::INCREMENT;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::TailReservation;
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::multi_producer::shared::{
-    Batch, Grant, Sample, Shared, Window,
+use crate::queues::sp_access::verus::multi_producer::live::{
+    GenFixed, LiveBatch, LiveGrant, LiveShared,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_physical::tickets::TicketInstance;
@@ -32,45 +34,58 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
-    pub(in crate::queues) open spec fn publication_window(
-        &self, window: Window<T, S>, shared: &Shared<T, S>, instance: TicketInstance,
+    pub(in crate::queues) open spec fn live_publication_ready(
+        &self, shared: &LiveShared<T, S>,
     ) -> bool {
-        &&& window.active() && window.instance == instance
-        &&& (shared.constant() == window.context(None)
-            || (window.cursor_only && exists |id| shared.constant() == #[trigger] window.context(Some(id))))
-        &&& self.tail_counter().loc() == window.words.tail()
-        &&& self.tail_chunk_loc() == window.chunk.loc() && self.epoch_counter().loc() == window.words.epoch()
-        &&& window.key.slots() == self.ring_layout().slots()
+        let key = shared.constant();
+        &&& key.observer.is_none() || key.cursor_only
+        &&& self.tail_counter().loc() == key.words.tail()
+        &&& self.epoch_counter().loc() == key.words.epoch()
+        &&& self.head_counter().loc() == key.words.head()
+        &&& self.tail_chunk_loc() == key.chunk_loc
+        &&& key.slots == self.ring_layout().slots()
         &&& exists |shift: nat| shift <= 30 && self.ring_layout().slots() == #[trigger] pow2(shift)
-        &&& S::accepts(window.key, window.owner@.chunk_value().slot_values())
     }
 
     /// Connect the actual winner and offset to the complete native ticket, before masking.
     pub(in crate::queues) proof fn prepare_publication(
-        &self, window: Window<T, S>, shared: &Shared<T, S>, tracked instance: TicketInstance,
-        winner: TailReservation, tracked grant: Grant<T, S>, position: i64, offset: int,
-        granted: ThreadView, seen: ThreadView,
+        &self, shared: &LiveShared<T, S>, generation: nat, meta: GenFixed<T, S>,
+        tracked instance: TicketInstance, winner: TailReservation, tracked grant: LiveGrant<T, S>,
+        position: i64, offset: int, granted: ThreadView, seen: ThreadView,
     ) -> (tracked request: Pending<S, Chunk<T, S>>)
         requires
-            self.publication_window(window, shared, instance),
-            window.owner@.binds(window.pointer), winner.interval().0 == window.words.tail(),
-            window.granted(winner, grant.0.right().position, grant, granted),
+            self.live_publication_ready(shared),
+            instance == meta.instance,
+            meta.owner.1@.binds(meta.pointer),
+            meta.owner.1@.chunk_value().slot_values().len() == shared.constant().slots,
+            shared.constant().words.bounded() ==> meta.owner.0.is_none() && self.has_bounded_chunk() && self.bounded_lease() == meta.owner.1@,
+            !shared.constant().words.bounded() ==> meta.owner.0 == Some(meta.owner.1@),
+            S::accepts(meta.key, meta.owner.1@.chunk_value().slot_values()),
+            meta.key.slots() == shared.constant().slots,
+            winner.interval().0 == shared.constant().words.tail(),
+            shared.constant().grant_ok(winner, generation, meta, grant.0.right().position, grant, granted),
             0 <= offset, winner.interval().2 + 2 * offset == 2 * grant.0.right().position < winner.interval().3,
             represents(position, 2 * grant.0.right().position),
-            seen.contains(granted), seen.contains(window.owner@.initialized_at()), seen.contains(window.key.initial),
+            seen.contains(granted), seen.contains(meta.owner.1@.initialized_at()),
         ensures
-            self.publishing(shared, request, window.pointer, position, seen),
-            request.winner == winner, request.generation == window.generation,
-            request.offset == offset, request.grant == grant,
-            request.instance == instance, request.key == window.key, request.id == window.id,
+            self.publishing(shared, request, meta.pointer, position, seen),
+            request.winner == winner, request.generation == generation,
+            request.offset == offset, request.grant == (grant.0, grant.1),
+            request.receipt == grant.2,
+            request.instance == instance, request.key == meta.key, request.id == meta.share_id,
     {
         let p = grant.0.right().position;
         self.index_in_ring(position, p);
-        Pending { instance, key: window.key, id: window.id, generation: window.generation, winner, grant, offset }
+        ThreadView::contains_trans(seen, granted, grant.0.right().mark@.seen);
+        let tracked (slot_grant, cell, receipt) = grant;
+        Pending {
+            instance, key: meta.key, id: meta.share_id, generation, winner,
+            grant: (slot_grant, cell), receipt, offset,
+        }
     }
 
     pub(in crate::queues) open spec fn publishing(
-        &self, shared: &Shared<T, S>, pending: Pending<S, Chunk<T, S>>,
+        &self, shared: &LiveShared<T, S>, pending: Pending<S, Chunk<T, S>>,
         chunk: *mut Chunk<T, S>, position: i64, seen: ThreadView,
     ) -> bool {
         &&& self.tail_counter().loc() == pending.winner.interval().0
@@ -90,10 +105,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         reason = "the receipt erases from the native write"
     )]
     #[verus_spec(
-        with Tracked(shared): Tracked<&Shared<T, S>>, Tracked(request): Tracked<Pending<S, Chunk<T, S>>>,
+        with Tracked(shared): Tracked<&LiveShared<T, S>>, Tracked(request): Tracked<Pending<S, Chunk<T, S>>>,
             Tracked(seen): Tracked<&mut ViewSeen> -> event: Tracked<Published<S, Chunk<T, S>>>
         requires self.publishing(shared, request, chunk, position, old(seen)@),
-        ensures delivered(event@, request, item, old(seen)@, final(seen)@), final(seen)@.contains(old(seen)@),
+        ensures
+            delivered(event@, request, item, old(seen)@, final(seen)@),
+            authenticated::<T, S, Chunk<T, S>>(
+                shared.constant(), event@, request.generation, request.grant.0.right().position,
+                request.grant.0.right().mark.id(), item, final(seen)@,
+            ),
+            final(seen)@.contains(old(seen)@),
     )]
     pub(in crate::queues) unsafe fn mp_publish(
         &self,
@@ -113,24 +134,26 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// A successful single reservation grants the vacant slot of this ticket.
     #[inline(always)]
     #[verus_spec(result =>
-        with Tracked(shared): Tracked<&Shared<T, S>>, Tracked(instance): Tracked<TicketInstance>,
-            Tracked(batch): Tracked<Batch<T, S>>, Tracked(seen): Tracked<&mut ViewSeen>,
-            Ghost(window): Ghost<Window<T, S>>, Ghost(sample): Ghost<Sample>
+        with Tracked(shared): Tracked<&LiveShared<T, S>>,
+            Tracked(batch): Tracked<LiveBatch<T, S>>, Tracked(seen): Tracked<&mut ViewSeen>
             -> event: Tracked<Published<S, Chunk<T, S>>>
         requires
-            self.publication_window(window, shared, instance),
-            window.tail_read(sample.0), window.issued(sample, batch, 2, old(seen)@),
-            chunk == window.pointer, tail == sample.0.1@.0.observation().ticket,
-            old(seen)@.contains(window.key.initial),
+            self.live_publication_ready(shared),
+            shared.constant().batch_ok(batch, chunk, batch.0.interval().2, INCREMENT as int, old(seen)@),
+            shared.constant().words.bounded() ==> self.has_bounded_chunk() && self.bounded_lease() == batch.2@.owner.1@,
+            represents(tail, batch.0.interval().2),
         ensures
             result == Ok(()), final(seen)@.contains(old(seen)@),
             ({
-                let p = sample.0.1@.1 / 2;
-                let grant = batch.1[p];
-                &&& occurrence(event@, batch.0, window.generation, 0, p, grant.0.right().mark.id(), item)
+                let p = batch.0.interval().2 / 2;
+                let grant = batch.4[p];
+                &&& occurrence(event@, batch.0, batch.1@, 0, p, grant.0.right().mark.id(), item)
+                &&& authenticated::<T, S, Chunk<T, S>>(
+                    shared.constant(), event@, batch.1@, p, grant.0.right().mark.id(), item, final(seen)@,
+                )
                 &&& delivered(event@, Pending {
-                    instance, key: window.key, id: window.id, generation: window.generation,
-                    winner: batch.0, grant, offset: 0,
+                    instance: batch.3, key: batch.2@.key, id: batch.2@.share_id, generation: batch.1@,
+                    winner: batch.0, grant: (grant.0, grant.1), receipt: grant.2, offset: 0,
                 }, item, old(seen)@, final(seen)@)
             }),
     )]
@@ -142,13 +165,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ) -> Result<(), T> {
         proof_decl! {
             let ghost before = seen@;
-            let ghost p = sample.0.1@.1 / 2;
-            let tracked (winner, mut grants) = batch;
+            let ghost start_pos = batch.0.interval().2;
+            let ghost p = start_pos / 2;
+            let tracked (winner, Ghost(generation), Ghost(meta), instance, mut grants) = batch;
             assert(grants.contains_key(p));
             let tracked grant = grants.tracked_remove(p);
             ThreadView::contains_refl(before);
-            let tracked request = self.prepare_publication(window, shared, instance, winner, grant, tail,
-                0, before, before);
+            let tracked request = self.prepare_publication(
+                shared, generation, meta, instance, winner, grant, tail, 0, before, before,
+            );
             let tracked event;
         }
         // SAFETY: The reservation still owns the original chunk and its claimed position.

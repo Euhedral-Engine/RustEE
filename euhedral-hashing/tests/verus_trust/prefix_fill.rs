@@ -10,21 +10,21 @@ pub(super) fn prefix_fill_source_problems(
     tokens: &[Token],
 ) -> Vec<(usize, String)> {
     let methods: &[(&[Token], &str, &str)] = match path {
-        "euhedral-data-structures/src/queues/core.rs" => &[
-            (
-                tokens,
-                "sp_fill",
-                "200eab05bccf7c4be78a6c6f7bf42c97d9cbb43a948b3cd10e07f3ec6e39efd7",
-            ),
+        "euhedral-data-structures/src/queues/core.rs" => &[(
+            tokens,
+            "sp_fill",
+            "200eab05bccf7c4be78a6c6f7bf42c97d9cbb43a948b3cd10e07f3ec6e39efd7",
+        )],
+        "euhedral-data-structures/src/queues/core/assembly/mp_reserve.rs" => &[
             (
                 tokens,
                 "mp_fill",
-                "6653f643e94d553498651a9ca8aa0ef72e7a786cb4a9e5a38382619e40471917",
+                "7c03d12963953925a113f946201cb77e1a495122e5a8f64f2a79881d801ae2a9",
             ),
             (
                 tokens,
                 "mp_reserve",
-                "abd07feacde8133c25ff3c9d816a39b97795b0345e9a84702d728c741a3b53dd",
+                "f860de3f9b2386ba88349b37da082c274b56888acd68398e6ebf11731fe82980",
             ),
         ],
         "euhedral-data-structures/src/queues/vec_prefix.rs" => &[(
@@ -41,11 +41,14 @@ pub(super) fn prefix_fill_source_problems(
             "fill",
             "cb6c4096c7c938d9d788d819951c90ce5b64178204be3cdce6f8b66782de5432",
         )],
-        "euhedral-data-structures/src/queues/queue/mpmc.rs" => &[(
-            unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {")
-                .unwrap_or(&[]),
+        "euhedral-data-structures/src/queues/queue/role_types/multi_producer.rs" => &[(
+            unique_item_body(
+                tokens,
+                "#[verus_verify] impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {",
+            )
+            .unwrap_or(&[]),
             "fill",
-            "cdcddc5bce099e4738681a1c5ef0ef10c59ef1ab58c80b6fddc5d8ceb3617390",
+            "98ce70c490dd7d316e0d1de800687a12345cba77f455e218cb5f7d3d81814f24",
         )],
         _ => return Vec::new(),
     };
@@ -70,45 +73,39 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
     let (_, _, sources) = read_workspace();
     for (name, original, replacement, method) in [
         (
-            "core.rs",
+            "core/assembly/mp_reserve.rs",
             "self.mp_publish_batch(chunk, tail, &mut drain, count);",
             "self.mp_publish_batch(chunk, 0, &mut drain, count);",
             "mp_fill",
         ),
         (
-            "core.rs",
-            "let count = mp_fill_count(count);",
-            "let count = mp_fill_count(count) + 1;",
+            "core/assembly/mp_reserve.rs",
+            "crate::queues::queue_utils::mp_fill_count(count)",
+            "crate::queues::queue_utils::mp_fill_count(count) + 1",
             "mp_fill",
         ),
         (
-            "core.rs",
+            "core/assembly/mp_reserve.rs",
             "count: INCREMENT,",
             "count: 2 * INCREMENT,",
             "mp_reserve",
         ),
         (
-            "core.rs",
-            "\n                    let Some(growing) = self.growing() else {",
-            "\n                    let growing = self.growing().unwrap(); if false {",
+            "core/assembly/mp_reserve.rs",
+            "chunk: next_chunk,",
+            "chunk: core::ptr::null_mut(),",
             "mp_reserve",
         ),
         (
-            "core.rs",
-            "if growing.core().tail.mp_freeze(tail).is_ok() {",
-            "if !self.config.is_bounded() { return Reservation::Full; } if growing.core().tail.mp_freeze(tail).is_ok() {",
+            "core/assembly/mp_reserve.rs",
+            "self.mp_try_claim_branch::<SINGLE>(tail, limit, chunk, wanted)",
+            "self.mp_try_claim_branch::<SINGLE>(tail, limit, chunk, INCREMENT)",
             "mp_reserve",
         ),
         (
-            "core.rs",
-            ".mp_try_claim::<SINGLE>(tail, limit, chunk, wanted)",
-            ".mp_try_claim::<SINGLE>(tail, limit, chunk, INCREMENT)",
-            "mp_reserve",
-        ),
-        (
-            "core.rs",
-            "let Some((tail, epoch, chunk)) = self.mp_sample() else {",
-            "let _ = self.shared.pool.pop(); let Some((tail, epoch, chunk)) = self.mp_sample() else {",
+            "core/assembly/mp_reserve.rs",
+            "self.mp_sample()",
+            "{ let _ = self.shared.pool.pop(); self.mp_sample() }",
             "mp_reserve",
         ),
         (
@@ -130,9 +127,9 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
             "fill",
         ),
         (
-            "queue/mpmc.rs",
-            "unsafe { self.core.mp_fill(items) }",
-            "unsafe { self.core.sp_fill(items) }",
+            "queue/role_types/multi_producer.rs",
+            "self.core.mp_fill(items)",
+            "self.core.sp_fill(items)",
             "fill",
         ),
     ] {
@@ -204,14 +201,20 @@ fn an_ordinary_reservation_uses_its_own_three_reads_and_the_shared_claim() {
         (
             "sp_access/native/shared_sample",
             "mp_read_tail",
-            "Ordering::Acquire, Tracked(&mut *view), Tracked(&cursor.0)",
-            "Ordering::Relaxed, Tracked(&mut *view), Tracked(&cursor.0)",
+            "Ordering::Acquire, Tracked(&mut *view), Tracked(&state.tail)",
+            "Ordering::Relaxed, Tracked(&mut *view), Tracked(&state.tail)",
         ),
         (
             "sp_access/native/shared_sample",
             "mp_read_epoch",
-            "Tracked(&words.0)",
-            "Tracked(&cursor.0)",
+            "Tracked(&state.epoch)",
+            "Tracked(&state.tail)",
+        ),
+        (
+            "sp_access/native/shared_sample",
+            "mp_read_head",
+            "Tracked(&state.head.0)",
+            "Tracked(&state.tail)",
         ),
         (
             "core/storage/mp_batch",

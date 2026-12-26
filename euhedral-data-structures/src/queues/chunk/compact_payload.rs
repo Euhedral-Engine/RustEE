@@ -299,6 +299,31 @@ impl<T: CompactPointer> PointerSlot<T> {
         verus_exec_expr! { unsafe { native::borrow(word, Tracked(&readable.lease), Tracked(view)) } }
     }
 
+    /// # Safety
+    ///
+    /// The caller cleared the slot word and owns the matching readable lease.
+    #[inline(always)]
+    #[verus_spec(value =>
+        with Tracked(readable): Tracked<CompactRead<T>>, Tracked(view): Tracked<&ViewSeen>,
+            Ghost(point): Ghost<AtomicPointsTo<*mut u8>>
+        requires
+            readable.matches(self, point),
+            raw == readable.raw(),
+            view@.contains(readable.required_view()),
+        ensures value == readable.item(),
+        opens_invariants any
+        no_unwind
+    )]
+    pub(super) unsafe fn recover_read(&self, raw: *mut u8) -> T {
+        proof! {
+            euhedral_weak_memory::thread_view::ThreadView::contains_trans(
+                view@, readable.required_view(), readable.lease.initialized_at(),
+            );
+        }
+        // SAFETY: The matching lease carries the original pointer and exclusive ownership.
+        verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease), Tracked(view)) } }
+    }
+
     #[inline(always)]
     #[verus_spec(value =>
         with Tracked(lease): Tracked<CompactLease<T>>, Tracked(view): Tracked<&ViewSeen>

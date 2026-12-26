@@ -36,7 +36,10 @@ impl MpEpochHistory {
         requires record@.valid(*epoch),
         ensures out == record@,
     {
-        Self { word: record@.word, positions: record@.positions, tip: record@.tip, installed: record@.installed }
+        Self {
+            word: record@.word, positions: record@.positions,
+            tip: record@.tip, installed: record@.installed,
+        }
     }
 
     pub(in crate::queues) closed spec fn word(self) -> CellId { self.word }

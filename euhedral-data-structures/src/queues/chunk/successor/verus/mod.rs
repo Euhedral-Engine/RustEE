@@ -122,6 +122,23 @@ impl<T, S: SlotStorage<T>> StagedSuccessor<T, S> {
         ThreadView::contains_trans(view@, self.write().cell.stored_at(), lease.initialized_at());
         lease
     }
+
+    /// Recovers the staged chunk lease before reopening a multi-producer resize so the new
+    /// generation's `Life` can distribute fractional allocation shares across all slots and the consumer.
+    pub(in crate::queues) proof fn into_mp_lease(
+        tracked self, point: AtomicPointsTo<*mut Chunk<T, S>>, tracked view: ViewSeen,
+    ) -> (tracked lease: ChunkLease<T, S>)
+        requires self.matches(point), view@.contains(self.write().cell.stored_at()),
+        ensures
+            self.write().cell.matches(point),
+            lease == self.custody(),
+            lease.binds(self.write().cell.lease.pointer()),
+            lease.allocation_identity() == self.write().cell.lease,
+            view@.contains(lease.initialized_at()),
+    {
+        self.match_write(point);
+        self.into_owned(point, view)
+    }
 }
 
 pub(in crate::queues) tracked struct SuccessorRead<T> {

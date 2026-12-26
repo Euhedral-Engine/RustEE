@@ -57,13 +57,29 @@ impl<R, E, V> Life<R, E, V> {
         (Self::unpack(state.0, instance), state.1)
     }
 
+    pub(in crate::queues) closed spec fn spec_pack(self) -> LifeParts<R, E, V> {
+        ((Ghost(self), (self.next, self.tickets)),
+            ((self.reader, (self.marks, self.shelved)), ((self.records, self.links), (self.vacant, self.points))))
+    }
+
     pub(in crate::queues) closed spec fn from_parts(parts: LifeParts<R, E, V>) -> Self {
         let ((snapshot, (next, tickets)), ((reader, (marks, shelved)), ((records, links), (vacant, points)))) = parts;
         Self { next, tickets, reader, marks, shelved, records, links, vacant, points, ..snapshot@ }
     }
 
+    pub(in crate::queues) proof fn borrow_reader_parts(tracked parts: &LifeParts<R, E, V>)
+        -> (tracked reader: &GhostVarAuth<Reader<R, E>>)
+        ensures *reader == Self::from_parts(*parts).reader,
+    {
+        &parts.1.0.0
+    }
+
+    pub(in crate::queues) proof fn from_parts_spec_pack(self)
+        ensures Self::from_parts(self.spec_pack()) == self,
+    {}
+
     pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: LifeParts<R, E, V>)
-        ensures Self::from_parts(parts) == self,
+        ensures parts == self.spec_pack(), Self::from_parts(parts) == self,
     {
         ((Ghost(self), (self.next, self.tickets)),
             ((self.reader, (self.marks, self.shelved)), ((self.records, self.links), (self.vacant, self.points))))

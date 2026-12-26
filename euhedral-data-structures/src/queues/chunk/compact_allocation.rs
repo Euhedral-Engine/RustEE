@@ -97,6 +97,8 @@ proof fn unpack_compact_prefix<T: CompactPointer>(
             &&& out.1[i].hist().is_singleton(out.2@[i], (ptr::null_mut::<u8>(), out.1[i].hist().thread_view(out.2@[i])))
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], ptr::null_mut::<u8>(), None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+            &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+            &&& sees_latest(out.1[i], out.1[i].hist().thread_view(out.2@[i]), out.2@[i])
         },
     decreases k,
 {
@@ -125,12 +127,19 @@ proof fn unpack_compact_prefix<T: CompactPointer>(
             &&& points[i].hist().is_singleton(empties[i], (ptr::null_mut::<u8>(), points[i].hist().thread_view(empties[i])))
             &&& crate::queues::verus::front_history::front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
             &&& crate::queues::verus::growing_physical::life::seen_at(points[i], joined@, empties[i])
+            &&& joined@.contains(points[i].hist().thread_view(empties[i]))
+            &&& sees_latest(points[i], points[i].hist().thread_view(empties[i]), empties[i])
         } by {
             if i < last {
                 assert(cells[i] == prev_cells[i]);
                 assert(points[i] == prev_points[i]);
                 assert(empties[i] == prev_empties[i]);
                 ThreadView::contains_trans(joined@, prefix_seen@, prev_cells[i].thread_view());
+                ThreadView::contains_trans(
+                    joined@,
+                    prefix_seen@,
+                    prev_points[i].hist().thread_view(prev_empties[i]),
+                );
                 prev_points[i].get_timestamp_monotonic(joined@, prefix_seen@);
             } else {
                 ThreadView::contains_refl(joined@);
@@ -163,10 +172,102 @@ pub(super) proof fn unpack_compact_initial<T: CompactPointer>(
             &&& out.1[i].hist().is_singleton(out.2@[i], (ptr::null_mut::<u8>(), out.1[i].hist().thread_view(out.2@[i])))
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], ptr::null_mut::<u8>(), None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+            &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+            &&& sees_latest(out.1[i], out.1[i].hist().thread_view(out.2@[i]), out.2@[i])
         },
 {
     let tracked (mut map, view) = init;
     unpack_compact_prefix(slots, &mut map, view, slots.len() as usize)
+}
+
+proof fn repack_compact_prefix<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>,
+    tracked points: &mut Map<usize, AtomicPointsTo<*mut u8>>,
+    empties: Map<usize, nat>,
+    view: ThreadView,
+    k: usize,
+) -> (tracked out: Map<usize, (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>)>)
+    requires
+        k <= slots.len() <= usize::MAX,
+        forall|i: usize| #[trigger] old(points).contains_key(i) <==> i < k,
+        forall|i: usize| i < k ==> #[trigger] empties.contains_key(i),
+        forall|i: usize| i < k ==> {
+            let point = #[trigger] old(points)[i];
+            &&& point.loc() == slots[i as int].ptr.loc()
+            &&& point.hist().contains_timestamp(empties[i])
+            &&& point.hist().is_singleton(
+                empties[i],
+                (ptr::null_mut::<u8>(), point.hist().thread_view(empties[i])),
+            )
+            &&& view.contains(point.hist().thread_view(empties[i]))
+            &&& sees_latest(point, point.hist().thread_view(empties[i]), empties[i])
+        },
+    ensures
+        forall|i: usize| #[trigger] out.contains_key(i) <==> i < k,
+        forall|i: usize| i < k ==> {
+            let (point, ready) = #[trigger] out[i];
+            &&& point.loc() == slots[i as int].ptr.loc()
+            &&& point.hist().is_singleton(ready@.0, (ptr::null_mut::<u8>(), ready@.1))
+            &&& sees_latest(point, ready@.1, ready@.0)
+            &&& view.contains(ready@.1)
+        },
+    decreases k,
+{
+    if k == 0 {
+        Map::tracked_empty()
+    } else {
+        let last = (k - 1) as usize;
+        let tracked point = points.tracked_remove(last);
+        let tracked mut rest = repack_compact_prefix(slots, points, empties, view, last);
+        let ghost stamp = empties[last];
+        let ghost ready_view = point.hist().thread_view(stamp);
+        rest.tracked_insert(last, (point, Ghost((stamp, ready_view))));
+        rest
+    }
+}
+
+pub(super) open spec fn unpacked_compact<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>,
+    cells: Map<usize, euhedral_weak_memory::thread_view::ViewAt<()>>,
+    points: Map<usize, AtomicPointsTo<*mut u8>>,
+    empties: Map<usize, nat>,
+    view: ThreadView,
+) -> bool {
+    &&& forall|i: usize| #[trigger] cells.contains_key(i) <==> i < slots.len()
+    &&& forall|i: usize| #[trigger] points.contains_key(i) <==> i < slots.len()
+    &&& forall|i: usize| #[trigger] empties.contains_key(i) <==> i < slots.len()
+    &&& forall|i: usize| i < slots.len() ==> {
+        let point = #[trigger] points[i];
+        &&& point.loc() == slots[i as int].ptr.loc()
+        &&& point.hist().contains_timestamp(empties[i])
+        &&& point.hist().is_singleton(
+            empties[i],
+            (ptr::null_mut::<u8>(), point.hist().thread_view(empties[i])),
+        )
+        &&& view.contains(point.hist().thread_view(empties[i]))
+        &&& sees_latest(point, point.hist().thread_view(empties[i]), empties[i])
+    }
+}
+
+pub(super) proof fn repack_compact_initial<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>,
+    tracked unpacked: (
+        Map<usize, euhedral_weak_memory::thread_view::ViewAt<()>>,
+        Map<usize, AtomicPointsTo<*mut u8>>,
+        Ghost<Map<usize, nat>>,
+        ViewSeen,
+    ),
+) -> (tracked init: CompactInitialization)
+    requires
+        slots.len() <= usize::MAX,
+        unpacked_compact(slots, unpacked.0, unpacked.1, unpacked.2@, unpacked.3@),
+    ensures
+        initialized_compact(slots, init.0, init.1@),
+        init.1@ == unpacked.3@,
+{
+    let tracked (_cells, mut points, Ghost(empties), view) = unpacked;
+    let tracked map = repack_compact_prefix(slots, &mut points, empties, view@, slots.len() as usize);
+    (map, view)
 }
 
 
@@ -190,6 +291,22 @@ pub(in crate::queues) closed spec fn vacant_compact<T: CompactPointer>(
 ) -> bool {
     &&& forall |i: usize| #[trigger] vacancy.0.contains_key(i) <==> i < slots.len()
     &&& forall |i: usize| i < slots.len() ==> compact_entry_vacant(slots[i as int], #[trigger] vacancy.0[i], vacancy.1@)
+}
+
+/// Every freshly initialized compact chunk is already vacant.
+pub(in crate::queues) proof fn initialized_compact_is_vacant<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, init: CompactInitialization,
+)
+    requires initialized_compact(slots, init.0, init.1@),
+    ensures vacant_compact(slots, init),
+{
+    assert forall |i: usize| i < slots.len() implies
+        compact_entry_vacant(slots[i as int], #[trigger] init.0[i], init.1@) by {
+        let (point, ready) = init.0[i];
+        ThreadView::contains_refl(ready@.1);
+        assert(point.hist().get_value(ready@.0) == Some(ptr::null_mut::<u8>()));
+        assert(point.hist().thread_view(ready@.0) == ready@.1);
+    };
 }
 
 /// Every physical slot but the one at `index` is vacant; that slot is absent.
@@ -329,6 +446,74 @@ proof fn compact_vacancies(len: usize) -> (tracked rights: Map<usize, ()>)
         prefix.tracked_insert(last, ());
         prefix
     }
+}
+
+proof fn extract_compact_points(
+    tracked map: Map<usize, (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>)>,
+    len: usize,
+) -> (tracked out: (Map<usize, AtomicPointsTo<*mut u8>>, Ghost<Map<usize, nat>>))
+    requires forall |i: usize| #[trigger] map.contains_key(i) <==> i < len,
+    ensures
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < len,
+        forall |i: usize| #[trigger] out.1@.contains_key(i) <==> i < len,
+        forall |i: usize| i < len ==> #[trigger] out.0[i] == map[i].0 && out.1@[i] == map[i].1@.0,
+    decreases len,
+{
+    if len == 0 {
+        (Map::tracked_empty(), Ghost(Map::empty()))
+    } else {
+        let last = (len - 1) as usize;
+        let tracked mut rest = map;
+        let tracked (pt, Ghost(clear)) = rest.tracked_remove(last);
+        let tracked (mut points, Ghost(empties)) = extract_compact_points(rest, last);
+        points.tracked_insert(last, pt);
+        (points, Ghost(empties.insert(last, clear.0)))
+    }
+}
+
+/// Splits a vacant compact chunk's per-slot entries into `Life::begin` inputs: unit vacancy
+/// rights, atomic pointer words, and their latest null timestamps.
+pub(in crate::queues::chunk) proof fn split_vacant_compact<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>,
+    tracked vacancy: CompactInitialization,
+    seen: ThreadView,
+) -> (tracked out: (
+    Map<usize, ()>,
+    Map<usize, AtomicPointsTo<*mut u8>>,
+    Ghost<Map<usize, nat>>,
+))
+    requires
+        vacant_compact(slots, vacancy),
+        slots.len() <= usize::MAX,
+        seen.contains(vacancy.1@),
+    ensures
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.1.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| i < slots.len() ==> {
+            &&& #[trigger] out.1[i].loc() == slots[i as int].ptr.loc()
+            &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], ptr::null_mut::<u8>(), None)
+            &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], seen, out.2@[i])
+            &&& seen.contains(out.1[i].hist().thread_view(out.2@[i]))
+        },
+{
+    let tracked (map, vac_view) = vacancy;
+    let ghost original = map;
+    let ghost vac_v = vac_view@;
+    let tracked (points, Ghost(empties)) = extract_compact_points(map, slots.len() as usize);
+    assert forall |i: usize| i < slots.len() implies {
+        &&& #[trigger] points[i].loc() == slots[i as int].ptr.loc()
+        &&& crate::queues::verus::front_history::front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
+        &&& crate::queues::verus::growing_physical::life::seen_at(points[i], seen, empties[i])
+        &&& seen.contains(points[i].hist().thread_view(empties[i]))
+    } by {
+        assert(compact_entry_vacant(slots[i as int], original[i], vac_v));
+        ThreadView::contains_trans(seen, vac_v, original[i].1@.1);
+        ThreadView::contains_trans(seen, original[i].1@.1, points[i].hist().thread_view(empties[i]));
+        points[i].get_timestamp_monotonic(seen, original[i].1@.1);
+    };
+    let tracked rights = compact_vacancies(slots.len() as usize);
+    (rights, points, Ghost(empties))
 }
 
 /// Packages the actual pointer-word permissions returned by compact allocation.

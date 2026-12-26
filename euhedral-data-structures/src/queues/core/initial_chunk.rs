@@ -80,11 +80,65 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
 
     pub(super) closed spec fn seen(&self) -> ThreadView { self.visible@ }
 
+    pub(super) closed spec fn lease(&self) -> ChunkLease<T, S> { self.allocation }
+
+    pub(super) closed spec fn tail_word(&self) -> AtomicPointsTo<*mut Chunk<T, S>> { self.tail }
+
+    pub(super) closed spec fn tail_stamp(&self) -> nat { self.tail_stamp }
+
+    pub(super) closed spec fn tail_view(&self) -> ThreadView { self.tail_view@ }
+
+    pub(super) proof fn tail_view_copy(tracked &self) -> (tracked view: ViewSeen)
+        ensures view@ == self.tail_view(),
+    {
+        self.tail_view
+    }
+
+    pub(super) proof fn expose_binds(
+        &self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    )
+        requires self.binds(head, tail, pointer, slots),
+        ensures
+            self.lease().binds(pointer),
+            self.lease().chunk_value().slot_values() == slots,
+            self.seen().contains(self.lease().initialized_at()),
+            self.tail_word().loc() == tail,
+            self.tail_word().hist().is_singleton(self.tail_stamp(), (pointer, self.tail_view())),
+            self.tail_word().get_timestamp(self.tail_view()) == Some(self.tail_stamp()),
+    {}
+
+    pub(super) proof fn lease_ref<'a>(tracked &'a self) -> (tracked out: &'a ChunkLease<T, S>)
+        ensures *out == self.lease(),
+    {
+        &self.allocation
+    }
+
+    pub(super) proof fn tail_word_ref<'a>(tracked &'a self) -> (tracked out: &'a AtomicPointsTo<*mut Chunk<T, S>>)
+        ensures *out == self.tail_word(),
+    {
+        &self.tail
+    }
+
+    pub(super) proof fn tail_loan_full<'a>(
+        tracked &'a self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> (tracked out: (&'a ChunkLease<T, S>, &'a AtomicPointsTo<*mut Chunk<T, S>>, &'a ViewSeen, Ghost<nat>))
+        requires self.binds(head, tail, pointer, slots),
+        ensures
+            *out.0 == self.lease(), *out.1 == self.tail_word(), out.2@ == self.tail_view(), out.3@ == self.tail_stamp(),
+            out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
+            self.seen().contains(out.0.initialized_at()), out.1.loc() == tail,
+            out.1.hist().is_singleton(out.3@, (pointer, out.2@)),
+            out.1.get_timestamp(out.2@) == Some(out.3@),
+    {
+        (&self.allocation, &self.tail, &self.tail_view, Ghost(self.tail_stamp))
+    }
+
     pub(super) proof fn head_loan<'a>(
         tracked &'a self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
     ) -> (tracked out: (&'a ChunkLease<T, S>, &'a PointsTo<*mut Chunk<T, S>>))
         requires self.binds(head, tail, pointer, slots),
         ensures
+            *out.0 == self.lease(),
             out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
             self.seen().contains(out.0.initialized_at()),
             out.1.id() == head, *out.1.value() == pointer,

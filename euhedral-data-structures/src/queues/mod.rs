@@ -73,6 +73,11 @@ mod mp_custody;
 #[path = "../../tests/unit/queues/core/raw_chunk_retirement.rs"]
 mod raw_chunk_retirement;
 
+#[cfg(verus_keep_ghost)]
+pub use queue::role_types::{
+    MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpFillReceipt,
+    MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt,
+};
 pub use queue::{
     Consumer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSpmcQueue,
     PointerSpscQueue, Producer, Queue, QueuedBatch, Role, Single, Sink, SpmcQueue, SpscQueue,

@@ -732,6 +732,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
                 &&& life.points[i].loc() == life.key.cells[i as int]
                 &&& crate::queues::verus::front_history::front_history(life.points[i], life.empties[i], life.key.empty, life.messages[i])
                 &&& seen_at(life.points[i], life.floor, life.empties[i])
+                &&& life.floor.contains(life.points[i].hist().thread_view(life.empties[i]))
                 &&& life.vacated.contains_key(i) ==> life.floor.contains(life.vacated[i].seen)
             } by {
                 orig_life.slot_words(i);
@@ -739,6 +740,11 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
                 assert(life.empties[i] == orig_life.empties[i]);
                 assert(life.messages[i] == orig_life.messages[i]);
                 assert(life.vacated[i] == orig_life.vacated[i]);
+                ThreadView::contains_trans(
+                    life.floor,
+                    orig_life.floor,
+                    orig_life.points[i].hist().thread_view(orig_life.empties[i]),
+                );
             };
             assert forall|p: int| #[trigger] life.marks.contains_key(p) && (life.state(p) is Loaned || life.state(p) is Taken) implies
                 life.floor.contains(life.marks[p]@.granted)

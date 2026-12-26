@@ -66,6 +66,7 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
             publication.1@.order == Ordering::Release,
             store_release(old(right).word(), final(right).word(), old(view)@, final(view)@,
                 head, publication.1@.timestamp, publication.1@.message_view),
+            publication.1@.message_view.contains(followed.after()),
         opens_invariants none
         no_unwind
     )]
@@ -83,6 +84,11 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
             proof_with! { Tracked(right), Tracked(view), Tracked(cursor), Tracked(entry) =>
             (Tracked(boundary), Ghost(write)) }
             self.head.publish_boundary(head);
+        }
+        proof_decl! {
+            broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+            ThreadView::contains_strict_contains(write.message_view, old(view)@);
+            ThreadView::contains_trans(write.message_view, old(view)@, followed.after());
         }
         proof_with! { |= (Tracked(boundary), Ghost(write)) }
         ()

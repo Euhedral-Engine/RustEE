@@ -38,6 +38,7 @@ mod bounded_tail;
 mod consumer;
 pub(in crate::queues) mod counter_limits;
 mod entry;
+mod live_ops;
 mod multi_producer;
 mod resize;
 mod shared_claim;

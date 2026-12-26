@@ -3,13 +3,14 @@
 
 use crate::queues::queue_utils::{MAX_SIZE, rounded_power_of_two};
 use crate::queues::{
-    MpmcQueue, MpscQueue, Multi, PartitionedSpscQueue, Queue, Role, SlotStorage, SpmcQueue,
-    SpscQueue,
+    CompactPointer, MP_TICKET_PERIOD, MpmcQueue, MpscQueue, Multi, PartitionedSpscQueue,
+    PointerMpmcQueue, Queue, Role, SlotStorage, SpmcQueue, SpscQueue,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::arithmetic::power2::lemma_pow2_pos;
 use vstd::arithmetic::power2::lemma_pow2_unfold;
 use vstd::arithmetic::power2::pow2;
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -285,5 +286,532 @@ fn cloned_multi_handles_keep_origin_and_dispatch_history() {
         assert(extra_c_clone == extra_c);
         assert(queue.issued_producer(&extra_p_clone));
         assert(queue.issued_consumer(&extra_c_clone));
+    }
+}
+
+#[verus_verify]
+#[verus_spec(
+    requires
+        old(tagged_items)@.len() == 3,
+        old(pointer_items)@.len() == 3,
+)]
+fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: CompactPointer>(
+    tagged_first: u64,
+    tagged_items: &mut Vec<u64>,
+    pointer_first: T,
+    pointer_items: &mut Vec<T>,
+) {
+    proof_decl! {
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked tagged_start;
+        let ghost tagged_in = tagged_items@;
+    }
+    let (tagged_q, tagged_p, _tagged_c) = {
+        proof_with! { => (_, _, Tracked(tagged_start)) }
+        MpmcQueue::<u64>::new_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (tagged_session, mut tagged_budget, tagged_obs, _tagged_head, mut tagged_view) =
+            tagged_q.start_live_mp_growing(0, 2, tagged_start, 100, 200);
+        tagged_session.bind_producer(&tagged_q, &tagged_p);
+        let tracked tagged_offer_rcpt;
+        let tracked tagged_fill_rcpt;
+    }
+    let tagged_res = {
+        proof_with! {
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            => Tracked(tagged_offer_rcpt)
+        }
+        tagged_p.offer(tagged_first)
+    };
+    let tagged_moved = {
+        proof_with! {
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            => Tracked(tagged_fill_rcpt)
+        }
+        tagged_p.fill(tagged_items)
+    };
+    proof! {
+        assert(tagged_res == Ok::<(), u64>(()));
+        assert(tagged_session.published_offer(&tagged_offer_rcpt, tagged_first));
+        assert(0 <= tagged_offer_rcpt.slot_position());
+        assert(tagged_moved == 3 && tagged_items@.len() == 0);
+        assert(tagged_session.published_fill_at(&tagged_fill_rcpt, 0, tagged_in[0]));
+        assert(tagged_session.published_fill_at(&tagged_fill_rcpt, 1, tagged_in[1]));
+        assert(tagged_session.published_fill_at(&tagged_fill_rcpt, 2, tagged_in[2]));
+        ThreadView::contains_refl(tagged_offer_rcpt.completed_at());
+        tagged_session.fifo_order_offer_fill(
+            create_open_invariant_credit(),
+            &tagged_offer_rcpt,
+            tagged_first,
+            &tagged_fill_rcpt,
+            3,
+        );
+        assert(tagged_offer_rcpt.slot_position() < tagged_fill_rcpt.slot_position(0));
+        assert(tagged_fill_rcpt.slot_position(0) < tagged_fill_rcpt.slot_position(1));
+        assert(tagged_fill_rcpt.slot_position(1) < tagged_fill_rcpt.slot_position(2));
+    }
+
+    proof_decl! {
+        let tracked ptr_start;
+        let ghost ptr_in = pointer_items@;
+    }
+    let (ptr_q, ptr_p, _ptr_c) = {
+        proof_with! { => (_, _, Tracked(ptr_start)) }
+        PointerMpmcQueue::<T>::new_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (ptr_session, mut ptr_budget, ptr_obs, _ptr_head, mut ptr_view) =
+            ptr_q.start_live_mp_growing(0, 2, ptr_start, 300, 400);
+        ptr_session.bind_producer(&ptr_q, &ptr_p);
+        let tracked ptr_offer_rcpt;
+        let tracked ptr_fill_rcpt;
+    }
+    let ptr_res = {
+        proof_with! {
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            => Tracked(ptr_offer_rcpt)
+        }
+        ptr_p.offer(pointer_first)
+    };
+    let ptr_moved = {
+        proof_with! {
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            => Tracked(ptr_fill_rcpt)
+        }
+        ptr_p.fill(pointer_items)
+    };
+    proof! {
+        assert(ptr_res == Ok::<(), T>(()));
+        assert(ptr_session.published_offer(&ptr_offer_rcpt, pointer_first));
+        assert(0 <= ptr_offer_rcpt.slot_position());
+        assert(ptr_moved == 3 && pointer_items@.len() == 0);
+        assert(ptr_session.published_fill_at(&ptr_fill_rcpt, 0, ptr_in[0]));
+        assert(ptr_session.published_fill_at(&ptr_fill_rcpt, 1, ptr_in[1]));
+        assert(ptr_session.published_fill_at(&ptr_fill_rcpt, 2, ptr_in[2]));
+        ThreadView::contains_refl(ptr_offer_rcpt.completed_at());
+        ptr_session.fifo_order_offer_fill(
+            create_open_invariant_credit(),
+            &ptr_offer_rcpt,
+            pointer_first,
+            &ptr_fill_rcpt,
+            3,
+        );
+        assert(ptr_offer_rcpt.slot_position() < ptr_fill_rcpt.slot_position(0));
+        assert(ptr_fill_rcpt.slot_position(0) < ptr_fill_rcpt.slot_position(1));
+        assert(ptr_fill_rcpt.slot_position(1) < ptr_fill_rcpt.slot_position(2));
+    }
+}
+
+#[verus_verify]
+#[verus_spec(
+    requires
+        old(tagged_items)@.len() == 2,
+        old(pointer_items)@.len() == 2,
+)]
+fn external_bounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: CompactPointer>(
+    tagged_item: u64,
+    tagged_items: &mut Vec<u64>,
+    pointer_item: T,
+    pointer_items: &mut Vec<T>,
+) {
+    proof_decl! {
+        assert(2 < MAX_SIZE) by (compute);
+        let tracked tagged_start;
+        let ghost tagged_in = tagged_items@;
+    }
+    let tagged_q = {
+        proof_with! { => Tracked(tagged_start) }
+        MpmcQueue::<u64>::bounded(2)
+    };
+    let tagged_p = tagged_q.producer();
+    proof_decl! {
+        let tracked (tagged_session, mut tagged_budget, tagged_obs, _tagged_head, mut tagged_view) =
+            tagged_q.start_live_mp_bounded(2, tagged_start, 100, 200);
+        tagged_session.bind_producer(&tagged_q, &tagged_p);
+        let tracked tagged_offer_rcpt;
+        let tracked tagged_fill_rcpt;
+    }
+    let tagged_res = {
+        proof_with! {
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            => Tracked(tagged_offer_rcpt)
+        }
+        tagged_p.offer(tagged_item)
+    };
+    let tagged_moved = {
+        proof_with! {
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            => Tracked(tagged_fill_rcpt)
+        }
+        tagged_p.fill(tagged_items)
+    };
+    proof! {
+        match tagged_res {
+            Ok(()) => assert(tagged_session.published_offer(&tagged_offer_rcpt, tagged_item)),
+            Err(back) => assert(back == tagged_item),
+        }
+        assert(0 <= tagged_moved <= 2);
+        assert(tagged_items@ == tagged_in.skip(tagged_moved as int));
+    }
+
+    proof_decl! {
+        let tracked ptr_start;
+        let ghost ptr_in = pointer_items@;
+    }
+    let (ptr_q, ptr_p, ptr_c) = {
+        proof_with! { => (_, _, Tracked(ptr_start)) }
+        PointerMpmcQueue::<T>::bounded_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (ptr_session, mut ptr_budget, ptr_obs, _ptr_head, mut ptr_view) =
+            ptr_q.start_live_mp_bounded_with_handles(2, ptr_start, &ptr_c, 300, 400);
+        ptr_session.bind_producer(&ptr_q, &ptr_p);
+        let tracked ptr_offer_rcpt;
+        let tracked ptr_fill_rcpt;
+    }
+    let ptr_res = {
+        proof_with! {
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            => Tracked(ptr_offer_rcpt)
+        }
+        ptr_p.offer(pointer_item)
+    };
+    let ptr_moved = {
+        proof_with! {
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            => Tracked(ptr_fill_rcpt)
+        }
+        ptr_p.fill(pointer_items)
+    };
+    proof! {
+        match &ptr_res {
+            Ok(()) => assert(ptr_session.published_offer(&ptr_offer_rcpt, pointer_item)),
+            Err(back) => assert(*back == pointer_item),
+        }
+        assert(0 <= ptr_moved <= 2);
+        assert(pointer_items@ == ptr_in.skip(ptr_moved as int));
+    }
+}
+
+/// External crate-root verification of positive cycle-budget replenishment, `budget.join_for`,
+/// post-slide peer observer entry (`floor > 0`), two-observer floor sliding, observer retirement
+/// and share reclamation, duplicate-value offer distinctness, and all four inter-call FIFO
+/// ordering directions (`offer->offer`, `offer->fill`, `fill->offer`, `fill->fill`) on `MpmcQueue<u64>`.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(
+    requires
+        old(batch1)@.len() == 2,
+        old(batch2)@.len() == 2,
+)]
+fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
+    batch1: &mut Vec<u64>,
+    batch2: &mut Vec<u64>,
+) {
+    proof_decl! {
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+    }
+    let (queue, producer, consumer) = {
+        proof_with! { => (_, _, Tracked(start)) }
+        MpmcQueue::<u64>::new_with_handles(2)
+    };
+    let peer = producer.clone();
+    proof_decl! {
+        let tracked (session, mut budget, mut obs, mut head, mut view) =
+            queue.start_live_mp_growing(0, 2, start, 500, 600);
+        let ghost init_view = view@;
+        session.bind_producer(&queue, &producer);
+        session.bind_cloned_producer(&producer, &peer);
+        session.bind_consumer(&queue, &consumer);
+        let ghost full_budget = (MP_TICKET_PERIOD - 1 - session.window()) as nat;
+        assert(budget.remaining() == full_budget);
+        let tracked mut r1;
+        let tracked r2;
+    }
+    // Two consecutive offers carrying identical duplicate value `7u64`.
+    let res1 = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view)
+            => Tracked(r1)
+        }
+        producer.offer(7u64)
+    };
+    proof! {
+        assert(res1 == Ok::<(), u64>(()));
+        session.consumer_head_ready_monotonic(&head, init_view, view@);
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &r1, 7u64, view@,
+        );
+        assert(r1.slot_position() == 0);
+    }
+    let res2 = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view)
+            => Tracked(r2)
+        }
+        producer.offer(7u64)
+    };
+    proof_decl! {
+        assert(res2 == Ok::<(), u64>(()));
+        ThreadView::contains_refl(r1.completed_at());
+        session.fifo_order_offer_offer(create_open_invariant_credit(), &r1, 7u64, &r2, 7u64);
+        session.distinct_offer_positions(create_open_invariant_credit(), &mut r1, 7u64, &r2, 7u64);
+        session.published_item_unique(create_open_invariant_credit(), &r1, 7u64, &r1, 7u64);
+        session.consumer_head_ready_monotonic(&head, r1.completed_at(), view@);
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &r2, 7u64, view@,
+        );
+        assert(r1.slot_position() == 0 && r2.slot_position() == 1);
+        assert(r1.slot_position() < r2.slot_position());
+        ThreadView::contains_trans(view@, r2.started_at(), r1.completed_at());
+        ThreadView::contains_trans(view@, r1.completed_at(), r1.started_at());
+        let tracked head_obs1_opt;
+    }
+    // Consume item 0 and publish head_pos = 2 > 0, then slide floor 0 -> 2 (`replenished > 0`) and join!
+    let c1 = unsafe {
+        proof_with! {
+            Tracked(&session), Tracked(&mut head), Tracked(Some((&r1, &obs))), Tracked(&mut view)
+            => Tracked(head_obs1_opt)
+        }
+        consumer.mp_consume_and_publish_head()
+    };
+    proof_decl! {
+        assert(c1 == Some(7u64));
+        assert(head.head_pos() == 2);
+        let tracked head_obs1 = head_obs1_opt.tracked_unwrap();
+        ThreadView::contains_trans(view@, r2.completed_at(), r1.started_at());
+        session.observer_ready_monotonic(&obs, r2.completed_at(), view@);
+        obs = session.advance_observer(create_open_invariant_credit(), obs, head_obs1, view@);
+        assert(obs.floor() == 2 && obs.is_sole());
+        let ghost pre_replenish = budget.remaining();
+        let tracked replenished = session.slide_cycle_floor_sole(
+            create_open_invariant_credit(), &mut obs, &mut head, 2, view@,
+        );
+        assert(replenished.remaining() == 2 && replenished.remaining() > 0);
+        budget.join_for(&session, replenished);
+        assert(budget.remaining() == pre_replenish + 2);
+        assert(head.cycle_floor() == 2);
+        // Enter a peer observer AFTER the floor has slid above 0 (`peer_obs.floor() == 2 > 0`)!
+        let tracked (obs_a, peer_obs) = session.enter_peer_observer(
+            create_open_invariant_credit(), obs, view@,
+        );
+        assert(obs_a.floor() == 2 && peer_obs.floor() == 2);
+        let tracked mut peer_budget = budget.split_for(&session, 100);
+        let tracked rf1;
+        let tracked r3;
+        let tracked rf2;
+    }
+    // Exercise offer->fill, fill->offer, and fill->fill FIFO ordering across producer + peer!
+    let moved1 = {
+        proof_with! {
+            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+            => Tracked(rf1)
+        }
+        peer.fill(batch1)
+    };
+    proof! {
+        session.observer_ready_monotonic(&obs_a, rf1.started_at(), view@);
+    }
+    let res3 = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs_a), Tracked(&mut budget), Tracked(&mut view)
+            => Tracked(r3)
+        }
+        producer.offer(99u64)
+    };
+    proof! {
+        session.observer_ready_monotonic(&peer_obs, rf1.completed_at(), view@);
+    }
+    let moved2 = {
+        proof_with! {
+            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+            => Tracked(rf2)
+        }
+        peer.fill(batch2)
+    };
+    proof_decl! {
+        assert(moved1 == 2 && res3 == Ok::<(), u64>(()) && moved2 == 2);
+        ThreadView::contains_trans(rf1.started_at(), head.head_view(), r2.completed_at());
+        session.fifo_order_offer_fill(create_open_invariant_credit(), &r2, 7u64, &rf1, 2);
+        ThreadView::contains_refl(rf1.completed_at());
+        session.fifo_order_fill_offer(create_open_invariant_credit(), &rf1, 2, &r3, 99u64);
+        ThreadView::contains_trans(rf2.started_at(), r3.started_at(), rf1.completed_at());
+        session.fifo_order_fill_fill(create_open_invariant_credit(), &rf1, 2, &rf2, 2);
+        assert(r2.slot_position() < rf1.slot_position(0));
+        assert(rf1.slot_position(1) < r3.slot_position());
+        assert(rf1.slot_position(1) < rf2.slot_position(0));
+        // Consume item 1 (crossing frozen `LINK` from chunk 0 into chunk 1!), advancing head_pos to 4.
+        ThreadView::contains_trans(view@, rf2.started_at(), r3.started_at());
+        ThreadView::contains_trans(view@, r3.started_at(), rf1.started_at());
+        ThreadView::contains_trans(view@, rf1.started_at(), r2.completed_at());
+        ThreadView::contains_trans(view@, rf1.started_at(), head.head_view());
+        assert(rf2.started_at() == r3.completed_at());
+        session.consumer_head_ready_monotonic(&head, head.head_view(), view@);
+        session.observer_ready_monotonic(&obs_a, r3.completed_at(), view@);
+        let tracked head_obs2_opt;
+    }
+    let c2 = unsafe {
+        proof_with! {
+            Tracked(&session), Tracked(&mut head), Tracked(Some((&r2, &obs_a))), Tracked(&mut view)
+            => Tracked(head_obs2_opt)
+        }
+        consumer.mp_consume_and_publish_head()
+    };
+    proof! {
+        session.observer_ready_monotonic(&obs_a, rf2.completed_at(), view@);
+    }
+    let _sampled_head = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs_a), Tracked(&mut view)
+            => _
+        }
+        producer.mp_observe_head()
+    };
+    proof! {
+        assert(c2 == Some(7u64));
+        assert(head.head_pos() == 4);
+        let tracked head_obs2 = head_obs2_opt.tracked_unwrap();
+        session.consumer_head_ready_monotonic(&head, head.head_view(), view@);
+        ThreadView::contains_trans(view@, head.head_view(), rf2.completed_at());
+        session.observer_ready_monotonic(&peer_obs, rf2.completed_at(), view@);
+        let tracked head_obs2_peer = session.observe_head_from_consumer(
+            create_open_invariant_credit(), &head, &peer_obs, view@,
+        );
+        let tracked obs_a2 = session.advance_observer(
+            create_open_invariant_credit(), obs_a, head_obs2, view@,
+        );
+        let tracked peer_obs2 = session.advance_observer(
+            create_open_invariant_credit(), peer_obs, head_obs2_peer, view@,
+        );
+        assert(obs_a2.floor() == 4 && peer_obs2.floor() == 4);
+        // Slide floor with two-observer pair quorum (2 -> 4, exact replenishment == 2 > 0)!
+        let tracked (obs_a3, peer_obs3, replenished2) = session.slide_cycle_floor_pair(
+            create_open_invariant_credit(), obs_a2, peer_obs2, &mut head, 4, view@,
+        );
+        assert(replenished2.remaining() == 2 && replenished2.remaining() > 0);
+        budget.join_for(&session, replenished2);
+        budget.join_for(&session, peer_budget);
+        // Retire peer observer and reclaim full sole-observer quorum!
+        let tracked retired = session.leave_observer(
+            create_open_invariant_credit(), peer_obs3, view@,
+        );
+        let tracked sole_again = session.reclaim_observer_share(
+            create_open_invariant_credit(), obs_a3, retired, view@,
+        );
+        assert(sole_again.is_sole() && sole_again.floor() == 4);
+    }
+}
+
+/// External crate-root verification of positive cycle-budget replenishment, post-slide peer entry,
+/// and inter-call FIFO ordering on `PointerMpmcQueue<T>` for any `T: CompactPointer`.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(
+    requires old(batch)@.len() == 2,
+)]
+fn external_mpmc_pointer_cycle_renewal_and_fifo_ordering<T: CompactPointer>(
+    first: T,
+    second: T,
+    batch: &mut Vec<T>,
+) {
+    proof_decl! {
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+    }
+    let (queue, producer, consumer) = {
+        proof_with! { => (_, _, Tracked(start)) }
+        PointerMpmcQueue::<T>::new_with_handles(2)
+    };
+    let peer = producer.clone();
+    proof_decl! {
+        let tracked (session, mut budget, mut obs, mut head, mut view) =
+            queue.start_live_mp_growing(0, 2, start, 700, 800);
+        let ghost init_view = view@;
+        session.bind_producer(&queue, &producer);
+        session.bind_cloned_producer(&producer, &peer);
+        session.bind_consumer(&queue, &consumer);
+        let tracked r1;
+        let tracked r2;
+    }
+    let res1 = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view)
+            => Tracked(r1)
+        }
+        producer.offer(first)
+    };
+    proof! {
+        assert(res1 == Ok::<(), T>(()));
+        session.consumer_head_ready_monotonic(&head, init_view, view@);
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &r1, first, view@,
+        );
+        assert(r1.slot_position() == 0);
+    }
+    let res2 = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view)
+            => Tracked(r2)
+        }
+        producer.offer(second)
+    };
+    proof_decl! {
+        assert(res2 == Ok::<(), T>(()));
+        ThreadView::contains_refl(r1.completed_at());
+        session.fifo_order_offer_offer(create_open_invariant_credit(), &r1, first, &r2, second);
+        assert(r1.slot_position() < r2.slot_position());
+        ThreadView::contains_trans(view@, r2.started_at(), r1.completed_at());
+        session.consumer_head_ready_monotonic(&head, r1.completed_at(), view@);
+        let tracked head_obs1_opt;
+    }
+    let c1 = unsafe {
+        proof_with! {
+            Tracked(&session), Tracked(&mut head), Tracked(Some((&r1, &obs))), Tracked(&mut view)
+            => Tracked(head_obs1_opt)
+        }
+        consumer.mp_consume_and_publish_head()
+    };
+    proof_decl! {
+        assert(c1 == Some(first));
+        assert(head.head_pos() == 2);
+        let tracked head_obs1 = head_obs1_opt.tracked_unwrap();
+        session.observer_ready_monotonic(&obs, r2.completed_at(), view@);
+        obs = session.advance_observer(create_open_invariant_credit(), obs, head_obs1, view@);
+        let tracked replenished = session.slide_cycle_floor_sole(
+            create_open_invariant_credit(), &mut obs, &mut head, 2, view@,
+        );
+        assert(replenished.remaining() == 2 && replenished.remaining() > 0);
+        budget.join_for(&session, replenished);
+        let tracked head_obs_for_peer = session.observe_head_from_consumer(
+            create_open_invariant_credit(), &head, &obs, view@,
+        );
+        let tracked (_obs_kept, peer_obs) = session.enter_peer_observer_at_head(
+            create_open_invariant_credit(), obs, head_obs_for_peer, view@,
+        );
+        assert(peer_obs.floor() == 2);
+        let tracked mut peer_budget = budget.split_for(&session, 100);
+        let tracked rf;
+    }
+    let moved = {
+        proof_with! {
+            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+            => Tracked(rf)
+        }
+        peer.fill(batch)
+    };
+    proof! {
+        assert(moved == 2);
+        ThreadView::contains_trans(rf.started_at(), head.head_view(), r2.completed_at());
+        session.fifo_order_offer_fill(create_open_invariant_credit(), &r2, second, &rf, 2);
+        assert(r2.slot_position() < rf.slot_position(0));
     }
 }

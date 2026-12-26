@@ -104,6 +104,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 <==> core.role_fields().consumer_flag().covers_startup(view),
             handles.1.arc() == handles.0.arc(),
             handles.2.arc() == handles.0.arc(),
+            handles.0.issued_producer(&handles.1),
+            handles.0.issued_consumer(&handles.2),
             handles.1.carried().is_some() == producer.is_some(),
             handles.2.carried().is_some() == consumer.is_some(),
             handles.1.carried() == producer,

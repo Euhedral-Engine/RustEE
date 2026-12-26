@@ -99,6 +99,8 @@ proof fn unpack_tagged_prefix<T>(
             &&& out.1[i].hist().is_singleton(out.2@[i], (EMPTY, out.1[i].hist().thread_view(out.2@[i])))
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], EMPTY, None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+            &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+            &&& sees_latest(out.1[i], out.1[i].hist().thread_view(out.2@[i]), out.2@[i])
         },
     decreases k,
 {
@@ -130,12 +132,19 @@ proof fn unpack_tagged_prefix<T>(
             &&& points[i].hist().is_singleton(empties[i], (EMPTY, points[i].hist().thread_view(empties[i])))
             &&& crate::queues::verus::front_history::front_history(points[i], empties[i], EMPTY, None)
             &&& crate::queues::verus::growing_physical::life::seen_at(points[i], joined@, empties[i])
+            &&& joined@.contains(points[i].hist().thread_view(empties[i]))
+            &&& sees_latest(points[i], points[i].hist().thread_view(empties[i]), empties[i])
         } by {
             if i < last {
                 assert(cells[i] == prev_cells[i]);
                 assert(points[i] == prev_points[i]);
                 assert(empties[i] == prev_empties[i]);
                 ThreadView::contains_trans(joined@, prefix_seen@, prev_cells[i].thread_view());
+                ThreadView::contains_trans(
+                    joined@,
+                    prefix_seen@,
+                    prev_points[i].hist().thread_view(prev_empties[i]),
+                );
                 prev_points[i].get_timestamp_monotonic(joined@, prefix_seen@);
             } else {
                 ThreadView::contains_refl(joined@);
@@ -171,10 +180,115 @@ pub(super) proof fn unpack_tagged_initial<T>(
             &&& out.1[i].hist().is_singleton(out.2@[i], (EMPTY, out.1[i].hist().thread_view(out.2@[i])))
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], EMPTY, None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+            &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+            &&& sees_latest(out.1[i], out.1[i].hist().thread_view(out.2@[i]), out.2@[i])
         },
 {
     let tracked (mut map, view) = init;
     unpack_tagged_prefix(slots, &mut map, view, slots.len() as usize)
+}
+
+proof fn repack_tagged_prefix<T>(
+    slots: Seq<TaggedSlot<T>>,
+    tracked cells: &mut Map<usize, ViewAt<PointsTo<T>>>,
+    tracked points: &mut Map<usize, AtomicPointsTo<u8>>,
+    empties: Map<usize, nat>,
+    tracked view: ViewSeen,
+    k: usize,
+) -> (tracked out: Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>)
+    requires
+        k <= slots.len() <= usize::MAX,
+        forall|i: usize| #[trigger] old(cells).contains_key(i) <==> i < k,
+        forall|i: usize| #[trigger] old(points).contains_key(i) <==> i < k,
+        forall|i: usize| i < k ==> #[trigger] empties.contains_key(i),
+        forall|i: usize| #![trigger old(cells)[i]] #![trigger old(points)[i]] i < k ==> {
+            let slot = slots[i as int];
+            &&& old(cells)[i].value().id() == slot.value.id()
+            &&& old(cells)[i].value().is_uninit()
+            &&& view@.contains(old(cells)[i].thread_view())
+            &&& old(points)[i].loc() == slot.state.loc()
+            &&& old(points)[i].hist().contains_timestamp(empties[i])
+            &&& old(points)[i].hist().is_singleton(
+                empties[i],
+                (EMPTY, old(points)[i].hist().thread_view(empties[i])),
+            )
+            &&& view@.contains(old(points)[i].hist().thread_view(empties[i]))
+            &&& sees_latest(old(points)[i], old(points)[i].hist().thread_view(empties[i]), empties[i])
+        },
+    ensures
+        forall|i: usize| #[trigger] out.contains_key(i) <==> i < k,
+        forall|i: usize| i < k ==> {
+            let (permission, tag, ready) = #[trigger] out[i];
+            let slot = slots[i as int];
+            &&& permission.id() == slot.value.id()
+            &&& permission.is_uninit()
+            &&& tag.loc() == slot.state.loc()
+            &&& tag.hist().is_singleton(ready@.0, (EMPTY, ready@.1))
+            &&& sees_latest(tag, ready@.1, ready@.0)
+            &&& view@.contains(ready@.1)
+        },
+    decreases k,
+{
+    if k == 0 {
+        Map::tracked_empty()
+    } else {
+        let last = (k - 1) as usize;
+        let tracked cell = cells.tracked_remove(last);
+        let tracked tag = points.tracked_remove(last);
+        let tracked mut rest = repack_tagged_prefix(slots, cells, points, empties, view, last);
+        let tracked perm = cell.into_inner(view);
+        let ghost stamp = empties[last];
+        let ghost ready_view = tag.hist().thread_view(stamp);
+        rest.tracked_insert(last, (perm, tag, Ghost((stamp, ready_view))));
+        rest
+    }
+}
+
+pub(super) open spec fn unpacked_tagged<T>(
+    slots: Seq<TaggedSlot<T>>,
+    cells: Map<usize, ViewAt<PointsTo<T>>>,
+    points: Map<usize, AtomicPointsTo<u8>>,
+    empties: Map<usize, nat>,
+    view: ThreadView,
+) -> bool {
+    &&& forall|i: usize| #[trigger] cells.contains_key(i) <==> i < slots.len()
+    &&& forall|i: usize| #[trigger] points.contains_key(i) <==> i < slots.len()
+    &&& forall|i: usize| #[trigger] empties.contains_key(i) <==> i < slots.len()
+    &&& forall|i: usize| #![trigger cells[i]] #![trigger points[i]] i < slots.len() ==> {
+        let slot = slots[i as int];
+        &&& cells[i].value().id() == slot.value.id()
+        &&& cells[i].value().is_uninit()
+        &&& view.contains(cells[i].thread_view())
+        &&& points[i].loc() == slot.state.loc()
+        &&& points[i].hist().contains_timestamp(empties[i])
+        &&& points[i].hist().is_singleton(
+            empties[i],
+            (EMPTY, points[i].hist().thread_view(empties[i])),
+        )
+        &&& view.contains(points[i].hist().thread_view(empties[i]))
+        &&& sees_latest(points[i], points[i].hist().thread_view(empties[i]), empties[i])
+    }
+}
+
+pub(super) proof fn repack_tagged_initial<T>(
+    slots: Seq<TaggedSlot<T>>,
+    tracked unpacked: (
+        Map<usize, ViewAt<PointsTo<T>>>,
+        Map<usize, AtomicPointsTo<u8>>,
+        Ghost<Map<usize, nat>>,
+        ViewSeen,
+    ),
+) -> (tracked init: TaggedInitialization<T>)
+    requires
+        slots.len() <= usize::MAX,
+        unpacked_tagged(slots, unpacked.0, unpacked.1, unpacked.2@, unpacked.3@),
+    ensures
+        initialized_tagged(slots, init.0, init.1@),
+        init.1@ == unpacked.3@,
+{
+    let tracked (mut cells, mut points, Ghost(empties), view) = unpacked;
+    let tracked map = repack_tagged_prefix(slots, &mut cells, &mut points, empties, view, slots.len() as usize);
+    (map, view)
 }
 
 
@@ -203,6 +317,22 @@ pub(in crate::queues) closed spec fn vacant_tagged<T>(
 ) -> bool {
     &&& forall |i: usize| #[trigger] vacancy.0.contains_key(i) <==> i < slots.len()
     &&& forall |i: usize| i < slots.len() ==> tagged_entry_vacant(slots[i as int], #[trigger] vacancy.0[i], vacancy.1@)
+}
+
+/// Every freshly initialized tagged chunk is already vacant.
+pub(in crate::queues) proof fn initialized_tagged_is_vacant<T>(
+    slots: Seq<TaggedSlot<T>>, init: TaggedInitialization<T>,
+)
+    requires initialized_tagged(slots, init.0, init.1@),
+    ensures vacant_tagged(slots, init),
+{
+    assert forall |i: usize| i < slots.len() implies
+        tagged_entry_vacant(slots[i as int], #[trigger] init.0[i], init.1@) by {
+        let (_permission, tag, ready) = init.0[i];
+        ThreadView::contains_refl(ready@.1);
+        assert(tag.hist().get_value(ready@.0) == Some(EMPTY));
+        assert(tag.hist().thread_view(ready@.0) == ready@.1);
+    };
 }
 
 /// Every physical slot but the one at `index` is vacant; that slot is absent.
@@ -486,6 +616,81 @@ proof fn split_tagged<T>(
         };
         (values, histories, joined)
     }
+}
+
+proof fn extract_tagged_points<T>(
+    tracked histories: Cells<u8>,
+    len: usize,
+) -> (tracked out: (Map<usize, AtomicPointsTo<u8>>, Ghost<Map<usize, nat>>))
+    requires forall |i: usize| #[trigger] histories.contains_key(i) <==> i < len,
+    ensures
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < len,
+        forall |i: usize| #[trigger] out.1@.contains_key(i) <==> i < len,
+        forall |i: usize| i < len ==> #[trigger] out.0[i] == histories[i].0 && out.1@[i] == histories[i].1@.0,
+    decreases len,
+{
+    if len == 0 {
+        (Map::tracked_empty(), Ghost(Map::empty()))
+    } else {
+        let last = (len - 1) as usize;
+        let tracked mut rest = histories;
+        let tracked (pt, Ghost(clear)) = rest.tracked_remove(last);
+        let tracked (mut points, Ghost(empties)) = extract_tagged_points::<T>(rest, last);
+        points.tracked_insert(last, pt);
+        (points, Ghost(empties.insert(last, clear.0)))
+    }
+}
+
+/// Splits a vacant tagged chunk's per-slot entries into `Life::begin` inputs: view-sealed payload
+/// cells, atomic tag words, and their latest EMPTY timestamps.
+pub(in crate::queues::chunk) proof fn split_vacant_tagged<T>(
+    slots: Seq<TaggedSlot<T>>,
+    tracked vacancy: TaggedInitialization<T>,
+    tracked seen: &mut ViewSeen,
+) -> (tracked out: (
+    Map<usize, ViewAt<PointsTo<T>>>,
+    Map<usize, AtomicPointsTo<u8>>,
+    Ghost<Map<usize, nat>>,
+))
+    requires
+        vacant_tagged(slots, vacancy),
+        slots.len() <= usize::MAX,
+        old(seen)@.contains(vacancy.1@),
+    ensures
+        final(seen)@.contains(old(seen)@),
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.1.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| i < slots.len() ==> {
+            &&& tagged_vacancy(slots, i, #[trigger] out.0[i], final(seen)@)
+            &&& out.1[i].loc() == slots[i as int].state.loc()
+            &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], EMPTY, None)
+            &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], final(seen)@, out.2@[i])
+            &&& final(seen)@.contains(out.1[i].hist().thread_view(out.2@[i]))
+        },
+{
+    let tracked (map, vac_view) = vacancy;
+    let ghost original = map;
+    let ghost vac_v = vac_view@;
+    let ghost start = seen@;
+    let tracked (values, histories, joined) = split_tagged(map, slots.len() as usize, *seen);
+    *seen = joined;
+    let tracked (points, Ghost(empties)) = extract_tagged_points::<T>(histories, slots.len() as usize);
+    ThreadView::contains_trans(seen@, start, vac_v);
+    assert forall |i: usize| i < slots.len() implies {
+        &&& tagged_vacancy(slots, i, #[trigger] values[i], seen@)
+        &&& points[i].loc() == slots[i as int].state.loc()
+        &&& crate::queues::verus::front_history::front_history(points[i], empties[i], EMPTY, None)
+        &&& crate::queues::verus::growing_physical::life::seen_at(points[i], seen@, empties[i])
+        &&& seen@.contains(points[i].hist().thread_view(empties[i]))
+    } by {
+        assert(tagged_entry_vacant(slots[i as int], original[i], vac_v));
+        match_tagged_vacancy(slots, i, values[i], seen@);
+        ThreadView::contains_trans(seen@, vac_v, original[i].2@.1);
+        ThreadView::contains_trans(seen@, original[i].2@.1, points[i].hist().thread_view(empties[i]));
+        points[i].get_timestamp_monotonic(seen@, original[i].2@.1);
+    };
+    (values, points, Ghost(empties))
 }
 
 impl<T> TaggedSlot<T> {

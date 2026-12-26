@@ -55,7 +55,7 @@ pub(in crate::queues) proof fn published_latest<T>(
     }
 }
 
-proof fn one_ticket_per_position(a: i64, b: i64, position: int)
+pub(in crate::queues) proof fn one_ticket_per_position(a: i64, b: i64, position: int)
     requires
         represents(a, position),
         represents(b, position),

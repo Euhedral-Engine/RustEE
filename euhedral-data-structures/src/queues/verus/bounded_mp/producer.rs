@@ -634,23 +634,36 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         epoch_value_fixes_position_from(old_epochs, old_epoch_pt, current, es, read_stamp);
         assert(old_epochs.positions()[read_stamp] == epoch_pos);
 
-        let ghost covering = covering_in_view(tails, tail_pt, head, old_view, head_ev);
-        tails.positions_cover(tail_pt);
-        assert(tail_pt.hist().contains_timestamp(covering));
-        let ghost credit = tail_write_credit(tails, tail_pt, old_epochs, old_epoch_pt, key.window_width(), covering);
-        old_epoch_pt.get_timestamp_monotonic(old_view, tail_pt.hist().thread_view(covering));
-        assert(seen_by(old_epoch_pt, old_view, credit));
-        assert(credit <= read_stamp);
-        if credit < read_stamp {
-            assert(old_epochs.positions()[credit] <= old_epochs.positions()[read_stamp]);
-        }
-        assert(head_pos <= tails.positions()[covering]);
-        assert(head_pos <= epoch_pos);
-
-        assert(epoch_pos - head_pos < TICKET_PERIOD);
-        exact_observed_head_distance(current, head_val, epoch_pos, head_pos);
-        assert(0 <= epoch_pos - head_pos < key.window_width());
-        assert(epoch_pos < new_pos);
+        assert(
+            head_pos <= epoch_pos
+            && 0 <= epoch_pos - head_pos < key.window_width()
+            && epoch_pos < new_pos
+            && new_pos <= tails.positions()[tails.tip()] + key.window_width()
+            && new_pos % 2 == 0
+        ) by {
+            let ghost covering = covering_in_view(tails, tail_pt, head, old_view, head_ev);
+            tails.positions_cover(tail_pt);
+            assert(tail_pt.hist().contains_timestamp(covering));
+            let ghost credit = tail_write_credit(tails, tail_pt, old_epochs, old_epoch_pt, key.window_width(), covering);
+            old_epoch_pt.get_timestamp_monotonic(old_view, tail_pt.hist().thread_view(covering));
+            assert(seen_by(old_epoch_pt, old_view, credit));
+            assert(credit <= read_stamp);
+            if credit < read_stamp {
+                assert(old_epochs.positions()[credit] <= old_epochs.positions()[read_stamp]);
+            }
+            assert(head_pos <= tails.positions()[covering]);
+            assert(head_pos <= epoch_pos);
+            assert(epoch_pos - head_pos < TICKET_PERIOD);
+            exact_observed_head_distance(current, head_val, epoch_pos, head_pos);
+            assert(0 <= epoch_pos - head_pos < key.window_width());
+            assert(epoch_pos < new_pos);
+            assert(covering <= tails.tip());
+            if covering < tails.tip() {
+                assert(tails.positions()[covering] < tails.positions()[tails.tip()]);
+            }
+            assert(new_pos <= tails.positions()[tails.tip()] + key.window_width());
+            assert(new_pos % 2 == 0);
+        };
 
         renewal_fits_from_head(
             tails, tail_pt, old_epochs, old_epoch_pt, head, key.window_width(),
@@ -667,12 +680,6 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             old_epoch_pt, epoch_pt, old_view, epoch_ev,
             next_epoch, event, new_pos,
         );
-        assert(covering <= tails.tip());
-        if covering < tails.tip() {
-            assert(tails.positions()[covering] < tails.positions()[tails.tip()]);
-        }
-        assert(new_pos <= tails.positions()[tails.tip()] + key.window_width());
-        assert(new_pos % 2 == 0);
         epoch_append_keeps(
             tails, tail_pt, old_epochs, old_epoch_pt, key.window_width(),
             *epochs, epoch_pt, next_epoch, write_stamp, event.store_message_view, new_pos,

@@ -60,6 +60,30 @@ pub(in crate::queues) proof fn max_size_power()
     reveal_with_fuel(pow, 31);
 }
 
+/// Every rounded slot count for `requested >= 2` is a power of two in `[2, MAX_SIZE]`.
+pub(in crate::queues) proof fn rounded_slots_is_power_of_two(requested: u64)
+    requires requested >= 2,
+    ensures
+        2 <= rounded_slots(requested) <= MAX_SIZE,
+        exists |shift: nat| shift <= 30 && rounded_slots(requested) == #[trigger] pow2(shift),
+{
+    max_size_power();
+    if requested >= MAX_SIZE {
+        assert(rounded_slots(requested) == pow2(30));
+    } else {
+        let below = (requested - 1) as u64;
+        axiom_u64_leading_zeros(below);
+        let width = (64 - u64_leading_zeros(below)) as u32;
+        rounding_exponent(below, width);
+        assert(rounded_slots(requested) == pow2(width as nat));
+        if width < 30 {
+            lemma_pow2_strictly_increases(width as nat, 30);
+        }
+        assert(below >= 1);
+        assert(pow2(width as nat) > below);
+    }
+}
+
 pub(in crate::queues) proof fn rounding_exponent(below: u64, width: u32)
     requires
         below < MAX_SIZE,

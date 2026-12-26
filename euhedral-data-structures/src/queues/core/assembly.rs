@@ -15,6 +15,8 @@ mod chunk_allocation;
 pub(in crate::queues) mod chunk_link;
 mod growing_handoff;
 pub(super) mod growth;
+pub(in crate::queues) mod mp_consume;
+pub(in crate::queues) mod mp_reserve;
 mod mp_resize;
 mod producer_credit;
 mod producer_slot;
@@ -327,6 +329,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& self.owns_first_chunk_slots((Ghost(start.binding), init))
         &&& self.retains_first_chunk(start.binding.pointer(), start.binding.slot_values())
         &&& self.bounded_chunk@.unwrap().seen() == start.allocation_seen@
+        &&& self.bounded_chunk@.unwrap().tail_view() == start.tail_view@
         &&& start.words.matches(self.configuration(), self.tail_counter(), self.head_counter(),
             self.epoch_counter())
         &&& start.words.epoch_view().contains(start.allocation_seen@)
@@ -356,6 +359,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& unpacked_slots_valid(start.binding.slot_values(), unpacked)
         &&& self.retains_first_chunk(start.binding.pointer(), start.binding.slot_values())
         &&& self.bounded_chunk@.unwrap().seen() == start.allocation_seen@
+        &&& self.bounded_chunk@.unwrap().tail_view() == start.tail_view@
         &&& start.words.matches(self.configuration(), self.tail_counter(), self.head_counter(),
             self.epoch_counter())
         &&& start.words.epoch_view().contains(start.allocation_seen@)
@@ -391,6 +395,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             new_start.unpacked == old_start.unpacked,
             new_start.words == old_start.words,
             new_start.allocation_seen == old_start.allocation_seen,
+            new_start.tail_view == old_start.tail_view,
             new_start.reader_auth matches Some(auth) ==> auth@ == (ReaderProgress {
                 ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: old_start.words.seen@,
             }),
@@ -407,6 +412,96 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         if self.bounded_chunk@ is Some { Some(self.bounded_chunk@.unwrap().seen()) } else { None }
     }
 
+    pub(in crate::queues) closed spec fn bounded_lease(&self) -> ChunkLease<T, S> {
+        self.bounded_chunk@.unwrap().lease()
+    }
+
+    pub(in crate::queues) closed spec fn bounded_tail_word(&self) -> AtomicPointsTo<*mut Chunk<T, S>> {
+        self.bounded_chunk@.unwrap().tail_word()
+    }
+
+    pub(in crate::queues) closed spec fn bounded_tail_stamp(&self) -> nat {
+        self.bounded_chunk@.unwrap().tail_stamp()
+    }
+
+    pub(in crate::queues) closed spec fn bounded_tail_view(&self) -> ThreadView {
+        self.bounded_chunk@.unwrap().tail_view()
+    }
+
+    pub(in crate::queues) closed spec fn has_bounded_chunk(&self) -> bool {
+        self.bounded_chunk@.is_some()
+    }
+
+    pub(in crate::queues) proof fn retains_implies_bounded_chunk(&self, pointer: *mut Chunk<T, S>, slots: Seq<S>)
+        requires self.retains_first_chunk(pointer, slots),
+        ensures self.has_bounded_chunk(),
+    {}
+
+    pub(in crate::queues) proof fn borrow_bounded_lease_ref<'a>(tracked &'a self)
+        -> (tracked lease: &'a ChunkLease<T, S>)
+        requires self.has_bounded_chunk(),
+        ensures *lease == self.bounded_lease(),
+    {
+        self.bounded_chunk.borrow().tracked_borrow().lease_ref()
+    }
+
+    pub(in crate::queues) proof fn borrow_bounded_tail_word_ref<'a>(tracked &'a self)
+        -> (tracked word: &'a AtomicPointsTo<*mut Chunk<T, S>>)
+        requires self.has_bounded_chunk(),
+        ensures *word == self.bounded_tail_word(),
+    {
+        self.bounded_chunk.borrow().tracked_borrow().tail_word_ref()
+    }
+
+    pub(in crate::queues) proof fn expose_bounded_tail(
+        &self, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    )
+        requires self.retains_first_chunk(pointer, slots),
+        ensures
+            self.has_bounded_chunk(),
+            self.bounded_lease().binds(pointer),
+            self.bounded_lease().chunk_value().slot_values() == slots,
+            self.initial_allocation_view() matches Some(v) && v.contains(self.bounded_lease().initialized_at()),
+            self.bounded_tail_word().loc() == self.tail_chunk_loc(),
+            self.bounded_tail_word().hist().is_singleton(
+                self.bounded_tail_stamp(), (pointer, self.bounded_tail_view()),
+            ),
+            self.bounded_tail_word().get_timestamp(self.bounded_tail_view()) == Some(self.bounded_tail_stamp()),
+    {
+        self.bounded_chunk@.unwrap().expose_binds(self.head_chunk_id(), self.tail_chunk_loc(), pointer, slots);
+    }
+
+    pub(in crate::queues) proof fn borrow_bounded_tail_loan<'a>(
+        tracked &'a self, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> (tracked out: (&'a ChunkLease<T, S>, &'a AtomicPointsTo<*mut Chunk<T, S>>, &'a ViewSeen, Ghost<nat>))
+        requires self.retains_first_chunk(pointer, slots),
+        ensures
+            *out.0 == self.bounded_lease(),
+            *out.1 == self.bounded_tail_word(),
+            out.2@ == self.bounded_tail_view(),
+            out.3@ == self.bounded_tail_stamp(),
+            out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
+            self.initial_allocation_view() matches Some(v) && v.contains(out.0.initialized_at()),
+            out.1.loc() == self.tail_chunk_loc(),
+            out.1.hist().is_singleton(out.3@, (pointer, out.2@)),
+            out.1.get_timestamp(out.2@) == Some(out.3@),
+    {
+        let tracked initial = self.bounded_chunk.borrow().tracked_borrow();
+        initial.tail_loan_full(self.head_chunk_id(), self.tail_chunk_loc(), pointer, slots)
+    }
+
+    pub(in crate::queues) proof fn borrow_bounded_lease<'a>(
+        tracked &'a self, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> (tracked lease: &'a ChunkLease<T, S>)
+        requires self.retains_first_chunk(pointer, slots),
+        ensures
+            *lease == self.bounded_lease(),
+            lease.binds(pointer), lease.chunk_value().slot_values() == slots,
+    {
+        let tracked (lease, _, _, _) = self.borrow_bounded_tail_loan(pointer, slots);
+        lease
+    }
+
     pub(in crate::queues) proof fn into_bounded_start(
         &self, capacity: u64, tracked start: BoundedStart<T, S>,
     ) -> (tracked parts: (FirstChunkSlots<T, S>, ProducerTickets, HeadRight, EntryCache, ViewSeen, ViewSeen))
@@ -419,6 +514,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.bounded_capacity() == Some(capacity),
             self.ring_layout().slots() == rounded_slots((capacity + 1) as u64),
             self.ring_layout().slots() > capacity,
+            self.configuration().bounded_mode(),
+            self.configuration().credit_window() as int == 2 * capacity as int,
             ready_for_mp(parts.1, parts.2, parts.4@),
             parts.1.epoch_word().hist().thread_view(parts.1.positions().epoch_stamp).contains(parts.5@),
             parts.1.epoch_word().hist().thread_view(parts.1.positions().epoch_stamp).contains(S::vacancy_view(parts.0.1)),
@@ -444,7 +541,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             parts.3 == start.entry_cache(),
     {
         start.entry_is_original();
-        let tracked BoundedStart { binding, raw_init, unpacked: _, words, allocation_seen, reader_auth: _ } = start;
+        let tracked BoundedStart {
+            binding, raw_init, unpacked: _, words, allocation_seen, reader_auth: _, tail_view: _,
+        } = start;
         let tracked InitialQueueWords { producer, head, entry, seen } = words;
         ((Ghost(binding), raw_init.tracked_unwrap()), producer, head, entry, seen, allocation_seen)
     }
@@ -495,9 +594,60 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }),
     {
         start.entry_is_original();
-        let tracked BoundedStart { binding, raw_init: _, unpacked, words, allocation_seen, reader_auth } = start;
+        let tracked BoundedStart {
+            binding, raw_init: _, unpacked, words, allocation_seen, reader_auth, tail_view: _,
+        } = start;
         let tracked InitialQueueWords { producer, head, entry, seen } = words;
         (Ghost(binding), unpacked.tracked_unwrap(), producer, head, entry, seen, allocation_seen, reader_auth.tracked_unwrap())
+    }
+
+    pub(in crate::queues) proof fn into_bounded_start_with_tail_view(
+        &self, capacity: u64, tracked start: BoundedStart<T, S>,
+    ) -> (tracked parts: (FirstChunkSlots<T, S>, ProducerTickets, HeadRight, EntryCache, ViewSeen, ViewSeen, ViewSeen))
+        requires self.starts_bounded(capacity, start) || self.starts_bounded_unpacked(capacity, start),
+        ensures
+            self.owns_first_chunk_slots(parts.0),
+            parts.0.0@ == start.binding(),
+            self.retains_first_chunk(parts.0.0@.pointer(), parts.0.0@.slot_values()),
+            self.initial_allocation_view() == Some(parts.5@),
+            self.bounded_tail_view() == parts.6@,
+            self.bounded_capacity() == Some(capacity),
+            self.ring_layout().slots() == rounded_slots((capacity + 1) as u64),
+            self.ring_layout().slots() > capacity,
+            self.configuration().bounded_mode(),
+            self.configuration().credit_window() as int == 2 * capacity as int,
+            ready_for_mp(parts.1, parts.2, parts.4@),
+            parts.1.valid(), parts.2.valid(),
+            parts.2.word().loc() == self.head_counter().loc(),
+            parts.2.positions()[parts.2.tip()] == 0,
+            crate::queues::verus::sp_credit::sees_latest(parts.2.word(), parts.4@, parts.2.tip()),
+            parts.1.tail_word().loc() == self.tail_counter().loc(),
+            parts.1.epoch_word().loc() == self.epoch_counter().loc(),
+            parts.1.positions().head == self.head_counter().loc(),
+            parts.1.positions().bounded,
+            parts.1.positions().window as int == 2 * capacity as int,
+            parts.1.positions().tail == 0,
+            parts.1.positions().epoch == parts.1.positions().window,
+            parts.1.visible(parts.4@),
+            parts.3.current_for(parts.1), parts.3.entered(parts.2),
+            parts.3.start() == 0, parts.3.floor() == Some(parts.3.origin()),
+            parts.3.origin().position == 0,
+            crate::queues::verus::bounded_reuse_view::covers_head_message(parts.2, parts.3.origin()),
+            parts.4@.contains(parts.3.origin().seen),
+            parts.3 == start.entry_cache(),
+    {
+        start.entry_is_original();
+        let tracked BoundedStart {
+            binding, raw_init, unpacked, words, allocation_seen, reader_auth: _, tail_view,
+        } = start;
+        let tracked InitialQueueWords { producer, head, entry, seen } = words;
+        let tracked init = if raw_init.is_some() {
+            raw_init.tracked_unwrap()
+        } else {
+            let tracked (cells, points, Ghost(empties), init_seen) = unpacked.tracked_unwrap();
+            S::repack_initial_slots(binding.slot_values(), cells, points, empties, init_seen)
+        };
+        ((Ghost(binding), init), producer, head, entry, seen, allocation_seen, tail_view)
     }
 
     pub(in crate::queues) closed spec fn ring_layout(&self) -> RingLayout {
@@ -837,7 +987,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Self::build(config, 0, (producer_held, consumer_held))
         };
         proof_decl! {
-            let tracked start = BoundedStart { binding, raw_init, unpacked, words, allocation_seen, reader_auth: mc_reader_auth };
+            let tracked tail_view = core.bounded_chunk.borrow().tracked_borrow().tail_view_copy();
+            let tracked start = BoundedStart {
+                binding, raw_init, unpacked, words, allocation_seen, reader_auth: mc_reader_auth, tail_view,
+            };
             start.entry_is_original();
         }
         proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }

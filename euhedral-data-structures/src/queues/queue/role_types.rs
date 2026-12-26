@@ -6,8 +6,15 @@ mod bounded_offer;
 mod bounded_peek;
 mod handle_assembly;
 mod mpmc_ops;
+mod multi_producer;
 mod role_drop;
 mod spsc_drain;
+
+#[cfg(verus_keep_ghost)]
+pub use multi_producer::{
+    MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpFillReceipt,
+    MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt,
+};
 
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
@@ -59,6 +66,10 @@ impl Role for Multi {
 
 pub(in crate::queues) proof fn single_requires_exclusive_ownership()
     ensures !Single::MULTI,
+{}
+
+pub(in crate::queues) proof fn multi_is_multi()
+    ensures Multi::MULTI,
 {}
 
 impl Multi {
@@ -791,6 +802,20 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         ensures *core == *self.arc(), core.starts_growing(true, max, *start),
     )]
     pub(in crate::queues) fn growing_core(&self) -> &Core<T, S> {
+        proof! { self.bind_arc(); }
+        &self.core
+    }
+
+    /// Borrows the underlying core for verified internal multi-producer schedules.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        reason = "verified internal schedules borrow the core directly"
+    )]
+    #[verus_spec(core =>
+        ensures *core == *self.arc(),
+    )]
+    pub(in crate::queues) fn mp_core(&self) -> &Core<T, S> {
         proof! { self.bind_arc(); }
         &self.core
     }
