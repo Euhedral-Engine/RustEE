@@ -7,7 +7,9 @@ use vstd::tokens::InstanceId;
 
 use super::backings::{MemberId, MemberKey};
 use super::id_model::OccupationId;
+use super::lemma_len_subset;
 use super::metadata::MetadataBinding;
+use vstd::set_lib::range_set_properties;
 
 euhedral_weak_memory::objective_tokens!(slot_actors {
     Instance,
@@ -18,7 +20,9 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     raw_lanes,
     enrolled,
     parked,
-    heads
+    heads,
+    private_count,
+    shared_access
 });
 
 verus! {
@@ -138,6 +142,10 @@ tokenized_state_machine! {
             pub heads: Map<nat, HeadRosterValue>,
             #[sharding(variable)]
             pub raw_lanes: Map<nat, RawLane>,
+            #[sharding(option)]
+            pub private_count: Option<Map<nat, nat>>,
+            #[sharding(persistent_map)]
+            pub shared_access: Map<(), ()>,
         }
 
         #[invariant]
@@ -209,6 +217,21 @@ tokenized_state_machine! {
             }
         }
 
+        #[invariant]
+        pub fn access_mode(&self) -> bool {
+            self.private_count.is_some() == !self.shared_access.dom().contains(())
+        }
+
+        #[invariant]
+        pub fn private_counts_match(&self) -> bool {
+            self.private_count.is_some() ==> {
+                let counts = self.private_count.unwrap();
+                &&& counts.dom() == self.heads.dom()
+                &&& forall|head: nat| #[trigger] counts.dom().contains(head) ==>
+                    counts[head] == self.heads[head].members.len()
+            }
+        }
+
         init! {
             new(capacity: u32, head_count: nat) {
                 init head_count = head_count;
@@ -221,6 +244,8 @@ tokenized_state_machine! {
                 init raw_lanes = Map::empty();
                 init direct_rights = Set::empty();
                 init suspended = Set::empty();
+                init private_count = Some(Map::new(Set::<nat>::range(0, head_count), |_head: nat| 0nat));
+                init shared_access = Map::empty();
             }
         }
 
@@ -239,7 +264,29 @@ tokenized_state_machine! {
         }
 
         transition! {
-            publish(actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>) {
+            share_access(counts: Map<nat, nat>) {
+                remove private_count -= Some(counts);
+                add shared_access (union)= [() => ()];
+            }
+        }
+
+        transition! {
+            publish_private(actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>, counts: Map<nat, nat>) {
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.insert(actor))];
+                remove private_count -= Some(counts);
+                assert(counts.dom().contains(head) && counts[head] == members.len());
+                add private_count += Some(counts.insert(head, counts[head] + 1));
+                have raw_rights >= [actor => None];
+                remove actors -= [actor => ActorPhase::Reserved(slot)];
+                add actors += [actor => ActorPhase::Available(head)];
+                update parked = pre.parked.insert(actor, head);
+            }
+        }
+
+        transition! {
+            publish_shared(actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>) {
+                have shared_access >= [() => ()];
                 remove heads -= [head => HeadRosterValue::bound(selector, members)];
                 add heads += [head => HeadRosterValue::bound(selector, members.insert(actor))];
                 have raw_rights >= [actor => None];
@@ -258,8 +305,35 @@ tokenized_state_machine! {
         }
 
         transition! {
-            grant_pop(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey) {
+            grant_pop_private(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey, counts: Map<nat, nat>) {
                 require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
+                remove private_count -= Some(counts);
+                remove actors -= [actor => ActorPhase::Available(head)];
+                assert(counts.dom().contains(head) && counts[head] == members.len() && members.contains(actor) && counts[head] > 0) by {
+                    assert(pre.parked[actor] == head);
+                    assert(members_of(pre.parked, head).contains(actor));
+                    assert(members.subset_of(pre.actors.dom())) by {
+                        assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                            assert(pre.parked.dom().contains(id));
+                        }
+                    };
+                    range_set_properties(0nat, pre.capacity as nat);
+                    lemma_len_subset(members, pre.actors.dom());
+                };
+                add private_count += Some(counts.insert(head, (counts[head] - 1) as nat));
+                update parked = pre.parked.remove(actor);
+                add actors += [actor => ActorPhase::for_member(member)];
+                update enrolled = pre.enrolled.insert(actor, member);
+                add direct_rights += set { actor };
+            }
+        }
+
+        transition! {
+            grant_pop_shared(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey) {
+                require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
+                have shared_access >= [() => ()];
                 remove heads -= [head => HeadRosterValue::bound(selector, members)];
                 add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
                 remove actors -= [actor => ActorPhase::Available(head)];
@@ -271,11 +345,29 @@ tokenized_state_machine! {
         }
 
         transition! {
-            grant_batch(head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase) {
+            grant_batch_private(head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase, counts: Map<nat, nat>) {
                 require(match phase {
                     ActorPhase::Detached(detached, history, _) => detached == head && history == selector,
                     _ => false,
                 });
+                remove heads -= [head => HeadRosterValue::bound(selector, ids)];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                remove private_count -= Some(counts);
+                assert(counts.dom().contains(head) && counts[head] == ids.len());
+                add private_count += Some(counts.insert(head, 0nat));
+                remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                update parked = pre.parked.remove_keys(ids);
+                add actors += (Map::new(ids, |_id: nat| phase));
+            }
+        }
+
+        transition! {
+            grant_batch_shared(head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase) {
+                require(match phase {
+                    ActorPhase::Detached(detached, history, _) => detached == head && history == selector,
+                    _ => false,
+                });
+                have shared_access >= [() => ()];
                 remove heads -= [head => HeadRosterValue::bound(selector, ids)];
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
@@ -285,8 +377,24 @@ tokenized_state_machine! {
         }
 
         transition! {
-            grant_drain_batch(head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey) {
+            grant_drain_batch_private(head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey, counts: Map<nat, nat>) {
                 require(member.member == MemberId::Drain);
+                remove heads -= [head => HeadRosterValue::bound(selector, ids)];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                remove private_count -= Some(counts);
+                assert(counts.dom().contains(head) && counts[head] == ids.len());
+                add private_count += Some(counts.insert(head, 0nat));
+                remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                update parked = pre.parked.remove_keys(ids);
+                add actors += (Map::new(ids, |_id: nat| ActorPhase::for_member(member)));
+                update enrolled = pre.enrolled.union_prefer_right(Map::new(ids, |_id: nat| member));
+            }
+        }
+
+        transition! {
+            grant_drain_batch_shared(head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey) {
+                require(member.member == MemberId::Drain);
+                have shared_access >= [() => ()];
                 remove heads -= [head => HeadRosterValue::bound(selector, ids)];
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
@@ -297,7 +405,32 @@ tokenized_state_machine! {
         }
 
         transition! {
-            remove_ready(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32) {
+            remove_ready_private(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32, counts: Map<nat, nat>) {
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
+                remove private_count -= Some(counts);
+                require(slot < pre.capacity);
+                remove actors -= [actor => ActorPhase::Available(head)];
+                assert(counts.dom().contains(head) && counts[head] == members.len() && members.contains(actor) && counts[head] > 0) by {
+                    assert(pre.parked[actor] == head);
+                    assert(members_of(pre.parked, head).contains(actor));
+                    assert(members.subset_of(pre.actors.dom())) by {
+                        assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                            assert(pre.parked.dom().contains(id));
+                        }
+                    };
+                    range_set_properties(0nat, pre.capacity as nat);
+                    lemma_len_subset(members, pre.actors.dom());
+                };
+                add private_count += Some(counts.insert(head, (counts[head] - 1) as nat));
+                update parked = pre.parked.remove(actor);
+                add actors += [actor => ActorPhase::Returning(slot)];
+            }
+        }
+
+        transition! {
+            remove_ready_shared(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32) {
+                have shared_access >= [() => ()];
                 remove heads -= [head => HeadRosterValue::bound(selector, members)];
                 add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
                 require(slot < pre.capacity);
@@ -499,6 +632,22 @@ tokenized_state_machine! {
         }
 
         property! {
+            observe_head_count(head: nat, value: HeadRosterValue, counts: Map<nat, nat>) {
+                have heads >= [head => value];
+                have private_count >= Some(counts);
+                assert(counts.dom().contains(head) && counts[head] == value.members.len());
+            }
+        }
+
+        property! {
+            incompatible_access(counts: Map<nat, nat>) {
+                have private_count >= Some(counts);
+                have shared_access >= [() => ()];
+                assert(false);
+            }
+        }
+
+        property! {
             available_at(actor: nat, head: nat) {
                 have actors >= [actor => ActorPhase::Available(head)];
                 assert(pre.parked.get(actor) == Some(head));
@@ -532,8 +681,33 @@ tokenized_state_machine! {
             assert(post.heads.dom() =~= pre.heads.dom());
         }
 
-        #[inductive(publish)]
-        fn publish_inductive(pre: Self, post: Self, actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>) {
+        #[inductive(share_access)]
+        fn share_access_inductive(pre: Self, post: Self, counts: Map<nat, nat>) {}
+
+        #[inductive(publish_private)]
+        fn publish_private_inductive(pre: Self, post: Self, actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(!pre.parked.dom().contains(actor));
+            assert(!members.contains(actor));
+            assert(members.subset_of(pre.actors.dom())) by {
+                assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                    assert(pre.parked.dom().contains(id));
+                }
+            };
+            range_set_properties(0nat, pre.capacity as nat);
+            lemma_len_subset(members, pre.actors.dom());
+            let removed = Set::<nat>::empty();
+            assert(pre.parked.remove_keys(removed) =~= pre.parked);
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members);
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.insert(actor))));
+            certify_roster_change(pre, post, head, selector, removed, Some(actor));
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(publish_shared)]
+        fn publish_shared_inductive(pre: Self, post: Self, actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>) {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(!pre.parked.dom().contains(actor));
@@ -550,8 +724,29 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
         }
 
-        #[inductive(grant_pop)]
-        fn grant_pop_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey) {
+        #[inductive(grant_pop_private)]
+        fn grant_pop_private_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(pre.parked[actor] == head);
+            assert(members.subset_of(pre.actors.dom())) by {
+                assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                    assert(pre.parked.dom().contains(id));
+                }
+            };
+            range_set_properties(0nat, pre.capacity as nat);
+            lemma_len_subset(members, pre.actors.dom());
+            let removed = set![actor];
+            assert(post.parked =~= pre.parked.remove_keys(removed));
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_roster_change(pre, post, head, selector, removed, None);
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(grant_pop_shared)]
+        fn grant_pop_shared_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey) {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(pre.parked[actor] == head);
@@ -563,8 +758,27 @@ tokenized_state_machine! {
             certify_roster_change(pre, post, head, selector, removed, None);
         }
 
-        #[inductive(grant_batch)]
-        fn grant_batch_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase) {
+        #[inductive(grant_batch_private)]
+        fn grant_batch_private_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
+                if ids.contains(id) {
+                    post.actors[id] == phase
+                        && post.parked.get(id).is_none()
+                } else {
+                    post.actors[id] == pre.actors[id] && post.parked.get(id) == pre.parked.get(id)
+                }
+            } by {}
+            assert(pre.heads[head].members == ids);
+            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+            certify_roster_change(pre, post, head, selector, ids, None);
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(grant_batch_shared)]
+        fn grant_batch_shared_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase) {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
@@ -581,8 +795,30 @@ tokenized_state_machine! {
             certify_roster_change(pre, post, head, selector, ids, None);
         }
 
-        #[inductive(grant_drain_batch)]
-        fn grant_drain_batch_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey) {
+        #[inductive(grant_drain_batch_private)]
+        fn grant_drain_batch_private_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
+                if ids.contains(id) {
+                    post.actors[id] == ActorPhase::for_member(member)
+                        && post.parked.get(id).is_none()
+                        && post.enrolled.get(id) == Some(member)
+                } else {
+                    post.actors[id] == pre.actors[id]
+                        && post.parked.get(id) == pre.parked.get(id)
+                        && post.enrolled.get(id) == pre.enrolled.get(id)
+                }
+            } by {}
+            assert(pre.heads[head].members == ids);
+            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+            certify_roster_change(pre, post, head, selector, ids, None);
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(grant_drain_batch_shared)]
+        fn grant_drain_batch_shared_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey) {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
@@ -602,8 +838,29 @@ tokenized_state_machine! {
             certify_roster_change(pre, post, head, selector, ids, None);
         }
 
-        #[inductive(remove_ready)]
-        fn remove_ready_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32) {
+        #[inductive(remove_ready_private)]
+        fn remove_ready_private_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(pre.parked[actor] == head);
+            assert(members.subset_of(pre.actors.dom())) by {
+                assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                    assert(pre.parked.dom().contains(id));
+                }
+            };
+            range_set_properties(0nat, pre.capacity as nat);
+            lemma_len_subset(members, pre.actors.dom());
+            let removed = set![actor];
+            assert(post.parked =~= pre.parked.remove_keys(removed));
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_roster_change(pre, post, head, selector, removed, None);
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(remove_ready_shared)]
+        fn remove_ready_shared_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32) {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(pre.parked[actor] == head);
@@ -731,9 +988,9 @@ impl slot_actors::Instance {
 } // verus!
 
 pub(in crate::pool::banked_lifo) use super::slot_actor_custody::head_actor_storage;
-pub(in crate::pool) use super::slot_actor_roster::RosterInvariant;
 pub(in crate::pool::banked_lifo) use super::slot_actor_roster::{
     HeadActorState, RosterState, actors_accounted, registered_roster,
 };
+pub(in crate::pool) use super::slot_actor_roster::{RosterAccess, RosterInvariant};
 pub(in crate::pool::banked_lifo) use super::slot_actor_startup::fresh_permits;
 pub(in crate::pool) use super::slot_actor_startup::{InitialHeadActors, RosterStartup};

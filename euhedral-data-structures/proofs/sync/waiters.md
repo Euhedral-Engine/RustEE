@@ -6,12 +6,18 @@ nested wait preserves the outer registration. A wake drains the current set and
 unparks each thread in that snapshot once. A wait that continues after a drain
 registers again.
 
-The [checked list transitions](../../src/sync/waiters/registrations.rs) use the actual
-mutex guard and record its final state before unlocking. Removal authority belongs
+The [checked list transitions](../../src/sync/waiters/registrations.rs) verify
+`Waiters::new`, `Default`, and every registration mutation using the actual
+mutex guard and record its final state before unlocking. Storage draining uses
+`core::mem::replace`, and exact removal uses generic `vec_remove` from
+[`vec_support`](../../src/collections/vec_support.rs) while proving unique-thread
+preservation directly. Removal authority belongs
 to the registration that created it. Exact cleanup preserves unrelated entries.
 A drain releases the lock before notifying, and each native notification consumes
 one obligation for the exact removed entry. The source trust check requires one
-acquisition and one consuming wake operation at the public entry.
+acquisition and one consuming wake operation at the public entry. Public receipt
+and observation types are re-exported from [`sync`](../../src/sync/mod.rs) under
+`#[cfg(verus_keep_ghost)]`.
 
 Each [parking attempt](../../src/sync/waiters/attempt.rs) checks its registration, calls
 the supplied predicate, and observes membership after that call. Timed attempts

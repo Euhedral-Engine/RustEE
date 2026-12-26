@@ -94,6 +94,10 @@ impl BankedLifo {
                 &&& settled@.comparison.after.hist().is_max_timestamp(settled@.comparison.event.load_timestamp + 1)
                 &&& settled@.retry.is_none() && settled@.raw.is_none()
                 &&& settled@.idle.is_none() && settled@.actor.is_none()
+                &&& settled@.access.is_some()
+                &&& actors.access.unwrap().advanced(settled@.access.unwrap(),
+                    head.fast.tagged.actor_registration().1,
+                    actors.access.unwrap().count(head.fast.tagged.actor_registration().1) + 1)
                 &&& settled@.revision.is_none() && settled@.retainer.is_none() && settled@.handoff.is_none()
                 &&& settled@.debt.is_some() == (previous.1 != self.encoding.empty_id())
                 &&& settled@.comparison.roots.unwrap().0.value().describes(self.encoding, self.free_records.start_id(), previous)
@@ -132,6 +136,7 @@ impl BankedLifo {
                 &&& failed.value().word != expected
                 &&& update_fail(cas.before, cas.after, old(view)@, settled@.compared, failed.value().word, Acquire, cas.event)
                 &&& settled@.retry == Some(edit) && settled@.idle == actors.idle && settled@.actor == Some(loan.actor())
+                &&& settled@.access == actors.access
                 &&& settled@.raw == if pin.is_some() { Some(pin.unwrap().1) } else { None }
                 &&& pin.is_some() ==> settled@.raw.unwrap().acquired(pin.unwrap().0, final(view)@, 1)
                 &&& settled@.debt.is_none()
@@ -186,6 +191,7 @@ impl BankedLifo {
             proof_decl! {
                 let tracked settled = PushSettlement {
                     comparison: compared.0, compared: compared_view, retry: None, raw: None, idle: None, actor: None,
+                    access: compared.5.access,
                     debt: compared.4, release: None, revision: None, retainer: None, handoff: None,
                 };
             }
@@ -207,7 +213,7 @@ impl BankedLifo {
                 }
                 let tracked settled = PushSettlement {
                     comparison: compared.0, compared: compared_view, retry: compared.2, raw: compared.3,
-                    idle: compared.5.idle, actor: Some(released.4), debt: None, release: Some(released.0@),
+                    idle: compared.5.idle, actor: Some(released.4), access: compared.5.access, debt: None, release: Some(released.0@),
                     revision: released.1, retainer: released.2@, handoff: released.3,
                 };
             }

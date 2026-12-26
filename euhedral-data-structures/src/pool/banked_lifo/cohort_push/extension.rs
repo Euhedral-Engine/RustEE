@@ -102,6 +102,7 @@ impl BankedLifo {
         ensures
             final(view)@.contains(receipt@.3@) && receipt@.3@.contains(old(view)@),
             node.current_write_seen(*final(owner), final(view)@),
+            final(owner).payload == old(owner).payload,
             origin.seen(self.backing_id(), final(view)@),
             count.is_some() ==> source.raw.unwrap().acquired(count.unwrap(), final(view)@, 1),
             id.is_some() == receipt@.1.is_some(),

@@ -52,6 +52,7 @@ pub(super) open spec fn initial_links(
         &&& link.capacity() == capacity
         &&& link.current_write_seen(owners[idx], view)
         &&& owners[idx].write.value().successor == initial_successor(idx, capacity, full)
+        &&& owners[idx].payload.is_none()
     }
 }
 
@@ -69,6 +70,7 @@ pub(super) proof fn keep_initialized_links_in_view(
         &&& link.capacity() == capacity
         &&& link.current_write_seen(owners[idx], after)
         &&& owners[idx].write.value().successor == initial_successor(idx, capacity, full)
+        &&& owners[idx].payload.is_none()
     } by {
         let link = links[idx as int];
         assert(link.current_write_seen(owners[idx], before));
@@ -202,6 +204,7 @@ impl NextLink {
                     &&& link.capacity() == capacity
                     &&& link.current_write_seen(owners[idx], view@)
                     &&& owners[idx].write.value().successor == initial_successor(idx, capacity, full)
+                    &&& owners[idx].payload.is_none()
                 } by {
                     if idx < index {
                         assert(links@[idx as int] == prior_links[idx as int]);
@@ -224,6 +227,7 @@ impl NextLink {
             link.wf(), link.capacity() == capacity, link.namespace() == ns,
             link.current_write_seen(initialized@.0, initialized@.1@),
             initialized@.0.write.value().successor == next,
+            initialized@.0.payload.is_none(),
             initialized@.1@.contains(initial@),
     )]
     pub(super) fn new(next: u32) -> Self {
@@ -241,7 +245,7 @@ impl NextLink {
                 LinkLog::initialize(LinkWrite { at: time, successor: next });
             proof {
                 assert(writes.value().dom() =~= point.hist().dom());
-                initialized = (LinkOwner { write, log: log.clone(), point }, view);
+                initialized = (LinkOwner { write, log: log.clone(), point, payload: None }, view);
             }
             let tracked invariant = Inv::new((atomic.loc(), capacity, log.id()), (point, writes), ns);
             Self { atomic, invariant: Tracked(invariant), log: Tracked(log) }
@@ -301,6 +305,7 @@ impl NextLink {
             final(owner).write.value().successor == next,
             final(owner).write.value().at == event@.2.timestamp,
             final(owner).write.value().at > old(owner).write.value().at,
+            final(owner).payload == old(owner).payload,
             event@.0.loc() == self.loc(),
             event@.1.loc() == self.loc(),
             store_relaxed(event@.0, event@.1, old(vs)@, final(vs)@,

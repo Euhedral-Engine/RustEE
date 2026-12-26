@@ -16,9 +16,16 @@ authority before reading the pointer, and disposal retains the occurrence's
 value witness. An ordinary
 update can wait for the next tick.
 
-The [stop protocol checks](../../src/sync/mailbox/protocol.rs) are standing theorems:
+All public [`Mailbox`](../../src/sync/mailbox/operations.rs) operational methods
+(`new`, `default`, `replace`, `replace_seq_cst`, `take`, `is_empty_seq_cst`) are
+verified directly in `proven` code with ghost/tracked receipt contracts, and
+their public proof types are re-exported from [`sync`](../../src/sync/mod.rs)
+under `#[cfg(verus_keep_ghost)]`.
+
+The [stop protocol checks](../../src/sync/mailbox/protocol.rs) are standing theorems
+stated directly over public `&Mailbox<T>`, `&ClaimCell<S>`, and `ClaimGuard<'_, S>`:
 running code does not call them, so the caller supplies every condition. `release_and_recheck`
-requires a well-formed head and slot, an active guard on that slot whose custody matches, and the
+requires a well-formed mailbox and slot, an active guard on that slot whose custody matches, and the
 slot's `valid` and `valid_release` conditions for the guard's payload. `check_stop_release`
 requires the same, and also the stop publication with its event, the failed-claim witness, and
 their order: the publication and the failed claim lie in one execution, which is the full-fence

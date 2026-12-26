@@ -66,6 +66,32 @@ append and return. Verus checks that every failed attempt supplies the
 next attempt's slot custody and that the final attempt installs the
 reserved slot. This leaves system-wide progress as a separate obligation.
 
+The [cohort pop retry](../../euhedral-data-structures/src/pool/banked_lifo/cohort_remove/retry.rs)
+uses the decreases exception only on `BankedLifo::pop_cohort`. The source
+check requires the verified receiver, exact method signature, two loops,
+and calls to the checked admission, retry, and detached fallback helpers.
+A method pin (`POP_RETRY_SHA256`) fixes the loop control flow and return
+handling. Verus checks that an empty return carries an observed empty
+cohort sample and that a non-empty return supplies slot custody and its
+head attachment. System-wide progress remains a separate obligation.
+
+The [cohort detach retry](../../euhedral-data-structures/src/pool/banked_lifo/cohort_detach/retry.rs)
+uses the decreases exception only on `BankedLifo::detach_cohort`. The source
+check requires the verified receiver, exact method signature, one loop,
+and one call to the checked detach attempt. A method pin (`DETACH_RETRY_SHA256`)
+fixes the loop and return handling. Verus checks that an empty return carries
+an observed empty cohort sample and that a non-empty return supplies the
+owned detached chain, its per-slot head attachments, and its returning actors.
+System-wide progress remains a separate obligation.
+
+The [size-class drain guard](../../euhedral-data-structures/src/pool/size_class_pool/drain_guard.rs)
+holds the `Drop` implementation for `DrainGuard`, the cold default-capacity
+panic helper, and the erased native aliases for `ValueVault` and
+`SizeClassPoolAccess`. It is labeled `trusted` and pinned as a whole in both
+`euhedral-data-structures/verus-files.toml` and `SIZE_CLASS_DRAIN_GUARD_SHA256`
+in `euhedral-hashing/tests/verus_trust.rs`. Review changes to that file and
+its SHA-256 pin together.
+
 `NextLink::allocate` has one bounded initialization loop in
 `pool/banked_lifo/link.rs`. The source check permits the proof-only loop
 attribute there. The invariant and decreasing number of uninitialized
@@ -91,6 +117,20 @@ The public `Waiters::wake_all` entry acquires and consumes one list lease. The
 source check rejects a second acquisition or wake in that wrapper. Verus proves
 the acquired snapshot is drained and one unpark obligation is consumed per entry.
 The native guard drops before the notifications through Rust destructor dispatch.
+
+The synchronization trust check (`sync_trust_problems` in
+`euhedral-hashing/tests/verus_trust/rules.rs`) pins the exact count of
+`unsafe impl` blocks across `euhedral-data-structures/src/sync/`
+(`claim_cell.rs`: 3, `mailbox.rs`: 2, `owned/trusted.rs`: 1, `take_all.rs`: 2,
+and 0 elsewhere) and pins the `CompletionHook` adapter in
+`euhedral-data-structures/src/sync/completion_hook.rs` so it holds one
+`assume_new`, stores only `protocol: registration::Hook<Callback>` under
+`not(loom)`, delegates `Default` to `Self::new()`, and forwards `new`,
+`register`, and `fire` directly to `registration::Hook`. The CAS retry
+exception also covers `TakeAllStack`'s checked `push` and `seal` loops in
+`euhedral-data-structures/src/sync/take_all/checked.rs`, where a competing
+pusher or sealer can force a retry while Verus still checks every loop body,
+invariant, and postcondition.
 
 The audit accepts the executable termination opt-out on the named integer
 and floating-point CAS retry methods. A competing writer can make any

@@ -18,7 +18,9 @@
     reason = "the nodes are the caller's, linked by their own cells; a node is read only after the sealing swap handed its list to one thread"
 )]
 
-use std::ptr::{self, NonNull};
+use std::ptr;
+#[cfg(any(loom, test))]
+use std::ptr::NonNull;
 use vstd::prelude::*;
 
 #[cfg(loom)]
@@ -46,6 +48,8 @@ mod link_access;
 #[cfg(verus_keep_ghost)]
 #[path = "take_all/verus/links.rs"]
 mod links;
+#[cfg(not(loom))]
+mod operations;
 #[cfg(verus_keep_ghost)]
 #[path = "take_all/verus/order.rs"]
 mod order;
@@ -57,7 +61,7 @@ mod types {
     #[cfg(verus_keep_ghost)]
     pub(super) use super::epoch_access::EpochUse;
     #[cfg(verus_keep_ghost)]
-    pub(super) use super::epochs::EpochPublication;
+    pub use super::epochs::EpochPublication;
     #[cfg(verus_keep_ghost)]
     pub(super) use super::head_state::HeadInvariant;
     #[cfg(verus_keep_ghost)]
@@ -68,21 +72,21 @@ mod types {
     #[cfg(verus_keep_ghost)]
     pub(super) type Versions = super::epochs::HeadVersions::Instance;
     #[cfg(verus_keep_ghost)]
-    pub(super) type HeadRead = super::epochs::HeadVersions::reads;
+    pub type HeadRead = super::epochs::HeadVersions::reads;
     #[cfg(verus_keep_ghost)]
     pub(super) type EpochInstance = super::epoch_access::EpochAccess::Instance;
     #[cfg(verus_keep_ghost)]
     pub(super) type Offer = super::order::StackOrder::offers;
     #[cfg(verus_keep_ghost)]
-    pub(super) type Admission = super::order::StackOrder::admissions;
+    pub type Admission = super::order::StackOrder::admissions;
     #[cfg(verus_keep_ghost)]
-    pub(super) type Seal = super::order::StackOrder::seals;
+    pub type Seal = super::order::StackOrder::seals;
     #[cfg(verus_keep_ghost)]
-    pub(super) type Winner = super::order::StackOrder::winners;
+    pub type Winner = super::order::StackOrder::winners;
     #[cfg(verus_keep_ghost)]
-    pub(super) type SealAttempt = super::order::StackOrder::attempts;
+    pub type SealAttempt = super::order::StackOrder::attempts;
     #[cfg(verus_keep_ghost)]
-    pub(super) type Reset = super::epoch_access::EpochAccess::reset;
+    pub type Reset = super::epoch_access::EpochAccess::reset;
 
     #[cfg(not(verus_keep_ghost))]
     pub(super) type OrderInstance = ();
@@ -118,6 +122,23 @@ mod types {
     pub(super) type EpochPublication = ();
 }
 
+#[cfg(verus_keep_ghost)]
+pub use checked::Refusal;
+#[cfg(verus_keep_ghost)]
+pub use epochs::{HeadVersion, version};
+#[cfg(verus_keep_ghost)]
+pub use head_state::{pointer_origins, sealed_address};
+#[cfg(verus_keep_ghost)]
+pub use link_word::LinkWord;
+#[cfg(verus_keep_ghost)]
+pub use links::{LinkBinding, LinkLease, next_pointer, owns_link};
+#[cfg(verus_keep_ghost)]
+pub use order::SealRecord;
+#[cfg(verus_keep_ghost)]
+pub use raw::FreshLink;
+#[cfg(verus_keep_ghost)]
+pub use types::{Admission, EpochPublication, HeadRead, Reset, Seal, SealAttempt, Winner};
+
 mod link_word {
     use vstd::prelude::*;
 
@@ -128,6 +149,7 @@ mod link_word {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 use link_word::LinkWord;
 
 verus! {
@@ -204,6 +226,7 @@ unsafe impl<N> Send for LinkWord<N> {}
 unsafe impl<N> Sync for LinkWord<N> {}
 
 impl<N> Link<N> {
+    #[cfg(loom)]
     pub fn new() -> Self {
         Self(Owned::new(LinkWord(ptr::null_mut())))
     }
@@ -227,6 +250,7 @@ impl<N> Link<N> {
     }
 }
 
+#[cfg(loom)]
 impl<N> Default for Link<N> {
     fn default() -> Self {
         Self::new()
@@ -244,7 +268,14 @@ pub unsafe trait Linked: Sized {
     fn link(&self) -> &Link<Self>;
 }
 
+verus! {
+
 /// A lock-free intrusive stack, sealed and taken whole.
+///
+/// Node types need at least four-byte alignment. Use `#[repr(align(4))]` if the type
+/// does not already meet that requirement.
+#[doc = include_str!("../../tests/compile_fail/take_all_unaligned.md")]
+#[verifier::reject_recursive_types(N)]
 pub struct TakeAllStack<N: Linked> {
     /// Null (open, empty), a node (open), or a sentinel (sealed).
     #[cfg(loom)]
@@ -252,6 +283,8 @@ pub struct TakeAllStack<N: Linked> {
     #[cfg(not(loom))]
     head: head::Head<N>,
 }
+
+} // verus!
 
 #[cfg(verus_keep_ghost)]
 const _: fn() = || {
@@ -266,12 +299,12 @@ const _: fn() = || {
     require_send_sync::<head::Head<u64>>();
 };
 
+#[cfg(loom)]
 impl<N: Linked> TakeAllStack<N> {
     /// An open, empty stack.
     ///
     /// Node types need at least four-byte alignment. Use `#[repr(align(4))]` if the type
     /// does not already meet that requirement.
-    #[doc = include_str!("../../tests/compile_fail/take_all_unaligned.md")]
     pub fn new() -> Self {
         const {
             assert!(
@@ -280,10 +313,7 @@ impl<N: Linked> TakeAllStack<N> {
             )
         };
         Self {
-            #[cfg(loom)]
             head: AtomicPtr::new(ptr::null_mut()),
-            #[cfg(not(loom))]
-            head: head::Head::new(ptr::null_mut(), Ghost::assume_new()).0,
         }
     }
 
@@ -294,26 +324,12 @@ impl<N: Linked> TakeAllStack<N> {
     /// The stack is empty. All earlier uses of the stack happen before this call, and this call
     /// happens before any later use. If a seal took a list, its nodes must have been handed back.
     pub unsafe fn reopen(&self) {
-        #[cfg(loom)]
         self.head.store(ptr::null_mut(), Ordering::Release);
-        #[cfg(not(loom))]
-        // SAFETY: the caller orders the empty stack between its previous and next users.
-        unsafe {
-            let (reset, view) = raw::ready_to_reopen(&self.head);
-            checked::reopen(&self.head, reset, view)
-        };
     }
 
     /// Why the stack is sealed, if it is.
     pub fn sealed(&self) -> Option<Sealed> {
-        #[cfg(loom)]
-        {
-            sealed_by(self.head.load(Ordering::Acquire))
-        }
-        #[cfg(not(loom))]
-        {
-            checked::sealed(&self.head, verus_exec_expr! { Tracked(None) }).0
-        }
+        sealed_by(self.head.load(Ordering::Acquire))
     }
 
     /// Pushes `node`, or returns why the stack is sealed and leaves the node untouched.
@@ -324,42 +340,31 @@ impl<N: Linked> TakeAllStack<N> {
     /// place until this call refuses it or a seal yields it. These handoffs order exclusive link
     /// access before, during, and after the stack owns the node.
     pub unsafe fn push(&self, node: NonNull<N>) -> Result<(), Sealed> {
-        #[cfg(not(loom))]
-        {
-            // SAFETY: the caller owns this node's link and keeps the node valid.
-            unsafe {
-                let (lease, seen, fresh) = raw::incoming_link(node);
-                checked::push(&self.head, node, lease, seen, fresh).0
-            }
+        let mut head = self.head.load(Ordering::Acquire);
+        if let Some(sealed) = sealed_by(head) {
+            return Err(sealed);
         }
-        #[cfg(loom)]
-        {
-            let mut head = self.head.load(Ordering::Acquire);
-            if let Some(sealed) = sealed_by(head) {
-                return Err(sealed);
-            }
-            // SAFETY: the node is valid and its link is exclusively available until a successful CAS.
-            let link = unsafe { node.as_ref().link() };
-            // SAFETY: this push still owns the node's link.
-            let previous = unsafe { link.get() };
-            loop {
-                // SAFETY: no thread can see the link before the CAS publishes the node.
-                unsafe { link.set(head) };
-                match self.head.compare_exchange_weak(
-                    head,
-                    node.as_ptr(),
-                    Ordering::Release,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return Ok(()),
-                    Err(now) => {
-                        if let Some(sealed) = sealed_by(now) {
-                            // SAFETY: the failed CAS left the node exclusively available to this push.
-                            unsafe { link.set(previous) };
-                            return Err(sealed);
-                        }
-                        head = now;
+        // SAFETY: the node is valid and its link is exclusively available until a successful CAS.
+        let link = unsafe { node.as_ref().link() };
+        // SAFETY: this push still owns the node's link.
+        let previous = unsafe { link.get() };
+        loop {
+            // SAFETY: no thread can see the link before the CAS publishes the node.
+            unsafe { link.set(head) };
+            match self.head.compare_exchange_weak(
+                head,
+                node.as_ptr(),
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(now) => {
+                    if let Some(sealed) = sealed_by(now) {
+                        // SAFETY: the failed CAS left the node exclusively available to this push.
+                        unsafe { link.set(previous) };
+                        return Err(sealed);
                     }
+                    head = now;
                 }
             }
         }
@@ -368,33 +373,27 @@ impl<N: Linked> TakeAllStack<N> {
     /// Seals the stack and takes everything pushed so far, newest first. A stack that is sealed already stays as it
     /// was and yields nothing: the sealing that came first wins.
     pub fn seal(&self, sealed: Sealed) -> Taken<N> {
-        #[cfg(not(loom))]
-        {
-            checked::seal(&self.head, sealed, self.head.begin_seal()).0
-        }
-        #[cfg(loom)]
-        {
-            let mut head = self.head.load(Ordering::Acquire);
-            loop {
-                if sealed_by(head).is_some() {
-                    return Taken {
-                        next: ptr::null_mut(),
-                    };
-                }
-                match self.head.compare_exchange_weak(
-                    head,
-                    sentinel(sealed),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(previous) => return Taken { next: previous },
-                    Err(now) => head = now,
-                }
+        let mut head = self.head.load(Ordering::Acquire);
+        loop {
+            if sealed_by(head).is_some() {
+                return Taken {
+                    next: ptr::null_mut(),
+                };
+            }
+            match self.head.compare_exchange_weak(
+                head,
+                sentinel(sealed),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(previous) => return Taken { next: previous },
+                Err(now) => head = now,
             }
         }
     }
 }
 
+#[cfg(loom)]
 impl<N: Linked> Default for TakeAllStack<N> {
     fn default() -> Self {
         Self::new()
@@ -416,16 +415,6 @@ pub use checked::Taken;
 
 #[cfg(not(loom))]
 const _: () = assert!(core::mem::size_of::<head::Head<u8>>() == core::mem::size_of::<*mut u8>());
-
-#[cfg(not(loom))]
-impl<N: Linked> Iterator for Taken<N> {
-    type Item = NonNull<N>;
-
-    #[inline]
-    fn next(&mut self) -> Option<NonNull<N>> {
-        self.next_owned().0
-    }
-}
 
 #[cfg(loom)]
 #[must_use = "the nodes taken are lost if the list is not iterated"]

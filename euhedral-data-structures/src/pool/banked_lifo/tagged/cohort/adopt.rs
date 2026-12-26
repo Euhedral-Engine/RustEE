@@ -13,6 +13,8 @@ use super::super::super::trusted::epoch_word::{
     EpochAccess, EpochBinding, EpochRegion, advance_epoch_word, epoch_last,
 };
 #[cfg(verus_keep_ghost)]
+use super::super::super::trusted::pending::PendingBinding;
+#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::root_records::{CohortRecords, RootClosure};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::{CohortRoots, RootChainStorage};
@@ -25,6 +27,8 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{CohortHeld, Key, cohort_encoding};
 #[cfg(verus_keep_ghost)]
+use super::verus::departure::recover_departure;
+#[cfg(verus_keep_ghost)]
 use super::verus::{chain_at_pair, chain_at_word, cohort_record_history, cohort_valid};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::last_of;
@@ -35,7 +39,11 @@ use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 verus! {
@@ -54,6 +62,7 @@ proof fn closed_root(
         view.contains(closure.view), closure.tip == chain.tip(),
         chain.active.unwrap().pending.cut() == Some(closure.cut),
         chain.active.unwrap().chain.valid(closure.epoch.domain.0, closure.view),
+        chain.active.unwrap().chain.attached(key.16.3, key.16.1, closure.view),
 {
     let encoding = cohort_encoding(key.2);
     let pair = choose|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
@@ -81,7 +90,8 @@ proof fn finish_handoff(
     result: Result<u64, u64>, next: u64, event: UpdateData, caller: ThreadView, view: ThreadView,
 ) -> (tracked output: (CohortHeld, EpochFields, CohortRoots::adopted))
     requires
-        cohort_valid(key, (point, held)), roots.id() == key.11, custody.id() == key.12,
+        cohort_valid(key, (point, held)), roots.id() == key.11,
+        roots.head_tag() == (key.16.3, key.16.1), custody.id() == key.12,
         observed.instance_id() == key.11, observed.value().closure.is_some(),
         closure_matches(observed.value().closure.unwrap(), field_key, FieldsPred::writer(fields)),
         caller.contains(observed.value().closure.unwrap().view), field_key.5 == key.13,
@@ -150,6 +160,7 @@ proof fn finish_handoff(
         let binding = EpochBinding {
             identity: closure.epoch.identity, pending: closure.epoch.pending, cut: closure.cut,
             directory: closure.epoch.domain.0, limit: closure.epoch.domain.1, origin: closure.view,
+            attachment: key.16.3, ordinal: key.16.1,
         };
         let slot = closure.tip.0;
         assert((next >> 32) as u32 == 0) by (bit_vector) requires next == slot as u64,;
@@ -190,6 +201,92 @@ proof fn finish_handoff(
     (((holder, started), records), fields, adopted)
 }
 
+impl TaggedHead {
+    pub(in crate::pool::banked_lifo) proof fn confirm_adopted_binding(
+        tracked &self,
+        tracked floor: &CohortRoots::messages,
+        tracked binding: &PendingBinding,
+        tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(),
+            floor.instance_id() == self.record_log_id(),
+            floor.value().rooted_epoch(self.inline_registration()).is_some(),
+            binding.instance_id() == floor.value().rooted_epoch(self.inline_registration()).unwrap().pending,
+        ensures
+            binding.value().attachment == self.attachment(),
+            binding.value().ordinal == self.actor_registration().1,
+        opens_invariants [self.namespace()]
+    {
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
+            let tracked ((tagged, (point, ((mut holder, started), records))), actors) = contents;
+            let key = self.invariant@.constant();
+            let inline = key.9;
+            let epoch = floor.value().rooted_epoch(inline).unwrap();
+            if records.value().adoptions.dom().contains(epoch) {
+                let tracked recorded = self.record_roots.borrow().adopted_binding(
+                    epoch, records.value().adoptions[epoch].1, &records,
+                );
+                binding.agree(&recorded.binding);
+            } else {
+                let first = key.8;
+                let last = last_of(point, first);
+                let history = point.hist();
+                let encoding = cohort_encoding(key.2);
+                let last_word = history.value(last);
+                let last_view = history.thread_view(last);
+                assert(point.hist().contains_timestamp(last));
+                assert(records.value().messages.dom().contains(last));
+                let last_msg = records.value().messages[last];
+                self.record_roots.borrow().recorded_message(floor.key(), floor.value(), &records, floor);
+                assert(last_msg == records.value().snapshot(last_word, last_view));
+                if last_msg.rooted_epoch(inline) == Some(epoch) {
+                    if last_word == UNINITIALIZED {
+                        records.value().before_initialization(encoding, key.10.0, last_view);
+                        assert(false);
+                    }
+                    let rooted = holder.value().unwrap();
+                    let pair = choose|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+                        && #[trigger] encoding.word(pair.0, pair.1) == last_word
+                        && chain_at_pair(key, rooted, records.value(), pair, last_view);
+                    assert(chain_at_pair(key, rooted, records.value(), pair, last_view));
+                    records.value().recover_match(encoding, key.10.0, last_word, pair);
+                    assert(pair.1 != encoding.empty_id());
+                    assert(rooted.active.is_some());
+                    let tracked old = self.rooted_chain.borrow().take(rooted, &mut holder);
+                    old.active.tracked_borrow().pending.agree_binding(binding);
+                    self.rooted_chain.borrow().put(old, &mut holder, old);
+                    assert(false);
+                } else {
+                    let tracked seen = self.record_roots.borrow().read_message(last, &records);
+                    let tracked dep = recover_departure(
+                        self.record_roots.borrow(), &records, floor, &seen, inline, point, first, last_view,
+                    );
+                    self.record_roots.borrow().observed_closure(
+                        dep.closed.key(), dep.closed.value(), &records, &dep.closed,
+                    );
+                    assert(records.value().closure == dep.closed.value().closure);
+                    assert(records.value().closure.is_some());
+                    assert(records.value().closure.unwrap().epoch == epoch);
+                    if last_word == UNINITIALIZED {
+                        assert(false);
+                    }
+                    let rooted = holder.value().unwrap();
+                    let pair = choose|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+                        && #[trigger] encoding.word(pair.0, pair.1) == last_word
+                        && chain_at_pair(key, rooted, records.value(), pair, last_view);
+                    assert(chain_at_pair(key, rooted, records.value(), pair, last_view));
+                    records.value().recover_match(encoding, key.10.0, last_word, pair);
+                    assert(pair.1 != encoding.empty_id());
+                    assert(last_msg.rooted_epoch(inline) == Some(epoch));
+                    assert(false);
+                }
+            }
+            contents = ((tagged, (point, ((holder, started), records))), actors);
+        });
+    }
+}
+
 } // verus!
 
 #[verus_verify]
@@ -201,6 +298,7 @@ impl TaggedHead {
             -> receipt: Tracked<(CohortRoots::adopted, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
         requires
             self.wf(), epoch.wf(), epoch.can_access(*access, old(vs)@),
+            !matches!(*access, EpochAccess::DrainRecord { .. }),
             epoch.namespace() != self.namespace(), epoch.ref_count().namespace() != self.namespace(),
             epoch.namespace() != epoch.ref_count().namespace(),
             epoch.ref_count().key().3 == self.backing_id(),

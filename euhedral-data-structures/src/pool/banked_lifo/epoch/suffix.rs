@@ -52,6 +52,8 @@ impl Epoch {
         requires
             self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(),
             self.wf(), self.can_access(*access, old(vs)@),
+            matches!(*access, EpochAccess::DrainRecord { .. }) ==>
+                drain.is_some() && access.drain_handle() == Some(drain.unwrap().1),
             observed.ready(self, *access, read_view), old(vs)@.contains(read_view),
             (observed.word >> 32) as u32 > 0,
             order == Ordering::Acquire || order == Ordering::AcqRel,
@@ -99,6 +101,7 @@ impl Epoch {
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, final(vs)@)
+                &&& chain.attached(observed.binding.value().attachment, observed.binding.value().ordinal, final(vs)@)
             },
             output@.2 == if result == INIT { drain } else { None },
         opens_invariants iset![self.namespace(), self.ref_count().namespace(), backing.namespace()].union(access.namespaces())
@@ -113,7 +116,11 @@ impl Epoch {
             let tracked count = self.refs.proof_invariant();
             open_atomic_invariant!(count.inner() => refs => {
                 let ghost caller = vs@;
-                let tracked writer = self.live_writer(&refs, access, caller, backing_credit, record_credit);
+                let tracked member = match &drain {
+                    Some(d) => Some(&d.1),
+                    None => None,
+                };
+                let tracked writer = self.live_writer_for_drain(&refs, access, member, caller, backing_credit, record_credit);
                 open_atomic_invariant!(backing.inner() => registered => {
                     let tracked field_inv = self.fields_invariant();
                     open_atomic_invariant!(field_inv.inner() => fields => {
@@ -159,6 +166,8 @@ impl Epoch {
         requires
             self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(),
             self.wf(), self.can_access(*access, old(vs)@),
+            matches!(*access, EpochAccess::DrainRecord { .. }) ==>
+                drain.is_some() && access.drain_handle() == Some(drain.unwrap().1),
             observed.ready(self, *access, read_view), old(vs)@.contains(read_view),
             (observed.word >> 32) as u32 > 0,
             describes_links(observed.binding.value().directory, links), observed.binding.value().limit == links.len(),
@@ -208,6 +217,7 @@ impl Epoch {
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, final(vs)@)
+                &&& chain.attached(observed.binding.value().attachment, observed.binding.value().ordinal, final(vs)@)
             },
         opens_invariants iset![self.namespace(), self.ref_count().namespace(), backing.namespace()].union(access.namespaces())
         no_unwind
@@ -225,7 +235,11 @@ impl Epoch {
             let tracked count = self.refs.proof_invariant();
             open_atomic_invariant!(count.inner() => refs => {
                 let ghost caller = vs@;
-                let tracked writer = self.live_writer(&refs, access, caller, backing_credit, record_credit);
+                let tracked member = match &drain {
+                    Some(d) => Some(&d.1),
+                    None => None,
+                };
+                let tracked writer = self.live_writer_for_drain(&refs, access, member, caller, backing_credit, record_credit);
                 open_atomic_invariant!(backing.inner() => registered => {
                     let tracked field_inv = self.fields_invariant();
                     open_atomic_invariant!(field_inv.inner() => fields => {

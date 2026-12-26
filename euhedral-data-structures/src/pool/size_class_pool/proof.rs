@@ -3,8 +3,11 @@
 
 mod verus;
 
-pub use verus::ReturnRights;
+pub use verus::{
+    DrainReceipt, PopReceipt, PushReceipt, ReturnRights, SizeClassPoolAccess, ValuePublication,
+    WithdrawnEntry, class_slots_of,
+};
 pub(super) use verus::{
-    PairChain, SlotPair, actors_after_pop, actors_ready, chain_values, receipts_after_return,
-    receipts_ready, record_call, skip_step, top, values_step,
+    PairChain, SlotPair, ValueVault, actors_after_pop, actors_ready, chain_values,
+    receipts_after_return, receipts_ready, skip_step, top, values_step,
 };

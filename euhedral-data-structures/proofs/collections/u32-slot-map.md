@@ -11,8 +11,10 @@ slot order, with an exact remaining length.
 
 The [probe and shift proofs](../../src/collections/verus/u32_slot_map.rs) use a
 [deterministic hash contract](../../src/collections/verus/u32_slot_map_support.rs).
-Correctness holds for any collisions. The
-[representation boundary](../../src/collections/u32_slot_map_support.rs)
-supplies the platform allocation limit and preserves slot order when
-converting the backing vector to a boxed slice. Runtime tests exercise the
-allocation behavior, invalid constructor limits, and hash distribution.
+Correctness holds for any collisions. `U32SlotMap::MAX_ENTRIES` is a dual-mode
+constant matching the open `maximum_entry_limit()` specification and verified at
+compile time against the layout-derived table limit in the
+[representation boundary](../../src/collections/u32_slot_map_support.rs), which
+preserves slot order when converting the backing vector to a boxed slice.
+Runtime tests exercise the allocation behavior, invalid constructor limits, and
+hash distribution.

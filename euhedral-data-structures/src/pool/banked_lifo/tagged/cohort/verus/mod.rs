@@ -121,7 +121,11 @@ pub(in crate::pool::banked_lifo::tagged) open spec fn chain_at_pair(
     } else {
         &&& epoch.domain == key.9.domain
         &&& chain.ready(epoch, pair.0, view)
-        &&& chain.active.is_some() ==> chain.active.unwrap().pending.covered(key.13)
+        &&& chain.active.is_some() ==> {
+            let active = chain.active.unwrap();
+            &&& active.pending.covered(key.13)
+            &&& active.chain.attached(key.16.3, key.16.1, view)
+        }
         &&& chain.detached.is_some() == records.adoptions.dom().contains(epoch)
         &&& records.closure.is_some() ==> {
             let closure = records.closure.unwrap();
@@ -132,6 +136,7 @@ pub(in crate::pool::banked_lifo::tagged) open spec fn chain_at_pair(
                 let active = chain.active.unwrap();
                 &&& active.pending.cut() == Some(closure.cut)
                 &&& active.chain.valid(epoch.domain.0, closure.view)
+                &&& active.chain.attached(key.16.3, key.16.1, closure.view)
             }
         }
     }
@@ -218,6 +223,9 @@ proof fn forward_chain(
             && #[trigger] encoding.word(pair.0, pair.1) == word && chain_at_pair(key, chain, records, pair, before);
         if pair.1 != encoding.empty_id() {
             chain.forward(root_epoch(key.9, records.publication()), pair.0, before, after);
+            if chain.active.is_some() {
+                chain.active.unwrap().chain.preserve_attached(key.16.3, key.16.1, before, after);
+            }
         }
         assert(chain_at_pair(key, chain, records, pair, after));
     }

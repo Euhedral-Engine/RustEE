@@ -13,7 +13,7 @@ use vstd::resource::Loc;
 verus! {
 
 #[verifier::reject_recursive_types(T)]
-pub(super) tracked struct Disposal<T> {
+pub tracked struct Disposal<T> {
     #[allow(dead_code, reason = "typed disposal agreement is only used in proofs")]
     authority: ValueAuth<T>,
 }
@@ -23,7 +23,7 @@ impl<T> Disposal<T> {
 
     pub closed spec fn value(&self) -> T { self.authority@@ }
 
-    pub(super) proof fn agrees(tracked &self, tracked witness: &ValueWitness<T>)
+    pub proof fn agrees(tracked &self, tracked witness: &ValueWitness<T>)
         requires self.id() == witness.id(),
         ensures self.value() == witness@@,
     {

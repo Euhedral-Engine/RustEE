@@ -68,6 +68,11 @@ impl BankedLifo {
             CohortAction::Push, Some(proposal), view, self.backing_id())
         &&& edit.offered(CohortAction::Push, head.fast.tagged.inline_registration(), previous, self.encoding,
             head.fast.tagged.record_log_id(), self.free_records.start_id(), Some(proposal), view)
+        &&& ({
+            let slot = proposal.0.value().fields.slot;
+            edit.owner.unwrap().attached_to(
+                self.attachment(), slot.point.hist().value(slot.last) as nat, head.actor_ordinal(), view)
+        })
         &&& edit.fresh.is_some() ==> edit.fresh.unwrap().covered(self.backing_id())
         &&& registered_publication(proposal.0.value(), self.free_records.keys())
         &&& registered_epoch(proposal.0.value(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
@@ -155,6 +160,10 @@ impl BankedLifo {
                     &&& changed.value().tip.1 == Some(edit.owner.unwrap().publication())
                     &&& receipt@.1.is_none() && receipt@.2.is_none() && receipt@.3.is_none()
                     &&& receipt@.5.actor.is_none() && receipt@.5.idle.is_none()
+                    &&& receipt@.5.access.is_some()
+                    &&& actors.access.unwrap().advanced(receipt@.5.access.unwrap(),
+                        tagged.actor_registration().1,
+                        actors.access.unwrap().count(tagged.actor_registration().1) + 1)
                     &&& receipt@.4.is_some() == (previous.1 != self.encoding.empty_id())
                     &&& receipt@.4.is_some() ==> {
                         let debt = receipt@.4.unwrap();
@@ -178,6 +187,7 @@ impl BankedLifo {
                     &&& receipt@.3 == if pin.is_some() { Some(pin.unwrap().1) } else { None }
                     &&& receipt@.4.is_none()
                     &&& receipt@.5.actor == actors.actor && receipt@.5.idle == actors.idle
+                    &&& receipt@.5.access == actors.access
                     &&& cas.prior_debt.is_none()
                     &&& cas.before == cas.after && actual != expected
                     &&& failed.instance_id() == tagged.record_log_id() && failed.key() == at
@@ -189,7 +199,9 @@ impl BankedLifo {
     )]
     pub(super) fn claim_push(&self, head: &LifoHead, expected: u64, next: u64) -> bool {
         proof_decl! {
+            let ghost prior_access = actors.access;
             head.project_cohort(self, link_ns);
+            head.project_actor_ordinal();
             head.project_inline_backing(self, link_ns);
             self.project_record_at(following.1);
             let tracked backing = self.allocator_backing();
@@ -206,7 +218,7 @@ impl BankedLifo {
         proof_decl! {
             if result.is_ok() {
                 changed.8.project_transition(CohortAction::Push, self.slot_actor_id(), self.capacity(),
-                    changed.4.unwrap(), previous.0 as nat);
+                    head.fast.tagged.actor_registration().1, changed.4.unwrap(), previous.0 as nat, prior_access);
             }
             let tracked receipt = (changed.0, changed.1, changed.3, changed.5, changed.6, changed.8, changed.9);
         }

@@ -5,6 +5,8 @@
 //! [`pop`](SizeClassPool::pop), and [`drain_class`](SizeClassPool::drain_class) may be called
 //! concurrently from any thread.
 
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
 use super::EMPTY_INDEX;
@@ -17,6 +19,8 @@ use value_slots::ValueSlots;
 
 mod available_slots;
 mod construction;
+mod dispatch;
+mod drain_guard;
 mod operations;
 #[cfg(verus_keep_ghost)]
 mod proof;
@@ -25,11 +29,14 @@ mod settle;
 mod value_slots;
 
 #[cfg(verus_keep_ghost)]
-pub use available_slots::{CreditCall, CreditRequest};
+pub use available_slots::{CreditCall, CreditReceipt, CreditRequest, SlotReturn};
 #[cfg(verus_keep_ghost)]
 pub use construction::{SizeClassPoolInitial, class_link_namespace};
 #[cfg(verus_keep_ghost)]
-pub use proof::ReturnRights;
+pub use proof::{
+    DrainReceipt, PopReceipt, PushReceipt, ReturnRights, SizeClassPoolAccess, ValuePublication,
+    WithdrawnEntry, class_slots_of,
+};
 
 verus! {
 
@@ -51,20 +58,15 @@ pub struct SizeClassPool<const CLASSES: usize> {
     heads: [CachePadded<LifoHead>; CLASSES],
     lifo: BankedLifo,
     slots: ValueSlots,
+    #[allow(dead_code, reason = "value vault is used only in proofs")]
+    vault: Tracked<drain_guard::ValueVault>,
 }
 
-exec const MAX_CLASS_ENTRIES: usize
-    ensures MAX_CLASS_ENTRIES == capacity_limit(), MAX_CLASS_ENTRIES < u32::MAX,
-{
-    // The public limit uses two value-width words per entry.
-    let max_by_layout = (isize::MAX as usize) / 16;
-    let max_by_index = (EMPTY_INDEX - 1) as usize;
-    if max_by_layout < max_by_index { max_by_layout } else { max_by_index }
-}
+const MAX_CLASS_ENTRIES: usize = SizeClassPool::<0>::MAX_ENTRIES;
 
-spec fn capacity_limit() -> nat {
+pub open spec fn capacity_limit() -> nat {
     let by_layout = (isize::MAX as nat) / 16;
-    let by_index = (EMPTY_INDEX - 1) as nat;
+    let by_index = (u32::MAX - 1) as nat;
     if by_layout < by_index { by_layout } else { by_index }
 }
 
@@ -73,14 +75,48 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     pub const DEFAULT_MAX_ENTRIES: usize = 65_536;
 
     /// Maximum entry limit supported by pool construction.
-    pub exec const MAX_ENTRIES: usize = MAX_CLASS_ENTRIES;
+    pub const MAX_ENTRIES: usize = if (isize::MAX as usize) / 16 < (u32::MAX - 1) as usize {
+        (isize::MAX as usize) / 16
+    } else {
+        (u32::MAX - 1) as usize
+    };
 
-    pub closed spec fn supported_entries() -> nat {
+    pub open spec fn supported_entries() -> nat {
         capacity_limit()
     }
 
     pub closed spec fn slots(&self) -> nat {
         self.slots.capacity()
+    }
+
+    /// Whether `view` has observed the pool's credit atomic at or after timestamp `at`.
+    pub closed spec fn credit_seen(&self, view: ThreadView, at: nat) -> bool {
+        self.slots.credit_seen(view, at)
+    }
+
+    /// Carries credit timestamp visibility forward along thread-view containment.
+    pub proof fn carry_credit_seen(&self, earlier: ThreadView, later: ThreadView, at: nat)
+        requires
+            self.credit_seen(earlier, at),
+            later.contains(earlier),
+        ensures
+            self.credit_seen(later, at),
+    {
+        self.slots.carry_credit_seen(earlier, later, at);
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn project_credit_seen(
+        &self,
+        view: ThreadView,
+        at: nat,
+    )
+        ensures
+            self.credit_seen(view, at) == self.slots.credit_seen(view, at),
+    {}
+
+    /// Identity of the proof value vault and history backing this pool.
+    pub closed spec fn vault_id(&self) -> vstd::tokens::InstanceId {
+        self.vault@.history_id()
     }
 
     spec fn head_at(&self, class: nat) -> LifoHead

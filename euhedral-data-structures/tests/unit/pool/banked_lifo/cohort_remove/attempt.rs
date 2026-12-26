@@ -127,7 +127,7 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
     proof_decl! {
         head.initial_epoch.forward_initial(entered, view@);
         mark.element().1.preserve_links(entered, view@);
-        let tracked (_lifetime, _units, handle) = retained;
+        let tracked (_lifetime, _units, handle, _) = retained;
         ActorPhase::holds_own_member(handle.key());
         let tracked uncount_credit = create_open_invariant_credit();
         let tracked direct = pool.uncount_released(sponsor, &handle, uncount_credit);
@@ -338,7 +338,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
     proof_with! { Tracked(&mut *view), Tracked(None), Tracked(handle), Tracked(Some(charge)), Tracked(Some(epochs)) => Tracked(retained) }
     pool.retain_epoch_from_record(record, epoch);
     proof_decl! {
-        let tracked (lifetime, units, handle) = retained;
+        let tracked (lifetime, units, handle, _) = retained;
         let ghost retained_at = view@;
         let tracked records = ready.borrow_records();
         let tracked released;
@@ -353,7 +353,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         let tracked initial;
     }
     let expected = {
-        proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(None) => Tracked(initial) }
+        proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(None), Tracked(None) => Tracked(initial) }
         head.fast.tagged.current()
     };
     let (available, id) = pool.encoding.unpack(expected);
@@ -370,7 +370,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         let tracked confirmed;
     }
     let pinned = {
-        proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial), Tracked(&direct),
+        proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial), Tracked(None), Tracked(&direct),
         Tracked(idle), Ghost(link_ns), Ghost(available) => Tracked(confirmed) }
         pool.pin(head, expected, id)
     };

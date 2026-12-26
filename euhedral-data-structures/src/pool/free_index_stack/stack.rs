@@ -40,14 +40,6 @@ impl fmt::Display for FreeIndexStackCapacityError {
 
 impl Error for FreeIndexStackCapacityError {}
 
-impl FreeIndexStack {
-    /// Pops one free index in LIFO order, or returns `None` if the stack is empty.
-    #[inline]
-    pub fn pop(&self) -> Option<u32> {
-        self.finish_checkout(self.lifo.pop(&self.head))
-    }
-}
-
 impl fmt::Debug for FreeIndexStack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FreeIndexStack")

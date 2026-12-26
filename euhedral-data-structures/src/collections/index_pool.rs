@@ -19,11 +19,32 @@ verus! {
 /// [`release`](Self::release) without corrupting the free stack.
 ///
 /// Plain single-owner structure: all mutations require `&mut self`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct IndexPool {
     free: Vec<usize>,
     in_use: Vec<u64>,
     available: usize,
+}
+
+impl Clone for IndexPool {
+    fn clone(&self) -> (copy: Self)
+        ensures
+            copy.well_formed() == self.well_formed(),
+            copy.slots() == self.slots(),
+            copy.free_indices() == self.free_indices(),
+    {
+        let copy = Self {
+            free: self.free.clone(),
+            in_use: self.in_use.clone(),
+            available: self.available,
+        };
+        proof {
+            assert(copy.free@ =~= self.free@);
+            assert(copy.in_use@ =~= self.in_use@);
+            assert(copy.free_indices() =~= self.free_indices());
+        }
+        copy
+    }
 }
 
 impl IndexPool {

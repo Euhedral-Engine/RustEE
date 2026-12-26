@@ -268,7 +268,9 @@ impl FieldsPred {
             old(fields).1.0@.pending == Some(binding.pending), old(fields).1.0@.live(),
             old(fields).1.0@.domain == Some((binding.directory, binding.limit)),
             binding.identity == (EpochIdentity { key: key.3, birth: old(fields).1.0@.birth }),
-            binding.bounded(), chain.valid(binding.directory, binding.origin), binding.cut <= chain.order.len(),
+            binding.bounded(), chain.valid(binding.directory, binding.origin),
+            chain.attached(binding.attachment, binding.ordinal, binding.origin),
+            binding.cut <= chain.order.len(),
             EpochSegments::accounts_for(binding, EpochLinks::unsplit(chain), pending),
             pending.binding().is_none(), pending.sealed().is_none(), pending.installed().is_none(),
             pending.covered(key.5), binding.identity.birth.is_some() == !key.6,
@@ -367,6 +369,7 @@ impl FieldsPred {
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, view)
+                &&& chain.attached(observed.binding.value().attachment, observed.binding.value().ordinal, view)
             },
             output.2 == if word == INIT { drain } else { None },
     {
@@ -513,6 +516,7 @@ impl FieldsPred {
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, view)
+                &&& chain.attached(observed.binding.value().attachment, observed.binding.value().ordinal, view)
             },
     {
         let reset = fields.1.0@;

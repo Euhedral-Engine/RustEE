@@ -26,6 +26,7 @@ use vstd::prelude::*;
         pool.backing_catalog() == pool.slot_actor_id(),
         pool.epoch_storage_started(*ready), pool.free_records.started(ready.record_registration().0),
         epoch.wf(), epoch.can_access(*access, old(vs)@), epoch.cursor_published(*access, old(vs)@),
+        matches!(*access, EpochAccess::DrainRecord { .. }) ==> access.drain_handle() == Some(drain.1),
         epoch.ref_count().owns_backing(pool.backing@), pool.backing_namespace() != epoch.namespace(),
         observed.ready(epoch, *access, old(vs)@), observed.word == sealed, (sealed >> 32) as u32 > 0,
         observed.binding.value().directory == pool.link_directory(),

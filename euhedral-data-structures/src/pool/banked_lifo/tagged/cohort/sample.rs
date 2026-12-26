@@ -15,6 +15,8 @@ use super::super::super::trusted::root_records::{
     exact_debt, registered_epoch, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
+use super::super::super::trusted::slot_actors::RosterAccess;
+#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::{CohortRoots, CountWrites, EpochRegistration, RefModel};
@@ -24,7 +26,7 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{CohortHeld, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::verus::{advance_cohort, cohort_valid};
+use super::verus::{advance_cohort, cohort_valid, sampled_availability};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::last_of;
 use core::sync::atomic::Ordering;
@@ -253,9 +255,11 @@ impl TaggedHead {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
-            Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>
+            Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>,
+            Tracked(access): Tracked<Option<&RosterAccess>>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
+            access.is_some() ==> access.unwrap().valid() && access.unwrap().id() == self.actor_registration().0,
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
             census.is_some() ==> {
                 &&& recheck.is_none()
@@ -340,6 +344,10 @@ impl TaggedHead {
             evidence@.before.hist().is_max_timestamp(evidence@.event.load_timestamp),
             evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, Ordering::Acquire, evidence@.event),
+            access.is_some() && access.unwrap().private() ==> forall|id: usize|
+                cohort_encoding(self.capacity()).valid(0, id)
+                && #[trigger] cohort_encoding(self.capacity()).word(0, id) == word
+                ==> access.unwrap().count(self.actor_registration().1) == 0,
             final(vs)@.contains(old(vs)@),
         opens_invariants iset![self.namespace(),
             if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
@@ -350,7 +358,7 @@ impl TaggedHead {
     pub(in crate::pool::banked_lifo) fn current(&self) -> u64 {
         proof_decl! { let tracked evidence; }
         let word = {
-            proof_with! { Tracked(vs), Tracked(ready), Tracked(floor), Tracked(recheck), Ghost(expected), Tracked(census) => Tracked(evidence) }
+            proof_with! { Tracked(vs), Tracked(ready), Tracked(floor), Tracked(recheck), Ghost(expected), Tracked(census), Tracked(access) => Tracked(evidence) }
             self.sample_cohort(Ordering::Acquire)
         };
         proof_with! { |= Tracked(evidence) }
@@ -365,9 +373,11 @@ impl TaggedHead {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&CohortReady>,
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
-            Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>
+            Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>,
+            Tracked(access): Tracked<Option<&RosterAccess>>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
+            access.is_some() ==> access.unwrap().valid() && access.unwrap().id() == self.actor_registration().0,
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
             census.is_some() ==> {
                 &&& recheck.is_none()
@@ -452,6 +462,10 @@ impl TaggedHead {
             evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, order, evidence@.event),
             word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
+            access.is_some() && access.unwrap().private() ==> forall|id: usize|
+                cohort_encoding(self.capacity()).valid(0, id)
+                && #[trigger] cohort_encoding(self.capacity()).word(0, id) == word
+                ==> access.unwrap().count(self.actor_registration().1) == 0,
             final(vs)@.contains(old(vs)@),
         opens_invariants iset![self.namespace(),
             if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
@@ -508,6 +522,23 @@ impl TaggedHead {
                         actors = restored;
                         Some(sampled)
                     } else { None };
+                    if let Some(acc) = access {
+                        if acc.private() {
+                            let pair = sampled_availability(self.invariant@.constant(), (point, held), word, step.load_timestamp + 1);
+                            if pair.0 == 0 {
+                                let tracked (storage, mut roster) = actors;
+                                let tracked held_actors = storage.take(roster.value().unwrap(), &mut roster);
+                                assert(held_actors.1.dom().is_empty());
+                                acc.observe_empty(self.actor_registration().1, &held_actors.2);
+                                storage.put(held_actors, &mut roster, held_actors);
+                                actors = (storage, roster);
+                            }
+                            assert forall|id: usize| encoding.valid(0, id) && #[trigger] encoding.word(0, id) == word
+                                implies acc.count(self.actor_registration().1) == 0 by {
+                                encoding.same_word((0, id), pair);
+                            };
+                        }
+                    }
                     assert(actors.0 == original_actors.0);
                     assert(actors.1.instance_id() == original_actors.1.instance_id());
                     assert(actors.1.value() == original_actors.1.value());

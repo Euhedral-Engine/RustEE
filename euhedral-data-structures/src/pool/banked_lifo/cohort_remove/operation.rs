@@ -113,6 +113,8 @@ impl BankedLifo {
 
 #[verus_verify]
 impl BankedLifo {
+    #[verus_verify(rlimit(25))]
+    #[verus_verify(spinoff_prover)]
     #[verus_spec(slot =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
@@ -222,6 +224,7 @@ impl BankedLifo {
                 let link = receipt@.owner.unwrap();
                 &&& link.publication() == observed.value().tip.1.unwrap()
                 &&& owns_write(self.link_directory(), slot.unwrap() as nat, link, final(view)@)
+                &&& link.attached_to(self.attachment(), slot.unwrap() as nat, head.actor_ordinal(), final(view)@)
             },
             slot.is_some() ==> receipt@.comparison.is_some(),
             receipt@.comparison.is_some() == receipt@.compared.is_some(),
@@ -539,7 +542,9 @@ impl BankedLifo {
             self.release_removed_record(id, available);
             proof_decl! {
                 let ghost owner = effect.owner.unwrap();
+                head.project_actor_ordinal();
                 owner.point.get_timestamp_monotonic(view@, after_cas);
+                owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), after_cas, view@);
                 let tracked result = CohortRemoval {
                     settlement,
                     actor: compared.10, transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1, settled: released.2,

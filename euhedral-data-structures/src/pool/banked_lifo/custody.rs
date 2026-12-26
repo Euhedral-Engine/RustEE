@@ -56,7 +56,6 @@ use vstd::invariant::OpenInvariantCredit;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
@@ -108,6 +107,8 @@ pub(in crate::pool) struct BankedLifo {
     pub(super) backing: Tracked<BackingInvariant>,
     #[allow(dead_code, reason = "only proofs use the predecessor debt custody")]
     pub(super) debt_custody: Tracked<DebtInvariant>,
+    #[allow(dead_code, reason = "optional per-slot attachment identity is proof-only")]
+    pub(super) attachment: Ghost<Option<InstanceId>>,
 }
 
 pub(in crate::pool) struct LifoHead {
@@ -125,6 +126,7 @@ impl LifoHead {
         &&& lifo.links@.len() == lifo.capacity() < END
         &&& self.fast.wf()
         &&& self.fast.tagged.actor_registration().0 == lifo.slot_actor_id()
+        &&& self.fast.tagged.attachment() == lifo.attachment()
         &&& self.fast.tagged.record_registry() == lifo.free_records.start_id()
         &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
         &&& self.fast.tagged.registered_epochs() == lifo.free_epochs.keys()
@@ -154,6 +156,7 @@ impl LifoHead {
             lifo.encoding.wf(), self.fast.tagged.directory() == lifo.link_directory(),
             lifo.capacity() == self.fast.tagged.capacity(),
             self.fast.tagged.actor_registration().0 == lifo.slot_actor_id(),
+            self.fast.tagged.attachment() == lifo.attachment(),
             self.fast.tagged.record_registry() == lifo.free_records.start_id(),
             self.fast.tagged.registered_records() == lifo.free_records.keys(),
             self.fast.tagged.registered_epochs() == lifo.free_epochs.keys(),
@@ -244,6 +247,10 @@ impl LifoHead {
         self.fast.tagged.actor_registration().1
     }
 
+    pub(in crate::pool::banked_lifo) proof fn project_actor_ordinal(&self)
+        ensures self.actor_ordinal() == self.fast.tagged.actor_registration().1,
+    {}
+
     pub(in crate::pool) closed spec fn selector_identity(&self) -> (CellId, InstanceId) {
         (self.fast.tagged.loc(), self.fast.tagged.history_id())
     }
@@ -255,6 +262,10 @@ impl LifoHead {
     pub(in crate::pool) closed spec fn cohort_location(&self) -> CellId {
         self.fast.tagged.cohort_loc()
     }
+
+    pub(in crate::pool::banked_lifo) proof fn project_cohort_location(&self)
+        ensures self.cohort_location() == self.fast.tagged.cohort_loc(),
+    {}
 
     pub(in crate::pool) proof fn project_emptiness(
         &self, lifo: &BankedLifo, empty: bool, invoked: ThreadView, returned: ThreadView,
@@ -438,12 +449,15 @@ impl BankedLifo {
 
     pub(in crate::pool) closed spec fn capacity(&self) -> u32 { self.encoding.capacity() }
 
+    pub(in crate::pool) closed spec fn attachment(&self) -> Option<InstanceId> { self.attachment@ }
+
     pub(in crate::pool) open spec fn initial_loose_links(
         &self, owners: Map<nat, LinkOwner>, view: ThreadView, full: bool,
     ) -> bool {
         &&& forall|index: nat| #[trigger] owners.dom().contains(index) <==> !full && index < self.capacity()
         &&& forall|index: nat| #[trigger] owners.dom().contains(index)
             ==> owns_write(self.link_directory(), index, owners[index], view)
+                && owners[index].payload.is_none()
     }
 
     pub(in crate::pool) closed spec fn link_directory(&self) -> LinkDirectory {
@@ -744,7 +758,7 @@ impl BankedLifo {
     pub(in crate::pool) fn is_empty(&self, head: &LifoHead) -> bool {
         proof_decl! { let ghost invoked = vs@; let tracked observed; }
         let tagged = {
-            proof_with! { Tracked(&mut *vs) => Tracked(observed) }
+            proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(observed) }
             head.fast.tagged.sample()
         };
         proof_decl! { let ghost sample_view = vs@; let ghost sampled = observed; }
@@ -764,7 +778,7 @@ impl BankedLifo {
         self.prepare_cohort(head, tagged);
         proof_decl! { let ghost before = vs@; let tracked evidence; }
         let word = {
-            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Tracked(None), Ghost(arbitrary()), Tracked(None) => Tracked(evidence) }
+            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Tracked(None), Ghost(arbitrary()), Tracked(None), Tracked(None) => Tracked(evidence) }
             head.fast.tagged.current()
         };
         let (available, _id) = self.encoding.unpack(word);
@@ -1002,7 +1016,7 @@ impl BankedLifo {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(inline): Tracked<Option<&EpochLifetime>>,
             Tracked(member): Tracked<MemberHandle>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
             Tracked(epochs): Tracked<Option<&IdStart::ready>>
-            -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle)>
+            -> retained: Tracked<(EpochLifetime, Option<ReferenceUnits>, MemberHandle, Option<&'a Epoch>)>
         requires
             member.instance_id() == self.backing_id(), self.epoch_at(id, member.key().epoch),
             member.key().member != MemberId::Drain,
@@ -1038,13 +1052,16 @@ impl BankedLifo {
                 if record == FIRST_EPOCH { MemberMode::Direct(charge) } else { MemberMode::Departing(retained@.1.unwrap(), charge) }
             },
             id != FIRST_EPOCH ==> retained@.0.pin().unwrap().permit.is_none(),
+            retained@.3.is_some() == (id != FIRST_EPOCH),
+            retained@.3.is_some() ==> *retained@.3.unwrap() == self.epochs@[id as int],
         no_unwind
     )]
     #[allow(
         clippy::unused_unit,
-        reason = "the proof attaches the retained pin to the unit return"
+        clippy::needless_lifetimes,
+        reason = "the proof attaches the retained pin and borrowed epoch to the unit return"
     )]
-    pub(super) fn retain_epoch_from_record(&self, record: usize, id: usize) {
+    pub(super) fn retain_epoch_from_record<'a>(&'a self, record: usize, id: usize) {
         if id == FIRST_EPOCH {
             proof_decl! {
                 let tracked credit = create_open_invariant_credit();
@@ -1057,10 +1074,10 @@ impl BankedLifo {
                     open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                         BackingPred::opened(backing.constant(), &registered);
                         let tracked (unit, promoted) = BackingPred::move_to_direct(&mut registered, member, None);
-                        retained = (inline, Some(unit), promoted);
+                        retained = (inline, Some(unit), promoted, None);
                     });
                 } else {
-                    retained = (inline, None, member);
+                    retained = (inline, None, member, None);
                 }
             }
             return {
@@ -1079,7 +1096,7 @@ impl BankedLifo {
         proof_with! { Tracked(vs), Tracked(member), Tracked(charge), Tracked(self.backing.borrow()),
         Tracked(bitmap), Tracked(epochs) => Tracked(retained) }
         epoch.count().retain_from_record(snapshot.count());
-        proof_decl! { let tracked lifetime = (retained.0, Some(retained.2), retained.3); }
+        proof_decl! { let tracked lifetime = (retained.0, Some(retained.2), retained.3, Some(epoch)); }
         proof_with! { |= Tracked(lifetime) }
         ()
     }

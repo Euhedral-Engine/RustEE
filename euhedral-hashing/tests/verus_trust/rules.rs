@@ -102,6 +102,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::std_specs::vec::axiom_spec_len",
     "vstd::thread::IsThread",
     "vstd::tokens::ElementToken",
+    "vstd::tokens::UniqueElementToken",
     "vstd::tokens::UniqueValueToken",
     "vstd::tokens::InstanceId",
     "vstd::tokens::UniqueElementToken",
@@ -1391,6 +1392,38 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "write_credit_epoch!(self, value, view, &mut window.tickets.epoch)",
             ),
         ],
+        "sync/claim_cell.rs" => &[("impl<T> Drop for ClaimGuard<'_, T> {",
+            "#[inline]
+            fn drop(&mut self) {
+                #[cfg(not(loom))]
+                {
+                    let mut order = LocalOrder::begin();
+                    let view = self.use_view();
+                    guard::release_parts(
+                        self.cell,
+                        &mut self.token,
+                        &mut self.occupancy,
+                        view,
+                        &mut order,
+                    );
+                }
+                #[cfg(loom)]
+                self.cell.claimed.store(false, Ordering::Release);
+            } }")],
+        "sync/mailbox.rs" => &[("impl<T> Drop for Mailbox<T> {",
+            "fn drop(&mut self) {
+                let ready = self.head.prepare_drop();
+                checked::destroy(&mut self.head, ready);
+            } }")],
+        "sync/take_all/raw.rs" => &[("impl<N> Drop for Access<'_, N> {",
+            "#[inline(always)]
+            fn drop(&mut self) {
+                self.close();
+            } }")],
+        "sync/waiters.rs" => &[("impl Drop for WaiterGuard<'_> {",
+            "fn drop(&mut self) {
+                self.release_registration();
+            } }")],
         _ => &[],
     };
     for (method, name, value) in credit_accesses {
@@ -3188,6 +3221,227 @@ fn one_word_effect(tokens: &[Token], method: &str, effect: &str) -> bool {
     })
 }
 
+/// Pins trusted synchronization boundaries: `unsafe impl` counts across `src/sync/` and the
+/// `CompletionHook` forwarding adapter over the proven generic `Hook`.
+pub(super) fn sync_trust_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/sync/") else {
+        return Vec::new();
+    };
+    let mut problems = Vec::new();
+    let expected_unsafe_impls = match file {
+        "claim_cell.rs" => 3,
+        "mailbox.rs" => 2,
+        "owned/trusted.rs" => 1,
+        "take_all.rs" => 2,
+        _ => 0,
+    };
+    let actual_unsafe_impls = tokens
+        .windows(2)
+        .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
+        .count();
+    if actual_unsafe_impls != expected_unsafe_impls {
+        problems.push((
+            1,
+            format!(
+                "sync unsafe impls: {file} must declare exactly {expected_unsafe_impls} `unsafe impl` blocks (found {actual_unsafe_impls})"
+            ),
+        ));
+    }
+    if file == "completion_hook.rs" {
+        problems.extend(completion_hook_forwarding_problems(tokens));
+    }
+    problems
+}
+
+fn completion_hook_forwarding_problems(tokens: &[Token]) -> Vec<(usize, String)> {
+    let mut problems = Vec::new();
+    let assume_new_count = tokens
+        .iter()
+        .filter(|token| token.text == "assume_new")
+        .count();
+    if assume_new_count != 1 {
+        problems.push((
+            1,
+            format!(
+                "completion hook forwarding: completion_hook.rs must contain exactly 1 `assume_new` (found {assume_new_count})"
+            ),
+        ));
+    }
+    if !unconditional_module_item(
+        tokens,
+        "impl Default for CompletionHook {",
+        "fn default() -> Self { Self::new() } }",
+    ) {
+        problems.push((
+            1,
+            "completion hook forwarding: `impl Default for CompletionHook` must delegate to `Self::new()`"
+                .to_owned(),
+        ));
+    }
+    if !completion_hook_struct_fields_pinned(tokens) {
+        problems.push((
+            1,
+            "completion hook forwarding: `pub struct CompletionHook` must store only `protocol: registration::Hook<Callback>` under `not(loom)`"
+                .to_owned(),
+        ));
+    }
+    if !completion_hook_methods_pinned(tokens) {
+        problems.push((
+            1,
+            "completion hook forwarding: `impl CompletionHook` under `not(loom)` must only forward `new`, `register`, and `fire` to `registration::Hook`"
+                .to_owned(),
+        ));
+    }
+    problems
+}
+
+fn token_prefix_eq(tokens: &[Token], expected: &[Token]) -> bool {
+    tokens.len() >= expected.len()
+        && tokens
+            .iter()
+            .take(expected.len())
+            .map(|token| &token.text)
+            .eq(expected.iter().map(|token| &token.text))
+}
+
+fn completion_hook_struct_fields_pinned(tokens: &[Token]) -> bool {
+    let head = super::tokens::tokens("pub struct CompletionHook {");
+    let Some(start) = unconditional_item_start(tokens, &head) else {
+        return false;
+    };
+    let open = start + head.len() - 1;
+    let body = &tokens[open + 1..close_of(tokens, open)];
+    let loom_attr = super::tokens::tokens("#[cfg(loom)]");
+    let protocol_field =
+        super::tokens::tokens("#[cfg(not(loom))] protocol: registration::Hook<Callback>,");
+    let mut at = 0;
+    let mut saw_protocol = false;
+    while at < body.len() {
+        let rest = &body[at..];
+        if token_prefix_eq(rest, &protocol_field) {
+            if saw_protocol {
+                return false;
+            }
+            saw_protocol = true;
+            at += protocol_field.len();
+        } else if token_prefix_eq(rest, &loom_attr) {
+            at += loom_attr.len();
+            while at < body.len() && body[at].text != "," {
+                at = if matches!(body[at].text.as_str(), "(" | "[" | "{") {
+                    close_of(body, at) + 1
+                } else {
+                    at + 1
+                };
+            }
+            if at >= body.len() {
+                return false;
+            }
+            at += 1;
+        } else {
+            return false;
+        }
+    }
+    saw_protocol
+}
+
+fn completion_hook_methods_pinned(tokens: &[Token]) -> bool {
+    let head = super::tokens::tokens("impl CompletionHook {");
+    let Some(start) = unconditional_item_start(tokens, &head) else {
+        return false;
+    };
+    let open = start + head.len() - 1;
+    let body = &tokens[open + 1..close_of(tokens, open)];
+    let loom_attr = super::tokens::tokens("#[cfg(loom)]");
+    let new_item = super::tokens::tokens(
+        "#[cfg(not(loom))] pub const fn new() -> Self { Self { protocol: registration::Hook::new(Ghost::assume_new()), } }",
+    );
+    let register_head = super::tokens::tokens(
+        "pub fn register(&self, callback: Callback) -> Result<(), Callback> {",
+    );
+    let register_native = super::tokens::tokens(
+        "#[cfg(not(loom))] { self.protocol.register(callback, |callback| callback()).0 }",
+    );
+    let fire_head = super::tokens::tokens("pub fn fire(&self) -> bool {");
+    let fire_native = super::tokens::tokens(
+        "#[cfg(not(loom))] { self.protocol.fire(|callback| callback(), verus_exec_expr! { Tracked(None) }).0 }",
+    );
+    let mut at = 0;
+    let mut saw_new = false;
+    let mut saw_register = false;
+    let mut saw_fire = false;
+    while at < body.len() {
+        let rest = &body[at..];
+        if token_prefix_eq(rest, &new_item) {
+            if saw_new {
+                return false;
+            }
+            saw_new = true;
+            at += new_item.len();
+        } else if token_prefix_eq(rest, &register_head) {
+            if saw_register {
+                return false;
+            }
+            let fn_open = at + register_head.len() - 1;
+            let fn_close = close_of(body, fn_open);
+            if !native_then_loom_body(&body[fn_open + 1..fn_close], &register_native, &loom_attr) {
+                return false;
+            }
+            saw_register = true;
+            at = fn_close + 1;
+        } else if token_prefix_eq(rest, &fire_head) {
+            if saw_fire {
+                return false;
+            }
+            let fn_open = at + fire_head.len() - 1;
+            let fn_close = close_of(body, fn_open);
+            if !native_then_loom_body(&body[fn_open + 1..fn_close], &fire_native, &loom_attr) {
+                return false;
+            }
+            saw_fire = true;
+            at = fn_close + 1;
+        } else {
+            let mut scan = at;
+            let mut has_loom = false;
+            while scan + 1 < body.len() && body[scan].text == "#" && body[scan + 1].text == "[" {
+                if token_prefix_eq(&body[scan..], &loom_attr) {
+                    has_loom = true;
+                }
+                scan = close_of(body, scan + 1) + 1;
+            }
+            if !has_loom {
+                return false;
+            }
+            while scan < body.len() && body[scan].text != "{" {
+                scan = if matches!(body[scan].text.as_str(), "(" | "[") {
+                    close_of(body, scan) + 1
+                } else {
+                    scan + 1
+                };
+            }
+            if scan >= body.len() {
+                return false;
+            }
+            at = close_of(body, scan) + 1;
+        }
+    }
+    saw_new && saw_register && saw_fire
+}
+
+fn native_then_loom_body(fn_body: &[Token], native_arm: &[Token], loom_attr: &[Token]) -> bool {
+    if !token_prefix_eq(fn_body, native_arm) {
+        return false;
+    }
+    let after_native = &fn_body[native_arm.len()..];
+    if !token_prefix_eq(after_native, loom_attr) {
+        return false;
+    }
+    let loom_block = loom_attr.len();
+    after_native
+        .get(loom_block)
+        .is_some_and(|token| token.text == "{")
+        && close_of(after_native, loom_block) + 1 == after_native.len()
+}
+
 fn required_effects(
     tokens: &[Token],
     methods: &[(&str, &str)],
@@ -3604,6 +3858,12 @@ fn epoch_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
 pub(super) const COHORT_PUSH: &str =
     "euhedral-data-structures/src/pool/banked_lifo/cohort_push/retry.rs";
 
+pub(super) const COHORT_POP: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/cohort_remove/retry.rs";
+
+pub(super) const COHORT_DETACH: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/cohort_detach/retry.rs";
+
 /// The cohort caller retries exactly one checked attempt with its returned slot custody.
 fn push_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
     let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
@@ -3635,9 +3895,76 @@ fn push_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
         .then_some((attribute, open + 1..end))
 }
 
+/// The cohort pop retries admission and detached fallback through checked single-step helpers.
+fn pop_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::pool::banked_lifo) fn pop_cohort(&self, head: &LifoHead) -> Option<u32> {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "pop_cohort", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let tail = super::tokens::tokens("proof_with! { |= Tracked(outcome) } Some(slot)");
+    (owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && unique_item_start(body, &tail)? + tail.len() == body.len()
+        && unique_item_start(body, &super::tokens::tokens("self.try_admit_pop(head)")).is_some()
+        && unique_item_start(
+            body,
+            &super::tokens::tokens("self.try_retry_pop(head, epoch_id)"),
+        )
+        .is_some()
+        && unique_item_start(
+            body,
+            &super::tokens::tokens("self.finish_detached_pop(head, epoch_id)"),
+        )
+        .is_some()
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 2
+        && body.iter().filter(|token| token.text == "loop").count() == 2)
+        .then_some((attribute, open + 1..end))
+}
+
+/// The cohort detach retries only through its checked single-step attempt.
+fn detach_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::pool::banked_lifo) fn detach_cohort(&self, head: &LifoHead) -> u32 {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "detach_cohort", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let tail = super::tokens::tokens("proof_with! { |= Tracked(outcome) } first }; } } }");
+    (owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && unique_item_start(body, &tail)? + tail.len() == body.len()
+        && unique_item_start(body, &super::tokens::tokens("self.try_detach_cohort(head)"))
+            .is_some()
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 1
+        && body.iter().filter(|token| token.text == "loop").count() == 1)
+        .then_some((attribute, open + 1..end))
+}
+
 fn allows_pool_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
     if path == COHORT_PUSH {
         return push_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
+    if path == COHORT_POP {
+        return pop_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
+    if path == COHORT_DETACH {
+        return detach_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
     }
     if path == EPOCH_ALLOCATION {
         return epoch_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
@@ -3717,6 +4044,14 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
     if path == COHORT_PUSH {
         return suffix.starts_with(&[")", ")", "]", "loop", "{"])
             && push_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
+    if path == COHORT_POP {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && pop_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
+    if path == COHORT_DETACH {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && detach_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
     }
     if path == EPOCH_ALLOCATION {
         return suffix.starts_with(&[")", ")", "]", "loop", "{"])
