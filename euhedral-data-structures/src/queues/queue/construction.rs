@@ -231,6 +231,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 &&& right.matches(&self.arc().role_fields().producer_flag())
             },
             !C::MULTI ==> consumer.arc() == self.arc(),
+            P::MULTI && self.starts_bounded_mp(capacity, *startup, consumer) ==> {
+                &&& startup.detached.is_some()
+                &&& startup.detached.unwrap().has_unpacked_slots()
+                &&& startup.detached.unwrap().reader_authority().is_some()
+            },
     {
         self.producer_binding_fact(producer);
         self.consumer_binding_fact(consumer);
