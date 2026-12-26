@@ -33,19 +33,19 @@ pub(in crate::queues) open spec fn seen_by(point: AtomicPointsTo<i64>, view: Thr
 }
 
 /// No epoch write has a smaller stamp than `e`.
-pub(in crate::queues) closed spec fn first_install(epochs: MpEpochHistory, e: nat) -> bool {
+pub(in crate::queues) open spec fn first_install(epochs: MpEpochHistory, e: nat) -> bool {
     forall |x: nat| #![trigger epochs.positions().contains_key(x)]
         epochs.positions().contains_key(x) ==> e <= x
 }
 
 /// No epoch write sits right below `e`: the write is an install, or the first one.
-pub(in crate::queues) closed spec fn gap_before(epochs: MpEpochHistory, e: nat) -> bool {
+pub(in crate::queues) open spec fn gap_before(epochs: MpEpochHistory, e: nat) -> bool {
     e == 0 || !epochs.positions().contains_key((e - 1) as nat)
 }
 
 /// An install in the sense the tail writes track: the latest one, or one with no write right
 /// below it.
-pub(in crate::queues) closed spec fn install_stamp(epochs: MpEpochHistory, e: nat) -> bool {
+pub(in crate::queues) open spec fn install_stamp(epochs: MpEpochHistory, e: nat) -> bool {
     gap_before(epochs, e) || e == epochs.installed()
 }
 
@@ -74,7 +74,7 @@ pub(in crate::queues) closed spec fn installs_seen(
 }
 
 /// A view has seen the first epoch write and every install.
-pub(in crate::queues) closed spec fn sees_all_installs(
+pub(in crate::queues) open spec fn sees_all_installs(
     epochs: MpEpochHistory, epoch: AtomicPointsTo<i64>, view: ThreadView,
 ) -> bool {
     forall |e: nat| #![trigger epochs.positions().contains_key(e)]
@@ -191,6 +191,33 @@ pub(in crate::queues) proof fn coherent_tail_even(
         tails.positions()[s] % 2 == 0,
 {}
 
+/// Every epoch write sits at an even logical position.
+pub(in crate::queues) proof fn coherent_epoch_even(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, window: int, e: nat,
+)
+    requires
+        coherent(tails, tail, epochs, epoch, window),
+        epochs.positions().contains_key(e),
+    ensures
+        epochs.positions()[e] % 2 == 0,
+{}
+
+/// Every tail write sees the first epoch write and every install strictly below it.
+pub(in crate::queues) proof fn coherent_tail_sees_install(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, window: int, s: nat, e: nat,
+)
+    requires
+        coherent(tails, tail, epochs, epoch, window),
+        tails.positions().contains_key(s),
+        epochs.positions().contains_key(e),
+        first_install(epochs, e)
+            || (install_stamp(epochs, e) && tails.positions()[s] > epochs.positions()[e] - window + 1),
+    ensures
+        seen_by(epoch, tail.hist().thread_view(s), e),
+{}
+
 /// The install that closes a free place: the first epoch write above `read` that has no
 /// write right below it.
 pub(in crate::queues) proof fn install_above_free(
@@ -225,6 +252,7 @@ pub(in crate::queues) proof fn renewal_sees_install(
         read < later, epochs.positions().contains_key(later),
     ensures
         read < install <= later, epochs.positions().contains_key(install),
+        install_stamp(epochs, install), !first_install(epochs, install),
         forall |s: nat| #![trigger tails.positions().contains_key(s)]
             tails.positions().contains_key(s) && tail.hist().value(s) & RESIZING == 0
             && tails.positions()[s] > epochs.positions()[install] - window

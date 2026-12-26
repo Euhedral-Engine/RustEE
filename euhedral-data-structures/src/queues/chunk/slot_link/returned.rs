@@ -87,12 +87,23 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
     type WindowPred: InvariantPredicate<Self::WindowKey, Self::WindowState>;
     type WindowRest;
     type GenReceipt;
+    type PubAuth;
 
     spec fn size(core: &Self::Queue) -> int;
     spec fn index(core: &Self::Queue, position: i64) -> int;
     spec fn binds(core: &Self::Queue, lease: Self::Lease, pointer: *mut Self) -> bool;
     spec fn slots(lease: Self::Lease) -> Seq<S>;
     spec fn initialized(lease: Self::Lease) -> ThreadView;
+
+    spec fn pub_auth_valid(
+        key: Self::WindowKey,
+        auth: Self::PubAuth,
+        generation: nat,
+        position: int,
+        mark_id: vstd::resource::Loc,
+        record: S::Record,
+        pub_view: ThreadView,
+    ) -> bool;
 
     spec fn window_ready(
         key: Self::WindowKey,
@@ -130,11 +141,15 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
     proof fn close_generation(
         key: Self::WindowKey,
         generation: nat,
+        position: int,
+        mark_id: vstd::resource::Loc,
+        record: S::Record,
+        pub_view: ThreadView,
         tracked life: Slots<S, Self>,
         link_point: Option<AtomicPointsTo<Marker<S>>>,
         before: Slots<S, Self>,
         tracked rest: Self::WindowRest,
-    ) -> (tracked out: Self::WindowState)
+    ) -> (tracked out: (Self::WindowState, Self::PubAuth))
         requires
             Self::window_rest(key, generation, before, link_point, rest),
             life.valid_with_link(link_point),
@@ -145,10 +160,44 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
             life.frozen == before.frozen,
             life.floor == before.floor,
             life.vacated == before.vacated,
+            life.empties == before.empties,
             life.link_view == before.link_view,
             life.reader@ == before.reader@,
+            before.key.first <= position < before.end,
+            before.marks.contains_key(position),
+            before.state(position) is Claimed,
+            Some(position) != before.frozen,
+            life.marks.contains_key(position),
+            life.marks[position].id() == mark_id,
+            life.marks[position]@.granted == before.marks[position]@.granted,
+            life.state(position) is Published,
+            life.records.contains_key(position),
+            life.records[position].0 == record,
+            pub_view.contains(before.marks[position]@.granted),
+            ({
+                let full = life.with_link_word(link_point);
+                let slot = before.key.index(position);
+                &&& full.messages[slot] matches Some(msg)
+                &&& full.points[slot].get_timestamp(pub_view) matches Some(f) && msg.stamp <= f
+            }),
+            forall |i: usize| i < before.key.slots() && i != before.key.index(position) ==>
+                #[trigger] life.with_link_word(link_point).points[i]
+                    == before.with_link_word(link_point).points[i]
+                && life.with_link_word(link_point).messages[i]
+                    == before.with_link_word(link_point).messages[i],
+            forall |p: int| before.marks.contains_key(p) && p != position ==> #[trigger] life.marks[p] == before.marks[p],
+            forall |p: int| p != position && #[trigger] life.records.contains_key(p) ==>
+                before.records.contains_key(p) && life.records[p] == before.records[p],
+            forall |p: int| before.records.contains_key(p) && p != position ==>
+                #[trigger] life.records.contains_key(p) && life.records[p] == before.records[p],
+            forall |i: usize| i < before.key.slots() ==>
+                #[trigger] life.with_link_word(link_point).points[i].loc()
+                    == before.with_link_word(link_point).points[i].loc()
+                && life.with_link_word(link_point).points[i].hist().get(life.empties[i])
+                    == before.with_link_word(link_point).points[i].hist().get(before.empties[i]),
         ensures
-            Self::WindowPred::inv(key, out);
+            Self::WindowPred::inv(key, out.0),
+            Self::pub_auth_valid(key, out.1, generation, position, mark_id, record, pub_view);
 
     /// # Safety
     /// The caller holds this allocation's lease (or the queue retains the stationary chunk)
@@ -226,12 +275,38 @@ pub(in crate::queues) trait Payload<T>: Sealed + FrontWord {
             out.0.consumed == first,
             out.0.end == first,
             out.0.frozen.is_none(),
+            out.0.floor == final(seen)@,
+            forall |i: usize| #[trigger] out.0.vacated.contains_key(i) ==> out.0.vacated[i].seen == final(seen)@,
             out.2@ == (Reader { consumed: first, floor: final(seen)@, hold: Hold::Free, taken: None, lent: None });
 }
 
 pub(in crate::queues::chunk) proof fn tagged_accepts<T>(key: Key<TaggedSlot<T>>, slots: Seq<TaggedSlot<T>>)
     requires key == tagged_key(slots, key.first, key.initial, key.registry, key.reader),
     ensures TaggedSlot::<T>::accepts(key, slots),
+{}
+
+pub(super) proof fn expose_tagged_accepts<T>(key: Key<TaggedSlot<T>>, slots: Seq<TaggedSlot<T>>)
+    requires TaggedSlot::<T>::accepts(key, slots),
+    ensures key == tagged_key(slots, key.first, key.initial, key.registry, key.reader),
+{}
+
+pub(super) proof fn expose_tagged_item<T>(record: <TaggedSlot<T> as FrontWord>::Record)
+    ensures TaggedSlot::<T>::item(record) == record.0.value().value(),
+{}
+
+pub(super) proof fn expose_compact_accepts<T: CompactPointer>(key: Key<PointerSlot<T>>, slots: Seq<PointerSlot<T>>)
+    requires PointerSlot::<T>::accepts(key, slots),
+    ensures
+        key.cells == Seq::new(slots.len(), |i: int| slots[i].ptr.loc()),
+        key.empty == ptr::null_mut::<u8>(),
+        key.full == compact_payload_word(),
+        key.link == ptr::null_mut::<u8>().with_addr(LINK_ADDRESS),
+        key.vacant == (|_: usize, _: (), _: ThreadView| true),
+        key.records == (|i, r, point, message| compact_records(slots, i, r, point, message)),
+{}
+
+pub(super) proof fn expose_compact_item<T: CompactPointer>(record: <PointerSlot<T> as FrontWord>::Record)
+    ensures PointerSlot::<T>::item(record) == packed_item(record),
 {}
 
 pub(in crate::queues) trait Publisher<T>: Payload<T> {
@@ -247,7 +322,13 @@ pub(in crate::queues) trait Publisher<T>: Payload<T> {
         Tracked(seen): Tracked<&mut ViewSeen>,
     ) -> (sent: Tracked<Published<Self, C>>)
         requires ready::<T, Self, C>(shared, pending, core, pointer, position, old(seen)@),
-        ensures delivered(sent@, pending, value, old(seen)@, final(seen)@), final(seen)@.contains(old(seen)@),
+        ensures
+            delivered(sent@, pending, value, old(seen)@, final(seen)@),
+            authenticated::<T, Self, C>(
+                shared.constant(), sent@, pending.generation, pending.grant.0.right().position,
+                pending.grant.0.right().mark.id(), value, final(seen)@,
+            ),
+            final(seen)@.contains(old(seen)@),
         opens_invariants any;
 }
 
@@ -298,6 +379,15 @@ pub(in crate::queues) closed spec fn delivered<T, S: Payload<T>, C: Allocation<S
         sent.release.timestamp, sent.release.message_view)
 }
 
+pub(in crate::queues) open spec fn authenticated<T, S: Payload<T>, C: Allocation<S>>(
+    key: C::WindowKey, sent: Published<S, C>, generation: nat, position: int, mark_id: vstd::resource::Loc,
+    value: T, pub_view: ThreadView,
+) -> bool {
+    &&& sent.life.records.contains_key(position)
+    &&& S::item(sent.life.records[position].0) == value
+    &&& C::pub_auth_valid(key, sent.auth, generation, position, mark_id, sent.life.records[position].0, pub_view)
+}
+
 /// The consumer may already have removed this occurrence by the time the producer returns.
 pub(in crate::queues) closed spec fn publication_id<S: FrontWord, C: Allocation<S>>(
     sent: Published<S, C>,
@@ -336,6 +426,7 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
     type WindowPred = live_window_types::WindowPred;
     type WindowRest = live_window_types::WindowRest<T, S>;
     type GenReceipt = live_window_types::GenReceipt<T, S>;
+    type PubAuth = live_window_types::PubAuth<T>;
 
     open spec fn size(core: &Self::Queue) -> int { core.ring_layout().slots() as int }
     open spec fn index(core: &Self::Queue, position: i64) -> int { core.slot_index(position) }
@@ -348,6 +439,22 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
     }
     open spec fn slots(lease: Self::Lease) -> Seq<S> { lease.1@.chunk_value().slot_values() }
     open spec fn initialized(lease: Self::Lease) -> ThreadView { lease.1@.initialized_at() }
+
+    open spec fn pub_auth_valid(
+        key: Self::WindowKey,
+        auth: Self::PubAuth,
+        generation: nat,
+        position: int,
+        mark_id: vstd::resource::Loc,
+        record: S::Record,
+        pub_view: ThreadView,
+    ) -> bool {
+        &&& 0 <= position
+        &&& observations::pub_issued(auth.0, key.pub_log)
+        &&& auth.0.1@ == (position, generation, mark_id, S::item(record), pub_view)
+        &&& auth.1.instance_id() == key.pub_slots.id()
+        &&& auth.1.element() == position
+    }
 
     open spec fn window_ready(
         key: Self::WindowKey,
@@ -389,14 +496,21 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
     proof fn close_generation(
         key: Self::WindowKey,
         generation: nat,
+        position: int,
+        mark_id: vstd::resource::Loc,
+        record: S::Record,
+        pub_view: ThreadView,
         tracked life: Slots<S, Self>,
         link_point: Option<AtomicPointsTo<Marker<S>>>,
         before: Slots<S, Self>,
         tracked rest: Self::WindowRest,
-    ) -> (tracked out: Self::WindowState) {
-        let tracked out = live::close_generation(key, generation, life, link_point, before, rest).pack();
-        live::live_mp_inv_iff(key, out);
-        out
+    ) -> (tracked out: (Self::WindowState, Self::PubAuth)) {
+        let tracked (next_state, pub_auth) = live::close_generation(
+            key, generation, position, mark_id, S::item(record), pub_view, life, link_point, before, rest,
+        );
+        let tracked packed = next_state.pack();
+        live::live_mp_inv_iff(key, packed);
+        (packed, pub_auth)
     }
 
     #[inline(always)]
@@ -578,15 +692,36 @@ impl<T> Publisher<T> for TaggedSlot<T> {
                     ThreadView::contains_trans(start, base, mark_seen);
                     ThreadView::contains_trans(start, base, right.mark@.granted);
                     ThreadView::contains_trans(release.message_view, start, returned.0.thread_view());
+                    let ghost mark_id = right.mark.id();
+                    let ghost rec_val = parts;
                     live.publish_claimed_word(before, link_point, right, (parts, returned), point, FULL, release, start, seen@);
                     ThreadView::contains_trans(seen@, start, base);
+                    ThreadView::contains_trans(seen@, start, right.mark@.granted);
+                    assert forall |idx: usize| idx < before.key.slots() && idx != i implies
+                        #[trigger] live.with_link_word(link_point).points[idx]
+                            == before.with_link_word(link_point).points[idx]
+                        && live.with_link_word(link_point).messages[idx]
+                            == before.with_link_word(link_point).messages[idx] by {};
+                    assert forall |idx: usize| idx < before.key.slots() implies
+                        #[trigger] live.with_link_word(link_point).points[idx].loc()
+                            == before.with_link_word(link_point).points[idx].loc()
+                        && live.with_link_word(link_point).points[idx].hist().get(live.empties[idx])
+                            == before.with_link_word(link_point).points[idx].hist().get(before.empties[idx]) by {
+                        if idx != i {
+                            assert(live.with_link_word(link_point).points[idx] == before.with_link_word(link_point).points[idx]);
+                        }
+                    };
+                    let tracked (next_state, pub_auth) = C::close_generation(
+                        key, pending.generation, p, mark_id, rec_val, seen@, live, link_point, before, rest,
+                    );
                     sent = Published {
                         winner: pending.winner, offset: pending.offset, generation: pending.generation,
                         life: live.with_link_word(link_point),
                         before: before.with_link_word(link_point).points[i],
                         start, release, word: FULL,
+                        auth: pub_auth,
                     };
-                    state = C::close_generation(key, pending.generation, live, link_point, before, rest);
+                    state = next_state;
                 }
             });
             Tracked(sent)
@@ -616,7 +751,10 @@ pub(in crate::queues::chunk) open spec fn compact_life_key<T: CompactPointer>(
 impl<T: CompactPointer> Payload<T> for PointerSlot<T> {
     closed spec fn accepts(key: Key<Self>, slots: Seq<Self>) -> bool {
         &&& key.cells == Seq::new(slots.len(), |i: int| slots[i].ptr.loc())
+        &&& key.empty == ptr::null_mut::<u8>()
         &&& key.full == compact_payload_word()
+        &&& key.link == ptr::null_mut::<u8>().with_addr(LINK_ADDRESS)
+        &&& key.vacant == (|_: usize, _: (), _: ThreadView| true)
         &&& key.records == (|i, r, point, message| compact_records(slots, i, r, point, message))
     }
 
@@ -750,15 +888,36 @@ impl<T: CompactPointer> Publisher<T> for PointerSlot<T> {
                     ThreadView::contains_trans(start, base, mark_seen);
                     ThreadView::contains_trans(start, base, right.mark@.granted);
                     ThreadView::contains_trans(release.message_view, start, returned.0.thread_view());
+                    let ghost mark_id = right.mark.id();
+                    let ghost rec_val = parts;
                     live.publish_claimed_word(before, link_point, right, (parts, returned), point, raw, release, start, seen@);
                     ThreadView::contains_trans(seen@, start, base);
+                    ThreadView::contains_trans(seen@, start, right.mark@.granted);
+                    assert forall |idx: usize| idx < before.key.slots() && idx != i implies
+                        #[trigger] live.with_link_word(link_point).points[idx]
+                            == before.with_link_word(link_point).points[idx]
+                        && live.with_link_word(link_point).messages[idx]
+                            == before.with_link_word(link_point).messages[idx] by {};
+                    assert forall |idx: usize| idx < before.key.slots() implies
+                        #[trigger] live.with_link_word(link_point).points[idx].loc()
+                            == before.with_link_word(link_point).points[idx].loc()
+                        && live.with_link_word(link_point).points[idx].hist().get(live.empties[idx])
+                            == before.with_link_word(link_point).points[idx].hist().get(before.empties[idx]) by {
+                        if idx != i {
+                            assert(live.with_link_word(link_point).points[idx] == before.with_link_word(link_point).points[idx]);
+                        }
+                    };
+                    let tracked (next_state, pub_auth) = C::close_generation(
+                        key, pending.generation, p, mark_id, rec_val, seen@, live, link_point, before, rest,
+                    );
                     sent = Published {
                         winner: pending.winner, offset: pending.offset, generation: pending.generation,
                         life: live.with_link_word(link_point),
                         before: before.with_link_word(link_point).points[i],
                         start, release, word: raw,
+                        auth: pub_auth,
                     };
-                    state = C::close_generation(key, pending.generation, live, link_point, before, rest);
+                    state = next_state;
                 }
             });
             Tracked(sent)

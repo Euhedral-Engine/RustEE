@@ -8,7 +8,7 @@ use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::returned::Payload;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::exchange::writer_publication;
+use crate::queues::chunk::successor::verus::exchange::{reclaim_published, writer_publication};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::vacancy::{
     later_vacancy, live_accepts, live_required_view, vacant_chunk,
@@ -25,7 +25,7 @@ use crate::queues::sp_access::verus::multi_producer::live::{
     witness_id,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::multi_producer::observations::{self, TailRead};
+use crate::queues::sp_access::verus::multi_producer::observations::{self, StartBound, TailRead};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::RingInvariant;
 #[cfg(verus_keep_ghost)]
@@ -64,7 +64,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             Tracked(custody): Tracked<FreezeCustody<T, S>>,
             Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> out: (Tracked<LiveBatch<T, S>>, Tracked<TailRead>, Ghost<UpdateData>)
+            -> out: (Tracked<LiveBatch<T, S>>, Tracked<StartBound>, Tracked<TailRead>, Ghost<UpdateData>)
         requires
             !shared.constant().words.bounded(),
             shared.constant().observer == witness_id(*old(witness)),
@@ -101,6 +101,8 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             custody.phase@.freeze_ticket == Some(tail),
             custody.phase@.freeze_view == Some(custody.claim.freeze().store_message_view),
             custody.phase@.freeze_epoch_stamp == Some(custody.claim.sample().epoch_stamp),
+            custody.phase@.freeze_link_point == Some(custody.exchange.constant().prior),
+            custody.phase@.freeze_successor_loc == Some(custody.claim.sample().successor_cell),
             custody.phase@.installed_epoch.is_none(),
             custody.phase@.staged_gen.is_none(),
             custody.phase@.staged_lease.is_none(),
@@ -138,6 +140,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             custody.writer@.is_none(),
             custody.reader.id() == custody.exchange.constant().receiver,
             custody.reader@.is_none(),
+            observations::start_bound_issued(custody.start_bound, shared.constant().start_bounds),
             shared.namespace() != custody.exchange.namespace(),
         ensures
             witness_id(*final(witness)) == witness_id(*old(witness)),
@@ -147,9 +150,11 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             shared.constant().batch_ok(
                 out.0@, next, custody.claim.sample().logical_tail, INCREMENT as int, final(view)@,
             ),
-            observations::issued(out.1@, shared.constant().tail_reads),
-            out.1@.1@.0.observation().seen == final(view)@,
-            out.1@.1@.1 == custody.claim.sample().logical_tail + RESIZING,
+            out.1@ == custody.start_bound,
+            observations::start_bound_issued(out.1@, shared.constant().start_bounds),
+            observations::issued(out.2@, shared.constant().tail_reads),
+            out.2@.1@.0.observation().seen == final(view)@,
+            out.2@.1@.1 == custody.claim.sample().logical_tail + RESIZING,
         opens_invariants any
     )]
     pub(in crate::queues::core) unsafe fn mp_resize(
@@ -163,7 +168,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             let tracked FreezeCustody {
                 mut claim, mut phase, mut take, share, link_right, cell,
                 vacant_stamp, mut successor, successor_empty, exchange, mut writer, reader,
-                head_read: _, old_gen: _, old_meta,
+                head_read: _, start_bound, old_gen: _, old_meta,
             } = custody;
             let ghost sample = claim.sample();
             let tracked mut tickets = None;
@@ -248,16 +253,23 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             let tracked link_share = Loan::start(share, view).finish();
             let tracked (cell_va, after_cell) = ViewAt::new_incl(cell, *view);
             *view = after_cell;
+            let tracked link_word = reclaim_published(exchange, &writer, &reader);
+            let ghost succ_stamp = published.successor().cell.stamp();
+            let ghost succ_stored_at = published.successor().cell.stored_at();
             let tracked (link_handoff, after_handoff) = ViewAt::new_incl(
                 FrozenLinkHandoff {
-                    exchange, writer, reader, link_right, link_share, cell: cell_va,
+                    link_right, link_share, cell: cell_va,
+                    successor, succ_stamp, succ_stored_at,
                     publication: Ghost(published),
+                    next_gen: wrote.timestamp,
+                    freeze_stamp: claim.freeze().load_timestamp + 1,
                 },
                 *view,
             );
             *view = after_handoff;
             ThreadView::contains_trans(view@, after_cell@, after_cs@);
             ThreadView::contains_trans(view@, after_cs@, after_life);
+            ThreadView::contains_trans(view@, after_life, key_new.initial);
             ThreadView::contains_trans(view@, after_life, linked_view);
             ThreadView::contains_trans(view@, linked_view, installed_view);
             ThreadView::contains_trans(view@, installed_view, staged_view);
@@ -265,9 +277,17 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             ThreadView::contains_trans(view@, allocated, before);
             ThreadView::contains_trans(view@, before, claim.freeze().store_message_view);
             ThreadView::contains_trans(view@, linked_view, claim.linked().unwrap().message_view);
+            ThreadView::contains_trans(view@, linked_view, published.receipt().message_view);
+            ThreadView::contains_trans(view@, linked_view, succ_stored_at);
             ThreadView::contains_trans(view@, allocated, lease_new.initialized_at());
             ThreadView::contains_trans(view@, allocated, take@.view);
             succ_new.get_timestamp_monotonic(view@, linked_view);
+            link_word.get_timestamp_monotonic(view@, linked_view);
+            assert(successor.hist().contains_timestamp(succ_stamp));
+            lease_new.expose_allocation_identity();
+            lease_new.binds_pointer(next);
+            assert(published.successor().cell.lease.pointer() == next);
+            assert(successor.hist().get_value(succ_stamp) == Some(next));
             let ghost meta_new = GenFixed {
                 key: key_new,
                 owner: owner_new,
@@ -286,7 +306,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
         let _previous = {
             proof_with! {
                 Tracked(shared), Tracked(&mut *budget), Tracked(claim), Tracked(phase),
-                Tracked(take), Tracked(link_handoff), Tracked(life_new), Tracked(succ_new),
+                Tracked(take), Tracked(link_word), Tracked(link_handoff), Tracked(life_new), Tracked(succ_new),
                 Ghost(succ_empty_new), Tracked(consumer_start_new), Ghost(meta_new),
                 Ghost(wrote.timestamp), Ghost(staged_view), Tracked(&mut *witness), Tracked(&mut *view)
                 => (Tracked(batch), Tracked(end_read), Ghost(event))
@@ -296,7 +316,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
         proof_decl! {
             ThreadView::contains_trans(view@, after_handoff@, before);
         }
-        proof_with! { |= (Tracked(batch), Tracked(end_read), Ghost(event)) }
+        proof_with! { |= (Tracked(batch), Tracked(start_bound), Tracked(end_read), Ghost(event)) }
         next
     }
 }

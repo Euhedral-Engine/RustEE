@@ -15,7 +15,7 @@ use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     budget_count, budget_id, budget_split,
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
-    LiveBatch, LiveShared, enter_observer_from_zero, start_live_growing,
+    LiveBatch, LiveShared, enter_peer_observer, start_live_growing,
 };
 use crate::queues::sp_access::verus::producer_state_valid;
 use crate::queues::vec_prefix::VecPrefixDrain;
@@ -93,19 +93,21 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
             );
         ThreadView::contains_trans(seen@, pre_life_view, ledger.base());
         ThreadView::contains_trans(seen@, pre_life_view, take@.view);
+        ThreadView::contains_trans(seen@, pre_life_view, tail.hist().thread_view(initial.tail_stamp));
+        ThreadView::contains_trans(seen@, pre_life_view, head.word().hist().thread_view(head.tip()));
         tail.get_timestamp_monotonic(seen@, ledger.base());
         epoch.get_timestamp_monotonic(seen@, ledger.base());
         head.word().get_timestamp_monotonic(seen@, ledger.base());
         chunk_word.get_timestamp_monotonic(seen@, ledger.base());
         successor.get_timestamp_monotonic(seen@, ledger.base());
         let ghost generation = ledger.generation_at(initial.tail_stamp);
-        let tracked (shared, mut budget, obs, _consumer_tok, mut witness) = start_live_growing(
+        let tracked (shared, mut budget, obs, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
             words, core.tail_chunk_loc(), 2, generation, binding.pointer(),
             original.chunk_value().slot_values(), ring, 200, 100, serial, serial,
             tail, progress, epoch, epochs, head, chunk_word, ledger, take,
             successor, successor_stamp, key, (Some(original), Ghost(original)), consumer.id(), life, seen,
         );
-        let tracked peer_obs = enter_observer_from_zero(&shared, create_open_invariant_credit(), &obs, seen@);
+        let tracked (obs, peer_obs) = enter_peer_observer(&shared, create_open_invariant_credit(), obs, seen@);
         let tracked mut peer_budget = budget_split(&mut budget, 100);
         let tracked mut stale_seen = seen;
         let tracked left;
@@ -153,13 +155,16 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
     let mut input = verus_exec_expr! { vec![41u64, 41u64, 43u64] };
     let mut drain = VecPrefixDrain::new(&mut input);
     let wanted = mp_fill_wanted(drain.remaining());
+    proof_decl! {
+        let ghost claim_start = seen@;
+    }
     let claim = if fill {
         proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness),
-        Tracked(left), Tracked(&mut seen) => (Tracked(reservation), _, Ghost(claim_event)) }
+        Tracked(left), Tracked(&mut seen), Ghost(claim_start) => (Tracked(reservation), _, _, Ghost(claim_event)) }
         core.mp_try_claim::<false>(first, initial_limit, sampled, wanted)
     } else {
         proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness),
-        Tracked(left), Tracked(&mut seen) => (Tracked(reservation), _, Ghost(claim_event)) }
+        Tracked(left), Tracked(&mut seen), Ghost(claim_start) => (Tracked(reservation), _, _, Ghost(claim_event)) }
         core.mp_try_claim::<true>(first, initial_limit, sampled, INCREMENT)
     };
     if !serial && claim.is_none() {
@@ -178,10 +183,13 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
         let ghost mark0 = batch.4[p0].0.right().mark.id();
         let tracked rejected;
     }
+    proof_decl! {
+        let ghost stale_start = stale_seen@;
+    }
     // The peer tries the original ticket while the winner still holds the cell.
     let stale = {
         proof_with! { Tracked(&shared), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut witness),
-        Tracked(right_sample), Tracked(&mut stale_seen) => (Tracked(rejected), _, _) }
+        Tracked(right_sample), Tracked(&mut stale_seen), Ghost(stale_start) => (Tracked(rejected), _, _, _) }
         peer.mp_try_claim::<false>(other_first, other_limit, other_pointer, wanted)
     };
     if !serial {
@@ -268,10 +276,11 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
         assert(current == 2 && exhausted == 2 && old_pointer == sampled);
         let tracked custody_opt;
         let ghost freeze_ev;
+        let ghost freeze_start = resize_seen@;
     }
     let freeze = {
         proof_with! { Tracked(&shared), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut witness),
-        Tracked(sample), Tracked(head_read), Tracked(&mut resize_seen), Ghost(config)
+        Tracked(sample), Tracked(head_read), Tracked(&mut resize_seen), Ghost(freeze_start), Ghost(config)
         => (Tracked(custody_opt), Ghost(freeze_ev)) }
         peer.tail_word()
             .mp_freeze_shared::<u64, TaggedSlot<u64>>(current)
@@ -385,19 +394,21 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
             );
         ThreadView::contains_trans(seen@, pre_life_view, ledger.base());
         ThreadView::contains_trans(seen@, pre_life_view, take@.view);
+        ThreadView::contains_trans(seen@, pre_life_view, tail.hist().thread_view(initial.tail_stamp));
+        ThreadView::contains_trans(seen@, pre_life_view, head.word().hist().thread_view(head.tip()));
         tail.get_timestamp_monotonic(seen@, ledger.base());
         epoch.get_timestamp_monotonic(seen@, ledger.base());
         head.word().get_timestamp_monotonic(seen@, ledger.base());
         chunk_word.get_timestamp_monotonic(seen@, ledger.base());
         successor.get_timestamp_monotonic(seen@, ledger.base());
         let ghost generation = ledger.generation_at(initial.tail_stamp);
-        let tracked (shared, mut budget, obs, _consumer_tok, mut witness) = start_live_growing(
+        let tracked (shared, mut budget, obs, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
             words, core.tail_chunk_loc(), 4, generation, binding.pointer(),
             original.chunk_value().slot_values(), ring, 200, 100, true, true,
             tail, progress, epoch, epochs, head, chunk_word, ledger, take,
             successor, successor_stamp, key, (Some(original), Ghost(original)), consumer.id(), life, seen,
         );
-        let tracked peer_obs = enter_observer_from_zero(&shared, create_open_invariant_credit(), &obs, seen@);
+        let tracked (obs, peer_obs) = enter_peer_observer(&shared, create_open_invariant_credit(), obs, seen@);
         let tracked mut peer_budget = budget_split(&mut budget, 100);
         let tracked mut stale_seen = seen;
         let tracked left;
@@ -432,10 +443,12 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
             assert(wanted == 10);
             let tracked granted;
             let tracked rejected;
+            let ghost claim_start = seen@;
+            let ghost stale_start = stale_seen@;
         }
         let reservation = {
             proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness),
-            Tracked(left), Tracked(&mut seen) => (Tracked(granted), _, _) }
+            Tracked(left), Tracked(&mut seen), Ghost(claim_start) => (Tracked(granted), _, _, _) }
             core.mp_try_claim::<false>(first, initial_limit, sampled, wanted)
         };
         let (chunk, tail, count) = reservation.unwrap();
@@ -445,7 +458,7 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
         };
         let stale = {
             proof_with! { Tracked(&shared), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut witness),
-            Tracked(peer_sample), Tracked(&mut stale_seen) => (Tracked(rejected), _, _) }
+            Tracked(peer_sample), Tracked(&mut stale_seen), Ghost(stale_start) => (Tracked(rejected), _, _, _) }
             peer.mp_try_claim::<false>(other_first, other_limit, other_pointer, wanted)
         };
         proof_decl! {
@@ -490,10 +503,12 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
         assert(wanted1 == 4);
         let tracked granted1;
         let tracked rejected;
+        let ghost claim1_start = seen@;
+        let ghost stale1_start = stale_seen@;
     }
     let first_claim = {
         proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness),
-        Tracked(left), Tracked(&mut seen) => (Tracked(granted1), _, _) }
+        Tracked(left), Tracked(&mut seen), Ghost(claim1_start) => (Tracked(granted1), _, _, _) }
         core.mp_try_claim::<false>(first, initial_limit, sampled, wanted1)
     };
     let (chunk1, tail1, raw_count1) = first_claim.unwrap();
@@ -503,7 +518,7 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
     };
     let stale = {
         proof_with! { Tracked(&shared), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut witness),
-        Tracked(peer_sample), Tracked(&mut stale_seen) => (Tracked(rejected), _, _) }
+        Tracked(peer_sample), Tracked(&mut stale_seen), Ghost(stale1_start) => (Tracked(rejected), _, _, _) }
         peer.mp_try_claim::<false>(other_first, other_limit, other_pointer, wanted1)
     };
     proof_decl! {
@@ -546,10 +561,11 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
         assert(second == 4 && second_limit == 6 && sampled2 == sampled);
         assert(wanted2 == 6);
         let tracked granted2;
+        let ghost claim2_start = seen@;
     }
     let second_claim = {
         proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness),
-        Tracked(second_sample), Tracked(&mut seen) => (Tracked(granted2), _, _) }
+        Tracked(second_sample), Tracked(&mut seen), Ghost(claim2_start) => (Tracked(granted2), _, _, _) }
         core.mp_try_claim::<false>(second, second_limit, sampled2, wanted2)
     };
     let (chunk2, tail2, raw_count2) = second_claim.unwrap();

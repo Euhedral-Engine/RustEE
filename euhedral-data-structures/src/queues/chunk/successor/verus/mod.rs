@@ -130,11 +130,13 @@ impl<T, S: SlotStorage<T>> StagedSuccessor<T, S> {
     ) -> (tracked lease: ChunkLease<T, S>)
         requires self.matches(point), view@.contains(self.write().cell.stored_at()),
         ensures
+            self.write().cell.matches(point),
             lease == self.custody(),
             lease.binds(self.write().cell.lease.pointer()),
             lease.allocation_identity() == self.write().cell.lease,
             view@.contains(lease.initialized_at()),
     {
+        self.match_write(point);
         self.into_owned(point, view)
     }
 }

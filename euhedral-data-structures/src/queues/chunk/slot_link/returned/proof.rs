@@ -48,14 +48,15 @@ pub(in crate::queues) tracked struct Pending<S: FrontWord, C: Allocation<S>> {
 #[verifier::reject_recursive_types(S)]
 #[verifier::reject_recursive_types(C)]
 pub(in crate::queues) tracked struct Published<S: FrontWord, C: Allocation<S>> {
-    pub(super) ghost winner: TailReservation,
-    pub(super) ghost offset: int,
-    pub(super) ghost generation: nat,
-    pub(super) ghost life: Slots<S, C>,
-    pub(super) ghost before: AtomicPointsTo<Marker<S>>,
-    pub(super) ghost start: ThreadView,
-    pub(super) ghost release: StoreData,
-    pub(super) ghost word: Marker<S>,
+    pub(in crate::queues) ghost winner: TailReservation,
+    pub(in crate::queues) ghost offset: int,
+    pub(in crate::queues) ghost generation: nat,
+    pub(in crate::queues) ghost life: Slots<S, C>,
+    pub(in crate::queues) ghost before: AtomicPointsTo<Marker<S>>,
+    pub(in crate::queues) ghost start: ThreadView,
+    pub(in crate::queues) ghost release: StoreData,
+    pub(in crate::queues) ghost word: Marker<S>,
+    pub(in crate::queues) tracked auth: C::PubAuth,
 }
 
 #[allow(dead_code, reason = "receipts are retained only in the proof")]
@@ -91,11 +92,14 @@ pub(in crate::queues) type BatchProgress<'a, T, S> = (BatchState<'a, T, S>, View
 impl<T, S: SlotStorage<T>> Prefix<T, S> {
     pub(in crate::queues) open spec fn first(self) -> int { self.start_pos / 2 }
 
-    pub(in crate::queues) open spec fn published(self, index: int, event: Published<S, Chunk<T, S>>) -> bool {
+    pub(in crate::queues) open spec fn published(self, index: int, event: Published<S, Chunk<T, S>>, seen: ThreadView) -> bool {
         let offset = index - self.cursor;
         let p = self.first() + offset;
-        super::occurrence(event, self.batch.0, self.generation, offset, p,
+        &&& super::occurrence(event, self.batch.0, self.generation, offset, p,
             self.batch.4[p].0.right().mark.id(), self.input[index])
+        &&& super::authenticated::<T, S, Chunk<T, S>>(self.shared.constant(), event, self.generation, p,
+            self.batch.4[p].0.right().mark.id(), self.input[index], event.auth.0.1@.4)
+        &&& seen.contains(event.auth.0.1@.4)
     }
 
     pub(in crate::queues) open spec fn valid(
@@ -119,7 +123,7 @@ impl<T, S: SlotStorage<T>> Prefix<T, S> {
             <==> first + done <= p < first + self.count
         &&& forall |p: int| #[trigger] state.grants.contains_key(p) ==> state.grants[p] == self.batch.4[p]
         &&& forall |i: int| #[trigger] state.events.contains_key(i) <==> self.cursor <= i < self.cursor + done
-        &&& forall |i: int| #[trigger] state.events.contains_key(i) ==> self.published(i, state.events[i])
+        &&& forall |i: int| #[trigger] state.events.contains_key(i) ==> self.published(i, state.events[i], seen@)
     }
 }
 

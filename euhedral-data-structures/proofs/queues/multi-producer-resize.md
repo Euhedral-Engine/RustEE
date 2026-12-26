@@ -183,20 +183,46 @@ ticket wraps, and chunk resizes.
   [boundary.rs](../../src/queues/core/storage/boundary.rs) and
   [growing_handoff.rs](../../src/queues/core/assembly/growing_handoff.rs).
   `QueueWord::mp_publish_head_shared` (`live_ops.rs`) executes the checked
-  Release head store directly against `LiveShared<T, S>`. Wiring the public
+  Release head store directly against `LiveShared<T, S>`. Sole-consumer slot
+  consumption and frozen-`LINK` generation crossing run through
+  [chunk/slot_link/mp_consume.rs](../../src/queues/chunk/slot_link/mp_consume.rs),
+  [core/assembly/mp_consume.rs](../../src/queues/core/assembly/mp_consume.rs),
+  and crate-internal `Consumer::mp_consume_and_publish_head`
+  (`multi_producer.rs`), advancing `head_pos > 0` and retiring consumed slots
+  without external producer `TailRead` scaffolding. Wiring the public
   multi-producer `Consumer` operations (`poll`, `peek`, `drain`) and
-  [chunk retirement](chunk-reuse.md) onto `mp_publish_head_shared` remains
-  open for the consumer-side proof.
-- **Renewable sliding-floor cycle budget.** The
+  [chunk retirement](chunk-reuse.md) onto `LiveShared<T, S>` remains open for
+  the consumer-side proof.
+- **Renewable sliding-floor cycle budget and crate-root session lifecycle.** The
   [cycle budget machine](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
   is a proven `tokenized_state_machine!` with no `axiom fn`s and no lifetime
   operation cap. It maintains a sliding logical floor below the tail and below
   every active observer's recorded head floor, granting reusable
   `CountToken` budget (`CycleBudgetTok`) whenever active observers advance
   (`advance_observer_with_head`) and the floor slides forward
-  (`slide_cycle_floor`). This discharges the per-observation no-wrap bounds
-  for ordinary claims, epoch renewals, resizes, and bounded refusals without
-  any runtime overhead.
+  (`slide_cycle_floor_sole`, `slide_cycle_floor_pair`). Through the crate-root
+  session types (`MpLiveSession`, `MpCycleBudget`, `MpCycleObserver`,
+  `MpObserverShare`, `MpHeadObservation`, `MpConsumerHead`), external callers
+  can sample heads (`observe_head_from_consumer`, `Producer::mp_observe_head`),
+  advance observers, slide the floor with sole or pair quorum to mint positive
+  replenished budget (`MpCycleBudget::join` / `join_for`), enter peers at any
+  floor `>= 0` (`enter_peer_observer`, `enter_peer_observer_at_head`), and
+  retire/reclaim peer observer shares (`leave_observer`,
+  `reclaim_observer_share`) with zero runtime overhead.
+- **Authenticated publication log and cross-call FIFO ordering.** `LiveShared<T, S>`
+  maintains an append-only authenticated publication log (`PubLog<T>`) mapping
+  each published logical slot position to `(pos, gen, mark_id, item, pub_view)`
+  alongside linear per-position uniqueness tokens (`pub_slots`
+  `UniqueElementToken`) and call-start tail lower bounds (`StartBound`) minted
+  at each winning `commit_claim` / `commit_freeze`. `MpOfferReceipt` and
+  `MpFillReceipt` carry these authenticated proofs without exposing internal
+  `Published` custody and without adding call-site arguments to
+  `Producer::{offer, fill}`. `MpLiveSession` exposes cross-call FIFO ordering
+  (`fifo_order_offer_offer`, `fifo_order_offer_fill`, `fifo_order_fill_offer`,
+  `fifo_order_fill_fill`), concurrent position distinctness
+  (`distinct_offer_positions`), per-position payload agreement
+  (`published_item_unique`), and budget/backlog upper bounds
+  (`offer_position_budget_bound`).
 - **Chunk retention and pre-reopen resize split.** `LiveShared<T, S>` retains
   every prior generation in its generation map (`generations`) alongside the
   [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs),
@@ -242,17 +268,22 @@ ticket wraps, and chunk resizes.
 - **Checked schedules and external callers.**
   - [mp_live.rs](../../tests/unit/queues/core/mp_live.rs) checks generic
     `<T, S: SlotStorage<T>>` unbounded `offer`/`fill` growth with a peer
-    observer, bounded refusal with suffix and capacity preservation, and a
-    paused older-generation winner publishing into generation `g` AFTER a peer
-    publishes a head release (`mp_publish_head_shared`), advances its observer
-    and cycle floor (`advance_observer_with_head`, `slide_cycle_floor`), and
-    grows the queue across chunks via `mp_fill`.
+    observer, bounded refusal with suffix and capacity preservation, a paused
+    older-generation winner publishing into generation `g` after peer growth,
+    sole-consumer slot consumption with frozen-`LINK` generation crossing
+    (`g0 -> g1`) and positive cycle-floor replenishment, and a bounded
+    second-round ring wrap (`start_live_bounded`, `slots = 4`, `position = 4`)
+    with positive floor slide and epoch renewal.
   - [mp_custody.rs](../../tests/unit/queues/core/mp_custody.rs) retains the
     single-generation custody, multi-entry batch, signed wrap, and serial
     resize checks.
-  - [queue_checkout.rs](../../tests/unit/queue_checkout.rs) calls public
-    `offer` and `fill` from outside `crate::queues` on both `MpmcQueue<u64>`
-    and `PointerMpmcQueue<T>` (bounded and unbounded).
+  - [queue_checkout.rs](../../tests/unit/queue_checkout.rs) imports only the
+    crate-root `crate::queues::*` surface and verifies `offer`, `fill`,
+    cross-call FIFO ordering (`offer->offer`, `offer->fill`, `fill->offer`,
+    `fill->fill`), concurrent position distinctness, payload uniqueness,
+    positive budget replenishment via sole and pair quorum, post-slide peer
+    observer entry, and observer share reclamation on both `MpmcQueue<u64>`
+    and `PointerMpmcQueue<T>`.
 
 ## Status of producer and consumer obligations
 
@@ -261,8 +292,8 @@ ticket wraps, and chunk resizes.
 | `producer_state` and `LiveShared` startup | `Core::start_mp` (`activation.rs`), `start_live_growing` / `start_live_bounded` (`live.rs`), `Queue::start_live_mp_*` (`session.rs`) | verified for growing and bounded construction and handle issuance |
 | Window bounds (`0 < window <= 2 * (MAX_SIZE - 1)`, even) and `slots == ring_slots()` | `Config::valid_credit_window` (`core_config.rs`), `slots_are_power_of_two` (`queue_utils.rs`), `live_mp_ready` (`mp_reserve.rs`) | verified on `Core::{mp_reserve, mp_offer, mp_fill}` and `Producer<T, Multi, S>::{offer, fill}` |
 | Generation ledger, active generation, and retained prior generations across loops and resizes | `LiveShared<T, S>` (`live.rs`, `live_transitions.rs`) | verified across arbitrary claims, renewals, and chunk resizes |
-| Per-observation no-wrap bounds for claims, renewals, resizes, and bounded refusals | Renewable sliding-floor `cycle_budget.rs` (`CountToken` budget, zero `axiom fn`s, no lifetime cap) | verified across unbounded and bounded loops |
+| Per-observation no-wrap bounds and positive replenishment across sole/pair quorum | Renewable sliding-floor `cycle_budget.rs`, `MpCycleObserver`, `MpCycleBudget::{join, join_for}`, `slide_cycle_floor_{sole,pair}` | verified across unbounded and bounded loops, including post-slide peer entry and share reclamation |
 | Allocation, pre-reopen successor split, LINK publication, resizer first-slot claim, and recycler `take` restoration | `Growing::mp_resize` (`mp_resize.rs`), `mp_freeze_shared` / `mp_install_shared` / `mp_finish_shared` (`live_ops.rs`) | verified end-to-end inside `Core::mp_reserve` |
-| Exact global FIFO ordering, unbounded acceptance, bounded `Err(item)` and suffix/capacity preservation | `Core::{mp_offer, mp_fill}` (`mp_reserve.rs`), `Producer<T, Multi, S>::{offer, fill}` (`multi_producer.rs`) | verified for both `TaggedSlot<T>` and `PointerSlot<T>`, including external crate-root callers (`queue_checkout.rs`) |
-| `head_append_keeps` (unchanged, `FULL`, boundary `LINK` via `t_unfrozen`) and `mp_publish_head_shared` | `head_cover.rs`, `boundary.rs`, `growing_handoff.rs`, `live_ops.rs` | verified as shared primitives and exercised in `mp_live.rs`; wiring public `Consumer` `poll`/`peek`/`drain` and chunk retirement onto `LiveShared` remains open |
+| Exact within-call and cross-call FIFO ordering, concurrent position distinctness, payload uniqueness, unbounded acceptance, bounded `Err(item)` and suffix/capacity preservation | `Core::{mp_offer, mp_fill}` (`mp_reserve.rs`), `Producer<T, Multi, S>::{offer, fill}` (`multi_producer.rs`), `PubLog` / `StartBound` (`live.rs`, `session.rs`) | verified for both `TaggedSlot<T>` and `PointerSlot<T>`, including external crate-root callers (`queue_checkout.rs`) |
+| `head_append_keeps`, `mp_publish_head_shared`, sole-consumer slot consumption, frozen-`LINK` crossing, and second-round bounded ring wrap | `head_cover.rs`, `live_ops.rs`, `chunk/slot_link/mp_consume.rs`, `core/assembly/mp_consume.rs`, `Consumer::mp_consume_and_publish_head` | verified end-to-end in `mp_live.rs` and `queue_checkout.rs`; wiring public `Consumer` `poll`/`peek`/`drain` and chunk retirement onto `LiveShared` remains open |
 | `std::hint::spin_loop` changes no ghost state | trusted specification, `sp_access/verus/specifications.rs` | trusted |

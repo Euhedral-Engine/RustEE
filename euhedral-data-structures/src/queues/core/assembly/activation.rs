@@ -197,6 +197,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& sees_latest(chunk, seen@, ledger.generation_at(stamp))
         &&& sees_latest(tail, seen@, stamp) && sees_latest(epoch, seen@, limit)
         &&& sees_latest(head.word(), seen@, head.tip())
+        &&& seen@.contains(tail.hist().thread_view(stamp))
+        &&& seen@.contains(head.word().hist().thread_view(head.tip()))
         &&& ledger.valid(chunk, tail) && ledger.tail() == tail.loc() && ledger.chunk() == chunk.loc()
         &&& ledger.base() == seen@ && ledger.slots() == self.ring_layout().slots()
         &&& ledger.tip() == stamp && ledger.staged().is_none()
@@ -234,6 +236,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         epoch.get_timestamp_monotonic(seen@, before@);
         head.word().get_timestamp_monotonic(seen@, before@);
         ThreadView::contains_trans(seen@, ready@, lease.initialized_at());
+        ThreadView::contains_trans(seen@, before@, head.word().hist().thread_view(head.tip()));
+        ThreadView::contains_trans(seen@, head.word().hist().thread_view(head.tip()), tail.hist().thread_view(stamp));
         (counters, (lease, front, chunk, next, vacant), ledger, head, entry, seen)
     }
 
@@ -287,6 +291,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& sees_latest(chunk, seen@, generation)
                 &&& sees_latest(tail, seen@, stamp) && sees_latest(epoch, seen@, limit)
                 &&& sees_latest(head.word(), seen@, head.tip())
+                &&& seen@.contains(tail.hist().thread_view(stamp))
+                &&& seen@.contains(head.word().hist().thread_view(head.tip()))
                 &&& ledger.valid(chunk, tail) && ledger.tail() == tail.loc() && ledger.chunk() == chunk.loc()
                 &&& ledger.base() == seen@ && ledger.slots() == self.ring_layout().slots()
                 &&& ledger.tip() == stamp && ledger.staged().is_none()
@@ -317,6 +323,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         tail.get_timestamp_monotonic(seen@, words_seen@);
         epoch.get_timestamp_monotonic(seen@, words_seen@);
         head.word().get_timestamp_monotonic(seen@, words_seen@);
+        ThreadView::contains_trans(seen@, words_seen@, head.word().hist().thread_view(head.tip()));
+        ThreadView::contains_trans(seen@, head.word().hist().thread_view(head.tip()), tail.hist().thread_view(stamp));
         (slots, counters, ledger, head, entry, seen)
     }
 }

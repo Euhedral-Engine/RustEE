@@ -46,6 +46,7 @@ use front_selection::{
 };
 use reuse::ring_length;
 use ring::Ring;
+pub(in crate::queues) use slot_link::mp_consume;
 pub(in crate::queues) use slot_link::returned;
 use slot_link::{ByteTag, PointerTag};
 use successor::ChunkNext;

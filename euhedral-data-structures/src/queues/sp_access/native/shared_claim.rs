@@ -19,7 +19,7 @@ use super::super::verus::multi_producer::live::{
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::live_transitions::commit_claim;
 #[cfg(verus_keep_ghost)]
-use super::super::verus::multi_producer::observations::{self, TailRead};
+use super::super::verus::multi_producer::observations::{self, StartBound, TailRead};
 #[cfg(verus_keep_ghost)]
 use super::super::verus::{MpTailHistory, claim_ticket_unfrozen};
 #[cfg(verus_keep_ghost)]
@@ -53,11 +53,14 @@ impl QueueWord {
             Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
             Tracked(sample): Tracked<LiveSample<T, S>>,
             Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(call_start_view): Ghost<ThreadView>,
             Ghost(wanted): Ghost<i64>
-            -> receipt: (Tracked<Option<LiveBatch<T, S>>>, Tracked<Option<TailRead>>, Ghost<UpdateData>)
+            -> receipt: (Tracked<Option<LiveBatch<T, S>>>, Tracked<Option<StartBound>>, Tracked<Option<TailRead>>, Ghost<UpdateData>)
         requires
             self.loc() == shared.constant().words.tail(),
             shared.constant().observer == witness_id(*old(witness)),
+            old(view)@.contains(call_start_view),
+            call_start_view.contains(shared.constant().base),
             shared.constant().observer_ready(*obs, old(view)@),
             shared.constant().sample_ready(sample, *obs, old(view)@),
             budget_id(*old(budget)) == shared.constant().cycle.id(),
@@ -77,35 +80,39 @@ impl QueueWord {
             final(view)@.contains(old(view)@),
             shared.constant().observer_ready(*obs, final(view)@),
             budget_id(*final(budget)) == shared.constant().cycle.id(),
-            receipt.2@.success_order == Ordering::AcqRel,
-            receipt.2@.failure_order == Some(Ordering::Relaxed),
-            receipt.2@.weak == Some(false),
+            receipt.3@.success_order == Ordering::AcqRel,
+            receipt.3@.failure_order == Some(Ordering::Relaxed),
+            receipt.3@.weak == Some(false),
             receipt.0@.is_some() == result.is_ok(),
             receipt.1@.is_some() == result.is_ok(),
+            receipt.2@.is_some() == result.is_ok(),
             match result {
                 Ok(previous) => {
                     &&& previous == current
                     &&& budget_count(*final(budget)) == budget_count(*old(budget)) - count as nat
                     &&& 0 < count <= wanted && count % 2 == 0
-                    &&& receipt.2@.load_timestamp == sample.tail.1@.0.observation().stamp
+                    &&& receipt.3@.load_timestamp == sample.tail.1@.0.observation().stamp
                     &&& shared.constant().batch_ok(
                         receipt.0@.unwrap(), sample.chunk.1@.1, sample.tail.1@.1, count as int, final(view)@,
                     )
-                    &&& observations::issued(receipt.1@.unwrap(), shared.constant().tail_reads)
-                    &&& receipt.1@.unwrap().1@.0.observation().ticket & RESIZING == 0
-                    &&& receipt.1@.unwrap().1@.0.observation().seen == final(view)@
-                    &&& receipt.1@.unwrap().1@.1 == sample.tail.1@.1 + count
+                    &&& observations::start_bound_issued(receipt.1@.unwrap(), shared.constant().start_bounds)
+                    &&& receipt.1@.unwrap().1@ == (call_start_view, receipt.3@.load_timestamp, sample.tail.1@.1)
+                    &&& observations::issued(receipt.2@.unwrap(), shared.constant().tail_reads)
+                    &&& receipt.2@.unwrap().1@.0.observation().ticket & RESIZING == 0
+                    &&& receipt.2@.unwrap().1@.0.observation().seen == final(view)@
+                    &&& receipt.2@.unwrap().1@.1 == sample.tail.1@.1 + count
                     &&& old(witness).is_some() ==> {
                         let old_snap = old(witness).unwrap()@;
                         let new_snap = final(witness).unwrap()@;
-                        &&& new_snap.tails.tip() == receipt.2@.load_timestamp + 1
+                        &&& new_snap.tails.tip() == receipt.3@.load_timestamp + 1
                         &&& new_snap.tails.positions() == old_snap.tails.positions().insert(
-                            receipt.2@.load_timestamp + 1, sample.tail.1@.1 + count)
+                            receipt.3@.load_timestamp + 1, sample.tail.1@.1 + count)
                         &&& new_snap.tail.hist().is_max_timestamp(new_snap.tails.tip())
                         &&& new_snap.epoch == old_snap.epoch && new_snap.epochs == old_snap.epochs
                         &&& new_snap.chunk == old_snap.chunk
+                        &&& new_snap.head == old_snap.head
                         &&& update_success(old_snap.tail, new_snap.tail, old(view)@, final(view)@,
-                            current, wrapping_add(current, count), Ordering::AcqRel, receipt.2@)
+                            current, wrapping_add(current, count), Ordering::AcqRel, receipt.3@)
                     }
                 },
                 Err(other) => {
@@ -114,7 +121,7 @@ impl QueueWord {
                     &&& *old(witness) == *final(witness)
                     &&& old(witness).is_some() ==> update_fail(
                         old(witness).unwrap()@.tail, final(witness).unwrap()@.tail,
-                        old(view)@, final(view)@, other, Ordering::Relaxed, receipt.2@,
+                        old(view)@, final(view)@, other, Ordering::Relaxed, receipt.3@,
                     )
                 },
             },
@@ -127,7 +134,7 @@ impl QueueWord {
         count: i64,
     ) -> Result<i64, i64> {
         let next = current.wrapping_add(count);
-        proof_decl! { let tracked grant; let tracked end_read; let ghost event; }
+        proof_decl! { let tracked grant; let tracked start_bound; let tracked end_read; let ghost event; }
         let result;
         verus_exec_expr! {{
             open_atomic_invariant!(shared.inner() => parts => {
@@ -183,21 +190,23 @@ impl QueueWord {
                     }
                     if status.is_ok() {
                         claim_ticket_unfrozen(current, count);
-                        let tracked (batch, er) = commit_claim(
+                        let tracked (batch, sb, er) = commit_claim(
                             key, prior_state, &mut state, progress, won.tracked_unwrap(), budget,
-                            sample, obs, witness, *view, before, current, next, count, operation,
+                            sample, obs, witness, *view, call_start_view, before, current, next, count, operation,
                         );
                         grant = Some(batch);
+                        start_bound = Some(sb);
                         end_read = Some(er);
                     } else {
                         grant = None;
+                        start_bound = None;
                         end_read = None;
                     }
                     parts = state.pack();
                 }
             });
         }};
-        proof_with! { |= (Tracked(grant), Tracked(end_read), Ghost(event)) }
+        proof_with! { |= (Tracked(grant), Tracked(start_bound), Tracked(end_read), Ghost(event)) }
         result
     }
 }

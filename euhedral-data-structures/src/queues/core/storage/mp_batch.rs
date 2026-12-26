@@ -11,7 +11,7 @@ use crate::queues::vec_prefix::VecPrefixDrain;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::returned::{occurrence, publication};
+use crate::queues::chunk::returned::{authenticated, occurrence, publication};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{LiveBatch, LiveShared};
 #[cfg(verus_keep_ghost)]
@@ -72,8 +72,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof_decl! {
             publication(event, request, item, before, seen@);
-            assert(plan.published(i, event));
+            ThreadView::contains_refl(seen@);
+            assert(plan.published(i, event, seen@));
             ThreadView::contains_trans(seen@, before, plan.granted);
+            assert forall |k: int| #[trigger] events.contains_key(k) implies plan.published(k, events[k], seen@) by {
+                ThreadView::contains_trans(seen@, before, events[k].auth.0.1@.4);
+            };
             events.tracked_insert(i, event);
         }
         verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, events }, seen)) }
@@ -106,8 +110,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             forall |i: int| #[trigger] receipts@.contains_key(i) ==> {
                 let offset = i - old(drain).cursor() as int;
                 let p = batch.0.interval().2 / 2 + offset;
-                occurrence(receipts@[i], batch.0, batch.1@, offset, p,
+                &&& occurrence(receipts@[i], batch.0, batch.1@, offset, p,
                     batch.4[p].0.right().mark.id(), old(drain).incoming()[i])
+                &&& authenticated::<T, S, Chunk<T, S>>(shared.constant(), receipts@[i], batch.1@, p,
+                    batch.4[p].0.right().mark.id(), old(drain).incoming()[i], receipts@[i].auth.0.1@.4)
+                &&& final(seen)@.contains(receipts@[i].auth.0.1@.4)
             },
     )]
     pub(in crate::queues) unsafe fn mp_publish_batch<'a>(

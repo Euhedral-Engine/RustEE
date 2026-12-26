@@ -67,6 +67,13 @@ impl<R, E, V> Life<R, E, V> {
         Self { next, tickets, reader, marks, shelved, records, links, vacant, points, ..snapshot@ }
     }
 
+    pub(in crate::queues) proof fn borrow_reader_parts(tracked parts: &LifeParts<R, E, V>)
+        -> (tracked reader: &GhostVarAuth<Reader<R, E>>)
+        ensures *reader == Self::from_parts(*parts).reader,
+    {
+        &parts.1.0.0
+    }
+
     pub(in crate::queues) proof fn from_parts_spec_pack(self)
         ensures Self::from_parts(self.spec_pack()) == self,
     {}

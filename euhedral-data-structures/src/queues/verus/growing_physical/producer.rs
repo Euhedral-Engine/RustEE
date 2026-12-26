@@ -427,15 +427,28 @@ impl<R, E, V> Life<R, E, V> {
             forall |p: int| before.marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == before.marks[p].id(),
             forall |p: int| before.marks.contains_key(p) && p != right.position ==>
                 #[trigger] final(self).marks[p] == before.marks[p],
+            before.key.first <= right.position < before.end,
+            before.marks.contains_key(right.position),
+            before.state(right.position) is Claimed,
+            Some(right.position) != before.frozen,
             final(self).state(right.position) == PosState::Published,
             final(self).marks[right.position].id() == right.mark.id(),
             final(self).stamp(right.position) == store.timestamp,
             store.message_view.contains(right.mark@.granted),
             final(self).marks[right.position]@.seen == before.marks[right.position]@.seen,
             final(self).marks[right.position]@.granted == before.marks[right.position]@.granted,
+            point.loc() == before.with_link_word(link_point).points[before.key.index(right.position)].loc(),
+            point.hist().get(before.empties[before.key.index(right.position)])
+                == before.with_link_word(link_point).points[before.key.index(right.position)].hist().get(before.empties[before.key.index(right.position)]),
     {
         match link_point {
             None => {
+                use_type_invariant(&right);
+                check_right(&self.instance, &self.next, &right.ticket);
+                self.right_state(&right.ticket, &right.mark);
+                let ghost slot = before.key.index(right.position);
+                before.slot_words(slot);
+                assert(before.points[slot].hist().contains_timestamp(before.empties[slot]));
                 self.publish(before, right, record, point, word, store, start, after);
             },
             Some(lp) => {

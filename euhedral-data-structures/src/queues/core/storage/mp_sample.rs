@@ -25,7 +25,9 @@ use crate::queues::sp_access::verus::multi_producer::live::{
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live_transitions::commit_stage_chunk;
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::multi_producer::observations::{self, ChunkRead, TailRead};
+use crate::queues::sp_access::verus::multi_producer::observations::{
+    self, ChunkRead, StartBound, TailRead,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, StoreData, UpdateData, group_view_history, update_fail, update_success,
@@ -282,10 +284,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(budget): Tracked<&mut CycleBudgetTok>,
             Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
             Tracked(sample): Tracked<LiveSample<T, S>>,
-            Tracked(view): Tracked<&mut ViewSeen>
-            -> receipt: (Tracked<Option<LiveBatch<T, S>>>, Tracked<Option<TailRead>>, Ghost<Option<UpdateData>>)
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(call_start_view): Ghost<ThreadView>
+            -> receipt: (Tracked<Option<LiveBatch<T, S>>>, Tracked<Option<StartBound>>, Tracked<Option<TailRead>>, Ghost<Option<UpdateData>>)
         requires
             shared.constant().observer == witness_id(*old(witness)),
+            old(view)@.contains(call_start_view),
+            call_start_view.contains(shared.constant().base),
             shared.constant().observer_ready(*obs, old(view)@),
             shared.constant().sample_ready(sample, *obs, old(view)@),
             self.tail_counter().loc() == shared.constant().words.tail(),
@@ -304,6 +309,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             budget_id(*final(budget)) == shared.constant().cycle.id(),
             receipt.0@.is_some() == result.is_some(),
             receipt.1@.is_some() == result.is_some(),
+            receipt.2@.is_some() == result.is_some(),
             match result {
                 Some((pointer, start, count)) => {
                     &&& pointer == chunk && start == tail
@@ -319,35 +325,38 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& shared.constant().batch_ok(
                         receipt.0@.unwrap(), chunk, sample.tail.1@.1, count as int, final(view)@,
                     )
-                    &&& observations::issued(receipt.1@.unwrap(), shared.constant().tail_reads)
-                    &&& receipt.1@.unwrap().1@.0.observation().ticket & RESIZING == 0
-                    &&& receipt.1@.unwrap().1@.0.observation().seen == final(view)@
-                    &&& receipt.1@.unwrap().1@.1 == sample.tail.1@.1 + count
-                    &&& receipt.2@.is_some()
-                    &&& receipt.2@.unwrap().success_order == Ordering::AcqRel
-                    &&& receipt.2@.unwrap().failure_order == Some(Ordering::Relaxed)
-                    &&& receipt.2@.unwrap().weak == Some(false)
+                    &&& observations::start_bound_issued(receipt.1@.unwrap(), shared.constant().start_bounds)
+                    &&& receipt.1@.unwrap().1@ == (call_start_view, receipt.3@.unwrap().load_timestamp, sample.tail.1@.1)
+                    &&& observations::issued(receipt.2@.unwrap(), shared.constant().tail_reads)
+                    &&& receipt.2@.unwrap().1@.0.observation().ticket & RESIZING == 0
+                    &&& receipt.2@.unwrap().1@.0.observation().seen == final(view)@
+                    &&& receipt.2@.unwrap().1@.1 == sample.tail.1@.1 + count
+                    &&& receipt.3@.is_some()
+                    &&& receipt.3@.unwrap().success_order == Ordering::AcqRel
+                    &&& receipt.3@.unwrap().failure_order == Some(Ordering::Relaxed)
+                    &&& receipt.3@.unwrap().weak == Some(false)
                     &&& old(witness).is_some() ==> {
                         let old_snap = old(witness).unwrap()@;
                         let new_snap = final(witness).unwrap()@;
-                        &&& new_snap.tails.tip() == receipt.2@.unwrap().load_timestamp + 1
+                        &&& new_snap.tails.tip() == receipt.3@.unwrap().load_timestamp + 1
                         &&& new_snap.tails.positions() == old_snap.tails.positions().insert(
-                            receipt.2@.unwrap().load_timestamp + 1, sample.tail.1@.1 + count)
+                            receipt.3@.unwrap().load_timestamp + 1, sample.tail.1@.1 + count)
                         &&& new_snap.tail.hist().is_max_timestamp(new_snap.tails.tip())
                         &&& new_snap.epoch == old_snap.epoch && new_snap.epochs == old_snap.epochs
                         &&& new_snap.chunk == old_snap.chunk
+                        &&& new_snap.head == old_snap.head
                         &&& update_success(old_snap.tail, new_snap.tail, old(view)@, final(view)@,
-                            tail, wrapping_add(tail, count), Ordering::AcqRel, receipt.2@.unwrap())
+                            tail, wrapping_add(tail, count), Ordering::AcqRel, receipt.3@.unwrap())
                     }
                 },
                 None => {
                     &&& budget_count(*final(budget)) == budget_count(*old(budget))
                     &&& *old(witness) == *final(witness)
                     &&& (SINGLE || vstd::wrapping::i64_specs::wrapping_sub(limit, tail) > 0)
-                        ==> receipt.2@.is_some()
-                    &&& (old(witness).is_some() && receipt.2@.is_some()) ==> exists |other: i64| other != tail &&
+                        ==> receipt.3@.is_some()
+                    &&& (old(witness).is_some() && receipt.3@.is_some()) ==> exists |other: i64| other != tail &&
                         #[trigger] update_fail(old(witness).unwrap()@.tail, final(witness).unwrap()@.tail,
-                            old(view)@, final(view)@, other, Ordering::Relaxed, receipt.2@.unwrap())
+                            old(view)@, final(view)@, other, Ordering::Relaxed, receipt.3@.unwrap())
                 },
             },
         opens_invariants [shared.namespace()]
@@ -366,21 +375,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let room = mp_room(limit, tail);
             if room <= 0 {
                 return {
-                    proof_with! { |= (Tracked(None), Tracked(None), Ghost(None)) }
+                    proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Ghost(None)) }
                     None
                 };
             }
             mp_min_count(wanted, room)
         };
-        proof_decl! { let tracked grant; let tracked end_read; let ghost event; }
+        proof_decl! { let tracked grant; let tracked start_bound; let tracked end_read; let ghost event; }
         let claim = {
             proof_with! { Tracked(shared), Tracked(obs), Tracked(&mut *budget), Tracked(&mut *witness),
-            Tracked(sample), Tracked(&mut *view), Ghost(wanted)
-            => (Tracked(grant), Tracked(end_read), Ghost(event)) }
+            Tracked(sample), Tracked(&mut *view), Ghost(call_start_view), Ghost(wanted)
+            => (Tracked(grant), Tracked(start_bound), Tracked(end_read), Ghost(event)) }
             self.tail_word()
                 .mp_claim_shared::<T, S, SINGLE>(tail, count)
         };
-        proof_with! { |= (Tracked(grant), Tracked(end_read), Ghost(Some(event))) }
+        proof_with! { |= (Tracked(grant), Tracked(start_bound), Tracked(end_read), Ghost(Some(event))) }
         match claim {
             Ok(_) => Some((chunk, tail, count)),
             Err(_) => None,

@@ -138,6 +138,7 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
     ) -> (tracked out: (&'a ChunkLease<T, S>, &'a PointsTo<*mut Chunk<T, S>>))
         requires self.binds(head, tail, pointer, slots),
         ensures
+            *out.0 == self.lease(),
             out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
             self.seen().contains(out.0.initialized_at()),
             out.1.id() == head, *out.1.value() == pointer,

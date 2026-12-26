@@ -16,27 +16,34 @@ use super::super::verus::multi_producer::coherence::coherent_epoch_bounds;
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::custody::ChunkGenerations;
 #[cfg(verus_keep_ghost)]
-use super::super::verus::multi_producer::cycle_budget::{CycleBudgetTok, budget_count, budget_id};
+use super::super::verus::multi_producer::cycle_budget::{
+    CycleBudgetTok, budget_count, budget_id, obs_floor,
+};
 #[cfg(verus_keep_ghost)]
-use super::super::verus::multi_producer::head_cover::{renewal_distance, renewal_fits_from_head};
+use super::super::verus::multi_producer::head_cover::{
+    renewal_distance_live, renewal_fits_from_head_live, view_covers_tail, view_covers_tail_seen,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::live::{
     ConsumerGenStart, ConsumerHeadState, ConsumerHeadTok, CycleObserver, EpochRead, FreezeCustody,
-    FrozenLinkHandoff, GenFixed, HeadRead, LiveBatch, LiveSample, LiveShared, LiveSlots, LiveState,
-    LiveWitness, ResizePhase, ResizePhaseTok, authenticate_observer, live_mp_inv_iff,
-    observer_period_bounds, open_live_words, register_epoch_read, witness_id,
+    FrozenLinkHandoff, GenEntry, GenFixed, HeadRead, LiveBatch, LiveSample, LiveShared, LiveSlots,
+    LiveState, LiveWitness, ResizePhase, ResizePhaseTok, authenticate_observer, gen_entry_valid,
+    gen_entry_valid_fields, live_inv, live_mp_inv_iff, observer_period_bounds, open_live_words,
+    pub_valid, register_epoch_read, register_tail_read, witness_id,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::live_transitions::{
     commit_finish, commit_freeze, commit_head_release, commit_install, commit_renew,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::verus::multi_producer::observations::{self, TailRead};
+use super::super::verus::multi_producer::observations::{self, PubReceipt, TailRead};
 #[cfg(verus_keep_ghost)]
 use super::super::verus::{
     HeadRight, MpEpochHistory, MpTailHistory, ResizeClaim, TicketEvidence, TicketObservation,
     resize_fields, ticket_observation,
 };
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::front_selection::Marker;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core_config::Config;
 #[cfg(verus_keep_ghost)]
@@ -44,7 +51,9 @@ use crate::queues::queue_utils::INCREMENT;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::SideRight;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::growing_physical::shares::guarded_key;
+use crate::queues::verus::growing_physical::life::{Hold, Reader};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_physical::shares::{guarded_key, remaining};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{
     TICKET_PERIOD, exact_wrapping_credit, published_latest, represents, sees_latest,
@@ -145,9 +154,29 @@ impl QueueWord {
                     &&& er.1@.1 == head_read.1@.1 + window
                     &&& sample.tail.1@.1 < er.1@.1
                     &&& result.0 != current
+                    &&& old(witness).is_some() ==> {
+                        let old_snap = old(witness).unwrap()@;
+                        let new_snap = final(witness).unwrap()@;
+                        &&& new_snap.tails == old_snap.tails && new_snap.tail == old_snap.tail
+                        &&& new_snap.head == old_snap.head
+                        &&& new_snap.epochs.positions() == old_snap.epochs.positions().insert(
+                            renewed.1@.load_timestamp + 1, head_read.1@.1 + window,
+                        )
+                        &&& (sees_latest(old_snap.epoch, old(view)@, old_snap.epochs.tip()) ==> {
+                            &&& renewed.1@.load_timestamp == old_snap.epochs.tip()
+                            &&& new_snap.epochs.tip() == renewed.1@.load_timestamp + 1
+                            &&& new_snap.epoch.hist().is_max_timestamp(new_snap.epochs.tip())
+                            &&& sees_latest(new_snap.epoch, final(view)@, new_snap.epochs.tip())
+                        })
+                    }
                 },
                 Err(_) => {
                     &&& *final(witness) == *old(witness)
+                    &&& old(witness).is_some() ==> exists |other: i64| other != current &&
+                        #[trigger] update_fail(
+                            old(witness).unwrap()@.epoch, final(witness).unwrap()@.epoch,
+                            old(view)@, final(view)@, other, Ordering::Relaxed, renewed.1@,
+                        )
                 },
             },
         opens_invariants [shared.namespace()]
@@ -186,11 +215,11 @@ impl QueueWord {
                         &state.head_reads, &state.head_reads_inst, head_read,
                         head_right.word(), head_right.positions(), before,
                     );
-                    renewal_distance(
+                    renewal_distance_live(
                         state.tails@, state.tail, state.epochs@, state.epoch, head_right, window as int,
                         current, epoch_stamp, head_read.1@.0, before,
                     );
-                    renewal_fits_from_head(
+                    renewal_fits_from_head_live(
                         state.tails@, state.tail, state.epochs@, state.epoch, head_right, window as int,
                         before, head_read.1@.0, current,
                     );
@@ -210,40 +239,63 @@ impl QueueWord {
                     if obs.anchor.is_some() {
                         ThreadView::contains_trans(view@, before, obs.anchor.unwrap().1@.0.observation().seen);
                     }
-                    if res.is_ok() {
-                        assert(prior_state.epoch.hist().get_value(up.load_timestamp) == Some(current));
-                        exact_observed_head_distance(current, head, sample.epoch.1@.1, head_read.1@.1);
-                        epochs.record_renewal(
-                            prior_state.epoch, state.epoch, before, sample.epoch.1@.0,
-                            next, up, head_read.1@.1 + window,
-                        );
-                        let ghost ev = TicketEvidence { observation: TicketObservation {
-                            word: self.loc(), ticket: next, stamp: up.load_timestamp + 1,
-                            message: up.store_message_view, seen: view@,
-                        } };
-                        assert(ev.observation() == ev.observation);
-                        commit_renew(
-                            key, prior_state, &mut state, epochs, head_read, witness,
-                            before, view@, current, next, up,
-                        );
-                        coherent_epoch_bounds(
-                            prior_state.tails@, prior_state.tail, prior_state.epochs@, prior_state.epoch,
-                            window as int, sample.epoch.1@.0.observation().stamp,
-                        );
-                        same_position_before_recurrence(current, sample.tail.1@.1, sample.epoch.1@.1);
-                        assert(sample.tail.1@.1 == sample.epoch.1@.1);
-                        assert(sample.tail.1@.1 < head_read.1@.1 + window);
-                        assert(next != current) by {
-                            if next == current {
-                                same_position_before_recurrence(current, sample.tail.1@.1, head_read.1@.1 + window);
+                    match res {
+                        Ok(_) => {
+                            assert(prior_state.epoch.hist().get_value(up.load_timestamp) == Some(current));
+                            exact_observed_head_distance(current, head, sample.epoch.1@.1, head_read.1@.1);
+                            epochs.record_renewal(
+                                prior_state.epoch, state.epoch, before, sample.epoch.1@.0,
+                                next, up, head_read.1@.1 + window,
+                            );
+                            if witness.is_some()
+                                && sees_latest(prior_state.epoch, before, prior_state.epochs@.tip())
+                            {
+                                assert(up.load_timestamp == prior_state.epochs@.tip());
+                                assert(epochs.tip() == up.load_timestamp + 1);
+                                assert(state.epoch.hist().is_max_timestamp(up.load_timestamp + 1));
+                                assert(sees_latest(state.epoch, view@, up.load_timestamp + 1));
                             }
-                        };
-                        assert(state.epoch.hist().get(up.load_timestamp + 1) == Some((next, up.store_message_view)));
-                        assert(ev.recorded(state.epoch, view@));
-                        let tracked er = register_epoch_read(key, &mut state, ev);
-                        epoch_receipt = Some(er);
-                    } else {
-                        epoch_receipt = None;
+                            let ghost ev = TicketEvidence { observation: TicketObservation {
+                                word: self.loc(), ticket: next, stamp: up.load_timestamp + 1,
+                                message: up.store_message_view, seen: view@,
+                            } };
+                            assert(ev.observation() == ev.observation);
+                            commit_renew(
+                                key, prior_state, &mut state, epochs, head_read, witness,
+                                before, view@, current, next, up,
+                            );
+                            if witness.is_some()
+                                && sees_latest(prior_state.epoch, before, prior_state.epochs@.tip())
+                            {
+                                assert(witness.unwrap()@.epochs.tip() == up.load_timestamp + 1);
+                                assert(witness.unwrap()@.epoch.hist().is_max_timestamp(up.load_timestamp + 1));
+                                assert(sees_latest(witness.unwrap()@.epoch, view@, up.load_timestamp + 1));
+                            }
+                            coherent_epoch_bounds(
+                                prior_state.tails@, prior_state.tail, prior_state.epochs@, prior_state.epoch,
+                                window as int, sample.epoch.1@.0.observation().stamp,
+                            );
+                            same_position_before_recurrence(current, sample.tail.1@.1, sample.epoch.1@.1);
+                            assert(sample.tail.1@.1 == sample.epoch.1@.1);
+                            assert(sample.tail.1@.1 < head_read.1@.1 + window);
+                            assert(next != current) by {
+                                if next == current {
+                                    same_position_before_recurrence(current, sample.tail.1@.1, head_read.1@.1 + window);
+                                }
+                            };
+                            assert(state.epoch.hist().get(up.load_timestamp + 1) == Some((next, up.store_message_view)));
+                            assert(ev.recorded(state.epoch, view@));
+                            let tracked er = register_epoch_read(key, &mut state, ev);
+                            epoch_receipt = Some(er);
+                        },
+                        Err(other) => {
+                            if witness.is_some() {
+                                assert(other != current && update_fail(
+                                    witness.unwrap()@.epoch, witness.unwrap()@.epoch, before, view@, other, Ordering::Relaxed, up,
+                                ));
+                            }
+                            epoch_receipt = None;
+                        },
                     }
                     parts = state.pack();
                 }
@@ -269,6 +321,7 @@ impl QueueWord {
             Tracked(sample): Tracked<LiveSample<T, S>>,
             Tracked(head_read): Tracked<HeadRead>,
             Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(call_start_view): Ghost<ThreadView>,
             Ghost(config): Ghost<Config>
             -> frozen: (Tracked<Option<FreezeCustody<T, S>>>, Ghost<UpdateData>)
         requires
@@ -277,6 +330,8 @@ impl QueueWord {
             config.valid_credit_window(), !config.bounded_mode(),
             config.credit_window() == shared.constant().words.window(),
             shared.constant().observer == witness_id(*old(witness)),
+            old(view)@.contains(call_start_view),
+            call_start_view.contains(shared.constant().base),
             shared.constant().observer_ready(*obs, old(view)@),
             shared.constant().sample_ready(sample, *obs, old(view)@),
             shared.constant().head_read_ok(head_read, *obs),
@@ -313,11 +368,15 @@ impl QueueWord {
                     &&& custody.phase@.freeze_ticket == Some(current)
                     &&& custody.phase@.freeze_view == Some(custody.claim.freeze().store_message_view)
                     &&& custody.phase@.freeze_epoch_stamp == Some(custody.claim.sample().epoch_stamp)
+                    &&& custody.phase@.freeze_link_point == Some(custody.exchange.constant().prior)
+                    &&& custody.phase@.freeze_successor_loc == Some(custody.claim.sample().successor_cell)
                     &&& custody.phase@.installed_epoch.is_none()
                     &&& custody.phase@.staged_gen.is_none()
                     &&& custody.phase@.staged_lease.is_none()
                     &&& custody.phase@.staged_view.is_none()
                     &&& custody.head_read == head_read
+                    &&& observations::start_bound_issued(custody.start_bound, shared.constant().start_bounds)
+                    &&& custody.start_bound.1@ == (call_start_view, custody.claim.freeze().load_timestamp, sample.tail.1@.1)
                     &&& meta.pointer == sample.chunk.1@.1
                     &&& meta.owner.0 == Some(meta.owner.1@)
                     &&& meta.owner.1@.binds(meta.pointer)
@@ -431,7 +490,7 @@ impl QueueWord {
                         let tracked claim = ResizeClaim::begin(key.words, rsample, up);
                         let tracked custody = commit_freeze(
                             key, prior_state, &mut state, progress, claim, budget,
-                            sample, head_read, obs, witness, *view, before, current, up,
+                            sample, head_read, obs, witness, *view, call_start_view, before, current, up,
                         );
                         out_custody = Some(custody);
                     } else {
@@ -575,6 +634,7 @@ impl QueueWord {
             Tracked(claim): Tracked<ResizeClaim>,
             Tracked(phase_tok): Tracked<ResizePhaseTok<T, S>>,
             Tracked(take): Tracked<SideRight>,
+            Tracked(link_word): Tracked<AtomicPointsTo<Marker<S>>>,
             Tracked(link_handoff): Tracked<ViewAt<FrozenLinkHandoff<T, S>>>,
             Tracked(life_new): Tracked<LiveSlots<T, S>>,
             Tracked(succ_new): Tracked<AtomicPointsTo<*mut Chunk<T, S>>>,
@@ -600,6 +660,7 @@ impl QueueWord {
             phase_tok@.freeze_stamp == Some(claim.freeze().load_timestamp + 1),
             phase_tok@.freeze_ticket == Some(claim.sample().ticket),
             phase_tok@.freeze_view == Some(claim.freeze().store_message_view),
+            phase_tok@.freeze_link_point.is_some(),
             phase_tok@.installed_epoch == Some((claim.installed().unwrap().0.timestamp, claim.installed().unwrap().1)),
             phase_tok@.staged_gen == Some(staged_gen),
             phase_tok@.staged_lease == Some(meta_new.owner.1@),
@@ -612,6 +673,8 @@ impl QueueWord {
             represents(claim.sample().ticket, claim.sample().logical_tail),
             ({
                 let slots = meta_new.owner.1@.chunk_value().slot_values();
+                let lh = link_handoff.value();
+                let prior_lp = phase_tok@.freeze_link_point.unwrap();
                 &&& meta_new.owner.0 == Some(meta_new.owner.1@)
                 &&& meta_new.owner.1@.binds(meta_new.pointer)
                 &&& slots.len() == shared.constant().slots
@@ -637,6 +700,33 @@ impl QueueWord {
                 &&& sees_latest(succ_new, old(view)@, succ_empty_new)
                 &&& old(view)@.contains(meta_new.owner.1@.initialized_at())
                 &&& old(view)@.contains(meta_new.key.initial)
+                &&& old(view)@.contains(consumer_start_new.thread_view())
+                &&& consumer_start_new.value().0.valid(meta_new.share_id, remaining(shared.constant().slots))
+                &&& consumer_start_new.value().0.resource() == meta_new.owner
+                &&& consumer_start_new.value().1.id() == meta_new.key.reader
+                &&& consumer_start_new.value().1@ == (Reader {
+                    consumed: meta_new.key.first, floor: meta_new.key.initial,
+                    hold: Hold::Free, taken: None, lent: None,
+                })
+                &&& old(view)@.contains(link_handoff.thread_view())
+                &&& lh.next_gen == staged_gen
+                &&& lh.freeze_stamp == claim.freeze().load_timestamp + 1
+                &&& lh.publication@.recorded_by(link_word)
+                &&& S::is_link(lh.publication@.marker())
+                &&& link_word.hist().is_max_timestamp(lh.publication@.receipt().timestamp)
+                &&& old(view)@.contains(lh.publication@.receipt().message_view)
+                &&& link_word.get_timestamp(old(view)@) matches Some(lf)
+                    && lh.publication@.receipt().timestamp <= lf
+                &&& euhedral_weak_memory::atomic_weak::store_insert_history(
+                    prior_lp, link_word, lh.publication@.marker(),
+                    lh.publication@.receipt().timestamp, lh.publication@.receipt().message_view,
+                )
+                &&& phase_tok@.freeze_successor_loc == Some(claim.sample().successor_cell)
+                &&& lh.successor.loc() == claim.sample().successor_cell
+                &&& lh.successor.hist().is_max_timestamp(lh.succ_stamp)
+                &&& lh.successor.hist().get_value(lh.succ_stamp) == Some(meta_new.pointer)
+                &&& lh.successor.get_timestamp(lh.succ_stored_at) matches Some(sf) && lh.succ_stamp <= sf
+                &&& old(view)@.contains(lh.succ_stored_at)
                 &&& take.id() == shared.constant().take_id.unwrap() && !take@.pending
                 &&& old(view)@.contains(take@.view)
             }),
@@ -716,9 +806,10 @@ impl QueueWord {
                     );
                     state.tail = tail;
                     event = up;
+                    ThreadView::contains_trans(before, claim.linked().unwrap().message_view, claim.installed().unwrap().1);
                     let tracked (b, er) = commit_finish(
                         key, prior_state, &mut state, phase_tok, progress, budget, claim, take,
-                        link_handoff, life_new, succ_new, succ_empty_new, consumer_start_new,
+                        link_word, link_handoff, life_new, succ_new, succ_empty_new, consumer_start_new,
                         meta_new, witness, *view, before, p, up,
                     );
                     batch = b;
@@ -731,7 +822,8 @@ impl QueueWord {
         prev
     }
 
-    /// Publishes the consumer head under `LiveShared<T, S>` once `covering_read` covers `pos`.
+    /// Publishes the consumer head under `LiveShared<T, S>` using the consumer's internal
+    /// covering tail stamp, returning an authenticated `HeadRead`.
     #[inline(always)]
     #[verus_verify(spinoff_prover)]
     #[allow(
@@ -742,21 +834,17 @@ impl QueueWord {
     #[verus_spec(
         with Tracked(shared): Tracked<&LiveShared<T, S>>,
             Tracked(consumer_tok): Tracked<&mut ConsumerHeadTok>,
-            Tracked(covering_read): Tracked<&TailRead>,
             Ghost(pos): Ghost<int>,
             Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> write: Ghost<StoreData>
+            -> out: (Tracked<HeadRead>, Ghost<StoreData>)
         requires
             self.loc() == shared.constant().words.head(),
             shared.constant().observer == witness_id(*old(witness)),
             old(consumer_tok).id() == shared.constant().consumer_id,
             old(consumer_tok)@.head_pos <= pos <= 2 * old(consumer_tok)@.gen_consumed,
             old(view)@.contains(old(consumer_tok)@.head_view),
-            observations::issued(*covering_read, shared.constant().tail_reads),
-            covering_read.1@.0.observation().ticket & RESIZING == 0,
-            pos <= covering_read.1@.1,
-            old(view)@.contains(covering_read.1@.0.observation().seen),
+            old(view)@.contains(old(consumer_tok)@.gen_cover_view),
             forall |i: usize| i < shared.constant().slots
                 && #[trigger] old(consumer_tok)@.gen_vacated.contains_key(i)
                 && 2 * old(consumer_tok)@.gen_vacated[i].ticket < pos
@@ -766,10 +854,27 @@ impl QueueWord {
             witness_id(*final(witness)) == witness_id(*old(witness)),
             final(consumer_tok).id() == shared.constant().consumer_id,
             final(consumer_tok)@ == (ConsumerHeadState {
-                head_tip: write@.timestamp, head_pos: pos, head_view: final(view)@, ..old(consumer_tok)@
+                head_tip: out.1@.timestamp, head_pos: pos, head_view: final(view)@, ..old(consumer_tok)@
             }),
+            observations::issued(out.0@, shared.constant().head_reads),
+            out.0@.1@.0.observation().word == self.loc(),
+            out.0@.1@.0.observation().ticket == value,
+            out.0@.1@.0.observation().stamp == out.1@.timestamp,
+            out.0@.1@.0.observation().message == out.1@.message_view,
+            out.0@.1@.0.observation().seen == final(view)@,
+            out.0@.1@.1 == pos,
             final(view)@.contains(old(view)@),
-            write@.order == Ordering::Release,
+            final(view)@.contains(out.1@.message_view),
+            out.1@.order == Ordering::Release,
+            old(witness).is_some() ==> {
+                &&& final(witness).unwrap()@.tails == old(witness).unwrap()@.tails
+                &&& final(witness).unwrap()@.tail == old(witness).unwrap()@.tail
+                &&& final(witness).unwrap()@.epochs == old(witness).unwrap()@.epochs
+                &&& final(witness).unwrap()@.epoch == old(witness).unwrap()@.epoch
+                &&& final(witness).unwrap()@.head.positions().contains_key(final(witness).unwrap()@.head.tip())
+                &&& final(witness).unwrap()@.head.positions()[final(witness).unwrap()@.head.tip()] == pos
+                &&& sees_latest(final(witness).unwrap()@.head.word(), final(view)@, final(witness).unwrap()@.head.tip())
+            },
         opens_invariants [shared.namespace()]
         no_unwind
     )]
@@ -778,7 +883,7 @@ impl QueueWord {
         reason = "called by checked multi-producer head-release proofs"
     )]
     pub(in crate::queues) fn mp_publish_head_shared<T, S: SlotStorage<T>>(&self, value: i64) {
-        proof_decl! { let ghost wrote; }
+        proof_decl! { let tracked head_read; let ghost wrote; }
         verus_exec_expr! {{
             open_atomic_invariant!(shared.inner() => parts => {
                 let ghost key = shared.constant();
@@ -800,15 +905,220 @@ impl QueueWord {
                     head_right.expose_word();
                     head_right.record_head_release(prior_head, value, pos, before, view@, w);
                     state.head = head_right.pack();
-                    commit_head_release(
-                        key, prior_state, &mut state, consumer_tok, covering_read,
+                    head_read = commit_head_release(
+                        key, prior_state, &mut state, consumer_tok,
                         value, pos, before, view@, w, witness,
                     );
                     parts = state.pack();
                 }
             });
         }};
-        proof_with! { |= Ghost(wrote) }
+        proof_with! { |= (Tracked(head_read), Ghost(wrote)) }
         ()
+    }
+
+    /// Reads the consumer's own published head ticket inside `LiveShared<T, S>`.
+    #[inline(always)]
+    #[verus_verify(spinoff_prover)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        reason = "the shared invariant tracks slot storage only in proof mode"
+    )]
+    #[verus_spec(ticket =>
+        with Tracked(shared): Tracked<&LiveShared<T, S>>,
+            Tracked(consumer_tok): Tracked<&ConsumerHeadTok>,
+            Tracked(view): Tracked<&mut ViewSeen>
+        requires
+            self.loc() == shared.constant().words.head(),
+            consumer_tok.id() == shared.constant().consumer_id,
+            old(view)@.contains(consumer_tok@.head_view),
+        ensures
+            final(view)@.contains(old(view)@),
+            represents(ticket, consumer_tok@.head_pos),
+            ticket & RESIZING == 0,
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn mp_read_own_head<T, S: SlotStorage<T>>(&self) -> i64 {
+        let ticket;
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.inner() => parts => {
+                let ghost key = shared.constant();
+                let ghost before = view@;
+                let tracked state = LiveState::unpack(parts);
+                proof {
+                    open_live_words(key, state);
+                    state.consumer_auth.agree(consumer_tok);
+                    HeadRight::original_word(state.head);
+                    let ghost head_right = HeadRight::from_parts(state.head);
+                    head_right.word().get_timestamp_monotonic(before, consumer_tok@.head_view);
+                }
+                let (val, Ghost(read)) = self.0.load(Ordering::Relaxed, Tracked(&mut *view), Tracked(&state.head.0));
+                ticket = val;
+                proof {
+                    let ghost head_right = HeadRight::from_parts(state.head);
+                    assert(read.timestamp == head_right.tip());
+                    assert(head_right.positions().contains_key(read.timestamp));
+                    assert(head_right.positions()[read.timestamp] == consumer_tok@.head_pos);
+                    assert(represents(ticket, consumer_tok@.head_pos));
+                    assert(consumer_tok@.head_pos % 2 == 0);
+                    assert(RESIZING == 1) by (compute);
+                    assert(ticket & 1i64 == 0) by {
+                        assert(crate::queues::verus::sp_credit::TICKET_PERIOD % 2 == 0) by (compute);
+                        assert((ticket as int - consumer_tok@.head_pos) % crate::queues::verus::sp_credit::TICKET_PERIOD == 0);
+                        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(
+                            ticket as int - consumer_tok@.head_pos,
+                            crate::queues::verus::sp_credit::TICKET_PERIOD,
+                        );
+                        assert(ticket % 2 == 0);
+                        assert(ticket & 1i64 == 0) by (bit_vector) requires ticket % 2 == 0;
+                    };
+                    parts = state.pack();
+                }
+            });
+        }};
+        ticket
+    }
+
+    /// Acquire-loads `tail` inside `LiveShared<T, S>` for the consumer at `pos_ticket`.
+    /// Returns `true` and an authenticated `TailRead` when `tail` is past `pos_ticket` and
+    /// `pos_ticket | RESIZING`.
+    #[inline(always)]
+    #[verus_verify(spinoff_prover)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        reason = "the shared invariant tracks slot storage only in proof mode"
+    )]
+    #[verus_spec(ready =>
+        with Tracked(shared): Tracked<&LiveShared<T, S>>,
+            Tracked(consumer_tok): Tracked<&ConsumerHeadTok>,
+            Tracked(pub_hint): Tracked<Option<(&PubReceipt<T>, &CycleObserver)>>,
+            Tracked(view): Tracked<&mut ViewSeen>
+            -> out: Tracked<Option<TailRead>>
+        requires
+            self.loc() == shared.constant().words.tail(),
+            consumer_tok.id() == shared.constant().consumer_id,
+            represents(pos_ticket, 2 * consumer_tok@.gen_consumed),
+            pos_ticket & RESIZING == 0,
+            old(view)@.contains(shared.constant().base),
+            old(view)@.contains(consumer_tok@.gen_cover_view),
+            pub_hint matches Some((pr, obs)) ==> {
+                &&& observations::pub_issued(*pr, shared.constant().pub_log)
+                &&& pr.1@.0 == consumer_tok@.gen_consumed
+                &&& old(view)@.contains(pr.1@.4)
+                &&& shared.constant().observer_ready(*obs, old(view)@)
+                &&& obs_floor(obs.token) <= 2 * consumer_tok@.gen_consumed
+            },
+        ensures
+            final(view)@.contains(old(view)@),
+            out@.is_some() == ready,
+            pub_hint.is_some() ==> ready,
+            out@ matches Some(tr) ==> {
+                let obs = tr.1@.0.observation();
+                &&& observations::issued(tr, shared.constant().tail_reads)
+                &&& obs.word == self.loc()
+                &&& obs.ticket != pos_ticket
+                &&& obs.ticket != (pos_ticket | RESIZING)
+                &&& obs.seen == final(view)@
+                &&& final(view)@.contains(obs.message)
+                &&& consumer_tok@.gen_cover_stamp <= obs.stamp
+            },
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn mp_read_tail_for_consume<T, S: SlotStorage<T>>(
+        &self,
+        pos_ticket: i64,
+    ) -> bool {
+        let ready;
+        proof_decl! { let tracked mut read_out: Option<TailRead> = None; }
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.inner() => parts => {
+                let ghost key = shared.constant();
+                let ghost before = view@;
+                let tracked mut state = LiveState::unpack(parts);
+                proof {
+                    open_live_words(key, state);
+                    state.consumer_auth.agree(consumer_tok);
+                    state.tail.get_timestamp_monotonic(before, consumer_tok@.gen_cover_view);
+                }
+                let (val, Ghost(load)) = self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&state.tail));
+                let resizing_ticket = pos_ticket | RESIZING;
+                ready = val != pos_ticket && val != resizing_ticket;
+                proof {
+                    if let Some((pr, obs)) = pub_hint {
+                        reveal(live_inv);
+                        reveal(pub_valid);
+                        reveal(gen_entry_valid_fields);
+                        let ghost consumed = consumer_tok@.gen_consumed;
+                        observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, pr, state.pub_table@);
+                        assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()));
+                        let ghost (gp, _, _, pv) = state.pub_table@[consumed];
+                        assert(state.generations.contains_key(gp));
+                        assert(gen_entry_valid(key, state, gp));
+                        let ghost eg = GenEntry::from_parts(state.generations[gp]);
+                        let ghost lx = crate::queues::verus::growing_physical::life::Life::from_parts(eg.life);
+                        assert(lx.marks.contains_key(consumed) && Some(consumed) != lx.frozen);
+                        let ghost granted = lx.marks[consumed]@.granted;
+                        let ghost t_cov = choose |t: nat| #[trigger] state.tails@.positions().contains_key(t)
+                            && 2 * (consumed + 1) <= state.tails@.positions()[t]
+                            && view_covers_tail(
+                                state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int,
+                                granted, t,
+                            );
+                        view_covers_tail_seen(
+                            state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int,
+                            granted, t_cov,
+                        );
+                        ThreadView::contains_trans(before, pv, granted);
+                        state.tail.get_timestamp_monotonic(before, granted);
+                        assert(t_cov <= load.timestamp);
+                        state.tails@.positions_cover(state.tail);
+                        if t_cov < load.timestamp {
+                            assert(state.tails@.positions()[t_cov] < state.tails@.positions()[load.timestamp]);
+                        }
+                        let ghost load_pos = state.tails@.positions()[load.timestamp];
+                        assert(2 * consumed + 2 <= load_pos);
+                        observer_period_bounds(key, &state, obs, load.timestamp);
+                        assert(load.timestamp <= state.tails@.tip());
+                        if load.timestamp < state.tails@.tip() {
+                            assert(load_pos < state.tails@.positions()[state.tails@.tip()]);
+                        }
+                        assert(load_pos - 2 * consumed < TICKET_PERIOD);
+                        assert(RESIZING == 1) by (compute);
+                        assert(pos_ticket <= i64::MAX - 1 && (pos_ticket | 1i64) == pos_ticket + 1) by (bit_vector)
+                            requires pos_ticket & 1i64 == 0;
+                        exact_wrapping_credit(pos_ticket, pos_ticket, 1i64, 2 * consumed, 2 * consumed);
+                        assert(represents(resizing_ticket, 2 * consumed + 1));
+                        assert(val != pos_ticket) by {
+                            if val == pos_ticket {
+                                same_position_before_recurrence(pos_ticket, 2 * consumed, load_pos);
+                            }
+                        };
+                        assert(val != resizing_ticket) by {
+                            if val == resizing_ticket {
+                                same_position_before_recurrence(resizing_ticket, 2 * consumed + 1, load_pos);
+                            }
+                        };
+                        assert(ready);
+                    }
+                    if ready {
+                        state.tails@.positions_cover(state.tail);
+                        let evidence = TicketEvidence { observation: TicketObservation {
+                            word: self.loc(),
+                            ticket: val,
+                            stamp: load.timestamp,
+                            message: load.message_view,
+                            seen: view@,
+                        } };
+                        let tracked tr = register_tail_read(key, &mut state, evidence);
+                        read_out = Some(tr);
+                    }
+                    parts = state.pack();
+                }
+            });
+        }};
+        proof_with! { |= Tracked(read_out) }
+        ready
     }
 }

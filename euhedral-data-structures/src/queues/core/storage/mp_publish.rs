@@ -9,7 +9,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::returned::{
-    Pending, Published, delivered, occurrence, publication, ready,
+    Pending, Published, authenticated, delivered, occurrence, publication, ready,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::INCREMENT;
@@ -108,7 +108,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(shared): Tracked<&LiveShared<T, S>>, Tracked(request): Tracked<Pending<S, Chunk<T, S>>>,
             Tracked(seen): Tracked<&mut ViewSeen> -> event: Tracked<Published<S, Chunk<T, S>>>
         requires self.publishing(shared, request, chunk, position, old(seen)@),
-        ensures delivered(event@, request, item, old(seen)@, final(seen)@), final(seen)@.contains(old(seen)@),
+        ensures
+            delivered(event@, request, item, old(seen)@, final(seen)@),
+            authenticated::<T, S, Chunk<T, S>>(
+                shared.constant(), event@, request.generation, request.grant.0.right().position,
+                request.grant.0.right().mark.id(), item, final(seen)@,
+            ),
+            final(seen)@.contains(old(seen)@),
     )]
     pub(in crate::queues) unsafe fn mp_publish(
         &self,
@@ -142,6 +148,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let p = batch.0.interval().2 / 2;
                 let grant = batch.4[p];
                 &&& occurrence(event@, batch.0, batch.1@, 0, p, grant.0.right().mark.id(), item)
+                &&& authenticated::<T, S, Chunk<T, S>>(
+                    shared.constant(), event@, batch.1@, p, grant.0.right().mark.id(), item, final(seen)@,
+                )
                 &&& delivered(event@, Pending {
                     instance: batch.3, key: batch.2@.key, id: batch.2@.share_id, generation: batch.1@,
                     winner: batch.0, grant: (grant.0, grant.1), receipt: grant.2, offset: 0,

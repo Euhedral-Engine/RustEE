@@ -77,9 +77,19 @@ pub(in crate::queues) type Published<S, C> = core::marker::PhantomData<fn(S, C)>
 #[cfg(verus_keep_ghost)]
 pub(super) mod live_window_types {
     pub(in crate::queues::chunk) use crate::queues::sp_access::verus::multi_producer::live::{
-        LiveGenReceipt as GenReceipt, LiveKey as WindowKey, LiveLease as Lease,
-        LiveMp as WindowPred, LiveRest as WindowRest, LiveStateParts as WindowState,
+        ConsumerCursor, LiveGenReceipt as GenReceipt, LiveKey as WindowKey, LiveLease as Lease,
+        LiveMp as WindowPred, LivePubAuth as PubAuth, LiveRest as WindowRest, LiveShared,
+        LiveStateParts as WindowState,
     };
+    pub(in crate::queues::chunk) use crate::queues::sp_access::verus::multi_producer::observations::{
+        PubReceipt, TailRead,
+    };
+    pub(in crate::queues::chunk) type ConsumerShare<T, S> =
+        vstd::resource::frac_opt::Frac<Lease<T, S>>;
+    pub(in crate::queues::chunk) type NextSucc<T, S> = (
+        euhedral_weak_memory::atomic_weak::AtomicPointsTo<*mut super::super::Chunk<T, S>>,
+        vstd::prelude::Ghost<vstd::prelude::nat>,
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -93,6 +103,13 @@ pub(super) mod live_window_types {
     pub type WindowRest<T, S> = PhantomData<fn(T, S)>;
     pub type GenReceipt<T, S> = PhantomData<fn(T, S)>;
     pub type Lease<T, S> = PhantomData<fn(T, S)>;
+    pub type PubAuth<T> = PhantomData<T>;
+    pub type LiveShared<T, S> = PhantomData<fn(T, S)>;
+    pub type ConsumerCursor<T, S> = PhantomData<fn(T, S)>;
+    pub type TailRead = PhantomData<fn()>;
+    pub type PubReceipt<T> = PhantomData<fn() -> T>;
+    pub type ConsumerShare<T, S> = PhantomData<fn(T, S)>;
+    pub type NextSucc<T, S> = PhantomData<fn(T, S)>;
 
     impl<T, S> InvariantPredicate<WindowKey<T, S>, WindowState<T, S>> for WindowPred {}
 }

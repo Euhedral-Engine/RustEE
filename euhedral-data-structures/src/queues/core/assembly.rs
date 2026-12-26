@@ -14,6 +14,7 @@ mod chunk_allocation;
 pub(in crate::queues) mod chunk_link;
 mod growing_handoff;
 pub(super) mod growth;
+pub(in crate::queues) mod mp_consume;
 pub(in crate::queues) mod mp_reserve;
 mod mp_resize;
 mod producer_credit;

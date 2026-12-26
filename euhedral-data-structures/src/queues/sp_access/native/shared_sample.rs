@@ -12,7 +12,11 @@ use super::super::verus::multi_producer::coherence::{
     coherent_epoch_bounds, coherent_tail_even, read_in_range,
 };
 #[cfg(verus_keep_ghost)]
-use super::super::verus::multi_producer::head_cover::head_covered_at;
+use super::super::verus::multi_producer::cycle_budget::obs_floor;
+#[cfg(verus_keep_ghost)]
+use super::super::verus::multi_producer::head_cover::{
+    head_covered_live_at, view_covers_tail, view_covers_tail_seen,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::live::{
     CycleObserver, EpochRead, HeadRead, LiveShared, LiveState, LiveWitness, authenticate_observer,
@@ -104,13 +108,13 @@ impl QueueWord {
                         );
                     }
                     let ts = choose |ts: nat| #[trigger] state.tails@.positions().contains_key(ts)
-                        && obs.token.element() <= state.tails@.positions()[ts]
+                        && obs_floor(obs.token) <= state.tails@.positions()[ts]
                         && (state.tail.get_timestamp(before) matches Some(f) && ts <= f);
                     assert(ts <= read.timestamp);
                     if ts < read.timestamp {
                         assert(state.tails@.positions()[ts] < state.tails@.positions()[read.timestamp]);
                     }
-                    assert(obs.token.element() <= state.tails@.positions()[read.timestamp]);
+                    assert(obs_floor(obs.token) <= state.tails@.positions()[read.timestamp]);
                     if after_tail.is_some() {
                         let tracked pr = after_tail.tracked_unwrap();
                         observations::authenticate_word(
@@ -211,7 +215,7 @@ impl QueueWord {
                         read.timestamp,
                     );
                     assert(tail_read.1@.1 <= state.epochs@.positions()[read.timestamp]);
-                    assert(obs.token.element() <= state.epochs@.positions()[read.timestamp]);
+                    assert(obs_floor(obs.token) <= state.epochs@.positions()[read.timestamp]);
                     assert(state.epochs@.positions()[read.timestamp] - tail_read.1@.1 < TICKET_PERIOD);
                     ThreadView::contains_trans(view@, before, key.base);
                     if obs.anchor.is_some() {
@@ -247,7 +251,7 @@ impl QueueWord {
             receipt@.1@.0.observation().seen == final(view)@,
             final(view)@.contains(old(view)@),
             shared.constant().observer_ready(*obs, final(view)@),
-            receipt@.1@.1 - obs.token.element() < TICKET_PERIOD - shared.constant().words.window(),
+            receipt@.1@.1 - obs_floor(obs.token) < TICKET_PERIOD - shared.constant().words.window(),
             witness.is_some() ==> {
                 let snap = witness.unwrap()@;
                 let observation = receipt@.1@.0.observation();
@@ -282,25 +286,34 @@ impl QueueWord {
                     assert(head_right.word().hist().contains_timestamp(read.timestamp));
                     assert(head_right.positions().contains_key(read.timestamp));
                     let hs = choose |hs: nat| #[trigger] head_right.positions().contains_key(hs)
-                        && obs.token.element() <= head_right.positions()[hs]
+                        && obs_floor(obs.token) <= head_right.positions()[hs]
                         && (head_right.word().get_timestamp(before) matches Some(f) && hs <= f);
                     assert(hs <= read.timestamp);
                     if hs < read.timestamp {
                         assert(head_right.positions()[hs] <= head_right.positions()[read.timestamp]);
                     }
-                    assert(obs.token.element() <= head_right.positions()[read.timestamp]);
-                    head_covered_at(state.tails@, state.tail, head_right, read.timestamp);
+                    assert(obs_floor(obs.token) <= head_right.positions()[read.timestamp]);
+                    head_covered_live_at(
+                        state.tails@, state.tail, state.epochs@, state.epoch,
+                        key.words.window() as int, head_right, read.timestamp,
+                    );
                     let covering = choose |t: nat| #![trigger state.tails@.positions()[t]]
-                        state.tails@.positions().contains_key(t) && state.tail.hist().value(t) & RESIZING == 0
-                        && head_right.positions()[read.timestamp] <= state.tails@.positions()[t]
-                        && head_right.word().hist().thread_view(read.timestamp).contains(state.tail.hist().thread_view(t));
+                        head_right.positions()[read.timestamp] <= state.tails@.positions()[t]
+                        && view_covers_tail(
+                            state.tails@, state.tail, state.epochs@, state.epoch,
+                            key.words.window() as int, head_right.word().hist().thread_view(read.timestamp), t,
+                        );
+                    view_covers_tail_seen(
+                        state.tails@, state.tail, state.epochs@, state.epoch,
+                        key.words.window() as int, head_right.word().hist().thread_view(read.timestamp), covering,
+                    );
                     state.tails@.positions_cover(state.tail);
                     assert(state.tail.hist().contains_timestamp(covering));
                     assert(covering <= state.tails@.tip());
                     if covering < state.tails@.tip() {
                         assert(state.tails@.positions()[covering] < state.tails@.positions()[state.tails@.tip()]);
                     }
-                    assert(head_right.positions()[read.timestamp] - obs.token.element()
+                    assert(head_right.positions()[read.timestamp] - obs_floor(obs.token)
                         < TICKET_PERIOD - key.words.window());
                     ThreadView::contains_trans(view@, before, key.base);
                     if obs.anchor.is_some() {

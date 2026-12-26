@@ -308,6 +308,28 @@ impl<T> TaggedSlot<T> {
 
     #[inline(always)]
     #[verus_spec(result =>
+        with Tracked(readable): Tracked<ReadableValue<T>>, Ghost(tag): Ghost<AtomicPointsTo<u8>>
+            -> cell: Tracked<PointsTo<T>>
+        requires readable.matches(self, tag),
+        ensures
+            result == readable.item(),
+            cell@.id() == self.value.id(),
+            cell@.is_uninit(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn take_readable(&self) -> T {
+        proof_decl! { let tracked mut permission = readable.value; }
+        let value = {
+            proof_with! { Tracked(&mut permission) }
+            self.value.take()
+        };
+        proof_with! { |= Tracked(permission) }
+        value
+    }
+
+    #[inline(always)]
+    #[verus_spec(result =>
         with Tracked(readable): Tracked<ReadableValue<T>>, Tracked(tag): Tracked<&mut AtomicPointsTo<u8>>,
             Tracked(view): Tracked<&mut ViewSeen>
             -> retired: (Tracked<ViewAt<PointsTo<T>>>, Ghost<StoreData>, Ghost<ThreadView>)
