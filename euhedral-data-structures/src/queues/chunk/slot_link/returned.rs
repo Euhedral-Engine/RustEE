@@ -210,6 +210,10 @@ impl<T> Payload<T> for TaggedSlot<T> {
 
     closed spec fn item(record: Self::Record) -> T { record.0.value().value() }
 }
+
+pub(in crate::queues::chunk) proof fn expose_tagged_item<T>(record: <TaggedSlot<T> as FrontWord>::Record)
+    ensures TaggedSlot::<T>::item(record) == record.0.value().value(),
+{}
 }
 
 #[verus_verify]
@@ -298,6 +302,10 @@ impl<T: CompactPointer> Payload<T> for PointerSlot<T> {
 
     closed spec fn item(record: Self::Record) -> T { packed_item(record) }
 }
+
+pub(in crate::queues::chunk) proof fn expose_compact_item<T: CompactPointer>(record: <PointerSlot<T> as FrontWord>::Record)
+    ensures PointerSlot::<T>::item(record) == packed_item(record),
+{}
 }
 
 #[verus_verify]

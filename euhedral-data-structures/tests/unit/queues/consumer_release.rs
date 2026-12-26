@@ -347,6 +347,7 @@ fn the_initial_compact_reader_keeps_its_receipt_through_adoption_and_reissue<T: 
         Tracked(reader): Tracked<&mut crate::queues::consumer_reader::PhysicalReader>,
         Tracked(view): Tracked<&mut ViewSeen>
     requires
+        shared.is_bounded(),
         shared.constant().window.matches_core(core),
         old(reader).id() == shared.constant().reader,
         !old(reader)@.parked, !old(reader)@.claimed(),

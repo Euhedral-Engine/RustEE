@@ -258,7 +258,7 @@ pub(in crate::queues) proof fn prepare_physical<T: CompactPointer, R: Objective>
         out.0.key().reader == out.1.id(), out.0.key().initial == out.2@,
         out.0.key().writer == out.3.id(),
         out.0.key().registry == Some(out.4.id()),
-        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None }),
+        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
         out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
         out.2@.contains(init.1@),
         out.2@.contains(producer_seen@), out.2@.contains(allocation_seen@),
@@ -279,6 +279,67 @@ pub(in crate::queues) proof fn prepare_physical<T: CompactPointer, R: Objective>
     let tracked (prepared, reader, writer, registry) =
         prepare(key, ptr::null_mut::<u8>(), compact_payload_word(), |point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point)), initialized@, records, |_, _, _| true, vacancies, window, cells, floor, producer_seen@);
     (prepared, reader, initialized, writer, registry)
+}
+
+/// Packages compact slot histories for a growing chunk life.
+pub(in crate::queues::chunk) proof fn compact_vacant_to_life_parts<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, tracked vacancy: CompactInitialization, tracked seen: ViewSeen,
+) -> (tracked out: (Map<usize, ()>, Map<usize, AtomicPointsTo<*mut u8>>, Ghost<Map<usize, nat>>, ViewSeen))
+    requires vacant_compact(slots, vacancy), slots.len() <= usize::MAX,
+    ensures
+        out.3@.contains(vacancy.1@),
+        out.3@.contains(seen@),
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.1.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| i < slots.len() ==> {
+            &&& (#[trigger] out.1[i]).loc() == slots[i as int].ptr.loc()
+            &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], ptr::null_mut::<u8>(), None)
+            &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+        },
+{
+    let tracked (cells, slot_seen) = vacancy;
+    let tracked ready = slot_seen.join(seen);
+    let ghost orig = cells;
+    let tracked vacancies = compact_vacancies(slots.len() as usize);
+    let tracked (points, Ghost(empties)) = split_compact_points(cells, slots.len() as usize);
+    assert forall |i: usize| i < slots.len() implies {
+        &&& (#[trigger] points[i]).loc() == slots[i as int].ptr.loc()
+        &&& crate::queues::verus::front_history::front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
+        &&& crate::queues::verus::growing_physical::life::seen_at(points[i], ready@, empties[i])
+    } by {
+        assert(orig.contains_key(i));
+        assert(points[i] == orig[i].0);
+        assert(empties[i] == orig[i].1@.0);
+        ThreadView::contains_trans(ready@, slot_seen@, orig[i].1@.1);
+        points[i].get_timestamp_monotonic(ready@, orig[i].1@.1);
+    };
+    (vacancies, points, Ghost(empties), ready)
+}
+
+proof fn split_compact_points(
+    tracked cells: Map<usize, (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>)>, len: usize,
+) -> (tracked out: (Map<usize, AtomicPointsTo<*mut u8>>, Ghost<Map<usize, nat>>))
+    requires forall |i: usize| #[trigger] cells.contains_key(i) <==> i < len,
+    ensures
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < len,
+        forall |i: usize| #[trigger] out.1@.contains_key(i) <==> i < len,
+        forall |i: usize| i < len ==> #[trigger] out.0[i] == cells[i].0 && out.1@[i] == cells[i].1@.0,
+    decreases len,
+{
+    if len == 0 {
+        (Map::tracked_empty(), Ghost(Map::empty()))
+    } else {
+        let last = (len - 1) as usize;
+        let tracked mut rest = cells;
+        let tracked (pt, stamp) = rest.tracked_remove(last);
+        assert forall |i: usize| #[trigger] rest.contains_key(i) <==> i < last by {
+            assert(cells.contains_key(i) <==> i < len);
+        };
+        let tracked (mut pts, Ghost(emps)) = split_compact_points(rest, last);
+        pts.tracked_insert(last, pt);
+        (pts, Ghost(emps.insert(last, stamp@.0)))
+    }
 }
 
 } // verus!

@@ -13,13 +13,18 @@ mod bounded_retirement;
 mod chunk_allocation;
 pub(in crate::queues) mod chunk_link;
 mod growing_handoff;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod growing_protocol;
 pub(super) mod growth;
 mod mp_resize;
 mod producer_credit;
 mod producer_slot;
 #[cfg(verus_keep_ghost)]
 mod recycler;
+pub(in crate::queues) mod single_producer;
 mod slot_selection;
+#[cfg(verus_keep_ghost)]
+use super::initial_chunk::CoreIdentity;
 use super::initial_chunk::InitialChunk;
 use super::{
     CachePadded, Chunk, ChunkPool, Config, ConsumerState, ProducerState, QueueClaim, QueueWord,
@@ -29,21 +34,31 @@ use super::{
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::DetachedChunk;
 use crate::queues::chunk::sealed::Sealed;
+use crate::queues::chunk::spsc_ops_types::{BoundedSpscMeta, GrowingSpscProtocol};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::vacancy::{live_accepts, live_required_view};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::Checkout;
 use crate::queues::consumer_reader::ReaderEnrollment;
 #[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::ReaderLease;
+#[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_slots;
 use crate::queues::queue_utils::{MAX_SIZE, RingLayout};
 #[cfg(verus_keep_ghost)]
-use activation::{BoundedStart, InitialQueueWords, initial_entry_matches};
+use crate::queues::verus::producer_writer::{WriterLease, WriterState};
+#[cfg(verus_keep_ghost)]
+use activation::{
+    BoundedStart, BuildOut, GrowingBuildOut, GrowingDetached, GrowingStart, InitialQueueWords,
+    RawBuildDetached, initial_entry_matches,
+};
 use arc_adoption::ArcAdoption;
 #[cfg(verus_keep_ghost)]
 use arc_adoption::Unpublished;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+#[cfg(verus_keep_ghost)]
+use growing_protocol::prepare_growing_protocol;
 #[cfg(verus_keep_ghost)]
 use recycler::RecyclerStart;
 #[cfg(verus_keep_ghost)]
@@ -72,7 +87,6 @@ use crate::queues::verus::chunk_reuse::{capacity_fits, capacity_limit};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::CellId;
-#[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
 
 /// Written only occasionally: the pool at chunk boundaries, the role flags when a handle is made, and
@@ -83,6 +97,8 @@ pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) chunks_allocated: AtomicUsize,
     pub(in crate::queues) roles: RoleFlags,
 }
+
+verus! {
 
 /// The first three adjacent 128-byte groups hold the tail, the consumer's head and head chunk,
 /// and the producer's epoch and tail chunk, in that order.
@@ -95,7 +111,8 @@ pub(crate) struct Shared<T, S: SlotStorage<T> = TaggedSlot<T>> {
 /// Placing the head between the frequently sampled tail and epoch is intended to help hardware
 /// prefetch it before a renewal needs it. Correctness is independent of cache residency.
 #[repr(C)]
-#[verus_verify]
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
 pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) tail: CachePadded<QueueWord>,
     pub(super) consumer: CachePadded<ConsumerState<Chunk<T, S>>>,
@@ -110,6 +127,10 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     adoption: Tracked<Option<ArcAdoption>>,
     #[allow(dead_code, reason = "the active bounded protocol is erased")]
     bounded_protocol: Tracked<Option<S::BoundedProtocol>>,
+    #[allow(dead_code, reason = "the bounded SPSC metadata is erased")]
+    bounded_meta: Ghost<Option<BoundedSpscMeta<T, S>>>,
+    #[allow(dead_code, reason = "the active growing SPSC protocol is erased")]
+    growing_protocol: Tracked<Option<GrowingSpscProtocol<T, S>>>,
     #[allow(
         dead_code,
         reason = "consumer enrollment is held by the adopted Core only in proofs"
@@ -117,9 +138,9 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     bounded_reader_enrollment: Tracked<Option<ReaderEnrollment>>,
     #[allow(dead_code, reason = "the bounded writer's enrollment is erased")]
     bounded_writer_enrollment: Tracked<Option<ReaderEnrollment>>,
+    #[allow(dead_code, reason = "the per-core identity is erased")]
+    identity: Ghost<Loc>,
 }
-
-verus! {
 
 /// The binding is created from the raw box lease and the Core's actual head cell.
 #[allow(dead_code, reason = "the first chunk binding exists only in proofs")]
@@ -148,6 +169,47 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& !padded_inner(self.mc_lock).reader_role() && !padded_inner(self.mc_lock).writer_role()
         &&& padded_inner(self.mc_lock).namespace() == claim_namespace()
         &&& padded_inner(self.mc_lock).ready() && padded_inner(self.mc_lock).initial_reader_view().is_none()
+    }
+
+    /// The unique ghost identity of this Core allocation.
+    pub(in crate::queues) closed spec fn identity(&self) -> Loc {
+        self.identity@
+    }
+
+    pub(in crate::queues) closed spec fn growing_protocol_opt(&self) -> Option<GrowingSpscProtocol<T, S>> {
+        self.growing_protocol@
+    }
+
+    pub(in crate::queues) closed spec fn bounded_meta_opt(&self) -> Option<BoundedSpscMeta<T, S>> {
+        self.bounded_meta@
+    }
+
+    proof fn expose_bounded_meta(&self)
+        ensures self.bounded_meta_opt() == self.bounded_meta@,
+    {}
+
+    proof fn expose_growing_protocol(&self)
+        ensures self.growing_protocol_opt() == self.growing_protocol@,
+    {}
+
+    proof fn borrow_bounded_tail_loan<'a>(
+        tracked &'a self,
+        pointer: *mut Chunk<T, S>,
+        slots: Seq<S>,
+    ) -> (tracked out: (&'a ChunkLease<T, S>, &'a AtomicPointsTo<*mut Chunk<T, S>>, Ghost<nat>))
+        requires self.retains_first_chunk(pointer, slots),
+        ensures
+            out.0.binds(pointer),
+            out.0.chunk_value().slot_values() == slots,
+            self.initial_allocation_view() matches Some(seen) && seen.contains(out.0.initialized_at()),
+            out.1.loc() == self.tail_chunk_loc(),
+            out.1.hist().contains_timestamp(out.2@),
+            out.1.hist().value(out.2@) == pointer,
+            forall |stamp: nat| #[trigger] out.1.hist().contains_timestamp(stamp) ==> stamp == out.2@,
+    {
+        self.bounded_chunk.borrow().tracked_borrow().tail_loan(
+            self.head_chunk_id(), self.tail_chunk_loc(), pointer, slots,
+        )
     }
 
     /// The identity of the multi-consumer claim flag.
@@ -387,7 +449,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Core<T, S> {
-    /// An unbounded queue with the configured chunk and recycler sizes.
+    /// An unbounded queue with the configured chunk and recycler sizes (unattached low-level Core).
     #[verus_spec(core =>
         with Ghost(mp): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<Unpublished>, Tracked<InitialQueueWords>, Tracked<InitialChunk<T, S>>, Tracked<(EntryRight, PointsTo<bool>)>, Tracked<RecyclerStart<T, S>>, Tracked<Checkout>)
         requires capacity_fits(max_pooled_chunks),
@@ -413,6 +475,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.starts_recycler(mp, max_pooled_chunks, roles.9@),
             core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
     )]
+    #[allow(dead_code, reason = "used by Verus unit proof clients")]
     pub(in crate::queues) fn new(
         chunk_size: usize,
         max_pooled_chunks: usize,
@@ -424,25 +487,129 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked producer_seen;
             let tracked consumer;
             let tracked consumer_seen;
-            let tracked first_slots;
+            let tracked _reader_lease;
+            let tracked _writer_lease;
+            let tracked detached;
+            let tracked _allocation_seen;
             let tracked pending;
             let tracked access;
-            let tracked words;
-            let tracked _allocation_seen;
-            let tracked owner;
-            let tracked initial_entry;
-            let tracked recycler;
+            let tracked _identity;
         }
         let config = Config::new(chunk_size);
         let core = {
-            proof_with! { Ghost(false), Ghost(false), Ghost(mp) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(words), Tracked(_allocation_seen), Tracked(pending), Tracked(owner), Tracked(initial_entry), Tracked(recycler), Tracked(access)) }
+            proof_with! { Ghost(false), Ghost(false), Ghost(mp), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_reader_lease), Tracked(_writer_lease), Tracked(detached), Tracked(_allocation_seen), Tracked(pending), Tracked(access), Tracked(_identity)) }
             Self::build(config, max_pooled_chunks, (producer_held, consumer_held))
         };
         proof_decl! {
+            let tracked (first_slots, words, owner, initial_entry, recycler) = detached.tracked_unwrap();
             core.bind_growing_start_words(words);
             let tracked first_chunk = owner.tracked_unwrap();
         }
         proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(pending), Tracked(words), Tracked(first_chunk), Tracked(initial_entry), Tracked(recycler), Tracked(access)) }
+        core
+    }
+
+    /// An unbounded queue core for `Queue` constructors, attaching the SPSC growing protocol when `!mp && attach`.
+    #[inline(always)]
+    #[verus_spec(core =>
+        with Ghost(mp): Ghost<bool>, Ghost(attach): Ghost<bool> -> roles: GrowingBuildOut<T, S>
+        requires
+            capacity_fits(max_pooled_chunks),
+            attach ==> !mp && producer_held == consumer_held,
+        ensures
+            core.bounded_capacity().is_none(),
+            !core.configuration().bounded_mode(), core.configuration().valid_credit_window(),
+            core.ring_layout().slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
+            core.configuration().credit_window() == 2 * (core.ring_layout().slots() as int - 1),
+            core.growing_recycler().max_spec() == max_pooled_chunks,
+            core.role_fields().consumer_flag().ready(),
+            core.role_fields().consumer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().ready(),
+            core.role_fields().producer_flag().initial_reader_view().is_none(),
+            producer_held == roles.0@.is_some(),
+            producer_held ==> {
+                let right = roles.0@.unwrap();
+                &&& right.matches(&core.role_fields().producer_flag())
+                &&& roles.1@@.contains(right.required_view())
+                &&& right.writer_id() == WriterLease::writer_id(roles.5@)
+            },
+            consumer_held == roles.2@.is_some(),
+            consumer_held ==> {
+                let right = roles.2@.unwrap();
+                &&& right.matches(&core.role_fields().consumer_flag())
+                &&& roles.3@@.contains(right.required_view())
+                &&& right.reader_id() == ReaderLease::reader_id(roles.4@)
+            },
+            roles.4@.is_some() == (attach && consumer_held),
+            roles.5@.is_some() == (attach && producer_held),
+            attach && consumer_held ==> {
+                let right = roles.2@.unwrap();
+                let lease = roles.4@.unwrap();
+                &&& lease.matches(core.role_fields().consumer_flag().id(), right.stamp())
+                &&& lease.head() == core.head_counter().loc()
+                &&& lease.at_published_head() && lease.ready_to_return()
+                &&& lease.parking_id() == right.parking_id() && lease.parking_id().is_none()
+                &&& roles.3@@.contains(lease.required_view())
+                &&& core.reader_enrolled(lease.physical().id())
+            },
+            attach && producer_held ==> {
+                let right = roles.0@.unwrap();
+                let lease = roles.5@.unwrap();
+                &&& lease.matches(core.role_fields().producer_flag().id(), right.stamp())
+                &&& core.role_fields().producer_flag().writer_head() == Some(lease.progress().head())
+                &&& roles.1@@.contains(lease.progress().required_view())
+                &&& core.writer_enrolled(lease.progress().writer().id())
+                &&& lease.progress().writer().id() == core.spsc_writer_id()
+                &&& lease.progress().writer()@.end == 0
+            },
+            core.accepts_adoption(roles.7@), core.has_adoption_phase(),
+            roles.8@.id() == core.role_fields().consumer_flag().checkout_id(), roles.8@@.is_none(),
+            core.starts_growing(mp, max_pooled_chunks, roles.6@),
+            roles.6@.detached.is_none() == attach,
+            attach ==> core.growing_spsc_ready(max_pooled_chunks) && core.spsc_attached(),
+    )]
+    pub(in crate::queues) fn new_growing(
+        chunk_size: usize,
+        max_pooled_chunks: usize,
+        producer_held: bool,
+        consumer_held: bool,
+    ) -> Self {
+        proof_decl! {
+            let ghost defer_free = attach && !consumer_held;
+            let tracked producer;
+            let tracked producer_seen;
+            let tracked consumer;
+            let tracked consumer_seen;
+            let tracked reader_lease;
+            let tracked writer_lease;
+            let tracked detached;
+            let tracked _allocation_seen;
+            let tracked pending;
+            let tracked access;
+            let tracked identity;
+        }
+        let config = Config::new(chunk_size);
+        let core = {
+            proof_with! { Ghost(defer_free), Ghost(attach), Ghost(mp), Ghost(attach) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(writer_lease), Tracked(detached), Tracked(_allocation_seen), Tracked(pending), Tracked(access), Tracked(identity)) }
+            Self::build(config, max_pooled_chunks, (producer_held, consumer_held))
+        };
+        proof_decl! {
+            let tracked start = if attach {
+                GrowingStart { detached: None, identity }
+            } else {
+                let tracked (first_slots, words, owner, initial_entry, recycler) = detached.tracked_unwrap();
+                core.bind_growing_start_words(words);
+                let tracked first_chunk = owner.tracked_unwrap();
+                core.first_owner_head(first_slots.0@, first_chunk);
+                GrowingStart {
+                    detached: Some(GrowingDetached {
+                        slots: first_slots, owner: first_chunk, words, entry: initial_entry, recycler,
+                    }),
+                    identity,
+                }
+            };
+        }
+        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(writer_lease), Tracked(start), Tracked(pending), Tracked(access)) }
         core
     }
 
@@ -504,6 +671,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             core.role_fields().producer_flag().needs_initial_writer() == (defer_free && writer_role),
             core.role_fields().producer_flag().writer_head() == if writer_role { Some(core.head_counter().loc()) } else { None },
             core.role_fields().producer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().initial_writer_start().is_none(),
             core.bounded_capacity() == Some(capacity as u64),
             core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             core.ring_layout().slots() > capacity,
@@ -529,20 +697,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked producer_seen;
             let tracked consumer;
             let tracked consumer_seen;
-            let tracked first_slots;
+            let tracked _reader_lease;
+            let tracked _writer_lease;
+            let tracked detached;
+            let tracked allocation_seen;
             let tracked pending;
             let tracked access;
-            let tracked words;
-            let tracked allocation_seen;
-            let tracked _growing_owner;
-            let tracked _initial_entry;
+            let tracked _identity;
         }
         let config = Config::bounded(capacity);
         let core = {
-            proof_with! { Ghost(defer_free), Ghost(writer_role), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(words), Tracked(allocation_seen), Tracked(pending), Tracked(_growing_owner), Tracked(_initial_entry), _, Tracked(access)) }
+            proof_with! { Ghost(defer_free), Ghost(writer_role), Ghost(false), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_reader_lease), Tracked(_writer_lease), Tracked(detached), Tracked(allocation_seen), Tracked(pending), Tracked(access), Tracked(_identity)) }
             Self::build(config, 0, (producer_held, consumer_held))
         };
         proof_decl! {
+            let tracked (first_slots, words, _growing_owner, _initial_entry, _recycler) = detached.tracked_unwrap();
             let tracked start = BoundedStart { slots: first_slots, words, allocation_seen };
         }
         proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
@@ -550,36 +719,82 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 
     #[verus_spec(core =>
-        with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool>, Ghost(mp): Ghost<bool> -> initial: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<FirstChunkSlots<T, S>>, Tracked<InitialQueueWords>, Tracked<ViewSeen>, Tracked<Unpublished>, Tracked<Option<InitialChunk<T, S>>>, Tracked<(EntryRight, PointsTo<bool>)>, Tracked<RecyclerStart<T, S>>, Tracked<Checkout>)
-        requires config.valid_credit_window(), capacity_fits(max_pooled_chunks), defer_free ==> !held.1 && (writer_role ==> !held.0),
+        with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool>, Ghost(mp): Ghost<bool>, Ghost(attach_growing): Ghost<bool> -> initial: BuildOut<T, S>
+        requires
+            config.valid_credit_window(), capacity_fits(max_pooled_chunks),
+            defer_free ==> !held.1 && (writer_role ==> !held.0),
+            attach_growing ==> !config.bounded_mode() && !mp && writer_role && defer_free == !held.1 && held.0 == held.1
+                && config.credit_window() == 2 * (config.ring_layout().slots() as int - 1),
         ensures
-            initialized_for(&core.role_fields().producer_flag(), (initial.0, initial.1), held.0),
-            initialized_for(&core.role_fields().consumer_flag(), (initial.2, initial.3), held.1),
-            core.role_fields().consumer_flag().ready() == !defer_free,
-            core.role_fields().consumer_flag().needs_initial_reader() == defer_free,
-            core.role_fields().consumer_flag().initial_reader_view().is_none(),
-            core.role_fields().producer_flag().ready() == !(defer_free && writer_role),
-            core.role_fields().producer_flag().needs_initial_writer() == (defer_free && writer_role),
-            core.role_fields().producer_flag().writer_head() == if writer_role { Some(core.head_counter().loc()) } else { None },
-            core.role_fields().producer_flag().initial_reader_view().is_none(),
-            core.owns_first_chunk_slots(initial.4@),
             core.configuration() == config,
             core.ring_layout() == config.ring_layout(),
             core.bounded_capacity() == if config.bounded_mode() { Some(config.configured_capacity()) } else { None },
-            initial.5@.matches(config, core.tail_counter(), core.head_counter(), core.epoch_counter()),
-            core.accepts_adoption(initial.7@),
-            initial.11@.id() == core.role_fields().consumer_flag().checkout_id(), initial.11@@.is_none(),
-            core.has_adoption_phase(),
-            initial.8@.is_some() == !config.bounded_mode(),
-            initial.8@ matches Some(owner) ==> {
-                &&& core.growing_first_chunk_matches(initial.4@.0@, owner)
-                &&& owner.entry_location() == initial.9@.0.word().loc()
+            core.growing_recycler().max_spec() == max_pooled_chunks,
+            core.accepts_adoption(initial.8@), core.has_adoption_phase(),
+            initial.9@.id() == core.role_fields().consumer_flag().checkout_id(), initial.9@@.is_none(),
+            initial.10@.valid(), initial.10@.id() == core.identity(),
+            core.role_fields().consumer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().initial_reader_view().is_none(),
+            core.role_fields().producer_flag().writer_head() == if writer_role { Some(core.head_counter().loc()) } else { None },
+            initial.6@.is_some() == !attach_growing,
+            initial.4@.is_some() == (attach_growing && held.1),
+            initial.5@.is_some() == (attach_growing && held.0),
+            if attach_growing {
+                &&& core.growing_spsc_ready(max_pooled_chunks)
+                &&& core.spsc_attached()
+                &&& core.without_bounded_protocol()
+                &&& core.role_fields().consumer_flag().ready()
+                &&& core.role_fields().producer_flag().ready()
+                &&& held.0 == initial.0@.is_some()
+                &&& held.0 ==> {
+                    let right = initial.0@.unwrap();
+                    let lease = initial.5@.unwrap();
+                    &&& right.matches(&core.role_fields().producer_flag())
+                    &&& initial.1@@.contains(right.required_view())
+                    &&& right.writer_id() == WriterLease::writer_id(initial.5@)
+                    &&& lease.matches(core.role_fields().producer_flag().id(), right.stamp())
+                    &&& core.role_fields().producer_flag().writer_head() == Some(lease.progress().head())
+                    &&& initial.1@@.contains(lease.progress().required_view())
+                    &&& core.writer_enrolled(lease.progress().writer().id())
+                    &&& lease.progress().writer().id() == core.spsc_writer_id()
+                    &&& lease.progress().writer()@.end == 0
+                }
+                &&& held.1 == initial.2@.is_some()
+                &&& held.1 ==> {
+                    let right = initial.2@.unwrap();
+                    let lease = initial.4@.unwrap();
+                    &&& right.matches(&core.role_fields().consumer_flag())
+                    &&& initial.3@@.contains(right.required_view())
+                    &&& right.reader_id() == ReaderLease::reader_id(initial.4@)
+                    &&& lease.matches(core.role_fields().consumer_flag().id(), right.stamp())
+                    &&& lease.head() == core.head_counter().loc()
+                    &&& lease.at_published_head() && lease.ready_to_return()
+                    &&& lease.parking_id() == right.parking_id() && lease.parking_id().is_none()
+                    &&& initial.3@@.contains(lease.required_view())
+                    &&& core.reader_enrolled(lease.physical().id())
+                }
+            } else {
+                let d = initial.6@.unwrap();
+                &&& initialized_for(&core.role_fields().producer_flag(), (initial.0, initial.1), held.0)
+                &&& initialized_for(&core.role_fields().consumer_flag(), (initial.2, initial.3), held.1)
+                &&& core.role_fields().consumer_flag().ready() == !defer_free
+                &&& core.role_fields().consumer_flag().needs_initial_reader() == defer_free
+                &&& core.role_fields().producer_flag().ready() == !(defer_free && writer_role)
+                &&& core.role_fields().producer_flag().needs_initial_writer() == (defer_free && writer_role)
+                &&& core.role_fields().producer_flag().initial_writer_start().is_none()
+                &&& core.owns_first_chunk_slots(d.0)
+                &&& d.1.matches(config, core.tail_counter(), core.head_counter(), core.epoch_counter())
+                &&& d.2.is_some() == !config.bounded_mode()
+                &&& d.2 matches Some(owner) ==> {
+                    &&& core.growing_first_chunk_matches(d.0.0@, owner)
+                    &&& owner.entry_location() == d.3.0.word().loc()
+                }
+                &&& initial_entry_matches(core, d.1, d.3)
+                &&& core.starts_recycler(mp, max_pooled_chunks, d.4)
+                &&& core.without_bounded_protocol() && core.without_reader_enrollment() && core.without_writer_enrollment()
+                &&& (config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == initial.7@@)
+                &&& (config.bounded_mode() ==> core.retains_first_chunk(d.0.0@.pointer(), d.0.0@.slot_values()))
             },
-            initial_entry_matches(core, initial.5@, initial.9@),
-            core.starts_recycler(mp, max_pooled_chunks, initial.10@),
-            core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
-            config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == initial.6@@,
-            config.bounded_mode() ==> core.retains_first_chunk(initial.4@.0@.pointer(), initial.4@.0@.slot_values()),
     )]
     fn build(config: Config, max_pooled_chunks: usize, held: (bool, bool)) -> Self {
         proof_decl! {
@@ -598,30 +813,25 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         proof_decl! {
             euhedral_weak_memory::thread_view::ThreadView::contains_refl(entry_seen@);
             let tracked credits;
-            let tracked head;
+            let tracked head_right;
             let tracked entry_cache;
             let tracked words_seen;
-            let tracked waiting;
-            let tracked first_slots;
-            let tracked pending;
             let tracked ready;
             let tracked lease;
-            let tracked growing_owner;
+            let tracked head_initial;
+            let tracked tail_initial;
+            let tracked tail_view;
+            let ghost tail_stamp;
+            let tracked waiting;
         }
-        let tickets = {
-            proof_with! { Tracked(&mut entry), Tracked(entry_seen) => (Tracked(credits), Tracked(head), Tracked(entry_cache), Tracked(words_seen)) }
+        let (tail, head, epoch) = {
+            proof_with! { Tracked(&mut entry), Tracked(entry_seen) => (Tracked(credits), Tracked(head_right), Tracked(entry_cache), Tracked(words_seen)) }
             QueueWord::new_tickets(&config)
         };
         // The recycler keys on the head counter, so it is built once the tickets exist.
         let pool = {
-            proof_with! { Ghost(live_accepts::<T, S>(mp, config.ring_layout().slots(), tickets.1.loc())), Ghost(live_required_view::<T, S>()), Ghost(1) => Tracked(recycler) }
+            proof_with! { Ghost(live_accepts::<T, S>(mp, config.ring_layout().slots(), head.loc())), Ghost(live_required_view::<T, S>()), Ghost(1) => Tracked(recycler) }
             ChunkPool::new(max_pooled_chunks)
-        };
-        // Bind the role flags to the head while the first chunk is still boxed.
-        proof_decl! { let ghost defer_writer = defer_free && writer_role; }
-        let (roles, (_producer, _consumer), _checkout) = verus_exec_expr! {
-            RoleFlags::with_role_start(held.0, held.1, Ghost(tickets.1.loc()), Ghost(writer_role),
-                Ghost(defer_free), Ghost(defer_writer))
         };
         let claim = QueueClaim::new();
         let allocated = AtomicUsize::new(0);
@@ -629,130 +839,153 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_with! { => Tracked(ready) }
             DetachedChunk::from_box(first)
         };
-        let first = {
+        let first_ptr = {
             proof_with! { => Tracked(lease) }
             owner.into_raw_parts()
         };
+        let consumer_state = {
+            proof_with! { => Tracked(head_initial) }
+            ConsumerState::new(head, first_ptr)
+        };
+        let producer_state = {
+            proof_with! { => (Tracked(tail_initial), Tracked(tail_view), Ghost(tail_stamp), Tracked(waiting)) }
+            ProducerState::new(epoch, first_ptr)
+        };
         proof_decl! {
             euhedral_weak_memory::thread_view::ThreadView::contains_refl(ready@);
-        }
-        let core = unsafe {
-            proof_with! { Tracked(lease), Tracked(ready), Tracked(slot_custody), Tracked(next), Tracked(next_ready), Ghost(next_stamp) => (Tracked(waiting), Tracked(first_slots), Tracked(pending), Tracked(growing_owner)) }
-            Self::assemble(config, pool, first, tickets, roles, (claim, allocated))
-        };
-        proof_decl! {
-            assert(head.word().hist().get(head.tip()) == Some((0, entry_cache.origin().seen)));
             euhedral_weak_memory::thread_view::ThreadView::contains_refl(entry_cache.origin().seen);
-            let tracked initial_words = InitialQueueWords { producer: credits, head, entry: entry_cache, seen: words_seen };
-            initial_words.expose_snapshot();
-            let tracked producer = _producer.0.get();
-            let tracked producer_seen = _producer.1.get();
-            let tracked consumer = _consumer.0.get();
-            let tracked consumer_seen = _consumer.1.get();
-        }
-        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(initial_words), Tracked(ready), Tracked(pending), Tracked(growing_owner), Tracked((entry, waiting)), Tracked(recycler), _checkout) }
-        core
-    }
-
-    /// # Safety
-    /// The caller transfers the live initialized allocation from the matching raw box conversion.
-    /// Initialization and all previous accesses must happen before this transfer, and the caller
-    /// must relinquish exclusive destruction rights to the Core. The allocation must contain the
-    /// full slot count from the queue configuration.
-    #[verus_spec(core =>
-        with Tracked(lease): Tracked<ChunkLease<T, S>>, Tracked(ready): Tracked<ViewSeen>,
-            Tracked(slot_custody): Tracked<S::Initialization>, Tracked(next): Tracked<AtomicPointsTo<*mut Chunk<T, S>>>,
-            Tracked(next_ready): Tracked<ViewSeen>, Ghost(next_stamp): Ghost<nat>
-            -> initial: (Tracked<PointsTo<bool>>, Tracked<FirstChunkSlots<T, S>>, Tracked<Unpublished>, Tracked<Option<InitialChunk<T, S>>>)
-        requires
-            claim_state.0.ready(), !claim_state.0.reader_role(), !claim_state.0.writer_role(),
-            claim_state.0.initial_reader_view().is_none(), claim_state.0.namespace() == claim_namespace(),
-            lease.binds(first),
-            roles.consumer_flag().reader_head() == Some(tickets.1.loc()),
-            first == lease.pointer(),
-            first.addr() != 0,
-            lease.chunk_value().slot_values().len() == config.ring_layout().slots(),
-            lease.chunk_value().terminal_empty(),
-            S::slots_initialized(lease.chunk_value().slot_values(), slot_custody),
-            ready@.contains(lease.initialized_at()),
-            next.loc() == lease.chunk_value().successor_location(),
-            next.hist().is_singleton(next_stamp, (ptr::null_mut::<Chunk<T, S>>(), next_ready@)),
-            next.get_timestamp(next_ready@) == Some(next_stamp),
-        ensures
-            core.role_fields() == roles,
-            core.growing_recycler() == pool,
-            core.configuration() == config,
-            core.ring_layout() == config.ring_layout(),
-            core.bounded_capacity() == if config.bounded_mode() { Some(config.configured_capacity()) } else { None },
-            core.tail_counter() == tickets.0,
-            core.head_counter() == tickets.1,
-            core.epoch_counter() == tickets.2,
-            initial.0@.id() == core.entry_cache_id(),
-            *initial.0@.value() == false,
-            core.owns_first_chunk_slots(initial.1@),
-            core.accepts_adoption(initial.2@),
-            core.has_adoption_phase(),
-            initial.3@.is_some() == !config.bounded_mode(),
-            initial.3@ matches Some(owner) ==> {
-                &&& core.growing_first_chunk_matches(initial.1@.0@, owner)
-                &&& owner.entry_location() == lease.chunk_value().entry_location()
-            },
-            core.without_bounded_protocol(), core.without_reader_enrollment(), core.without_writer_enrollment(),
-            initial.1@.0@.pointer() == first,
-            initial.1@.0@.slot_values() == lease.chunk_value().slot_values(),
-            initial.1@.1 == slot_custody,
-            config.bounded_mode() ==> core.bounded_chunk@.unwrap().seen() == ready@,
-            config.bounded_mode() ==> core.retains_first_chunk(first, initial.1@.0@.slot_values()),
-        opens_invariants none
-        no_unwind
-    )]
-    unsafe fn assemble(
-        config: Config,
-        pool: ChunkPool<T, S>,
-        first: *mut Chunk<T, S>,
-        tickets: (QueueWord, QueueWord, QueueWord),
-        roles: RoleFlags,
-        claim_state: (QueueClaim, AtomicUsize),
-    ) -> Self {
-        let (tail, head, epoch) = tickets;
-        let (claim, allocated) = claim_state;
-        proof_decl! {
-            let tracked head_initial;
-            let tracked tail_initial;
-            let tracked tail_view;
-            let ghost tail_stamp;
-            let tracked waiting;
-        }
-        let consumer = {
-            proof_with! { => Tracked(head_initial) }
-            ConsumerState::new(head, first)
-        };
-        let producer = {
-            proof_with! { => (Tracked(tail_initial), Tracked(tail_view), Ghost(tail_stamp), Tracked(waiting)) }
-            ProducerState::new(epoch, first)
-        };
-        proof_decl! {
-            let tracked (adoption, pending) = arc_adoption::new(head_initial.id());
-            let tracked first_slots = (
-                Ghost(FirstChunkBinding {
-                    head_cell: head_initial.id(),
-                    chunk: first,
-                    slots: lease.chunk_value().slot_values(),
-                }),
-                slot_custody,
-            );
-            let tracked initial = InitialChunk::new(lease, ready, next, next_stamp, next_ready,
+            let ghost head_loc = consumer_state.head_word().loc();
+            let ghost tail_loc = tail.loc();
+            let ghost epoch_loc = producer_state.epoch_word().loc();
+            let ghost head_chunk_id = consumer_state.head_chunk_id();
+            let ghost tail_chunk_loc = producer_state.tail_chunk_loc();
+            let ghost waiting_id = producer_state.waiting_id();
+            let ghost first_slots_seq = lease.chunk_value().slot_values();
+            let ghost defer_writer = defer_free && writer_role;
+            let tracked (adoption, pending) = arc_adoption::new(head_chunk_id);
+            let tracked identity = CoreIdentity::new();
+            let tracked initial_chunk = InitialChunk::new(lease, ready, next, next_stamp, next_ready,
                 head_initial, tail_initial, tail_stamp, tail_view);
-            let tracked (bounded_chunk, growing_owner) = if config.bounded_mode() {
-                (Some(initial), None)
+            let tracked (
+                growing_proto, init_reader, init_writer_state, init_parked_writer, cover_seen,
+                bounded_chunk, detached_out,
+            ) = if attach_growing {
+                let tracked (proto, reader, writer_opt, parked_opt, cover) = prepare_growing_protocol::<T, S>(
+                    head_loc, tail_loc, epoch_loc, head_chunk_id, tail_chunk_loc, waiting_id,
+                    config.ring_layout().slots(), max_pooled_chunks, first_ptr, first_slots_seq,
+                    slot_custody, initial_chunk, credits, head_right, entry_cache, words_seen,
+                    entry, waiting, recycler, defer_writer,
+                );
+                (Some(proto), Some(reader), writer_opt, parked_opt, cover, None, None)
             } else {
-                (None, Some(initial))
+                assert(head_right.word().hist().get(head_right.tip()) == Some((0, entry_cache.origin().seen)));
+                let tracked initial_words = InitialQueueWords {
+                    producer: credits, head: head_right, entry: entry_cache, seen: words_seen,
+                };
+                initial_words.expose_snapshot();
+                let tracked first_slots = (
+                    Ghost(FirstChunkBinding {
+                        head_cell: head_chunk_id,
+                        chunk: first_ptr,
+                        slots: first_slots_seq,
+                    }),
+                    slot_custody,
+                );
+                let tracked (bc, go) = if config.bounded_mode() {
+                    (Some(initial_chunk), None)
+                } else {
+                    (None, Some(initial_chunk))
+                };
+                (None, None, None, None, ViewSeen::new(), bc, Some((first_slots, initial_words, go, (entry, waiting), recycler)))
             };
+        }
+        let (mut roles, (_producer, _consumer), _checkout) = verus_exec_expr! {
+            RoleFlags::with_covered_role_start(held.0, held.1, Ghost(head_loc), Ghost(writer_role),
+                Ghost(defer_free), Ghost(defer_writer), Tracked(cover_seen))
+        };
+        proof_decl! {
+            let tracked producer_right = _producer.0.get();
+            let tracked producer_seen = _producer.1.get();
+            let tracked consumer_right = _consumer.0.get();
+            let tracked consumer_seen = _consumer.1.get();
+            let tracked (free_reader_in, held_reader_req, detached_consumer_right) = if attach_growing && held.1 {
+                let tracked right = consumer_right.tracked_unwrap();
+                let tracked reader = init_reader.tracked_unwrap();
+                let tracked lease = ReaderLease::bind(head_loc, roles.consumer_flag().id(), right.stamp(), None, reader).with_idle(None);
+                (None, Some((right, lease)), None)
+            } else if attach_growing && !held.1 {
+                (init_reader, None, consumer_right)
+            } else {
+                (None, None, consumer_right)
+            };
+            let tracked (free_writer_in, held_writer_req, detached_producer_right) = if attach_growing && held.0 {
+                let tracked right = producer_right.tracked_unwrap();
+                let tracked ws = init_writer_state.tracked_unwrap();
+                let tracked lease = WriterLease::bind(roles.producer_flag().id(), right.stamp(), ws);
+                (None, Some((right, lease)), None)
+            } else if attach_growing && !held.0 {
+                (init_parked_writer, None, producer_right)
+            } else {
+                (None, None, producer_right)
+            };
+            if let Some(reader) = &free_reader_in {
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(
+                    roles.consumer_flag().initial_free_view().unwrap(),
+                    cover_seen@,
+                    reader@.seen,
+                );
+            }
+            if let Some(writer) = &free_writer_in {
+                euhedral_weak_memory::thread_view::ThreadView::contains_trans(
+                    roles.producer_flag().initial_free_view().unwrap(),
+                    cover_seen@,
+                    writer.thread_view(),
+                );
+            }
+        }
+        let _free_r_receipt = verus_exec_expr! {
+            roles.prepare_free_reader_covered(Ghost(head_loc), Tracked(free_reader_in))
+        };
+        let _free_w_receipt = verus_exec_expr! {
+            roles.prepare_free_writer_covered(Tracked(free_writer_in))
+        };
+        proof_decl! {
+            let tracked held_r_enrolled;
+            let tracked held_w_enrolled;
+        }
+        {
+            let flag = roles.consumer();
+            proof_with! { Tracked(held_reader_req) => Tracked(held_r_enrolled) }
+            flag.enroll_initial_held_reader();
+        }
+        {
+            let flag = roles.producer();
+            proof_with! { Tracked(held_writer_req) => Tracked(held_w_enrolled) }
+            flag.enroll_initial_held_writer();
+        }
+        proof_decl! {
+            let tracked (final_consumer_right, final_reader_lease, reader_enrollment) = if attach_growing && held.1 {
+                let tracked (r, l, e) = held_r_enrolled.tracked_unwrap();
+                (Some(r), Some(l), Some(e))
+            } else if attach_growing && !held.1 {
+                (detached_consumer_right, None, _free_r_receipt.get())
+            } else {
+                (detached_consumer_right, None, None)
+            };
+            let tracked (final_producer_right, final_writer_lease, writer_enrollment) = if attach_growing && held.0 {
+                let tracked (r, l, e) = held_w_enrolled.tracked_unwrap();
+                (Some(r), Some(l), Some(e))
+            } else if attach_growing && !held.0 {
+                (detached_producer_right, None, _free_w_receipt.get())
+            } else {
+                (detached_producer_right, None, None)
+            };
+            let ghost id_loc = identity.id();
         }
         let core = Self {
             tail: CachePadded::new(tail),
-            consumer: CachePadded::new(consumer),
-            producer: CachePadded::new(producer),
+            consumer: CachePadded::new(consumer_state),
+            producer: CachePadded::new(producer_state),
             shared: CachePadded::new(Shared {
                 pool,
                 chunks_allocated: allocated,
@@ -763,14 +996,34 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             bounded_chunk: verus_exec_expr! { Tracked(bounded_chunk) },
             adoption: verus_exec_expr! { Tracked(Some(adoption)) },
             bounded_protocol: verus_exec_expr! { Tracked(None) },
-            bounded_reader_enrollment: verus_exec_expr! { Tracked(None) },
-            bounded_writer_enrollment: verus_exec_expr! { Tracked(None) },
+            bounded_meta: verus_exec_expr! { Ghost(None) },
+            growing_protocol: verus_exec_expr! { Tracked(growing_proto) },
+            bounded_reader_enrollment: verus_exec_expr! { Tracked(reader_enrollment) },
+            bounded_writer_enrollment: verus_exec_expr! { Tracked(writer_enrollment) },
+            identity: verus_exec_expr! { Ghost(id_loc) },
         };
         proof! {
             core.unpublished_here(&pending);
             core.expose_growing_recycler();
+            if attach_growing {
+                let ghost proto = core.growing_protocol_opt().unwrap();
+                core.bind_reader_enrollment(proto.reader_id, None);
+                core.bind_writer_enrollment(proto.writer_id);
+                if held.0 {
+                    let ghost lease = final_writer_lease.unwrap();
+                    euhedral_weak_memory::thread_view::ThreadView::contains_trans(
+                        producer_seen@, cover_seen@, lease.progress().required_view(),
+                    );
+                }
+                if held.1 {
+                    let ghost lease = final_reader_lease.unwrap();
+                    euhedral_weak_memory::thread_view::ThreadView::contains_trans(
+                        consumer_seen@, cover_seen@, lease.required_view(),
+                    );
+                }
+            }
         }
-        proof_with! { |= (Tracked(waiting), Tracked(first_slots), Tracked(pending), Tracked(growing_owner)) }
+        proof_with! { |= (Tracked(final_producer_right), Tracked(producer_seen), Tracked(final_consumer_right), Tracked(consumer_seen), Tracked(final_reader_lease), Tracked(final_writer_lease), Tracked(detached_out), Tracked(ready), Tracked(pending), _checkout, Tracked(identity)) }
         core
     }
 

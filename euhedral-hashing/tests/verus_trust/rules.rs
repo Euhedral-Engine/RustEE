@@ -1392,6 +1392,18 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "write_credit_epoch!(self, value, view, &mut window.tickets.epoch)",
             ),
         ],
+        "queues/sp_access/native/spsc_words.rs" => &[
+            (
+                "acquire_spsc_credit_head",
+                "read_credit_head",
+                "read_credit_head!(self, view, head_point)",
+            ),
+            (
+                "install_spsc_credit",
+                "write_credit_epoch",
+                "write_credit_epoch!(self, value, view, &mut epoch)",
+            ),
+        ],
         _ => &[],
     };
     for (method, name, value) in credit_accesses {
@@ -1417,6 +1429,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         "queues/core/storage/mp_sample.rs" => &[(
             "mp_read_chunk",
             "self.tail_chunk.load(Ordering::Relaxed, Tracked(&mut *view), Tracked(&words.1))",
+        )],
+        "queues/sp_access/native/spsc_words.rs" => &[(
+            "sp_publish_spsc_tail",
+            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut tail))",
         )],
         _ => &[],
     };
@@ -2404,6 +2420,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "mod chunk_allocation;",
             "mod mp_resize;",
             "pub(in crate::queues) mod chunk_link;",
+            "pub(in crate::queues) mod single_producer;",
         ] {
             if !unconditional_private_module(tokens, mount) {
                 problems.push((
@@ -2577,39 +2594,87 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     if file == "queues/queue.rs" && !unconditional_private_module(tokens, "mod spsc;") {
         problems.push((1, "queue must mount its audited spsc module".to_owned()));
     }
-    for (module, role, call) in [
-        (
-            "queues/queue/spsc.rs",
-            "Single",
-            "unsafe { self.core.sp_offer(item) }",
-        ),
-        (
-            "queues/queue/mpmc.rs",
-            "Multi",
-            "unsafe { self.core.mp_offer(item) }",
-        ),
-    ] {
-        if file == module {
-            let owner = format!("impl<T, S: SlotStorage<T>> Producer<T, {role}, S> {{");
-            let producer = unique_item_body(tokens, &owner).unwrap_or(&[]);
-            if unconditional_item_start(tokens, &super::tokens::tokens(&owner)).is_none()
-                || unconditional_item_start(
-                    producer,
-                    &super::tokens::tokens("#[inline] pub fn offer("),
-                )
-                .is_none()
+    if file == "queues/core/assembly/single_producer.rs" {
+        let head = "#[verus_verify] impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {";
+        let growing = unique_item_body(tokens, head).unwrap_or(&[]);
+        if unconditional_item_start(tokens, &super::tokens::tokens(head)).is_none()
+            || unique_item_start(growing, &super::tokens::tokens("unsafe fn sp_grow(")).is_none()
+            || unique_item_start(tokens, &super::tokens::tokens("fn sp_grow")).is_none()
+        {
+            problems.push((
+                1,
+                "bounded offer dispatch: sp_grow requires the growth receiver".to_owned(),
+            ));
+        }
+    }
+    if file == "queues/queue/role_types.rs"
+        && !unconditional_private_module(tokens, "mod single_producer;")
+    {
+        problems.push((
+            1,
+            "bounded offer dispatch: role_types must mount its audited single_producer module"
+                .to_owned(),
+        ));
+    }
+    if file == "queues/queue/role_types/single_producer.rs" {
+        let owner = "#[verus_verify] impl<T, S: SlotStorage<T>> Producer<T, Single, S> {";
+        let producer = unique_item_body(tokens, owner).unwrap_or(&[]);
+        if unconditional_item_start(tokens, &super::tokens::tokens(owner)).is_none()
+            || unique_item_start(producer, &super::tokens::tokens("pub fn offer(")).is_none()
+            || unique_item_start(producer, &super::tokens::tokens("pub fn fill(")).is_none()
+        {
+            problems.push((
+                1,
+                "bounded offer dispatch: expected an unconditional producer method".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "offer",
+                    "let result = unsafe { self.core.sp_offer(item) }; result",
+                ),
+                (
+                    "fill",
+                    "let taken = unsafe { self.core.sp_fill(items) }; taken",
+                ),
+            ],
+            "bounded offer dispatch",
+        ));
+    }
+    if file == "queues/queue/spsc.rs" {
+        for name in ["offer", "fill"] {
+            if tokens
+                .windows(2)
+                .any(|pair| pair[0].text == "fn" && pair[1].text == name)
             {
                 problems.push((
                     1,
-                    "bounded offer dispatch: expected an unconditional producer method".to_owned(),
+                    format!(
+                        "bounded offer dispatch: duplicate {name} outside the checked single_producer module"
+                    ),
                 ));
             }
-            problems.extend(required_effects(
-                tokens,
-                &[("offer", call)],
-                "bounded offer dispatch",
+        }
+    }
+    if file == "queues/queue/mpmc.rs" {
+        let owner = "impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {";
+        let producer = unique_item_body(tokens, owner).unwrap_or(&[]);
+        if unconditional_item_start(tokens, &super::tokens::tokens(owner)).is_none()
+            || unconditional_item_start(producer, &super::tokens::tokens("#[inline] pub fn offer("))
+                .is_none()
+        {
+            problems.push((
+                1,
+                "bounded offer dispatch: expected an unconditional producer method".to_owned(),
             ));
         }
+        problems.extend(required_effects(
+            tokens,
+            &[("offer", "unsafe { self.core.mp_offer(item) }")],
+            "bounded offer dispatch",
+        ));
     }
     if file == "queues/core.rs" {
         if !unconditional_private_module(tokens, "pub(super) mod assembly;") {
@@ -2624,9 +2689,16 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "queue core must use its audited storage module".to_owned(),
             ));
         }
-        let growing = unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Growing<'_, T, S> {")
-            .unwrap_or(&[]);
-        for name in ["allocate_chunk", "link", "mp_resize"] {
+        for name in [
+            "allocate_chunk",
+            "link",
+            "mp_resize",
+            "sp_offer",
+            "sp_fill",
+            "sp_make_room",
+            "sp_refresh_credit",
+            "sp_grow",
+        ] {
             if tokens
                 .windows(2)
                 .any(|pair| pair[0].text == "fn" && pair[1].text == name)
@@ -2639,57 +2711,17 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ));
             }
         }
-        if unique_item_start(growing, &super::tokens::tokens("fn sp_grow")).is_none() {
-            problems.push((
-                1,
-                "bounded offer dispatch: sp_grow requires the growth receiver".to_owned(),
-            ));
-        }
         problems.extend(required_effects(
             tokens,
-            &[
-                (
-                    "sp_offer",
-                    "let (tail, exhausted) = self.sp_sample_offer_credit();
-                     if exhausted && unsafe { self.sp_make_room(tail) }.is_none() { return Err(item); }
-                     unsafe { self.producer_tail_slot(tail).publish(item) };
-                     self.tail.sp_publish_tail(sp_next_ticket(tail)); Ok(())",
-                ),
-                (
-                    "mp_offer",
-                    "match unsafe { self.mp_reserve::<true>(INCREMENT) } {
-                        Reservation::Reserved { chunk, tail, .. } => unsafe {
-                            self.mp_publish_offer(chunk, tail, item)
-                        },
-                        Reservation::Full => Err(item),
-                     }",
-                ),
-                (
-                    "sp_refresh_credit",
-                    "self.consumer.head.refresh(&self.producer.epoch, tail, self.config.window())",
-                ),
-                (
-                    "sp_make_room",
-                    "let Some(growing) = self.growing() else { return unsafe { self.sp_refresh_credit(tail) }; };
-                     let waiting_for_entry = unsafe { self.producer.waiting() };
-                     if *waiting_for_entry {
-                        unsafe { self.producer.observe_tail_entry(waiting_for_entry) };
-                     }
-                     if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
-                        return Some(epoch);
-                     }
-                     Some(unsafe { growing.sp_grow(tail, waiting_for_entry) })",
-                ),
-                (
-                    "sp_grow",
-                    "let core = self.core();
-                     let old = core.producer.read_chunk();
-                     let next = self.allocate_chunk::<false>();
-                     ChunkEntry::wait_for_entry(waiting_for_entry);
-                     unsafe { self.link(old, next, tail) };
-                     unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }",
-                ),
-            ],
+            &[(
+                "mp_offer",
+                "match unsafe { self.mp_reserve::<true>(INCREMENT) } {
+                    Reservation::Reserved { chunk, tail, .. } => unsafe {
+                        self.mp_publish_offer(chunk, tail, item)
+                    },
+                    Reservation::Full => Err(item),
+                 }",
+            )],
             "chunk successor dispatch",
         ));
     }

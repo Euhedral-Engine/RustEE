@@ -17,6 +17,10 @@ use self::live::{LiveInterval, LiveParts};
 use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
 use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
 use super::front_history::{FrontMessage, classify_acquire, front_history, record_publication};
+use super::growing_spsc::{
+    GrowingSpscKey, GrowingSpscParts, SpscInterval, SpscKey, SpscParts, growing_spsc_valid,
+    spsc_bounded, spsc_growing, spsc_into_bounded,
+};
 use super::sp_credit::{published_latest, sees_latest};
 pub(in crate::queues) use crate::queues::consumer_reader::{
     ClaimedHistory, FrontClaim, PhysicalReader, ReaderProgress,
@@ -196,8 +200,75 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, Phy
     }
 }
 
-pub(in crate::queues) type PhysicalInvariant<R, E, V> =
-    ObjectiveInvariant<PhysicalKey<R, E, V>, LiveParts<R, E, V>, LiveInterval>;
+#[verifier::reject_recursive_types(R)]
+#[verifier::reject_recursive_types(E)]
+#[verifier::reject_recursive_types(V)]
+pub(in crate::queues) tracked struct PhysicalInvariant<R: Objective, E: Objective, V> {
+    tracked inv: ObjectiveInvariant<SpscKey<R, E, V>, SpscParts<R, E, V>, SpscInterval>,
+}
+
+impl<R: Objective, E: Objective, V> PhysicalInvariant<R, E, V> {
+    pub(in crate::queues) closed spec fn spsc_key(&self) -> SpscKey<R, E, V> {
+        self.inv.constant()
+    }
+
+    pub(in crate::queues) open spec fn is_bounded(&self) -> bool {
+        self.spsc_key() is Bounded
+    }
+
+    pub(in crate::queues) open spec fn constant(&self) -> PhysicalKey<R, E, V> {
+        match self.spsc_key() {
+            SpscKey::Bounded(k) => k,
+            SpscKey::Growing(_) => arbitrary(),
+        }
+    }
+
+    pub(in crate::queues) open spec fn growing_key(&self) -> GrowingSpscKey<V> {
+        match self.spsc_key() {
+            SpscKey::Growing(k) => k,
+            SpscKey::Bounded(_) => arbitrary(),
+        }
+    }
+
+    pub closed spec fn namespace(&self) -> int {
+        self.inv.namespace()
+    }
+
+    pub(in crate::queues) proof fn new(
+        k: PhysicalKey<R, E, V>, tracked v: LiveParts<R, E, V>, ns: int,
+    ) -> (tracked i: Self)
+        requires LiveInterval::inv(k, v),
+        ensures i.is_bounded(), i.constant() == k, i.spsc_key() == SpscKey::Bounded(k), i.namespace() == ns,
+    {
+        Self { inv: ObjectiveInvariant::new(SpscKey::Bounded(k), spsc_bounded(k, v), ns) }
+    }
+
+    pub(in crate::queues) proof fn new_growing(
+        k: GrowingSpscKey<V>, tracked v: GrowingSpscParts<R, E, V>, ns: int,
+    ) -> (tracked i: Self)
+        requires growing_spsc_valid(k, v),
+        ensures !i.is_bounded(), i.growing_key() == k, i.spsc_key() == SpscKey::Growing(k), i.namespace() == ns,
+    {
+        Self { inv: ObjectiveInvariant::new(SpscKey::Growing(k), spsc_growing(k, v), ns) }
+    }
+
+    pub(in crate::queues) proof fn objective(tracked &self)
+        -> (tracked inv: &ObjectiveInvariant<SpscKey<R, E, V>, SpscParts<R, E, V>, SpscInterval>)
+        ensures inv.constant() == self.spsc_key(), inv.namespace() == self.namespace(),
+    {
+        &self.inv
+    }
+
+    pub(in crate::queues) proof fn into_inner(tracked self) -> (tracked value: LiveParts<R, E, V>)
+        requires self.is_bounded(),
+        ensures LiveInterval::inv(self.constant(), value),
+        opens_invariants [self.namespace()]
+    {
+        let ghost key = self.spsc_key();
+        let tracked state = self.inv.into_inner();
+        spsc_into_bounded(state, key)
+    }
+}
 
 pub(in crate::queues) proof fn physical_parts_valid<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, parts: PhysicalParts<R, E, V>,

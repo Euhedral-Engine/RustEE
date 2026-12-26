@@ -407,6 +407,7 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         window.released == 0, window.cleared == 0,
         window.rights == Map::empty(), window.retired == Map::empty(),
     ensures
+        out.0.is_bounded(),
         out.0.constant().window == key, out.0.constant().vacancy == EMPTY,
         out.0.constant().payload == tagged_payload_word(),
         out.0.constant().claim_history == (|point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point))),
@@ -415,7 +416,7 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         out.0.namespace() == namespace,
         out.0.constant().writer == out.3.id(),
         out.0.constant().registry == Some(out.4.id()),
-        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None }),
+        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
         out.0.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
             tagged_vacancy(slots, i, value, seen)),
         out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
@@ -448,6 +449,74 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         records, |i, value, seen| tagged_vacancy(slots, i, value, seen),
         values, window, histories, floor, producer_seen@);
     (prepared.install(namespace), reader, initialized, writer, registry)
+}
+
+/// Separates atomic histories from uninitialized value permissions for a growing chunk life.
+pub(in crate::queues::chunk) proof fn tagged_vacant_to_life_parts<T>(
+    slots: Seq<TaggedSlot<T>>, tracked vacancy: TaggedInitialization<T>, tracked seen: ViewSeen,
+) -> (tracked out: (Map<usize, ViewAt<PointsTo<T>>>, Map<usize, AtomicPointsTo<u8>>, Ghost<Map<usize, nat>>, ViewSeen))
+    requires vacant_tagged(slots, vacancy), slots.len() <= usize::MAX,
+    ensures
+        out.3@.contains(vacancy.1@),
+        out.3@.contains(seen@),
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.0.contains_key(i) ==> tagged_vacancy(slots, i, out.0[i], out.3@),
+        forall |i: usize| #[trigger] out.1.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| i < slots.len() ==> {
+            &&& (#[trigger] out.1[i]).loc() == slots[i as int].state.loc()
+            &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], EMPTY, None)
+            &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+        },
+{
+    let tracked (raw, slot_seen) = vacancy;
+    let tracked joined = slot_seen.join(seen);
+    let ghost orig = raw;
+    let ghost joined_view = joined@;
+    let tracked (values, histories, ready) = split_tagged(raw, slots.len() as usize, joined);
+    let tracked (points, Ghost(empties)) = split_tagged_points(histories, slots.len() as usize);
+    assert forall |i: usize| i < slots.len() implies tagged_vacancy(slots, i, #[trigger] values[i], ready@) by {
+        assert(values[i].value() == orig[i].0);
+        assert(orig.contains_key(i));
+    };
+    assert forall |i: usize| i < slots.len() implies {
+        &&& (#[trigger] points[i]).loc() == slots[i as int].state.loc()
+        &&& crate::queues::verus::front_history::front_history(points[i], empties[i], EMPTY, None)
+        &&& crate::queues::verus::growing_physical::life::seen_at(points[i], ready@, empties[i])
+    } by {
+        assert(orig.contains_key(i));
+        assert(points[i] == orig[i].1);
+        assert(empties[i] == orig[i].2@.0);
+        ThreadView::contains_trans(ready@, joined_view, slot_seen@);
+        ThreadView::contains_trans(ready@, slot_seen@, orig[i].2@.1);
+        points[i].get_timestamp_monotonic(ready@, orig[i].2@.1);
+    };
+    (values, points, Ghost(empties), ready)
+}
+
+proof fn split_tagged_points(
+    tracked histories: Cells<u8>, len: usize,
+) -> (tracked out: (Map<usize, AtomicPointsTo<u8>>, Ghost<Map<usize, nat>>))
+    requires forall |i: usize| #[trigger] histories.contains_key(i) <==> i < len,
+    ensures
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < len,
+        forall |i: usize| #[trigger] out.1@.contains_key(i) <==> i < len,
+        forall |i: usize| i < len ==> #[trigger] out.0[i] == histories[i].0 && out.1@[i] == histories[i].1@.0,
+    decreases len,
+{
+    if len == 0 {
+        (Map::tracked_empty(), Ghost(Map::empty()))
+    } else {
+        let last = (len - 1) as usize;
+        let tracked mut rest = histories;
+        let tracked (pt, stamp) = rest.tracked_remove(last);
+        assert forall |i: usize| #[trigger] rest.contains_key(i) <==> i < last by {
+            assert(histories.contains_key(i) <==> i < len);
+        };
+        let tracked (mut pts, Ghost(emps)) = split_tagged_points(rest, last);
+        pts.tracked_insert(last, pt);
+        (pts, Ghost(emps.insert(last, stamp@.0)))
+    }
 }
 
 } // verus!

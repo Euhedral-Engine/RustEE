@@ -45,6 +45,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(reader_hint): Tracked<Option<&PhysicalReader>>
             -> renewal: Ghost<(HeadRight, CreditRenewal)>
         requires
+            shared.is_bounded(),
             shared.constant().window.matches_core(self),
             role.matches(&self.role_fields().producer_flag()), old(view)@.contains(role.required_view()),
             old(writer).id() == shared.constant().writer,
@@ -64,6 +65,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             final(writer).id() == old(writer).id(),
             final(writer)@.end == old(writer)@.end, !final(writer)@.reserved,
+            final(writer)@.initial == old(writer)@.initial,
+            final(writer)@.park_token == old(writer)@.park_token,
             final(writer)@.pending_refresh.is_none(),
             final(writer)@.tickets.valid(), final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.tail_word() == old(writer)@.tickets.tail_word(),

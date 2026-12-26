@@ -67,7 +67,7 @@ pub(in crate::queues) mod sealed {
         window: Window<()>, floor: HeadFloor, seen: ThreadView,
     ) -> bool {
         &&& reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial })
-        &&& writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None })
+        &&& writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None, initial, park_token: None })
     }
 
     pub(in crate::queues) proof fn project_slot_progress(
@@ -77,7 +77,7 @@ pub(in crate::queues) mod sealed {
         requires initial_slot_progress(reader, initial, writer, window, floor, seen),
         ensures
             reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial }),
-            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None }),
+            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None, initial, park_token: None }),
     {}
 
     pub(in super::super) proof fn slot_start_parts(
@@ -93,7 +93,7 @@ pub(in crate::queues) mod sealed {
     )
         requires
             reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial }),
-            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None }),
+            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None, initial, park_token: None }),
         ensures initial_slot_progress(reader, initial, writer, window, floor, seen),
     {}
 
@@ -1119,6 +1119,34 @@ pub(in crate::queues) proof fn compact_initialization_matches<T: CompactPointer>
     ensures
         PointerSlot::<T>::slots_initialized(slots, initialization)
             == compact_allocation::initialized_compact(slots, initialization.0, initialization.1@),
+{}
+
+pub(in crate::queues::chunk) proof fn expose_tagged_vacancy_spec<T>(
+    slots: Seq<TaggedSlot<T>>, vacancy: tagged_allocation::TaggedInitialization<T>,
+)
+    ensures
+        TaggedSlot::<T>::slots_vacant(slots, vacancy) == tagged_allocation::vacant_tagged(slots, vacancy),
+        TaggedSlot::<T>::vacancy_view(vacancy) == vacancy.1@,
+{}
+
+pub(in crate::queues::chunk) proof fn expose_compact_vacancy_spec<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, vacancy: compact_allocation::CompactInitialization,
+)
+    ensures
+        PointerSlot::<T>::slots_vacant(slots, vacancy) == compact_allocation::vacant_compact(slots, vacancy),
+        PointerSlot::<T>::vacancy_view(vacancy) == vacancy.1@,
+{}
+
+pub(in crate::queues::chunk) proof fn expose_tagged_protocol_registry<T>(
+    protocol: super::tagged_payload::TaggedBoundedState<T>,
+)
+    ensures TaggedSlot::<T>::protocol_registry(protocol) == protocol.registry_id(),
+{}
+
+pub(in crate::queues::chunk) proof fn expose_compact_protocol_registry<T: CompactPointer>(
+    protocol: super::compact_payload::CompactBoundedState<T>,
+)
+    ensures PointerSlot::<T>::protocol_registry(protocol) == protocol.registry_id(),
 {}
 
 } // verus!

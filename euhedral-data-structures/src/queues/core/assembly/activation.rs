@@ -10,11 +10,16 @@ pub(in crate::queues) use handles::{
 };
 
 use super::{Config, Core, FirstChunkSlots, QueueWord, RecyclerStart};
+use crate::queues::WriterLease;
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::{Chunk, SlotStorage};
-use crate::queues::core::initial_chunk::InitialChunk;
+use crate::queues::consumer_claim::Checkout;
+use crate::queues::consumer_reader::ReaderLease;
+use crate::queues::core::assembly::arc_adoption::Unpublished;
+use crate::queues::core::initial_chunk::{CoreIdentity, InitialChunk};
 use crate::queues::core::storage::PointsTo;
 use crate::queues::queue_utils::RESIZING;
+use crate::queues::role_access::RoleRight;
 use crate::queues::sp_access::verus::multi_producer::{producer_state_start, ready_for_mp};
 use crate::queues::sp_access::verus::{
     ChunkGenerations, EntryCache, EntryRight, HeadRight, MpEpochHistory, MpQueueWords,
@@ -37,10 +42,10 @@ pub(in crate::queues) tracked struct InitialQueueWords {
     pub(super) tracked seen: ViewSeen,
 }
 
-/// Independent permissions left after adopting a growing Core.
+/// Detached startup permissions returned when a growing Core is not attached to SPSC.
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
-pub tracked struct GrowingStart<T, S: SlotStorage<T>> {
+pub tracked struct GrowingDetached<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked slots: FirstChunkSlots<T, S>,
     pub(in crate::queues) tracked owner: InitialChunk<T, S>,
     pub(in crate::queues) tracked words: InitialQueueWords,
@@ -48,9 +53,17 @@ pub tracked struct GrowingStart<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked recycler: RecyclerStart<T, S>,
 }
 
+/// Independent permissions left after adopting a growing Core.
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub tracked struct GrowingStart<T, S: SlotStorage<T>> {
+    pub(in crate::queues) tracked detached: Option<GrowingDetached<T, S>>,
+    pub(in crate::queues) tracked identity: CoreIdentity,
+}
+
 impl<T, S: SlotStorage<T>> Core<T, S> {
-    pub(in crate::queues) open spec fn starts_growing(
-        &self, mp: bool, max: usize, start: GrowingStart<T, S>,
+    pub(in crate::queues) open spec fn starts_growing_detached(
+        &self, mp: bool, max: usize, start: GrowingDetached<T, S>,
     ) -> bool {
         &&& !self.configuration().bounded_mode()
         &&& self.configuration().valid_credit_window()
@@ -62,6 +75,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& initial_entry_matches(*self, start.words, start.entry)
         &&& start.owner.entry_location() == start.entry.0.word().loc()
         &&& self.starts_recycler(mp, max, start.recycler)
+    }
+
+    pub(in crate::queues) open spec fn starts_growing(
+        &self, mp: bool, max: usize, start: GrowingStart<T, S>,
+    ) -> bool {
+        &&& start.identity.valid()
+        &&& start.identity.id() == self.identity()
+        &&& match start.detached {
+            Some(detached) => self.starts_growing_detached(mp, max, detached),
+            None => !mp && self.growing_spsc_ready(max),
+        }
     }
 }
 
@@ -257,5 +281,39 @@ impl<T, S: SlotStorage<T>> BoundedStart<T, S> {
     {}
 }
 
+
+pub(super) type GrowingBuildOut<T, S> = (
+    Tracked<Option<RoleRight>>,
+    Tracked<ViewSeen>,
+    Tracked<Option<RoleRight>>,
+    Tracked<ViewSeen>,
+    Tracked<Option<ReaderLease>>,
+    Tracked<Option<WriterLease>>,
+    Tracked<GrowingStart<T, S>>,
+    Tracked<Unpublished>,
+    Tracked<Checkout>,
+);
+
+pub(super) type RawBuildDetached<T, S> = (
+    FirstChunkSlots<T, S>,
+    InitialQueueWords,
+    Option<InitialChunk<T, S>>,
+    (EntryRight, PointsTo<bool>),
+    RecyclerStart<T, S>,
+);
+
+pub(super) type BuildOut<T, S> = (
+    Tracked<Option<RoleRight>>,
+    Tracked<ViewSeen>,
+    Tracked<Option<RoleRight>>,
+    Tracked<ViewSeen>,
+    Tracked<Option<ReaderLease>>,
+    Tracked<Option<WriterLease>>,
+    Tracked<Option<RawBuildDetached<T, S>>>,
+    Tracked<ViewSeen>,
+    Tracked<Unpublished>,
+    Tracked<Checkout>,
+    Tracked<CoreIdentity>,
+);
 
 } // verus!

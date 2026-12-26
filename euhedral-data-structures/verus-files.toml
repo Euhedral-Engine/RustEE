@@ -264,6 +264,8 @@ proven = [
     "src/queues/chunk/slot_link/returned/proof.rs",
     "src/queues/chunk/slot_link/tagged_release.rs",
     "src/queues/chunk/slot_link/tagged_release/receipt.rs",
+    "src/queues/chunk/spsc_ops.rs",
+    "src/queues/chunk/spsc_ops/types.rs",
     "src/queues/chunk/successor.rs",
     "src/queues/chunk/successor/native.rs",
     "src/queues/chunk/successor/verus/exchange.rs",
@@ -295,11 +297,15 @@ proven = [
     "src/queues/core/assembly/chunk_link.rs",
     "src/queues/core/assembly/growing_handoff.rs",
     "src/queues/core/assembly/growing_handoff/receipts.rs",
+    "src/queues/core/assembly/growing_protocol/cursor.rs",
+    "src/queues/core/assembly/growing_protocol/mod.rs",
     "src/queues/core/assembly/growth.rs",
     "src/queues/core/assembly/mp_resize.rs",
     "src/queues/core/assembly/producer_credit.rs",
     "src/queues/core/assembly/producer_slot.rs",
     "src/queues/core/assembly/recycler.rs",
+    "src/queues/core/assembly/single_producer.rs",
+    "src/queues/core/assembly/single_producer/state.rs",
     "src/queues/core/assembly/slot_selection.rs",
     "src/queues/core/indexing.rs",
     "src/queues/core/initial_chunk.rs",
@@ -329,6 +335,8 @@ proven = [
     "src/queues/queue/role_types/bounded_peek.rs",
     "src/queues/queue/role_types/handle_assembly.rs",
     "src/queues/queue/role_types/role_drop/release.rs",
+    "src/queues/queue/role_types/single_producer.rs",
+    "src/queues/queue/role_types/single_producer/receipt.rs",
     "src/queues/queue_utils.rs",
     "src/queues/role_access.rs",
     "src/queues/sp_access.rs",
@@ -344,6 +352,8 @@ proven = [
     "src/queues/sp_access/native/shared_claim.rs",
     "src/queues/sp_access/native/shared_sample.rs",
     "src/queues/sp_access/native/single_producer.rs",
+    "src/queues/sp_access/native/spsc_words.rs",
+    "src/queues/sp_access/native/spsc_words/proof.rs",
     "src/queues/sp_access/native/steps.rs",
     "src/queues/sp_access/verus/consumer.rs",
     "src/queues/sp_access/verus/entry.rs",
@@ -395,6 +405,7 @@ proven = [
     "src/queues/verus/growing_physical/ring.rs",
     "src/queues/verus/growing_physical/shares.rs",
     "src/queues/verus/growing_physical/tickets.rs",
+    "src/queues/verus/growing_spsc.rs",
     "src/queues/verus/mod.rs",
     "src/queues/verus/ownership.rs",
     "src/queues/verus/producer_writer.rs",
@@ -483,6 +494,7 @@ proven = [
     "tests/unit/queues/core/multi_producer_epoch.rs",
     "tests/unit/queues/core/multi_producer_epoch/induction.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
+    "tests/unit/queues/spsc_producer.rs",
     "tests/unit/sync/completion_hook/publication.rs",
 ]
 
@@ -510,12 +522,12 @@ proven = [
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
-"src/queues/chunk/boxed_storage.rs" = "6d9a8a4b7a18f07d899e6334c4c1a409e5c0b739ba4d07cb299d433919d8db6b"
+"src/queues/chunk/boxed_storage.rs" = "fa7753d1434b8f1585b899cc8746d1019b4ba0462a8803a2e1a47f9425d747a1"
 "src/queues/chunk/compact_payload/native.rs" = "de5def3a07a45c3e8f107b6d9577c4b489ac14bb78c31da89ace1d5858508b65"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
 "src/queues/chunk/trusted_drop.rs" = "ff3afe450e7582fb3fcf990033e46bcf87e6de2354b18710afd433ca74f95750"
-"src/queues/mod.rs" = "ff6b8f21d1fed0bc8ea18e1fd547b2a926eded4147fb21bcdd777eb50b44b5f0"
+"src/queues/mod.rs" = "57e17a683c98fd9016b90a42e2d1c397afdef30d18bbab60fa740ae4e21e01a1"
 "src/queues/partitioned/trusted.rs" = "3d8829b3ef396d731d3a814116e71db3671483a368a783a89eff153b8413066b"
 "src/queues/plain_queue/std_glue.rs" = "17e98610711e5e87b4b746da200035f83bc7d79491417ee67655c3b5de3afea4"
 "src/queues/queue/consumer_claims/trusted.rs" = "3cb5ff1331eb00612f27a3beba89d7f8c9ef6c2292b5bfef0dbf6b119623ea8e"

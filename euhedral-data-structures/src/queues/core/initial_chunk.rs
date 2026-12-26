@@ -13,6 +13,10 @@ use std::ptr;
 use vstd::cell::CellId;
 use vstd::cell::pcell::PointsTo;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
+use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
 
@@ -178,6 +182,44 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
             initial.entry_location() == allocation.chunk_value().entry_location(),
     {
         Self { allocation, visible, next, next_stamp, next_view, head, tail, tail_stamp, tail_view }
+    }
+}
+
+/// Exclusive ghost identity minted once per Core allocation to distinguish queue instances.
+#[allow(dead_code, reason = "only partition uniqueness proofs inspect this identity")]
+pub(in crate::queues) tracked struct CoreIdentity {
+    tracked auth: GhostVarAuth<bool>,
+    tracked var: GhostVar<bool>,
+}
+
+impl CoreIdentity {
+    pub(in crate::queues) closed spec fn valid(&self) -> bool {
+        self.auth.id() == self.var.id() && !self.auth@ && !self.var@
+    }
+
+    pub(in crate::queues) closed spec fn id(&self) -> Loc {
+        self.auth.id()
+    }
+
+    pub(in crate::queues) proof fn new() -> (tracked identity: Self)
+        ensures identity.valid(),
+    {
+        let tracked (auth, var) = GhostVarAuth::new(false);
+        Self { auth, var }
+    }
+
+    /// Two valid core identities held simultaneously belong to distinct queues.
+    pub(in crate::queues) proof fn distinct(tracked &mut self, tracked other: &Self)
+        requires old(self).valid(), other.valid(),
+        ensures
+            *final(self) == *old(self),
+            final(self).id() != other.id(),
+    {
+        if self.auth.id() == other.auth.id() {
+            self.auth.update(&mut self.var, true);
+            self.auth.agree(&other.var);
+            assert(false);
+        }
     }
 }
 

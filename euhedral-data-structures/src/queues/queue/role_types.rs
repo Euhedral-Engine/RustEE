@@ -6,6 +6,10 @@ mod bounded_offer;
 mod bounded_peek;
 mod handle_assembly;
 mod role_drop;
+mod single_producer;
+
+#[cfg(verus_keep_ghost)]
+pub use single_producer::SpscEnqueue;
 
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
@@ -89,6 +93,8 @@ pub(in crate::queues) proof fn multi_permits_shared_ownership()
 ///
 /// The shared Core keeps the tail, consumer head, and producer epoch in that order in
 /// separate 128-byte groups.
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
 pub struct Queue<T, P: Role, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) core: Arc<Core<T, S>>,
     #[allow(dead_code, reason = "only the checkout proof borrows this permission")]
@@ -97,6 +103,8 @@ pub struct Queue<T, P: Role, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 /// The producing side of a [`Queue`].
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
 pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) core: Arc<Core<T, S>>,
     pub(super) role: PhantomData<P>,
@@ -107,6 +115,8 @@ pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 /// The consuming side of a [`Queue`].
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
 pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) core: Arc<Core<T, S>>,
     pub(super) role: PhantomData<C>,
@@ -387,6 +397,118 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     pub(in crate::queues) proof fn can_use_at(&self, view: ThreadView)
         ensures self.can_use(view) == self.accessible_at(view),
     {}
+
+    /// True when two producer snapshots belong to the same underlying queue and role custody.
+    pub closed spec fn same_handle_as(&self, other: &Self) -> bool {
+        self.arc() == other.arc() && self.carried() == other.carried()
+    }
+
+    pub(in crate::queues) proof fn bind_same_handle(&self, other: &Self)
+        ensures self.same_handle_as(other) == (self.arc() == other.arc() && self.carried() == other.carried()),
+    {}
+
+    /// Preserves `Queue::producer_here` and `Queue::issued_producer` across operations on `&mut self`.
+    pub proof fn same_handle_preserves_producer<C: Role>(
+        &self, other: &Self, queue: &Queue<T, P, C, S>,
+    )
+        requires self.same_handle_as(other),
+        ensures
+            queue.producer_here(self) == queue.producer_here(other),
+            queue.issued_producer(self) == queue.issued_producer(other),
+    {
+        queue.producer_origin(self);
+        queue.producer_origin(other);
+        queue.producer_binding_fact(self);
+        queue.producer_binding_fact(other);
+    }
+
+    /// True when this producer handle carries an active enrolled SPSC writer ready at `view`.
+    pub closed spec fn spsc_attached_at(&self, view: ThreadView) -> bool {
+        &&& self.arc().spsc_attached()
+        &&& self.release_bound()
+        &&& self.accessible_at(view)
+        &&& self.carries_enrolled_writer()
+    }
+
+    /// Publication registry identity of this SPSC producer's queue.
+    pub closed spec fn spsc_registry(&self) -> vstd::tokens::InstanceId {
+        self.arc().spsc_registry_id()
+    }
+
+    /// Next logical FIFO ticket to be published by this SPSC producer.
+    pub closed spec fn spsc_ticket(&self) -> int {
+        self.carried_writer().unwrap().progress().writer()@.end
+    }
+
+    pub(in crate::queues) proof fn expose_spsc_attached(&self, view: ThreadView)
+        ensures
+            self.spsc_attached_at(view) <==> (
+                self.arc().spsc_attached()
+                && self.release_bound()
+                && self.accessible_at(view)
+                && self.carries_enrolled_writer()
+            ),
+            self.spsc_registry() == self.arc().spsc_registry_id(),
+            self.carried_writer() matches Some(lease) ==> self.spsc_ticket() == lease.progress().writer()@.end,
+    {}
+
+    /// Monotonicity of `spsc_attached_at` under a later thread view.
+    pub proof fn spsc_attached_later(&self, before: ThreadView, after: ThreadView)
+        requires self.spsc_attached_at(before), after.contains(before),
+        ensures self.spsc_attached_at(after),
+    {
+        if let Some(right) = self.carried() {
+            euhedral_weak_memory::thread_view::ThreadView::contains_trans(after, before, right.required_view());
+        }
+        if let Some(lease) = self.carried_writer() {
+            euhedral_weak_memory::thread_view::ThreadView::contains_trans(after, before, lease.progress().required_view());
+        }
+    }
+
+    /// Combines a queue's `spsc_ready()` witness with a checked-out single producer handle.
+    pub proof fn attach_spsc_from_queue<C: Role>(
+        &self, queue: &Queue<T, P, C, S>, view: ThreadView,
+    )
+        requires
+            queue.spsc_ready(),
+            queue.producer_here(self),
+            self.can_use(view),
+            self.can_release(view),
+            self.carries_enrolled_writer(),
+        ensures
+            self.spsc_attached_at(view),
+            self.spsc_registry() == queue.spsc_registry(),
+    {
+        queue.bind_spsc_ready();
+        queue.producer_binding_fact(self);
+        self.can_use_at(view);
+        self.can_release_at(view);
+    }
+
+    pub(in crate::queues) proof fn authenticate_spsc(
+        tracked &self,
+        tracked credit: vstd::invariant::OpenInvariantCredit,
+    )
+        requires
+            self.arc().spsc_attached(),
+            self.release_bound(),
+            self.carries_enrolled_writer(),
+        ensures
+            self.carried_writer() matches Some(lease)
+                && self.arc().spsc_writer_matches(lease.progress()),
+        opens_invariants [crate::queues::core::assembly::activation::bounded_slot_namespace()]
+    {
+        self.bind_arc();
+        self.bind_custody();
+        self.bind_writer_enrollment();
+        let ghost wid = self.arc().spsc_writer_id();
+        assert(self.arc().writer_enrolled(wid));
+        let tracked lease = self.writer.borrow().tracked_borrow();
+        let ghost flag = self.arc().role_fields().producer_flag();
+        let ghost role = self.custody@.unwrap();
+        lease.valid_progress(flag.id(), role.stamp());
+        (&*self.core).authenticate_spsc_writer(lease.borrow_progress(), credit);
+    }
 
 }
 

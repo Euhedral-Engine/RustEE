@@ -140,8 +140,15 @@ invariant and decreasing count on its bounded loop. The source check binds
 that attribute to the teardown loop and checks the shared Rust traversal,
 including recovery of each cell before the cursor advances.
 
-The queue fill source pins bind both producer entries, both native fill loops,
-and multi-producer reservation dispatch to the checked vector prefix cursor.
+The queue fill source pins bind the multi-producer entry, native `mp_fill` and
+`mp_reserve` dispatch, and the checked vector prefix cursor. Single-producer
+`offer`, `fill`, `sp_offer`, `sp_fill`, `sp_make_room`, `sp_refresh_credit`,
+and `sp_grow` are verified directly by Verus in
+`queues/queue/role_types/single_producer.rs` and
+`queues/core/assembly/single_producer.rs`; the source check forbids plain
+duplicates in `queues/core.rs` and `queues/queue/spsc.rs`, enforces the
+`Growing` receiver on `sp_grow`, and audits the single-producer atomic word
+effects in `queues/sp_access/native/spsc_words.rs`.
 The batch loop pin binds one callback invocation to each moved index and
 item. The pins include literal values so changes to the dispatch and
 reservation counts require review.

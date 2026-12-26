@@ -5,15 +5,18 @@ exhausting that window, the producer can renew its credit once it has
 seen the consumer enter the chunk.
 
 An unbounded producer can grow when its observations give it no usable
-slot. The [native offer and fill paths](../../src/queues/core.rs) make
-this decision at credit exhaustion. If the consumer's entry into the
+slot. The [verified single-producer paths](../../src/queues/core/assembly/single_producer.rs)
+make this decision at credit exhaustion. If the consumer's entry into the
 current chunk is still unobserved after checking the marker, the producer
 links a successor without sampling the head. Otherwise it samples the
 head and grows only if that sample grants no credit. Space can already
 exist or open before linking. Neither path requires a second check.
 The [source audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
-checks these branches. The [stalled consumer test](../../tests/spsc_queue.rs)
-exercises repeated growth before entry and credit reuse afterward.
+forbids plain duplicates in `core.rs` and `queue/spsc.rs`, enforces the
+`Growing` receiver on `sp_grow`, and audits the single-producer word effects in
+[spsc_words.rs](../../src/queues/sp_access/native/spsc_words.rs). The
+[stalled consumer test](../../tests/spsc_queue.rs) exercises repeated growth
+before entry and credit reuse afterward.
 
 ## Verified guarantees
 
@@ -59,17 +62,36 @@ exercises repeated growth before entry and credit reuse afterward.
   preserves the logical position across wrap. The batch's final
   position stays within the granted epoch.
 
+- The [unified SPSC protocol](../../src/queues/verus/growing_spsc.rs) and
+  [physical invariant](../../src/queues/verus/bounded_physical.rs) cover both
+  bounded (`SpscKey::Bounded`) and growing (`SpscKey::Growing`) single-producer
+  queues under one invariant type without adding a runtime mode branch to the
+  fast path. Both `TaggedSlot<T>` and `PointerSlot<T>` dispatch through
+  [spsc_ops.rs](../../src/queues/chunk/spsc_ops.rs) for slot publication and
+  `LINK` release stores.
+- The [growing single-producer enrollment](../../src/queues/core/assembly/growing_protocol/mod.rs)
+  and [cursor parking protocol](../../src/queues/core/assembly/growing_protocol/cursor.rs)
+  carry the producer's tail chunk share, successor word, entry marker claim,
+  writer metadata, and recycler right through `Producer` construction,
+  `try_producer`, `offer`, `fill`, and `release_claim`.
+- [Public single-producer methods](../../src/queues/queue/role_types/single_producer.rs)
+  verify `Producer<T, Single, S>::offer` and `Producer<T, Single, S>::fill`
+  directly from public queue constructors (`new`, `with_pool`,
+  `new_with_handles`, `with_pool_and_handles`, `bounded`,
+  `bounded_with_handles`) in
+  [spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs), emitting
+  per-item `SpscEnqueue` publication receipts and preserving `droppable` and
+  exact remaining suffix order on bounded partial fills.
+
 ## Caller obligations
 
-The access contracts require the [queue core](../../src/queues/core.rs)
-to supply the active chunk reference, the sole producer's cache, the
-consumer's boundary position, and custody of the marker and head
-histories. The caller ties each marker right to its live chunk and
-delivers the successor's initialization or reset to the consumer
-through link publication. Reset requires a retired marker of this
-queue that differs from the current producer marker. The producer must hold the
-view from its reset or previous renewal, including across producer
-handoffs. The [consumer's checked head steps](concurrent-consumers.md#single-consumer-head)
+Single-producer `offer` and `fill` now discharge their Core, slot, cursor,
+entry-marker, and growth-link obligations inside Verus across both `TaggedSlot`
+and `PointerSlot`. Growing single-consumer `peek`, `poll`, `drain`, `clear`,
+and chunk-retirement consumption of the handoff table remain separate from the
+producer proof. Multi-producer `mp_offer`, `mp_fill`, and `mp_reserve` still
+use the audited native loops in [core.rs](../../src/queues/core.rs).
+The [consumer's checked head steps](concurrent-consumers.md#single-consumer-head)
 preserve a nondecreasing logical head when the consumer supplies the
 head right and the view of its latest write.
 

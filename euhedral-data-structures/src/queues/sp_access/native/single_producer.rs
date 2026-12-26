@@ -52,6 +52,10 @@ impl QueueWord {
         opens_invariants none
         no_unwind
     )]
+    #[allow(
+        dead_code,
+        reason = "used by Verus single-producer credit proof clients"
+    )]
     pub(in crate::queues) fn sp_load_tail(&self) -> i64 {
         proof_decl! { let ghost read; let ghost before = view@; }
         let value = {
@@ -83,6 +87,10 @@ impl QueueWord {
             tickets.visible(final(view)@),
         opens_invariants none
         no_unwind
+    )]
+    #[allow(
+        dead_code,
+        reason = "used by Verus single-producer credit proof clients"
     )]
     pub(in crate::queues) fn sp_load_epoch(&self) -> i64 {
         proof_decl! { let ghost read; let ghost before = view@; }
@@ -129,8 +137,9 @@ impl QueueWord {
         no_unwind
     )]
     #[allow(
+        dead_code,
         clippy::unused_unit,
-        reason = "Verus returns the tail write receipt with unit"
+        reason = "Verus returns the tail write receipt with unit and tests publish directly"
     )]
     pub(in crate::queues) fn sp_publish_tail(&self, value: i64) {
         proof_decl! { let ghost before = *tickets; let ghost seen = view@; }
@@ -289,8 +298,9 @@ impl QueueWord {
         no_unwind
     )]
     #[allow(
+        dead_code,
         clippy::unnecessary_operation,
-        reason = "the block captures the epoch write receipt"
+        reason = "the block captures the epoch write receipt and tests refresh directly"
     )]
     pub(in crate::queues) fn refresh(
         &self,

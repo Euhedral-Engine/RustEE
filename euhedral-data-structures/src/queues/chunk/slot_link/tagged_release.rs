@@ -166,7 +166,8 @@ impl ByteTag {
             let tracked registry = protocol.publication_instance();
         }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 proof {
                     live_parts_valid(key, live);
@@ -219,7 +220,9 @@ impl ByteTag {
                     authority.update(writer, WriterProgress {
                         end: progress.end + 1, reserved: false, seen: view@, ..progress
                     });
-                    live = assemble(key, next, authority, parked, journal);
+                    spsc = crate::queues::verus::growing_spsc::spsc_bounded(
+                        key, assemble(key, next, authority, parked, journal),
+                    );
                     returned = role;
                 }
             });

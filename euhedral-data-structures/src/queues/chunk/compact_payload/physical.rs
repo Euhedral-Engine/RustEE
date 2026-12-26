@@ -268,6 +268,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
 
     pub(in crate::queues) closed spec fn matches_physical_slots(&self) -> bool {
         let key = self.shared_key();
+        &&& self.slots.is_bounded()
         &&& self.has_typed_custody()
         &&& key.registry == Some(self.registry.id())
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: PointerSlot<T>| slot.bounded_word())
@@ -397,6 +398,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         requires self.matches_core(core),
         ensures
             core.retains_slot_values(self.slot_values()),
+            shared.is_bounded(),
             shared.constant() == self.shared_key(),
             shared.constant().window == self.window_key(),
             shared.constant().window.matches_core(core),
@@ -424,12 +426,23 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, (), *mut u8>)
         requires self.matches_physical_slots(),
         ensures
+            shared.is_bounded(),
             shared.constant() == self.shared_key(),
             shared.constant().window == self.window_key(),
             shared.namespace() == self.namespace(),
+            shared.constant().window.cells == physical_cells(self.slot_values(),
+                |slot: PointerSlot<T>| slot.bounded_word()),
+            shared.constant().vacancy == ptr::null_mut::<u8>(),
+            shared.constant().payload == crate::queues::chunk::compact_allocation::compact_payload_word(),
             shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point))),
             shared.constant().reader == self.reader_id(),
             shared.constant().registry == Some(self.registry_id()),
+            shared.constant().writer == self.writer_id(),
+            shared.constant().parking == self.reader_parking_id(),
+            shared.constant().initial == self.initial_view(),
+            shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
+                records(self.slot_values(), i, right, point, message)),
+            shared.constant().vacant == (|_i: usize, _right: (), _seen: ThreadView| true),
     {
         &self.slots
     }
@@ -510,7 +523,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
             out.0.has_parking_start(), out.2@.contains(seen@), out.2@.contains(allocation_seen@),
             out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
-            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None }),
+            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
     {
         assert(key.cells =~= physical_cells(values, |slot: PointerSlot<T>| slot.bounded_word()));
         let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen@);

@@ -26,6 +26,7 @@ use euhedral_weak_memory::thread_view::{
 };
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
+use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
 
@@ -40,6 +41,8 @@ pub(in crate::queues) ghost struct WriterProgress {
     pub seen: ThreadView,
     pub floor: HeadFloor,
     pub pending_refresh: Option<HeadFloor>,
+    pub initial: ThreadView,
+    pub park_token: Option<Loc>,
 }
 
 pub(in crate::queues) type PhysicalWriter = GhostVar<WriterProgress>;
@@ -90,6 +93,8 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, Liv
             && active_matches(key, Window::from_parts(parts.0), parts.1.1.0@, journal, registry)
         &&& reader_matches_head(Window::from_parts(parts.0), parts.1.1.1.0.0@)
         &&& writer.id() == key.writer
+        &&& writer@.initial == key.initial
+        &&& writer@.park_token.is_none()
         &&& writer_matches(Window::from_parts(parts.0), key.window.capacity, writer@)
         &&& writer@.reserved ==> !parts.1.1.1.1.contains_key(key.index(writer@.end))
         &&& forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
@@ -114,6 +119,8 @@ pub(in crate::queues) proof fn live_parts_valid<R: Objective, E: Objective, V>(
             && active_matches(key, Window::from_parts(live.0.0), live.0.1.1.0@, live.1.1.1, registry),
         reader_matches_head(Window::from_parts(live.0.0), live.0.1.1.1.0.0@),
         live.1.0.id() == key.writer,
+        live.1.0@.initial == key.initial,
+        live.1.0@.park_token.is_none(),
         writer_matches(Window::from_parts(live.0.0), key.window.capacity, live.1.0@),
         live.1.0@.reserved ==> !live.0.1.1.1.1.contains_key(key.index(live.1.0@.end)),
         forall |i: usize| #[trigger] live.0.1.1.0@.contains_key(i)
@@ -134,6 +141,7 @@ pub(in crate::queues) proof fn assemble<R: Objective, E: Objective, V>(
 ) -> (tracked live: LiveParts<R, E, V>)
     requires
         PhysicalInterval::inv(key, parts), writer.id() == key.writer,
+        writer@.initial == key.initial, writer@.park_token.is_none(),
         key.registry matches Some(registry)
             && active_matches(key, Window::from_parts(parts.0), parts.1.1.0@, journal, registry),
         reader_matches_head(Window::from_parts(parts.0), parts.1.1.1.0.0@),

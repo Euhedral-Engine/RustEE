@@ -56,6 +56,7 @@ impl QueueWord {
             Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
             -> commit: Ghost<(HeadRight, HeadRight, StoreData)>
         requires
+            shared.is_bounded(),
             self.loc() == shared.constant().window.head,
             old(reader).id() == shared.constant().reader,
             !old(reader)@.parked, !old(reader)@.claimed(),
@@ -90,7 +91,8 @@ impl QueueWord {
     ) {
         proof_decl! { let ghost published; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 proof {
                     live_parts_valid(key, live);
@@ -145,7 +147,9 @@ impl QueueWord {
                     }
                     assert(writer_matches(window, key.window.capacity, writer@));
                     let tracked parts = pack_physical(key, window, cells, publication, authority, vacant, loan);
-                    live = assemble(key, parts, writer, parked, journal);
+                    spsc = crate::queues::verus::growing_spsc::spsc_bounded(
+                        key, assemble(key, parts, writer, parked, journal),
+                    );
                     published = (prior.head, after_head, write);
                 }
             });

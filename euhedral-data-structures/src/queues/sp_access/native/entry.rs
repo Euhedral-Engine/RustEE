@@ -13,15 +13,33 @@ use super::super::verus::{
     ProducerTickets, cache_fields, marker_fields, ticket_fields,
 };
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::PhysicalInvariant;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::entry_markers::{
+    ActiveClaim, MarkerInvariant, close_active_bound, open_active_bound,
+};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_spsc::{
+    GrowingWriterMeta, GrowingWriterToken, growing_record_entry, spsc_growing, spsc_into_growing,
+};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     LoadData, StoreData, group_view_history, load_acquire, load_relaxed, store_relaxed,
     store_release,
 };
+use euhedral_weak_memory::thread_view::Objective;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::create_open_invariant_credit;
+use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 
 verus! {
-broadcast use {group_view_history, ticket_fields, marker_fields, cache_fields};
+broadcast use {group_view_history, group_thread_view_axioms, ticket_fields, marker_fields, cache_fields};
 }
 
 #[verus_verify]
@@ -256,8 +274,9 @@ impl ChunkEntry {
         no_unwind
     )]
     #[allow(
+        dead_code,
         clippy::unused_unit,
-        reason = "Verus returns the marker read receipt with unit"
+        reason = "Verus returns the marker read receipt with unit and tests observe directly"
     )]
     pub(in crate::queues) fn observe(&self, waiting: &mut bool) {
         let (entered, _read) = verus_exec_expr! {{
@@ -276,6 +295,109 @@ impl ChunkEntry {
         }
         proof_with! { |= _read }
         ()
+    }
+
+    /// Observes a growing chunk's shared entry marker and records entry in the SPSC protocol.
+    #[inline(always)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        clippy::unused_unit,
+        reason = "the marker and SPSC invariants vanish from native code"
+    )]
+    #[verus_spec(
+        with Tracked(marker): Tracked<&MarkerInvariant>, Tracked(active): Tracked<&ActiveClaim>,
+            Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
+            Tracked(writer): Tracked<&mut PhysicalWriter>,
+            Tracked(wmeta): Tracked<&mut GrowingWriterToken<R, E, V>>,
+            Tracked(cache): Tracked<&mut EntryCache>,
+            Tracked(view): Tracked<&mut ViewSeen>
+        requires
+            !shared.is_bounded(),
+            marker.namespace() != shared.namespace(),
+            active.of(*marker),
+            marker.constant().bound.is_some(),
+            self.loc() == marker.constant().activation.0,
+            marker.constant().head == shared.growing_key().head,
+            marker.constant().bound_loc() == Some(old(wmeta)@.entry_bound),
+            marker.constant().bound_start() == 2 * old(wmeta)@.life_key.first,
+            !marker.constant().bound_initial_entered(),
+            old(writer).id() == shared.growing_key().writer,
+            old(wmeta).id() == shared.growing_key().writer_meta,
+            !old(writer)@.reserved, !old(wmeta)@.entered, !old(wmeta)@.growing,
+            *old(waiting),
+            old(cache).current_for(old(writer)@.tickets),
+            old(cache).owner() == marker.constant().head,
+            old(cache).marker() == Some(marker.constant().activation),
+            old(cache).start() == marker.constant().bound_start(),
+            old(cache).floor().is_none(),
+            old(cache).renewed().is_none(),
+            old(view)@.contains(old(writer)@.seen),
+            old(view)@.contains(marker.constant().bound_reset_seen()),
+        ensures
+            final(writer).id() == old(writer).id(),
+            final(wmeta).id() == old(wmeta).id(),
+            final(view)@.contains(old(view)@),
+            final(cache).owner() == old(cache).owner(),
+            final(cache).marker() == old(cache).marker(),
+            final(cache).start() == old(cache).start(),
+            final(cache).renewed().is_none(),
+            final(cache).current_for(final(writer)@.tickets),
+            final(wmeta)@.entered == !*final(waiting),
+            final(cache).floor().is_some() == !*final(waiting),
+            if *final(waiting) {
+                &&& final(writer)@ == old(writer)@
+                &&& final(wmeta)@ == old(wmeta)@
+                &&& *final(cache) == *old(cache)
+            } else {
+                &&& final(cache).floor() == Some(final(writer)@.floor)
+                &&& final(cache).origin() == final(writer)@.floor
+                &&& final(writer)@ == (WriterProgress {
+                    floor: final(writer)@.floor, seen: final(view)@, ..old(writer)@
+                })
+                &&& final(wmeta)@ == (GrowingWriterMeta { entered: true, ..old(wmeta)@ })
+                &&& final(writer)@.floor.position == 2 * old(wmeta)@.life_key.first
+                &&& final(view)@.contains(final(writer)@.floor.seen)
+            },
+        opens_invariants [marker.namespace(), shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn observe_in_spsc<R: Objective, E: Objective, V>(
+        &self,
+        waiting: &mut bool,
+    ) {
+        let entered;
+        verus_exec_expr! {{
+            open_atomic_invariant!(marker.inner() => mstate => {
+                let ghost before = view@;
+                let tracked (right, claim_auth, seen_auth, bound_var) =
+                    open_active_bound(marker, mstate, active);
+                proof { right.point.get_timestamp_monotonic(before, right.reset_seen@); }
+                let (loaded, _read) = self.0.load(Ordering::Acquire, Tracked(view), Tracked(&right.point));
+                entered = loaded;
+                proof {
+                    if loaded {
+                        assert(_read@.timestamp != right.reset@);
+                        assert(_read@.timestamp == right.latest());
+                        let ghost floor = right.entry@.unwrap().floor;
+                        assert(bound_var@ == Some(floor));
+                        ThreadView::contains_trans(view@, before, writer@.seen);
+                        let tracked credit = create_open_invariant_credit();
+                        open_atomic_invariant_in_proof!(credit => shared.objective().inner() => spsc => {
+                            let tracked parts = spsc_into_growing(spsc, shared.spsc_key());
+                            let tracked next = growing_record_entry(
+                                shared.growing_key(), parts, writer, wmeta, &bound_var, floor, view@,
+                            );
+                            spsc = spsc_growing(shared.growing_key(), next);
+                        });
+                        cache.floor = Some(floor);
+                    } else {
+                        assert(_read@.timestamp == right.reset@);
+                    }
+                    mstate = close_active_bound(marker.constant(), right, claim_auth, seen_auth, bound_var);
+                }
+            });
+        }};
+        *waiting = !entered;
     }
 
     #[inline(always)]

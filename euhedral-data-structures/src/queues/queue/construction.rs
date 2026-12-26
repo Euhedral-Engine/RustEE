@@ -4,7 +4,7 @@
 use super::{Consumer, Core, Producer, Queue, Role, SlotStorage};
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::{BoundedHandleStart, BoundedStart, GrowingStart};
-use crate::queues::core::initial_chunk::InitialChunk;
+use crate::queues::core::initial_chunk::CoreIdentity;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::{MAX_SIZE, rounded_slots};
 use vstd::prelude::*;
@@ -23,7 +23,7 @@ type BornHandles<T, P, C, S> = (
     Queue<T, P, C, S>,
     Producer<T, P, S>,
     Consumer<T, C, S>,
-    Tracked<InitialChunk<T, S>>,
+    Tracked<CoreIdentity>,
     Tracked<ViewSeen>,
     Tracked<ViewSeen>,
 );
@@ -69,14 +69,33 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     /// The original chunk, counters, entry and recycler all belong to this queue.
     pub closed spec fn starts_growing(&self, max: usize, start: GrowingStart<T, S>) -> bool {
-        self.arc().starts_growing(P::MULTI, max, start)
+        &&& start.detached.is_none() == (!P::MULTI && !C::MULTI)
+        &&& self.arc().starts_growing(P::MULTI, max, start)
     }
 
     pub(in crate::queues) proof fn bind_growing(&self, max: usize, start: GrowingStart<T, S>)
         requires self.starts_growing(max, start),
         ensures
+            start.detached.is_none() == (!P::MULTI && !C::MULTI),
             self.arc().starts_growing(P::MULTI, max, start),
             self.arc().ring_layout().slots() == self.configured_ring_slots(),
+    {}
+
+    /// True when this queue carries the single-role SPSC protocol (bounded or growing).
+    pub closed spec fn spsc_ready(&self) -> bool {
+        self.arc().spsc_attached()
+    }
+
+    /// Publication registry identity of this SPSC queue.
+    pub closed spec fn spsc_registry(&self) -> vstd::tokens::InstanceId {
+        self.arc().spsc_registry_id()
+    }
+
+    pub(in crate::queues) proof fn bind_spsc_ready(&self)
+        requires self.spsc_ready(),
+        ensures
+            self.arc().spsc_attached(),
+            self.spsc_registry() == self.arc().spsc_registry_id(),
     {}
 
     pub closed spec fn starts_bounded(&self, capacity: u64, start: BoundedStart<T, S>) -> bool {
@@ -225,6 +244,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         with -> birth: Tracked<GrowingStart<T, S>>
         ensures
             queue.starts_growing(0, birth@),
+            !P::MULTI && !C::MULTI ==> queue.spsc_ready(),
             queue.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             queue.pool_limit() == 0,
             queue.requested_bounded_capacity().is_none(),
@@ -258,31 +278,25 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             queue.pool_limit() == max_pooled_chunks,
             queue.starts_growing(max_pooled_chunks, birth@),
+            !P::MULTI && !C::MULTI ==> queue.spsc_ready(),
     )]
     pub fn with_pool(chunk_size: usize, max_pooled_chunks: usize) -> Self {
         proof_decl! {
+            let ghost attach = !P::MULTI && !C::MULTI;
             let tracked _producer;
             let tracked _producer_seen;
             let tracked _consumer;
             let tracked _consumer_seen;
-            let tracked first_slots;
+            let tracked _reader_lease;
+            let tracked _writer_lease;
+            let tracked birth;
             let tracked pending;
             let tracked access;
-            let tracked words;
-            let tracked entry;
-            let tracked first_owner;
-            let tracked recycler;
         }
         let core = {
-            proof_with! { Ghost(P::MULTI) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(first_slots), Tracked(pending), Tracked(words), Tracked(first_owner), Tracked(entry), Tracked(recycler), Tracked(access)) }
-            Core::new(chunk_size, max_pooled_chunks, false, false)
+            proof_with! { Ghost(P::MULTI), Ghost(attach) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_reader_lease), Tracked(_writer_lease), Tracked(birth), Tracked(pending), Tracked(access)) }
+            Core::new_growing(chunk_size, max_pooled_chunks, false, false)
         };
-        proof_decl! {
-            core.first_owner_head(first_slots.0@, first_owner);
-            let tracked birth = GrowingStart {
-                slots: first_slots, words, owner: first_owner, entry, recycler,
-            };
-        }
         let queue = {
             proof_with! { Tracked(pending), Tracked(access) }
             Self::from_core(core)
@@ -291,7 +305,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         queue
     }
 
-    /// Keep the original head permission while comparing partition identities.
+    /// Keep the original core identity while comparing partition identities.
     #[inline(always)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
@@ -300,22 +314,23 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == max_pooled_chunks,
-            out.1@.head_cell() == out.0.arc().head_chunk_id(),
+            out.1@.valid(),
+            out.1@.id() == out.0.arc().identity(),
     )]
     pub(in crate::queues) fn born_checked(
         chunk_size: usize,
         max_pooled_chunks: usize,
-    ) -> (Self, Tracked<InitialChunk<T, S>>) {
+    ) -> (Self, Tracked<CoreIdentity>) {
         proof_decl! { let tracked birth; }
         let queue = {
             proof_with! { => Tracked(birth) }
             Self::with_pool(chunk_size, max_pooled_chunks)
         };
         proof! { queue.bind_growing(max_pooled_chunks, birth); }
-        (queue, verus_exec_expr! { Tracked(birth.owner) })
+        (queue, verus_exec_expr! { Tracked(birth.identity) })
     }
 
-    /// Keep the original head permission alongside the initial handles.
+    /// Keep the original core identity alongside the initial handles.
     #[inline(always)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
@@ -324,7 +339,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == max_pooled_chunks,
-            out.3@.head_cell() == out.0.arc().head_chunk_id(),
+            out.3@.valid(),
+            out.3@.id() == out.0.arc().identity(),
             !P::MULTI ==> out.1.droppable(out.4@@),
             !C::MULTI ==> out.2.droppable(out.5@@),
             out.0.issued_producer(&out.1),
@@ -348,7 +364,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue,
             producer,
             consumer,
-            verus_exec_expr! { Tracked(birth.owner) },
+            verus_exec_expr! { Tracked(birth.identity) },
             verus_exec_expr! { Tracked(produced) },
             verus_exec_expr! { Tracked(consumed) },
         )
@@ -369,6 +385,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             queue.configured_ring_slots() > capacity,
             queue.starts_bounded_free(capacity as u64, start@),
+            !P::MULTI && !C::MULTI ==> queue.spsc_ready(),
             P::MULTI || C::MULTI
                 ==> (forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)),
             P::MULTI || C::MULTI
@@ -420,6 +437,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<GrowingStart<T, S>>)
         ensures
             out.0.starts_growing(0, seen.2@),
+            !P::MULTI && !C::MULTI ==> out.0.spsc_ready()
+                && out.1.spsc_attached_at(seen.0@@)
+                && out.1.spsc_registry() == out.0.spsc_registry()
+                && out.1.spsc_ticket() == 0,
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == 0,
             out.0.issued_producer(&out.1),
@@ -458,6 +479,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
             out.0.starts_growing(max_pooled_chunks, seen.2@),
+            !P::MULTI && !C::MULTI ==> out.0.spsc_ready()
+                && out.1.spsc_attached_at(seen.0@@)
+                && out.1.spsc_registry() == out.0.spsc_registry()
+                && out.1.spsc_ticket() == 0,
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == max_pooled_chunks,
             out.0.issued_producer(&out.1),
@@ -475,30 +500,23 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         max_pooled_chunks: usize,
     ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         proof_decl! {
+            let ghost attach = !P::MULTI && !C::MULTI;
             let tracked producer;
             let tracked producer_seen;
             let tracked consumer;
             let tracked consumer_seen;
-            let tracked first_slots;
+            let tracked reader_lease;
+            let tracked writer_lease;
+            let tracked birth;
             let tracked pending;
             let tracked access;
-            let tracked words;
-            let tracked entry;
-            let tracked first_owner;
-            let tracked recycler;
         }
         let core = {
-            proof_with! { Ghost(P::MULTI) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(first_slots), Tracked(pending), Tracked(words), Tracked(first_owner), Tracked(entry), Tracked(recycler), Tracked(access)) }
-            Core::new(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
+            proof_with! { Ghost(P::MULTI), Ghost(attach) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(writer_lease), Tracked(birth), Tracked(pending), Tracked(access)) }
+            Core::new_growing(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
-        proof_decl! {
-            core.first_owner_head(first_slots.0@, first_owner);
-            let tracked birth = GrowingStart {
-                slots: first_slots, words, owner: first_owner, entry, recycler,
-            };
-        }
         let out = {
-            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(None), Tracked(None), Tracked(access) }
+            proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(reader_lease), Tracked(writer_lease), Tracked(access) }
             Self::from_core_with_handles(core)
         };
         proof! {
@@ -508,6 +526,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.2.can_use_at(consumer_seen@);
             out.1.can_release_at(producer_seen@);
             out.2.can_release_at(consumer_seen@);
+            if attach {
+                out.0.bind_spsc_ready();
+                let ghost wid = out.1.arc().spsc_writer_id();
+                assert forall |id| #[trigger] out.1.arc().writer_enrolled(id) implies
+                    crate::queues::WriterLease::writer_id(out.1.carried_writer()) == Some(id) by {
+                    out.1.arc().writer_enrollment_unique(id, wid);
+                };
+                out.1.bind_writer_enrollment();
+                out.1.expose_spsc_attached(producer_seen@);
+            }
         }
         proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth)) }
         out
@@ -529,6 +557,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             out.0.configured_ring_slots() > capacity,
             out.0.starts_bounded_with_handles(capacity as u64, seen.2@, &out.2),
+            !P::MULTI && !C::MULTI ==> out.0.spsc_ready()
+                && out.1.spsc_attached_at(seen.0@@)
+                && out.1.spsc_registry() == out.0.spsc_registry()
+                && out.1.spsc_ticket() == 0,
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
             out.0.writer_starts_here(seen.2@, &out.1),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@) && out.2.droppable(seen.1@@),
@@ -587,6 +619,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.1.can_use_at(producer_seen@);
             out.1.can_release_at(producer_seen@);
             out.0.bind_writer_start(startup, &out.1);
+            if attach {
+                out.0.bind_spsc_ready();
+                let ghost wid = out.1.arc().spsc_writer_id();
+                assert forall |id| #[trigger] out.1.arc().writer_enrolled(id) implies
+                    crate::queues::WriterLease::writer_id(out.1.carried_writer()) == Some(id) by {
+                    out.1.arc().writer_enrollment_unique(id, wid);
+                };
+                out.1.bind_writer_enrollment();
+                out.1.expose_spsc_attached(producer_seen@);
+            }
             out.2.can_use_at(consumer_seen@);
             out.2.can_release_at(consumer_seen@);
         }

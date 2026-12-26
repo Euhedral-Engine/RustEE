@@ -15,24 +15,30 @@ multi-producer request and its reserved item count by the available input.
 
 The [source audit](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
 pins the batch loop and its one callback per index and item. It also
-pins both producer entries, the native fill loops, and
-the multi-producer reservation dispatch. A normal reservation takes the
-minimum of the outstanding request and room. A resize claims one item
-from a nonempty request. The native loops connect these limits to each
-checked batch. They also supply the slot publications. The checked
+pins the multi-producer entry, native `mp_fill`, and multi-producer
+reservation dispatch. Single-producer `Producer::fill` and `Core::sp_fill`
+are verified directly by Verus in
+[role_types/single_producer.rs](../../src/queues/queue/role_types/single_producer.rs)
+and [assembly/single_producer.rs](../../src/queues/core/assembly/single_producer.rs),
+proving exact prefix consumption (`final(items)@ == old(items)@.skip(taken)`),
+per-item `SpscEnqueue` receipts, and full consumption on unbounded queues.
+A normal multi-producer reservation takes the minimum of the outstanding
+request and room; a resize claims one item from a nonempty request. The
+audited multi-producer loop connects these limits to each checked batch and
+supplies its slot publications. The checked
 [producer credit](single-producer-credit.md) and
 [reservation and resize](multi-producer-resize.md) cover their own protocol
 obligations.
 
-The [native fill loops](../../src/queues/core.rs) can stop with pending
+The fill loops can stop with pending
 items only when the single producer gets no room or the multi-producer
 reservation reports full. Both outcomes require a bounded queue. A
 producer may still see no free slot while a consumer publishes space or
 if the consumer advances after the sample. The loop leaves the remaining
 items in order. On an unbounded queue, a normal return consumes every item
-and returns the original length. This follows from the audited loop exits
-and the checked cursor contracts. Verus does not verify the complete
-public loops or prove that retries terminate.
+and returns the original length. For single-producer queues this is proven
+directly by Verus; for multi-producer queues it follows from the audited loop
+exits and checked cursor contracts (without proving retry termination).
 
 [Public tests](../../tests/queue_model.rs) call both producer operations
 inside a drain callback before the consumer publishes its head. They

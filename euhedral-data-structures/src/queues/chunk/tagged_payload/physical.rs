@@ -172,6 +172,7 @@ impl<T> TaggedBoundedState<T> {
 
     pub(in crate::queues) closed spec fn matches_physical_slots(&self) -> bool {
         let key = self.shared_key();
+        &&& self.slots.is_bounded()
         &&& self.has_typed_custody()
         &&& key.registry == Some(self.registry.id())
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: TaggedSlot<T>| slot.bounded_word())
@@ -249,6 +250,7 @@ impl<T> TaggedBoundedState<T> {
         requires self.matches_core(core),
         ensures
             core.retains_slot_values(self.slot_values()),
+            shared.is_bounded(),
             shared.constant() == self.shared_key(),
             shared.constant().window == self.window_key(),
             shared.namespace() == self.namespace(),
@@ -259,6 +261,33 @@ impl<T> TaggedBoundedState<T> {
             shared.constant().payload == crate::queues::chunk::tagged_allocation::tagged_payload_word(),
             shared.constant().claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point))),
             shared.constant().reader == self.reader_id(),
+            shared.constant().writer == self.writer_id(),
+            shared.constant().parking == self.reader_parking_id(),
+            shared.constant().initial == self.initial_view(),
+            shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
+                records(self.slot_values(), i, right, point, message)),
+            shared.constant().vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView|
+                tagged_vacancy(self.slot_values(), i, right, seen)),
+    {
+        &self.slots
+    }
+
+    pub(in crate::queues::chunk) proof fn borrow_slots_physical<'a>(
+        tracked &'a self,
+    ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>)
+        requires self.matches_physical_slots(),
+        ensures
+            shared.is_bounded(),
+            shared.constant() == self.shared_key(),
+            shared.constant().window == self.window_key(),
+            shared.namespace() == self.namespace(),
+            shared.constant().window.cells == physical_cells(self.slot_values(),
+                |slot: TaggedSlot<T>| slot.bounded_word()),
+            shared.constant().vacancy == crate::queues::queue_utils::EMPTY,
+            shared.constant().payload == crate::queues::chunk::tagged_allocation::tagged_payload_word(),
+            shared.constant().claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point))),
+            shared.constant().reader == self.reader_id(),
+            shared.constant().registry == Some(self.registry_id()),
             shared.constant().writer == self.writer_id(),
             shared.constant().parking == self.reader_parking_id(),
             shared.constant().initial == self.initial_view(),
@@ -285,7 +314,7 @@ impl<T> TaggedBoundedState<T> {
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
             out.2@.contains(seen@), out.2@.contains(allocation_seen@),
             out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
-            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None }),
+            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
     {
         assert(key.cells =~= physical_cells(values, |slot: TaggedSlot<T>| slot.bounded_word()));
         let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen@);

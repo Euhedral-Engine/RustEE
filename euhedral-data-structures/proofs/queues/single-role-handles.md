@@ -89,7 +89,8 @@ chunk, linking it and installing it as the producer's new chunk require
 that receiver.
 
 The [offer dispatch audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
-checks the plain Rust entry points and the single-producer growth branch.
+checks the verified single-producer entry points, forbids plain duplicates in
+`core.rs` and `queue/spsc.rs`, and audits multi-producer dispatch.
 When the single producer exhausts its bounded credit, it attempts a
 [credit refresh](single-producer-credit.md). If that returns `None`,
 `offer` returns the original item in `Err`. The unbounded path either
@@ -108,13 +109,16 @@ always accepts the item. The [fill loops](vector-prefix-fill.md) use
 the same room decisions. These are normal-return properties, with no
 termination guarantee.
 
-Verus checks the growth decision and receiver invariant. The separate
-[bounded SPSC proof](../../src/queues/queue/role_types/bounded_offer.rs)
-establishes [the original item on refusal](../../src/queues/chunk/bounded_offer.rs)
-under its writer and slot ownership requirements. The public calls use
-the plain dispatch above. Source checks rely on review for name resolution
-and raw chunk provenance. Verus does not check the complete public methods,
-their admission limits or their FIFO behavior.
+Verus checks the growth decision, the receiver invariant, and the complete
+public single-producer [offer and fill methods](../../src/queues/queue/role_types/single_producer.rs)
+along with their [Core implementation](../../src/queues/core/assembly/single_producer.rs)
+across both bounded and growing queues and both slot layouts (`TaggedSlot<T>`
+and `PointerSlot<T>`). Constructor-rooted clients in
+[spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs) verify `offer`,
+`fill`, chunk growth, refusal with the original item unchanged, bounded partial
+suffix preservation, `release_claim`, and re-checkout through `try_producer`.
+Multi-producer public `offer` and `fill` still use the audited native dispatch
+above.
 
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved
@@ -136,9 +140,10 @@ after an ordered thread handoff, and reacquisition after unwind.
 Each role defines one predicate, `droppable(view)`, equal to the precondition of the
 proven `release_claim`. The dispatch assumes it: Rust calls the hook once, and the handle is
 droppable under the dropping thread's view. The proven operations that return or change a
-handle ensure it: the bounded constructors, bounded offer, bounded poll, the bounded peeks of
-the compact slot type, and the checked resume of a parked front. The unbounded constructors and
-the partitioned checkouts have no `droppable` contract yet.
+handle ensure it: the bounded constructors, growing SPSC producer constructors and
+`try_producer`, single-producer `offer` and `fill`, bounded poll, the bounded peeks of
+the compact slot type, and the checked resume of a parked front. Growing consumer handles
+and partitioned checkouts have no `droppable` contract yet.
 
 A consumer stays droppable under any later view that includes the original
 one. For a peeked compact front, the reader is lent to the front, the

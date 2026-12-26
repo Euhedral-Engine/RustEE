@@ -19,7 +19,9 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::verus::{StagedSuccessor, SuccessorRead, acquired_link, published_link};
+use super::verus::{StagedShare, StagedSuccessor, SuccessorRead, acquired_link, published_link};
+#[cfg(verus_keep_ghost)]
+use vstd::resource::frac_opt::Frac;
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::raw_owner::ChunkLease;
@@ -309,6 +311,94 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
                 assert(original.pointer().addr() != 0);
                 assert(occurrence.cell.matches(*point));
                 let tracked pair = StagedSuccessor::seal(sealed, occurrence, *point);
+                staged = pair.0;
+                staged_link = pair.1;
+                receipt = write;
+            }
+        }};
+        proof_with! { |= (Tracked(staged), Tracked(staged_link), Ghost(receipt)) }
+        ()
+    }
+
+    #[inline(always)]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the staged successor share"
+    )]
+    #[verus_spec(
+        with Tracked(point): Tracked<&mut AtomicPointsTo<*mut Chunk<T, S>>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(share): Tracked<Frac<ChunkLease<T, S>>>, Tracked(ready): Tracked<ViewSeen>,
+            Tracked(entry): Tracked<Option<&EntryRight>>,
+            Ghost(slot): Ghost<CellId>, Ghost(empty): Ghost<nat>
+            -> staged: (Tracked<StagedShare<T, S>>, Tracked<StagedLink<Chunk<T, S>>>, Ghost<StoreData>)
+        requires
+            self.loc() == old(point).loc(),
+            old(point).hist().is_max_timestamp(empty),
+            old(point).hist().get_value(empty) == Some(ptr::null_mut::<Chunk<T, S>>()),
+            old(point).get_timestamp(old(view)@) matches Some(seen) && empty <= seen,
+            share.resource().binds(raw), raw == share.resource().pointer(), raw.addr() != 0,
+            ready@ == share.resource().initialized_at(),
+            entry matches Some(right) ==> {
+                &&& right.valid()
+                &&& share.resource().chunk_value().entry_location() == right.activation().0
+                &&& old(view)@.contains(right.reset_seen())
+            },
+        ensures
+            final(point).loc() == self.loc(),
+            staged.0@.matches(*final(point)),
+            staged.0@.write().cell.loc() == self.loc(),
+            staged.0@.custody() == share,
+            staged.0@.write().cell.lease == share.resource().allocation_identity(),
+            staged.0@.write().cell.lease.pointer() == raw,
+            staged.0@.write().cell.stored_at() == final(view)@,
+            staged.0@.write().slot == slot,
+            staged.0@.write().activation == successor_activation(entry),
+            staged.2@.order == Ordering::Relaxed,
+            staged.2@.timestamp == staged.0@.write().cell.stamp(),
+            staged.1@.write() == staged.0@.write(), staged.1@.source().is_none(),
+            staged.1@.write().cell.matches(*final(point)),
+            empty < staged.2@.timestamp,
+            final(view)@.contains(old(view)@),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn stage_share(&self, raw: *mut Chunk<T, S>) {
+        proof_decl! {
+            share.resource().expose_allocation_identity();
+            let ghost original = share.resource().allocation_identity();
+            let ghost prior = *point;
+            let ghost incoming = view@;
+            let ghost initialized = ready@;
+            let tracked joined = view.join(ready);
+            let tracked (sealed, seen) = ViewAt::new_incl(share, joined);
+            *view = seen;
+            let ghost before = view@;
+            ThreadView::contains_trans(before, joined@, initialized);
+            point.get_timestamp_monotonic(before, incoming);
+            let tracked staged;
+            let tracked staged_link;
+            let ghost receipt;
+        }
+        verus_exec_expr! {{
+            let Ghost(write) = self.atomic.store(raw, Ordering::Relaxed, Tracked(view), Tracked(point));
+            proof {
+                assert(write.order == Ordering::Relaxed);
+                assert(store_relaxed(prior, *point, before, view@, raw, write.timestamp, write.message_view));
+                successor_store_is_latest(prior, *point, empty, raw, before, view@, write);
+                ThreadView::contains_trans(view@, before, initialized);
+                let ghost when = (self.loc(), write.timestamp, view@);
+                let ghost occurrence = SuccessorWrite {
+                    cell: CellLease { lease: original, write: Ghost(when) },
+                    slot, activation: successor_activation(entry),
+                };
+                assert(occurrence.cell.loc() == point.loc());
+                assert(point.hist().is_max_timestamp(write.timestamp));
+                assert(point.hist().value(write.timestamp) == original.pointer());
+                assert(point.get_timestamp(view@) matches Some(timestamp) && write.timestamp <= timestamp);
+                assert(view@.contains(original.initialized_at()));
+                assert(original.pointer().addr() != 0);
+                assert(occurrence.cell.matches(*point));
+                let tracked pair = StagedShare::seal(sealed, occurrence, *point);
                 staged = pair.0;
                 staged_link = pair.1;
                 receipt = write;

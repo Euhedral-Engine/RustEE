@@ -2,6 +2,8 @@
 //! Attachment of the original actors to initially free bounded role flags.
 
 use super::Core;
+#[cfg(verus_keep_ghost)]
+use super::growing_protocol::BoundedSpscMeta;
 use crate::queues::chunk::SlotStorage;
 use vstd::prelude::*;
 
@@ -30,6 +32,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             &&& self.reader_parking_id() == S::parking_id(self.bounded_state())
             &&& S::parking_start_available(self.bounded_state())
             &&& self.writer_enrolled(actors.writer.id())
+            &&& self.bounded_spsc_attached()
+            &&& self.spsc_attached()
+            &&& self.spsc_writer_id() == actors.writer.id()
             &&& self.role_fields().producer_flag().writer_head() == Some(actors.key@.head)
             &&& self.role_fields().consumer_flag().initial_reader_view() == Some(actors.slots_seen@)
             &&& self.role_fields().producer_flag().initial_reader_view() == Some(startup.producer_startup@)
@@ -67,7 +72,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             !attach ==> old(self).role_fields().consumer_flag().ready()
                 && old(self).role_fields().consumer_flag().initial_reader_view().is_none()
                 && old(self).role_fields().producer_flag().ready()
-                && old(self).role_fields().producer_flag().initial_reader_view().is_none(),
+                && old(self).role_fields().producer_flag().initial_reader_view().is_none()
+                && old(self).role_fields().producer_flag().initial_writer_start().is_none(),
         ensures
             final(self).starts_with_free_reader(capacity, attach, prepared@),
 
@@ -119,16 +125,28 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             use_type_invariant(&*self);
             *self.bounded_protocol.borrow_mut() = protocol;
             *self.bounded_reader_enrollment.borrow_mut() = _receipt.get();
-            self.retain_pending_adoption(&prior, pending);
-            self.expose_bounded_state();
-            assert(self.starts_with_handles(capacity, attach, prepared));
-            assert(self.role_fields().consumer_flag().ready());
             if attach {
                 let ghost actors = prepared.attached.unwrap();
+                self.bounded_meta = Ghost(Some(BoundedSpscMeta {
+                    binding: actors.binding@,
+                    key: actors.key@,
+                    reader: actors.reader.id(),
+                    writer: actors.writer.id(),
+                    initial: actors.slots_seen@,
+                }));
+                self.expose_bounded_meta();
+                self.retain_pending_adoption(&prior, pending);
+                self.expose_bounded_state();
                 self.bind_reader_enrollment(actors.reader.id(), parking_id);
                 self.bind_writer_enrollment(actors.writer.id());
+                assert(self.starts_with_handles(capacity, attach, prepared));
+                assert(self.role_fields().consumer_flag().ready());
                 assert(self.role_fields().consumer_flag().initial_reader_view() == Some(actors.slots_seen@));
             } else {
+                self.retain_pending_adoption(&prior, pending);
+                self.expose_bounded_state();
+                assert(self.starts_with_handles(capacity, attach, prepared));
+                assert(self.role_fields().consumer_flag().ready());
                 assert(self.without_reader_enrollment());
                 assert(self.role_fields().consumer_flag().initial_reader_view().is_none());
             }

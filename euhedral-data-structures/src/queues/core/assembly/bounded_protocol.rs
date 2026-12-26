@@ -1,6 +1,8 @@
 // verus: proven
 //! Persistent typed slot custody attached to the bounded Core before sharing.
 
+#[cfg(verus_keep_ghost)]
+use super::growing_protocol::BoundedSpscMeta;
 use super::{Core, SlotStorage};
 use vstd::prelude::*;
 
@@ -62,6 +64,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         Tracked(self.bounded_protocol.borrow())
     }
 
+    pub(super) proof fn borrow_bounded_state<'a>(tracked &'a self) -> (tracked state: &'a S::BoundedProtocol)
+        requires !self.without_bounded_protocol(),
+        ensures *state == self.bounded_state(),
+    {
+        self.bounded_protocol.borrow().tracked_borrow()
+    }
+
     pub(in crate::queues) open spec fn bounded_writer_activation(&self, actors: BoundedActors<T, S>) -> bool {
         let writer = actors.writer@;
         let tickets = writer.tickets;
@@ -119,6 +128,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& S::parking_start_available(protocol)
                 &&& actors.reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: actors.slots_seen@ })
                 &&& actors.writer@.end == 0 &&& !actors.writer@.reserved &&& actors.writer@.pending_refresh.is_none()
+                &&& actors.writer@.initial == actors.slots_seen@ &&& actors.writer@.park_token.is_none()
                 &&& actors.writer@.floor == actors.entry.origin()
                 &&& actors.writer@.seen == actors.words_seen@
                 &&& initial_producer_state(actors.key@, actors.initial_head, actors.writer@.tickets, actors.entry, actors.words_seen@)
@@ -221,6 +231,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 && receipt.id() == self.role_fields().producer_flag().enrollment_id()
                 && receipt@ == Some(writer),
         ensures self.writer_enrolled(writer),
+    {}
+
+    pub(in crate::queues) proof fn writer_enrollment_unique(&self, a: Loc, b: Loc)
+        requires self.writer_enrolled(a), self.writer_enrolled(b),
+        ensures a == b,
     {}
 
     #[inline(always)]
@@ -493,6 +508,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& final(self).role_fields().producer_flag().writer_head() == Some(lease.progress().head())
                 &&& lease.progress().writer() == actors.writer &&& lease.progress().entry() == actors.entry
                 &&& lease.progress().required_view() == prepared@.0.producer_startup@
+                &&& final(self).bounded_spsc_attached()
+                &&& final(self).spsc_attached()
+                &&& final(self).spsc_writer_id() == actors.writer.id()
             },
             final(self).role_fields() == old(self).role_fields(),
             final(self).ring_layout() == old(self).ring_layout(),
@@ -560,6 +578,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_with! { Tracked(writer_request) => Tracked(writer_enrollment) }
             flag.enroll_initial_held_writer();
         }
+        let _ = super::padded_get(&self.config).window();
         proof_decl! {
             let tracked (producer, writer, writer_receipt) = if writer_enrollment.is_some() {
                 let tracked (right, lease, receipt) = writer_enrollment.tracked_unwrap();
@@ -581,6 +600,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             *self.bounded_protocol.borrow_mut() = protocol;
             if attach {
                 let ghost actors = startup.attached.unwrap();
+                self.bounded_meta = Ghost(Some(BoundedSpscMeta {
+                    binding: actors.binding@,
+                    key: actors.key@,
+                    reader: actors.reader.id(),
+                    writer: actors.writer.id(),
+                    initial: actors.slots_seen@,
+                }));
+                self.expose_bounded_meta();
                 self.bind_reader_enrollment(actors.reader.id(), S::parking_id(self.bounded_state()));
                 self.bind_writer_enrollment(actors.writer.id());
             }

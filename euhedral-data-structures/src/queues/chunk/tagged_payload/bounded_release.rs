@@ -97,11 +97,12 @@ impl<T> TaggedSlot<T> {
             let ghost i = shared.constant().index(writer@.end);
         }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
                 proof {
+                    let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
                     let tracked (reserved, right, empty, Ghost(floor)) =
                         lend_rear_vacancy(core, shared.constant(), live, writer, view@, role);
-                    live = reserved;
+                    spsc = crate::queues::verus::growing_spsc::spsc_bounded(shared.constant(), reserved);
                     rear = right;
                     vacancy = empty;
                     required = floor;
@@ -168,10 +169,11 @@ impl<T> Core<T, TaggedSlot<T>> {
             let tracked receipt;
         }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => state => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
                 proof {
+                    let tracked state = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
                     let tracked (next, parked) = park_reader(shared.constant(), state, reader);
-                    state = next;
+                    spsc = crate::queues::verus::growing_spsc::spsc_bounded(shared.constant(), next);
                     receipt = parked;
                 }
             });

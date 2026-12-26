@@ -62,6 +62,10 @@ mod actual_role_ordered_view;
 mod bounded_activation;
 
 #[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/spsc_producer.rs"]
+mod spsc_producer;
+
+#[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/mp_custody.rs"]
 mod mp_custody;
 
@@ -69,6 +73,8 @@ mod mp_custody;
 #[path = "../../tests/unit/queues/core/raw_chunk_retirement.rs"]
 mod raw_chunk_retirement;
 
+#[cfg(verus_keep_ghost)]
+pub use queue::role_types::SpscEnqueue;
 pub use queue::{
     Consumer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSpmcQueue,
     PointerSpscQueue, Producer, Queue, QueuedBatch, Role, Single, Sink, SpmcQueue, SpscQueue,
@@ -89,6 +95,10 @@ const _: fn() = || {
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::activation::GrowingDetached<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::GrowingStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
@@ -103,6 +113,18 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::chunk_link::SlotRight<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::growing_protocol::GrowingConsumerStart<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::growing_protocol::cursor::ProducerCursor<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::single_producer::state::CursorBody<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;

@@ -40,7 +40,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         opens_invariants [old(self).arc().role_fields().producer_flag().namespace()]
         no_unwind
     )]
-    pub(super) fn release_claim(&mut self) {
+    pub(in crate::queues) fn release_claim(&mut self) {
         let flag = self.core.role_flags().producer();
         proof! {
             self.bind_arc();
@@ -112,7 +112,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         opens_invariants any
         no_unwind
     )]
-    pub(super) fn release_claim(&mut self) {
+    pub(in crate::queues) fn release_claim(&mut self) {
         let flag = self.core.role_flags().consumer();
         let _protocol = self.core.borrow_bounded_protocol();
         proof! {

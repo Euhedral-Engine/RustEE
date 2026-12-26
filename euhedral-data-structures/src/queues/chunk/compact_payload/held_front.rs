@@ -401,6 +401,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         slot: &PointerSlot<T>, protocol: &CompactBoundedState<T>, view: ThreadView,
     ) -> (tracked restored: RestoredCompactFront<T>)
         requires
+            shared.is_bounded(),
             shared.constant() == protocol.shared_key(),
             shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
             old(reader).id() == shared.constant().reader,
@@ -538,6 +539,7 @@ impl<T: CompactPointer> RestoredCompactFront<T> {
         slot: &PointerSlot<T>, protocol: &CompactBoundedState<T>, view: ThreadView,
     ) -> (tracked held: HeldCompactFront<T>)
         requires
+            shared.is_bounded(),
             shared.constant() == protocol.shared_key(),
             shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
             old(reader).id() == shared.constant().reader,
@@ -566,6 +568,7 @@ impl<T: CompactPointer> RestoredCompactFront<T> {
         core: &Core<T, PointerSlot<T>>, view: ThreadView,
     ) -> (tracked held: HeldCompactFront<T>)
         requires
+            shared.is_bounded(),
             !core.without_bounded_protocol(), core.compact_bounded_protocol().matches_core(core),
             shared.constant() == core.compact_bounded_protocol().shared_key(),
             shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),

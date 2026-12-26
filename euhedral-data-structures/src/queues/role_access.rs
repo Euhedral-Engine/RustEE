@@ -159,10 +159,13 @@ impl RoleFlag {
 
     pub(super) closed spec fn initial_writer_start(&self) -> Option<(nat, ThreadView)> { self.0.initial_writer_start() }
 
+    pub(super) closed spec fn initial_free_view(&self) -> Option<ThreadView> { self.0.initial_free_view() }
+
     pub(super) open spec fn covers_startup(&self, view: ThreadView) -> bool {
         self.initial_reader_view() matches Some(initial) ==> view.contains(initial)
     }
 
+    #[allow(dead_code, reason = "used by Verus role-access proof clients")]
     #[inline(always)]
     fn new(
         held: bool, Ghost(reader_head): Ghost<Option<CellId>>, Ghost(writer_head): Ghost<Option<CellId>>,
@@ -183,6 +186,38 @@ impl RoleFlag {
             initialized_for(&flag, initialized, held),
     {
         let (claim, Tracked(initial), seen, access) = QueueClaim::initialize(held, Ghost(reader_head), Ghost(writer_head), Ghost(defer_free));
+        let tracked right = if held {
+            Some(RoleRight { read: None, cell: claim.loc(), writer_role: writer_head.is_some(), claim: initial.tracked_unwrap() })
+        } else {
+            None
+        };
+        (Self(claim), (Tracked(right), seen), access)
+    }
+
+    #[inline(always)]
+    fn new_covered(
+        held: bool, Ghost(reader_head): Ghost<Option<CellId>>, Ghost(writer_head): Ghost<Option<CellId>>,
+        Ghost(defer_free): Ghost<bool>, Tracked(covering): Tracked<ViewSeen>,
+    )
+        -> ((flag, initialized, access): (Self, InitialRole, Tracked<Checkout>))
+        requires
+            reader_head.is_some() ==> writer_head.is_none(),
+            defer_free ==> !held && (reader_head.is_some() || writer_head.is_some()),
+        ensures
+            flag.namespace() == claim_namespace(), flag.reader_head() == reader_head, flag.writer_head() == writer_head,
+            access@.id() == flag.checkout_id(), access@@.is_none(),
+            flag.ready() == !defer_free,
+            flag.needs_initial_reader() == (defer_free && reader_head.is_some()),
+            flag.needs_initial_writer() == (defer_free && writer_head.is_some()),
+            flag.initial_writer_start().is_none(),
+            flag.initial_reader_view().is_none(),
+            initialized.1@@.contains(covering@),
+            defer_free ==> (flag.initial_free_view() matches Some(v) && v.contains(covering@)),
+            initialized_for(&flag, initialized, held),
+    {
+        let (claim, Tracked(initial), seen, access) = QueueClaim::initialize_covered(
+            held, Ghost(reader_head), Ghost(writer_head), Ghost(defer_free), Tracked(covering),
+        );
         let tracked right = if held {
             Some(RoleRight { read: None, cell: claim.loc(), writer_role: writer_head.is_some(), claim: initial.tracked_unwrap() })
         } else {
@@ -238,6 +273,7 @@ impl RoleFlags {
         &self.consumer
     }
 
+    #[allow(dead_code, reason = "used by Core::new and Verus role-access proof clients")]
     #[inline(always)]
     pub(super) fn with_role_start(
         producer_held: bool, consumer_held: bool, Ghost(head): Ghost<CellId>, Ghost(attach_writer): Ghost<bool>,
@@ -268,6 +304,110 @@ impl RoleFlags {
     }
 
     #[inline(always)]
+    pub(super) fn with_covered_role_start(
+        producer_held: bool, consumer_held: bool, Ghost(head): Ghost<CellId>, Ghost(attach_writer): Ghost<bool>,
+        Ghost(defer_reader): Ghost<bool>, Ghost(defer_writer): Ghost<bool>, Tracked(covering): Tracked<ViewSeen>,
+    ) -> ((flags, initial, access): (Self, (InitialRole, InitialRole), Tracked<Checkout>))
+        requires defer_reader ==> !consumer_held, defer_writer ==> attach_writer && !producer_held,
+        ensures
+            flags.producer_flag().namespace() == claim_namespace(),
+            access@.id() == flags.consumer_flag().checkout_id(), access@@.is_none(),
+            flags.consumer_flag().namespace() == claim_namespace(),
+            flags.consumer_flag().reader_head() == Some(head),
+            !flags.consumer_flag().writer_role(),
+            flags.producer_flag().writer_head() == if attach_writer { Some(head) } else { None },
+            flags.producer_flag().ready() == !defer_writer,
+            flags.producer_flag().needs_initial_writer() == defer_writer,
+            flags.producer_flag().initial_writer_start().is_none(),
+            flags.producer_flag().initial_reader_view().is_none(),
+            defer_writer ==> (flags.producer_flag().initial_free_view() matches Some(v) && v.contains(covering@)),
+            flags.consumer_flag().ready() == !defer_reader,
+            flags.consumer_flag().needs_initial_reader() == defer_reader,
+            flags.consumer_flag().initial_reader_view().is_none(),
+            defer_reader ==> (flags.consumer_flag().initial_free_view() matches Some(v) && v.contains(covering@)),
+            initial.0.1@@.contains(covering@),
+            initial.1.1@@.contains(covering@),
+            initialized_for(&flags.producer_flag(), initial.0, producer_held),
+            initialized_for(&flags.consumer_flag(), initial.1, consumer_held),
+    {
+        let (producer, producer_initial, _) = RoleFlag::new_covered(
+            producer_held, Ghost(None), Ghost(if attach_writer { Some(head) } else { None }),
+            Ghost(defer_writer), Tracked(covering),
+        );
+        let (consumer, consumer_initial, access) = RoleFlag::new_covered(
+            consumer_held, Ghost(Some(head)), Ghost(None), Ghost(defer_reader), Tracked(covering),
+        );
+        (Self { producer, consumer }, (producer_initial, consumer_initial), access)
+    }
+
+    #[inline(always)]
+    pub(super) fn prepare_free_reader_covered(
+        &mut self, Ghost(head): Ghost<CellId>, Tracked(initial): Tracked<Option<PhysicalReader>>,
+    ) -> (receipt: Tracked<Option<ReaderEnrollment>>)
+        requires
+            initial.is_some() ==> old(self).consumer_flag().needs_initial_reader(),
+            initial matches Some(reader) ==> old(self).consumer_flag().reader_head() == Some(head)
+                && !reader@.parked && reader@.at_published_head()
+                && (old(self).consumer_flag().initial_free_view() matches Some(v) && v.contains(reader@.seen)),
+        ensures
+            final(self).producer_flag() == old(self).producer_flag(),
+            initial.is_some() ==> final(self).consumer_flag().ready()
+                && !final(self).consumer_flag().needs_initial_reader()
+                && final(self).consumer_flag().initial_reader_view().is_none(),
+            final(self).consumer_flag().reader_head() == old(self).consumer_flag().reader_head(),
+            final(self).consumer_flag().writer_head() == old(self).consumer_flag().writer_head(),
+            final(self).consumer_flag().id() == old(self).consumer_flag().id(),
+            final(self).consumer_flag().checkout_id() == old(self).consumer_flag().checkout_id(),
+            final(self).consumer_flag().enrollment_id() == old(self).consumer_flag().enrollment_id(),
+            initial.is_none() ==> *final(self) == *old(self),
+            receipt@.is_some() == initial.is_some(),
+            initial matches Some(reader) ==> {
+                &&& receipt@.unwrap().id() == final(self).consumer_flag().enrollment_id()
+                &&& receipt@.unwrap()@ == Some(reader.id())
+                &&& receipt@.unwrap().parking_id().is_none()
+            },
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(&*self); }
+        self.consumer.0.prepare_free_reader_covered(Ghost(head), Tracked(initial))
+    }
+
+    #[inline(always)]
+    pub(super) fn prepare_free_writer_covered(
+        &mut self, Tracked(initial): Tracked<Option<ViewAt<WriterState>>>,
+    ) -> (receipt: Tracked<Option<ReaderEnrollment>>)
+        requires
+            initial.is_some() ==> old(self).producer_flag().needs_initial_writer(),
+            initial matches Some(writer) ==> {
+                &&& writer.value().valid()
+                &&& old(self).producer_flag().writer_head() == Some(writer.value().head())
+                &&& writer.thread_view().contains(writer.value().required_view())
+                &&& (old(self).producer_flag().initial_free_view() matches Some(v) && v.contains(writer.thread_view()))
+            },
+        ensures
+            final(self).consumer_flag() == old(self).consumer_flag(),
+            initial.is_some() ==> final(self).producer_flag().ready()
+                && !final(self).producer_flag().needs_initial_writer()
+                && final(self).producer_flag().initial_writer_start().is_none()
+                && final(self).producer_flag().initial_reader_view().is_none(),
+            final(self).producer_flag().writer_head() == old(self).producer_flag().writer_head(),
+            final(self).producer_flag().id() == old(self).producer_flag().id(),
+            final(self).producer_flag().enrollment_id() == old(self).producer_flag().enrollment_id(),
+            initial.is_none() ==> *final(self) == *old(self),
+            receipt@.is_some() == initial.is_some(),
+            initial matches Some(writer) ==> {
+                &&& receipt@.unwrap().id() == final(self).producer_flag().enrollment_id()
+                &&& receipt@.unwrap()@ == Some(writer.value().writer().id())
+            },
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(&*self); }
+        self.producer.0.prepare_free_writer_covered(Tracked(initial))
+    }
+
+    #[inline(always)]
     pub(super) fn prepare_free_reader(
         &mut self, Ghost(head): Ghost<CellId>, Ghost(parking_id): Ghost<Option<Loc>>, Tracked(initial): Tracked<Option<PhysicalReader>>,
     ) -> (receipt: Tracked<Option<ReaderEnrollment>>)
@@ -275,7 +415,8 @@ impl RoleFlags {
             initial.is_some() == old(self).consumer_flag().needs_initial_reader(),
             initial matches Some(reader) ==> old(self).consumer_flag().reader_head() == Some(head)
                 && !reader@.parked && reader@.at_published_head(),
-            initial.is_none() ==> old(self).consumer_flag().ready(),
+            initial.is_none() ==> old(self).consumer_flag().ready()
+                && old(self).consumer_flag().initial_reader_view().is_none(),
         ensures
             final(self).producer_flag() == old(self).producer_flag(),
             final(self).consumer_flag().ready(), !final(self).consumer_flag().needs_initial_reader(),
@@ -310,7 +451,9 @@ impl RoleFlags {
                 &&& old(self).producer_flag().writer_head() == Some(writer.value().head())
                 &&& writer.thread_view().contains(writer.value().required_view())
             },
-            initial.is_none() ==> old(self).producer_flag().ready(),
+            initial.is_none() ==> old(self).producer_flag().ready()
+                && old(self).producer_flag().initial_reader_view().is_none()
+                && old(self).producer_flag().initial_writer_start().is_none(),
         ensures
             final(self).consumer_flag() == old(self).consumer_flag(),
             final(self).producer_flag().ready(), !final(self).producer_flag().needs_initial_writer(),
@@ -518,7 +661,7 @@ impl RoleFlag {
     #[verus_spec(
         with Tracked(initial): Tracked<Option<(RoleRight, ReaderLease)>>
             -> enrolled: Tracked<Option<(RoleRight, ReaderLease, ReaderEnrollment)>>
-        requires self.ready(), initial matches Some((right, lease)) ==> {
+        requires initial.is_some() ==> self.ready(), initial matches Some((right, lease)) ==> {
             &&& self.reader_role() &&& right.matches(self) &&& right.reader_id().is_none()
             &&& lease.matches(self.id(), right.stamp()) &&& lease.at_published_head() &&& self.reader_head() == Some(lease.head())
         },
@@ -584,7 +727,7 @@ impl RoleFlag {
     #[verus_spec(
         with Tracked(initial): Tracked<Option<(RoleRight, WriterLease)>>
             -> enrolled: Tracked<Option<(RoleRight, WriterLease, ReaderEnrollment)>>
-        requires self.ready(), initial matches Some((right, lease)) ==> {
+        requires initial.is_some() ==> self.ready(), initial matches Some((right, lease)) ==> {
             &&& self.writer_role() &&& right.matches(self) &&& right.writer_id().is_none()
             &&& lease.matches(self.id(), right.stamp()) &&& self.writer_head() == Some(lease.progress().head())
         },

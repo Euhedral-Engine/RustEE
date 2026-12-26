@@ -44,6 +44,8 @@ CORE_STORAGE_PROBE = "euhedral-data-structures/src/queues/mod.rs"
 CORE_STORAGE_TYPES = {
     "euhedral_data_structures::queues::core::assembly::activation::BoundedStart":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::activation::GrowingDetached":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::activation::GrowingStart":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::activation::InitialQueueWords": "",
@@ -52,6 +54,12 @@ CORE_STORAGE_TYPES = {
     "euhedral_data_structures::queues::core::assembly::activation::handles::BoundedHandleStart":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::chunk_link::SlotRight":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::growing_protocol::GrowingConsumerStart":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::growing_protocol::cursor::ProducerCursor":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::single_producer::state::CursorBody":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::initial_chunk::InitialChunk":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",

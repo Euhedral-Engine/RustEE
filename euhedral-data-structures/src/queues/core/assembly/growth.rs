@@ -7,6 +7,8 @@ use vstd::prelude::*;
 verus! {
 
 #[repr(transparent)]
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
 pub(in crate::queues::core) struct Growing<'a, T, S: SlotStorage<T>>(&'a Core<T, S>);
 
 impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {

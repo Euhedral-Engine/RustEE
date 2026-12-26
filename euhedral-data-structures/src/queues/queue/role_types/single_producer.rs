@@ -1,0 +1,198 @@
+// verus: proven
+//! Verified public single-producer `offer` and `fill` operations.
+
+#[cfg(verus_keep_ghost)]
+mod receipt;
+
+#[cfg(verus_keep_ghost)]
+pub use receipt::SpscEnqueue;
+
+use super::{Producer, Single, SlotStorage};
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use crate::queues::WriterLease;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use receipt::wrap_receipt_map;
+
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+} // verus!
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
+    /// Appends `item`. If the producer sees no free slot, a bounded queue may return
+    /// `Err(item)` with the original item unchanged. A consumer may still be publishing
+    /// free space or may free it after the check.
+    /// On an unbounded queue, a normal return is always `Ok(())`. If the producer sees no
+    /// usable slot, the queue may grow even if space exists or opens before linking.
+    #[inline]
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>
+            -> receipt: Tracked<Option<SpscEnqueue<T, S>>>
+        requires
+            old(self).spsc_attached_at(old(view)@),
+        ensures
+            final(self).same_handle_as(old(self)),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).spsc_registry() == old(self).spsc_registry(),
+            final(self).spsc_attached_at(final(view)@),
+            final(self).droppable(final(view)@),
+            final(self).can_use(final(view)@),
+            final(self).can_release(final(view)@),
+            final(self).carries_enrolled_writer(),
+            final(view)@.contains(old(view)@),
+            old(self).requested_bounded_capacity().is_none() ==> result == Ok(()),
+            result.is_ok() == receipt@.is_some(),
+            match result {
+                Ok(()) => {
+                    &&& final(self).spsc_ticket() == old(self).spsc_ticket() + 1
+                    &&& receipt@ matches Some(enq)
+                        && enq.registry() == old(self).spsc_registry()
+                        && enq.ticket() == old(self).spsc_ticket()
+                        && enq.item() == item
+                }
+                Err(returned) => {
+                    &&& returned == item
+                    &&& final(self).spsc_ticket() == old(self).spsc_ticket()
+                }
+            },
+        opens_invariants any
+    )]
+    pub fn offer(&mut self, item: T) -> Result<(), T> {
+        proof_decl! {
+            self.bind_arc();
+            self.bind_custody();
+            self.bind_writer_enrollment();
+            self.expose_spsc_attached(view@);
+            let ghost wid = self.arc().spsc_writer_id();
+            assert(self.arc().writer_enrolled(wid));
+            let tracked role = self.custody.borrow_mut().tracked_take();
+            let tracked lease = self.writer.borrow_mut().tracked_take();
+            let ghost flag = self.arc().role_fields().producer_flag();
+            let tracked state = lease.into_progress(flag.id(), role.stamp());
+            let tracked next_state;
+            let tracked next_role;
+            let tracked raw_receipt;
+        }
+        // SAFETY: this is the only live single-producer handle, and `&mut self` excludes concurrent use.
+        let result = unsafe {
+            proof_with! {
+                Tracked(state), Tracked(role), Tracked(&mut *view)
+                => (Tracked(next_state), Tracked(next_role), Tracked(raw_receipt))
+            }
+            self.core.sp_offer(item)
+        };
+        proof_decl! {
+            let tracked next_lease = WriterLease::bind(flag.id(), next_role.stamp(), next_state);
+            *self.writer.borrow_mut() = Some(next_lease);
+            *self.custody.borrow_mut() = Some(next_role);
+            self.bind_arc();
+            self.bind_custody();
+            self.bind_same_handle(old(self));
+            assert forall |id| #[trigger] self.arc().writer_enrolled(id) implies
+                WriterLease::writer_id(self.carried_writer()) == Some(id) by {
+                self.arc().writer_enrollment_unique(id, wid);
+            };
+            self.bind_writer_enrollment();
+            self.can_use_at(view@);
+            self.can_release_at(view@);
+            self.expose_spsc_attached(view@);
+            let tracked wrapped = if raw_receipt.is_some() {
+                Some(SpscEnqueue::wrap(raw_receipt.tracked_unwrap()))
+            } else {
+                None
+            };
+        }
+        proof_with! { |= Tracked(wrapped) }
+        result
+    }
+
+    /// Moves a prefix of `items` into the queue and returns the number moved.
+    /// A bounded queue may stop when the producer sees no free slot, leaving the remaining
+    /// items in order. A consumer may still be publishing free space or may free it later.
+    /// An unbounded queue may grow when the producer sees no usable slot. On normal
+    /// return it takes all the items and returns the original length.
+    #[inline]
+    #[verus_spec(taken =>
+        with Tracked(view): Tracked<&mut ViewSeen>
+            -> receipts: Tracked<Map<int, SpscEnqueue<T, S>>>
+        requires
+            old(self).spsc_attached_at(old(view)@),
+        ensures
+            final(self).same_handle_as(old(self)),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).spsc_registry() == old(self).spsc_registry(),
+            final(self).spsc_attached_at(final(view)@),
+            final(self).droppable(final(view)@),
+            final(self).can_use(final(view)@),
+            final(self).can_release(final(view)@),
+            final(self).carries_enrolled_writer(),
+            final(view)@.contains(old(view)@),
+            taken <= old(items)@.len(),
+            final(items)@ == old(items)@.skip(taken as int),
+            old(self).requested_bounded_capacity().is_none() ==> taken == old(items)@.len(),
+            final(self).spsc_ticket() == old(self).spsc_ticket() + taken as int,
+            forall |i: int| #[trigger] receipts@.contains_key(i) <==> 0 <= i < taken as int,
+            forall |i: int| 0 <= i < taken as int ==> {
+                let enq = #[trigger] receipts@[i];
+                &&& enq.registry() == old(self).spsc_registry()
+                &&& enq.ticket() == old(self).spsc_ticket() + i
+                &&& enq.item() == old(items)@[i]
+            },
+        opens_invariants any
+    )]
+    pub fn fill(&mut self, items: &mut Vec<T>) -> usize {
+        proof_decl! {
+            self.bind_arc();
+            self.bind_custody();
+            self.bind_writer_enrollment();
+            self.expose_spsc_attached(view@);
+            let ghost wid = self.arc().spsc_writer_id();
+            let ghost reg = self.arc().spsc_registry_id();
+            let ghost incoming = items@;
+            assert(self.arc().writer_enrolled(wid));
+            let tracked role = self.custody.borrow_mut().tracked_take();
+            let tracked lease = self.writer.borrow_mut().tracked_take();
+            let ghost flag = self.arc().role_fields().producer_flag();
+            let tracked state = lease.into_progress(flag.id(), role.stamp());
+            let ghost base_ticket = state.writer()@.end;
+            let tracked next_state;
+            let tracked next_role;
+            let tracked raw_receipts;
+        }
+        // SAFETY: as for `offer`.
+        let taken = unsafe {
+            proof_with! {
+                Tracked(state), Tracked(role), Tracked(&mut *view)
+                => (Tracked(next_state), Tracked(next_role), Tracked(raw_receipts))
+            }
+            self.core.sp_fill(items)
+        };
+        proof_decl! {
+            let tracked next_lease = WriterLease::bind(flag.id(), next_role.stamp(), next_state);
+            *self.writer.borrow_mut() = Some(next_lease);
+            *self.custody.borrow_mut() = Some(next_role);
+            self.bind_arc();
+            self.bind_custody();
+            self.bind_same_handle(old(self));
+            assert forall |id| #[trigger] self.arc().writer_enrolled(id) implies
+                WriterLease::writer_id(self.carried_writer()) == Some(id) by {
+                self.arc().writer_enrollment_unique(id, wid);
+            };
+            self.bind_writer_enrollment();
+            self.can_use_at(view@);
+            self.can_release_at(view@);
+            self.expose_spsc_attached(view@);
+            let tracked wrapped = wrap_receipt_map(
+                raw_receipts, taken as int, reg, base_ticket, incoming,
+            );
+        }
+        proof_with! { |= Tracked(wrapped) }
+        taken
+    }
+}

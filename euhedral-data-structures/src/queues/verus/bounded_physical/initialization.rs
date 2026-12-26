@@ -40,9 +40,9 @@ impl<R: Objective, E: Objective, V> InitializedWindow<R, E, V> {
     pub(in crate::queues) proof fn install(tracked self, namespace: int)
         -> (tracked installed: PhysicalInvariant<R, E, V>)
         requires self.ready(),
-        ensures installed.constant() == self.key(), installed.namespace() == namespace,
+        ensures installed.is_bounded(), installed.constant() == self.key(), installed.namespace() == namespace,
     {
-        ObjectiveInvariant::new(self.key, self.live, namespace)
+        PhysicalInvariant::new(self.key, self.live, namespace)
     }
 }
 
@@ -79,13 +79,13 @@ pub(in crate::queues) proof fn prepare<R: Objective, E: Objective, V>(
         out.0.ready(),
         out.0.key() == (PhysicalKey { window: key, vacancy, payload, claim_history, records, vacant, initial: initialized, reader: out.1.id(), writer: out.2.id(), parking: out.0.key().parking, registry: Some(out.3.id()) }),
         out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initialized }),
-        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor, pending_refresh: None }),
+        out.2@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen, floor, pending_refresh: None, initial: initialized, park_token: None }),
 {
     let tracked (reader, owner) = GhostVarAuth::new(ReaderProgress {
         ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initialized,
     });
     let tracked (writer, writer_owner) = GhostVarAuth::new(WriterProgress {
-        tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor, pending_refresh: None,
+        tickets: window.tickets, end: window.end(), reserved: false, seen: producer_seen, floor, pending_refresh: None, initial: initialized, park_token: None,
     });
     let tracked (publication_instance, publication_registry) = empty_registry();
     let tracked journal = (publication_registry, Map::tracked_empty());

@@ -180,8 +180,9 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
         ThreadView::contains_trans(received@, seen@, read.after);
         point.get_timestamp_monotonic(received@, seen@);
         point.get_timestamp_monotonic(received@, kept.seen);
-        open_atomic_invariant_in_proof!(view_credit => shared.inner() => live => {
-            live = retain_front_view(key, live, reader, &received);
+        open_atomic_invariant_in_proof!(view_credit => shared.objective().inner() => spsc => {
+            let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
+            spsc = crate::queues::verus::growing_spsc::spsc_bounded(key, retain_front_view(key, live, reader, &received));
         });
         let tracked packet = Self {
             held, key: (key, receipt.id()), front: front_claim, flag,

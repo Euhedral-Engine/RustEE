@@ -18,6 +18,8 @@ pub(super) mod tagged_allocation;
 pub(super) mod tagged_payload;
 mod trusted_drop;
 
+pub(super) mod spsc_ops;
+
 use std::ptr;
 use std::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
@@ -34,6 +36,7 @@ pub(in crate::queues) use assembly::vacancy;
 pub(crate) use assembly::{Chunk, ChunkPool};
 pub(super) use boxed_storage::ReceiverFront;
 use boxed_storage::link_types::{LinkPublication, ReleasedSuccessor, StagedLink};
+pub(in crate::queues) use boxed_storage::spsc_ops_types;
 pub use compact_payload::PointerSlot;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, StoreData};
 #[cfg(verus_keep_ghost)]
@@ -176,7 +179,7 @@ pub trait SlotSpec<T>: sealed::Sealed + returned::Publisher<T> + Sized {
     private_interfaces,
     reason = "the sealed slot adapter stays inside the private chunk module"
 )]
-pub trait SlotOps<T>: SlotSpec<T> {
+pub trait SlotOps<T>: SlotSpec<T> + spsc_ops::SpscSlotOps<T> {
     #[allow(clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
     fn initialize_slot() -> (result: (
         Self, Tracked<Self::LinkCell>, Tracked<AtomicPointsTo<Self::MarkerWord>>,

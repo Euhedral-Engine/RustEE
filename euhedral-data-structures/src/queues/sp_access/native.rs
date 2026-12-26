@@ -41,6 +41,7 @@ mod resize;
 mod shared_claim;
 mod shared_sample;
 mod single_producer;
+mod spsc_words;
 mod steps;
 
 #[cfg(verus_keep_ghost)]

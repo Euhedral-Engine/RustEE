@@ -12,6 +12,7 @@ use euhedral_weak_memory::atomic_weak::{
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::prelude::*;
+use vstd::resource::frac_opt::Frac;
 
 pub(in crate::queues) mod exchange;
 
@@ -21,6 +22,17 @@ broadcast use group_view_history;
 
 pub(in crate::queues) tracked struct StagedSuccessor<T, S: SlotStorage<T>> {
     lease: ViewAt<ChunkLease<T, S>>,
+    write: Ghost<SuccessorWrite<Chunk<T, S>>>,
+}
+
+pub(in crate::queues) type StagedShareParts<T, S> = (
+    ViewAt<Frac<ChunkLease<T, S>>>,
+    Ghost<SuccessorWrite<Chunk<T, S>>>,
+);
+
+/// A staged fractional share of the successor chunk for single-role growth handoff.
+pub(in crate::queues) tracked struct StagedShare<T, S: SlotStorage<T>> {
+    share: ViewAt<Frac<ChunkLease<T, S>>>,
     write: Ghost<SuccessorWrite<Chunk<T, S>>>,
 }
 
@@ -121,6 +133,67 @@ impl<T, S: SlotStorage<T>> StagedSuccessor<T, S> {
         lease.expose_allocation_identity();
         ThreadView::contains_trans(view@, self.write().cell.stored_at(), lease.initialized_at());
         lease
+    }
+}
+
+impl<T, S: SlotStorage<T>> StagedShare<T, S> {
+    pub(in crate::queues) closed spec fn write(&self) -> SuccessorWrite<Chunk<T, S>> { self.write@ }
+
+    pub(in crate::queues) closed spec fn custody(&self) -> Frac<ChunkLease<T, S>> { self.share.value() }
+
+    pub(in crate::queues) closed spec fn matches(&self, point: AtomicPointsTo<*mut Chunk<T, S>>) -> bool {
+        &&& self.write@.cell.matches(point)
+        &&& self.custody().resource().allocation_identity() == self.write@.cell.lease
+        &&& self.custody().resource().binds(self.write@.cell.lease.pointer())
+        &&& self.write@.cell.stored_at().contains(self.share.thread_view())
+    }
+
+    pub(in crate::queues) closed spec fn from_parts(parts: StagedShareParts<T, S>) -> Self {
+        Self { share: parts.0, write: parts.1 }
+    }
+
+    pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: StagedShareParts<T, S>)
+        ensures Self::from_parts(parts) == self,
+    {
+        (self.share, self.write)
+    }
+
+    pub(in crate::queues) proof fn unpack(tracked parts: StagedShareParts<T, S>) -> (tracked staged: Self)
+        ensures staged == Self::from_parts(parts),
+    {
+        Self { share: parts.0, write: parts.1 }
+    }
+
+    pub(super) proof fn seal(
+        tracked share: ViewAt<Frac<ChunkLease<T, S>>>, write: SuccessorWrite<Chunk<T, S>>,
+        point: AtomicPointsTo<*mut Chunk<T, S>>,
+    ) -> (tracked staged: (Self, StagedLink<Chunk<T, S>>))
+        requires
+            write.cell.matches(point),
+            share.value().resource().allocation_identity() == write.cell.lease,
+            share.value().resource().binds(write.cell.lease.pointer()),
+            write.cell.stored_at().contains(share.thread_view()),
+        ensures
+            staged.0.write() == write, staged.0.matches(point), staged.0.custody() == share.value(),
+            staged.1.write() == write, staged.1.source().is_none(),
+    {
+        (Self { share, write: Ghost(write) }, StagedLink { write: Ghost(write), source: None })
+    }
+
+    pub(in crate::queues) proof fn into_share(
+        tracked self, point: AtomicPointsTo<*mut Chunk<T, S>>, tracked view: ViewSeen,
+    ) -> (tracked share: Frac<ChunkLease<T, S>>)
+        requires self.matches(point), view@.contains(self.write().cell.stored_at()),
+        ensures
+            share == self.custody(),
+            share.resource().binds(self.write().cell.lease.pointer()),
+            share.resource().allocation_identity() == self.write().cell.lease,
+            view@.contains(share.resource().initialized_at()),
+    {
+        let tracked share = self.share.into_inner(view);
+        share.resource().expose_allocation_identity();
+        ThreadView::contains_trans(view@, self.write().cell.stored_at(), share.resource().initialized_at());
+        share
     }
 }
 
@@ -288,7 +361,7 @@ impl<T> LinkHandoff<T> {
 
 }
 
-pub(super) proof fn published_link<T, A>(
+pub(in crate::queues::chunk) proof fn published_link<T, A>(
     tracked staged: StagedLink<T>, old_point: AtomicPointsTo<A>, point: AtomicPointsTo<A>, marker: A,
     before: ThreadView, after: ThreadView, release: StoreData,
 ) -> (tracked result: (LinkPublication<T, A>, Option<ReleasedSuccessor<T>>))

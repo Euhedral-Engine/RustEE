@@ -6,7 +6,7 @@ use super::{Consumer, PartitionedConsumer, PartitionedProducer, Producer};
 use super::{Queue, Role, SlotStorage, TaggedSlot};
 use crate::queues::consumer_claim::FlagRefused;
 #[cfg(verus_keep_ghost)]
-use crate::queues::core::initial_chunk::InitialChunk;
+use crate::queues::core::initial_chunk::CoreIdentity;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_slots;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -232,21 +232,26 @@ pub closed spec fn stored_slots(chunk_size: usize) -> usize {
 
 /// Two queues never hold the first-chunk custody of the same chunk, so a new queue's custody
 /// differs from every earlier partition's.
-proof fn births_differ<T, S: SlotStorage<T>>(
-    tracked births: &mut Map<int, InitialChunk<T, S>>, tracked fresh: &InitialChunk<T, S>, count: int,
+proof fn births_differ(
+    tracked births: &mut Map<int, CoreIdentity>, tracked fresh: &CoreIdentity, count: int,
 )
     requires
         0 <= count,
-        forall|k: int| 0 <= k < count ==> #[trigger] old(births).dom().contains(k),
+        fresh.valid(),
+        forall|k: int| 0 <= k < count ==> #[trigger] old(births).dom().contains(k) && old(births)[k].valid(),
     ensures
         *final(births) == *old(births),
-        forall|k: int| 0 <= k < count ==> (#[trigger] final(births)[k]).head_cell() != fresh.head_cell(),
+        forall|k: int| 0 <= k < count ==> (#[trigger] final(births)[k]).id() != fresh.id(),
     decreases count,
 {
     if 0 < count {
+        assert(old(births).dom().contains(count - 1));
+        assert forall|k: int| 0 <= k < count - 1 implies #[trigger] births.dom().contains(k) && births[k].valid() by {
+            assert(old(births).dom().contains(k));
+        };
         births_differ(births, fresh, count - 1);
         let tracked mut held = births.tracked_remove(count - 1);
-        held.distinct_head(fresh);
+        held.distinct(fresh);
         births.tracked_insert(count - 1, held);
         assert(*births =~= *old(births));
     }
@@ -321,7 +326,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     {
         assert!(partitions > 0, "partitions must be positive");
         let mut queues = Vec::with_capacity(partitions);
-        let tracked mut births = Map::<int, InitialChunk<T, S>>::tracked_empty();
+        let tracked mut births = Map::<int, CoreIdentity>::tracked_empty();
         while queues.len() < partitions
             invariant
                 queues@.len() <= partitions,
@@ -335,7 +340,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 },
                 forall|k: int| 0 <= k < queues@.len() <==> #[trigger] births.dom().contains(k),
                 forall|k: int| 0 <= k < queues@.len() ==>
-                    (#[trigger] births[k]).head_cell() == queues@[k].arc().head_chunk_id(),
+                    (#[trigger] births[k]).valid() && births[k].id() == queues@[k].arc().identity(),
             decreases partitions - queues@.len(),
         {
             let ghost prior = queues@;
@@ -343,8 +348,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             proof {
                 births_differ(&mut births, &birth, prior.len() as int);
                 assert forall|k: int| 0 <= k < prior.len() implies (#[trigger] prior[k]).arc() != queue.arc() by {
-                    assert(births[k].head_cell() == prior[k].arc().head_chunk_id());
-                    assert(births[k].head_cell() != birth.head_cell());
+                    assert(births[k].id() == prior[k].arc().identity());
+                    assert(births[k].id() != birth.id());
                 }
                 assert(!prior.contains(queue));
                 assert(Self::distinct_cores(prior.push(queue)));
@@ -397,7 +402,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         let mut consumers = Vec::with_capacity(partitions);
         let tracked mut producer_views = Map::<int, ViewSeen>::tracked_empty();
         let tracked mut consumer_views = Map::<int, ViewSeen>::tracked_empty();
-        let tracked mut births = Map::<int, InitialChunk<T, S>>::tracked_empty();
+        let tracked mut births = Map::<int, CoreIdentity>::tracked_empty();
         while queues.len() < partitions
             invariant
                 queues@.len() <= partitions,
@@ -420,7 +425,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                     queues@[i].issued_consumer(&consumers@[i]),
                 forall|k: int| 0 <= k < queues@.len() <==> #[trigger] births.dom().contains(k),
                 forall|k: int| 0 <= k < queues@.len() ==>
-                    (#[trigger] births[k]).head_cell() == queues@[k].arc().head_chunk_id(),
+                    (#[trigger] births[k]).valid() && births[k].id() == queues@[k].arc().identity(),
             decreases partitions - queues@.len(),
         {
             let ghost prior = queues@;
@@ -429,8 +434,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             proof {
                 births_differ(&mut births, &birth, prior.len() as int);
                 assert forall|k: int| 0 <= k < prior.len() implies (#[trigger] prior[k]).arc() != queue.arc() by {
-                    assert(births[k].head_cell() == prior[k].arc().head_chunk_id());
-                    assert(births[k].head_cell() != birth.head_cell());
+                    assert(births[k].id() == prior[k].arc().identity());
+                    assert(births[k].id() != birth.id());
                 }
                 assert(!prior.contains(queue));
                 assert(Self::distinct_cores(prior.push(queue)));

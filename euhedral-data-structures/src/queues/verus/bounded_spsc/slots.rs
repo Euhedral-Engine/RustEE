@@ -4,7 +4,7 @@
 use super::{BoundedKey, Claim, RearReservation, ReservedTicket, Window};
 use crate::queues::chunk::SlotStorage;
 use crate::queues::core::Core;
-use crate::queues::role_access::RoleRight;
+use crate::queues::role_access::{RoleFlag, RoleRight};
 use crate::queues::sp_access::verus::HeadFloor;
 use crate::queues::verus::bounded_fifo::{append, remove_front};
 use crate::queues::verus::bounded_reuse_view::{
@@ -31,6 +31,32 @@ impl<R> Window<R> {
         requires
             old(self).valid(key), old(self).reservation().is_none(), key.matches_core(core),
             role.matches(&core.role_fields().producer_flag()),
+            floor.matches(old(self).head),
+            old(self).tickets.positions().epoch == floor.position + 2 * key.capacity,
+            2 * old(self).end() < old(self).tickets.positions().epoch,
+        ensures
+            final(self).valid(key), final(self).reservation() == Some(old(self).end()),
+            reservation.matches(key, old(self).end()), reservation.role() == role,
+            final(self).head == old(self).head, final(self).tickets == old(self).tickets,
+            final(self).first() == old(self).first(), final(self).end() == old(self).end(),
+            final(self).rights == old(self).rights, final(self).retired == old(self).retired,
+            final(self).claim == old(self).claim, final(self).cleared == old(self).cleared,
+            final(self).released == old(self).released,
+            final(self).end() - key.cells.len() < floor.position / 2,
+    {
+        assert(self.head.positions()[floor.stamp] % 2 == 0);
+        let ticket = self.end();
+        self.reserved = Some(ReservedTicket { ticket });
+        RearReservation { key, ticket, role }
+    }
+
+    /// Cached credit from a published head excludes the previous generation of the rear slot.
+    pub(in crate::queues) proof fn reserve_spsc(
+        tracked &mut self, producer_flag: RoleFlag, key: BoundedKey, floor: HeadFloor, tracked role: RoleRight,
+    ) -> (tracked reservation: RearReservation)
+        requires
+            old(self).valid(key), old(self).reservation().is_none(),
+            role.matches(&producer_flag),
             floor.matches(old(self).head),
             old(self).tickets.positions().epoch == floor.position + 2 * key.capacity,
             2 * old(self).end() < old(self).tickets.positions().epoch,

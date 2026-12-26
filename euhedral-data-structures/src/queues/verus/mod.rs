@@ -10,6 +10,7 @@ pub(super) mod chunk_window;
 pub(super) mod entry_markers;
 pub(super) mod front_history;
 pub(super) mod growing_physical;
+pub(super) mod growing_spsc;
 pub(crate) mod ownership;
 pub(super) mod publication_registry;
 pub(super) mod queue_utils;

@@ -7,15 +7,13 @@
 //! Every method is `unsafe` because it relies on a role contract that the handles in `queue.rs`
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
 
-use self::assembly::growth::Growing;
 use super::chunk::{Chunk, ChunkPool, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
 use super::queue::Sink;
-use super::queue_utils::{
-    INCREMENT, SHIFT, mp_fill_count, mp_fill_wanted, mp_used, sp_batch_count, sp_next_ticket,
-    sp_room,
-};
+#[cfg(test)]
+use super::queue_utils::sp_next_ticket;
+use super::queue_utils::{INCREMENT, SHIFT, mp_fill_count, mp_fill_wanted, mp_used};
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
 use super::vec_prefix::VecPrefixDrain;
@@ -44,22 +42,6 @@ const _: () = {
 
 unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
 unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
-
-impl<T, S: SlotStorage<T>> Growing<'_, T, S> {
-    /// # Safety
-    ///
-    /// The sole producer must own the entry cache and have exhausted the tail chunk.
-    #[inline]
-    unsafe fn sp_grow(self, tail: i64, waiting_for_entry: &mut bool) -> i64 {
-        let core = self.core();
-        let old = core.producer.read_chunk();
-        let next = self.allocate_chunk::<false>();
-        ChunkEntry::wait_for_entry(waiting_for_entry);
-        unsafe { self.link(old, next, tail) };
-        // SAFETY: This producer just published the successor at its exhausted tail.
-        unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }
-    }
-}
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
     pub(crate) fn pooled_chunks(&self) -> usize {
@@ -114,101 +96,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             return 0;
         }
         (distance as u64) >> SHIFT
-    }
-
-    // ----- Single producer -----
-
-    /// Appends `item`, or returns it when a bounded queue has no visible space.
-    ///
-    /// # Safety
-    ///
-    /// At most one thread may call the `sp_*` methods at a time, and none may call the `mp_*` ones.
-    #[inline]
-    pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
-        let (tail, exhausted) = self.sp_sample_offer_credit();
-        if exhausted && unsafe { self.sp_make_room(tail) }.is_none() {
-            return Err(item);
-        }
-        // SAFETY: Admission grants this ticket in the current tail chunk. Growth has
-        // advanced the cursor before returning, and the sole producer keeps that chunk
-        // live until it links another successor.
-        unsafe { self.producer_tail_slot(tail).publish(item) };
-        self.tail.sp_publish_tail(sp_next_ticket(tail));
-        Ok(())
-    }
-
-    /// Moves the available prefix and leaves any unaccepted suffix in order.
-    ///
-    /// # Safety
-    ///
-    /// As for [`sp_offer`](Self::sp_offer).
-    #[inline]
-    pub(crate) unsafe fn sp_fill(&self, items: &mut Vec<T>) -> usize {
-        if items.is_empty() {
-            return 0;
-        }
-        let mut drain = VecPrefixDrain::new(items);
-        while drain.remaining() > 0 {
-            let tail = self.tail.sp_load_tail();
-            let mut room = sp_room(self.producer.epoch.sp_load_epoch(), tail);
-            if room <= 0 {
-                let Some(epoch) = (unsafe { self.sp_make_room(tail) }) else {
-                    break;
-                };
-                room = sp_room(epoch, tail);
-            }
-
-            let count = sp_batch_count(room, drain.remaining());
-            let chunk = unsafe { &*self.producer.read_chunk() };
-            let mut position = tail;
-            // SAFETY: The batch count is bounded by the remaining input and producer credit.
-            unsafe {
-                drain.take_batch(count, (), |_, item, ()| {
-                    self.slot_at(chunk, position).publish(item);
-                    position = sp_next_ticket(position);
-                });
-            }
-            self.tail.sp_publish_tail(position);
-        }
-        let taken = drain.taken();
-        drain.close();
-        taken
-    }
-
-    /// Grants room for the next offer and returns the new epoch.
-    ///
-    /// # Safety
-    ///
-    /// The sole producer has exhausted the current chunk's epoch at `tail`.
-    unsafe fn sp_make_room(&self, tail: i64) -> Option<i64> {
-        let Some(growing) = self.growing() else {
-            // SAFETY: a bounded queue stays in its initial chunk.
-            return unsafe { self.sp_refresh_credit(tail) };
-        };
-
-        // SAFETY: this queue has one active producer, which owns this entry cache.
-        let waiting_for_entry = unsafe { self.producer.waiting() };
-        if *waiting_for_entry {
-            // SAFETY: this producer cannot retire the tail chunk before linking its successor.
-            // Entry orders the following head sample after this activation's boundary store.
-            unsafe { self.producer.observe_tail_entry(waiting_for_entry) };
-        }
-        // SAFETY: a clear cache means the initial chunk or an acquired entry.
-        if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
-            return Some(epoch);
-        }
-
-        Some(unsafe { growing.sp_grow(tail, waiting_for_entry) })
-    }
-
-    /// # Safety
-    ///
-    /// The sole producer has exhausted the epoch at `tail` and established entry into this chunk.
-    #[inline]
-    unsafe fn sp_refresh_credit(&self, tail: i64) -> Option<i64> {
-        self.consumer
-            .head
-            .refresh(&self.producer.epoch, tail, self.config.window())
     }
 
     // ----- Multiple producers -----

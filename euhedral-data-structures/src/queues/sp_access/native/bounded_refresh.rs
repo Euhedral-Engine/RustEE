@@ -53,6 +53,7 @@ impl QueueWord {
             Tracked(reader_hint): Tracked<Option<&PhysicalReader>>
             -> observed: Ghost<(HeadRight, HeadFloor, LoadData)>
         requires
+            shared.is_bounded(),
             self.loc() == shared.constant().window.head,
             old(writer).id() == shared.constant().writer,
             !old(writer)@.reserved, old(writer)@.pending_refresh.is_none(),
@@ -90,7 +91,8 @@ impl QueueWord {
         proof_decl! { let ghost observed; }
         let value;
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 proof {
                     live_parts_valid(key, live);
@@ -133,7 +135,9 @@ impl QueueWord {
                             pending_refresh: Some(floor), ..prior
                         });
                     }
-                    live = assemble(key, next, authority, parked, journal);
+                    spsc = crate::queues::verus::growing_spsc::spsc_bounded(
+                        key, assemble(key, next, authority, parked, journal),
+                    );
                     observed = (sampled_head, floor, read);
                 }
             });
@@ -149,6 +153,7 @@ impl QueueWord {
     /// This must be the bounded queue's epoch word. The producer owns this
     /// epoch and may only install the credit granted by its pending head read.
     #[inline(always)]
+    #[verus_verify(rlimit(20))]
     #[allow(
         dead_code,
         clippy::extra_unused_type_parameters,
@@ -160,6 +165,7 @@ impl QueueWord {
             Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(cache): Tracked<&mut EntryCache>,
             Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreData>
         requires
+            shared.is_bounded(),
             self.loc() == shared.constant().window.epoch,
             old(writer).id() == shared.constant().writer,
             old(writer)@.pending_refresh.is_some(),
@@ -172,6 +178,8 @@ impl QueueWord {
         ensures
             final(writer).id() == old(writer).id(),
             final(writer)@.end == old(writer)@.end, !final(writer)@.reserved,
+            final(writer)@.initial == old(writer)@.initial,
+            final(writer)@.park_token == old(writer)@.park_token,
             final(writer)@.pending_refresh.is_none(),
             final(writer)@.floor == old(writer)@.pending_refresh.unwrap(),
             final(writer)@.seen == final(view)@,
@@ -204,7 +212,8 @@ impl QueueWord {
     ) {
         proof_decl! { let ghost installed; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 proof {
                     live_parts_valid(key, live);
@@ -244,7 +253,9 @@ impl QueueWord {
                     authority.update(writer, WriterProgress {
                         tickets: window.tickets, seen: view@, floor, pending_refresh: None, ..prior
                     });
-                    live = assemble(key, parts, authority, parked, journal);
+                    spsc = crate::queues::verus::growing_spsc::spsc_bounded(
+                        key, assemble(key, parts, authority, parked, journal),
+                    );
                     cache.renewed = Some(floor);
                     installed = write;
                 }
