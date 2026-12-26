@@ -227,6 +227,7 @@ impl ListHead {
 verus! {
 
 impl ListHead {
+    #[verifier::spinoff_prover]
     #[verifier::rlimit(24)]
     pub(super) proof fn push_preserves<T>(&self, previous: &Self, before: Seq<Option<T>>, after: Seq<Option<T>>,
         projection: LinkProjection<T>, slot: usize, back: bool, pushed: bool)

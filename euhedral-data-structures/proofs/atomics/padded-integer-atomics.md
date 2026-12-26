@@ -34,8 +34,11 @@ perform a relaxed load followed by a release store and require a
 single writer for the slot.
 
 The proofs use the [weak-memory layer](../../../euhedral-weak-memory/PROOFS.md)
-and the reviewed shared cache-padding accessor. The atomics return proof
-receipts recording their actual native orderings. The weak-memory model
+and the proven [cache-padding wrapper](../../src/atomics/padding.rs)
+(`new`, `Deref`, `DerefMut`, `Default`, and `padded_inner`). The atomics return
+proof receipts recording their actual native orderings, with witness types and
+spec predicates re-exported from [`atomics`](../../src/atomics/mod.rs) for
+external verified callers. The weak-memory model
 explains the acquire and release consequences of sequentially consistent
 operations. The [scalar tests](../../tests/padded_atomic_long.rs) and
 [array tests](../../tests/padded_atomic_long_array.rs) exercise the plain Rust
