@@ -64,6 +64,7 @@ impl QueueWord {
                 && old(view)@.contains(reader@.seen),
         ensures
             final(writer).id() == old(writer).id(),
+            old(writer)@.tickets.owns_tail(),
             final(writer)@ == (WriterProgress {
                 pending_refresh: if observed@.1.position > old(writer)@.floor.position {
                     Some(observed@.1)
@@ -177,6 +178,7 @@ impl QueueWord {
                 + 2 * shared.constant().window.capacity),
         ensures
             final(writer).id() == old(writer).id(),
+            old(writer)@.tickets.owns_tail(),
             final(writer)@.end == old(writer)@.end, !final(writer)@.reserved,
             final(writer)@.initial == old(writer)@.initial,
             final(writer)@.park_token == old(writer)@.park_token,
@@ -185,7 +187,7 @@ impl QueueWord {
             final(writer)@.seen == final(view)@,
             final(writer)@.seen.contains(final(writer)@.floor.seen),
             final(writer)@.tickets.epoch_word().loc() == self.loc(),
-            final(writer)@.tickets.valid(), final(writer)@.tickets.visible(final(view)@),
+            final(writer)@.tickets.valid(), final(writer)@.tickets.owns_tail(), final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.tail_word() == old(writer)@.tickets.tail_word(),
             final(writer)@.tickets.positions() == (ProducerPositions {
                 epoch: final(writer)@.floor.position + 2 * shared.constant().window.capacity,

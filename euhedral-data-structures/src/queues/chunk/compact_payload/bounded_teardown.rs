@@ -42,7 +42,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             !old(self).without_bounded_protocol(),
             old(self).compact_bounded_protocol().matches_core(old(self)),
             !producer.locked(), !consumer.locked(),
-            producer.holds_writer_role(), consumer.holds_reader_role(),
+            producer.holds_writer_role(), consumer.holds_reader_role(), consumer.reader_front_unparked(),
             !consumer.reader_unparked() ==> {
                 &&& consumer.flag() == old(self).role_fields().consumer_flag().id()
                 &&& consumer.parking() == Some(old(self).compact_bounded_protocol().parking_identity())

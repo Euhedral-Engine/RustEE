@@ -78,6 +78,7 @@ impl<T, S: SlotStorage<T>> ProducerCursor<T, S> {
         let slots = lease.chunk_value().slot_values();
         let wm = self.wmeta@;
         &&& self.share.frac() == (1 as real) / (2 as real)
+        &&& self.share.id() == wm.share_id
         &&& lease.binds(lease.pointer())
         &&& lease.pointer().addr() != 0
         &&& slots.len() == key.slots
@@ -92,6 +93,7 @@ impl<T, S: SlotStorage<T>> ProducerCursor<T, S> {
         &&& *self.waiting.value() == !wm.entered
         &&& self.marker@.namespace() == key.entry_ns
         &&& self.marker@.constant().head == key.head
+        &&& self.marker@.constant().claim == wm.marker_claim
         &&& self.marker@.constant().activation.0 == lease.chunk_value().entry_location()
         &&& self.marker@.constant().bound.is_some()
         &&& self.marker@.constant().bound_loc() == Some(wm.entry_bound)

@@ -35,7 +35,7 @@ spec fn front_ready<T: CompactPointer>(
 ) -> bool {
     let index = key.index(reader@.ticket);
     &&& LiveInterval::inv(key, live)
-    &&& reader.id() == key.reader && reader@.at_published_head() && !reader@.parked
+    &&& reader.id() == key.reader && reader@.at_published_head() && !reader@.republished && !reader@.front_parked && !reader@.parked
     &&& view@.contains(reader@.seen)
     &&& index < slots.len() && index < key.window.cells.len()
     &&& live.0.1.0.contains_key(index)

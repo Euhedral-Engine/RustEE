@@ -55,7 +55,9 @@ CORE_STORAGE_TYPES = {
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::chunk_link::SlotRight":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
-    "euhedral_data_structures::queues::core::assembly::growing_protocol::GrowingConsumerStart":
+    "euhedral_data_structures::queues::core::assembly::growing_protocol::consumer_cursor::ConsumerCursor":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::growing_protocol::consumer_cursor::SpscActiveFront":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::growing_protocol::cursor::ProducerCursor":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",

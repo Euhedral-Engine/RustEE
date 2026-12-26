@@ -41,7 +41,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
         requires
             !self.without_bounded_protocol(), self.compact_bounded_protocol().matches_core(self),
             old(reader).id() == self.compact_bounded_protocol().reader_id(),
-            old(reader)@.at_published_head(), !old(reader)@.parked,
+            old(reader)@.at_published_head(), !old(reader)@.republished, !old(reader)@.front_parked, !old(reader)@.parked,
             role.matches(&self.role_fields().consumer_flag()),
             old(view)@.contains(role.required_view()), old(view)@.contains(old(reader)@.seen),
             self.initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
@@ -49,6 +49,8 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             final(reader).id() == old(reader).id(), final(view)@.contains(old(view)@),
             final(reader)@.published == old(reader)@.published,
             final(reader)@.seen == old(reader)@.seen, !final(reader)@.parked,
+            !final(reader)@.taken, final(reader)@.republished == old(reader)@.republished,
+            final(reader)@.front_parked == old(reader)@.front_parked,
             out.1@.at(self.compact_bounded_protocol().window_key(), old(reader)@.ticket,
                 core::ptr::null_mut::<u8>(), old(reader)@.seen, old(view)@, final(view)@),
             slot.is_some() == out.0@.is_some(),

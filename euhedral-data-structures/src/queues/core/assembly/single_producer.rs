@@ -8,7 +8,7 @@ use super::growth::Growing;
 use super::{Core, SlotStorage, padded_get};
 use crate::queues::chunk::Chunk;
 use crate::queues::chunk::raw_owner::borrow_raw;
-use crate::queues::chunk::spsc_ops_types::{SpBatchProgress, SpFillState};
+use crate::queues::chunk::spsc_ops_types::{GrowingHandoffExtra, SpBatchProgress, SpFillState};
 use crate::queues::queue_utils;
 use crate::queues::queue_utils::sp_credit_epoch;
 use crate::queues::sp_access::ChunkEntry;
@@ -18,9 +18,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::activation::bounded_slot_namespace;
 #[cfg(verus_keep_ghost)]
-use super::growing_protocol::cursor::{ProducerCursor, park_cursor, unpark_cursor};
+use super::growing_protocol::GrowingSpscProtocol;
 #[cfg(verus_keep_ghost)]
-use super::growing_protocol::{GrowingSpscProtocol, deposit_handoff, deposit_old_share};
+use super::growing_protocol::cursor::{ProducerCursor, park_cursor, unpark_cursor};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::spsc_ops::{spsc_link_ready, spsc_publish_done, spsc_publish_ready};
 #[cfg(verus_keep_ghost)]
@@ -75,7 +75,8 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             proto.matches_core(self.target()),
             old(writer).id() == proto.writer_id,
             !old(writer)@.reserved, old(writer)@.pending_refresh.is_none(),
-            old(writer)@.tickets.valid(), old(writer)@.tickets.visible(old(writer)@.seen),
+            old(writer)@.tickets.valid(), old(writer)@.tickets.owns_tail(),
+            old(writer)@.tickets.visible(old(writer)@.seen),
             !old(writer)@.tickets.positions().bounded,
             old(writer)@.tickets.positions().head == self.target().head_counter().loc(),
             old(writer)@.tickets.tail_word().loc() == self.target().tail_counter().loc(),
@@ -115,6 +116,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             final(writer)@.seen.contains(final(writer)@.floor.seen),
             final(writer)@.seen.contains(next_body@.wmeta@.life_key.initial),
             final(writer)@.tickets.valid(),
+            final(writer)@.tickets.owns_tail(),
             final(writer)@.tickets.visible(final(view)@),
             !final(writer)@.tickets.positions().bounded,
             final(writer)@.tickets.positions().head == self.target().head_counter().loc(),
@@ -252,11 +254,11 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             let tracked staged_link;
             let ghost _stage_write;
         }
-        // SAFETY: `old_loan` keeps the producer's share of `old` live for the borrow.
-        let old_chunk = verus_exec_expr! {
-            unsafe { borrow_raw(old, Tracked(old_loan.borrow().borrow()), Tracked(&*view)) }
-        };
+        // SAFETY: `old_loan` keeps the producer's share of `old` live for the successor stage.
         {
+            let old_chunk = verus_exec_expr! {
+                unsafe { borrow_raw(old, Tracked(old_loan.borrow().borrow()), Tracked(&*view)) }
+            };
             proof_with! {
                 Tracked(&mut old_next_word), Tracked(&mut *view), Tracked(next_cons_share),
                 Tracked(next_ready_view), Tracked(Some(&next_entry_right)),
@@ -265,8 +267,6 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             }
             old_chunk.successor().stage_share(next);
         }
-        // SAFETY: `old_chunk` has this core's ring layout.
-        let slot_word = unsafe { core.slot_at(old_chunk, tail) };
         proof_decl! {
             let ghost after_stage = view@;
             ThreadView::contains_trans(after_stage, after_loan, after_alloc);
@@ -275,12 +275,13 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             // Prepare next chunk's `Life` and bound `MarkerInvariant`.
             let tracked (
                 next_marker_shared, next_active, next_entry_seen, next_bound,
-                next_life, next_inst_prod, next_inst_cons, life_seen,
+                next_life, next_life_reader, next_inst_prod, next_inst_cons, life_seen,
             ) = prepare_next_chunk_life_and_marker::<T, S>(
                 next_slots, next_init, next_entry_right, *view, head_loc, start_ticket, slots_len,
             );
             *view = life_seen;
             let tracked next_marker_cons = next_marker_shared.clone();
+            let ghost next_ids = (next_prod_share.id(), next_marker_shared@.constant().claim);
             ThreadView::contains_trans(view@, after_stage, after_alloc);
             // Bind `staged_link` to the producer's cursor and active entry marker.
             ThreadView::contains_trans(view@, after_alloc, before);
@@ -288,7 +289,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             ThreadView::contains_trans(view@, old_cursor_seen, old_init_view);
             tail_word.get_timestamp_monotonic(view@, old_cursor_seen);
             tickets.visible_later(after_alloc, view@);
-            S::physical_is_link_word(*slot_word);
+            S::physical_is_link_word(old_slots[link_index]);
             let tracked bind_credit = create_open_invariant_credit();
             let tracked rel_credit = create_open_invariant_credit();
             let tracked (bound_link, old_rel_at, next_meta_at) = bind_and_release_link(
@@ -299,40 +300,91 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             let ghost after_meta = view@;
             ThreadView::contains_trans(view@, life_seen@, after_stage);
             ThreadView::contains_trans(view@, after_stage, bound_link.write().cell.stored_at());
+            ThreadView::contains_trans(view@, after_stage, after_loan);
             ThreadView::contains_trans(view@, after_stage, after_alloc);
             ThreadView::contains_trans(view@, after_alloc, before);
             ThreadView::contains_trans(view@, before, writer@.seen);
             ThreadView::contains_trans(view@, before, link_right.mark@.seen);
             ThreadView::contains_trans(view@, before, link_right.mark@.granted);
+            ThreadView::contains_trans(view@, after_alloc, next_prod_share.resource().initialized_at());
+            ThreadView::contains_trans(view@, life_seen@, next_marker_shared@.constant().bound_reset_seen());
             assert(next_life.records =~= Map::<int, Option<S::Record>>::empty());
-            assert(*slot_word == old_slots[writer@.end % (old_slots.len() as int)]);
             assert(bound_link.write().activation == bound_link.source().unwrap().2.positions().pending);
-            assert(spsc_link_ready(
-                slot_word, &proto.shared, *writer, wmeta, old_instance, link_right,
-                bound_link, old_next_word, next_life, next_bound, view@, old_slots,
+            old_rel_at.value().expose_of(old_marker@);
+            S::spsc_word_axioms(old_slots);
+            let ghost extra_view = view@;
+            let ghost old_next_ghost = old_next_word;
+            let tracked extra: GrowingHandoffExtra<T, S> = (
+                (staged_share.pack(), old_next_word),
+                ((old_rel_at, link_vacancy), next_meta_at),
+            );
+            let ghost staged_write = bound_link.write();
+            let ghost next_life_ghost = next_life;
+            let ghost next_bound_id = next_bound.id();
+            assert forall |parts: crate::queues::chunk::successor::verus::LinkPublicationParts<Chunk<T, S>, S::MarkerWord>,
+                r: crate::queues::verus::growing_physical::loan::Released<Frac<crate::queues::chunk::raw_owner::ChunkLease<T, S>>>|
+                crate::queues::chunk::successor::verus::LinkPublication::from_parts(parts).successor() == staged_write
+                && crate::queues::chunk::successor::verus::LinkPublication::from_parts(parts).marker() == S::spsc_link_word()
+                && crate::queues::chunk::successor::verus::LinkPublication::from_parts(parts).receipt().order == core::sync::atomic::Ordering::Release
+                && crate::queues::chunk::successor::verus::LinkPublication::from_parts(parts).receipt().message_view.contains(extra_view)
+                && crate::queues::verus::growing_physical::loan::valid(r)
+                && crate::queues::verus::growing_physical::loan::value(r) == old_loan.value()
+                && r.0.thread_view() == old_loan.thread_view()
+                implies #[trigger] (proto.handoff.constant().entry_valid)(
+                    wmeta@.generation,
+                    crate::queues::verus::growing_spsc::HandoffMeta {
+                        position: writer@.end,
+                        link_stamp: crate::queues::chunk::successor::verus::LinkPublication::from_parts(parts).receipt().timestamp,
+                        link_word: S::spsc_link_word(),
+                        link_view: crate::queues::chunk::successor::verus::LinkPublication::from_parts(parts).receipt().message_view,
+                        link_cell: old_slots[link_index].link_location(),
+                        old_share_id: wmeta@.share_id,
+                        old_marker_claim: wmeta@.marker_claim,
+                        next_first: next_life_ghost.key.first,
+                        next_initial: next_life_ghost.key.initial,
+                        next_cells: next_life_ghost.key.cells,
+                        next_vacant: next_life_ghost.key.vacant,
+                        next_records: next_life_ghost.key.records,
+                        next_link_records: next_life_ghost.key.link_records,
+                        next_entry_bound: next_bound_id,
+                        next_instance: next_life_ghost.instance,
+                        next_share_id: next_ids.0,
+                        next_marker_claim: next_ids.1,
+                    },
+                    extra, parts, r,
+                ) by {
+                let p = crate::queues::chunk::successor::verus::LinkPublication::from_parts(parts);
+                let mv = p.receipt().message_view;
+                ThreadView::contains_trans(mv, extra_view, staged_write.cell.stored_at());
+                ThreadView::contains_trans(mv, extra_view, next_prod_share.resource().initialized_at());
+                ThreadView::contains_trans(mv, extra_view, old_rel_at.thread_view());
+                ThreadView::contains_trans(mv, extra_view, next_meta_at.thread_view());
+                ThreadView::contains_trans(mv, extra_view, life_seen@);
+                ThreadView::contains_trans(mv, extra_view, next_marker_shared@.constant().bound_reset_seen());
+                ThreadView::contains_trans(mv, extra_view, old_loan.thread_view());
+                ThreadView::contains_trans(mv, extra_view, link_right.mark@.seen);
+            };
+            assert(spsc_link_ready::<T, S, Chunk<T, S>, GrowingHandoffExtra<T, S>>(
+                core, old, tail, old_loan, &proto.handoff, extra, &proto.shared, *writer, wmeta,
+                old_instance, link_right, bound_link, old_next_ghost, next_life, next_life_reader,
+                next_bound, next_ids, view@, old_slots,
             ));
         }
-        // SAFETY: `slot_word` is the frozen `LINK` slot of `old_chunk` and `next` is staged.
-        let (_link_pub, _released_succ) = verus_exec_expr! {
+        // SAFETY: `old` is the producer's active chunk, `tail` selects its frozen `LINK` slot, and `next` is staged.
+        let _released_succ = verus_exec_expr! {
             unsafe {
-                slot_word.link_spsc::<Chunk<T, S>>(
+                S::link_spsc::<Chunk<T, S>, GrowingHandoffExtra<T, S>>(
+                    core, old, tail,
+                    Tracked(old_loan), Tracked(&proto.handoff), Tracked(extra),
                     Tracked(&proto.shared), Tracked(&mut *writer), Tracked(&mut wmeta),
                     Tracked(old_instance), Tracked(link_right), Tracked(bound_link),
-                    Tracked(&old_next_word), Tracked(next_life), Tracked(next_bound),
-                    Tracked(&mut *view), Ghost(old_slots),
+                    Ghost(old_next_ghost), Tracked(next_life), Tracked(next_life_reader),
+                    Tracked(next_bound), Ghost(next_ids), Tracked(&mut *view), Ghost(old_slots),
                 )
             }
         };
         proof_decl! {
             let tracked released_successor = _released_succ.get().tracked_unwrap();
-            let tracked handoff_credit = create_open_invariant_credit();
-            deposit_handoff(
-                &proto.handoff, old_gen, staged_share, old_next_word,
-                old_rel_at, link_vacancy, next_meta_at, handoff_credit,
-            );
-            let tracked old_released_share = old_loan.finish();
-            let tracked retire_credit = create_open_invariant_credit();
-            deposit_old_share(&proto.handoff, old_gen, old_released_share, retire_credit);
             ThreadView::contains_trans(view@, after_meta, life_seen@);
             ThreadView::contains_trans(view@, life_seen@, after_stage);
             ThreadView::contains_trans(view@, after_stage, after_alloc);
@@ -416,7 +468,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             shared.spsc_key().window_size() == self.configuration().credit_window(),
             old(writer).id() == self.spsc_writer_id(),
             !old(writer)@.reserved, old(writer)@.pending_refresh.is_none(),
-            old(writer)@.tickets.valid(), old(writer)@.tickets.visible(old(writer)@.seen),
+            old(writer)@.tickets.valid(), old(writer)@.tickets.owns_tail(),
+            old(writer)@.tickets.visible(old(writer)@.seen),
             old(writer)@.tickets.positions().head == self.head_counter().loc(),
             old(writer)@.tickets.tail_word().loc() == self.tail_counter().loc(),
             old(writer)@.tickets.epoch_word().loc() == self.epoch_counter().loc(),
@@ -440,7 +493,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(writer)@.end == old(writer)@.end,
             final(writer)@.initial == old(writer)@.initial,
             final(writer)@.park_token == old(writer)@.park_token,
-            final(writer)@.tickets.valid(), final(writer)@.tickets.visible(final(view)@),
+            final(writer)@.tickets.valid(), final(writer)@.tickets.owns_tail(),
+            final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.tail_word() == old(writer)@.tickets.tail_word(),
             final(writer)@.tickets.epoch_word().loc() == self.epoch_counter().loc(),
             final(writer)@.seen.contains(final(writer)@.floor.seen),

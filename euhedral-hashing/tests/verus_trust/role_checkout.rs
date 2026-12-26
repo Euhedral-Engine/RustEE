@@ -18,7 +18,7 @@ const HANDLES: &str = "queue/role_types/handle_assembly.rs";
 const RECEIPT_SHA: &str = "9163935a4ea37771b8b7853ed4b9d241b9d01476dcee211f86a93dd31ca26de8";
 
 // Withdrawal opens the private flag invariant. As a sibling of receipt it can also see both mint methods.
-const TEARDOWN_SHA: &str = "3536df4cee9c5869978c5e66e085b08225f24add903ca5c6888be79b51c13dc3";
+const TEARDOWN_SHA: &str = "47627f0233956bc48d91cc94ec630b7b30e709a5f0ff35b407c97f906c2bb0ac";
 
 const MOUNTS: &[(&str, &[&str])] = &[
     (
@@ -90,7 +90,7 @@ const METHODS: &[(&str, &str, &str)] = &[
     (
         HANDLES,
         "consumer_handle",
-        "9a3bfd2807c6858c91830244de97fb86cb1b6b99d4b80e5186c825101836fbb6",
+        "377ab0d7e7f510acf5e685f094f1640af31e097a284253cee63a99049baf4109",
     ),
     (
         HANDLES,

@@ -18,6 +18,7 @@ pub(super) mod sp_credit;
 pub(super) mod ticket_period;
 
 pub(in crate::queues) mod producer_writer;
+pub(in crate::queues) mod spsc_front_park;
 
 use vstd::prelude::*;
 

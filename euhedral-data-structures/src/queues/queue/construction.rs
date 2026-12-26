@@ -440,7 +440,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             !P::MULTI && !C::MULTI ==> out.0.spsc_ready()
                 && out.1.spsc_attached_at(seen.0@@)
                 && out.1.spsc_registry() == out.0.spsc_registry()
-                && out.1.spsc_ticket() == 0,
+                && out.1.spsc_ticket() == 0
+                && out.2.spsc_attached_at(seen.1@@)
+                && out.2.spsc_registry() == out.0.spsc_registry()
+                && out.2.spsc_ticket() == 0
+                && !out.2.spsc_held_peek(),
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == 0,
             out.0.issued_producer(&out.1),
@@ -482,7 +486,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             !P::MULTI && !C::MULTI ==> out.0.spsc_ready()
                 && out.1.spsc_attached_at(seen.0@@)
                 && out.1.spsc_registry() == out.0.spsc_registry()
-                && out.1.spsc_ticket() == 0,
+                && out.1.spsc_ticket() == 0
+                && out.2.spsc_attached_at(seen.1@@)
+                && out.2.spsc_registry() == out.0.spsc_registry()
+                && out.2.spsc_ticket() == 0
+                && !out.2.spsc_held_peek(),
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == max_pooled_chunks,
             out.0.issued_producer(&out.1),
@@ -535,6 +543,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 };
                 out.1.bind_writer_enrollment();
                 out.1.expose_spsc_attached(producer_seen@);
+                let ghost rid = out.2.carried_reader().unwrap().physical().id();
+                assert forall |id: vstd::resource::Loc| #[trigger] out.2.arc().reader_enrolled(id) implies
+                    (out.2.carried_reader() matches Some(lease)
+                        && lease.physical().id() == id
+                        && lease.parking_id() == out.2.arc().reader_parking_id()) by {
+                    out.2.arc().reader_enrollment_unique(id, rid);
+                };
+                out.2.bind_reader_enrollment();
+                out.2.expose_spsc_attached(consumer_seen@);
             }
         }
         proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth)) }
@@ -560,7 +577,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             !P::MULTI && !C::MULTI ==> out.0.spsc_ready()
                 && out.1.spsc_attached_at(seen.0@@)
                 && out.1.spsc_registry() == out.0.spsc_registry()
-                && out.1.spsc_ticket() == 0,
+                && out.1.spsc_ticket() == 0
+                && out.2.spsc_attached_at(seen.1@@)
+                && out.2.spsc_registry() == out.0.spsc_registry()
+                && out.2.spsc_ticket() == 0
+                && !out.2.spsc_held_peek(),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
             out.0.writer_starts_here(seen.2@, &out.1),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@) && out.2.droppable(seen.1@@),
@@ -628,6 +649,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 };
                 out.1.bind_writer_enrollment();
                 out.1.expose_spsc_attached(producer_seen@);
+                let ghost rid = out.2.carried_reader().unwrap().physical().id();
+                assert forall |id: vstd::resource::Loc| #[trigger] out.2.arc().reader_enrolled(id) implies
+                    (out.2.carried_reader() matches Some(lease)
+                        && lease.physical().id() == id
+                        && lease.parking_id() == out.2.arc().reader_parking_id()) by {
+                    out.2.arc().reader_enrollment_unique(id, rid);
+                };
+                out.2.bind_reader_enrollment();
+                out.2.expose_spsc_attached(consumer_seen@);
             }
             out.2.can_use_at(consumer_seen@);
             out.2.can_release_at(consumer_seen@);

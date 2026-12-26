@@ -27,7 +27,7 @@ impl<R> Window<R> {
     )
         requires
             (Window { tickets: prior, ..*self }).valid(key),
-            self.tickets.valid(), self.released == 0, self.reservation().is_none(),
+            self.tickets.valid(), self.tickets.owns_tail(), self.released == 0, self.reservation().is_none(),
             renewal.floor.matches(self.head),
             renewal.read.order == Ordering::Acquire,
             renewal.read.timestamp == renewal.floor.stamp,
@@ -68,7 +68,7 @@ impl<R> Window<R> {
         tracked &mut self, key: BoundedKey, prior: HeadRight, receipt: StoreData, wire: i64, count: nat,
     )
         requires
-            (Window { head: prior, ..*old(self) }).valid(key), 0 < count <= old(self).cleared,
+            (Window { head: prior, ..*old(self) }).valid(key), count <= old(self).cleared,
             old(self).head.valid(),
             old(self).head.positions()[old(self).head.tip()] == prior.positions()[prior.tip()] + 2 * count,
             old(self).head.tip() == receipt.timestamp, receipt.order == Ordering::Release,
@@ -84,6 +84,9 @@ impl<R> Window<R> {
             final(self).end() == old(self).end(),
             final(self).reservation() == old(self).reservation(),
             final(self).claim == old(self).claim,
+            final(self).parked_claim == old(self).parked_claim,
+            final(self).taken == old(self).taken,
+            final(self).republished == old(self).republished,
             final(self).rights == old(self).rights, final(self).retired == old(self).retired,
             final(self).released == old(self).released,
     {
@@ -105,7 +108,7 @@ impl<R> Window<R> {
     )
         requires
             (Window { tickets: prior, ..*old(self) }).valid(key), 0 < count <= old(self).released,
-            old(self).tickets.valid(),
+            old(self).tickets.valid(), old(self).tickets.owns_tail(),
             old(self).tickets.positions().tail == prior.positions().tail + 2 * count,
             old(self).tickets.positions().tail_stamp == receipt.timestamp,
             old(self).tickets.positions().bounded == prior.positions().bounded,
@@ -122,6 +125,9 @@ impl<R> Window<R> {
             final(self).end() == (Window { tickets: prior, ..*old(self) }).end(),
             final(self).reservation() == old(self).reservation(),
             final(self).claim == old(self).claim,
+            final(self).parked_claim == old(self).parked_claim,
+            final(self).taken == old(self).taken,
+            final(self).republished == old(self).republished,
             final(self).rights == old(self).rights, final(self).retired == old(self).retired,
             final(self).cleared == old(self).cleared,
     {

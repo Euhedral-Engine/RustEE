@@ -103,6 +103,7 @@ impl InitialQueueWords {
     ) -> bool {
         &&& !config.bounded_mode() ==> ready_for_mp(self.producer, self.head, self.seen@)
         &&& self.producer.valid()
+        &&& self.producer.owns_tail()
         &&& self.head.valid()
         &&& self.head.word().loc() == head.loc()
         &&& self.head.positions()[self.head.tip()] == 0
@@ -162,7 +163,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             (parts.0, parts.1, parts.2, parts.3@) == words.snapshot(),
             ready_for_mp(parts.0, parts.1, parts.3@),
-            parts.0.valid(), parts.0.visible(parts.3@),
+            parts.0.valid(), parts.0.owns_tail(), parts.0.visible(parts.3@),
             parts.0.tail_word().loc() == self.tail_counter().loc(),
             parts.0.epoch_word().loc() == self.epoch_counter().loc(),
             parts.0.positions().head == self.head_counter().loc(),

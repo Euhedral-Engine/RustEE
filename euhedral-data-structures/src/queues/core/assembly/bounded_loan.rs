@@ -219,6 +219,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(writer)@.tickets.tail_word().loc() == self.tail_counter().loc(),
             old(writer)@.tickets.tail_word().loc() == self.tail_counter().loc(),
             final(writer)@.tickets.valid(),
+            final(writer)@.tickets.owns_tail(),
             final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.positions() == (ProducerPositions {
                 tail: old(writer)@.tickets.positions().tail + 2,

@@ -80,6 +80,7 @@ rust_library(
             "tests/unit/queues/plain_queue.rs",
             "tests/unit/queues/queue.rs",
             "tests/unit/queues/spsc_producer.rs",
+            "tests/unit/spsc_consumer_client.rs",
             "tests/unit/sync/claim_cell.rs",
             "tests/unit/sync/claim_cell_loom.rs",
             "tests/unit/sync/completion_hook.rs",

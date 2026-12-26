@@ -246,9 +246,10 @@ pub(super) fn proven_problems(
                     .checked_sub(2)
                     .is_some_and(|start| allows_atomic_cas_retry(path, tokens, start));
             let guarded_retry = attribute == "exec_allows_no_decreases_clause"
-                && at
-                    .checked_sub(6)
-                    .is_some_and(|start| allows_pool_retry_attribute(path, tokens, start));
+                && at.checked_sub(6).is_some_and(|start| {
+                    allows_pool_retry_attribute(path, tokens, start)
+                        || allows_consumer_clear_attribute(path, tokens, start)
+                });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
@@ -284,15 +285,11 @@ pub(super) fn proven_problems(
                 "unchecked code",
                 format!("`{name}` makes Verus take code unchecked; it belongs in a trusted file"),
             );
-        } else if name == "requires"
-            && requires_a_false_clause(tokens, at)
-            && !allows_unreachable_scope(path, tokens, at)
-        {
+        } else if name == "requires" && requires_a_false_clause(tokens, at) {
             add(
                 at,
                 "unreachable scope",
-                "`requires false` lets a function be called only from dead code; only the bounded LINK follower \
-                 in slot selection may state it"
+                "`requires false` lets a function be called only from dead code and is disallowed in proven files"
                     .to_owned(),
             );
         } else if name.starts_with("assume") || name.starts_with("admit") {
@@ -325,6 +322,7 @@ pub(super) fn proven_problems(
                     allows_waiter_loop(path, tokens, start)
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
+                        || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
                 })
@@ -344,6 +342,7 @@ pub(super) fn proven_problems(
                     allows_waiter_loop(path, tokens, start)
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
+                        || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
                 })
@@ -1325,7 +1324,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         && !one_word_effect(
             tokens,
             "sp_publish_bounded_tail",
-            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.tickets.tail))",
+            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(window.tickets.tail.tracked_borrow_mut()))",
         )
     {
         problems.push((1, "bounded tail must publish once with Release".to_owned()));
@@ -1578,6 +1577,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     chunk = next;
                 }
             } }",
+        )],
+        "queues/core/trusted_drop.rs" => &[(
+            "impl Drop for HeadCommit<'_> {",
+            "#[inline] fn drop(&mut self) { self.cell.sc_publish_head(self.head); } }",
         )],
         "queues/plain_queue/std_glue.rs" => &[
             (
@@ -2091,7 +2094,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         if unique_item_start(
             tokens,
             &super::tokens::tokens(
-                "pub(in crate::queues::core) unsafe fn sc_slot(&self, head: i64) -> Option<&S> {",
+                "pub(in crate::queues::core) unsafe fn sc_slot_spsc(&self, head: i64,) -> Option<(*mut Chunk<T, S>, usize)> {",
             ),
         )
         .is_none()
@@ -2103,48 +2106,43 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         }
         problems.extend(required_effects(
             tokens,
-            &[
-                (
-                    "sc_slot",
-                    "let (result, _observed) = verus_exec_expr! { unsafe { self.sc_slot_loop(
-                        head, Ghost(binding), Tracked(shared), Tracked(role), Tracked(reader), Tracked(view),
-                        Tracked(retained), Ghost(previous), Ghost(prior), Ghost(start),
-                    ) } }; result",
-                ),
-                (
-                    "sc_slot_loop",
-                    "loop invariant *reader == prior, view@ == start,
-                        lookup_ready(self, head, binding, shared, role, prior, start, retained, previous), decreases 0nat, {
-                        let (chunk_ptr, slot, state, receipt) = unsafe { Self::observe_head_slot(
-                            self, head, Ghost(binding), Tracked(shared), Tracked(role), Tracked(&mut *reader), Tracked(&mut *view),
-                            Tracked(retained), Ghost(previous),
-                        ) };
-                        proof {
-                            assert(selection_completed::<S>(shared.constant().window.cells[self.slot_index(head)], shared,
-                                previous, prior@, *reader, start, view@, state, receipt@));
-                            assert(state == FULL || state == crate::queues::queue_utils::EMPTY);
-                        }
-                        match state {
-                            FULL => {
-                                proof { assert(state_for_result(true) == state); }
-                                return (Some(slot), receipt);
-                            }
-                            LINK => {
-                                proof { assert(false); }
-                                unsafe { self.follow_selected_link(chunk_ptr, head) };
-                            }
-                            _ => {
-                                proof { assert(state_for_result(false) == state); }
-                                return (None, receipt);
-                            }
-                        }
-                    }",
-                ),
-                (
-                    "follow_selected_link",
-                    "unsafe { self.sc_advance_chunk(chunk_ptr, head); }",
-                ),
-            ],
+            &[(
+                "sc_slot",
+                "let Some((chunk_ptr, idx)) = (unsafe { self.sc_slot_spsc(head) }) else {
+                     return None;
+                 };
+                 let slot = unsafe { self.borrow_spsc_slot(chunk_ptr, idx) };
+                 Some(slot)",
+            )],
+            "chunk successor dispatch",
+        ));
+        problems.extend(required_effects(
+            unique_item_body(
+                tokens,
+                "#[verus_verify] impl<T, S: SlotStorage<T>> SpscSlotStep<T, S> for Core<T, S> {",
+            )
+            .unwrap_or(&[]),
+            &[(
+                "sc_slot_spsc_step",
+                "let chunk_ptr = unsafe { padded_get(&core.consumer).read_chunk() };
+                 let chunk = verus_exec_expr! { unsafe { borrow_raw(chunk_ptr, Tracked(lease_ref), Tracked(&*view)) } };
+                 let slot = unsafe { chunk.slot_by_index(idx) };
+                 let (state, _obs) = verus_exec_expr! { unsafe {
+                     slot.observe_spsc(
+                         Tracked(shared), Tracked(registry), Tracked(&mut *reader),
+                         Tracked(&mut rmeta_opt), Tracked(inst_opt), Tracked(prior_held),
+                         Tracked(&mut *view), Ghost(iter_slots), Ghost(for_peek),
+                     )
+                 } };
+                 match state {
+                     FULL => { Some(Some(chunk_ptr)) }
+                     LINK => {
+                         unsafe { core.sc_advance_chunk_spsc(chunk_ptr, head); }
+                         None
+                     }
+                     _ => { Some(None) }
+                 }",
+            )],
             "chunk successor dispatch",
         ));
         problems.extend(required_effects(
@@ -2274,25 +2272,46 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         }
         problems.extend(required_effects(
             implementation,
-            &[(
-                "sc_advance_chunk",
-                "let next = {
-                    let chunk = verus_exec_expr! {
-                        unsafe { borrow_raw(chunk_ptr, Tracked(&predecessor), Tracked(&*view)) }
-                    };
-                    let next = { chunk.successor().follow() };
-                    let slot = unsafe { self.slot_at(chunk, head) };
-                    let _clear = verus_exec_expr! { unsafe {
-                        slot.clear_followed_link(Tracked(tag), Tracked(view), Ghost(followed.link_receipt()))
-                    } };
-                    { chunk.successor().clear(); }
-                    next
-                 };
-                 unsafe { padded_get(&self.consumer).advance_chunk_boundary(next, head); }
-                 unsafe { padded_get(&self.consumer).publish_successor_entry(next); }
-                 unsafe { padded_get(&self.shared).pool.return_retired(chunk_ptr); }
-                 ()",
-            )],
+            &[
+                (
+                    "sc_advance_chunk",
+                    "let next = {
+                        let chunk = verus_exec_expr! {
+                            unsafe { borrow_raw(chunk_ptr, Tracked(&predecessor), Tracked(&*view)) }
+                        };
+                        let next = { chunk.successor().follow() };
+                        let slot = unsafe { self.slot_at(chunk, head) };
+                        let _clear = verus_exec_expr! { unsafe {
+                            slot.clear_followed_link(Tracked(tag), Tracked(view), Ghost(followed.link_receipt()))
+                        } };
+                        { chunk.successor().clear(); }
+                        next
+                     };
+                     unsafe { padded_get(&self.consumer).advance_chunk_boundary(next, head); }
+                     unsafe { padded_get(&self.consumer).publish_successor_entry(next); }
+                     unsafe { padded_get(&self.shared).pool.return_retired(chunk_ptr); }
+                     ()",
+                ),
+                (
+                    "sc_advance_chunk_spsc",
+                    "let next = {
+                        let chunk = verus_exec_expr! { unsafe { borrow_raw(chunk_ptr, Tracked(&predecessor), Tracked(&*view)) } };
+                        let next = { chunk.successor().follow_share() };
+                        let slot = unsafe { self.slot_at(chunk, head) };
+                        let _clear = verus_exec_expr! { unsafe {
+                            slot.clear_followed_link(Tracked(&mut tag), Tracked(&mut *view), Ghost(followed.link_receipt()))
+                        } };
+                        { chunk.successor().clear(); }
+                        next
+                     };
+                     unsafe { padded_get(&self.consumer).write_chunk(next); }
+                     unsafe { self.head_word().sc_commit_spsc_head::<S::Record, S::Vacancy, S::MarkerWord>(head); }
+                     let next_chunk = verus_exec_expr! { unsafe { borrow_raw(next, Tracked(next_share.borrow()), Tracked(&*view)) } };
+                     { next_chunk.entry_marker().publish_in_spsc::<S::Record, S::Vacancy, S::MarkerWord>(); }
+                     unsafe { padded_get(&self.shared).pool.return_retired(chunk_ptr); }
+                     ()",
+                ),
+            ],
             "chunk successor dispatch",
         ));
     }
@@ -3047,6 +3066,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
             ),
             (
+                "follow_share",
+                "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            ),
+            (
                 "clear",
                 "self.atomic.store(ptr::null_mut(), Ordering::Relaxed, Tracked(view), Tracked(point))",
             ),
@@ -3613,13 +3636,71 @@ fn closes_at_end(part: &[&str]) -> bool {
     false
 }
 
-/// The one function whose contract is `requires false`: the growing LINK follower that bounded callers cannot reach.
-fn allows_unreachable_scope(path: &str, tokens: &[Token], at: usize) -> bool {
-    path == "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs"
-        && tokens[at..]
-            .windows(2)
-            .find(|pair| pair[0].text == "fn")
-            .is_some_and(|pair| pair[1].text == "follow_selected_link")
+/// Only `Consumer<T, Single, S>::clear` in `queue/spsc.rs` may omit a decreases clause, because a
+/// concurrent producer can keep refilling the queue across passes.
+fn allows_consumer_clear_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != "euhedral-data-structures/src/queues/queue/spsc.rs" {
+        return false;
+    }
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        ")",
+        "]",
+    ];
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
+        return false;
+    }
+    let mut after = start + prefix.len();
+    // Skip the immediately following #[verus_spec(...)] attribute on `pub fn clear`.
+    if tokens.get(after).is_some_and(|t| t.text == "#")
+        && tokens.get(after + 1).is_some_and(|t| t.text == "[")
+    {
+        after = close_of(tokens, after + 1) + 1;
+    }
+    let declaration: Vec<_> = tokens
+        .get(after..after + 7)
+        .unwrap_or(&[])
+        .iter()
+        .map(|token| token.text.as_str())
+        .collect();
+    declaration == ["pub", "fn", "clear", "(", "&", "mut", "self"]
+        && implementation_item(
+            tokens,
+            start,
+            &[
+                "impl",
+                "<",
+                "T",
+                ",",
+                "S",
+                ":",
+                "SlotStorage",
+                "<",
+                "T",
+                ">",
+                ">",
+                "Consumer",
+                "<",
+                "T",
+                ",",
+                "Single",
+                ",",
+                "S",
+                ">",
+                "{",
+            ],
+        )
 }
 
 /// Each CAS retry can lose to another writer or fail spuriously.

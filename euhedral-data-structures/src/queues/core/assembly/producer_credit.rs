@@ -34,7 +34,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         requires
             tickets.tail_word().loc() == self.tail_counter().loc(),
             tickets.epoch_word().loc() == self.epoch_counter().loc(),
-            tickets.valid(), tickets.visible(old(view)@),
+            tickets.valid(), tickets.owns_tail(), tickets.visible(old(view)@),
         ensures
             represents(out.0, tickets.positions().tail),
             out.1 <==> tickets.positions().tail == tickets.positions().epoch,

@@ -69,6 +69,10 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
         opens_invariants none
         no_unwind
     )]
+    #[allow(
+        dead_code,
+        reason = "legacy boundary step retained for unit proof clients"
+    )]
     pub(in crate::queues) unsafe fn advance_chunk_boundary(
         &self,
         next: *mut Chunk<T, S>,
@@ -140,6 +144,10 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
             },
         opens_invariants none
         no_unwind
+    )]
+    #[allow(
+        dead_code,
+        reason = "legacy entry publication retained for unit proof clients"
     )]
     pub(in crate::queues) unsafe fn publish_successor_entry(&self, next: *mut Chunk<T, S>) {
         // SAFETY: The installed head cursor keeps the matched successor allocation live.

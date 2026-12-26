@@ -6,14 +6,18 @@ mod bounded_offer;
 mod bounded_peek;
 mod handle_assembly;
 mod role_drop;
+pub(in crate::queues::queue) mod single_consumer;
 mod single_producer;
 
+#[cfg(verus_keep_ghost)]
+pub use single_consumer::{SpscDequeue, SpscPeek};
 #[cfg(verus_keep_ghost)]
 pub use single_producer::SpscEnqueue;
 
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
 use crate::queues::chunk::ReceiverFront;
+use crate::queues::chunk::spsc_ops_types::SpscActiveFront as ErasedSpscActiveFront;
 use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused, FlagReleased};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{belongs_to, claim_namespace};
@@ -56,9 +60,18 @@ impl Role for Multi {
     const MULTI: bool = true;
 }
 
+impl Single {
+    /// Instantiates the exclusive-role constant in a checked caller.
+    pub proof fn requires_exclusive_ownership()
+        ensures !Single::MULTI,
+    {}
+}
+
 pub(in crate::queues) proof fn single_requires_exclusive_ownership()
     ensures !Single::MULTI,
-{}
+{
+    Single::requires_exclusive_ownership();
+}
 
 impl Multi {
     /// Instantiates the shared-role constant in a checked caller.
@@ -109,9 +122,9 @@ pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) core: Arc<Core<T, S>>,
     pub(super) role: PhantomData<P>,
     #[allow(dead_code, reason = "linear role ownership is erased from the native handle")]
-    custody: Tracked<Option<RoleRight>>,
+    pub(super) custody: Tracked<Option<RoleRight>>,
     #[allow(dead_code, reason = "physical writer custody is erased from the native handle")]
-    writer: Tracked<Option<WriterLease>>,
+    pub(super) writer: Tracked<Option<WriterLease>>,
 }
 
 /// The consuming side of a [`Queue`].
@@ -121,11 +134,13 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) core: Arc<Core<T, S>>,
     pub(super) role: PhantomData<C>,
     #[allow(dead_code, reason = "linear role ownership is erased from the native handle")]
-    custody: Tracked<Option<RoleRight>>,
+    pub(super) custody: Tracked<Option<RoleRight>>,
     #[allow(dead_code, reason = "physical reader custody is erased from the native handle")]
-    reader: Tracked<Option<ReaderLease>>,
+    pub(super) reader: Tracked<Option<ReaderLease>>,
     #[allow(dead_code, reason = "compact front ownership is erased from the native handle")]
-    front: Tracked<Option<ReceiverFront<S>>>,
+    pub(super) front: Tracked<Option<ReceiverFront<S>>>,
+    #[allow(dead_code, reason = "active SPSC consumer front custody is erased from the native handle")]
+    pub(super) spsc_active: Tracked<Option<ErasedSpscActiveFront<T, S>>>,
 }
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
@@ -332,7 +347,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         self.core.capacity()
     }
 
-    proof fn bind_arc(&self)
+    pub(super) proof fn bind_arc(&self)
         ensures
             self.arc() == self.core,
             self.requested_bounded_capacity() == self.arc().bounded_capacity(),
@@ -343,7 +358,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
 
     pub(in crate::queues) closed spec fn carried_writer(&self) -> Option<WriterLease> { self.writer@ }
 
-    proof fn bind_custody(&self)
+    pub(super) proof fn bind_custody(&self)
         ensures self.carried() == self.custody@, self.carried_writer() == self.writer@,
     {}
 
@@ -407,6 +422,36 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         ensures self.same_handle_as(other) == (self.arc() == other.arc() && self.carried() == other.carried()),
     {}
 
+    /// Reflexivity of `same_handle_as`.
+    pub proof fn same_handle_refl(&self)
+        ensures self.same_handle_as(self),
+    {}
+
+    /// Symmetry of `same_handle_as`.
+    pub proof fn same_handle_sym(&self, other: &Self)
+        requires self.same_handle_as(other),
+        ensures other.same_handle_as(self),
+    {}
+
+    /// Transitivity of `same_handle_as`.
+    pub proof fn same_handle_trans(&self, mid: &Self, other: &Self)
+        requires self.same_handle_as(mid), mid.same_handle_as(other),
+        ensures self.same_handle_as(other),
+    {}
+
+    /// Preserves `droppable`, `can_use`, and `can_release` under any later thread view.
+    pub proof fn droppable_later(&self, before: ThreadView, after: ThreadView)
+        requires self.droppable(before), after.contains(before),
+        ensures self.droppable(after), self.can_use(after), self.can_release(after),
+    {
+        if let Some(right) = self.carried() {
+            euhedral_weak_memory::thread_view::ThreadView::contains_trans(after, before, right.required_view());
+        }
+        if let Some(lease) = self.carried_writer() {
+            euhedral_weak_memory::thread_view::ThreadView::contains_trans(after, before, lease.progress().required_view());
+        }
+    }
+
     /// Preserves `Queue::producer_here` and `Queue::issued_producer` across operations on `&mut self`.
     pub proof fn same_handle_preserves_producer<C: Role>(
         &self, other: &Self, queue: &Queue<T, P, C, S>,
@@ -455,7 +500,11 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     /// Monotonicity of `spsc_attached_at` under a later thread view.
     pub proof fn spsc_attached_later(&self, before: ThreadView, after: ThreadView)
         requires self.spsc_attached_at(before), after.contains(before),
-        ensures self.spsc_attached_at(after),
+        ensures
+            self.spsc_attached_at(after),
+            self.droppable(after),
+            self.can_use(after),
+            self.can_release(after),
     {
         if let Some(right) = self.carried() {
             euhedral_weak_memory::thread_view::ThreadView::contains_trans(after, before, right.required_view());
@@ -532,7 +581,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         self.core.capacity()
     }
 
-    proof fn bind_arc(&self)
+    pub(super) proof fn bind_arc(&self)
         ensures
             self.arc() == self.core,
             self.requested_bounded_capacity() == self.arc().bounded_capacity(),
@@ -573,14 +622,24 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
 
-    proof fn bind_custody(&self)
-        ensures self.carried() == self.custody@, self.carried_reader() == self.reader@, self.held_front() == self.front@,
+    pub(super) proof fn bind_custody(&self)
+        ensures
+            self.carried() == self.custody@,
+            self.carried_reader() == self.reader@,
+            self.held_front() == self.front@,
+            self.carried_spsc_active() == self.spsc_active@,
     {}
 
 
     pub(in crate::queues) closed spec fn carried_reader(&self) -> Option<ReaderLease> { self.reader@ }
 
     pub(in crate::queues) closed spec fn held_front(&self) -> Option<ReceiverFront<S>> { self.front@ }
+
+    pub(in crate::queues) closed spec fn carried_spsc_active(
+        &self,
+    ) -> Option<crate::queues::core::assembly::SpscActiveFront<T, S>> {
+        self.spsc_active@
+    }
 
     pub closed spec fn carries_enrolled_reader(&self) -> bool {
         self.matches_reader_enrollment()
@@ -628,7 +687,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     /// What the automatic drop hook assumes: the handle can be released under the dropping
     /// thread's view. It is the precondition of `release_claim`.
     pub open spec fn droppable(&self, view: ThreadView) -> bool {
-        self.can_release(view) || self.held_releasable(view)
+        self.can_release(view) || self.held_releasable(view) || self.spsc_releasable(view)
     }
 
     /// The handle holds a front of its reader, and the drop can give it back: the release parks the
@@ -644,27 +703,47 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         ensures self.held_releasable(view) == self.held_facts(view),
     {}
 
+    /// The handle carries an active unified SPSC consumer front that `release_claim` parks back
+    /// before releasing the single-consumer role flag.
+    pub closed spec fn spsc_releasable(&self, view: ThreadView) -> bool {
+        self.spsc_active_facts(view)
+    }
+
+    pub(in crate::queues) proof fn spsc_releasable_is(&self, view: ThreadView)
+        ensures self.spsc_releasable(view) == self.spsc_active_facts(view),
+    {}
+
     /// A thread that peeks, does other work and drops: the handle stays droppable under any
     /// later view of the same thread.
-    pub(in crate::queues) proof fn droppable_later(&self, earlier: ThreadView, later: ThreadView)
+    pub proof fn droppable_later(&self, earlier: ThreadView, later: ThreadView)
         requires self.droppable(earlier), later.contains(earlier),
         ensures self.droppable(later),
     {
         broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
         self.can_release_at(earlier);
         self.held_releasable_is(earlier);
+        self.spsc_releasable_is(earlier);
         if self.can_release(earlier) {
             self.can_release_at(later);
-        } else {
+        } else if self.held_releasable(earlier) {
             if let Some(front) = self.held_front() {
                 S::park_ready_later(
                     self.arc().bounded_state(), front, self.carried_reader().unwrap().physical(), earlier, later);
             }
             self.held_releasable_is(later);
+        } else {
+            let active = self.carried_spsc_active().unwrap();
+            let lease = self.carried_reader().unwrap();
+            crate::queues::core::assembly::spsc_consumer_active_later(
+                &*self.arc(), active.cursor, active.held, lease.physical(), earlier, later,
+                active.held matches Some(hf) && hf.word_loan.is_some(),
+            );
+            self.spsc_releasable_is(later);
         }
     }
 
     pub(in crate::queues) open spec fn held_facts(&self, view: ThreadView) -> bool {
+        &&& self.carried_spsc_active().is_none()
         &&& self.role_bound() &&& self.accessible_at(view)
         &&& !self.arc().without_bounded_protocol()
         &&& self.held_front() matches Some(front) && self.carried_reader() matches Some(lease) && {
@@ -674,8 +753,43 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         }
     }
 
+    pub(in crate::queues) open spec fn spsc_idle_facts(&self, view: ThreadView) -> bool {
+        &&& self.release_bound()
+        &&& self.accessible_at(view)
+        &&& self.carried_reader() matches Some(lease)
+        &&& match lease.parking_receipt() {
+            Some(r) => r.mark().is_some() ==> (
+                self.arc().configuration().bounded_mode()
+                && Some(r.id()) == S::parking_id(self.arc().bounded_state())
+                && r.matches_reader(lease.physical(), self.arc().role_fields().consumer_flag().id())
+            ),
+            None => true,
+        }
+    }
+
+    pub(in crate::queues) open spec fn spsc_active_facts(&self, view: ThreadView) -> bool {
+        &&& self.held_front().is_none()
+        &&& self.role_bound()
+        &&& self.accessible_at(view)
+        &&& self.carries_enrolled_reader()
+        &&& self.arc().spsc_attached()
+        &&& self.carried_spsc_active() matches Some(active)
+        &&& self.carried_reader() matches Some(lease)
+        &&& (lease.parking_receipt() matches Some(receipt) ==> {
+            &&& receipt.mark().is_none()
+            &&& Some(receipt.id()) == lease.parking_id()
+        })
+        &&& crate::queues::core::assembly::spsc_consumer_active(
+            &*self.arc(), active.cursor, active.held, lease.physical(), view,
+            active.held matches Some(hf) && hf.word_loan.is_some(),
+        )
+        &&& lease.physical()@.published
+            == crate::queues::chunk::spsc_consumer::proof::spsc_front_ticket(lease.physical())
+    }
+
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
         &&& self.held_front().is_none()
+        &&& self.carried_spsc_active().is_none()
         &&& self.role_bound()
         &&& self.carried_reader() matches Some(reader) ==> reader.ready_to_return()
     }
@@ -708,6 +822,143 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) proof fn can_use_at(&self, view: ThreadView)
         ensures self.can_use(view) == self.accessible_at(view),
     {}
+
+    /// True when two consumer snapshots belong to the same underlying queue and role custody.
+    pub closed spec fn same_handle_as(&self, other: &Self) -> bool {
+        self.arc() == other.arc() && self.carried() == other.carried()
+    }
+
+    pub(in crate::queues) proof fn bind_same_handle(&self, other: &Self)
+        ensures self.same_handle_as(other) == (self.arc() == other.arc() && self.carried() == other.carried()),
+    {}
+
+    /// Reflexivity of `same_handle_as`.
+    pub proof fn same_handle_refl(&self)
+        ensures self.same_handle_as(self),
+    {}
+
+    /// Symmetry of `same_handle_as`.
+    pub proof fn same_handle_sym(&self, other: &Self)
+        requires self.same_handle_as(other),
+        ensures other.same_handle_as(self),
+    {}
+
+    /// Transitivity of `same_handle_as`.
+    pub proof fn same_handle_trans(&self, mid: &Self, other: &Self)
+        requires self.same_handle_as(mid), mid.same_handle_as(other),
+        ensures self.same_handle_as(other),
+    {}
+
+    /// Preserves `Queue::consumer_here` and `Queue::issued_consumer` across operations on `&mut self`.
+    pub proof fn same_handle_preserves_consumer<P: Role>(
+        &self, other: &Self, queue: &Queue<T, P, C, S>,
+    )
+        requires self.same_handle_as(other),
+        ensures
+            queue.consumer_here(self) == queue.consumer_here(other),
+            queue.issued_consumer(self) == queue.issued_consumer(other),
+    {
+        queue.consumer_origin(self);
+        queue.consumer_origin(other);
+        queue.consumer_binding_fact(self);
+        queue.consumer_binding_fact(other);
+    }
+
+    /// True when this consumer handle carries an active enrolled SPSC reader ready at `view`.
+    pub closed spec fn spsc_attached_at(&self, view: ThreadView) -> bool {
+        &&& self.arc().spsc_attached()
+        &&& self.carries_enrolled_reader()
+        &&& (self.spsc_idle_facts(view) || self.spsc_active_facts(view))
+    }
+
+    /// Publication registry identity of this SPSC consumer's queue.
+    pub closed spec fn spsc_registry(&self) -> vstd::tokens::InstanceId {
+        self.arc().spsc_registry_id()
+    }
+
+    /// Next logical FIFO ticket to be consumed by this SPSC consumer.
+    pub closed spec fn spsc_ticket(&self) -> int {
+        self.carried_reader().unwrap().physical()@.published
+    }
+
+    /// True when the consumer currently holds a peeked front item awaiting consumption.
+    pub closed spec fn spsc_held_peek(&self) -> bool {
+        match self.carried_spsc_active() {
+            Some(active) => active.held.is_some(),
+            None => self.carried_reader() matches Some(lease) && (
+                lease.physical()@.front_parked
+                || (lease.parking_receipt() matches Some(r) && r.mark().is_some())
+            ),
+        }
+    }
+
+    pub(in crate::queues) proof fn expose_spsc_attached(&self, view: ThreadView)
+        ensures
+            self.spsc_attached_at(view) <==> (
+                self.arc().spsc_attached()
+                && self.carries_enrolled_reader()
+                && (self.spsc_idle_facts(view) || self.spsc_active_facts(view))
+            ),
+            self.spsc_registry() == self.arc().spsc_registry_id(),
+            self.carried_reader() matches Some(lease) ==> self.spsc_ticket() == lease.physical()@.published,
+            self.spsc_held_peek() == match self.carried_spsc_active() {
+                Some(active) => active.held.is_some(),
+                None => self.carried_reader() matches Some(lease) && (
+                    lease.physical()@.front_parked
+                    || (lease.parking_receipt() matches Some(r) && r.mark().is_some())
+                ),
+            },
+    {}
+
+    /// Monotonicity of `spsc_attached_at` under a later thread view.
+    pub proof fn spsc_attached_later(&self, before: ThreadView, after: ThreadView)
+        requires self.spsc_attached_at(before), after.contains(before),
+        ensures
+            self.spsc_attached_at(after),
+            self.droppable(after),
+            self.can_use(after),
+            self.carries_enrolled_reader(),
+    {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        if self.spsc_idle_facts(before) {
+            self.can_release_at(after);
+            self.can_use_at(after);
+        } else {
+            let active = self.carried_spsc_active().unwrap();
+            let lease = self.carried_reader().unwrap();
+            crate::queues::core::assembly::spsc_consumer_active_later(
+                &*self.arc(), active.cursor, active.held, lease.physical(), before, after,
+                active.held matches Some(hf) && hf.word_loan.is_some(),
+            );
+            self.spsc_releasable_is(after);
+            self.can_use_at(after);
+        }
+    }
+
+    /// Combines a queue's `spsc_ready()` witness with a checked-out single consumer handle.
+    pub proof fn attach_spsc_from_queue<P: Role>(
+        &self, queue: &Queue<T, P, C, S>, view: ThreadView,
+    )
+        requires
+            queue.spsc_ready(),
+            queue.consumer_here(self),
+            self.can_use(view),
+            self.can_release(view),
+            self.carries_enrolled_reader(),
+            self.carries_ready_reader(),
+        ensures
+            self.spsc_attached_at(view),
+            self.spsc_registry() == queue.spsc_registry(),
+    {
+        queue.bind_spsc_ready();
+        queue.consumer_binding_fact(self);
+        self.can_use_at(view);
+        self.can_release_at(view);
+        self.bind_reader_enrollment();
+        self.carries_ready_reader_is();
+        let ghost rid = self.arc().spsc_reader_id();
+        assert(self.arc().reader_enrolled(rid));
+    }
 
 }
 

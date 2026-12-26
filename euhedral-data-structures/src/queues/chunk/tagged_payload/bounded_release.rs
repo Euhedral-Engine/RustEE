@@ -153,7 +153,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             !self.without_bounded_protocol(),
             self.tagged_bounded_protocol().matches_core(self),
             reader.id() == self.tagged_bounded_protocol().reader_id(),
-            !reader@.claimed(), !reader@.parked,
+            !reader@.claimed(), !reader@.taken, !reader@.parked, !reader@.front_parked,
         ensures
             receipt@.records(
                 self.tagged_bounded_protocol().reader_parking_id(), reader.id(),

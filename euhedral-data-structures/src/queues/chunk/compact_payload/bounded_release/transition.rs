@@ -3,6 +3,7 @@
 
 use super::super::physical::{CompactCommit, CompactHistory, PublicationParts, records};
 use super::super::{CompactLease, CompactPointer, CompactPublication, PointerSlot};
+use crate::queues::consumer_reader::FrontClaim;
 use crate::queues::core::Core;
 use crate::queues::role_access::RoleRight;
 use crate::queues::verus::bounded_physical::live::{
@@ -10,7 +11,7 @@ use crate::queues::verus::bounded_physical::live::{
     reader_matches_head, writer_matches,
 };
 use crate::queues::verus::bounded_physical::parked::{
-    parked_mark_id, parked_reader, parked_well_formed,
+    parked_front_id, parked_front_token, parked_mark_id, parked_reader, parked_well_formed,
 };
 use crate::queues::verus::bounded_physical::publications::{active_matches, record_released};
 use crate::queues::verus::bounded_physical::{
@@ -42,7 +43,7 @@ type BoundedKeyT<T> = PhysicalKey<PublicationParts<T>, (), *mut u8>;
 type BoundedLiveT<T> = LiveParts<PublicationParts<T>, (), *mut u8>;
 
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues::chunk) tracked struct CompactWrite<'a, T: CompactPointer> {
+pub tracked struct CompactWrite<'a, T: CompactPointer> {
     pub(super) ghost core: &'a Core<T, PointerSlot<T>>,
     pub(super) ghost slots: Seq<PointerSlot<T>>,
     pub(super) tracked writer: PhysicalWriter,
@@ -52,7 +53,7 @@ pub(in crate::queues::chunk) tracked struct CompactWrite<'a, T: CompactPointer> 
 }
 
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues::chunk) tracked struct PendingWrite<'a, T> {
+pub tracked struct PendingWrite<'a, T> {
     tracked state: BoundedLiveT<T>,
     tracked rear: RearReservation,
     tracked writer: PhysicalWriter,
@@ -156,6 +157,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> f
         &&& parts.1.1.1.0.0.id() == key.reader
         &&& forall |j: usize| #[trigger] parts.1.1.0@.contains_key(j)
             ==> self.writer@.seen.contains(parts.1.1.0@[j].1.message)
+                || parts.1.1.1.0.0@.seen.contains(parts.1.1.0@[j].1.message)
         &&& reader_matches_head(window, parts.1.1.1.0.0@)
         &&& pending.registry == self.registry
         &&& key.registry == Some(pending.registry.id())
@@ -166,9 +168,24 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> f
         &&& physical_valid(key, window, all_cells(parts.1.0, parts.1.1.1.0.1@).insert(index, (point, pending.empty)),
             parts.1.1.0@, parts.1.1.1.0.0@, parts.1.1.1.1)
         &&& parked_well_formed(parked) && parked_mark_id(parked) == key.parking
+        &&& parked_front_id(parked) == key.front_park
+        &&& parked_front_token(parked).is_some() == window.parked_claim
+        &&& (parked_front_token(parked) matches Some((pv, (t, fc))) ==> {
+            let idx = key.index(window.first() - 1);
+            &&& t == window.first() - 1
+            &&& idx != index
+            &&& parts.1.0.contains_key(idx)
+            &&& parts.1.1.1.0.0@.seen.contains(pv)
+            &&& window.claim matches Some(c)
+            &&& fc == FrontClaim {
+                slot: c.loc,
+                stamp: c.stamp,
+                history: (key.claim_history)(parts.1.0[idx].0),
+            }
+        })
         &&& parked_reader(parked).is_some() == parts.1.1.1.0.0@.parked
         &&& (parked_reader(parked) matches Some(reader) ==> reader.id() == key.reader
-            && reader@ == parts.1.1.1.0.0@ && !reader@.claimed())
+            && reader@ == parts.1.1.1.0.0@ && !reader@.claimed() && !reader@.taken && !reader@.front_parked)
         }
     }
 
@@ -197,6 +214,10 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> f
         if let Some((front, _)) = loan {
             distinct_slots(key, window.first() - 1, window.end());
             assert(front != i);
+        }
+        if window.parked_claim {
+            distinct_slots(key, window.first() - 1, window.end());
+            assert(key.index(window.first() - 1) != i);
         }
         let tracked (point, empty) = cells.tracked_remove(i);
         let tracked _vacancy = vacant.tracked_remove(i);
@@ -256,11 +277,14 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> f
         assert(writer_matches(Window::from_parts(next.0), key.window.capacity, writer@));
         assert(after.contains(write.2));
         assert forall |j: usize| #[trigger] next.1.1.0@.contains_key(j)
-            implies writer@.seen.contains(next.1.1.0@[j].1.message) by {
+            implies writer@.seen.contains(next.1.1.0@[j].1.message)
+                || next.1.1.1.0.0@.seen.contains(next.1.1.0@[j].1.message) by {
             if j != i {
                 assert(publications@.contains_key(j));
-                ThreadView::contains_trans(write.2, progress.seen, publications@[j].1.message);
-                ThreadView::contains_trans(after, write.2, publications@[j].1.message);
+                if progress.seen.contains(publications@[j].1.message) {
+                    ThreadView::contains_trans(write.2, progress.seen, publications@[j].1.message);
+                    ThreadView::contains_trans(after, write.2, publications@[j].1.message);
+                }
             }
         }
         (spsc_bounded(key, assemble(key, next, authority, parked, journal)), (role, writer, Ghost(receipt), enqueued))

@@ -40,6 +40,7 @@ use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::resource::Loc;
 use vstd::resource::frac_opt::Frac;
+use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
 use vstd::shared::Shared;
 
@@ -76,6 +77,7 @@ impl<T, S: SlotStorage<T>> CursorBody<T, S> {
         let slots = lease.chunk_value().slot_values();
         let wm = self.wmeta@;
         &&& self.share.frac() == (1 as real) / (2 as real)
+        &&& self.share.id() == wm.share_id
         &&& lease.binds(lease.pointer())
         &&& lease.pointer().addr() != 0
         &&& slots.len() == key.slots
@@ -89,6 +91,7 @@ impl<T, S: SlotStorage<T>> CursorBody<T, S> {
         &&& waiting == !wm.entered
         &&& self.marker@.namespace() == key.entry_ns
         &&& self.marker@.constant().head == key.head
+        &&& self.marker@.constant().claim == wm.marker_claim
         &&& self.marker@.constant().activation.0 == lease.chunk_value().entry_location()
         &&& self.marker@.constant().bound.is_some()
         &&& self.marker@.constant().bound_loc() == Some(wm.entry_bound)
@@ -190,6 +193,7 @@ pub(super) open spec fn spsc_active_ready<T, S: SlotStorage<T>>(
     &&& !writer@.reserved
     &&& writer@.pending_refresh.is_none()
     &&& writer@.tickets.valid()
+    &&& writer@.tickets.owns_tail()
     &&& writer@.tickets.visible(writer@.seen)
     &&& 2 * writer@.end == writer@.tickets.positions().tail
     &&& writer@.tickets.positions().tail <= writer@.tickets.positions().epoch
@@ -525,6 +529,7 @@ pub(super) proof fn prepare_next_chunk_life_and_marker<T, S: SlotStorage<T>>(
     EntrySeen,
     SpscEntryBound,
     SpscLife<S>,
+    GhostVar<Reader<Option<S::Record>, S::Vacancy>>,
     SpscTicketInstance,
     SpscTicketInstance,
     ViewSeen,
@@ -541,9 +546,9 @@ pub(super) proof fn prepare_next_chunk_life_and_marker<T, S: SlotStorage<T>>(
         view@.contains(next_entry_right.reset_seen()),
         sees_latest(next_entry_right.word(), view@, next_entry_right.latest()),
     ensures
-        out.7@.contains(view@),
-        out.7@.contains(S::vacancy_view(next_init)),
-        out.7@.contains(next_entry_right.reset_seen()),
+        out.8@.contains(view@),
+        out.8@.contains(S::vacancy_view(next_init)),
+        out.8@.contains(next_entry_right.reset_seen()),
         out.0@.namespace() == entry_marker_namespace(),
         out.0@.constant().head == head_loc,
         out.0@.constant().activation == next_entry_right.activation(),
@@ -554,11 +559,14 @@ pub(super) proof fn prepare_next_chunk_life_and_marker<T, S: SlotStorage<T>>(
         out.0@.constant().bound_reset_seen() == next_entry_right.reset_seen(),
         out.1.of(out.0@),
         out.2.of(out.0@),
+        !out.2.published(),
+        out.2@ == out.8@,
         out.3@.is_none(),
         out.4.valid(),
+        out.4.loaned_word.is_none(),
         out.4.key.cells == physical_cells(next_slots, |s: S| s.link_location()),
         out.4.key.first == start_ticket,
-        out.4.key.initial == out.7@,
+        out.4.key.initial == out.8@,
         out.4.key.empty == S::link_vacancy(),
         out.4.key.full == S::spsc_payload_word(),
         out.4.key.link == S::spsc_link_word(),
@@ -568,12 +576,17 @@ pub(super) proof fn prepare_next_chunk_life_and_marker<T, S: SlotStorage<T>>(
         out.4.key.slots() == slots_len as int,
         out.4.consumed == start_ticket,
         out.4.end == start_ticket,
+        out.4.floor == out.8@,
         out.4.frozen.is_none(),
         out.4.records == Map::<int, Option<S::Record>>::empty(),
+        out.5.id() == out.4.key.reader,
+        out.5@ == out.4.reader@,
         forall |i: usize| i < slots_len && #[trigger] out.4.vacated.contains_key(i) ==>
             out.4.vacated[i].ticket < out.4.key.first,
-        out.5 == out.4.instance,
+        forall |i: usize| i < slots_len ==>
+            out.4.floor.contains((#[trigger] out.4.all_points()[i]).hist().thread_view(out.4.empties[i])),
         out.6 == out.4.instance,
+        out.7 == out.4.instance,
 {
     S::spsc_word_axioms(next_slots);
     let tracked (next_vacancies, next_points, Ghost(next_empties), life_seen) =
@@ -584,7 +597,7 @@ pub(super) proof fn prepare_next_chunk_life_and_marker<T, S: SlotStorage<T>>(
         register_bound(next_entry_right, life_seen@, head_loc, entry_marker_namespace());
     let tracked next_marker_shared = Shared::new(next_marker_inv);
     let tracked (next_t_inst, next_t_next) = empty_tickets(start_ticket);
-    let tracked (next_r_auth, _next_r_var) = GhostVarAuth::new(Reader::<Option<S::Record>, S::Vacancy> {
+    let tracked (next_r_auth, next_r_var) = GhostVarAuth::new(Reader::<Option<S::Record>, S::Vacancy> {
         consumed: start_ticket, floor: life_seen@, hold: Hold::Free, taken: None, lent: None,
     });
     let ghost next_cells = physical_cells(next_slots, |s: S| s.link_location());
@@ -613,7 +626,7 @@ pub(super) proof fn prepare_next_chunk_life_and_marker<T, S: SlotStorage<T>>(
     assert(next_life.records =~= Map::<int, Option<S::Record>>::empty());
     (
         next_marker_shared, next_active, next_entry_seen, next_bound,
-        next_life, next_inst_prod, next_inst_cons, life_seen,
+        next_life, next_r_var, next_inst_prod, next_inst_cons, life_seen,
     )
 }
 
@@ -641,7 +654,11 @@ pub(super) proof fn begin_grow_state<T, S: SlotStorage<T>>(
         final(writer)@ == (WriterProgress { reserved: true, ..old(writer)@ }),
         final(wmeta).id() == old(wmeta).id(),
         final(wmeta)@ == (GrowingWriterMeta { growing: true, ..old(wmeta)@ }),
-        out.0 == old(writer)@.tickets,
+        out.0.valid(),
+        !out.0.owns_tail(),
+        out.0.tail_word() == old(writer)@.tickets.tail_word(),
+        out.0.epoch_word() == old(writer)@.tickets.epoch_word(),
+        out.0.positions() == old(writer)@.tickets.positions(),
         out.1.position == old(writer)@.end,
         out.1.ticket.instance_id() == old(wmeta)@.life_key.registry,
         seen.contains(out.1.mark@.seen),
@@ -769,9 +786,10 @@ pub(super) proof fn finish_grow_state<T, S: SlotStorage<T>>(
         !old(wmeta)@.entered,
         old(wmeta)@.life_key.first == old(writer)@.end,
         tickets.valid(),
+        !tickets.owns_tail(),
         !tickets.positions().bounded,
         tickets.positions().head == proto.shared.growing_key().head,
-        tickets.tail_word().loc() == proto.shared.growing_key().tail,
+        tickets.tail_word() == old(writer)@.tickets.tail_word(),
         tickets.epoch_word().loc() == proto.shared.growing_key().epoch,
         tickets.positions().window == proto.shared.growing_key().window_size(),
         tickets.positions().first == proto.shared.growing_key().first_marker,
@@ -782,8 +800,13 @@ pub(super) proof fn finish_grow_state<T, S: SlotStorage<T>>(
         after.contains(old(writer)@.seen),
     ensures
         final(writer).id() == old(writer).id(),
+        final(writer)@.tickets.valid(),
+        final(writer)@.tickets.owns_tail(),
+        final(writer)@.tickets.tail_word() == tickets.tail_word(),
+        final(writer)@.tickets.epoch_word() == tickets.epoch_word(),
+        final(writer)@.tickets.positions() == tickets.positions(),
         final(writer)@ == (WriterProgress {
-            tickets, reserved: false, seen: after, ..old(writer)@
+            tickets: final(writer)@.tickets, reserved: false, seen: after, ..old(writer)@
         }),
         final(wmeta).id() == old(wmeta).id(),
         final(wmeta)@ == (GrowingWriterMeta { growing: false, ..old(wmeta)@ }),

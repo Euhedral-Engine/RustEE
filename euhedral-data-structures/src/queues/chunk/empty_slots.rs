@@ -66,7 +66,7 @@ pub(in crate::queues) mod sealed {
         reader: PhysicalReader, initial: ThreadView, writer: PhysicalWriter,
         window: Window<()>, floor: HeadFloor, seen: ThreadView,
     ) -> bool {
-        &&& reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial })
+        &&& reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial, taken: false, republished: false, front_parked: false })
         &&& writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None, initial, park_token: None })
     }
 
@@ -76,7 +76,7 @@ pub(in crate::queues) mod sealed {
     )
         requires initial_slot_progress(reader, initial, writer, window, floor, seen),
         ensures
-            reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial }),
+            reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial, taken: false, republished: false, front_parked: false }),
             writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None, initial, park_token: None }),
     {}
 
@@ -92,7 +92,7 @@ pub(in crate::queues) mod sealed {
         window: Window<()>, floor: HeadFloor, seen: ThreadView,
     )
         requires
-            reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial }),
+            reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial, taken: false, republished: false, front_parked: false }),
             writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None, initial, park_token: None }),
         ensures initial_slot_progress(reader, initial, writer, window, floor, seen),
     {}
@@ -109,7 +109,7 @@ pub(in crate::queues) mod sealed {
 
     #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
     pub closed spec fn reader_unclaimed(reader: Option<PhysicalReader>, reader_id: Loc) -> bool {
-        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked
+        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.taken && !r@.parked && !r@.front_parked
     }
 
     /// The parking receipt, when given, takes back the reader of this protocol as it was parked, unclaimed, and the
@@ -121,7 +121,7 @@ pub(in crate::queues) mod sealed {
         &&& receipt matches Some(c) ==> {
             &&& reader.is_none()
             &&& c.id() == parking_id
-            &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+            &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed() && !m.progress.taken && !m.progress.front_parked
         }
         &&& receipt.is_none() ==> reader.is_some()
     }
@@ -165,12 +165,12 @@ pub(in crate::queues) mod sealed {
         ensures
             writer_idle(writer) <==> !writer@.reserved,
             reader_unclaimed(reader, reader_id)
-                <==> (reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked),
+                <==> (reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.taken && !r@.parked && !r@.front_parked),
             receipt_parked(receipt, reader, parking_id, reader_id) <==> ({
                 &&& receipt matches Some(c) ==> {
                     &&& reader.is_none()
                     &&& c.id() == parking_id
-                    &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+                    &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed() && !m.progress.taken && !m.progress.front_parked
                 }
                 &&& receipt.is_none() ==> reader.is_some()
             }),
@@ -1017,6 +1017,18 @@ pub(in crate::queues) proof fn tagged_reader_parking<T>(protocol: <TaggedSlot<T>
     ensures TaggedSlot::<T>::reader_parking(protocol) == protocol.reader_parking_id(),
 {}
 
+/// Tagged bounded queues never use legacy compact front parking.
+pub(in crate::queues::chunk) proof fn tagged_parking_none<T>(protocol: <TaggedSlot<T> as Sealed>::BoundedProtocol)
+    ensures TaggedSlot::<T>::parking_id(protocol).is_none(),
+{}
+
+/// Compact bounded queues expose their parking identity through `Sealed::parking_id`.
+pub(in crate::queues::chunk) proof fn compact_parking_matches<T: CompactPointer>(
+    protocol: <PointerSlot<T> as Sealed>::BoundedProtocol,
+)
+    ensures PointerSlot::<T>::parking_id(protocol) == Some(protocol.parking_identity()),
+{}
+
 /// The parking identity the quiescent contract names is the one the compact protocol carries.
 pub(in crate::queues) proof fn compact_reader_parking<T: CompactPointer>(protocol: <PointerSlot<T> as Sealed>::BoundedProtocol)
     ensures PointerSlot::<T>::reader_parking(protocol) == protocol.reader_parking_id(),
@@ -1094,6 +1106,21 @@ pub(in crate::queues::chunk) proof fn tagged_vacancy_but_matches<T>(
             == (cell.id() == slots[index as int].value.id() && cell.is_uninit()),
 {
     super::link_clear::expose_tagged_link_words(&slots[index as int], 0u8);
+}
+
+pub(in crate::queues::chunk) proof fn compact_vacancy_but_matches<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, rest: compact_allocation::CompactInitialization, index: usize,
+)
+    requires index < slots.len(),
+    ensures
+        <PointerSlot<T> as super::link_clear::LinkWord>::link_vacancy() == ptr::null_mut::<u8>(),
+        <PointerSlot<T> as super::link_clear::LinkWord>::link_location(&slots[index as int]) == slots[index as int].ptr.loc(),
+        PointerSlot::<T>::vacancy_view(rest) == rest.1@,
+        PointerSlot::<T>::slots_vacant_but(slots, rest, index)
+            == compact_allocation::vacant_compact_but(slots, rest, index),
+        PointerSlot::<T>::link_cell_vacant(slots, index, ()),
+{
+    super::link_clear::expose_compact_link_words(&slots[index as int], ptr::null_mut::<u8>());
 }
 
 proof fn compact_physical_cell_matches<T: CompactPointer>(slot: PointerSlot<T>)

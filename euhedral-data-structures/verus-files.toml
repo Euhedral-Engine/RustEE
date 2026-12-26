@@ -264,6 +264,8 @@ proven = [
     "src/queues/chunk/slot_link/returned/proof.rs",
     "src/queues/chunk/slot_link/tagged_release.rs",
     "src/queues/chunk/slot_link/tagged_release/receipt.rs",
+    "src/queues/chunk/spsc_consumer.rs",
+    "src/queues/chunk/spsc_consumer/proof.rs",
     "src/queues/chunk/spsc_ops.rs",
     "src/queues/chunk/spsc_ops/types.rs",
     "src/queues/chunk/successor.rs",
@@ -297,6 +299,7 @@ proven = [
     "src/queues/core/assembly/chunk_link.rs",
     "src/queues/core/assembly/growing_handoff.rs",
     "src/queues/core/assembly/growing_handoff/receipts.rs",
+    "src/queues/core/assembly/growing_protocol/consumer_cursor.rs",
     "src/queues/core/assembly/growing_protocol/cursor.rs",
     "src/queues/core/assembly/growing_protocol/mod.rs",
     "src/queues/core/assembly/growth.rs",
@@ -304,6 +307,7 @@ proven = [
     "src/queues/core/assembly/producer_credit.rs",
     "src/queues/core/assembly/producer_slot.rs",
     "src/queues/core/assembly/recycler.rs",
+    "src/queues/core/assembly/single_consumer.rs",
     "src/queues/core/assembly/single_producer.rs",
     "src/queues/core/assembly/single_producer/state.rs",
     "src/queues/core/assembly/slot_selection.rs",
@@ -327,6 +331,7 @@ proven = [
     "src/queues/plain_queue/callbacks.rs",
     "src/queues/plain_queue/callbacks/invocation.rs",
     "src/queues/plain_queue/ring.rs",
+    "src/queues/queue/batch.rs",
     "src/queues/queue/construction.rs",
     "src/queues/queue/consumer_claims.rs",
     "src/queues/queue/role_types.rs",
@@ -335,8 +340,12 @@ proven = [
     "src/queues/queue/role_types/bounded_peek.rs",
     "src/queues/queue/role_types/handle_assembly.rs",
     "src/queues/queue/role_types/role_drop/release.rs",
+    "src/queues/queue/role_types/single_consumer.rs",
     "src/queues/queue/role_types/single_producer.rs",
     "src/queues/queue/role_types/single_producer/receipt.rs",
+    "src/queues/queue/sink.rs",
+    "src/queues/queue/sink/spec.rs",
+    "src/queues/queue/spsc.rs",
     "src/queues/queue_utils.rs",
     "src/queues/role_access.rs",
     "src/queues/sp_access.rs",
@@ -353,6 +362,7 @@ proven = [
     "src/queues/sp_access/native/shared_sample.rs",
     "src/queues/sp_access/native/single_producer.rs",
     "src/queues/sp_access/native/spsc_words.rs",
+    "src/queues/sp_access/native/spsc_words/consumer.rs",
     "src/queues/sp_access/native/spsc_words/proof.rs",
     "src/queues/sp_access/native/steps.rs",
     "src/queues/sp_access/verus/consumer.rs",
@@ -406,12 +416,15 @@ proven = [
     "src/queues/verus/growing_physical/shares.rs",
     "src/queues/verus/growing_physical/tickets.rs",
     "src/queues/verus/growing_spsc.rs",
+    "src/queues/verus/growing_spsc/consumer.rs",
+    "src/queues/verus/growing_spsc/handoff.rs",
     "src/queues/verus/mod.rs",
     "src/queues/verus/ownership.rs",
     "src/queues/verus/producer_writer.rs",
     "src/queues/verus/publication_registry.rs",
     "src/queues/verus/queue_utils.rs",
     "src/queues/verus/sp_credit.rs",
+    "src/queues/verus/spsc_front_park.rs",
     "src/queues/verus/ticket_period.rs",
     "src/sync/claim_cell/flag.rs",
     "src/sync/claim_cell/guard.rs",
@@ -495,6 +508,7 @@ proven = [
     "tests/unit/queues/core/multi_producer_epoch/induction.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
     "tests/unit/queues/spsc_producer.rs",
+    "tests/unit/spsc_consumer_client.rs",
     "tests/unit/sync/completion_hook/publication.rs",
 ]
 
@@ -513,7 +527,7 @@ proven = [
 "src/collections/verus/indexed_heap_std.rs" = "21142fb5fedb75bc61cb44dbb5752672a75a6bc4630c7902b66f00176393bb0c"
 "src/collections/verus/std_specs.rs" = "5c49bcb7ea9115ed7e9e74716548f2d80ff4be9971e23911a360ce82cf33e404"
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
-"src/lib.rs" = "c1f789c2c00d53945d40a9169e1d910df37def8614d20a046644646651b512d8"
+"src/lib.rs" = "5cfa98e0cb9ab0dbbfb125d9b5250c4c79975e421a3056f9c8d85c18b5cbfe00"
 "src/pool/banked_lifo/gate/guard_drop.rs" = "d8d3819b3c1685f52a40e8417ad10b24236c037f2f666d509714d46975de31cc"
 "src/pool/banked_lifo/trusted.rs" = "194cf7fff1afe4db78f23d21fa681e278e1aa60cced0af7de4d5c669e9415198"
 "src/pool/queue_boundary.rs" = "2b6adbbb7f25962fb70dc9430a61029e53ec9035dc2b878ad764b0361b264ec9"
@@ -522,16 +536,18 @@ proven = [
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
-"src/queues/chunk/boxed_storage.rs" = "fa7753d1434b8f1585b899cc8746d1019b4ba0462a8803a2e1a47f9425d747a1"
-"src/queues/chunk/compact_payload/native.rs" = "de5def3a07a45c3e8f107b6d9577c4b489ac14bb78c31da89ace1d5858508b65"
+"src/queues/chunk/boxed_storage.rs" = "a7f4e960725bf650c59efa608b077959c3bcb2f4fc5bbde5028fc0cf1e6c4c58"
+"src/queues/chunk/compact_payload/native.rs" = "d3ced5b43549b170a601665c3b2a41a5c219bdddd966d8f071d382cf4f09e815"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
 "src/queues/chunk/trusted_drop.rs" = "ff3afe450e7582fb3fcf990033e46bcf87e6de2354b18710afd433ca74f95750"
-"src/queues/mod.rs" = "57e17a683c98fd9016b90a42e2d1c397afdef30d18bbab60fa740ae4e21e01a1"
+"src/queues/core/trusted_drop.rs" = "451c3297e375fdf533f1a4f2dd7ca008bf171f441f85d0b500e0627882d62cdb"
+"src/queues/mod.rs" = "78834c56c60ba42a9d857bf339cdaa8d510bfcc624c1dc7af3e80c8947e220c1"
 "src/queues/partitioned/trusted.rs" = "3d8829b3ef396d731d3a814116e71db3671483a368a783a89eff153b8413066b"
 "src/queues/plain_queue/std_glue.rs" = "17e98610711e5e87b4b746da200035f83bc7d79491417ee67655c3b5de3afea4"
 "src/queues/queue/consumer_claims/trusted.rs" = "3cb5ff1331eb00612f27a3beba89d7f8c9ef6c2292b5bfef0dbf6b119623ea8e"
 "src/queues/queue/role_types/role_drop.rs" = "1f9ab47ccf1328584dab6e17b2a6256a5917f260dce4e7589b74eafc11d7cb72"
+"src/queues/queue/sink/trait_def.rs" = "3b411cd716931a3afa4edaded77d2d66cc57e6efd60e648f620797a83e442eab"
 "src/queues/sp_access/verus/specifications.rs" = "7cf57efaf1e96ddf1e38cb352709227ac7dec20ab9c268d8a2af64f550df8b7f"
 "src/queues/vec_prefix/storage.rs" = "5546bac87be312e5c55355701fa9b4fb6a2c23ced8f54614301859a3d39a25c0"
 "src/sync/claim_cell.rs" = "f6067cbe206c61ba63881fa050092a41bc10b06e68e899a2133bf6f6ab4d90a1"

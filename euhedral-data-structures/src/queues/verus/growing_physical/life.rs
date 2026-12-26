@@ -135,7 +135,7 @@ impl PosState {
 }
 
 /// What a mark says: of which life and position, and in which state.
-pub(in crate::queues) ghost struct Mark {
+pub ghost struct Mark {
     pub first: int,
     pub position: int,
     pub state: PosState,
@@ -163,7 +163,7 @@ pub(in crate::queues) ghost enum Hold {
 }
 
 /// The consumer's variable: how far it is, the latest view it has and what it holds.
-pub(in crate::queues) ghost struct Reader<R, E> {
+pub ghost struct Reader<R, E> {
     pub consumed: int,
     pub floor: ThreadView,
     pub hold: Hold,
@@ -228,7 +228,7 @@ pub(in crate::queues) open spec fn seen_at<V>(point: AtomicPointsTo<V>, view: Th
 #[verifier::reject_recursive_types(R)]
 #[verifier::reject_recursive_types(E)]
 #[verifier::reject_recursive_types(V)]
-pub(in crate::queues) tracked struct Life<R, E, V> {
+pub tracked struct Life<R, E, V> {
     pub(in crate::queues) ghost key: LifeKey<R, E, V>,
     /// Positions `first..consumed` are retired.
     pub(in crate::queues) ghost consumed: int,
@@ -255,9 +255,17 @@ pub(in crate::queues) tracked struct Life<R, E, V> {
     pub(in crate::queues) tracked points: Map<usize, AtomicPointsTo<V>>,
     pub(in crate::queues) ghost empties: Map<usize, nat>,
     pub(in crate::queues) ghost messages: Map<usize, Option<FrontMessage<V>>>,
+    /// Optional front slot word lent out while the consumer holds a `Loaned` front (e.g. compact peek).
+    pub(in crate::queues) ghost loaned_word: Option<(usize, AtomicPointsTo<V>)>,
 }
 
 impl<R, E, V> Life<R, E, V> {
+    pub(in crate::queues) open spec fn all_points(self) -> Map<usize, AtomicPointsTo<V>> {
+        match self.loaned_word {
+            Some((idx, pt)) => self.points.insert(idx, pt),
+            None => self.points,
+        }
+    }
     pub(in crate::queues) open spec fn state(self, position: int) -> PosState {
         self.marks[position]@.state
     }
@@ -342,32 +350,44 @@ impl<R, E, V> Life<R, E, V> {
         &&& forall |p: int| #[trigger] self.records.contains_key(p) <==>
             (self.marks.contains_key(p) && self.state(p) is Published)
         &&& forall |p: int| #[trigger] self.records.contains_key(p) ==>
-            (self.key.records)(self.key.index(p), self.records[p], self.points[self.key.index(p)], self.message(p).unwrap())
+            (self.key.records)(self.key.index(p), self.records[p], self.all_points()[self.key.index(p)], self.message(p).unwrap())
         &&& forall |p: int| #[trigger] self.links.contains_key(p) <==>
             (self.marks.contains_key(p) && self.state(p) is Linked)
         &&& forall |p: int| #[trigger] self.links.contains_key(p) ==>
-            (self.key.link_records)(self.key.index(p), self.links[p], self.points[self.key.index(p)], self.message(p).unwrap())
+            (self.key.link_records)(self.key.index(p), self.links[p], self.all_points()[self.key.index(p)], self.message(p).unwrap())
         &&& forall |p: int| #[trigger] self.marks.contains_key(p) && self.state(p) is Loaned ==> {
-            &&& (self.key.records)(self.key.index(p), self.reader@.lent.unwrap(), self.points[self.key.index(p)], self.message(p).unwrap())
-            &&& seen_at(self.points[self.key.index(p)], self.floor, self.message(p).unwrap().stamp)
+            &&& (self.key.records)(self.key.index(p), self.reader@.lent.unwrap(), self.all_points()[self.key.index(p)], self.message(p).unwrap())
+            &&& seen_at(self.all_points()[self.key.index(p)], self.floor, self.message(p).unwrap().stamp)
         }
     }
 
     /// The slot words: one history per slot, a message exactly for the positions that published one.
     pub(in crate::queues) open spec fn words_valid(self) -> bool {
-        &&& forall |i: usize| #[trigger] self.points.contains_key(i) <==> i < self.key.slots()
-        &&& forall |i: usize| i < self.key.slots() ==> {
-            &&& #[trigger] self.empties.contains_key(i) && self.messages.contains_key(i) && self.vacated.contains_key(i)
-            &&& self.points[i].loc() == self.key.cells[i as int]
-            &&& front_history(self.points[i], self.empties[i], self.key.empty, self.messages[i])
-            &&& seen_at(self.points[i], self.floor, self.empties[i])
-            &&& self.vacated.contains_key(i) ==> self.floor.contains(self.vacated[i].seen)
+        &&& (self.loaned_word matches Some((li, _)) ==> {
+            &&& self.hold() is Loaned
+            &&& li == self.key.index(self.consumed)
+            &&& li < self.key.slots()
+            &&& !self.points.contains_key(li)
+        })
+        &&& forall |i: usize| #[trigger] self.points.contains_key(i) <==> (
+            i < self.key.slots() && !(self.loaned_word matches Some((li, _)) && li == i)
+        )
+        &&& forall |i: usize| #[trigger] self.empties.contains_key(i) <==> i < self.key.slots()
+        &&& forall |i: usize| #[trigger] self.empties.contains_key(i) ==> {
+            &&& self.messages.contains_key(i) && self.vacated.contains_key(i)
+            &&& self.all_points()[i].loc() == self.key.cells[i as int]
+            &&& front_history(self.all_points()[i], self.empties[i], self.key.empty, self.messages[i])
+            &&& seen_at(self.all_points()[i], self.floor, self.empties[i])
+            &&& self.floor.contains(self.vacated[i].seen)
         }
         &&& forall |p: int| #[trigger] self.marks.contains_key(p) && self.live(p) ==>
             (self.state(p).has_message() <==> self.message(p) is Some)
         &&& forall |p: int| #[trigger] self.marks.contains_key(p) && self.live(p) && self.state(p).has_message() ==> {
             &&& self.message(p).unwrap().stamp == self.stamp(p)
-            &&& (if self.state(p) is Linked { self.message(p).unwrap().word == self.key.link }
+            &&& (if self.state(p) is Linked {
+                    self.message(p).unwrap().word == self.key.link
+                    && self.link_view == Some(self.message(p).unwrap().message)
+                }
                 else { (self.key.full)(self.message(p).unwrap().word) })
             &&& self.message(p).unwrap().message.contains(self.marks[p]@.granted)
         }
@@ -378,7 +398,7 @@ impl<R, E, V> Life<R, E, V> {
         &&& forall |p: int| #[trigger] self.marks.contains_key(p) && self.live(p)
             && (self.state(p) is Claimed || self.state(p) is Freezing) ==> {
             &&& self.marks[p]@.seen == self.vacated[self.key.index(p)].seen
-            &&& seen_at(self.points[self.key.index(p)], self.marks[p]@.seen, self.empties[self.key.index(p)])
+            &&& seen_at(self.all_points()[self.key.index(p)], self.marks[p]@.seen, self.empties[self.key.index(p)])
         }
     }
 
@@ -390,7 +410,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& self.consumed - self.key.slots() <= self.vacated[i].ticket < self.consumed
             &&& self.vacated[i].ticket % self.key.slots() == i as int
             &&& self.vacated[i].ticket < self.key.first ==> self.vacated[i].seen == self.key.initial
-            &&& seen_at(self.points[i], self.vacated[i].seen, self.empties[i])
+            &&& seen_at(self.all_points()[i], self.vacated[i].seen, self.empties[i])
             &&& self.messages[i] is None
         }
     }
@@ -410,7 +430,9 @@ impl<R, E, V> Life<R, E, V> {
     /// Lends the sole word permission during the atomic step that updates it.
     pub(in crate::queues) proof fn extract_word(tracked &mut self, slot: usize)
         -> (tracked word: AtomicPointsTo<V>)
-        requires old(self).valid(), slot < old(self).key.slots(),
+        requires
+            old(self).valid(), slot < old(self).key.slots(),
+            !(old(self).loaned_word matches Some((li, _)) && li == slot),
         ensures final(self).without_word(*old(self), slot), word == old(self).points[slot],
             word.loc() == old(self).key.cells[slot as int],
     {
@@ -421,14 +443,26 @@ impl<R, E, V> Life<R, E, V> {
     pub(in crate::queues) proof fn slot_words(&self, slot: usize)
         requires self.valid(), slot < self.key.slots(),
         ensures
-            self.points.contains_key(slot), self.empties.contains_key(slot),
-            self.points[slot].loc() == self.key.cells[slot as int],
+            self.all_points().contains_key(slot), self.empties.contains_key(slot),
+            self.all_points()[slot].loc() == self.key.cells[slot as int],
             self.messages.contains_key(slot), self.vacated.contains_key(slot),
-            front_history(self.points[slot], self.empties[slot], self.key.empty, self.messages[slot]),
-            seen_at(self.points[slot], self.floor, self.empties[slot]),
+            front_history(self.all_points()[slot], self.empties[slot], self.key.empty, self.messages[slot]),
+            seen_at(self.all_points()[slot], self.floor, self.empties[slot]),
+            !(self.loaned_word matches Some((li, _)) && li == slot) ==> {
+                &&& self.points.contains_key(slot)
+                &&& self.points[slot] == self.all_points()[slot]
+            },
     {
-        assert(self.points.contains_key(slot));
-        assert(self.empties.contains_key(slot) && self.messages.contains_key(slot) && self.vacated.contains_key(slot));
+        assert(self.words_valid());
+        if self.loaned_word matches Some((li, _)) && li == slot {
+            assert(self.all_points().contains_key(slot));
+        } else {
+            assert(self.points.contains_key(slot));
+            assert(self.all_points()[slot] == self.points[slot]);
+        }
+        assert(self.empties.contains_key(slot));
+        assert(self.messages.contains_key(slot));
+        assert(self.vacated.contains_key(slot));
     }
 
     /// The slot at the next claim was last used one ring earlier, or never used in this life.
@@ -458,7 +492,7 @@ impl<R, E, V> Life<R, E, V> {
     }
 
     /// Two live positions in one slot are one position.
-    pub(in crate::queues) proof fn live_slots_differ(tracked &self, p: int, q: int)
+    pub(in crate::queues) proof fn live_slots_differ(&self, p: int, q: int)
         requires self.valid(), self.live(p), self.live(q), p != q,
         ensures self.key.index(p) != self.key.index(q),
     {
@@ -511,6 +545,7 @@ impl<R, E, V> Life<R, E, V> {
             life.valid(), life.key == key, life.consumed == key.first, life.end == key.first,
             life.frozen.is_none(), life.vacant == vacant, life.floor == key.initial,
             life.points == points, life.empties == empties,
+            life.loaned_word.is_none(),
             forall |i: usize| #[trigger] life.vacated.contains_key(i) ==> life.vacated[i].seen == key.initial,
     {
         let slots = key.slots();
@@ -524,7 +559,7 @@ impl<R, E, V> Life<R, E, V> {
             vacated, instance, next, tickets: Map::tracked_empty(), reader,
             marks: Map::tracked_empty(), shelved: Map::tracked_empty(),
             records: Map::tracked_empty(), links: Map::tracked_empty(),
-            vacant, points, empties, messages,
+            vacant, points, empties, messages, loaned_word: None,
         };
         assert(life.hold() == Hold::Free);
         assert forall |i: usize| #[trigger] life.vacant.contains_key(i) implies {
@@ -553,13 +588,14 @@ impl<R, E, V> Life<R, E, V> {
         assert forall |i: usize| #[trigger] life.vacant.contains_key(i) <==> (i < slots && !life.occupied(i)) by {
             assert(!life.occupied(i));
         }
-        assert forall |i: usize| i < slots implies {
-            &&& #[trigger] life.empties.contains_key(i) && life.messages.contains_key(i) && life.vacated.contains_key(i)
+        assert forall |i: usize| #[trigger] life.empties.contains_key(i) implies {
+            &&& life.messages.contains_key(i) && life.vacated.contains_key(i)
             &&& life.points[i].loc() == key.cells[i as int]
             &&& front_history(life.points[i], life.empties[i], key.empty, life.messages[i])
             &&& seen_at(life.points[i], life.floor, life.empties[i])
-            &&& life.vacated.contains_key(i) ==> life.floor.contains(life.vacated[i].seen)
+            &&& life.floor.contains(life.vacated[i].seen)
         } by {
+            assert(i < slots);
             assert(life.vacant.contains_key(i));
             assert(life.points.contains_key(i));
         }

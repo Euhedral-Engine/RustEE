@@ -51,7 +51,7 @@ pub(in crate::queues) closed spec fn producer_state(
 
 /// The creation order and singleton writes required to start the multi-producer histories.
 pub(in crate::queues) open spec fn ready_for_mp(tickets: ProducerTickets, head: HeadRight, view: ThreadView) -> bool {
-    &&& tickets.valid() && tickets.positions().pending.is_none() && tickets.positions().current.is_none()
+    &&& tickets.valid() && tickets.owns_tail() && tickets.positions().pending.is_none() && tickets.positions().current.is_none()
     &&& tickets.tail_word().hist().is_singleton(tickets.positions().tail_stamp,
         (tickets.tail_word().hist().value(tickets.positions().tail_stamp),
          tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp)))

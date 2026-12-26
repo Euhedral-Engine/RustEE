@@ -65,7 +65,7 @@ impl<T: CompactPointer> PointerSlot<T> {
                 &&& front.matches(self, *old(reader)) &&& front.repeats(protocol, *old(reader))
                 &&& front.visible(old(view)@) &&& front.registry() == protocol.registry_id()
             } else {
-                old(reader)@.at_published_head()
+                old(reader)@.at_published_head() && !old(reader)@.republished && !old(reader)@.front_parked
             },
             sample.at(core.head_counter().loc(), old(reader)@.published, sample.before, sample.after),
             head == sample.word, cursor.at(head), cursor.position().first == 2 * old(reader)@.published,

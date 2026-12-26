@@ -57,6 +57,7 @@ impl ByteTag {
         requires
             shared.is_bounded(),
             old(reader).id() == shared.constant().reader, old(reader)@.at_published_head(),
+            !old(reader)@.republished, !old(reader)@.front_parked,
             !old(reader)@.parked, old(view)@.contains(old(reader)@.seen),
             shared.constant().index(old(reader)@.ticket) < shared.constant().window.cells.len(),
             self.loc() == shared.constant().window.cells[shared.constant().index(old(reader)@.ticket) as int],
@@ -77,6 +78,7 @@ impl ByteTag {
             final(reader).id() == old(reader).id(),
             final(reader)@.published == old(reader)@.published,
             final(reader)@.seen == old(reader)@.seen, !final(reader)@.loaned(), !final(reader)@.parked,
+            !final(reader)@.taken, !final(reader)@.front_parked, final(reader)@.republished == old(reader)@.republished,
             final(view)@.contains(old(view)@),
             out.0@.is_none() ==> final(reader)@ == old(reader)@,
             out.0@.is_some() ==> {
@@ -157,7 +159,7 @@ impl PointerTag {
                 &&& *retained.unwrap() == prior.point &&& old(view)@.contains(prior.after)
                 &&& (shared.constant().payload)(prior.word)
             } else {
-                old(reader)@.at_published_head()
+                old(reader)@.at_published_head() && !old(reader)@.republished && !old(reader)@.front_parked
             },
         ensures
             out.1@.at(self.loc(), old(reader)@.published, shared.constant().index(old(reader)@.published),
@@ -178,6 +180,7 @@ impl PointerTag {
             final(reader)@.published == old(reader)@.published,
             final(reader)@.seen == old(reader)@.seen, !final(reader)@.parked,
             final(reader)@.loaned() == old(reader)@.loaned(),
+            !final(reader)@.taken, final(reader)@.front_parked == old(reader)@.front_parked, final(reader)@.republished == old(reader)@.republished,
             previous matches Some(prior) ==> {
                 &&& out.0@.is_none()
                 &&& out.1@.point == prior.point

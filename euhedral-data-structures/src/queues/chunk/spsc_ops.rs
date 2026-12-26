@@ -4,20 +4,28 @@
 #[cfg(verus_keep_ghost)]
 mod types;
 
-use super::boxed_storage::link_types::{LinkPublication, ReleasedSuccessor, StagedLink};
+#[cfg(verus_keep_ghost)]
+use super::boxed_storage::link_types::LinkPublication;
+use super::boxed_storage::link_types::{LinkPublicationParts, ReleasedSuccessor, StagedLink};
 use super::boxed_storage::spsc_ops_types::{
-    SpscEnqueued, SpscEntryBound, SpscLife, SpscLinkRight, SpscRegistry, SpscRoleFlag,
-    SpscRoleRight, SpscShared, SpscTicketInstance, SpscWriter, SpscWriterToken,
+    SpscEnqueued, SpscEntryBound, SpscHandoffLoan, SpscHandoffTable, SpscLife, SpscLifeReader,
+    SpscLinkRight, SpscRegistry, SpscRoleFlag, SpscRoleRight, SpscShared, SpscTicketInstance,
+    SpscWriter, SpscWriterToken,
 };
 #[cfg(verus_keep_ghost)]
 use super::compact_allocation::{compact_payload_word, compact_vacant_to_life_parts};
 #[cfg(verus_keep_ghost)]
+use super::compact_payload::CompactRead;
+#[cfg(verus_keep_ghost)]
 use super::compact_payload::pack_release;
 #[cfg(verus_keep_ghost)]
 use super::compact_payload::physical::{
-    PublicationParts as CompactRecord, packed_item, records as compact_records,
+    PublicationParts as CompactRecord, compact_parked_front_facts, compact_parked_front_valid,
+    compact_parked_front_valid_later, packed_item, records as compact_records,
 };
 use super::empty_slots::sealed;
+#[cfg(verus_keep_ghost)]
+use super::empty_slots::sealed::Sealed;
 #[cfg(verus_keep_ghost)]
 use super::empty_slots::sealed::physical_cells;
 #[cfg(verus_keep_ghost)]
@@ -39,16 +47,17 @@ use super::tagged_allocation::{
     take_tagged_vacancy,
 };
 #[cfg(verus_keep_ghost)]
-use super::tagged_payload::PublishedValue;
-#[cfg(verus_keep_ghost)]
 use super::tagged_payload::physical::{
     PublicationParts as TaggedRecord, Vacancy as TaggedVacancy, records as tagged_records,
+    tagged_parked_front_facts, tagged_parked_front_valid, tagged_parked_front_valid_later,
 };
+#[cfg(verus_keep_ghost)]
+use super::tagged_payload::{PublishedValue, ReadableValue};
 use super::{CompactPointer, LINK, LINK_ADDRESS, PointerSlot, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 use super::{EMPTY, FULL};
 #[cfg(verus_keep_ghost)]
-use crate::queues::consumer_reader::ClaimedHistory;
+use crate::queues::consumer_reader::{ClaimedHistory, FrontClaim};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{
     LiveInterval, LiveParts, WriterProgress, assemble, live_parts_valid,
@@ -71,35 +80,48 @@ use crate::queues::verus::bounded_spsc::{BoundedKey, RearReservation, Window, Wi
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::{FrontMessage, front_history};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::growing_physical::life::{Life, seen_at};
+use crate::queues::verus::growing_physical::life::{Life, Reader, seen_at};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_physical::loan::{self, Loan, Released};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_spsc::handoff::{close_handoff_table, open_handoff_table};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_spsc::{
-    GrowingWriterMeta, GrowingWriterToken, SpscParts, growing_claim_slot, growing_life_valid,
-    growing_link_and_advance, growing_publish_slot, spsc_bounded, spsc_growing, spsc_into_bounded,
-    spsc_into_growing,
+    GrowingSpscKey, GrowingWriterMeta, GrowingWriterToken, HandoffMeta, HandoffTableInvariant,
+    SpscParts, growing_claim_slot, growing_life_valid, growing_link_and_advance,
+    growing_publish_slot, spsc_bounded, spsc_growing, spsc_into_bounded, spsc_into_growing,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::publication_registry::Publication;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::spsc_front_park::{
+    BoundedFrontPark, ParkedFrontEntry, spsc_front_park_namespace,
+};
 use core::ptr;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{StoreData, group_view_history, store_release};
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{Objective, ViewSeen};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{Objective, ThreadView, ViewAt, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use types::{BoundedCommitCtx, GrowingCommitCtx};
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
 #[cfg(verus_keep_ghost)]
+use vstd::resource::frac_opt::Frac;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::ghost_var::GhostVar;
+#[cfg(verus_keep_ghost)]
 use vstd::resource::ghost_var::GhostVarAuth;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -182,8 +204,13 @@ pub(in crate::queues) open spec fn spsc_publish_done<T, S: SpscSlotSpec<T>>(
     &&& S::item(enqueued.record().payload) == value
 }
 
-pub(in crate::queues) open spec fn spsc_link_ready<T, S: SpscSlotSpec<T>, C>(
-    slot: &S,
+pub(in crate::queues) open spec fn spsc_link_ready<T, S: SpscSlotSpec<T>, C: returned::Allocation<S>, X: Objective>(
+    core: &C::Queue,
+    old_ptr: *mut C,
+    tail: i64,
+    old_loan: Loan<Frac<C::Lease>>,
+    handoff: &HandoffTableInvariant<C::Lease, LinkPublicationParts<C, S::MarkerWord>, X, S::Record, S::Vacancy, S::MarkerWord>,
+    extra: X,
     shared: &SpscShared<S>,
     writer: SpscWriter,
     wmeta: SpscWriterToken<S>,
@@ -192,12 +219,17 @@ pub(in crate::queues) open spec fn spsc_link_ready<T, S: SpscSlotSpec<T>, C>(
     staged: StagedLink<C>,
     successor: AtomicPointsTo<*mut C>,
     next_life: SpscLife<S>,
+    next_life_reader: GhostVar<Reader<Option<S::Record>, S::Vacancy>>,
     next_bound: SpscEntryBound,
+    next_ids: (Loc, Loc),
     view: ThreadView,
     slots: Seq<S>,
 ) -> bool {
     let gkey = shared.growing_key();
+    let idx = (writer@.end % (slots.len() as int)) as usize;
     &&& !shared.is_bounded()
+    &&& handoff.namespace() != shared.namespace()
+    &&& handoff.constant().meta_loc == gkey.handoff_meta
     &&& writer.id() == gkey.writer
     &&& wmeta.id() == gkey.writer_meta
     &&& instance == wmeta@.instance
@@ -210,11 +242,16 @@ pub(in crate::queues) open spec fn spsc_link_ready<T, S: SpscSlotSpec<T>, C>(
     &&& view.contains(right.mark@.granted)
     &&& view.contains(staged.write().cell.stored_at())
     &&& view.contains(next_life.key.initial)
+    &&& view.contains(old_loan.thread_view())
+    &&& C::binds(old_loan.value().resource(), old_ptr)
+    &&& C::slots(old_loan.value().resource()) == slots
+    &&& C::size(core) == slots.len()
+    &&& C::index(core, tail) == idx as int
+    &&& view.contains(C::initialized(old_loan.value().resource()))
     &&& slots.len() == gkey.slots
     &&& 0 < slots.len() <= usize::MAX
     &&& 0 <= writer@.end % (slots.len() as int) < slots.len()
-    &&& *slot == slots[writer@.end % (slots.len() as int)]
-    &&& slot.link_location() == staged.write().slot
+    &&& slots[idx as int].link_location() == staged.write().slot
     &&& staged.write().cell.matches(successor)
     &&& staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending
     &&& wmeta@.life_key.cells == physical_cells(slots, |s: S| s.link_location())
@@ -225,6 +262,7 @@ pub(in crate::queues) open spec fn spsc_link_ready<T, S: SpscSlotSpec<T>, C>(
     &&& gkey.payload == S::spsc_payload_word()
     &&& gkey.link == S::spsc_link_word()
     &&& next_life.valid()
+    &&& next_life.loaned_word.is_none()
     &&& next_life.key.slots() == gkey.slots as int
     &&& next_life.key.empty == gkey.vacancy
     &&& next_life.key.full == gkey.payload
@@ -232,11 +270,70 @@ pub(in crate::queues) open spec fn spsc_link_ready<T, S: SpscSlotSpec<T>, C>(
     &&& next_life.key.first == writer@.end
     &&& next_life.consumed == writer@.end
     &&& next_life.end == writer@.end
+    &&& next_life.floor == next_life.key.initial
     &&& next_life.frozen.is_none()
     &&& next_life.records == Map::<int, Option<S::Record>>::empty()
+    &&& next_life_reader.id() == next_life.key.reader
+    &&& next_life_reader@ == next_life.reader@
     &&& (forall |i: usize| i < gkey.slots && #[trigger] next_life.vacated.contains_key(i) ==>
         next_life.vacated[i].ticket < next_life.key.first)
+    &&& (forall |i: usize| i < gkey.slots ==>
+        next_life.floor.contains((#[trigger] next_life.all_points()[i]).hist().thread_view(next_life.empties[i])))
     &&& next_bound@.is_none()
+    &&& (forall |parts: LinkPublicationParts<C, S::MarkerWord>, r: Released<Frac<C::Lease>>|
+        #![trigger (handoff.constant().entry_valid)(
+            wmeta@.generation,
+            HandoffMeta {
+                position: writer@.end,
+                link_stamp: LinkPublication::from_parts(parts).receipt().timestamp,
+                link_word: S::spsc_link_word(),
+                link_view: LinkPublication::from_parts(parts).receipt().message_view,
+                link_cell: slots[idx as int].link_location(),
+                old_share_id: wmeta@.share_id,
+                old_marker_claim: wmeta@.marker_claim,
+                next_first: next_life.key.first,
+                next_initial: next_life.key.initial,
+                next_cells: next_life.key.cells,
+                next_vacant: next_life.key.vacant,
+                next_records: next_life.key.records,
+                next_link_records: next_life.key.link_records,
+                next_entry_bound: next_bound.id(),
+                next_instance: next_life.instance,
+                next_share_id: next_ids.0,
+                next_marker_claim: next_ids.1,
+            },
+            extra, parts, r,
+        )]
+        LinkPublication::from_parts(parts).successor() == staged.write()
+        && LinkPublication::from_parts(parts).marker() == S::spsc_link_word()
+        && LinkPublication::from_parts(parts).receipt().order == Ordering::Release
+        && LinkPublication::from_parts(parts).receipt().message_view.contains(view)
+        && loan::valid(r)
+        && loan::value(r) == old_loan.value()
+        && r.0.thread_view() == old_loan.thread_view()
+        ==> (handoff.constant().entry_valid)(
+            wmeta@.generation,
+            HandoffMeta {
+                position: writer@.end,
+                link_stamp: LinkPublication::from_parts(parts).receipt().timestamp,
+                link_word: S::spsc_link_word(),
+                link_view: LinkPublication::from_parts(parts).receipt().message_view,
+                link_cell: slots[idx as int].link_location(),
+                old_share_id: wmeta@.share_id,
+                old_marker_claim: wmeta@.marker_claim,
+                next_first: next_life.key.first,
+                next_initial: next_life.key.initial,
+                next_cells: next_life.key.cells,
+                next_vacant: next_life.key.vacant,
+                next_records: next_life.key.records,
+                next_link_records: next_life.key.link_records,
+                next_entry_bound: next_bound.id(),
+                next_instance: next_life.instance,
+                next_share_id: next_ids.0,
+                next_marker_claim: next_ids.1,
+            },
+            extra, parts, r,
+        ))
 }
 
 #[cfg(verus_keep_ghost)]
@@ -357,11 +454,14 @@ proof fn bounded_publish_commit<R: Objective, E: Objective, V>(
         end: progress.end + 1, reserved: false, seen: after, ..progress
     });
     assert forall |j: usize| #[trigger] next.1.1.0@.contains_key(j)
-        implies writer@.seen.contains(next.1.1.0@[j].1.message) by {
+        implies writer@.seen.contains(next.1.1.0@[j].1.message)
+            || next.1.1.1.0.0@.seen.contains(next.1.1.0@[j].1.message) by {
         if j != idx {
             assert(publication@.contains_key(j));
-            ThreadView::contains_trans(before, progress.seen, publication@[j].1.message);
-            ThreadView::contains_trans(after, before, publication@[j].1.message);
+            if progress.seen.contains(publication@[j].1.message) {
+                ThreadView::contains_trans(before, progress.seen, publication@[j].1.message);
+                ThreadView::contains_trans(after, before, publication@[j].1.message);
+            }
         }
     };
     (spsc_bounded(key, assemble(key, next, authority, parked, journal)), role_out, receipt)
@@ -459,14 +559,14 @@ proof fn bounded_reserve_and_extract<R: Objective, E: Objective, V>(
 #[cfg(verus_keep_ghost)]
 #[verifier::opaque]
 spec fn growing_ctx_ready<R: Objective, E: Objective, V>(
-    gkey: crate::queues::verus::growing_spsc::GrowingSpscKey<V>,
+    gkey: GrowingSpscKey<R, V>,
     ctx: GrowingCommitCtx<R, E, V>,
     prior: AtomicPointsTo<V>,
     writer: WriterProgress,
     wmeta: GrowingWriterMeta<R, E, V>,
     for_link: bool,
 ) -> bool {
-    let (parts, wl, Ghost(before_wl_parts), Ghost(before_wl)) = ctx;
+    let (parts, wl, wl_reader, Ghost(before_wl_parts), Ghost(before_wl)) = ctx;
     let idx = (writer.end % (gkey.slots as int)) as usize;
     &&& idx < gkey.slots
     &&& writer.reserved
@@ -486,7 +586,10 @@ spec fn growing_ctx_ready<R: Objective, E: Objective, V>(
     &&& crate::queues::verus::growing_spsc::growing_spsc_valid(
         gkey,
         crate::queues::verus::growing_spsc::GrowingSpscParts {
-            lives: parts.lives.insert(wmeta.generation, (before_wl_parts, Ghost(before_wl.instance))),
+            lives: parts.lives.insert(
+                wmeta.generation,
+                (before_wl_parts, (Ghost((before_wl.instance, wmeta.share_id, wmeta.marker_claim)), wl_reader)),
+            ),
             ..parts
         },
     )
@@ -495,7 +598,7 @@ spec fn growing_ctx_ready<R: Objective, E: Objective, V>(
 
 /// Extracts the active slot's atomic word from the growing SPSC invariant for publish or LINK.
 proof fn growing_extract_word<R: Objective, E: Objective, V>(
-    gkey: crate::queues::verus::growing_spsc::GrowingSpscKey<V>,
+    gkey: GrowingSpscKey<R, V>,
     tracked spsc: SpscParts<R, E, V>,
     tracked writer: &SpscWriter,
     tracked wmeta: &GrowingWriterToken<R, E, V>,
@@ -526,27 +629,38 @@ proof fn growing_extract_word<R: Objective, E: Objective, V>(
     parts.writer_meta.agree(wmeta);
     let ghost wgen = wmeta@.generation;
     assert(growing_life_valid(gkey, parts, wgen));
-    let tracked (wl_parts, wl_inst) = parts.lives.tracked_remove(wgen);
+    let tracked (wl_parts, (wl_ids, wl_reader)) = parts.lives.tracked_remove(wgen);
     let ghost before_wl_parts = wl_parts;
     let tracked mut wl = Life::unpack(wl_parts, instance);
     let ghost before_wl = wl;
     let ghost rebuilt = crate::queues::verus::growing_spsc::GrowingSpscParts {
-        lives: parts.lives.insert(wgen, (before_wl_parts, Ghost(before_wl.instance))),
+        lives: parts.lives.insert(
+            wgen,
+            (before_wl_parts, (Ghost((before_wl.instance, wmeta@.share_id, wmeta@.marker_claim)), wl_reader)),
+        ),
         ..parts
     };
-    assert(before_wl.instance == wl_inst@);
+    assert(wl_ids@ == (before_wl.instance, wmeta@.share_id, wmeta@.marker_claim));
     assert(rebuilt.lives =~= orig_parts.lives);
     assert(rebuilt == orig_parts);
     let ghost idx = (writer@.end % (gkey.slots as int)) as usize;
     wl.key.index_is_mod(writer@.end);
+    // Even if the consumer holds a loaned compact front on the same chunk, `writer.end` is Claimed/Freezing
+    // while `wl.consumed` is Loaned, so their ring indices differ.
+    if let Some((li, _)) = wl.loaned_word {
+        assert(wl.hold() is Loaned);
+        assert(writer@.end != wl.consumed);
+        wl.live_slots_differ(writer@.end, wl.consumed);
+        assert(idx != li);
+    }
     wl.slot_words(idx);
     let tracked point = wl.extract_word(idx);
-    (point, (parts, wl, Ghost(before_wl_parts), Ghost(before_wl)))
+    (point, (parts, wl, wl_reader, Ghost(before_wl_parts), Ghost(before_wl)))
 }
 
 /// Claims and extracts the active growing slot's atomic word in one atomic step for compact pointer slots.
 proof fn growing_claim_and_extract<R: Objective, E: Objective, V>(
-    gkey: crate::queues::verus::growing_spsc::GrowingSpscKey<V>,
+    gkey: GrowingSpscKey<R, V>,
     tracked spsc: SpscParts<R, E, V>,
     tracked instance: SpscTicketInstance,
     tracked writer: &mut SpscWriter,
@@ -589,7 +703,7 @@ proof fn growing_claim_and_extract<R: Objective, E: Objective, V>(
 
 /// Commits a growing item Release store back into the unified SPSC invariant.
 proof fn growing_publish_commit<R: Objective, E: Objective, V>(
-    gkey: crate::queues::verus::growing_spsc::GrowingSpscKey<V>,
+    gkey: GrowingSpscKey<R, V>,
     tracked ctx: GrowingCommitCtx<R, E, V>,
     tracked slot_right: crate::queues::verus::growing_physical::life::SlotRight,
     tracked record: R,
@@ -639,18 +753,19 @@ proof fn growing_publish_commit<R: Objective, E: Objective, V>(
         }),
 {
     reveal(growing_ctx_ready);
-    let tracked (parts, wl, Ghost(before_wl_parts), Ghost(before_wl)) = ctx;
+    let tracked (parts, wl, wl_reader, Ghost(before_wl_parts), Ghost(before_wl)) = ctx;
     ThreadView::contains_trans(before, init_view, writer@.seen);
     let tracked (next_parts, receipt) = growing_publish_slot(
-        gkey, parts, wl, before_wl_parts, before_wl, slot_right,
+        gkey, parts, wl, before_wl_parts, before_wl, wl_reader, slot_right,
         record, point, word, release, before, after, writer, wmeta, registry,
     );
     (spsc_growing(gkey, next_parts), receipt)
 }
 
-/// Commits a growing LINK Release store and installs the successor chunk's `Life`.
+/// Commits a growing LINK Release store, updates the shared handoff metadata atomically,
+/// and installs the successor chunk's `Life`.
 proof fn growing_link_commit<R: Objective, E: Objective, V>(
-    gkey: crate::queues::verus::growing_spsc::GrowingSpscKey<V>,
+    gkey: GrowingSpscKey<R, V>,
     tracked ctx: GrowingCommitCtx<R, E, V>,
     tracked right: SpscLinkRight,
     tracked point: AtomicPointsTo<V>,
@@ -660,13 +775,17 @@ proof fn growing_link_commit<R: Objective, E: Objective, V>(
     before: ThreadView,
     after: ThreadView,
     tracked next_life: Life<Option<R>, E, V>,
+    tracked next_life_reader: GhostVar<Reader<Option<R>, E>>,
     tracked next_bound: SpscEntryBound,
+    next_ids: (Loc, Loc),
+    tracked meta_auth: &mut GhostVarAuth<Map<nat, HandoffMeta<R, E, V>>>,
     tracked writer: &mut SpscWriter,
     tracked wmeta: &mut GrowingWriterToken<R, E, V>,
-) -> (tracked out: SpscParts<R, E, V>)
+) -> (tracked out: (SpscParts<R, E, V>, Ghost<HandoffMeta<R, E, V>>))
     requires
         old(writer).id() == gkey.writer,
         old(wmeta).id() == gkey.writer_meta,
+        old(meta_auth).id() == gkey.handoff_meta,
         growing_ctx_ready(gkey, ctx, prior, old(writer)@, old(wmeta)@, true),
         right.position == old(writer)@.end,
         right.ticket.instance_id() == old(wmeta)@.life_key.registry,
@@ -675,10 +794,12 @@ proof fn growing_link_commit<R: Objective, E: Objective, V>(
         before.contains(old(writer)@.seen),
         before.contains(right.mark@.seen),
         before.contains(right.mark@.granted),
+        before.contains(next_life.key.initial),
         store_release(prior, point, before, after, word, release.timestamp, release.message_view),
         (old(wmeta)@.life_key.link_records)((old(writer)@.end % (gkey.slots as int)) as usize, None, point,
             FrontMessage { stamp: release.timestamp, word, message: release.message_view }),
         next_life.valid(),
+        next_life.loaned_word.is_none(),
         next_life.key.slots() == gkey.slots as int,
         next_life.key.empty == gkey.vacancy,
         next_life.key.full == gkey.payload,
@@ -686,15 +807,19 @@ proof fn growing_link_commit<R: Objective, E: Objective, V>(
         next_life.key.first == old(writer)@.end,
         next_life.consumed == old(writer)@.end,
         next_life.end == old(writer)@.end,
+        next_life.floor == next_life.key.initial,
         next_life.frozen.is_none(),
         next_life.records == Map::<int, Option<R>>::empty(),
+        next_life_reader.id() == next_life.key.reader,
+        next_life_reader@ == next_life.reader@,
         forall |i: usize| i < gkey.slots && #[trigger] next_life.vacated.contains_key(i) ==>
             next_life.vacated[i].ticket < next_life.key.first,
-        after.contains(next_life.key.initial),
+        forall |i: usize| i < gkey.slots ==>
+            next_life.floor.contains((#[trigger] next_life.all_points()[i]).hist().thread_view(next_life.empties[i])),
         next_bound@.is_none(),
     ensures
         crate::queues::verus::growing_spsc::SpscInterval::inv(
-            crate::queues::verus::growing_spsc::SpscKey::Growing(gkey), out,
+            crate::queues::verus::growing_spsc::SpscKey::Growing(gkey), out.0,
         ),
         final(writer).id() == old(writer).id(),
         final(writer)@ == (WriterProgress { seen: after, ..old(writer)@ }),
@@ -704,25 +829,54 @@ proof fn growing_link_commit<R: Objective, E: Objective, V>(
             life_key: next_life.key,
             instance: next_life.instance,
             entry_bound: next_bound.id(),
+            share_id: next_ids.0,
+            marker_claim: next_ids.1,
             entered: false,
             growing: true,
             in_flight: None,
         }),
+        !old(meta_auth)@.contains_key(old(wmeta)@.generation),
+        final(meta_auth).id() == old(meta_auth).id(),
+        final(meta_auth)@ == old(meta_auth)@.insert(old(wmeta)@.generation, out.1@),
+        out.1@ == (HandoffMeta {
+            position: old(writer)@.end,
+            link_stamp: release.timestamp,
+            link_word: word,
+            link_view: release.message_view,
+            link_cell: old(wmeta)@.life_key.cells[(old(writer)@.end % (gkey.slots as int)) as int],
+            old_share_id: old(wmeta)@.share_id,
+            old_marker_claim: old(wmeta)@.marker_claim,
+            next_first: next_life.key.first,
+            next_initial: next_life.key.initial,
+            next_cells: next_life.key.cells,
+            next_vacant: next_life.key.vacant,
+            next_records: next_life.key.records,
+            next_link_records: next_life.key.link_records,
+            next_entry_bound: next_bound.id(),
+            next_instance: next_life.instance,
+            next_share_id: next_ids.0,
+            next_marker_claim: next_ids.1,
+        }),
 {
     reveal(growing_ctx_ready);
-    let tracked (parts, wl, Ghost(before_wl_parts), Ghost(before_wl)) = ctx;
-    let tracked next_parts = growing_link_and_advance(
-        gkey, parts, wl, before_wl_parts, before_wl,
+    let tracked (parts, wl, wl_reader, Ghost(before_wl_parts), Ghost(before_wl)) = ctx;
+    let tracked (next_parts, meta) = growing_link_and_advance(
+        gkey, parts, wl, before_wl_parts, before_wl, wl_reader,
         right, point, word, release, before, after,
-        next_life, next_bound, writer, wmeta,
+        next_life, next_life_reader, next_bound, next_ids.0, next_ids.1, meta_auth, writer, wmeta,
     );
-    spsc_growing(gkey, next_parts)
+    (spsc_growing(gkey, next_parts), meta)
 }
 
 /// Sealed unified SPSC specs and proof helpers shared by [`TaggedSlot`] and [`PointerSlot`].
 #[allow(private_bounds, private_interfaces, reason = "internal to the sealed queue protocol")]
 pub(in crate::queues) trait SpscSlotSpec<T>: sealed::Sealed + returned::Payload<T> {
     spec fn spsc_claim_history() -> spec_fn(AtomicPointsTo<Self::MarkerWord>) -> ClaimedHistory;
+
+    spec fn spsc_same_item() -> spec_fn(Self::Record, Self::Record) -> bool;
+
+    proof fn spsc_same_item_eq(a: Self::Record, b: Self::Record)
+        ensures (Self::spsc_same_item())(a, b) <==> Self::item(a) == Self::item(b);
 
     spec fn spsc_link_word() -> Self::MarkerWord;
 
@@ -742,6 +896,71 @@ pub(in crate::queues) trait SpscSlotSpec<T>: sealed::Sealed + returned::Payload<
         key: PhysicalKey<Self::Record, Self::Vacancy, Self::MarkerWord>,
         slots: Seq<Self>,
     ) -> bool;
+
+    spec fn spsc_readable_item(readable: Self::FrontReadable) -> T;
+
+    spec fn spsc_parked_front_valid(
+        slots: Seq<Self>,
+        registry: InstanceId,
+        fc: FrontClaim,
+        pv: ThreadView,
+        entry: ParkedFrontEntry<Self::FrontReadable, Self::Record, Self::MarkerWord>,
+    ) -> bool;
+
+    proof fn spsc_parked_front_valid_later(
+        slots: Seq<Self>,
+        registry: InstanceId,
+        fc: FrontClaim,
+        earlier: ThreadView,
+        later: ThreadView,
+        entry: ParkedFrontEntry<Self::FrontReadable, Self::Record, Self::MarkerWord>,
+    )
+        requires
+            Self::spsc_parked_front_valid(slots, registry, fc, earlier, entry),
+            later.contains(earlier),
+        ensures
+            Self::spsc_parked_front_valid(slots, registry, fc, later, entry);
+
+    proof fn spsc_parked_front_facts(
+        slots: Seq<Self>,
+        registry: InstanceId,
+        fc: FrontClaim,
+        pv: ThreadView,
+        entry: ParkedFrontEntry<Self::FrontReadable, Self::Record, Self::MarkerWord>,
+    )
+        requires
+            Self::spsc_parked_front_valid(slots, registry, fc, pv, entry),
+        ensures
+            0 <= entry.ticket,
+            entry.index < slots.len(),
+            entry.index as int == entry.ticket % slots.len() as int,
+            entry.point.loc() == slots[entry.index as int].link_location(),
+            fc == (FrontClaim {
+                slot: entry.point.loc(),
+                stamp: entry.message.stamp,
+                history: (Self::spsc_claim_history())(entry.point),
+            }),
+            entry.claim.registry() == registry,
+            entry.claim.record().ticket == entry.ticket,
+            entry.claim.record().cell == entry.point.loc(),
+            Self::item(entry.claim.record().payload) == Self::spsc_readable_item(entry.readable),
+            (!entry.was_republished ==> entry.claim.record().message == entry.message),
+            (Self::spsc_payload_word())(entry.message.word),
+            entry.message.word != Self::link_vacancy(),
+            front_history(entry.point, entry.empty_stamp, Self::link_vacancy(), Some(entry.message)),
+            sees_latest(entry.point, entry.seen, entry.message.stamp),
+            entry.seen.contains(entry.message.message),
+            pv.contains(entry.seen);
+
+    proof fn borrow_bounded_front_park<'a>(
+        tracked protocol: &'a Self::BoundedProtocol,
+        slots: Seq<Self>, key: BoundedKey, namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+    ) -> (tracked park: &'a BoundedFrontPark<Self::FrontReadable, Self::Record, Self::MarkerWord>)
+        requires Self::bounded_slots_match(*protocol, slots, key, namespace, reader, writer, initial),
+        ensures
+            park.namespace() == spsc_front_park_namespace(),
+            park.constant().entry_valid == (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<Self::FrontReadable, Self::Record, Self::MarkerWord>|
+                Self::spsc_parked_front_valid(slots, Self::protocol_registry(*protocol), fc, pv, entry));
 
     proof fn spsc_word_axioms(slots: Seq<Self>)
         ensures
@@ -774,12 +993,17 @@ pub(in crate::queues) trait SpscSlotSpec<T>: sealed::Sealed + returned::Payload<
                 &&& (#[trigger] out.1[i]).loc() == slots[i as int].link_location()
                 &&& front_history(out.1[i], out.2@[i], Self::link_vacancy(), None)
                 &&& seen_at(out.1[i], out.3@, out.2@[i])
+                &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
             };
 
     proof fn borrow_bounded_spsc<'a>(
         tracked protocol: &'a Self::BoundedProtocol,
         slots: Seq<Self>, key: BoundedKey, namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
-    ) -> (tracked out: (&'a SpscShared<Self>, &'a SpscRegistry))
+    ) -> (tracked out: (
+        &'a SpscShared<Self>,
+        &'a SpscRegistry,
+        &'a BoundedFrontPark<Self::FrontReadable, Self::Record, Self::MarkerWord>,
+    ))
         requires Self::bounded_slots_match(*protocol, slots, key, namespace, reader, writer, initial),
         ensures
             out.0.is_bounded(),
@@ -791,9 +1015,14 @@ pub(in crate::queues) trait SpscSlotSpec<T>: sealed::Sealed + returned::Payload<
             out.0.constant().vacancy == Self::link_vacancy(),
             out.0.constant().payload == Self::spsc_payload_word(),
             out.0.constant().claim_history == Self::spsc_claim_history(),
+            out.0.constant().same_item == Self::spsc_same_item(),
             out.0.constant().registry == Some(out.1.id()),
             out.1.id() == Self::protocol_registry(*protocol),
-            Self::spsc_bounded_key_typed(out.0.constant(), slots);
+            Self::spsc_bounded_key_typed(out.0.constant(), slots),
+            out.2.namespace() == spsc_front_park_namespace(),
+            out.2.constant().park_token == out.0.constant().front_park,
+            out.2.constant().entry_valid == (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<Self::FrontReadable, Self::Record, Self::MarkerWord>|
+                Self::spsc_parked_front_valid(slots, Self::protocol_registry(*protocol), fc, pv, entry));
 }
 
 /// Sealed unified SPSC operations shared by [`TaggedSlot`] and [`PointerSlot`].
@@ -824,30 +1053,40 @@ pub(in crate::queues) trait SpscSlotOps<T>: SpscSlotSpec<T> {
         opens_invariants any
         no_unwind;
 
+    /// Atomically stores `LINK` with `Release`, finishes `old_loan`, and deposits the successor handoff
+    /// entry + producer's released share of `old_ptr` into `handoff` in one nested invariant step.
+    ///
     /// # Safety
     ///
     /// The caller must be the sole producer, have staged the successor chunk, and hold the frozen `LINK` slot.
     #[allow(clippy::too_many_arguments, clippy::type_complexity, reason = "ghost witnesses erase from native Rust")]
-    unsafe fn link_spsc<C>(
-        &self,
+    unsafe fn link_spsc<C: returned::Allocation<Self>, X: Objective>(
+        core: &C::Queue,
+        old_ptr: *mut C,
+        tail: i64,
+        Tracked(old_loan): Tracked<SpscHandoffLoan<C::Lease>>,
+        Tracked(handoff): Tracked<&SpscHandoffTable<C::Lease, LinkPublicationParts<C, Self::MarkerWord>, X, Self>>,
+        Tracked(extra): Tracked<X>,
         Tracked(shared): Tracked<&SpscShared<Self>>,
         Tracked(writer): Tracked<&mut SpscWriter>,
         Tracked(wmeta): Tracked<&mut SpscWriterToken<Self>>,
         Tracked(instance): Tracked<SpscTicketInstance>,
         Tracked(right): Tracked<SpscLinkRight>,
         Tracked(staged): Tracked<StagedLink<C>>,
-        Tracked(successor): Tracked<&AtomicPointsTo<*mut C>>,
+        Ghost(successor): Ghost<AtomicPointsTo<*mut C>>,
         Tracked(next_life): Tracked<SpscLife<Self>>,
+        Tracked(next_life_reader): Tracked<SpscLifeReader<Self>>,
         Tracked(next_bound): Tracked<SpscEntryBound>,
+        Ghost(next_ids): Ghost<(Loc, Loc)>,
         Tracked(view): Tracked<&mut ViewSeen>,
         Ghost(slots): Ghost<Seq<Self>>,
-    ) -> (published: (
-        Tracked<LinkPublication<C, Self::MarkerWord>>,
-        Tracked<Option<ReleasedSuccessor<C>>>,
-    ))
+    ) -> (published: Tracked<Option<ReleasedSuccessor<C>>>)
         requires
-            spsc_link_ready(self, shared, *old(writer), *old(wmeta), instance, right, staged,
-                *successor, next_life, next_bound, old(view)@, slots),
+            spsc_link_ready::<T, Self, C, X>(
+                core, old_ptr, tail, old_loan, handoff, extra, shared, *old(writer), *old(wmeta),
+                instance, right, staged, successor, next_life, next_life_reader, next_bound,
+                next_ids, old(view)@, slots,
+            ),
         ensures
             final(writer).id() == old(writer).id(),
             final(writer)@ == (WriterProgress { seen: final(view)@, ..old(writer)@ }),
@@ -857,24 +1096,42 @@ pub(in crate::queues) trait SpscSlotOps<T>: SpscSlotSpec<T> {
                 life_key: next_life.key,
                 instance: next_life.instance,
                 entry_bound: next_bound.id(),
+                share_id: next_ids.0,
+                marker_claim: next_ids.1,
                 entered: false,
                 growing: true,
                 in_flight: None,
             }),
             final(view)@.contains(old(view)@),
-            published.0@.successor() == staged.write(),
-            published.0@.marker() == Self::spsc_link_word(),
-            published.0@.receipt().order == Ordering::Release,
-            published.0@.receipt().message_view.contains(staged.write().cell.stored_at()),
-            final(view)@.contains(published.0@.receipt().message_view),
-            ReleasedSuccessor::issued(staged, published.0@.receipt(), published.1@),
-        opens_invariants [shared.namespace()]
-        no_unwind;
+            published@ matches Some(rel) ==> {
+                &&& rel.valid()
+                &&& rel.receipt().order == Ordering::Release
+                &&& final(view)@.contains(rel.receipt().message_view)
+                &&& rel.receipt().message_view.contains(staged.write().cell.stored_at())
+            },
+            staged.source().is_some() ==> published@.is_some(),
+            staged.source() matches Some((tw, ts, tks, len)) ==> published@ matches Some(rel) && {
+                &&& rel.source().0 == tw
+                &&& rel.source().1 == ts
+                &&& rel.source().2 == tks
+                &&& rel.source().3 == len
+                &&& rel.successor().cell == staged.write().cell
+            },
+        opens_invariants any;
 }
 
 impl<T> SpscSlotSpec<T> for TaggedSlot<T> {
     closed spec fn spsc_claim_history() -> spec_fn(AtomicPointsTo<u8>) -> ClaimedHistory {
         |point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point))
+    }
+
+    closed spec fn spsc_same_item() -> spec_fn(TaggedRecord<T>, TaggedRecord<T>) -> bool {
+        |a: TaggedRecord<T>, b: TaggedRecord<T>| a.0.value().value() == b.0.value().value()
+    }
+
+    proof fn spsc_same_item_eq(a: TaggedRecord<T>, b: TaggedRecord<T>) {
+        returned::expose_tagged_item(a);
+        returned::expose_tagged_item(b);
     }
 
     closed spec fn spsc_link_word() -> u8 { LINK }
@@ -911,6 +1168,58 @@ impl<T> SpscSlotSpec<T> for TaggedSlot<T> {
         &&& key.vacant == (|i: usize, v: TaggedVacancy<T>, s: ThreadView| tagged_vacancy(slots, i, v, s))
     }
 
+    closed spec fn spsc_readable_item(readable: ReadableValue<T>) -> T {
+        readable.item()
+    }
+
+    closed spec fn spsc_parked_front_valid(
+        slots: Seq<Self>,
+        registry: InstanceId,
+        fc: FrontClaim,
+        pv: ThreadView,
+        entry: ParkedFrontEntry<ReadableValue<T>, TaggedRecord<T>, u8>,
+    ) -> bool {
+        tagged_parked_front_valid(slots, registry, fc, pv, entry)
+    }
+
+    proof fn spsc_parked_front_valid_later(
+        slots: Seq<Self>,
+        registry: InstanceId,
+        fc: FrontClaim,
+        earlier: ThreadView,
+        later: ThreadView,
+        entry: ParkedFrontEntry<ReadableValue<T>, TaggedRecord<T>, u8>,
+    ) {
+        tagged_parked_front_valid_later(slots, registry, fc, earlier, later, entry);
+    }
+
+    proof fn spsc_parked_front_facts(
+        slots: Seq<Self>,
+        registry: InstanceId,
+        fc: FrontClaim,
+        pv: ThreadView,
+        entry: ParkedFrontEntry<ReadableValue<T>, TaggedRecord<T>, u8>,
+    ) {
+        tagged_parked_front_facts(slots, registry, fc, pv, entry);
+        expose_tagged_link_constants::<T>(EMPTY);
+        expose_tagged_link_words(&slots[entry.index as int], EMPTY);
+        returned::expose_tagged_item(entry.claim.record().payload);
+    }
+
+    proof fn borrow_bounded_front_park<'a>(
+        tracked protocol: &'a Self::BoundedProtocol,
+        slots: Seq<Self>, key: BoundedKey, namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+    ) -> (tracked park: &'a BoundedFrontPark<ReadableValue<T>, TaggedRecord<T>, u8>) {
+        expose_tagged_protocol_registry(*protocol);
+        super::empty_slots::tagged_bounded_slots_match(
+            *protocol, slots, key, namespace, reader, writer, initial,
+        );
+        let tracked park = protocol.borrow_front_park();
+        assert(park.constant().entry_valid =~= (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<ReadableValue<T>, TaggedRecord<T>, u8>|
+            Self::spsc_parked_front_valid(slots, Self::protocol_registry(*protocol), fc, pv, entry)));
+        park
+    }
+
     proof fn spsc_word_axioms(slots: Seq<Self>) {
         expose_tagged_link_constants::<T>(LINK);
         assert(Self::link_vacancy() == EMPTY);
@@ -944,7 +1253,11 @@ impl<T> SpscSlotSpec<T> for TaggedSlot<T> {
     proof fn borrow_bounded_spsc<'a>(
         tracked protocol: &'a Self::BoundedProtocol,
         slots: Seq<Self>, key: BoundedKey, namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
-    ) -> (tracked out: (&'a SpscShared<Self>, &'a SpscRegistry)) {
+    ) -> (tracked out: (
+        &'a SpscShared<Self>,
+        &'a SpscRegistry,
+        &'a BoundedFrontPark<ReadableValue<T>, TaggedRecord<T>, u8>,
+    )) {
         expose_tagged_link_constants::<T>(EMPTY);
         expose_tagged_protocol_registry(*protocol);
         super::empty_slots::tagged_bounded_slots_match(
@@ -952,13 +1265,25 @@ impl<T> SpscSlotSpec<T> for TaggedSlot<T> {
         );
         let tracked shared = protocol.borrow_slots_physical();
         let tracked registry = protocol.publication_instance();
-        (shared, registry)
+        let tracked park = protocol.borrow_front_park();
+        assert(park.constant().entry_valid =~= (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<ReadableValue<T>, TaggedRecord<T>, u8>|
+            Self::spsc_parked_front_valid(slots, Self::protocol_registry(*protocol), fc, pv, entry)));
+        (shared, registry, park)
     }
 }
 
 impl<T: CompactPointer> SpscSlotSpec<T> for PointerSlot<T> {
     closed spec fn spsc_claim_history() -> spec_fn(AtomicPointsTo<*mut u8>) -> ClaimedHistory {
         |point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))
+    }
+
+    closed spec fn spsc_same_item() -> spec_fn(CompactRecord<T>, CompactRecord<T>) -> bool {
+        |a: CompactRecord<T>, b: CompactRecord<T>| packed_item(a) == packed_item(b)
+    }
+
+    proof fn spsc_same_item_eq(a: CompactRecord<T>, b: CompactRecord<T>) {
+        returned::expose_compact_item(a);
+        returned::expose_compact_item(b);
     }
 
     closed spec fn spsc_link_word() -> *mut u8 { ptr::null_mut::<u8>().with_addr(LINK_ADDRESS) }
@@ -996,6 +1321,58 @@ impl<T: CompactPointer> SpscSlotSpec<T> for PointerSlot<T> {
         &&& key.vacant == (|_i: usize, _v: (), _s: ThreadView| true)
     }
 
+    closed spec fn spsc_readable_item(readable: CompactRead<T>) -> T {
+        readable.item()
+    }
+
+    closed spec fn spsc_parked_front_valid(
+        slots: Seq<Self>,
+        registry: InstanceId,
+        fc: FrontClaim,
+        pv: ThreadView,
+        entry: ParkedFrontEntry<CompactRead<T>, CompactRecord<T>, *mut u8>,
+    ) -> bool {
+        compact_parked_front_valid(slots, registry, fc, pv, entry)
+    }
+
+    proof fn spsc_parked_front_valid_later(
+        slots: Seq<Self>,
+        registry: InstanceId,
+        fc: FrontClaim,
+        earlier: ThreadView,
+        later: ThreadView,
+        entry: ParkedFrontEntry<CompactRead<T>, CompactRecord<T>, *mut u8>,
+    ) {
+        compact_parked_front_valid_later(slots, registry, fc, earlier, later, entry);
+    }
+
+    proof fn spsc_parked_front_facts(
+        slots: Seq<Self>,
+        registry: InstanceId,
+        fc: FrontClaim,
+        pv: ThreadView,
+        entry: ParkedFrontEntry<CompactRead<T>, CompactRecord<T>, *mut u8>,
+    ) {
+        compact_parked_front_facts(slots, registry, fc, pv, entry);
+        expose_compact_link_constants::<T>(ptr::null_mut());
+        expose_compact_link_words(&slots[entry.index as int], ptr::null_mut());
+        returned::expose_compact_item(entry.claim.record().payload);
+    }
+
+    proof fn borrow_bounded_front_park<'a>(
+        tracked protocol: &'a Self::BoundedProtocol,
+        slots: Seq<Self>, key: BoundedKey, namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
+    ) -> (tracked park: &'a BoundedFrontPark<CompactRead<T>, CompactRecord<T>, *mut u8>) {
+        expose_compact_protocol_registry(*protocol);
+        super::empty_slots::compact_bounded_slots_match(
+            *protocol, slots, key, namespace, reader, writer, initial,
+        );
+        let tracked park = protocol.borrow_front_park();
+        assert(park.constant().entry_valid =~= (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<CompactRead<T>, CompactRecord<T>, *mut u8>|
+            Self::spsc_parked_front_valid(slots, Self::protocol_registry(*protocol), fc, pv, entry)));
+        park
+    }
+
     proof fn spsc_word_axioms(slots: Seq<Self>) {
         let ghost link = Self::spsc_link_word();
         expose_compact_link_constants::<T>(link);
@@ -1027,7 +1404,11 @@ impl<T: CompactPointer> SpscSlotSpec<T> for PointerSlot<T> {
     proof fn borrow_bounded_spsc<'a>(
         tracked protocol: &'a Self::BoundedProtocol,
         slots: Seq<Self>, key: BoundedKey, namespace: int, reader: Loc, writer: Loc, initial: ThreadView,
-    ) -> (tracked out: (&'a SpscShared<Self>, &'a SpscRegistry)) {
+    ) -> (tracked out: (
+        &'a SpscShared<Self>,
+        &'a SpscRegistry,
+        &'a BoundedFrontPark<CompactRead<T>, CompactRecord<T>, *mut u8>,
+    )) {
         expose_compact_link_constants::<T>(ptr::null_mut());
         expose_compact_protocol_registry(*protocol);
         super::empty_slots::compact_bounded_slots_match(
@@ -1035,7 +1416,10 @@ impl<T: CompactPointer> SpscSlotSpec<T> for PointerSlot<T> {
         );
         let tracked shared = protocol.borrow_slots_physical();
         let tracked registry = protocol.publication_instance();
-        (shared, registry)
+        let tracked park = protocol.borrow_front_park();
+        assert(park.constant().entry_valid =~= (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<CompactRead<T>, CompactRecord<T>, *mut u8>|
+            Self::spsc_parked_front_valid(slots, Self::protocol_registry(*protocol), fc, pv, entry)));
+        (shared, registry, park)
     }
 }
 
@@ -1184,24 +1568,31 @@ impl<T> SpscSlotOps<T> for TaggedSlot<T> {
         clippy::type_complexity,
         reason = "ghost witnesses erase from native Rust"
     )]
-    unsafe fn link_spsc<C>(
-        &self,
+    unsafe fn link_spsc<C: returned::Allocation<Self>, X: Objective>(
+        core: &C::Queue,
+        old_ptr: *mut C,
+        tail: i64,
+        _old_loan: Tracked<SpscHandoffLoan<C::Lease>>,
+        _handoff: Tracked<&SpscHandoffTable<C::Lease, LinkPublicationParts<C, u8>, X, Self>>,
+        _extra: Tracked<X>,
         _shared: Tracked<&SpscShared<Self>>,
         _writer: Tracked<&mut SpscWriter>,
         _wmeta: Tracked<&mut SpscWriterToken<Self>>,
         _instance: Tracked<SpscTicketInstance>,
         _right: Tracked<SpscLinkRight>,
         _staged: Tracked<StagedLink<C>>,
-        _successor: Tracked<&AtomicPointsTo<*mut C>>,
+        _successor: Ghost<AtomicPointsTo<*mut C>>,
         _next_life: Tracked<SpscLife<Self>>,
+        _next_life_reader: Tracked<SpscLifeReader<Self>>,
         _next_bound: Tracked<SpscEntryBound>,
+        _next_ids: Ghost<(Loc, Loc)>,
         _view: Tracked<&mut ViewSeen>,
         _slots: Ghost<Seq<Self>>,
-    ) -> (
-        Tracked<LinkPublication<C, u8>>,
-        Tracked<Option<ReleasedSuccessor<C>>>,
-    ) {
+    ) -> Tracked<Option<ReleasedSuccessor<C>>> {
         proof_decl! {
+            let tracked old_loan = _old_loan.get();
+            let tracked handoff = _handoff.get();
+            let tracked extra = _extra.get();
             let tracked shared = _shared.get();
             let tracked writer = _writer.get();
             let tracked wmeta = _wmeta.get();
@@ -1209,44 +1600,60 @@ impl<T> SpscSlotOps<T> for TaggedSlot<T> {
             let tracked right = _right.get();
             let tracked staged = _staged.get();
             let tracked next_life = _next_life.get();
+            let tracked next_life_reader = _next_life_reader.get();
             let tracked next_bound = _next_bound.get();
-            let tracked successor = _successor.get();
+            let ghost next_ids = _next_ids@;
             let tracked view = _view.get();
             let ghost slots = _slots@;
             let ghost before = view@;
             let ghost idx = (writer@.end % (slots.len() as int)) as usize;
-            let tracked mut out_pub;
+            let ghost old_gen = wmeta@.generation;
             let tracked mut out_rel;
         }
+        // SAFETY: `old_loan` keeps the producer's share of `old_ptr` live until the LINK Release store.
+        let slot = verus_exec_expr! { unsafe {
+            C::borrow_slot(core, old_ptr, tail, Tracked(old_loan.borrow().borrow()), Tracked(&*view))
+        } };
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.objective().inner() => spsc => {
-                let tracked ctx;
-                let tracked mut point;
-                let ghost prior;
-                proof {
-                    expose_tagged_link_words(self, LINK);
-                    let tracked (pt, extracted_ctx) =
-                        growing_extract_word(shared.growing_key(), spsc, writer, wmeta, instance, true);
-                    point = pt;
-                    ctx = extracted_ctx;
-                    prior = point;
-                }
-                let Ghost(release) = self.state.atomic.store(
-                    LINK, Ordering::Release, Tracked(&mut *view), Tracked(&mut point),
-                );
-                proof {
-                    let tracked (publication, released) =
-                        published_link(staged, prior, point, LINK, before, view@, release);
-                    ThreadView::contains_trans(view@, before, next_life.key.initial);
-                    spsc = growing_link_commit(
-                        shared.growing_key(), ctx, right, point, prior, LINK, release,
-                        before, view@, next_life, next_bound, writer, wmeta,
+            open_atomic_invariant!(handoff.inner() => hstate => {
+                open_atomic_invariant!(shared.objective().inner() => spsc => {
+                    let tracked ctx;
+                    let tracked mut point;
+                    let ghost prior;
+                    proof {
+                        expose_tagged_link_words(slot, LINK);
+                        let tracked (pt, extracted_ctx) =
+                            growing_extract_word(shared.growing_key(), spsc, writer, wmeta, instance, true);
+                        point = pt;
+                        ctx = extracted_ctx;
+                        prior = point;
+                    }
+                    let Ghost(release) = slot.state.atomic.store(
+                        LINK, Ordering::Release, Tracked(&mut *view), Tracked(&mut point),
                     );
-                    out_pub = publication;
-                    out_rel = released;
-                }
+                    proof {
+                        let tracked old_released = old_loan.finish();
+                        let tracked (publication, released) =
+                            published_link(staged, prior, point, LINK, before, view@, release);
+                        let tracked (mut meta_auth, mut entries) = open_handoff_table(handoff.constant(), hstate);
+                        let tracked (next_spsc, Ghost(meta)) = growing_link_commit(
+                            shared.growing_key(), ctx, right, point, prior, LINK, release,
+                            before, view@, next_life, next_life_reader, next_bound, next_ids,
+                            &mut meta_auth, writer, wmeta,
+                        );
+                        let tracked pub_parts = publication.pack();
+                        assert((handoff.constant().entry_valid)(
+                            old_gen, meta, extra, pub_parts, old_released,
+                        ));
+                        entries.tracked_insert(old_gen, ((extra, pub_parts), old_released));
+                        assert(entries.dom() =~= meta_auth@.dom());
+                        hstate = close_handoff_table(handoff.constant(), meta_auth, entries);
+                        spsc = next_spsc;
+                        out_rel = released;
+                    }
+                });
             });
-            (Tracked(out_pub), Tracked(out_rel))
+            Tracked(out_rel)
         }}
     }
 }
@@ -1361,24 +1768,31 @@ impl<T: CompactPointer> SpscSlotOps<T> for PointerSlot<T> {
         clippy::type_complexity,
         reason = "ghost witnesses erase from native Rust"
     )]
-    unsafe fn link_spsc<C>(
-        &self,
+    unsafe fn link_spsc<C: returned::Allocation<Self>, X: Objective>(
+        core: &C::Queue,
+        old_ptr: *mut C,
+        tail: i64,
+        _old_loan: Tracked<SpscHandoffLoan<C::Lease>>,
+        _handoff: Tracked<&SpscHandoffTable<C::Lease, LinkPublicationParts<C, *mut u8>, X, Self>>,
+        _extra: Tracked<X>,
         _shared: Tracked<&SpscShared<Self>>,
         _writer: Tracked<&mut SpscWriter>,
         _wmeta: Tracked<&mut SpscWriterToken<Self>>,
         _instance: Tracked<SpscTicketInstance>,
         _right: Tracked<SpscLinkRight>,
         _staged: Tracked<StagedLink<C>>,
-        _successor: Tracked<&AtomicPointsTo<*mut C>>,
+        _successor: Ghost<AtomicPointsTo<*mut C>>,
         _next_life: Tracked<SpscLife<Self>>,
+        _next_life_reader: Tracked<SpscLifeReader<Self>>,
         _next_bound: Tracked<SpscEntryBound>,
+        _next_ids: Ghost<(Loc, Loc)>,
         _view: Tracked<&mut ViewSeen>,
         _slots: Ghost<Seq<Self>>,
-    ) -> (
-        Tracked<LinkPublication<C, *mut u8>>,
-        Tracked<Option<ReleasedSuccessor<C>>>,
-    ) {
+    ) -> Tracked<Option<ReleasedSuccessor<C>>> {
         proof_decl! {
+            let tracked old_loan = _old_loan.get();
+            let tracked handoff = _handoff.get();
+            let tracked extra = _extra.get();
             let tracked shared = _shared.get();
             let tracked writer = _writer.get();
             let tracked wmeta = _wmeta.get();
@@ -1386,46 +1800,130 @@ impl<T: CompactPointer> SpscSlotOps<T> for PointerSlot<T> {
             let tracked right = _right.get();
             let tracked staged = _staged.get();
             let tracked next_life = _next_life.get();
+            let tracked next_life_reader = _next_life_reader.get();
             let tracked next_bound = _next_bound.get();
-            let tracked successor = _successor.get();
+            let ghost next_ids = _next_ids@;
             let tracked view = _view.get();
             let ghost slots = _slots@;
             let ghost before = view@;
             let ghost idx = (writer@.end % (slots.len() as int)) as usize;
-            let tracked mut out_pub;
+            let ghost old_gen = wmeta@.generation;
             let tracked mut out_rel;
         }
         // Strict provenance: the marker is the null pointer moved to the LINK address.
         let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);
+        // SAFETY: `old_loan` keeps the producer's share of `old_ptr` live until the LINK Release store.
+        let slot = verus_exec_expr! { unsafe {
+            C::borrow_slot(core, old_ptr, tail, Tracked(old_loan.borrow().borrow()), Tracked(&*view))
+        } };
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.objective().inner() => spsc => {
-                let tracked ctx;
-                let tracked mut point;
-                let ghost prior;
-                proof {
-                    expose_compact_link_words(self, marker);
-                    let tracked (pt, extracted_ctx) =
-                        growing_extract_word(shared.growing_key(), spsc, writer, wmeta, instance, true);
-                    point = pt;
-                    ctx = extracted_ctx;
-                    prior = point;
-                }
-                let Ghost(release) = self.ptr.atomic.store(
-                    marker, Ordering::Release, Tracked(&mut *view), Tracked(&mut point),
-                );
-                proof {
-                    let tracked (publication, released) =
-                        published_link(staged, prior, point, marker, before, view@, release);
-                    ThreadView::contains_trans(view@, before, next_life.key.initial);
-                    spsc = growing_link_commit(
-                        shared.growing_key(), ctx, right, point, prior, marker, release,
-                        before, view@, next_life, next_bound, writer, wmeta,
+            open_atomic_invariant!(handoff.inner() => hstate => {
+                open_atomic_invariant!(shared.objective().inner() => spsc => {
+                    let tracked ctx;
+                    let tracked mut point;
+                    let ghost prior;
+                    proof {
+                        expose_compact_link_words(slot, marker);
+                        let tracked (pt, extracted_ctx) =
+                            growing_extract_word(shared.growing_key(), spsc, writer, wmeta, instance, true);
+                        point = pt;
+                        ctx = extracted_ctx;
+                        prior = point;
+                    }
+                    let Ghost(release) = slot.ptr.atomic.store(
+                        marker, Ordering::Release, Tracked(&mut *view), Tracked(&mut point),
                     );
-                    out_pub = publication;
-                    out_rel = released;
-                }
+                    proof {
+                        let tracked old_released = old_loan.finish();
+                        let tracked (publication, released) =
+                            published_link(staged, prior, point, marker, before, view@, release);
+                        let tracked (mut meta_auth, mut entries) = open_handoff_table(handoff.constant(), hstate);
+                        let tracked (next_spsc, Ghost(meta)) = growing_link_commit(
+                            shared.growing_key(), ctx, right, point, prior, marker, release,
+                            before, view@, next_life, next_life_reader, next_bound, next_ids,
+                            &mut meta_auth, writer, wmeta,
+                        );
+                        let tracked pub_parts = publication.pack();
+                        assert((handoff.constant().entry_valid)(
+                            old_gen, meta, extra, pub_parts, old_released,
+                        ));
+                        entries.tracked_insert(old_gen, ((extra, pub_parts), old_released));
+                        assert(entries.dom() =~= meta_auth@.dom());
+                        hstate = close_handoff_table(handoff.constant(), meta_auth, entries);
+                        spsc = next_spsc;
+                        out_rel = released;
+                    }
+                });
             });
-            (Tracked(out_pub), Tracked(out_rel))
+            Tracked(out_rel)
         }}
     }
 }
+
+verus! {
+
+/// Unfolds all sealed [`SpscSlotSpec`] predicates for [`TaggedSlot`] within `crate::queues::chunk`.
+pub(super) proof fn expose_tagged_spsc_spec<T>(slots: Seq<TaggedSlot<T>>)
+    ensures
+        TaggedSlot::<T>::spsc_claim_history()
+            == (|point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point))),
+        forall |a: AtomicPointsTo<u8>, b: AtomicPointsTo<u8>|
+            #![trigger (TaggedSlot::<T>::spsc_claim_history())(a), (TaggedSlot::<T>::spsc_claim_history())(b)]
+            (TaggedSlot::<T>::spsc_claim_history())(a) == (TaggedSlot::<T>::spsc_claim_history())(b) ==> a == b,
+        TaggedSlot::<T>::spsc_link_word() == LINK,
+        TaggedSlot::<T>::spsc_payload_word() == tagged_payload_word(),
+        TaggedSlot::<T>::spsc_vacant(slots)
+            == (|i: usize, v: TaggedVacancy<T>, seen: ThreadView| tagged_vacancy(slots, i, v, seen)),
+        TaggedSlot::<T>::spsc_records(slots)
+            == (|i: usize, rec: Option<TaggedRecord<T>>, point: AtomicPointsTo<u8>, msg: FrontMessage<u8>|
+                rec matches Some(r) && tagged_records(slots, i, r, point, msg)),
+        TaggedSlot::<T>::spsc_same_item()
+            == (|a: TaggedRecord<T>, b: TaggedRecord<T>| a.0.value().value() == b.0.value().value()),
+        forall |r: ReadableValue<T>| #[trigger] TaggedSlot::<T>::spsc_readable_item(r) == r.item(),
+        forall |reg: InstanceId, fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<ReadableValue<T>, TaggedRecord<T>, u8>|
+            #[trigger] TaggedSlot::<T>::spsc_parked_front_valid(slots, reg, fc, pv, entry)
+                == tagged_parked_front_valid(slots, reg, fc, pv, entry),
+        forall |key: PhysicalKey<TaggedRecord<T>, TaggedVacancy<T>, u8>|
+            #[trigger] TaggedSlot::<T>::spsc_bounded_key_typed(key, slots) == ({
+                &&& key.vacancy == EMPTY
+                &&& key.payload == tagged_payload_word()
+                &&& key.window.cells == physical_cells(slots, |slot: TaggedSlot<T>| slot.bounded_word())
+                &&& key.records == (|i: usize, r: TaggedRecord<T>, p: AtomicPointsTo<u8>, m: FrontMessage<u8>|
+                    tagged_records(slots, i, r, p, m))
+                &&& key.vacant == (|i: usize, v: TaggedVacancy<T>, s: ThreadView| tagged_vacancy(slots, i, v, s))
+            }),
+{}
+
+/// Unfolds all sealed [`SpscSlotSpec`] predicates for [`PointerSlot`] within `crate::queues::chunk`.
+pub(super) proof fn expose_compact_spsc_spec<T: CompactPointer>(slots: Seq<PointerSlot<T>>)
+    ensures
+        PointerSlot::<T>::spsc_claim_history()
+            == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
+        forall |a: AtomicPointsTo<*mut u8>, b: AtomicPointsTo<*mut u8>|
+            #![trigger (PointerSlot::<T>::spsc_claim_history())(a), (PointerSlot::<T>::spsc_claim_history())(b)]
+            (PointerSlot::<T>::spsc_claim_history())(a) == (PointerSlot::<T>::spsc_claim_history())(b) ==> a == b,
+        PointerSlot::<T>::spsc_link_word() == ptr::null_mut::<u8>().with_addr(LINK_ADDRESS),
+        PointerSlot::<T>::spsc_payload_word() == compact_payload_word(),
+        PointerSlot::<T>::spsc_vacant(slots)
+            == (|_i: usize, _v: (), _seen: ThreadView| true),
+        PointerSlot::<T>::spsc_records(slots)
+            == (|i: usize, rec: Option<CompactRecord<T>>, point: AtomicPointsTo<*mut u8>, msg: FrontMessage<*mut u8>|
+                rec matches Some(r) && compact_records(slots, i, r, point, msg)),
+        PointerSlot::<T>::spsc_same_item()
+            == (|a: CompactRecord<T>, b: CompactRecord<T>| packed_item(a) == packed_item(b)),
+        forall |r: CompactRead<T>| #[trigger] PointerSlot::<T>::spsc_readable_item(r) == r.item(),
+        forall |reg: InstanceId, fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<CompactRead<T>, CompactRecord<T>, *mut u8>|
+            #[trigger] PointerSlot::<T>::spsc_parked_front_valid(slots, reg, fc, pv, entry)
+                == compact_parked_front_valid(slots, reg, fc, pv, entry),
+        forall |key: PhysicalKey<CompactRecord<T>, (), *mut u8>|
+            #[trigger] PointerSlot::<T>::spsc_bounded_key_typed(key, slots) == ({
+                &&& key.vacancy == ptr::null_mut::<u8>()
+                &&& key.payload == compact_payload_word()
+                &&& key.window.cells == physical_cells(slots, |slot: PointerSlot<T>| slot.bounded_word())
+                &&& key.records == (|i: usize, r: CompactRecord<T>, p: AtomicPointsTo<*mut u8>, m: FrontMessage<*mut u8>|
+                    compact_records(slots, i, r, p, m))
+                &&& key.vacant == (|_i: usize, _v: (), _s: ThreadView| true)
+            }),
+{}
+
+} // verus!

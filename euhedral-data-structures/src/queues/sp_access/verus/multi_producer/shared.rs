@@ -167,7 +167,7 @@ impl<T, S: SlotStorage<T>> Window<T, S> {
         tracked ledger: ChunkGenerations<T, S>, tracked words: Words<T, S>, tracked next: TicketNext, serial: bool,
     ) -> (tracked out: (Shared<T, S>, Witness<T, S>))
         requires
-            life.valid(), life.key == guarded_key(self.key, self.owner@, self.id), life.instance == self.instance,
+            life.valid(), life.loaned_word.is_none(), life.key == guarded_key(self.key, self.owner@, self.id), life.instance == self.instance,
             self.holds(life, (tail, (Ghost(progress), Ghost(ledger)))),
             self.active(), words == (self.epoch, self.chunk),
             next.instance_id() == self.reads.id(), next.value() == self.reads.first(),

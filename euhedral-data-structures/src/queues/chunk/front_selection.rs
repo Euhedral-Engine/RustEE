@@ -18,6 +18,7 @@ pub(in crate::queues) use super::boxed_storage::{
 use super::compact_allocation::compact_payload_word;
 #[cfg(verus_keep_ghost)]
 use super::tagged_allocation::tagged_payload_word;
+use super::trusted_drop::{CompactReadable, TaggedReadable};
 use crate::queues::consumer_reader::PhysicalReader;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::physical::physical_cells;
@@ -61,6 +62,9 @@ pub(in crate::queues) open spec fn selection_completed<S: FrontWord>(
     &&& reader@.published == prior.published
     &&& reader@.seen == prior.seen
     &&& !reader@.parked
+    &&& !reader@.taken
+    &&& reader@.republished == prior.republished
+    &&& reader@.front_parked == prior.front_parked
     &&& after.contains(start)
     &&& match previous {
         None => {
@@ -88,8 +92,15 @@ pub(in crate::queues) open spec fn selection_completed<S: FrontWord>(
 pub(in crate::queues) closed spec fn selection_key_matches<S: FrontWord>(
     shared: &SelectionInvariant<S>,
 ) -> bool {
-    S::matches_key(shared.constant())
+    shared.is_bounded() && S::matches_key(shared.constant())
 }
+
+pub(in crate::queues) proof fn expose_selection_key_bounded<S: FrontWord>(
+    shared: &SelectionInvariant<S>,
+)
+    requires selection_key_matches::<S>(shared),
+    ensures shared.is_bounded(),
+{}
 
 /// The reader either sits at the published head or holds the same front it already observed.
 pub(in crate::queues) open spec fn front_repeat_ready<S: FrontWord>(
@@ -98,7 +109,7 @@ pub(in crate::queues) open spec fn front_repeat_ready<S: FrontWord>(
 ) -> bool {
     &&& previous.is_some() == retained.is_some()
     &&& match previous {
-        None => reader@.at_published_head(),
+        None => reader@.at_published_head() && !reader@.republished && !reader@.front_parked,
         Some(prior) => {
             &&& S::retains_front()
             &&& reader@.loaned()
@@ -132,6 +143,7 @@ pub(in crate::queues) open spec fn selection_ready<S: FrontWord>(
 pub(in crate::queues) trait FrontWord: LinkWord {
     type Record: Objective;
     type Vacancy: Objective;
+    type FrontReadable;
 
     spec fn matches_key(key: PhysicalKey<Self::Record, Self::Vacancy, Self::MarkerWord>) -> bool;
 
@@ -156,6 +168,7 @@ pub(in crate::queues) trait FrontSelection: FrontWord {
 impl<T> FrontWord for TaggedSlot<T> {
     type Record = TaggedReadParts<T>;
     type Vacancy = TaggedVacancy<T>;
+    type FrontReadable = TaggedReadable<T>;
 
     closed spec fn matches_key(key: PhysicalKey<Self::Record, Self::Vacancy, Self::MarkerWord>) -> bool {
         key.vacancy == EMPTY && key.payload == tagged_payload_word()
@@ -167,6 +180,7 @@ impl<T> FrontWord for TaggedSlot<T> {
 impl<T: CompactPointer> FrontWord for PointerSlot<T> {
     type Record = CompactReadParts<T>;
     type Vacancy = ();
+    type FrontReadable = CompactReadable<T>;
 
     closed spec fn matches_key(key: PhysicalKey<Self::Record, Self::Vacancy, Self::MarkerWord>) -> bool {
         key.vacancy == core::ptr::null_mut::<u8>() && key.payload == compact_payload_word()
@@ -187,6 +201,7 @@ pub(in crate::queues) proof fn compact_selection_facts<T: CompactPointer>(
     shared: &SelectionInvariant<PointerSlot<T>>, slots: Seq<PointerSlot<T>>,
 )
     requires
+        shared.is_bounded(),
         shared.constant().vacancy == core::ptr::null_mut::<u8>(),
         shared.constant().payload == compact_payload_word(),
         shared.constant().window.cells == physical_cells(slots, |slot: PointerSlot<T>| slot.bounded_word()),
@@ -209,6 +224,7 @@ pub(in crate::queues) proof fn tagged_selection_facts<T>(
     shared: &SelectionInvariant<TaggedSlot<T>>, slots: Seq<TaggedSlot<T>>,
 )
     requires
+        shared.is_bounded(),
         shared.constant().vacancy == EMPTY,
         shared.constant().payload == tagged_payload_word(),
         shared.constant().window.cells == physical_cells(slots, |slot: TaggedSlot<T>| slot.bounded_word()),

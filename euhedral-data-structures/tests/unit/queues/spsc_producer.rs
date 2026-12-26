@@ -418,3 +418,179 @@ fn pointer_spsc_growing_and_bounded_offer_and_fill<T: CompactPointer>(
         }
     }
 }
+
+#[verus_verify]
+fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: CompactPointer>(
+    x: T,
+    y: T,
+) {
+    proof! { single_requires_exclusive_ownership(); }
+    // 1. Growing TaggedSlot: offer -> peek -> release_claim -> try_consumer -> poll.
+    proof_decl! {
+        let tracked mut gp_view;
+        let tracked mut gc_view;
+        let tracked _gbirth;
+    }
+    let (gqueue, mut gprod, mut gcons) = {
+        proof_with! { => (Tracked(gp_view), Tracked(gc_view), Tracked(_gbirth)) }
+        SpscQueue::<u64>::new_with_handles(2)
+    };
+    proof_decl! { let tracked gr0; }
+    let _ = {
+        proof_with! { Tracked(&mut gp_view) => Tracked(gr0) }
+        gprod.offer(55)
+    };
+    {
+        proof_decl! { let tracked _pk; }
+        let _ = {
+            proof_with! { Tracked(&mut gc_view) => Tracked(_pk) }
+            gcons.peek()
+        };
+    }
+    proof_decl! { let ghost _rel_s; let tracked _rel_r; }
+    {
+        proof_with! { Tracked(&mut gc_view), Tracked(&mut None) => (Ghost(_rel_s), Tracked(_rel_r)) }
+        gcons.release_claim();
+    }
+    let re_g = {
+        proof_with! { Tracked(&mut gc_view), Tracked(None), Tracked(&mut None) => _ }
+        gqueue.try_consumer()
+    };
+    if re_g.is_some() {
+        let mut c2 = re_g.unwrap();
+        proof! { c2.attach_spsc_from_queue(&gqueue, gc_view@); }
+        proof_decl! { let tracked _d; }
+        let _ = {
+            proof_with! { Tracked(&mut gc_view) => Tracked(_d) }
+            c2.poll()
+        };
+        proof! { assert(c2.droppable(gc_view@)); }
+    }
+
+    // 2. Growing PointerSlot: offer -> peek -> release_claim -> try_consumer -> poll.
+    proof_decl! {
+        let tracked mut pp_view;
+        let tracked mut pc_view;
+        let tracked _pbirth;
+    }
+    let (pqueue, mut pprod, mut pcons) = {
+        proof_with! { => (Tracked(pp_view), Tracked(pc_view), Tracked(_pbirth)) }
+        PointerSpscQueue::<T>::new_with_handles(2)
+    };
+    proof_decl! { let tracked pr0; }
+    let _ = {
+        proof_with! { Tracked(&mut pp_view) => Tracked(pr0) }
+        pprod.offer(x)
+    };
+    {
+        proof_decl! { let tracked _pk; }
+        let _ = {
+            proof_with! { Tracked(&mut pc_view) => Tracked(_pk) }
+            pcons.peek()
+        };
+    }
+    proof_decl! { let ghost _rel_s; let tracked _rel_r; }
+    {
+        proof_with! { Tracked(&mut pc_view), Tracked(&mut None) => (Ghost(_rel_s), Tracked(_rel_r)) }
+        pcons.release_claim();
+    }
+    let re_p = {
+        proof_with! { Tracked(&mut pc_view), Tracked(None), Tracked(&mut None) => _ }
+        pqueue.try_consumer()
+    };
+    if re_p.is_some() {
+        let mut c2 = re_p.unwrap();
+        proof! { c2.attach_spsc_from_queue(&pqueue, pc_view@); }
+        proof_decl! { let tracked _d; }
+        let _ = {
+            proof_with! { Tracked(&mut pc_view) => Tracked(_d) }
+            c2.poll()
+        };
+        proof! { assert(c2.droppable(pc_view@)); }
+    }
+
+    // 3. Bounded TaggedSlot: offer -> peek -> release_claim -> try_consumer -> poll.
+    proof! { assert(3 < MAX_SIZE) by (compute); }
+    proof_decl! {
+        let tracked mut bp_view;
+        let tracked mut bc_view;
+        let tracked _bstart;
+    }
+    let (bqueue, mut bprod, mut bcons) = {
+        proof_with! { => (Tracked(bp_view), Tracked(bc_view), Tracked(_bstart)) }
+        SpscQueue::<u64>::bounded_with_handles(3)
+    };
+    proof_decl! { let tracked br0; }
+    let _ = {
+        proof_with! { Tracked(&mut bp_view) => Tracked(br0) }
+        bprod.offer(88)
+    };
+    {
+        proof_decl! { let tracked _pk; }
+        let _ = {
+            proof_with! { Tracked(&mut bc_view) => Tracked(_pk) }
+            bcons.peek()
+        };
+    }
+    proof_decl! { let ghost _rel_s; let tracked _rel_r; }
+    {
+        proof_with! { Tracked(&mut bc_view), Tracked(&mut None) => (Ghost(_rel_s), Tracked(_rel_r)) }
+        bcons.release_claim();
+    }
+    let re_b = {
+        proof_with! { Tracked(&mut bc_view), Tracked(None), Tracked(&mut None) => _ }
+        bqueue.try_consumer()
+    };
+    if re_b.is_some() {
+        let mut c2 = re_b.unwrap();
+        proof! { c2.attach_spsc_from_queue(&bqueue, bc_view@); }
+        proof_decl! { let tracked _d; }
+        let _ = {
+            proof_with! { Tracked(&mut bc_view) => Tracked(_d) }
+            c2.poll()
+        };
+        proof! { assert(c2.droppable(bc_view@)); }
+    }
+
+    // 4. Bounded PointerSlot: offer -> peek -> release_claim -> try_consumer -> poll.
+    proof_decl! {
+        let tracked mut bpp_view;
+        let tracked mut bpc_view;
+        let tracked _bpstart;
+    }
+    let (bpqueue, mut bpprod, mut bpcons) = {
+        proof_with! { => (Tracked(bpp_view), Tracked(bpc_view), Tracked(_bpstart)) }
+        PointerSpscQueue::<T>::bounded_with_handles(3)
+    };
+    proof_decl! { let tracked bpr0; }
+    let _ = {
+        proof_with! { Tracked(&mut bpp_view) => Tracked(bpr0) }
+        bpprod.offer(y)
+    };
+    {
+        proof_decl! { let tracked _pk; }
+        let _ = {
+            proof_with! { Tracked(&mut bpc_view) => Tracked(_pk) }
+            bpcons.peek()
+        };
+    }
+    proof_decl! { let ghost _rel_s; let tracked _rel_r; }
+    {
+        proof_with! { Tracked(&mut bpc_view), Tracked(&mut None) => (Ghost(_rel_s), Tracked(_rel_r)) }
+        bpcons.release_claim();
+    }
+    let re_bp = {
+        proof_with! { Tracked(&mut bpc_view), Tracked(None), Tracked(&mut None) => _ }
+        bpqueue.try_consumer()
+    };
+    if re_bp.is_some() {
+        let mut c2 = re_bp.unwrap();
+        proof! { c2.attach_spsc_from_queue(&bpqueue, bpc_view@); }
+        proof_decl! { let tracked _d; }
+        let _ = {
+            proof_with! { Tracked(&mut bpc_view) => Tracked(_d) }
+            c2.poll()
+        };
+        proof! { assert(c2.droppable(bpc_view@)); }
+    }
+}

@@ -44,6 +44,7 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         &&& self.next.get_timestamp(self.next_view@) == Some(self.next_stamp)
         &&& self.allocation.chunk_value().slot_values() == slots
         &&& self.allocation.chunk_value().terminal_empty()
+        &&& self.allocation.chunk_value().recycle_view().is_none()
         &&& self.head.id() == head
         &&& *self.head.value() == pointer
         &&& self.tail.loc() == tail
@@ -122,7 +123,9 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         requires self.binds(head, tail, pointer, slots),
         ensures
             out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
-            out.0.chunk_value().entry_location() == self.entry_location(), out.0.chunk_value().terminal_empty(),
+            out.0.chunk_value().entry_location() == self.entry_location(),
+            out.0.chunk_value().terminal_empty(),
+            out.0.chunk_value().recycle_view().is_none(),
             out.1@.contains(out.0.initialized_at()),
             out.2.id() == head, *out.2.value() == pointer,
             out.3.loc() == tail, out.3.hist().is_singleton(out.5@, (pointer, out.4@)),
@@ -168,6 +171,7 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         requires
             allocation.binds(allocation.pointer()),
             allocation.chunk_value().terminal_empty(),
+            allocation.chunk_value().recycle_view().is_none(),
             visible@.contains(allocation.initialized_at()),
             next.loc() == allocation.chunk_value().successor_location(),
             next.hist().is_singleton(next_stamp, (ptr::null_mut::<Chunk<T, S>>(), next_view@)),

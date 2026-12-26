@@ -21,6 +21,7 @@ mod producer_credit;
 mod producer_slot;
 #[cfg(verus_keep_ghost)]
 mod recycler;
+mod single_consumer;
 pub(in crate::queues) mod single_producer;
 mod slot_selection;
 #[cfg(verus_keep_ghost)]
@@ -61,6 +62,11 @@ use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use growing_protocol::prepare_growing_protocol;
 #[cfg(verus_keep_ghost)]
 use recycler::RecyclerStart;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use slot_selection::{
+    SpscActiveFront, spsc_active_chunk_ptr, spsc_active_slots, spsc_consumer_active,
+    spsc_consumer_active_later,
+};
 #[cfg(verus_keep_ghost)]
 use std::ptr;
 use std::sync::atomic::AtomicUsize;
@@ -113,7 +119,7 @@ verus! {
 #[repr(C)]
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
-pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
+pub struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) tail: CachePadded<QueueWord>,
     pub(super) consumer: CachePadded<ConsumerState<Chunk<T, S>>>,
     pub(super) producer: CachePadded<ProducerState<Chunk<T, S>>>,
@@ -351,7 +357,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.bounded_capacity() == Some(capacity),
             self.ring_layout().slots() == rounded_slots((capacity + 1) as u64),
             self.ring_layout().slots() > capacity,
-            parts.1.valid(), parts.2.valid(),
+            parts.1.valid(), parts.1.owns_tail(), parts.2.valid(),
             parts.2.word().loc() == self.head_counter().loc(),
             parts.2.positions()[parts.2.tip()] == 0,
             crate::queues::verus::sp_credit::sees_latest(parts.2.word(), parts.4@, parts.2.tip()),
@@ -551,6 +557,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& lease.parking_id() == right.parking_id() && lease.parking_id().is_none()
                 &&& roles.3@@.contains(lease.required_view())
                 &&& core.reader_enrolled(lease.physical().id())
+                &&& lease.physical().id() == core.spsc_reader_id()
+                &&& lease.physical()@.published == 0 && !lease.physical()@.front_parked
             },
             attach && producer_held ==> {
                 let right = roles.0@.unwrap();
@@ -772,6 +780,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& lease.parking_id() == right.parking_id() && lease.parking_id().is_none()
                     &&& initial.3@@.contains(lease.required_view())
                     &&& core.reader_enrolled(lease.physical().id())
+                    &&& lease.physical().id() == core.spsc_reader_id()
+                    &&& lease.physical()@.published == 0 && !lease.physical()@.front_parked
                 }
             } else {
                 let d = initial.6@.unwrap();

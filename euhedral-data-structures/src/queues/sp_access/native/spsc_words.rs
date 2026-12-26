@@ -2,6 +2,8 @@
 //! Unified single-producer ticket word operations shared by bounded and growing SPSC queues.
 
 #[cfg(verus_keep_ghost)]
+mod consumer;
+#[cfg(verus_keep_ghost)]
 mod proof;
 
 use super::QueueWord;
@@ -11,19 +13,31 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::super::verus::{EntryCache, HeadFloor, HeadRight, ProducerPositions, cache_fields};
+use super::super::verus::{
+    BoundaryHead, ConsumerPosition, EntryCache, HeadCursor, HeadFloor, HeadRight, HeadSample,
+    ProducerPositions, ProducerTickets, cache_fields, consumer_fields, head_fields,
+};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::PhysicalInvariant;
+use crate::queues::consumer_reader::ReaderProgress;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{
     PhysicalWriter, WriterProgress, writer_matches_key,
 };
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_physical::{PhysicalInvariant, PhysicalReader};
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_reuse_view::{after_head_acquire, covers_head_message};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::growing_spsc::GrowingWriterToken;
+use crate::queues::verus::growing_spsc::{
+    GrowingReaderMeta, GrowingReaderToken, GrowingWriterToken,
+};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::represents;
+use crate::queues::verus::sp_credit::{represents, sees_latest};
+#[cfg(verus_keep_ghost)]
+use consumer::{
+    borrow_spsc_consumer_head, borrow_spsc_size_head, borrow_spsc_size_tail, commit_spsc_head_word,
+    take_spsc_head_word,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     LoadData, StoreData, group_view_history, load_acquire, load_relaxed, store_relaxed,
@@ -37,9 +51,11 @@ use proof::{
     commit_spsc_head_sample, commit_spsc_tail_word, spsc_head_right, take_spsc_epoch_word,
     take_spsc_tail_word,
 };
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 
 verus! {
-broadcast use {group_view_history, group_thread_view_axioms, cache_fields};
+broadcast use {group_view_history, group_thread_view_axioms, cache_fields, head_fields, consumer_fields};
 } // verus!
 
 #[verus_verify]
@@ -144,6 +160,7 @@ impl QueueWord {
             final(writer)@.tickets.tail_word().loc() == self.loc(),
             old(writer)@.tickets.tail_word().loc() == self.loc(),
             final(writer)@.tickets.valid(),
+            final(writer)@.tickets.owns_tail(),
             final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.positions() == (ProducerPositions {
                 tail: old(writer)@.tickets.positions().tail + 2 * count,
@@ -291,7 +308,7 @@ impl QueueWord {
             }),
             final(writer)@.seen.contains(final(writer)@.floor.seen),
             final(writer)@.tickets.epoch_word().loc() == self.loc(),
-            final(writer)@.tickets.valid(), final(writer)@.tickets.visible(final(view)@),
+            final(writer)@.tickets.valid(), final(writer)@.tickets.owns_tail(), final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.tail_word() == old(writer)@.tickets.tail_word(),
             final(writer)@.tickets.positions() == (ProducerPositions {
                 epoch: final(writer)@.floor.position + shared.spsc_key().window_size(),
@@ -339,5 +356,246 @@ impl QueueWord {
         }};
         proof_with! { |= Ghost(installed) }
         ()
+    }
+
+    /// Reads the sole SPSC consumer's advertised head with one Relaxed load for bounded or growing queues.
+    #[inline(always)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        reason = "the SPSC invariant and head cursor vanish from native code"
+    )]
+    #[verus_spec(value =>
+        with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
+            Tracked(reader): Tracked<&PhysicalReader>,
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(limit): Ghost<u64>
+            -> sample: (Tracked<HeadCursor>, Ghost<HeadSample>)
+        requires
+            self.loc() == shared.spsc_key().head(),
+            reader.id() == shared.spsc_key().reader(),
+            !reader@.parked,
+            old(view)@.contains(reader@.seen),
+        ensures
+            sample.0@.at(value),
+            sample.1@.word == value,
+            sample.1@.at(self.loc(), reader@.published, old(view)@, final(view)@),
+            sample.0@.position() == (ConsumerPosition {
+                word: self.loc(), first: 2 * reader@.published,
+                published_stamp: sample.1@.read.timestamp, limit, completed: 0, pending: false,
+            }),
+            final(view)@.contains(old(view)@),
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn sc_load_spsc_head<R: Objective, E: Objective, V>(&self) -> i64 {
+        proof_decl! { let tracked cursor; let ghost receipt; }
+        let value;
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let ghost before = view@;
+                let tracked (head_point, Ghost(right)) = borrow_spsc_consumer_head(
+                    &spsc, shared.spsc_key(), reader, before,
+                );
+                let (raw, Ghost(read)) =
+                    (self.0).load(Ordering::Relaxed, Tracked(view), Tracked(head_point));
+                value = raw;
+                proof {
+                    assert(right.word().hist().contains_timestamp(read.timestamp));
+                    assert(read.timestamp == right.tip());
+                    cursor = HeadCursor { position: ConsumerPosition {
+                        word: self.loc(), first: right.positions()[right.tip()],
+                        published_stamp: read.timestamp, limit, completed: 0, pending: false,
+                    } };
+                    assert(cursor.at(raw));
+                    receipt = HeadSample {
+                        head: right, word: raw, ticket: reader@.published, before, after: view@, read,
+                    };
+                }
+            });
+        }};
+        proof_with! { |= (Tracked(cursor), Ghost(receipt)) }
+        value
+    }
+
+    /// Advertises `target` (zero or more cleared items) via one Release store on the SPSC consumer head.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be the head word of the SPSC queue whose sole consumer role the caller owns,
+    /// and every slot strictly before `target` must already be retired.
+    #[inline(always)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        clippy::unused_unit,
+        reason = "the SPSC invariant and optional boundary receipt vanish from native code"
+    )]
+    #[verus_spec(
+        with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
+            Tracked(reader): Tracked<&mut PhysicalReader>,
+            Tracked(rmeta): Tracked<&mut Option<GrowingReaderToken<R, E, V>>>,
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(target): Ghost<int>,
+            Ghost(activation): Ghost<Option<(CellId, nat)>>
+            -> out: (Tracked<Option<BoundaryHead>>, Ghost<(HeadRight, HeadRight, HeadFloor, StoreData)>)
+        requires
+            self.loc() == shared.spsc_key().head(),
+            old(reader).id() == shared.spsc_key().reader(),
+            !old(reader)@.parked && !old(reader)@.taken && !old(reader)@.front_parked,
+            shared.is_bounded() ==> !old(reader)@.loaned(),
+            old(reader)@.published <= target <= old(reader)@.ticket - (if old(reader)@.claimed() { 1int } else { 0int }),
+            old(view)@.contains(old(reader)@.seen),
+            represents(value, 2 * target),
+            !shared.is_bounded() ==> (
+                *old(rmeta) matches Some(rm) && rm.id() == shared.growing_key().reader_meta
+            ),
+        ensures
+            final(reader).id() == old(reader).id(),
+            final(reader)@ == (ReaderProgress {
+                published: target, seen: final(view)@, ..old(reader)@
+            }),
+            !shared.is_bounded() ==> (
+                *old(rmeta) matches Some(orm) && *final(rmeta) matches Some(frm)
+                && frm.id() == orm.id()
+                && frm@ == (GrowingReaderMeta { last_head: out.1@.2, ..orm@ })
+            ),
+            shared.is_bounded() ==> *final(rmeta) == *old(rmeta),
+            final(view)@.contains(old(view)@),
+            out.1@.0.valid(), out.1@.1.valid(),
+            out.1@.0.word().loc() == self.loc(), out.1@.1.word().loc() == self.loc(),
+            sees_latest(out.1@.0.word(), old(view)@, out.1@.0.tip()),
+            sees_latest(out.1@.1.word(), final(view)@, out.1@.1.tip()),
+            out.1@.1.positions() == out.1@.0.positions().insert(out.1@.3.timestamp, 2 * target),
+            out.1@.1.positions()[out.1@.1.tip()] == 2 * target,
+            out.1@.0.positions()[out.1@.0.tip()] == 2 * old(reader)@.published,
+            out.1@.3.order == Ordering::Release,
+            out.1@.0.tip() < out.1@.3.timestamp == out.1@.1.tip(),
+            out.1@.2 == (HeadFloor {
+                head: self.loc(), stamp: out.1@.3.timestamp, position: 2 * target, seen: final(view)@,
+            }),
+            covers_head_message(out.1@.1, out.1@.2),
+            store_release(out.1@.0.word(), out.1@.1.word(), old(view)@, final(view)@,
+                value, out.1@.3.timestamp, out.1@.3.message_view),
+            activation matches Some(act) ==> (
+                out.0@ matches Some(bh) && bh.activation() == act && bh.floor() == out.1@.2
+            ),
+            activation.is_none() ==> out.0@.is_none(),
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) unsafe fn sc_commit_spsc_head<R: Objective, E: Objective, V>(
+        &self,
+        value: i64,
+    ) {
+        proof_decl! { let tracked mut boundary = None; let ghost published; }
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let ghost before = view@;
+                let tracked (mut head, ctx) = take_spsc_head_word(
+                    spsc, shared.spsc_key(), reader,
+                    match rmeta { Some(rm) => Some(rm), None => None },
+                    before, target,
+                );
+                let ghost prior_head = head;
+                let Ghost(write) = self.release_head_word(value, Tracked(view), Tracked(&mut head.point));
+                proof {
+                    let tracked (next_spsc, Ghost(after_head), Ghost(floor)) = commit_spsc_head_word(
+                        ctx, shared.spsc_key(), head, prior_head, reader, rmeta,
+                        value, target, write, before, view@,
+                    );
+                    spsc = next_spsc;
+                    if let Some(act) = activation {
+                        boundary = Some(BoundaryHead::new(act, floor));
+                    }
+                    published = (prior_head, after_head, floor, write);
+                }
+            });
+        }};
+        proof_with! { |= (Tracked(boundary), Ghost(published)) }
+        ()
+    }
+
+    /// Acquires the SPSC consumer head word for size queries without owning either role.
+    #[inline(always)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        reason = "the SPSC invariant and head receipt vanish from native code"
+    )]
+    #[verus_spec(value =>
+        with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
+            Tracked(view): Tracked<&mut ViewSeen>
+            -> observed: Ghost<(HeadRight, LoadData)>
+        requires self.loc() == shared.spsc_key().head(),
+        ensures
+            observed@.0.valid(),
+            observed@.0.word().loc() == self.loc(),
+            observed@.1.order == Ordering::Acquire,
+            observed@.0.positions().contains_key(observed@.1.timestamp),
+            represents(value, observed@.0.positions()[observed@.1.timestamp]),
+            load_acquire(observed@.0.word(), old(view)@, final(view)@, value,
+                observed@.1.timestamp, observed@.1.message_view),
+            final(view)@.contains(old(view)@),
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn spsc_acquire_head<R: Objective, E: Objective, V>(&self) -> i64 {
+        proof_decl! { let ghost observed; }
+        let value;
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked (head_point, Ghost(right)) =
+                    borrow_spsc_size_head(&spsc, shared.spsc_key());
+                let (raw, Ghost(read)) =
+                    (self.0).load(Ordering::Acquire, Tracked(view), Tracked(head_point));
+                value = raw;
+                proof {
+                    assert(right.word().hist().contains_timestamp(read.timestamp));
+                    observed = (right, read);
+                }
+            });
+        }};
+        proof_with! { |= Ghost(observed) }
+        value
+    }
+
+    /// Acquires the SPSC producer tail word for size queries without owning either role.
+    #[inline(always)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        reason = "the SPSC invariant and tail receipt vanish from native code"
+    )]
+    #[verus_spec(value =>
+        with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
+            Tracked(view): Tracked<&mut ViewSeen>
+            -> observed: Ghost<(ProducerTickets, LoadData)>
+        requires self.loc() == shared.spsc_key().tail(),
+        ensures
+            observed@.0.valid(),
+            observed@.0.tail_word().loc() == self.loc(),
+            observed@.1.order == Ordering::Acquire,
+            observed@.0.tail_word().hist().contains_timestamp(observed@.1.timestamp),
+            load_acquire(observed@.0.tail_word(), old(view)@, final(view)@, value,
+                observed@.1.timestamp, observed@.1.message_view),
+            final(view)@.contains(old(view)@),
+        opens_invariants [shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn spsc_acquire_tail<R: Objective, E: Objective, V>(&self) -> i64 {
+        proof_decl! { let ghost observed; }
+        let value;
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked (tail_point, Ghost(tickets)) =
+                    borrow_spsc_size_tail(&spsc, shared.spsc_key());
+                let (raw, Ghost(read)) =
+                    (self.0).load(Ordering::Acquire, Tracked(view), Tracked(tail_point));
+                value = raw;
+                proof {
+                    assert(tickets.tail_word().hist().contains_timestamp(read.timestamp));
+                    observed = (tickets, read);
+                }
+            });
+        }};
+        proof_with! { |= Ghost(observed) }
+        value
     }
 }

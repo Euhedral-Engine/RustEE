@@ -18,6 +18,7 @@ pub(super) mod tagged_allocation;
 pub(super) mod tagged_payload;
 mod trusted_drop;
 
+pub(super) mod spsc_consumer;
 pub(super) mod spsc_ops;
 
 use std::ptr;
@@ -47,6 +48,8 @@ use front_selection::{
     PriorFront, RetainedPoint, SelectionInvariant, SlotObservation, selection_completed,
     selection_ready,
 };
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use link_clear::LinkWord;
 use reuse::ring_length;
 use ring::Ring;
 pub(in crate::queues) use slot_link::returned;
@@ -179,7 +182,7 @@ pub trait SlotSpec<T>: sealed::Sealed + returned::Publisher<T> + Sized {
     private_interfaces,
     reason = "the sealed slot adapter stays inside the private chunk module"
 )]
-pub trait SlotOps<T>: SlotSpec<T> + spsc_ops::SpscSlotOps<T> {
+pub trait SlotOps<T>: SlotSpec<T> + spsc_ops::SpscSlotOps<T> + spsc_consumer::SpscConsumerOps<T> {
     #[allow(clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
     fn initialize_slot() -> (result: (
         Self, Tracked<Self::LinkCell>, Tracked<AtomicPointsTo<Self::MarkerWord>>,

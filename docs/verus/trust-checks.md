@@ -99,18 +99,27 @@ matches the file, direct implementation, and method name. The VIR check
 still covers the entire method body, including every attempt's bounds,
 effects, and return contract.
 
-Slot selection proves bounded queues only. Its LINK follower,
-`follow_selected_link` in `slot_selection.rs`, states `requires false`, so a
-proven caller can reach it only from code Verus shows dead, and the growing
-queue's successor step is not proven there. The source check refuses
-`requires false` in every proven file except that one function. The check
+The source check refuses `requires false` in every proven file with no
+exceptions. Growing SPSC slot selection (`sc_slot_spsc`, `sc_slot_spsc_step`,
+and `sc_advance_chunk_spsc` in `slot_selection.rs` and `growing_handoff.rs`)
+now proves the bounded two-iteration `LINK` traversal directly. The check
 is textual: it refuses a clause that is `false`, `!true` or a parenthesized
 `false`, as well as the last expression of a block that is one of the clauses
 (`({ let k = ..; &&& a &&& false })`). It does not look inside a call, a
 generic argument list or a struct literal (`s == S { a: 1 }, false` and
 `x matches S { a, .. } && b, false` are not caught), so it cannot catch every
-contradiction. It guards against honest mistakes. The
-live-vacancy work removes the exception when it proves the growing step.
+contradiction. It guards against honest mistakes.
+
+`Consumer<T, Single, S>::clear` in `euhedral-data-structures/src/queues/queue/spsc.rs`
+carries a scoped `exec_allows_no_decreases_clause` exception. Each inner
+`sc_drain` pass is bounded and proven to terminate, but a concurrent producer
+can continuously replenish an unbounded queue while `clear` repeats full
+`u64::MAX` passes. The source check matches the exact file, `impl`, and `clear`
+method signature; Verus verifies the full body, loop invariant, and
+partial-correctness contract. Two minimal trusted leaves support single-consumer
+drains and transfers: `queues/core/trusted_drop.rs` (unwind-only `Drop` for
+`HeadCommit`) and `queues/queue/sink/trait_def.rs` (the `Sink<T>` to `SinkSpec<T>`
+trait erasure bridge).
 
 The [single-role checkout audit](../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
 checks the queue module mounts, implementation headers, receipt factory

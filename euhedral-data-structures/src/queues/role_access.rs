@@ -39,7 +39,7 @@ verus! {
 pub(super) struct RoleFlag(QueueClaim);
 
 #[allow(dead_code, reason = "only proofs can read the role witness")]
-pub(super) tracked struct RoleRight {
+pub tracked struct RoleRight {
     ghost cell: CellId,
     ghost writer_role: bool,
     tracked claim: Claim,

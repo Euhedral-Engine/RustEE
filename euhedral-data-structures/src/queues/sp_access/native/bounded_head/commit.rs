@@ -59,7 +59,7 @@ impl QueueWord {
             shared.is_bounded(),
             self.loc() == shared.constant().window.head,
             old(reader).id() == shared.constant().reader,
-            !old(reader)@.parked, !old(reader)@.claimed(),
+            !old(reader)@.parked, !old(reader)@.claimed(), !old(reader)@.taken,
             old(reader)@.ticket == old(reader)@.published + 1,
             old(view)@.contains(old(reader)@.seen),
             represents(value, 2 * old(reader)@.ticket),
@@ -122,10 +122,8 @@ impl QueueWord {
                     assert forall |i: int| #[trigger] prior.retired.contains_key(i)
                         && 2 * prior.retired[i]@.ticket < position
                         implies write.message_view.contains(prior.retired[i]@.seen) by {
-                        assert(0 <= i < key.window.cells.len());
-                        let index = i as usize;
-                        assert(cells[index].1@.1 == prior.retired[i]@.seen);
-                        assert(cell_valid(key, index, cells[index], current(publication, index), old_reader.seen));
+                        assert(old_reader.seen.contains(prior.retired[i]@.seen));
+                        euhedral_weak_memory::thread_view::ThreadView::contains_trans(write.message_view, old_reader.seen, prior.retired[i]@.seen);
                     };
                     window.commit_head(key.window, prior.head, write, value, 1);
                     authority.update(reader, ReaderProgress {

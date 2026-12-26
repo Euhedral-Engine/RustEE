@@ -76,7 +76,7 @@ verus! {
 broadcast use {group_view_history, head_fields, ticket_fields, marker_fields, cache_fields};
 
 #[repr(transparent)]
-pub(in crate::queues) struct ChunkEntry(PAtomicWeakBool);
+pub struct ChunkEntry(PAtomicWeakBool);
 
 #[repr(transparent)]
 pub(in crate::queues) struct QueueWord(PAtomicWeakI64);
@@ -106,7 +106,7 @@ impl QueueWord {
             old(first).start() == 0,
             first_seen@.contains(old(first).reset_seen()),
         ensures
-            initial.0@.valid(),
+            initial.0@.valid(), initial.0@.owns_tail(),
             initial.0@.visible(initial.3@@),
             initial.0@.tail_word().loc() == result.0.loc(),
             initial.0@.epoch_word().loc() == result.2.loc(),
@@ -179,8 +179,10 @@ impl QueueWord {
             head.point.get_timestamp_monotonic(view@, head_seen@);
             assert(represents(0, 0));
             assert(represents(window, window as int));
+            let ghost tail_snap = tail_point;
             let tracked tickets = ProducerTickets {
-                tail: tail_point,
+                tail: Some(tail_point),
+                tail_snap,
                 epoch: epoch_point,
                 positions: ProducerPositions {
                     head: head_word.loc(),
@@ -262,6 +264,10 @@ impl QueueWord {
             },
         opens_invariants none
         no_unwind
+    )]
+    #[allow(
+        dead_code,
+        reason = "verified relaxed/acquire word load retained for unit proof clients"
     )]
     pub(in crate::queues) fn load(&self, order: Ordering) -> i64 {
         let (value, _read) = verus_exec_expr! {

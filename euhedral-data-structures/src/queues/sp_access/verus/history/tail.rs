@@ -17,7 +17,7 @@ verus! {
 broadcast use group_view_history;
 
 /// The MP tail's logical encoding includes the low resize bit.
-pub(in crate::queues) tracked struct MpTailHistory {
+pub tracked struct MpTailHistory {
     ghost word: CellId,
     ghost positions: Map<nat, int>,
     ghost tip: nat,

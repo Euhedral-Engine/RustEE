@@ -30,7 +30,7 @@ use euhedral_weak_memory::thread_view::{ViewAt, ViewSeen};
 use vstd::cell::CellId;
 
 #[verus_verify]
-pub(crate) struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
+pub struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(crate) slots: Box<[S]>,
     /// The chunk that continues this one; set before the `LINK` slot is published.
     pub(in crate::queues) next: ChunkNext<Chunk<T, S>>,

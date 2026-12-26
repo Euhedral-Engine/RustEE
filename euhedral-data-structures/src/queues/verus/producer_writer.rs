@@ -36,6 +36,7 @@ impl WriterState {
         &&& !writer.reserved
         &&& writer.pending_refresh.is_none()
         &&& writer.tickets.valid()
+        &&& writer.tickets.owns_tail()
         &&& writer.tickets.visible(writer.seen)
         &&& 2 * writer.end == writer.tickets.positions().tail
         &&& self.entry().current_for(writer.tickets)

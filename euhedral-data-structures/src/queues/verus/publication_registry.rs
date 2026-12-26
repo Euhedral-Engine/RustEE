@@ -72,7 +72,7 @@ tokenized_state_machine! { publication_tickets {
 objective_tokens!(publication_tickets { next, issued });
 
 /// The identity and contents of one real slot publication.
-pub(in crate::queues) ghost struct Publication<R, V> {
+pub ghost struct Publication<R, V> {
     pub ticket: int,
     pub cell: CellId,
     pub message: FrontMessage<V>,
@@ -87,7 +87,7 @@ pub(in crate::queues) type StoredPublication<R, V> = (
     publication_tickets::issued, GhostVarAuth<Publication<R, V>>,
 );
 
-pub(in crate::queues) tracked struct EnqueuedPublication<R, V> {
+pub tracked struct EnqueuedPublication<R, V> {
     instance: PublicationInstance,
     ticket: publication_tickets::issued,
     snapshot: GhostVar<Publication<R, V>>,
@@ -111,6 +111,22 @@ pub(in crate::queues) open spec fn stored_matches<R, V>(
     &&& stored.0.element().0 == record.ticket
     &&& stored.0.element().1@ == stored.1.id()
     &&& stored.1@ == record
+}
+
+pub(in crate::queues) open spec fn stored_matches_item<R, V>(
+    stored: StoredPublication<R, V>,
+    registry: InstanceId,
+    ticket: int,
+    cell: CellId,
+    payload: R,
+    same_item: spec_fn(R, R) -> bool,
+) -> bool {
+    &&& stored.0.instance_id() == registry
+    &&& stored.0.element().0 == ticket
+    &&& stored.0.element().1@ == stored.1.id()
+    &&& stored.1@.ticket == ticket
+    &&& stored.1@.cell == cell
+    &&& same_item(stored.1@.payload, payload)
 }
 
 impl<R, V> EnqueuedPublication<R, V> {
@@ -193,6 +209,40 @@ pub(in crate::queues) proof fn claim_publication<R, V>(
 {
     let tracked (ticket, snapshot) = stored;
     ClaimedPublication { ticket, snapshot }
+}
+
+pub(in crate::queues) proof fn claim_publication_item<R, V>(
+    tracked stored: StoredPublication<R, V>,
+    registry: InstanceId,
+    ticket: int,
+    cell: CellId,
+    payload: R,
+    same_item: spec_fn(R, R) -> bool,
+) -> (tracked claim: ClaimedPublication<R, V>)
+    requires stored_matches_item(stored, registry, ticket, cell, payload, same_item),
+    ensures
+        claim.registry() == registry,
+        claim.record() == stored.1@,
+        claim.record().ticket == ticket,
+        claim.record().cell == cell,
+        same_item(claim.record().payload, payload),
+{
+    let tracked (ticket_tok, snapshot) = stored;
+    ClaimedPublication { ticket: ticket_tok, snapshot }
+}
+
+pub(in crate::queues) proof fn unclaim_publication<R, V>(
+    tracked claim: ClaimedPublication<R, V>,
+) -> (tracked stored: StoredPublication<R, V>)
+    ensures
+        stored.0.instance_id() == claim.registry(),
+        stored.0.element().0 == claim.record().ticket,
+        stored.0.element().1@ == stored.1.id(),
+        stored.1@ == claim.record(),
+{
+    use_type_invariant(&claim);
+    let tracked ClaimedPublication { ticket, snapshot } = claim;
+    (ticket, snapshot)
 }
 
 // A free flag may be read many times, but each release stamp has only one parking mark.

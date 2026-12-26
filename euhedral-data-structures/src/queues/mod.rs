@@ -74,7 +74,12 @@ mod mp_custody;
 mod raw_chunk_retirement;
 
 #[cfg(verus_keep_ghost)]
-pub use queue::role_types::SpscEnqueue;
+pub use queue::role_types::{SpscDequeue, SpscEnqueue, SpscPeek};
+#[cfg(verus_keep_ghost)]
+pub use queue::sink::{
+    SinkPush, SinkSpec, TransferTrace, plain_queue_transfer_appends, producer_transfer_advances,
+    sink_transferred, sink_transferred_from, vec_deque_transfer_appends, vec_transfer_appends,
+};
 pub use queue::{
     Consumer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSpmcQueue,
     PointerSpscQueue, Producer, Queue, QueuedBatch, Role, Single, Sink, SpmcQueue, SpscQueue,
@@ -116,7 +121,11 @@ const _: fn() = || {
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
-    let _ = <crate::queues::core::assembly::growing_protocol::GrowingConsumerStart<
+    let _ = <crate::queues::core::assembly::growing_protocol::consumer_cursor::ConsumerCursor<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::growing_protocol::consumer_cursor::SpscActiveFront<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;

@@ -17,7 +17,7 @@ verus! {
 
 broadcast use group_view_history;
 
-pub(in crate::queues) ghost struct FrontMessage<V> {
+pub ghost struct FrontMessage<V> {
     pub(in crate::queues) stamp: nat,
     pub(in crate::queues) word: V,
     pub(in crate::queues) message: ThreadView,

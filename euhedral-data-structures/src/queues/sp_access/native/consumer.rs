@@ -74,6 +74,7 @@ impl QueueWord {
         opens_invariants none
         no_unwind
     )]
+    #[allow(dead_code, reason = "legacy head load retained for unit proof clients")]
     pub(in crate::queues) fn sc_load_head(&self) -> i64 {
         proof_decl! { let ghost observed; }
         let value = {
@@ -103,6 +104,10 @@ impl QueueWord {
             !more ==> cursor.position().completed == cursor.position().limit,
         opens_invariants none
         no_unwind
+    )]
+    #[allow(
+        dead_code,
+        reason = "verified loop guard retained for unit proof clients"
     )]
     pub(in crate::queues) fn sc_continue(total: u64, limit: u64) -> bool {
         total < limit
@@ -318,8 +323,9 @@ impl QueueWord {
         reason = "Verus returns the boundary receipt with unit"
     )]
     #[allow(
+        dead_code,
         clippy::unnecessary_operation,
-        reason = "the block captures the head write receipt"
+        reason = "the block captures the head write receipt and is retained for unit proof clients"
     )]
     pub(in crate::queues) fn publish_boundary(&self, value: i64) {
         proof_decl! { let ghost output; }

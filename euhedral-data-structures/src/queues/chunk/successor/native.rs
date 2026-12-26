@@ -438,6 +438,10 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
         opens_invariants none
         no_unwind
     )]
+    #[allow(
+        dead_code,
+        reason = "verified successor follow retained for unit proof clients"
+    )]
     pub(in crate::queues) fn follow(&self) -> *mut Chunk<T, S> {
         proof_decl! {
             let ghost original = staged.write();
@@ -462,6 +466,61 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
             value
         }};
         proof_with! { |= (Tracked(lease), Tracked(observed)) }
+        raw
+    }
+
+    #[inline(always)]
+    #[verus_spec(result =>
+        with Tracked(point): Tracked<&AtomicPointsTo<*mut Chunk<T, S>>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(staged): Tracked<StagedShare<T, S>>, Tracked(link): Tracked<LinkHandoff<Chunk<T, S>>>
+            -> taken: (Tracked<Frac<ChunkLease<T, S>>>, Tracked<SuccessorRead<Chunk<T, S>>>)
+        requires
+            self.loc() == point.loc(),
+            staged.matches(*point),
+            link.covers(staged.write(), old(view)@),
+        ensures
+            taken.0@ == staged.custody(),
+            taken.0@.resource().binds(result),
+            taken.1@.write() == staged.write(),
+            taken.0@.resource().allocation_identity() == taken.1@.write().cell.lease,
+            taken.1@.write().cell.lease.pointer() == result,
+            taken.1@.matches(*point),
+            taken.1@.link_receipt() == link.receipt(),
+            taken.1@.link_receipt().order == Ordering::Acquire,
+            final(view)@.contains(taken.1@.link_receipt().message_view),
+            taken.1@.before() == old(view)@,
+            taken.1@.after() == final(view)@,
+            result == taken.0@.resource().pointer(), result.addr() != 0,
+            final(view)@.contains(taken.1@.write().cell.stored_at()),
+            final(view)@.contains(taken.0@.resource().initialized_at()),
+            final(view)@.contains(old(view)@),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn follow_share(&self) -> *mut Chunk<T, S> {
+        proof_decl! {
+            let ghost original = staged.write();
+            let ghost before = view@;
+            staged.match_write(*point);
+            link.visible(original, before);
+            point.get_timestamp_monotonic(before, original.cell.stored_at());
+            let tracked share;
+            let tracked observed;
+        }
+        let raw = verus_exec_expr! {{
+            let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));
+            proof {
+                assert(read.order == Ordering::Acquire);
+                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));
+                assert(read.timestamp == original.cell.stamp());
+                assert(value == original.cell.lease.pointer());
+                share = staged.into_share(*point, *view);
+                share.resource().expose_allocation_identity();
+                observed = SuccessorRead::confirm(original, *point, read, link, before, view@);
+            }
+            value
+        }};
+        proof_with! { |= (Tracked(share), Tracked(observed)) }
         raw
     }
 }

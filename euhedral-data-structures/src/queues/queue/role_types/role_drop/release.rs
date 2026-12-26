@@ -93,6 +93,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             final(self).carried().is_none(),
             final(self).carried_reader().is_none(),
             final(self).held_front().is_none(),
+            final(self).carried_spsc_active().is_none(),
             released.0@.order == Ordering::Release,
             released.0@.timestamp > old(self).carried().unwrap().stamp(),
             released.0@.message_view == final(view)@,
@@ -120,6 +121,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             self.bind_custody();
             self.can_release_at(view@);
             self.held_releasable_is(view@);
+            self.spsc_releasable_is(view@);
             assert(self.accessible_at(view@) && self.role_bound());
             ThreadView::contains_refl(view@);
             if self.front@.is_some() {
@@ -146,6 +148,19 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
                 parked.parked_ready_is(flag_id, right.stamp());
                 parked.same_lease_is(&prior);
                 *view = received;
+                Some(parked)
+            } else if self.spsc_active@.is_some() {
+                let tracked lease = self.reader.borrow_mut().tracked_take();
+                let tracked active = self.spsc_active.borrow_mut().tracked_take();
+                let ghost parking_id = lease.parking_id();
+                let tracked (Ghost(head), mut physical, receipt) =
+                    lease.into_spsc(flag_id, right.stamp());
+                (&*self.core).park_spsc_consumer(
+                    active, &mut physical, view, restore_credit, view_credit, store_credit,
+                );
+                let tracked parked = ReaderLease::from_spsc(
+                    head, flag_id, right.stamp(), parking_id, physical, receipt,
+                );
                 Some(parked)
             } else if self.reader@.is_some() {
                 Some(self.reader.borrow_mut().tracked_take())

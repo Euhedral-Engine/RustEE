@@ -29,7 +29,7 @@ pub(in crate::queues) struct SharedLife;
 impl<R, E, V, A> InvariantPredicate<LifeContext<R, E, V, A>, (LifeParts<R, E, V>, A)> for SharedLife {
     closed spec fn inv(context: LifeContext<R, E, V, A>, state: (LifeParts<R, E, V>, A)) -> bool {
         let life = Life::from_parts(state.0);
-        &&& life.valid() && life.key == context.0 && life.instance == context.1
+        &&& life.valid() && life.loaned_word.is_none() && life.key == context.0 && life.instance == context.1
         &&& (context.2)(life, state.1)
     }
 }
@@ -39,7 +39,7 @@ impl<R, E, V> Life<R, E, V> {
         tracked self, context: LifeContext<R, E, V, A>, tracked protocol: A,
     ) -> (tracked state: (LifeParts<R, E, V>, A))
         requires
-            self.valid(), self.key == context.0, self.instance == context.1,
+            self.valid(), self.loaned_word.is_none(), self.key == context.0, self.instance == context.1,
             (context.2)(self, protocol),
         ensures SharedLife::inv(context, state), Self::from_parts(state.0) == self, state.1 == protocol,
     {
@@ -51,7 +51,7 @@ impl<R, E, V> Life<R, E, V> {
     ) -> (tracked out: (Self, A))
         requires SharedLife::inv(context, state), context.1 == instance,
         ensures
-            out.0.valid(), out.0.key == context.0, out.0.instance == instance,
+            out.0.valid(), out.0.loaned_word.is_none(), out.0.key == context.0, out.0.instance == instance,
             (context.2)(out.0, out.1), out.0 == Self::from_parts(state.0), out.1 == state.1,
     {
         (Self::unpack(state.0, instance), state.1)
@@ -80,6 +80,7 @@ impl<R, E, V> Life<R, E, V> {
             key: snapshot.key, consumed: snapshot.consumed, end: snapshot.end, frozen: snapshot.frozen,
             link_view: snapshot.link_view, floor: snapshot.floor, vacated: snapshot.vacated,
             empties: snapshot.empties, messages: snapshot.messages,
+            loaned_word: snapshot.loaned_word,
         }
     }
 }

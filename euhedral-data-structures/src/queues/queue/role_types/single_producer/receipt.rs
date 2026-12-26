@@ -28,6 +28,15 @@ impl<T, S: SlotStorage<T>> SpscEnqueue<T, S> {
         S::item(self.inner.record().payload)
     }
 
+    pub(in crate::queues) proof fn borrow_inner(tracked &self) -> (tracked inner: &SpscEnqueued<S>)
+        ensures
+            inner.registry() == self.registry(),
+            inner.record().ticket == self.ticket(),
+            S::item(inner.record().payload) == self.item(),
+    {
+        &self.inner
+    }
+
     pub(in crate::queues) proof fn wrap(tracked inner: SpscEnqueued<S>) -> (tracked receipt: Self)
         ensures
             receipt.registry() == inner.registry(),

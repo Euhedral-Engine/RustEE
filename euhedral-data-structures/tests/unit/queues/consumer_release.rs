@@ -350,7 +350,7 @@ fn the_initial_compact_reader_keeps_its_receipt_through_adoption_and_reissue<T: 
         shared.is_bounded(),
         shared.constant().window.matches_core(core),
         old(reader).id() == shared.constant().reader,
-        !old(reader)@.parked, !old(reader)@.claimed(),
+        !old(reader)@.parked, !old(reader)@.claimed(), !old(reader)@.taken,
         old(reader)@.ticket == old(reader)@.published + 1,
         old(view)@.contains(old(reader)@.seen),
         crate::queues::verus::sp_credit::represents(next, 2 * old(reader)@.ticket),

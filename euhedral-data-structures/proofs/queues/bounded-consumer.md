@@ -133,58 +133,39 @@ with the parked bit cleared. The claim flag does not carry that receipt.
 Its compact front receipt tracks the claimed item while the flag itself
 holds the reader.
 
-The [public poll](../../src/queues/queue/spsc.rs) calls `Core::sc_poll`.
-The bounded clients exercise `poll_bounded_checked`.
-When the handle holds a compact front from a peek, the same checked poll
-takes that front and its credit (ghost parameters only), repeats the front's
-Acquire and returns exactly the held item; the handle then holds no front and
-its lease is home again. `BoundedRead::held_ready` and `held_item` state this
-for each slot type: the tagged slot lends no front, so none is ready. A client
-peeks, peeks again, polls the held item and polls normally; the second poll
-reads the next ticket. The public loop
-still needs to carry the same slot custody through its native poll path.
+The [public single-consumer API](../../src/queues/queue/spsc.rs) (`poll`,
+`peek`, `drain`, `drain_all`, `drain_while`, `clear`, `drain_to`,
+`drain_to_inspect`, `size_long`, `is_empty`) and
+[QueuedBatch](../../src/queues/queue/batch.rs) now call the verified unified
+paths in [single_consumer.rs](../../src/queues/core/assembly/single_consumer.rs)
+and [slot_selection.rs](../../src/queues/core/assembly/slot_selection.rs) across
+both `TaggedSlot<T>` and `PointerSlot<T>` and both bounded and growing SPSC
+queues.
 
-The [public peek](../../src/queues/queue/spsc.rs) calls `Core::sc_peek`.
-`Core::sc_peek` calls `sc_slot` without proof arguments; only proof clients
-call `peek_first_bounded`.
-The checked first-peek adapter installs the receiver custody for a
-selection at the published head, and the slot loop proves that selection
-for bounded queues only: its LINK follower states `requires false`, so the
-growing successor step is not proven.
+`Core::sc_slot_spsc` performs the bounded two-iteration slot selection loop
+(at most one `LINK` hop to the successor chunk via `Core::sc_advance_chunk_spsc`,
+followed by observation in the successor chunk), retiring the predecessor chunk
+to the recycler and proving termination without `requires false`. Both
+`Core::sc_poll` and `Core::sc_peek` reuse `Core::sc_slot_spsc` and track any
+peeked front in `SpscActiveFront` custody across `peek -> peek -> poll` and
+`peek -> release_claim -> try_consumer -> attach_spsc_from_queue -> poll`.
 
-For a compact queue a held front carries the Acquire that selected it and the
-reader's claim. `repeat_compact_front` selects it again through the same
-adapter, with the held point as the retained front, and proves that the second
-selection names the same slot and leaves the reader and the held front
-unchanged. The second selection also yields an observation that matches the
-held front. The tagged adapter keeps no front or loan: its peek borrows, and a
-repeated tagged selection claims again.
+For compact queues (`PointerSlot<T>`), a held front carries the Acquire that
+selected it, the reader's claim, and the borrowed word permission; `restore`
+returns the word on poll or role release and `reissue` withdraws it again on
+reattachment. For tagged queues (`TaggedSlot<T>`), `SpscActiveFront` carries
+the held item claim and slot custody in the same uniform state, so repeated
+peeks and release/re-checkout handoff preserve the exact front item on both
+representations.
 
-A held front is given back and taken again by two ghost transitions. `restore`
-returns its word to the shared custody through the front loan (the reader is
-no longer loaned, and keeps its claim), and `reissue` withdraws the word again
-for a later peek of the same front; the same-claim history ties the returned word
-to the same point. The compact poll takes an optional held front with the credit
-that restores it: it repeats the front's Acquire, restores the word, and
-consumes exactly that front, ending with the reader at the next ticket and no
-claim or loan. With no held front it claims as before.
+`Core::sc_drain` and `Core::sc_transfer` batch head publication through
+`HeadCommit::finish` (with an unwind-only destructor in
+[trusted_drop.rs](../../src/queues/core/trusted_drop.rs) to commit already-removed
+items on callback panic). On sink refusal during `sc_transfer`, the refused item
+is kept in place and `QueueWord::sc_restore` restores the consumer's head cursor
+so no item is lost or reordered. [Sink](../../src/queues/queue/sink.rs) proves
+exact FIFO append/advance for `Vec<T>`, `VecDeque<T>`, `PlainQueue<T>`,
+`Producer<T, Single, S>`, and external `Sink<T>` implementations.
 
-`Consumer::peek_again_bounded` is the caller of `repeat_compact_front`. It
-opens the loaned reader lease with `ReaderLease::into_held`, repeats the
-selection, and closes the lease again with the same reader progress, parking
-receipt and held front; the item it returns is the held front's item. The lease
-keeps `held_idle_valid`: its reader is loaned and any parking receipt is idle.
-
-The growing slot loop is not covered.
-
-The slot loop's contract needs the slot's key to match the protocol and the
-window cells to equal the link-location view of the slots.
-`compact_selection_facts` and `tagged_selection_facts` derive both from the
-vacancy and payload word facts. The first compact peek uses the compact
-lemma through `Core::select_bounded_front`, which samples the head, checks
-the ring index and calls the slot loop. The tagged lemma has no checked
-client yet, and the first poll of either representation still reaches the
-slot through `bounded_front_slot` rather than `select_bounded_front`.
-
-Final cleanup requires the returned reader and visibility of the
-remaining items in the same allocation.
+Final exclusive `Core::drop` cleanup still requires the returned reader and
+visibility of the remaining items in the same allocation.

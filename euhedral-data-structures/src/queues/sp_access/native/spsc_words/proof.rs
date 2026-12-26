@@ -111,7 +111,7 @@ pub(super) proof fn borrow_spsc_ticket_word<'a, R: Objective, E: Objective, V, c
         GrowingSpscParts::<R, E, V>::packed_fields(*tuple);
         tuple.1.1.1.0.1.agree(writer);
         let ghost parts = GrowingSpscParts::<R, E, V>::from_parts(*tuple);
-        let tracked words = tuple.0.1.tracked_borrow();
+        let tracked words = tuple.0.1.0.tracked_borrow();
         ProducerTickets::packed_words(*words);
         let ghost tickets = writer@.tickets;
         assert(tickets == ProducerTickets::from_parts(*words));
@@ -146,6 +146,9 @@ pub(super) tracked struct BoundedWindowShell<R> {
     ghost released: nat,
     ghost cleared: nat,
     ghost claim: Option<Claim>,
+    ghost parked_claim: bool,
+    ghost taken: Option<SlotRetirement>,
+    ghost republished: Option<int>,
     tracked rights: Map<int, (R, Ghost<nat>)>,
     tracked retired: Map<int, Ghost<SlotRetirement>>,
 }
@@ -213,6 +216,9 @@ pub(super) closed spec fn tail_ctx_ready<R: Objective, E: Objective, V>(
                 &&& shell.released == prior_window.released
                 &&& shell.cleared == prior_window.cleared
                 &&& shell.claim == prior_window.claim
+                &&& shell.parked_claim == prior_window.parked_claim
+                &&& shell.taken == prior_window.taken
+                &&& shell.republished == prior_window.republished
                 &&& shell.rights == prior_window.rights
                 &&& shell.retired == prior_window.retired
                 &&& prior_window == Window::from_parts(prior_parts.0)
@@ -288,11 +294,11 @@ pub(super) proof fn take_spsc_tail_word<R: Objective, E: Objective, V>(
         prior_window.tickets.epoch_word().get_timestamp_monotonic(seen, progress.seen);
         assert(prior_window.released == count);
         let tracked Window {
-            head, tickets: ProducerTickets { tail, epoch, positions },
-            reserved, released, cleared, claim, rights, retired,
+            head, tickets: ProducerTickets { tail, tail_snap: _, epoch, positions },
+            reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
         } = window;
         let tracked shell = BoundedWindowShell {
-            head, other_word: epoch, positions, reserved, released, cleared, claim, rights, retired,
+            head, other_word: epoch, positions, reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
         };
         let tracked ctx = SpscWordCtx {
             bounded: Some((
@@ -301,7 +307,7 @@ pub(super) proof fn take_spsc_tail_word<R: Objective, E: Objective, V>(
             )),
             growing: None,
         };
-        (tail, ctx)
+        (tail.tracked_unwrap(), ctx)
     } else {
         let tracked mut parts = spsc_into_growing(spsc, key);
         let ghost gkey = key->Growing_0;
@@ -312,12 +318,12 @@ pub(super) proof fn take_spsc_tail_word<R: Objective, E: Objective, V>(
         prior_tickets.tail_word().get_timestamp_monotonic(seen, progress.seen);
         prior_tickets.epoch_word().get_timestamp_monotonic(seen, progress.seen);
         assert(parts.released == count);
-        let tracked ProducerTickets { tail, epoch, positions } = tickets;
+        let tracked ProducerTickets { tail, tail_snap: _, epoch, positions } = tickets;
         let tracked ctx = SpscWordCtx {
             bounded: None,
             growing: Some((parts, epoch, Ghost(positions), Ghost(prior_tickets), Ghost(progress))),
         };
-        (tail, ctx)
+        (tail.tracked_unwrap(), ctx)
     }
 }
 
@@ -346,6 +352,7 @@ pub(super) proof fn commit_spsc_tail_word<R: Objective, E: Objective, V>(
         }),
         final(writer)@.seen.contains(final(writer)@.floor.seen),
         final(writer)@.tickets.valid(),
+        final(writer)@.tickets.owns_tail(),
         final(writer)@.tickets.visible(after),
         final(writer)@.tickets.tail_word() == tail,
         final(writer)@.tickets.tail_word().loc() == key.tail(),
@@ -367,12 +374,13 @@ pub(super) proof fn commit_spsc_tail_word<R: Objective, E: Objective, V>(
         live_parts_valid(bkey, (prior_parts, (authority, (parked, journal))));
         physical_parts_valid(bkey, prior_parts);
         let tracked BoundedWindowShell {
-            head, other_word: epoch, positions, reserved, released, cleared, claim, rights, retired,
+            head, other_word: epoch, positions, reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
         } = shell;
-        let tracked mut tickets = ProducerTickets { tail, epoch, positions };
+        let ghost tail_snap = tail;
+        let tracked mut tickets = ProducerTickets { tail: Some(tail), tail_snap, epoch, positions };
         tickets.record_tail(prior_window.tickets, seen, after, value, count, write);
         let tracked mut window = Window {
-            head, tickets, reserved, released, cleared, claim, rights, retired,
+            head, tickets, reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
         };
         assert((Window { tickets: prior_window.tickets, ..window }) == prior_window);
         window.commit_tail(bkey.window, prior_window.tickets, write, value, count);
@@ -380,8 +388,10 @@ pub(super) proof fn commit_spsc_tail_word<R: Objective, E: Objective, V>(
         ThreadView::contains_trans(after, seen, progress.seen);
         ThreadView::contains_trans(after, progress.seen, progress.floor.seen);
         assert forall |i: usize| #[trigger] publication.contains_key(i)
-            implies after.contains(publication[i].1.message) by {
-            ThreadView::contains_trans(after, progress.seen, publication[i].1.message);
+            implies after.contains(publication[i].1.message) || reader@.seen.contains(publication[i].1.message) by {
+            if progress.seen.contains(publication[i].1.message) {
+                ThreadView::contains_trans(after, progress.seen, publication[i].1.message);
+            }
         };
         authority.update(writer, WriterProgress {
             tickets: window.tickets, seen: after, ..progress
@@ -392,7 +402,8 @@ pub(super) proof fn commit_spsc_tail_word<R: Objective, E: Objective, V>(
             parts, epoch, Ghost(positions), Ghost(prior_tickets), Ghost(progress),
         ) = ctx.growing.tracked_unwrap();
         let ghost gkey = key->Growing_0;
-        let tracked mut tickets = ProducerTickets { tail, epoch, positions };
+        let ghost tail_snap = tail;
+        let tracked mut tickets = ProducerTickets { tail: Some(tail), tail_snap, epoch, positions };
         tickets.record_tail(prior_tickets, seen, after, value, count, write);
         ThreadView::contains_trans(after, seen, progress.seen);
         let tracked next_parts = growing_commit_tail(
@@ -550,12 +561,15 @@ pub(super) closed spec fn epoch_ctx_ready<R: Objective, E: Objective, V>(
                 &&& start.contains(progress.seen)
                 &&& start.contains(progress.pending_refresh.unwrap().seen)
                 &&& shell.head == prior_window.head
-                &&& shell.other_word == prior_window.tickets.tail
+                &&& shell.other_word == prior_window.tickets.tail_word()
                 &&& shell.positions == prior_window.tickets.positions
                 &&& shell.reserved == prior_window.reserved
                 &&& shell.released == prior_window.released
                 &&& shell.cleared == prior_window.cleared
                 &&& shell.claim == prior_window.claim
+                &&& shell.parked_claim == prior_window.parked_claim
+                &&& shell.taken == prior_window.taken
+                &&& shell.republished == prior_window.republished
                 &&& shell.rights == prior_window.rights
                 &&& shell.retired == prior_window.retired
                 &&& prior_window == Window::from_parts(prior_parts.0)
@@ -579,7 +593,7 @@ pub(super) closed spec fn epoch_ctx_ready<R: Objective, E: Objective, V>(
                 &&& progress.pending_refresh.is_some()
                 &&& progress.tickets == prior_tickets
                 &&& parts.tickets.is_none()
-                &&& other_word == prior_tickets.tail
+                &&& other_word == prior_tickets.tail_word()
                 &&& positions == prior_tickets.positions
                 &&& prior_tickets.valid()
                 &&& prior_tickets.visible(start)
@@ -628,11 +642,11 @@ pub(super) proof fn take_spsc_epoch_word<R: Objective, E: Objective, V>(
         prior_window.tickets.tail_word().get_timestamp_monotonic(start, progress.seen);
         prior_window.tickets.epoch_word().get_timestamp_monotonic(start, progress.seen);
         let tracked Window {
-            head, tickets: ProducerTickets { tail, epoch, positions },
-            reserved, released, cleared, claim, rights, retired,
+            head, tickets: ProducerTickets { tail, tail_snap: _, epoch, positions },
+            reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
         } = window;
         let tracked shell = BoundedWindowShell {
-            head, other_word: tail, positions, reserved, released, cleared, claim, rights, retired,
+            head, other_word: tail.tracked_unwrap(), positions, reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
         };
         let tracked ctx = SpscWordCtx {
             bounded: Some((
@@ -651,10 +665,10 @@ pub(super) proof fn take_spsc_epoch_word<R: Objective, E: Objective, V>(
         let ghost prior_tickets = tickets;
         prior_tickets.tail_word().get_timestamp_monotonic(start, progress.seen);
         prior_tickets.epoch_word().get_timestamp_monotonic(start, progress.seen);
-        let tracked ProducerTickets { tail, epoch, positions } = tickets;
+        let tracked ProducerTickets { tail, tail_snap: _, epoch, positions } = tickets;
         let tracked ctx = SpscWordCtx {
             bounded: None,
-            growing: Some((parts, tail, Ghost(positions), Ghost(prior_tickets), Ghost(progress))),
+            growing: Some((parts, tail.tracked_unwrap(), Ghost(positions), Ghost(prior_tickets), Ghost(progress))),
         };
         (epoch, ctx)
     }
@@ -687,12 +701,15 @@ proof fn commit_bounded_epoch_word<R: Objective, E: Objective, V>(
         progress.pending_refresh.is_some(),
         progress.tickets == prior_window.tickets,
         shell.head == prior_window.head,
-        shell.other_word == prior_window.tickets.tail,
+        shell.other_word == prior_window.tickets.tail_word(),
         shell.positions == prior_window.tickets.positions,
         shell.reserved == prior_window.reserved,
         shell.released == prior_window.released,
         shell.cleared == prior_window.cleared,
         shell.claim == prior_window.claim,
+        shell.parked_claim == prior_window.parked_claim,
+        shell.taken == prior_window.taken,
+        shell.republished == prior_window.republished,
         shell.rights == prior_window.rights,
         shell.retired == prior_window.retired,
         prior_window.tickets.valid(),
@@ -720,6 +737,7 @@ proof fn commit_bounded_epoch_word<R: Objective, E: Objective, V>(
             ..progress
         }),
         final(writer)@.tickets.valid(),
+        final(writer)@.tickets.owns_tail(),
         final(writer)@.tickets.visible(after),
         final(writer)@.tickets.epoch_word() == epoch,
         final(writer)@.tickets.epoch_word().loc() == bkey.window.epoch,
@@ -735,13 +753,14 @@ proof fn commit_bounded_epoch_word<R: Objective, E: Objective, V>(
     live_parts_valid(bkey, (prior_parts, (authority, (parked, journal))));
     physical_parts_valid(bkey, prior_parts);
     let tracked BoundedWindowShell {
-        head, other_word: tail, positions, reserved, released, cleared, claim, rights, retired,
+        head, other_word: tail, positions, reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
     } = shell;
     published_latest(prior_window.tickets.epoch_word(), epoch, start, after,
         value, prior_window.tickets.positions().epoch_stamp, write);
     prior_window.tickets.tail_word().get_timestamp_monotonic(after, start);
+    let ghost tail_snap = tail;
     let tracked tickets = ProducerTickets {
-        tail, epoch,
+        tail: Some(tail), tail_snap, epoch,
         positions: ProducerPositions {
             epoch: floor.position + 2 * bkey.window.capacity,
             epoch_stamp: write.timestamp,
@@ -749,7 +768,7 @@ proof fn commit_bounded_epoch_word<R: Objective, E: Objective, V>(
         },
     };
     let tracked window = Window {
-        head, tickets, reserved, released, cleared, claim, rights, retired,
+        head, tickets, reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
     };
     assert(window.head.positions().contains_key(floor.stamp));
     assert(window.head.word().hist().contains_timestamp(floor.stamp));
@@ -762,8 +781,10 @@ proof fn commit_bounded_epoch_word<R: Objective, E: Objective, V>(
     ThreadView::contains_trans(after, start, progress.seen);
     ThreadView::contains_trans(after, start, floor.seen);
     assert forall |i: usize| #[trigger] publication.contains_key(i)
-        implies after.contains(publication[i].1.message) by {
-        ThreadView::contains_trans(after, progress.seen, publication[i].1.message);
+        implies after.contains(publication[i].1.message) || reader@.seen.contains(publication[i].1.message) by {
+        if progress.seen.contains(publication[i].1.message) {
+            ThreadView::contains_trans(after, progress.seen, publication[i].1.message);
+        }
     };
     authority.update(writer, WriterProgress {
         tickets: window.tickets, seen: after, floor, pending_refresh: None, ..progress
@@ -772,7 +793,7 @@ proof fn commit_bounded_epoch_word<R: Objective, E: Objective, V>(
 }
 
 proof fn commit_growing_epoch_word<R: Objective, E: Objective, V>(
-    gkey: crate::queues::verus::growing_spsc::GrowingSpscKey<V>,
+    gkey: crate::queues::verus::growing_spsc::GrowingSpscKey<R, V>,
     tracked parts: GrowingSpscParts<R, E, V>,
     tracked tail: AtomicPointsTo<i64>,
     positions: ProducerPositions,
@@ -791,7 +812,7 @@ proof fn commit_growing_epoch_word<R: Objective, E: Objective, V>(
         progress.pending_refresh.is_some(),
         progress.tickets == prior_tickets,
         parts.tickets.is_none(),
-        tail == prior_tickets.tail,
+        tail == prior_tickets.tail_word(),
         positions == prior_tickets.positions,
         prior_tickets.valid(),
         prior_tickets.visible(start),
@@ -814,6 +835,7 @@ proof fn commit_growing_epoch_word<R: Objective, E: Objective, V>(
             ..progress
         }),
         final(writer)@.tickets.valid(),
+        final(writer)@.tickets.owns_tail(),
         final(writer)@.tickets.visible(after),
         final(writer)@.tickets.epoch_word() == epoch,
         final(writer)@.tickets.epoch_word().loc() == gkey.epoch,
@@ -829,8 +851,9 @@ proof fn commit_growing_epoch_word<R: Objective, E: Objective, V>(
     published_latest(prior_tickets.epoch_word(), epoch, start, after,
         value, prior_tickets.positions().epoch_stamp, write);
     prior_tickets.tail_word().get_timestamp_monotonic(after, start);
+    let ghost tail_snap = tail;
     let tracked tickets = ProducerTickets {
-        tail, epoch,
+        tail: Some(tail), tail_snap, epoch,
         positions: ProducerPositions {
             epoch: floor.position + gkey.window_size(),
             epoch_stamp: write.timestamp,
@@ -873,6 +896,7 @@ pub(super) proof fn commit_spsc_epoch_word<R: Objective, E: Objective, V>(
             ..old(writer)@
         }),
         final(writer)@.tickets.valid(),
+        final(writer)@.tickets.owns_tail(),
         final(writer)@.tickets.visible(after),
         final(writer)@.tickets.epoch_word() == epoch,
         final(writer)@.tickets.epoch_word().loc() == key.epoch(),

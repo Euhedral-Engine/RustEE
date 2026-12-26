@@ -41,7 +41,7 @@ impl<R, E, V> Life<R, E, V> {
         after: ThreadView, observed: V,
     )
         requires
-            self.valid(), reader.id() == self.key.reader, start.contains(reader@.floor),
+            self.valid(), self.loaned_word.is_none(), reader.id() == self.key.reader, start.contains(reader@.floor),
             load.order == Ordering::Acquire,
             load_acquire(self.points[self.key.index(reader@.consumed)], start, after, observed,
                 load.timestamp, load.message_view),
@@ -81,6 +81,7 @@ impl<R, E, V> Life<R, E, V> {
             final(self).links == old(self).links,
             final(self).vacant == old(self).vacant, final(self).points == old(self).points,
             final(self).empties == old(self).empties, final(self).messages == old(self).messages,
+            final(self).loaned_word == old(self).loaned_word,
             final(self).records == old(self).records.remove(old(self).consumed),
             final(self).floor == after, final(self).marks.dom() == old(self).marks.dom(),
             forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
@@ -140,7 +141,8 @@ impl<R, E, V> Life<R, E, V> {
     /// Gives the lent record back unchanged: the item stays published at the same position.
     pub(in crate::queues) proof fn give_back(tracked &mut self, tracked reader: &mut GhostVar<Reader<R, E>>, tracked record: R)
         requires
-            old(self).valid(), old(reader).id() == old(self).key.reader, old(reader)@.hold == Hold::Loaned,
+            old(self).valid(), old(self).loaned_word.is_none(),
+            old(reader).id() == old(self).key.reader, old(reader)@.hold == Hold::Loaned,
             Some(record) == old(reader)@.lent,
         ensures
             final(self).reader@.taken == old(self).reader@.taken,
@@ -151,6 +153,7 @@ impl<R, E, V> Life<R, E, V> {
             final(self).links == old(self).links,
             final(self).vacant == old(self).vacant, final(self).points == old(self).points,
             final(self).empties == old(self).empties, final(self).messages == old(self).messages,
+            final(self).loaned_word == old(self).loaned_word,
             final(self).floor == old(self).floor,
             final(self).records == old(self).records.insert(old(self).consumed, record),
             final(self).marks.dom() == old(self).marks.dom(),
@@ -183,6 +186,63 @@ impl<R, E, V> Life<R, E, V> {
         assert(self.vacancies_valid());
     }
 
+    /// Withdraws the front slot's atomic word while its record is loaned (for compact peek).
+    pub(in crate::queues) proof fn withdraw_front_word(
+        tracked &mut self, tracked reader: &GhostVar<Reader<R, E>>,
+    ) -> (tracked point: AtomicPointsTo<V>)
+        requires
+            old(self).valid(), old(self).loaned_word.is_none(),
+            reader.id() == old(self).key.reader, reader@.hold == Hold::Loaned,
+        ensures
+            final(self).valid(),
+            final(self).loaned_word == Some((old(self).key.index(old(self).consumed), point)),
+            point == old(self).points[old(self).key.index(old(self).consumed)],
+            point.loc() == old(self).key.cells[old(self).key.index(old(self).consumed) as int],
+            final(self).points == old(self).points.remove(old(self).key.index(old(self).consumed)),
+            final(self).all_points() == old(self).all_points(),
+            *final(self) == (Life {
+                points: old(self).points.remove(old(self).key.index(old(self).consumed)),
+                loaned_word: Some((old(self).key.index(old(self).consumed), point)),
+                ..*old(self)
+            }),
+    {
+        self.agree_reader(reader);
+        let ghost slot = self.key.index(self.consumed);
+        self.key.index_is_mod(self.consumed);
+        self.slot_words(slot);
+        let tracked point = self.points.tracked_remove(slot);
+        self.loaned_word = Some((slot, point));
+        assert(self.all_points() =~= old(self).all_points());
+        point
+    }
+
+    /// Restores the front slot's atomic word before giving back or taking the loaned front.
+    pub(in crate::queues) proof fn restore_front_word(
+        tracked &mut self, tracked reader: &GhostVar<Reader<R, E>>, tracked point: AtomicPointsTo<V>,
+    )
+        requires
+            old(self).valid(),
+            reader.id() == old(self).key.reader, reader@.hold == Hold::Loaned,
+            old(self).loaned_word == Some((old(self).key.index(old(self).consumed), point)),
+        ensures
+            final(self).valid(),
+            final(self).loaned_word.is_none(),
+            final(self).points == old(self).points.insert(old(self).key.index(old(self).consumed), point),
+            final(self).all_points() == old(self).all_points(),
+            *final(self) == (Life {
+                points: old(self).points.insert(old(self).key.index(old(self).consumed), point),
+                loaned_word: None,
+                ..*old(self)
+            }),
+    {
+        self.agree_reader(reader);
+        let ghost slot = self.key.index(self.consumed);
+        self.key.index_is_mod(self.consumed);
+        self.points.tracked_insert(slot, point);
+        self.loaned_word = None;
+        assert(self.all_points() =~= old(self).all_points());
+    }
+
     /// Takes the loaned item out: the word is cleared with the Relaxed store the consumer made and the
     /// consumer keeps the position and the vacant right until it retires or publishes again.
     pub(in crate::queues) proof fn take(
@@ -190,7 +250,7 @@ impl<R, E, V> Life<R, E, V> {
         tracked point: AtomicPointsTo<V>, clear: StoreData, start: ThreadView, cleared: ThreadView, after: ThreadView,
     ) -> (tracked held: E)
         requires
-            before.valid(),
+            before.valid(), before.loaned_word.is_none(),
             old(self).without_word(before, before.key.index(before.consumed)), old(reader).id() == before.key.reader, old(reader)@.hold == Hold::Loaned,
             start.contains(old(reader)@.floor), clear.order == Ordering::Relaxed, after.contains(cleared),
             store_relaxed(before.points[before.key.index(old(reader)@.consumed)], point, start, cleared,
@@ -208,6 +268,7 @@ impl<R, E, V> Life<R, E, V> {
             final(self).points == before.points.insert(before.key.index(before.consumed), point),
             final(self).empties == before.empties.insert(before.key.index(before.consumed), clear.timestamp),
             final(self).messages == before.messages.insert(before.key.index(before.consumed), None),
+            final(self).loaned_word == before.loaned_word,
             final(self).marks.dom() == before.marks.dom(),
             forall |p: int| before.marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == before.marks[p].id(),
             forall |p: int| before.marks.contains_key(p) && p != before.consumed ==>
@@ -289,6 +350,7 @@ impl<R, E, V> Life<R, E, V> {
             final(self).link_view == old(self).link_view, final(self).records == old(self).records,
             final(self).links == old(self).links, final(self).points == old(self).points,
             final(self).empties == old(self).empties, final(self).messages == old(self).messages,
+            final(self).loaned_word == old(self).loaned_word,
             final(self).vacant == old(self).vacant.insert(old(self).key.index(old(self).consumed),
                 vacancy),
             final(self).vacated == old(self).vacated.insert(old(self).key.index(old(self).consumed),
@@ -408,6 +470,7 @@ impl<R, E, V> Life<R, E, V> {
             final(self).points == before.points.insert(before.key.index(before.consumed), point),
             final(self).messages == before.messages.insert(before.key.index(before.consumed),
                 Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
+            final(self).loaned_word == before.loaned_word,
             final(self).marks.dom() == before.marks.dom(),
             forall |p: int| before.marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == before.marks[p].id(),
             forall |p: int| before.marks.contains_key(p) && p != before.consumed ==>
@@ -462,6 +525,7 @@ impl<R, E, V> Life<R, E, V> {
             handoff.position == self.consumed, handoff.stamp == load.timestamp,
             handoff.consumer == after, after.contains(handoff.link_view),
             handoff.link_view == load.message_view,
+            self.link_view == Some(handoff.link_view),
             self.frozen == Some(self.consumed),
             self.links.contains_key(self.consumed), handoff.link == self.links[self.consumed],
             handoff.message == self.message(self.consumed).unwrap(),
@@ -472,8 +536,14 @@ impl<R, E, V> Life<R, E, V> {
                 (i < self.key.slots() && i != self.key.index(self.consumed)),
             forall |i: usize| #[trigger] handoff.rest.contains_key(i) ==> (self.key.vacant)(i, handoff.rest[i], after),
             handoff.points == self.points, handoff.empties == self.empties,
-            forall |i: usize| i < self.key.slots() ==> front_history(#[trigger] handoff.points[i], handoff.empties[i],
-                self.key.empty, if i == self.key.index(self.consumed) { Some(handoff.message) } else { None }),
+            forall |i: usize| #[trigger] handoff.points.contains_key(i) <==> i < self.key.slots(),
+            forall |i: usize| #[trigger] handoff.empties.contains_key(i) <==> i < self.key.slots(),
+            forall |i: usize| i < self.key.slots() ==> {
+                &&& (#[trigger] handoff.points[i]).loc() == self.key.cells[i as int]
+                &&& seen_at(handoff.points[i], after, handoff.empties[i])
+                &&& front_history(handoff.points[i], handoff.empties[i],
+                    self.key.empty, if i == self.key.index(self.consumed) { Some(handoff.message) } else { None })
+            },
     {
         self.agree_reader(reader);
         let ghost position = self.consumed;
@@ -518,9 +588,21 @@ impl<R, E, V> Life<R, E, V> {
             ThreadView::contains_trans(after, start, self.floor);
             ThreadView::contains_trans(after, self.floor, self.vacated[i].seen);
         }
-        assert forall |i: usize| i < slots implies front_history(#[trigger] self.points[i], self.empties[i],
-            self.key.empty, if i == slot { Some(self.message(position).unwrap()) } else { None }) by {
+        ThreadView::contains_trans(after, start, self.floor);
+        assert forall |i: usize| #[trigger] self.points.contains_key(i) <==> i < slots by {
+            assert(self.loaned_word.is_none());
+        };
+        assert forall |i: usize| #[trigger] self.empties.contains_key(i) <==> i < slots by {
+            assert(self.words_valid());
+        };
+        assert forall |i: usize| i < slots implies {
+            &&& (#[trigger] self.points[i]).loc() == self.key.cells[i as int]
+            &&& seen_at(self.points[i], after, self.empties[i])
+            &&& front_history(self.points[i], self.empties[i],
+                self.key.empty, if i == slot { Some(self.message(position).unwrap()) } else { None })
+        } by {
             self.slot_words(i);
+            self.points[i].get_timestamp_monotonic(after, self.floor);
             if i != slot {
                 assert(self.vacant.contains_key(i));
                 assert(self.messages[i] is None);

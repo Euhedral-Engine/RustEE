@@ -905,7 +905,7 @@ fn a_proven_file_takes_nothing_unchecked() {
 }
 
 #[test]
-fn only_the_bounded_link_follower_may_require_false() {
+fn no_proven_file_may_require_false() {
     assert!(names(
         &proven_file("#[verus_spec(requires false)]\nfn f() {}\n"),
         "unreachable scope"
@@ -958,9 +958,30 @@ fn only_the_bounded_link_follower_may_require_false() {
         .problems
     };
     let follower = "#[verus_spec(requires false, opens_invariants any)]\nunsafe fn follow_selected_link() {}\n";
-    assert!(!names(&check_scope(follower), "unreachable scope"));
+    assert!(names(&check_scope(follower), "unreachable scope"));
     let other = follower.replace("follow_selected_link", "sc_slot");
     assert!(names(&check_scope(&other), "unreachable scope"));
+}
+
+#[test]
+fn only_single_consumer_clear_can_omit_a_decreases_clause_in_spsc() {
+    let path = "euhedral-data-structures/src/queues/queue/spsc.rs";
+    let check_spsc = |body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let valid = "#[verus_verify]\nimpl<T, S: SlotStorage<T>> Consumer<T, Single, S> {\n#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]\n#[verus_spec(opens_invariants any)]\npub fn clear(&mut self) {}\n}\n";
+    assert_eq!(check_spsc(valid), Vec::<String>::new());
+    let wrong_method = valid.replace("pub fn clear", "pub fn poll");
+    assert!(names(&check_spsc(&wrong_method), "unchecked code"));
 }
 
 #[test]
@@ -1837,9 +1858,15 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core/assembly/growing_handoff.rs",
-            "padded_get(&self.shared).pool.return_retired(chunk_ptr);",
-            "self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
+            "Ghost(self.head_counter().loc()) => (Ghost(transfer), Tracked(dropped)) }\n            padded_get(&self.shared).pool.return_retired(chunk_ptr);",
+            "Ghost(self.head_counter().loc()) => (Ghost(transfer), Tracked(dropped)) }\n            self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
             "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "=> (Ghost(transfer), Tracked(dropped))\n            }\n            padded_get(&self.shared).pool.return_retired(chunk_ptr);",
+            "=> (Ghost(transfer), Tracked(dropped))\n            }\n            self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
+            "chunk successor dispatch: sc_advance_chunk_spsc",
         ),
         (
             "chunk/assembly.rs",
@@ -2059,8 +2086,8 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core/assembly/growing_handoff.rs",
-            "chunk.successor().clear();",
-            "",
+            "chunk.successor().follow()",
+            "core::ptr::null_mut()",
             "chunk successor dispatch: sc_advance_chunk",
         ),
         (
@@ -2068,6 +2095,12 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "padded_get(&self.consumer).advance_chunk_boundary(next, head);",
             "",
             "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "sc_commit_spsc_head::<S::Record, S::Vacancy, S::MarkerWord>(head)",
+            "sc_publish_head(head)",
+            "chunk successor dispatch: sc_advance_chunk_spsc",
         ),
         (
             "core/storage/boundary.rs",
@@ -2119,9 +2152,15 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "chunk/successor/native.rs",
-            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
-            "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point))",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                lease = staged.into_owned(*point, *view);",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                lease = staged.into_owned(*point, *view);",
             "chunk successor follow",
+        ),
+        (
+            "chunk/successor/native.rs",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                share = staged.into_share(*point, *view);",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                share = staged.into_share(*point, *view);",
+            "chunk successor follow_share",
         ),
         (
             "core/assembly/slot_selection.rs",
@@ -2131,9 +2170,9 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core/assembly/slot_selection.rs",
-            "self.sc_advance_chunk(chunk_ptr, head);",
-            "return None;",
-            "chunk successor dispatch: follow_selected_link",
+            "core.sc_advance_chunk_spsc(chunk_ptr, head);",
+            "return Some(None);",
+            "chunk successor dispatch: sc_slot_spsc_step",
         ),
         (
             "chunk/front_selection.rs",
@@ -2521,7 +2560,7 @@ fn the_bounded_tail_is_published_once_with_release() {
         .find(|source| source.path == path)
         .unwrap()
         .text;
-    let release = "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.tickets.tail))";
+    let release = "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(window.tickets.tail.tracked_borrow_mut()))";
     assert!(cleanup_effect_problems(path, &tokens(source)).is_empty());
     assert_eq!(source.matches(release).count(), 1);
     for mutant in [

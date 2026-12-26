@@ -52,7 +52,7 @@ pub(in crate::queues) proof fn reserve_writable<T, S: SlotStorage<T>, R: Objecti
             &&& after.head == before.head && after.tickets == before.tickets
             &&& after.rights == before.rights && after.retired == before.retired
             &&& after.released == before.released && after.cleared == before.cleared
-            &&& after.claim == before.claim
+            &&& after.claim == before.claim && after.parked_claim == before.parked_claim && after.taken == before.taken && after.republished == before.republished
             &&& index < key.window.cells.len()
             &&& parts.1.0.contains_key(index)
             &&& !parts.1.1.0@.contains_key(index)
@@ -72,6 +72,10 @@ pub(in crate::queues) proof fn reserve_writable<T, S: SlotStorage<T>, R: Objecti
     let ghost rear = window.end();
     let ghost index = key.index(rear);
     let tracked reservation = window.reserve(core, key.window, floor, role);
+    if window.taken.is_some() {
+        distinct_slots(key, window.first() - 1, rear);
+        assert(key.index(window.first() - 1) != index);
+    }
     let tracked packed = pack_physical(key, window, cells, publications, reader, vacant, loan);
     checked_rear_is_writable(key, packed, reservation, floor, seen);
     (packed, reservation)
@@ -113,6 +117,10 @@ pub(in crate::queues) proof fn checked_rear_is_writable<R: Objective, E: Objecti
     if let Some((front, _)) = parts.1.1.1.0.1@ {
         distinct_slots(key, window.first() - 1, rear);
         assert(front != index);
+    }
+    if window.taken.is_some() {
+        distinct_slots(key, window.first() - 1, rear);
+        assert(key.index(window.first() - 1) != index);
     }
     assert(cells.contains_key(index));
     assert(parts.1.0.contains_key(index));
@@ -211,7 +219,7 @@ pub(in crate::queues) proof fn reserve_writable_spsc<R: Objective, E: Objective,
             &&& after.head == before.head && after.tickets == before.tickets
             &&& after.rights == before.rights && after.retired == before.retired
             &&& after.released == before.released && after.cleared == before.cleared
-            &&& after.claim == before.claim
+            &&& after.claim == before.claim && after.parked_claim == before.parked_claim && after.taken == before.taken && after.republished == before.republished
             &&& index < key.window.cells.len()
             &&& parts.1.0.contains_key(index)
             &&& !parts.1.1.0@.contains_key(index)
@@ -228,6 +236,10 @@ pub(in crate::queues) proof fn reserve_writable_spsc<R: Objective, E: Objective,
     let tracked (words, (cells, (Ghost(publications), ((reader, Ghost(loan)), vacant)))) = parts;
     let tracked mut window = Window::unpack(words, key.window);
     let tracked reservation = window.reserve_spsc(producer_flag, key.window, floor, role);
+    if window.taken.is_some() {
+        distinct_slots(key, window.first() - 1, window.end());
+        assert(key.index(window.first() - 1) != key.index(window.end()));
+    }
     let tracked packed = pack_physical(key, window, cells, publications, reader, vacant, loan);
     checked_rear_is_writable(key, packed, reservation, floor, seen);
     (packed, reservation)

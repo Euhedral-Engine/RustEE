@@ -66,7 +66,7 @@ impl RearReservation {
     }
 }
 
-pub(in crate::queues) ghost struct ReservedTicket {
+pub ghost struct ReservedTicket {
     ticket: int,
 }
 
@@ -81,6 +81,9 @@ pub(in crate::queues) tracked struct Window<R> {
     pub(in crate::queues) ghost released: nat,
     pub(in crate::queues) ghost cleared: nat,
     pub(in crate::queues) ghost claim: Option<Claim>,
+    pub(in crate::queues) ghost parked_claim: bool,
+    pub(in crate::queues) ghost taken: Option<SlotRetirement>,
+    pub(in crate::queues) ghost republished: Option<int>,
     pub(in crate::queues) rights: Map<int, (R, Ghost<nat>)>,
     pub(in crate::queues) retired: Map<int, Ghost<SlotRetirement>>,
 }
@@ -95,7 +98,8 @@ impl<R> Window<R> {
     }
 
     pub(in crate::queues) open spec fn first(self) -> int {
-        self.head_ticket() + self.cleared + if self.claim.is_some() { 1int } else { 0int }
+        self.head_ticket() + self.cleared
+            + if self.claim.is_some() || self.taken.is_some() { 1int } else { 0int }
     }
 
     pub(in crate::queues) open spec fn end(self) -> int {
@@ -121,7 +125,9 @@ impl<R> Window<R> {
     pub(in crate::queues) open spec fn valid(self, key: BoundedKey) -> bool {
         &&& 0 < key.capacity < key.cells.len()
         &&& self.head.valid()
+        &&& 0 <= self.head_ticket()
         &&& self.tickets.valid()
+        &&& self.tickets.owns_tail()
         &&& self.tickets.positions().bounded
         &&& self.head.word().loc() == key.head
         &&& self.tickets.positions().head == key.head
@@ -136,8 +142,20 @@ impl<R> Window<R> {
             &&& self.end() - self.head_ticket() < key.capacity
         })
         &&& occupies(self.rights, self.first(), self.end())
+        &&& !(self.claim.is_some() && self.taken.is_some())
+        &&& (self.parked_claim ==> self.claim.is_some() && self.cleared == 0)
         &&& self.claim matches Some(claim) ==> {
             claim.loc == key.cells[(self.head_ticket() + self.cleared) % key.cells.len() as int]
+        }
+        &&& self.taken matches Some(ret) ==> {
+            &&& ret.loc == key.cells[(self.head_ticket() + self.cleared) % key.cells.len() as int]
+            &&& ret.ticket == self.head_ticket() + self.cleared
+        }
+        &&& self.republished matches Some(t) ==> {
+            &&& t == self.head_ticket() + self.cleared
+            &&& self.claim.is_none()
+            &&& self.taken.is_none()
+            &&& self.rights.contains_key(t)
         }
         &&& forall |i: int| #[trigger] self.retired.contains_key(i) ==> self.valid_retirement(key, i)
     }
@@ -146,7 +164,7 @@ impl<R> Window<R> {
         &&& self.valid(key)
         &&& self.head.positions()[self.head.tip()] == self.tickets.positions().tail == 0
         &&& self.first() == 0 && self.end() == 0
-        &&& self.claim.is_none() && self.reservation().is_none()
+        &&& self.claim.is_none() && !self.parked_claim && self.taken.is_none() && self.republished.is_none() && self.reservation().is_none()
         &&& self.released == 0 && self.cleared == 0
         &&& self.rights == Map::empty() && self.retired == Map::empty()
         &&& covers_head_message(self.head, floor)
@@ -170,7 +188,7 @@ impl<R> Window<R> {
     ) -> (tracked window: Self)
         requires
             0 < key.capacity < key.cells.len(),
-            head.valid(), tickets.valid(), tickets.positions().bounded,
+            head.valid(), tickets.valid(), tickets.owns_tail(), tickets.positions().bounded,
             head.word().loc() == key.head, tickets.positions().head == key.head,
             tickets.tail_word().loc() == key.tail, tickets.epoch_word().loc() == key.epoch,
             tickets.positions().window == 2 * key.capacity,
@@ -180,10 +198,15 @@ impl<R> Window<R> {
             window.head_ticket() == 0, window.tail_ticket() == 0,
             window.first() == 0, window.end() == 0,
             window.reservation().is_none(), window.reserved.is_none(), window.claim.is_none(),
+            !window.parked_claim,
+            window.taken.is_none(), window.republished.is_none(),
             window.released == 0, window.cleared == 0,
             window.rights == Map::empty(), window.retired == Map::empty(),
     {
-        Self { head, tickets, reserved: None, released: 0, cleared: 0, claim: None, rights: Map::tracked_empty(), retired: Map::tracked_empty() }
+        Self {
+            head, tickets, reserved: None, released: 0, cleared: 0, claim: None,
+            parked_claim: false, taken: None, republished: None, rights: Map::tracked_empty(), retired: Map::tracked_empty(),
+        }
     }
 }
 

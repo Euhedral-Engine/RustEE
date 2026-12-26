@@ -23,6 +23,9 @@ pub ghost struct ReaderProgress {
     pub(in crate::queues) loan_floor: Option<(nat, ThreadView)>,
     pub(in crate::queues) parked: bool,
     pub(in crate::queues) seen: ThreadView,
+    pub(in crate::queues) taken: bool,
+    pub(in crate::queues) republished: bool,
+    pub(in crate::queues) front_parked: bool,
 }
 
 /// The exact history observed by the sole consumer before it empties the slot.
@@ -49,7 +52,7 @@ impl ReaderProgress {
     }
 
     pub(in crate::queues) open spec fn at_published_head(self) -> bool {
-        !self.claimed() && !self.loaned() && self.ticket == self.published
+        !self.claimed() && !self.taken && !self.loaned() && self.ticket == self.published
     }
 
     /// The reader before its claim on the published front: the same progress with no claim or loan.
@@ -67,7 +70,7 @@ pub(super) type ParkedReader = (
 pub(super) type EnrollmentValue = (Option<Loc>, Option<Loc>);
 
 #[allow(dead_code, reason = "the enrollment is authenticated only by proofs")]
-pub(in crate::queues) tracked struct ReaderEnrollment {
+pub tracked struct ReaderEnrollment {
     pub(super) tracked token: GhostVar<EnrollmentValue>,
 }
 
@@ -90,6 +93,7 @@ pub(super) open spec fn parked_reader_matches(parked: ParkedReader, flag: Loc, p
     let (reader, receipt) = parked.1;
     &&& !reader@.parked
     &&& !reader@.loaned()
+    &&& !reader@.taken
     &&& parked.0.1 matches Some(idle) ==> idle@.is_none() && Some(idle.id()) == parking_id && receipt.is_none()
     &&& if receipt.is_some() {
         &&& receipt.unwrap().value().matches_reader(reader, flag)
@@ -181,7 +185,7 @@ impl ReaderLease {
 
     pub(in crate::queues) proof fn with_held_idle(tracked self, tracked idle: Option<ParkingReceipt>) -> (tracked lease: Self)
         requires
-            self.parking_receipt().is_none(), self.physical()@.loaned(),
+            self.parking_receipt().is_none(), self.physical()@.loaned(), !self.physical()@.taken,
             idle matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == self.parking_id(),
         ensures
             lease.physical() == self.physical(), lease.stamp() == self.stamp(),
@@ -196,6 +200,7 @@ impl ReaderLease {
     /// A lease whose reader is lent out keeps only an idle parking receipt.
     pub(in crate::queues) open spec fn held_idle_valid(&self) -> bool {
         &&& self.physical()@.loaned()
+        &&& !self.physical()@.taken
         &&& self.parking_receipt() matches Some(receipt) ==> {
             &&& receipt.mark().is_none()
             &&& Some(receipt.id()) == self.parking_id()
@@ -209,7 +214,7 @@ impl ReaderLease {
         ensures
             out.0@ == self.head(), out.1 == self.physical(), out.2 == self.parking_receipt(),
             out.2 matches Some(receipt) ==> receipt.mark().is_none() && Some(receipt.id()) == self.parking_id(),
-            out.1@.loaned(), !out.1@.parked, out.1@.seen == self.required_view(),
+            out.1@.loaned(), !out.1@.parked, !out.1@.taken, out.1@.seen == self.required_view(),
             self.flag() == flag, self.stamp() == stamp,
     {
         (Ghost(self.head), self.reader, self.parking)
@@ -292,6 +297,7 @@ impl ReaderLease {
 
     pub(in crate::queues) open spec fn ready_to_return(&self) -> bool {
         &&& !self.physical()@.loaned()
+        &&& !self.physical()@.taken
         &&& self.valid_for_flag(self.flag())
     }
 
@@ -315,7 +321,7 @@ impl ReaderLease {
         tracked self, tracked receipt: ParkingReceipt,
     ) -> (tracked lease: Self)
         requires
-            self.parking_receipt().is_none(), !self.physical()@.loaned(),
+            self.parking_receipt().is_none(), !self.physical()@.loaned(), !self.physical()@.taken,
             receipt.matches_reader(self.physical(), self.flag()), Some(receipt.id()) == self.parking_id(),
             receipt.mark().unwrap().stamp == self.stamp(),
         ensures
@@ -413,6 +419,30 @@ impl ReaderLease {
             (None, None, seen)
         };
         (((Ghost(self.head), idle), (self.reader, parking)), received)
+    }
+
+    pub(in crate::queues) proof fn into_spsc(tracked self, flag: Loc, stamp: nat)
+        -> (tracked out: (Ghost<CellId>, PhysicalReader, Option<ParkingReceipt>))
+        requires self.matches(flag, stamp),
+        ensures
+            out.0@ == self.head(), out.1 == self.physical(), !out.1@.parked,
+            out.1@.seen == self.required_view(), out.2 == self.parking_receipt(),
+            self.flag() == flag, self.stamp() == stamp,
+    {
+        (Ghost(self.head), self.reader, self.parking)
+    }
+
+    pub(in crate::queues) proof fn from_spsc(
+        head: CellId, flag: Loc, stamp: nat, parking_id: Option<Loc>,
+        tracked reader: PhysicalReader, tracked parking: Option<ParkingReceipt>,
+    ) -> (tracked lease: Self)
+        requires !reader@.parked,
+        ensures
+            lease.head() == head, lease.physical() == reader, lease.matches(flag, stamp),
+            lease.flag() == flag, lease.stamp() == stamp, lease.parking_id() == parking_id,
+            lease.required_view() == reader@.seen, lease.parking_receipt() == parking,
+    {
+        Self { head, flag, stamp, parking_id, reader, parking }
     }
 
     pub(super) proof fn is_stale(&self, flag: Loc, prior: nat)

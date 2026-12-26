@@ -148,6 +148,7 @@ impl QueueWord {
             final(writer)@.tickets.tail_word().loc() == self.loc(),
             old(writer)@.tickets.tail_word().loc() == self.loc(),
             final(writer)@.tickets.valid(),
+            final(writer)@.tickets.owns_tail(),
             final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.positions() == (ProducerPositions {
                 tail: old(writer)@.tickets.positions().tail + 2,
@@ -183,13 +184,14 @@ impl QueueWord {
                 let ghost progress = writer@;
                 let ghost seen = view@;
                 proof {
-                    window.tickets.tail.get_timestamp_monotonic(seen, progress.seen);
+                    window.tickets.tail_word().get_timestamp_monotonic(seen, progress.seen);
                     window.tickets.epoch.get_timestamp_monotonic(seen, progress.seen);
                     assert(prior.tickets.visible(seen));
-                    assert(self.0.loc() == window.tickets.tail.loc());
+                    assert(window.tickets.owns_tail());
+                    assert(self.0.loc() == window.tickets.tail.unwrap().loc());
                     assert(window.released == 1);
                 }
-                let Ghost(write) = (self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.tickets.tail));
+                let Ghost(write) = (self.0).store(value, Ordering::Release, Tracked(view), Tracked(window.tickets.tail.tracked_borrow_mut()));
                 proof {
                     window.tickets.record_tail(prior.tickets, seen, view@, value, 1, write);
                     window.commit_tail(key.window, prior.tickets, write, value, 1);

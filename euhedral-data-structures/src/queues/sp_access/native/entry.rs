@@ -18,11 +18,15 @@ use crate::queues::verus::bounded_physical::PhysicalInvariant;
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::entry_markers::{
-    ActiveClaim, MarkerInvariant, close_active_bound, open_active_bound,
+    ActiveClaim, EntrySeen, MarkerInvariant, close_active_bound, close_bound_published,
+    open_active_bound, open_bound_for_publish,
 };
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_spsc::consumer::growing_record_entry_bound;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_spsc::{
-    GrowingWriterMeta, GrowingWriterToken, growing_record_entry, spsc_growing, spsc_into_growing,
+    GrowingReaderToken, GrowingWriterMeta, GrowingWriterToken, growing_record_entry, spsc_growing,
+    spsc_into_growing,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
@@ -140,7 +144,7 @@ impl ChunkEntry {
             let Ghost(write) = self.0.store(false, Ordering::Relaxed, Tracked(view), Tracked(&mut right.point));
             proof {
                 assert(prior.latest() < write.timestamp);
-                tickets.tail.get_timestamp_monotonic(view@, seen);
+                tickets.tail_word().get_timestamp_monotonic(view@, seen);
                 tickets.epoch.get_timestamp_monotonic(view@, seen);
                 right.reset = Ghost(write.timestamp);
                 right.owner = Ghost(Some(tickets.positions.head));
@@ -210,8 +214,9 @@ impl ChunkEntry {
         no_unwind
     )]
     #[allow(
+        dead_code,
         clippy::unused_unit,
-        reason = "Verus returns the marker receipts with unit"
+        reason = "Verus returns the marker receipts with unit and unit proof clients call it"
     )]
     pub(in crate::queues) fn publish(&self) {
         proof_decl! { let ghost event; }
@@ -398,6 +403,107 @@ impl ChunkEntry {
             });
         }};
         *waiting = !entered;
+    }
+
+    /// Publishes consumer entry on a growing chunk's shared entry marker and records the entry
+    /// floor in `GrowingSpscParts` atomically with the `Release` store.
+    #[inline(always)]
+    #[allow(
+        clippy::extra_unused_type_parameters,
+        clippy::unused_unit,
+        reason = "the marker and SPSC invariants vanish from native code"
+    )]
+    #[verus_spec(
+        with Tracked(marker): Tracked<&MarkerInvariant>,
+            Tracked(entry_seen): Tracked<&mut EntrySeen>,
+            Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
+            Tracked(rmeta): Tracked<&GrowingReaderToken<R, E, V>>,
+            Tracked(boundary): Tracked<BoundaryHead>,
+            Tracked(view): Tracked<&mut ViewSeen>
+        requires
+            !shared.is_bounded(),
+            marker.namespace() != shared.namespace(),
+            old(entry_seen).of(*marker),
+            !old(entry_seen).published(),
+            marker.constant().bound.is_some(),
+            self.loc() == marker.constant().activation.0,
+            marker.constant().activation == boundary.activation(),
+            marker.constant().head == shared.growing_key().head,
+            marker.constant().bound_loc() == Some(rmeta@.entry_bound),
+            marker.constant().bound_start() == 2 * rmeta@.life_key.first,
+            rmeta.id() == shared.growing_key().reader_meta,
+            boundary.floor() == rmeta@.last_head,
+            boundary.floor().head == marker.constant().head,
+            boundary.floor().position == 2 * rmeta@.life_key.first,
+            old(view)@.contains(old(entry_seen)@),
+            old(view)@.contains(marker.constant().bound_reset_seen()),
+            old(view)@.contains(boundary.floor().seen),
+        ensures
+            final(entry_seen).of(*marker),
+            final(entry_seen)@ == final(view)@,
+            final(entry_seen).published() == !marker.constant().bound_initial_entered(),
+            final(view)@.contains(old(view)@),
+        opens_invariants [marker.namespace(), shared.namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn publish_in_spsc<R: Objective, E: Objective, V>(&self) {
+        let entered;
+        verus_exec_expr! {{
+            open_atomic_invariant!(marker.inner() => mstate => {
+                let ghost before = view@;
+                let tracked (right, claim_auth, seen_auth, bound_var) =
+                    open_bound_for_publish(marker, mstate, entry_seen);
+                proof { right.point.get_timestamp_monotonic(before, right.reset_seen@); }
+                let (loaded, Ghost(read)) = self.0.load(Ordering::Relaxed, Tracked(view), Tracked(&right.point));
+                entered = loaded;
+                proof {
+                    assert(read.timestamp == right.reset@);
+                    assert(loaded == right.initial_entered());
+                    ThreadView::contains_trans(view@, before, right.reset_seen@);
+                    right.point.get_timestamp_monotonic(view@, before);
+                    mstate = close_bound_published(
+                        marker, right, claim_auth, seen_auth, entry_seen, bound_var, view@,
+                    );
+                }
+            });
+        }};
+        if !entered {
+            verus_exec_expr! {{
+                open_atomic_invariant!(marker.inner() => mstate => {
+                    let ghost before_store = view@;
+                    let tracked (mut right, claim_auth, seen_auth, mut bound_var) =
+                        open_bound_for_publish(marker, mstate, entry_seen);
+                    let ghost prior = right;
+                    proof {
+                        ThreadView::contains_trans(before_store, old(view)@, right.reset_seen@);
+                        right.point.get_timestamp_monotonic(before_store, right.reset_seen@);
+                    }
+                    let Ghost(write) = self.0.store(true, Ordering::Release, Tracked(view), Tracked(&mut right.point));
+                    proof {
+                        assert(prior.reset@ < write.timestamp);
+                        right.entry = Ghost(Some(EntryWrite { stamp: write.timestamp, floor: boundary.floor() }));
+                        assert forall|stamp: nat| #[trigger] right.point.hist().contains_timestamp(stamp)
+                            implies stamp <= write.timestamp by {
+                            if stamp != write.timestamp {
+                                assert(prior.point.hist().contains_timestamp(stamp));
+                            }
+                        };
+                        ThreadView::contains_trans(view@, before_store, right.reset_seen@);
+                        let tracked credit = create_open_invariant_credit();
+                        open_atomic_invariant_in_proof!(credit => shared.objective().inner() => spsc => {
+                            let tracked parts = spsc_into_growing(spsc, shared.spsc_key());
+                            let tracked next = growing_record_entry_bound(
+                                shared.growing_key(), parts, rmeta, &mut bound_var, boundary.floor(),
+                            );
+                            spsc = spsc_growing(shared.growing_key(), next);
+                        });
+                        mstate = close_bound_published(
+                            marker, right, claim_auth, seen_auth, entry_seen, bound_var, view@,
+                        );
+                    }
+                });
+            }};
+        }
     }
 
     #[inline(always)]

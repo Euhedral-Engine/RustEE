@@ -180,6 +180,11 @@ impl<T, S: SlotStorage<T>> StagedShare<T, S> {
         (Self { share, write: Ghost(write) }, StagedLink { write: Ghost(write), source: None })
     }
 
+    pub(super) proof fn match_write(&self, point: AtomicPointsTo<*mut Chunk<T, S>>)
+        requires self.matches(point),
+        ensures self.write().cell.matches(point),
+    {}
+
     pub(in crate::queues) proof fn into_share(
         tracked self, point: AtomicPointsTo<*mut Chunk<T, S>>, tracked view: ViewSeen,
     ) -> (tracked share: Frac<ChunkLease<T, S>>)
@@ -262,10 +267,30 @@ impl<T> SuccessorRead<T> {
 
 }
 
+pub(in crate::queues) type LinkPublicationParts<T, A> = Ghost<(SuccessorWrite<T>, A, StoreData)>;
+
 pub(in crate::queues) tracked struct LinkPublication<T, A> {
     successor: Ghost<SuccessorWrite<T>>,
     marker: Ghost<A>,
     release: Ghost<StoreData>,
+}
+
+impl<T, A> LinkPublication<T, A> {
+    pub(in crate::queues) closed spec fn from_parts(parts: LinkPublicationParts<T, A>) -> Self {
+        Self { successor: Ghost(parts@.0), marker: Ghost(parts@.1), release: Ghost(parts@.2) }
+    }
+
+    pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: LinkPublicationParts<T, A>)
+        ensures Self::from_parts(parts) == self,
+    {
+        Ghost((self.successor@, self.marker@, self.release@))
+    }
+
+    pub(in crate::queues) proof fn unpack(tracked parts: LinkPublicationParts<T, A>) -> (tracked pub_rec: Self)
+        ensures pub_rec == Self::from_parts(parts),
+    {
+        Self { successor: Ghost(parts@.0), marker: Ghost(parts@.1), release: Ghost(parts@.2) }
+    }
 }
 
 /// Evidence for cursor advancement. The consumer's successor lease stays separate.
@@ -321,6 +346,15 @@ impl<T, A> LinkPublication<T, A> {
             point.hist().get(self.receipt().timestamp) == Some((self.marker(), self.receipt().message_view)),
             self.receipt().order == Ordering::Release,
             self.receipt().message_view.contains(self.successor().cell.stored_at()),
+    {}
+
+    pub(in crate::queues) proof fn prove_recorded_by(&self, point: AtomicPointsTo<A>)
+        requires
+            point.loc() == self.successor().slot,
+            point.hist().get(self.receipt().timestamp) == Some((self.marker(), self.receipt().message_view)),
+            self.receipt().order == Ordering::Release,
+            self.receipt().message_view.contains(self.successor().cell.stored_at()),
+        ensures self.recorded_by(point),
     {}
 
 }
@@ -393,7 +427,7 @@ pub(in crate::queues::chunk) proof fn published_link<T, A>(
     (publication, cursor)
 }
 
-pub(super) proof fn acquired_link<T, A>(
+pub(in crate::queues) proof fn acquired_link<T, A>(
     publication: &LinkPublication<T, A>, point: AtomicPointsTo<A>,
     value: A, before: ThreadView, after: ThreadView, read: LoadData,
 ) -> (tracked handoff: Option<LinkHandoff<T>>)

@@ -82,7 +82,7 @@ impl BoundedAdmission {
         &&& self.writer.initial == prior.writer@.initial
         &&& self.writer.park_token == prior.writer@.park_token
         &&& !self.writer.reserved &&& self.writer.pending_refresh.is_none()
-        &&& self.writer.tickets.valid() &&& self.writer.tickets.visible(self.after)
+        &&& self.writer.tickets.valid() &&& self.writer.tickets.owns_tail() &&& self.writer.tickets.visible(self.after)
         &&& self.writer.tickets.tail_word() == tickets.tail_word()
         &&& self.writer.tickets.epoch_word().loc() == tickets.epoch_word().loc()
         &&& self.entry.current_for(self.writer.tickets) &&& self.entry.origin() == self.writer.floor

@@ -3,6 +3,10 @@
 
 #[cfg(verus_keep_ghost)]
 use super::HeadChunkPointsTo;
+#[cfg(verus_keep_ghost)]
+use super::growing_protocol::consumer_cursor::ConsumerCursor;
+#[cfg(verus_keep_ghost)]
+use super::growing_protocol::{GrowingHandoffExtra, GrowingSpscProtocol};
 use super::{Chunk, Core, SlotStorage};
 use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
@@ -11,9 +15,17 @@ use crate::cleanup::Dropped;
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::raw_owner::borrow_raw;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
+use crate::queues::chunk::spsc_consumer::proof::SpscLinkObserved;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::spsc_ops_types::SpscReaderToken;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::successor::verus::{
+    LinkHandoff, LinkPublication, LinkPublicationParts, StagedShare, StagedSuccessor, acquired_link,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::vacancy::{live_accepts, vacant_chunk};
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::{PhysicalReader, ReaderProgress};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::{EntryRight, HeadCursor, HeadRight};
 #[cfg(verus_keep_ghost)]
@@ -21,14 +33,32 @@ use crate::queues::verus::chunk_access::CellLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::sees_latest;
+use crate::queues::verus::entry_markers;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_physical::loan::{self, Released};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_spsc::consumer::growing_take_handoff_meta;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_spsc::handoff::{close_handoff_table, open_handoff_table};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_spsc::{HandoffMeta, spsc_growing, spsc_into_growing};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::sp_credit::{represents, sees_latest};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, store_relaxed, store_release};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use std::{ptr, sync::atomic::Ordering};
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::frac_opt::Frac;
 
 #[cfg(verus_keep_ghost)]
 mod receipts;
@@ -37,6 +67,64 @@ use self::receipts::{HandoffEvents, returned_predecessor, successor_entry_comple
 
 verus! {
 broadcast use group_thread_view_axioms;
+
+/// Atomically withdraws `old_gen`'s handoff entry from `proto.handoff` (ns 20 outer) and clears
+/// `pending_handoff` inside `proto.shared` (ns 3 inner), restoring `reader@.loan_floor` tag to `0`.
+#[allow(clippy::type_complexity, reason = "proof-only nested handoff withdrawal")]
+proof fn withdraw_growing_handoff<T, S: SlotStorage<T>>(
+    tracked proto: &GrowingSpscProtocol<T, S>,
+    tracked reader: &mut PhysicalReader,
+    tracked rmeta: &mut SpscReaderToken<S>,
+    old_gen: nat,
+    meta: HandoffMeta<S::Record, S::Vacancy, S::MarkerWord>,
+    tracked handoff_credit: OpenInvariantCredit,
+    tracked shared_credit: OpenInvariantCredit,
+) -> (tracked out: (
+    GrowingHandoffExtra<T, S>,
+    LinkPublicationParts<Chunk<T, S>, S::MarkerWord>,
+    Released<Frac<ChunkLease<T, S>>>,
+))
+    requires
+        !proto.shared.is_bounded(),
+        proto.handoff.namespace() != proto.shared.namespace(),
+        proto.handoff.constant().meta_loc == proto.shared.growing_key().handoff_meta,
+        old(reader).id() == proto.shared.growing_key().reader,
+        old(rmeta).id() == proto.shared.growing_key().reader_meta,
+        old(reader)@.loan_floor matches Some((tag, _)) && tag == 1,
+        old(rmeta)@.pending_handoff == Some((old_gen, meta)),
+    ensures
+        final(reader).id() == old(reader).id(),
+        final(reader)@ == (ReaderProgress {
+            loan_floor: Some((0nat, old(reader)@.seen)), ..old(reader)@
+        }),
+        final(rmeta).id() == old(rmeta).id(),
+        final(rmeta)@ == (crate::queues::verus::growing_spsc::GrowingReaderMeta {
+            pending_handoff: None, ..old(rmeta)@
+        }),
+        (proto.handoff.constant().entry_valid)(old_gen, meta, out.0, out.1, out.2),
+    opens_invariants [proto.handoff.namespace(), proto.shared.namespace()]
+{
+    let ghost skey = proto.shared.spsc_key();
+    let ghost gkey = proto.shared.growing_key();
+    let tracked mut taken_opt: Option<((GrowingHandoffExtra<T, S>, LinkPublicationParts<Chunk<T, S>, S::MarkerWord>), Released<Frac<ChunkLease<T, S>>>)> = None;
+    open_atomic_invariant_in_proof!(handoff_credit => proto.handoff.inner() => hstate => {
+        let tracked (mut meta_auth, mut entries) = open_handoff_table(proto.handoff.constant(), hstate);
+        open_atomic_invariant_in_proof!(shared_credit => proto.shared.objective().inner() => spsc => {
+            let tracked parts = spsc_into_growing(spsc, skey);
+            let tracked next = growing_take_handoff_meta(
+                gkey, parts, reader, rmeta, &mut meta_auth, old_gen, meta,
+            );
+            spsc = spsc_growing(gkey, next);
+        });
+        assert(entries.contains_key(old_gen));
+        let tracked entry = entries.tracked_remove(old_gen);
+        assert(entries.dom() =~= meta_auth@.dom());
+        taken_opt = Some(entry);
+        hstate = close_handoff_table(proto.handoff.constant(), meta_auth, entries);
+    });
+    let tracked ((extra, pub_parts), old_released) = taken_opt.tracked_unwrap();
+    (extra, pub_parts, old_released)
+}
 }
 
 #[verus_verify]
@@ -130,6 +218,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(view)@.contains(handoff.0@.initialized_at()), final(view)@.contains(old(view)@),
 
         opens_invariants any
+    )]
+    #[allow(
+        dead_code,
+        reason = "legacy growing handoff retained for unit proof clients"
     )]
     pub(in crate::queues) unsafe fn sc_advance_chunk(
         &self,
@@ -248,6 +340,283 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             followed: follow_receipt, tag_clear, before_reset, reset, after_reset,
             boundary: boundary_receipt, head: head_write, entry: entry_write, after_entry: before_return,
         }), Ghost(transfer), Tracked(dropped)) }
+        ()
+    }
+
+    /// Follows the growing SPSC head chunk's `LINK`, commits the chunk boundary, announces
+    /// consumer entry on the successor, and retires the predecessor to the recycler.
+    ///
+    /// # Safety
+    ///
+    /// The sole consumer owns the current growing cursor and just acquired `LINK` at `head`.
+    #[cold]
+    #[inline(never)]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the successor ConsumerCursor"
+    )]
+    #[verus_spec(
+        with Tracked(proto): Tracked<&GrowingSpscProtocol<T, S>>,
+            Tracked(reader): Tracked<&mut PhysicalReader>,
+            Tracked(cursor): Tracked<ConsumerCursor<T, S>>,
+            Tracked(obs): Tracked<SpscLinkObserved<S>>,
+            Tracked(view): Tracked<&mut ViewSeen>
+            -> next_cursor: Tracked<ConsumerCursor<T, S>>
+        requires
+            proto.matches_core(self),
+            old(reader).id() == proto.reader_id,
+            cursor.head_chunk.id() == self.head_chunk_id(),
+            *cursor.head_chunk.value() == chunk_ptr,
+            cursor.share.frac() == (1 as real) / (2 as real),
+            cursor.share.id() == obs.meta.old_share_id,
+            cursor.share.resource().binds(chunk_ptr),
+            cursor.share.resource().chunk_value().terminal_empty(),
+            cursor.share.resource().chunk_value().recycle_view().is_none(),
+            cursor.share.resource().chunk_value().slot_values().len() == self.ring_layout().slots(),
+            cursor.marker@.namespace() == proto.consumer_park.constant().entry_ns,
+            cursor.marker@.constant().head == self.head_counter().loc(),
+            cursor.marker@.constant().claim == obs.meta.old_marker_claim,
+            cursor.marker@.constant().activation.0 == cursor.share.resource().chunk_value().entry_location(),
+            cursor.entry_seen.of(cursor.marker@),
+            cursor.give.id() == proto.ring.constant().tail_owner,
+            !cursor.give@.pending,
+            cursor.rmeta.id() == proto.reader_meta_id,
+            old(view)@.contains(cursor.seen),
+            cursor.seen.contains(cursor.share.resource().initialized_at()),
+            cursor.seen.contains(cursor.give@.view),
+            cursor.seen.contains(cursor.entry_seen@),
+            obs.valid_for::<T>(
+                &proto.shared,
+                cursor.share.resource().chunk_value().slot_values(),
+                old(reader)@.ticket,
+                obs.old_gen,
+                obs.meta.old_share_id,
+                obs.meta.old_marker_claim,
+                *old(reader),
+                cursor.rmeta,
+                old(view)@,
+            ),
+            old(reader)@.published <= old(reader)@.ticket,
+            represents(head, 2 * old(reader)@.ticket),
+            self.slot_index(head) == obs.old_idx as int,
+        ensures
+            final(view)@.contains(old(view)@),
+            final(reader).id() == old(reader).id(),
+            final(reader)@ == (ReaderProgress {
+                published: old(reader)@.ticket,
+                loan_floor: Some((0nat, old(reader)@.seen)),
+                seen: final(reader)@.seen,
+                ..old(reader)@
+            }),
+            final(view)@.contains(final(reader)@.seen),
+            next_cursor@.valid_for(proto.consumer_park.constant(), final(view)@),
+            next_cursor@.rmeta@.generation == obs.old_gen + 1,
+            next_cursor@.rmeta@.life_key.first == old(reader)@.ticket,
+            next_cursor@.rmeta@.pending_handoff.is_none(),
+            next_cursor@.rmeta@.taken_vacancy.is_none(),
+        opens_invariants any
+    )]
+    pub(in crate::queues::core) unsafe fn sc_advance_chunk_spsc(
+        &self,
+        chunk_ptr: *mut Chunk<T, S>,
+        head: i64,
+    ) {
+        proof_decl! {
+            self.expose_growing_recycler();
+            let ghost before = view@;
+            let ghost slots_len = self.ring_layout().slots();
+            let ghost head_loc = self.head_counter().loc();
+            let ghost old_ticket = reader@.ticket;
+            let tracked ConsumerCursor {
+                mut head_chunk,
+                mut share,
+                marker: old_marker,
+                entry_seen: old_entry_seen,
+                mut rmeta,
+                instance: _old_inst,
+                mut give,
+                seen: old_cursor_seen,
+            } = cursor;
+            let ghost old_slots = share.resource().chunk_value().slot_values();
+            let tracked handoff_credit = create_open_invariant_credit();
+            let tracked shared_credit = create_open_invariant_credit();
+            let tracked (extra, pub_parts, old_released) = withdraw_growing_handoff(
+                proto, reader, &mut rmeta, obs.old_gen, obs.meta, handoff_credit, shared_credit,
+            );
+            let tracked ((staged_parts, mut next_word), ((rel_claim_at, link_vac), next_meta_at)) = extra;
+            let tracked staged = StagedShare::<T, S>::unpack(staged_parts);
+            let tracked publication = LinkPublication::unpack(pub_parts);
+            ThreadView::contains_trans(before, obs.handoff.link_view, old_released.0.thread_view());
+            ThreadView::contains_trans(before, obs.handoff.link_view, rel_claim_at.thread_view());
+            ThreadView::contains_trans(before, obs.handoff.link_view, next_meta_at.thread_view());
+            ThreadView::contains_trans(before, obs.handoff.link_view, staged.write().cell.stored_at());
+            let tracked old_prod_share = loan::receive(old_released, *view);
+            share.combine(old_prod_share);
+            let tracked (predecessor, _) = share.take_resource();
+            let tracked rel_claim = rel_claim_at.into_inner(*view);
+            rel_claim.of_from_id(old_marker@);
+            let tracked (next_marker, (mut next_entry_seen, next_inst)) = next_meta_at.into_inner(*view);
+            let tracked (rest, cell, mut tag) = S::spsc_handoff_to_retirement(
+                old_slots, obs.old_idx, obs.handoff, link_vac, *view,
+            );
+            assert(tag.hist().get(obs.meta.link_stamp) == Some((obs.meta.link_word, obs.meta.link_view)));
+            publication.prove_recorded_by(tag);
+            let tracked link = acquired_link(
+                &publication, tag, obs.meta.link_word, obs.before, obs.after, obs.load,
+            ).tracked_unwrap();
+            S::spsc_word_axioms(old_slots);
+            assert(S::is_link(obs.meta.link_word));
+            let tracked next_share;
+            let tracked followed;
+            let ghost tag_clear;
+            let ghost reset;
+            let ghost follow_receipt;
+            let ghost before_reset;
+            let ghost after_reset;
+            ThreadView::contains_trans(before, old_cursor_seen, predecessor.initialized_at());
+            ThreadView::contains_trans(before, old_cursor_seen, give@.view);
+            ThreadView::contains_trans(before, old_cursor_seen, old_entry_seen@);
+        }
+        let next = {
+            // SAFETY: The matched, initialized predecessor is exclusively owned through the last clear.
+            let chunk = verus_exec_expr! { unsafe { borrow_raw(chunk_ptr, Tracked(&predecessor), Tracked(&*view)) } };
+            let next = {
+                proof_with! { Tracked(&next_word), Tracked(&mut *view), Tracked(staged), Tracked(link)
+                => (Tracked(next_share), Tracked(followed)) }
+                chunk.successor().follow_share()
+            };
+            proof_decl! {
+                follow_receipt = followed;
+                tag.get_timestamp_monotonic(view@, before);
+                assert(sees_latest(tag, view@, followed.link_receipt().timestamp));
+            }
+            // SAFETY: The selected slot belongs to this Core's exact current allocation.
+            let slot = unsafe { self.slot_at(chunk, head) };
+            let _clear = verus_exec_expr! { unsafe {
+                slot.clear_followed_link(Tracked(&mut tag), Tracked(&mut *view), Ghost(followed.link_receipt()))
+            } };
+            proof_decl! {
+                tag_clear = _clear@;
+                before_reset = view@;
+                assert(before_reset.contains(follow_receipt.after()));
+            }
+            {
+                proof_with! { Tracked(&mut next_word), Tracked(&mut *view), Tracked(followed) => Ghost(reset) }
+                chunk.successor().clear();
+            }
+            proof_decl! { after_reset = view@; }
+            next
+        };
+        proof_decl! {
+            ThreadView::contains_trans(after_reset, before_reset, follow_receipt.after());
+            ThreadView::contains_trans(after_reset, follow_receipt.after(), before);
+            ThreadView::contains_trans(after_reset, before, reader@.seen);
+            let tracked mut rmeta_opt: Option<SpscReaderToken<S>> = Some(rmeta);
+            let tracked boundary_opt;
+            let ghost head_info;
+            let ghost next_activation = next_marker@.constant().activation;
+        }
+        // SAFETY: The sole consumer installs the live successor in its cursor before publishing its boundary.
+        unsafe {
+            proof_with! { Tracked(&mut head_chunk) }
+            padded_get(&self.consumer).write_chunk(next);
+        }
+        // SAFETY: All slots strictly before `head` in the predecessor are retired.
+        unsafe {
+            proof_with! {
+                Tracked(&proto.shared), Tracked(&mut *reader), Tracked(&mut rmeta_opt),
+                Tracked(&mut *view), Ghost(old_ticket), Ghost(Some(next_activation))
+                => (Tracked(boundary_opt), Ghost(head_info))
+            }
+            self.head_word()
+                .sc_commit_spsc_head::<S::Record, S::Vacancy, S::MarkerWord>(head);
+        }
+        proof_decl! {
+            let ghost head_view = view@;
+            let tracked rmeta_after = rmeta_opt.tracked_unwrap();
+            let tracked boundary = boundary_opt.tracked_unwrap();
+            ThreadView::contains_trans(head_view, after_reset, before);
+            ThreadView::contains_trans(head_view, before, obs.handoff.link_view);
+            ThreadView::contains_trans(head_view, obs.handoff.link_view, next_entry_seen@);
+            ThreadView::contains_trans(head_view, obs.handoff.link_view, next_marker@.constant().bound_reset_seen());
+            ThreadView::contains_trans(head_view, after_reset, follow_receipt.after());
+            ThreadView::contains_trans(head_view, follow_receipt.after(), next_share.resource().initialized_at());
+        }
+        // SAFETY: The successor is live and installed in the sole consumer's head cursor.
+        let next_chunk = verus_exec_expr! { unsafe { borrow_raw(next, Tracked(next_share.borrow()), Tracked(&*view)) } };
+        {
+            proof_with! {
+                Tracked(next_marker.borrow()), Tracked(&mut next_entry_seen), Tracked(&proto.shared),
+                Tracked(&rmeta_after), Tracked(boundary), Tracked(&mut *view)
+            }
+            next_chunk
+                .entry_marker()
+                .publish_in_spsc::<S::Record, S::Vacancy, S::MarkerWord>();
+        }
+        proof_decl! {
+            let ghost before_return = view@;
+            ThreadView::contains_trans(before_return, head_view, after_reset);
+            ThreadView::contains_trans(before_return, after_reset, before);
+            ThreadView::contains_trans(before_return, before, old_entry_seen@);
+            ThreadView::contains_trans(before_return, before, give@.view);
+            let tracked retire_credit = create_open_invariant_credit();
+            let tracked own_entry = entry_markers::retire(
+                old_marker.borrow(), rel_claim, old_entry_seen, before_return, retire_credit,
+            );
+            next_word.get_timestamp_monotonic(before_return, after_reset);
+            tag.get_timestamp_monotonic(before_return, before_reset);
+            assert(sees_latest(tag, before_return, tag_clear.timestamp));
+            assert(sees_latest(next_word, before_return, reset.timestamp));
+            let tracked now = *view;
+            ThreadView::contains_trans(before_return, before, S::vacancy_view(rest));
+            let tracked full = S::complete_vacancy(
+                old_slots, rest, obs.old_idx, cell, tag, tag_clear.timestamp, now,
+            );
+            let tracked vacancy = (full, next_word, Ghost(reset.timestamp), own_entry);
+            assert(vacant_chunk(predecessor.chunk_value(), vacancy, before_return));
+            let ghost transfer;
+            let tracked dropped;
+        }
+        // SAFETY: No reference to the detached predecessor survives into the recycler.
+        unsafe {
+            proof_with! {
+                Tracked(predecessor), Tracked(vacancy), Tracked(&proto.ring), Tracked(&mut give),
+                Tracked(&mut *view), Ghost(false), Ghost(slots_len), Ghost(head_loc)
+                => (Ghost(transfer), Tracked(dropped))
+            }
+            padded_get(&self.shared).pool.return_retired(chunk_ptr);
+        }
+        proof_decl! {
+            ThreadView::contains_trans(view@, before_return, head_view);
+            ThreadView::contains_trans(view@, head_view, after_reset);
+            ThreadView::contains_trans(view@, after_reset, before);
+            ThreadView::contains_trans(view@, head_view, next_share.resource().initialized_at());
+            ThreadView::contains_trans(view@, before_return, next_entry_seen@);
+            ThreadView::contains_trans(view@, head_view, next_marker@.constant().bound_reset_seen());
+            ThreadView::contains_trans(view@, before, rmeta_after@.life_key.initial);
+            ThreadView::contains_trans(view@, before_return, reader@.seen);
+            ThreadView::contains_refl(view@);
+            assert(rmeta_after@.generation == obs.old_gen + 1);
+            assert(rmeta_after@.generation != 0);
+            assert(!next_marker@.constant().bound_initial_entered());
+            let ghost next_slots = next_share.resource().chunk_value().slot_values();
+            assert(rmeta_after@.life_key.cells == crate::queues::chunk::empty_slots::sealed::physical_cells(next_slots, |s: S| s.link_location()));
+            assert(rmeta_after@.life_key.vacant == S::spsc_vacant(next_slots));
+            assert(rmeta_after@.life_key.records == S::spsc_records(next_slots));
+            assert(rmeta_after@.life_key.link_records == S::spsc_link_records(next_slots));
+            let tracked next_cursor = ConsumerCursor {
+                head_chunk,
+                share: next_share,
+                marker: next_marker,
+                entry_seen: next_entry_seen,
+                rmeta: rmeta_after,
+                instance: next_inst,
+                give,
+                seen: view@,
+            };
+            assert(next_cursor.valid_for(proto.consumer_park.constant(), view@));
+        }
+        proof_with! { |= Tracked(next_cursor) }
         ()
     }
 }

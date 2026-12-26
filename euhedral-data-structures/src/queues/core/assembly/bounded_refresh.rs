@@ -68,7 +68,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(writer)@.initial == old(writer)@.initial,
             final(writer)@.park_token == old(writer)@.park_token,
             final(writer)@.pending_refresh.is_none(),
-            final(writer)@.tickets.valid(), final(writer)@.tickets.visible(final(view)@),
+            final(writer)@.tickets.valid(), final(writer)@.tickets.owns_tail(), final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.tail_word() == old(writer)@.tickets.tail_word(),
             final(cache).current_for(final(writer)@.tickets),
             final(cache).origin() == final(writer)@.floor,

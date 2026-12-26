@@ -598,6 +598,69 @@ impl<T: CompactPointer> RestoredCompactFront<T> {
         held.bind_core(core, *reader, &protocol.slot_values()[index as int]);
         held
     }
+
+    /// Converts a restored legacy parked compact front into a unified SPSC `ParkedFrontEntry`.
+    pub(in crate::queues::chunk) proof fn into_spsc_held_front(
+        tracked self,
+        slots: Seq<PointerSlot<T>>,
+        tracked protocol: &CompactBoundedState<T>,
+        reader: PhysicalReader,
+        view: ThreadView,
+    ) -> (tracked entry: crate::queues::verus::spsc_front_park::ParkedFrontEntry<
+        CompactRead<T>,
+        PublicationParts<T>,
+        *mut u8,
+    >)
+        requires
+            slots == protocol.slot_values(),
+            slots.len() <= usize::MAX,
+            protocol.matches_physical_slots(),
+            reader.id() == protocol.reader_id(),
+            0 <= reader@.published,
+            protocol.shared_key().index(reader@.published) < slots.len(),
+            self.keeps(&slots[protocol.shared_key().index(reader@.published) as int], protocol, reader),
+            self.visible(view),
+            Some(self.registry()) == protocol.shared_key().registry,
+        ensures
+            entry.ticket == reader@.published,
+            entry.index == protocol.shared_key().index(reader@.published),
+            physical::compact_parked_front_valid(
+                slots, protocol.registry_id(), reader@.claim.unwrap(), view, entry,
+            ),
+    {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        protocol.registry_matches_key();
+        let tracked _ = protocol.borrow_slots_physical();
+        let ghost key = protocol.shared_key();
+        let ghost idx = key.index(reader@.published);
+        assert(key.window.cells.len() == slots.len());
+        assert(key.vacancy == core::ptr::null_mut::<u8>());
+        assert(0 <= reader@.published % (slots.len() as int) < slots.len() as int) by (nonlinear_arith)
+            requires slots.len() > 0;
+        assert(idx as int == reader@.published % (slots.len() as int));
+        let tracked (readable, claim, Ghost(read)) =
+            self.into_parts(&slots[idx as int], protocol, reader, view);
+        let ghost msg = read.publication.unwrap();
+        let tracked entry = crate::queues::verus::spsc_front_park::ParkedFrontEntry {
+            readable,
+            claim,
+            ticket: reader@.published,
+            index: idx,
+            point: read.point,
+            empty_stamp: read.empty,
+            message: msg,
+            seen: view,
+            was_republished: false,
+        };
+        assert(slots[idx as int].bounded_word() == slots[idx as int].ptr.loc()) by {
+            slots[idx as int].bounded_word_is_tag();
+        };
+        assert(key.window.cells[idx as int] == slots[idx as int].ptr.loc());
+        physical::prove_compact_parked_front(
+            slots, protocol.registry_id(), reader@.claim.unwrap(), view, entry,
+        );
+        entry
+    }
 }
 
 } // verus!

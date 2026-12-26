@@ -73,6 +73,7 @@ impl<R, E, V> Life<R, E, V> {
             final(self).shelved == old(self).shelved,
             final(self).points == old(self).points, final(self).empties == old(self).empties,
             final(self).messages == old(self).messages,
+            final(self).loaned_word == old(self).loaned_word,
             final(self).vacant == old(self).vacant.remove(old(self).key.index(old(self).end)),
             final(self).marks.dom() == old(self).marks.dom().insert(old(self).end),
             forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p] == old(self).marks[p],
@@ -145,6 +146,8 @@ impl<R, E, V> Life<R, E, V> {
             final(self).empties == before.empties,
             final(self).records == before.records.insert(right.position, record),
             final(self).points == before.points.insert(before.key.index(right.position), point),
+            final(self).loaned_word == before.loaned_word,
+            final(self).all_points() == before.all_points().insert(before.key.index(right.position), point),
             final(self).messages == before.messages.insert(before.key.index(right.position),
                 Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
             final(self).marks.dom() == before.marks.dom(),
@@ -191,6 +194,12 @@ impl<R, E, V> Life<R, E, V> {
         self.records.tracked_insert(position, record);
         self.points.tracked_insert(slot, point);
         self.messages = self.messages.insert(slot, Some(full));
+        if let Some((li, _)) = self.loaned_word {
+            assert(position != self.consumed);
+            before.live_slots_differ(position, before.consumed);
+            assert(slot != li);
+        }
+        assert(self.all_points() =~= before.all_points().insert(slot, point));
         assert(self.marks[position]@.granted == granted);
         assert(self.message(position).unwrap().message.contains(self.marks[position]@.granted));
         assert(self.rights_valid());
@@ -213,6 +222,7 @@ impl<R, E, V> Life<R, E, V> {
             final(self).records == old(self).records, final(self).links == old(self).links,
             final(self).points == old(self).points,
             final(self).empties == old(self).empties, final(self).messages == old(self).messages,
+            final(self).loaned_word == old(self).loaned_word,
             final(self).marks.dom() == old(self).marks.dom(),
             forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
             forall |p: int| old(self).marks.contains_key(p) && p != right.position ==>
@@ -264,6 +274,8 @@ impl<R, E, V> Life<R, E, V> {
             final(self).empties == before.empties,
             final(self).links == before.links.insert(right.position, record),
             final(self).points == before.points.insert(before.key.index(right.position), point),
+            final(self).loaned_word == before.loaned_word,
+            final(self).all_points() == before.all_points().insert(before.key.index(right.position), point),
             final(self).messages == before.messages.insert(before.key.index(right.position),
                 Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
             final(self).link_view == Some(store.message_view),
@@ -311,6 +323,12 @@ impl<R, E, V> Life<R, E, V> {
         self.points.tracked_insert(slot, point);
         self.messages = self.messages.insert(slot, Some(full));
         self.link_view = Some(store.message_view);
+        if let Some((li, _)) = self.loaned_word {
+            assert(position != self.consumed);
+            before.live_slots_differ(position, before.consumed);
+            assert(slot != li);
+        }
+        assert(self.all_points() =~= before.all_points().insert(slot, point));
         assert(self.rights_valid());
         assert(self.records_valid());
         assert(self.words_valid());

@@ -10,10 +10,11 @@
 use super::chunk::{Chunk, ChunkPool, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
+#[cfg(test)]
 use super::queue::Sink;
 #[cfg(test)]
 use super::queue_utils::sp_next_ticket;
-use super::queue_utils::{INCREMENT, SHIFT, mp_fill_count, mp_fill_wanted, mp_used};
+use super::queue_utils::{INCREMENT, mp_fill_count, mp_fill_wanted, mp_used};
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
 use super::vec_prefix::VecPrefixDrain;
@@ -26,6 +27,7 @@ pub(super) mod initial_chunk;
 #[path = "../../tests/unit/queues/core/linked_handoff.rs"]
 mod linked_handoff;
 mod storage;
+mod trusted_drop;
 pub(crate) use assembly::Core;
 pub(super) use storage::{ConsumerState, ProducerState};
 
@@ -77,25 +79,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             return unavailable;
         };
         use_lock()
-    }
-
-    /// The element count at rest within the counter range, or an estimate during concurrent changes.
-    #[inline]
-    pub(crate) fn size_long(&self) -> u64 {
-        // Head first, so a later tail sample includes prior reservations.
-        let head = self.consumer.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
-        let distance = tail.wrapping_sub(head);
-        if distance >= 0 {
-            return (distance as u64) >> SHIFT;
-        }
-
-        // A single producer can publish one window before it advances tail. A consumer that
-        // already took those slots can observe a small negative distance.
-        if self.config.is_bounded() || distance >= -self.config.window() {
-            return 0;
-        }
-        (distance as u64) >> SHIFT
     }
 
     // ----- Multiple producers -----
@@ -200,111 +183,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
         }
     }
-
-    // ----- Single consumer -----
-
-    /// Removes and returns the first item if its slot is published.
-    ///
-    /// # Safety
-    ///
-    /// At most one thread may call the `sc_*` methods at a time, and the references they return must
-    /// not be used after the next `sc_*` call.
-    #[inline]
-    pub(crate) unsafe fn sc_poll(&self) -> Option<T> {
-        let head = self.consumer.head.sc_load_head();
-        let slot = unsafe { self.sc_slot(head) }?;
-        let item = unsafe { slot.take() };
-        self.consumer
-            .head
-            .sc_publish_head(QueueWord::sc_advance::<false>(head));
-        Some(item)
-    }
-
-    /// Borrows the first item if its slot is published.
-    ///
-    /// # Safety
-    ///
-    /// As for [`sc_poll`](Self::sc_poll).
-    #[inline]
-    pub(crate) unsafe fn sc_peek(&self) -> Option<&T> {
-        let head = self.consumer.head.sc_load_head();
-        let slot = unsafe { self.sc_slot(head) }?;
-        Some(unsafe { slot.peek() })
-    }
-
-    /// Hands up to `limit` elements to `consume`, stopping at an unavailable slot or before the
-    /// first item `stop` accepts.
-    ///
-    /// The head is published at chunk boundaries and on return or unwind. If the consume callback
-    /// panics, the element it was given is consumed and the rest stay queued.
-    ///
-    /// # Safety
-    ///
-    /// As for [`sc_poll`](Self::sc_poll).
-    #[inline]
-    pub(crate) unsafe fn sc_drain(
-        &self,
-        consume: &mut impl FnMut(T),
-        stop: &mut impl FnMut(&T) -> bool,
-        limit: u64,
-    ) -> u64 {
-        let mut commit = HeadCommit {
-            cell: &self.consumer.head,
-            head: self.consumer.head.sc_load_head(),
-        };
-        let mut total = 0;
-        while QueueWord::sc_continue(total, limit) {
-            let Some(slot) = (unsafe { self.sc_slot(commit.head) }) else {
-                break;
-            };
-            if stop(unsafe { slot.peek() }) {
-                break;
-            }
-            let item = unsafe { slot.take() };
-            commit.head = QueueWord::sc_advance::<true>(commit.head);
-            total = QueueWord::sc_accept(total);
-            consume(item);
-        }
-        total
-    }
-
-    /// Moves up to `limit` elements into `sink`, stopping at an unavailable slot or a refusal.
-    ///
-    /// # Safety
-    ///
-    /// As for [`sc_poll`](Self::sc_poll).
-    #[inline]
-    pub(crate) unsafe fn sc_transfer(
-        &self,
-        sink: &mut impl Sink<T>,
-        inspect: &mut impl FnMut(&T),
-        limit: u64,
-    ) -> u64 {
-        let mut commit = HeadCommit {
-            cell: &self.consumer.head,
-            head: self.consumer.head.sc_load_head(),
-        };
-        let mut total = 0;
-        while QueueWord::sc_continue(total, limit) {
-            let Some(slot) = (unsafe { self.sc_slot(commit.head) }) else {
-                break;
-            };
-            inspect(unsafe { slot.peek() });
-            let item = unsafe { slot.take() };
-            // Advance before pushing, so a sink that panics has consumed the element and nothing else.
-            commit.head = QueueWord::sc_advance::<true>(commit.head);
-            match sink.push(item) {
-                Ok(()) => total = QueueWord::sc_accept(total),
-                Err(item) => {
-                    // Nothing else touches this slot while the head stays put: return the element to it.
-                    unsafe { slot.publish(item) };
-                    commit.head = QueueWord::sc_restore(commit.head);
-                    break;
-                }
-            }
-        }
-        total
-    }
 }
 
 impl Drop for ConsumerLock<'_> {
@@ -324,19 +202,6 @@ enum Reservation<T, S: SlotStorage<T>> {
     },
     /// The producer observed no room in a bounded queue.
     Full,
-}
-
-/// Publishes the consumer's head when a drain finishes or unwinds.
-struct HeadCommit<'a> {
-    cell: &'a QueueWord,
-    head: i64,
-}
-
-impl Drop for HeadCommit<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.cell.sc_publish_head(self.head);
-    }
 }
 
 impl<T, S: SlotStorage<T>> Drop for Core<T, S> {
