@@ -1432,38 +1432,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "write_credit_epoch!(self, value, view, &mut window.tickets.epoch)",
             ),
         ],
-        "sync/claim_cell.rs" => &[("impl<T> Drop for ClaimGuard<'_, T> {",
-            "#[inline]
-            fn drop(&mut self) {
-                #[cfg(not(loom))]
-                {
-                    let mut order = LocalOrder::begin();
-                    let view = self.use_view();
-                    guard::release_parts(
-                        self.cell,
-                        &mut self.token,
-                        &mut self.occupancy,
-                        view,
-                        &mut order,
-                    );
-                }
-                #[cfg(loom)]
-                self.cell.claimed.store(false, Ordering::Release);
-            } }")],
-        "sync/mailbox.rs" => &[("impl<T> Drop for Mailbox<T> {",
-            "fn drop(&mut self) {
-                let ready = self.head.prepare_drop();
-                checked::destroy(&mut self.head, ready);
-            } }")],
-        "sync/take_all/raw.rs" => &[("impl<N> Drop for Access<'_, N> {",
-            "#[inline(always)]
-            fn drop(&mut self) {
-                self.close();
-            } }")],
-        "sync/waiters.rs" => &[("impl Drop for WaiterGuard<'_> {",
-            "fn drop(&mut self) {
-                self.release_registration();
-            } }")],
         _ => &[],
     };
     for (method, name, value) in credit_accesses {
@@ -1645,6 +1613,46 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "fn drop(&mut self) { if let Some(queue) = &mut self.queue { queue.clear_items(true); } } }",
             ),
         ],
+        "sync/claim_cell.rs" => &[(
+            "impl<T> Drop for ClaimGuard<'_, T> {",
+            "#[inline]
+            fn drop(&mut self) {
+                #[cfg(not(loom))]
+                {
+                    let mut order = LocalOrder::begin();
+                    let view = self.use_view();
+                    guard::release_parts(
+                        self.cell,
+                        &mut self.token,
+                        &mut self.occupancy,
+                        view,
+                        &mut order,
+                    );
+                }
+                #[cfg(loom)]
+                self.cell.claimed.store(false, Ordering::Release);
+            } }",
+        )],
+        "sync/mailbox.rs" => &[(
+            "impl<T> Drop for Mailbox<T> {",
+            "fn drop(&mut self) {
+                let ready = self.head.prepare_drop();
+                checked::destroy(&mut self.head, ready);
+            } }",
+        )],
+        "sync/take_all/raw.rs" => &[(
+            "impl<N> Drop for Access<'_, N> {",
+            "#[inline(always)]
+            fn drop(&mut self) {
+                self.close();
+            } }",
+        )],
+        "sync/waiters.rs" => &[(
+            "impl Drop for WaiterGuard<'_> {",
+            "fn drop(&mut self) {
+                self.release_registration();
+            } }",
+        )],
         _ => &[],
     };
     problems.extend(
