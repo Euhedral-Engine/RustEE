@@ -11,6 +11,7 @@ pub(in crate::queues) use crate::queues::chunk::boxed_storage::{
 use crate::queues::chunk::front_selection::FrontWord;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::front_selection::Marker;
+use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::sealed::Sealed;
 use crate::queues::chunk::{Chunk, CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 use crate::queues::core::Core;
@@ -30,8 +31,6 @@ use crate::queues::chunk::empty_slots::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::link_clear::{expose_compact_link_words, expose_tagged_link_words};
-#[cfg(verus_keep_ghost)]
-use crate::queues::chunk::raw_owner::ChunkLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::retirement::verus::tagged_key;
 #[cfg(verus_keep_ghost)]
@@ -82,6 +81,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
 pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
     type Queue;
     type Lease;
+    type OwnedLease;
     type WindowKey;
     type WindowState: Objective;
     type WindowPred: InvariantPredicate<Self::WindowKey, Self::WindowState>;
@@ -94,6 +94,9 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
     spec fn binds(core: &Self::Queue, lease: Self::Lease, pointer: *mut Self) -> bool;
     spec fn slots(lease: Self::Lease) -> Seq<S>;
     spec fn initialized(lease: Self::Lease) -> ThreadView;
+    spec fn binds_owned(lease: Self::OwnedLease, pointer: *mut Self) -> bool;
+    spec fn owned_slots(lease: Self::OwnedLease) -> Seq<S>;
+    spec fn owned_initialized(lease: Self::OwnedLease) -> ThreadView;
 
     spec fn pub_auth_valid(
         key: Self::WindowKey,
@@ -134,6 +137,7 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
             Self::window_ready(key, generation, life_key, instance, *receipt),
         ensures
             out.0.valid_with_link(out.1@),
+            out.0.loaned_word.is_none(),
             out.0.key == life_key,
             out.0.instance == instance,
             Self::window_rest(key, generation, out.0, out.1@, out.2);
@@ -153,6 +157,7 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
         requires
             Self::window_rest(key, generation, before, link_point, rest),
             life.valid_with_link(link_point),
+            life.loaned_word.is_none(),
             life.key == before.key,
             life.instance == before.instance,
             life.consumed == before.consumed,
@@ -215,6 +220,23 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
             Self::size(core) == Self::slots(*lease).len(),
         ensures
             *slot == Self::slots(*lease)[Self::index(core, position)],
+        opens_invariants any;
+
+    /// # Safety
+    /// The caller holds an owned allocation lease and the index is in range.
+    unsafe fn borrow_owned_slot<'a>(
+        core: &'a Self::Queue,
+        pointer: *mut Self,
+        position: i64,
+        Tracked(lease): Tracked<&'a Self::OwnedLease>,
+        Tracked(seen): Tracked<&ViewSeen>,
+    ) -> (slot: &'a S)
+        requires
+            Self::binds_owned(*lease, pointer),
+            seen@.contains(Self::owned_initialized(*lease)),
+            Self::size(core) == Self::owned_slots(*lease).len(),
+        ensures
+            *slot == Self::owned_slots(*lease)[Self::index(core, position)],
         opens_invariants any;
 }
 
@@ -290,7 +312,7 @@ pub(super) proof fn expose_tagged_accepts<T>(key: Key<TaggedSlot<T>>, slots: Seq
     ensures key == tagged_key(slots, key.first, key.initial, key.registry, key.reader),
 {}
 
-pub(super) proof fn expose_tagged_item<T>(record: <TaggedSlot<T> as FrontWord>::Record)
+pub(in crate::queues::chunk) proof fn expose_tagged_item<T>(record: <TaggedSlot<T> as FrontWord>::Record)
     ensures TaggedSlot::<T>::item(record) == record.0.value().value(),
 {}
 
@@ -305,7 +327,7 @@ pub(super) proof fn expose_compact_accepts<T: CompactPointer>(key: Key<PointerSl
         key.records == (|i, r, point, message| compact_records(slots, i, r, point, message)),
 {}
 
-pub(super) proof fn expose_compact_item<T: CompactPointer>(record: <PointerSlot<T> as FrontWord>::Record)
+pub(in crate::queues::chunk) proof fn expose_compact_item<T: CompactPointer>(record: <PointerSlot<T> as FrontWord>::Record)
     ensures PointerSlot::<T>::item(record) == packed_item(record),
 {}
 
@@ -421,6 +443,7 @@ pub(in crate::queues) proof fn publication<T, S: Payload<T>, C: Allocation<S>>(
 impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
     type Queue = Core<T, S>;
     type Lease = live_window_types::Lease<T, S>;
+    type OwnedLease = ChunkLease<T, S>;
     type WindowKey = live_window_types::WindowKey<T, S>;
     type WindowState = live_window_types::WindowState<T, S>;
     type WindowPred = live_window_types::WindowPred;
@@ -439,6 +462,9 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
     }
     open spec fn slots(lease: Self::Lease) -> Seq<S> { lease.1@.chunk_value().slot_values() }
     open spec fn initialized(lease: Self::Lease) -> ThreadView { lease.1@.initialized_at() }
+    open spec fn binds_owned(lease: Self::OwnedLease, pointer: *mut Self) -> bool { lease.binds(pointer) }
+    open spec fn owned_slots(lease: Self::OwnedLease) -> Seq<S> { lease.chunk_value().slot_values() }
+    open spec fn owned_initialized(lease: Self::OwnedLease) -> ThreadView { lease.initialized_at() }
 
     open spec fn pub_auth_valid(
         key: Self::WindowKey,
@@ -536,6 +562,23 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
         // SAFETY: The index is in the slot array of that allocation.
         unsafe { core.slot_at(chunk, position) }
     }
+
+    #[inline(always)]
+    #[allow(unused_variables, reason = "lease is only referenced by the proof")]
+    unsafe fn borrow_owned_slot<'a>(
+        core: &'a Self::Queue,
+        pointer: *mut Self,
+        position: i64,
+        lease: Tracked<&'a Self::OwnedLease>,
+        seen: Tracked<&ViewSeen>,
+    ) -> &'a S {
+        // SAFETY: The caller's owned chunk lease keeps this allocation live through the borrow.
+        let chunk = verus_exec_expr! { unsafe {
+            crate::queues::chunk::raw_owner::borrow_raw(pointer, lease, seen)
+        } };
+        // SAFETY: The index is in the slot array of that allocation.
+        unsafe { core.slot_at(chunk, position) }
+    }
 }
 
 impl<T> Payload<T> for TaggedSlot<T> {
@@ -622,7 +665,6 @@ spec fn empty_dummy_tagged_init<T>(
 ) -> <TaggedSlot<T> as Sealed>::Initialization {
     (Map::empty(), seen)
 }
-
 }
 
 #[verus_verify]

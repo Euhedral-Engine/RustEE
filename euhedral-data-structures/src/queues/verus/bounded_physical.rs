@@ -17,6 +17,10 @@ use self::live::{LiveInterval, LiveParts};
 use super::bounded_reuse_view::{acquire_covers_clear, covers_head_message};
 use super::bounded_spsc::{BoundedKey, RearReservation, Window, WindowParts};
 use super::front_history::{FrontMessage, classify_acquire, front_history, record_publication};
+use super::growing_spsc::{
+    GrowingSpscKey, GrowingSpscParts, SpscInterval, SpscKey, SpscParts, growing_spsc_valid,
+    spsc_bounded, spsc_growing, spsc_into_bounded,
+};
 use super::sp_credit::{published_latest, sees_latest};
 pub(in crate::queues) use crate::queues::consumer_reader::{
     ClaimedHistory, FrontClaim, PhysicalReader, ReaderProgress,
@@ -52,17 +56,19 @@ pub(in crate::queues) type Publications<V> = Map<usize, (int, FrontMessage<V>)>;
 #[verifier::reject_recursive_types(V)]
 #[verifier::reject_recursive_types(R)]
 #[verifier::reject_recursive_types(E)]
-pub(in crate::queues) ghost struct PhysicalKey<R, E, V> {
+pub ghost struct PhysicalKey<R, E, V> {
     pub window: BoundedKey,
     pub vacancy: V,
     pub payload: spec_fn(V) -> bool,
     pub claim_history: spec_fn(AtomicPointsTo<V>) -> ClaimedHistory,
     pub records: spec_fn(usize, R, AtomicPointsTo<V>, FrontMessage<V>) -> bool,
     pub vacant: spec_fn(usize, E, ThreadView) -> bool,
+    pub same_item: spec_fn(R, R) -> bool,
     pub initial: ThreadView,
     pub reader: Loc,
     pub writer: Loc,
     pub parking: Loc,
+    pub front_park: Loc,
     pub registry: Option<InstanceId>,
 }
 
@@ -130,11 +136,16 @@ pub(in crate::queues) open spec fn agrees_with_window<V, R, E>(
 pub(in crate::queues) open spec fn vacancy_origin<R, E, V>(
     key: PhysicalKey<R, E, V>, window: Window<R>, i: usize, cell: CellHistory<V>,
 ) -> bool {
-    if window.retired.contains_key(i as int) {
-        let cleared = window.retired[i as int]@;
-        cleared.clear == cell.1@.0 && cleared.seen == cell.1@.1
-    } else {
-        key.initial.contains(cell.1@.1)
+    match window.taken {
+        Some(taken) if i == key.index(window.first() - 1) => {
+            taken.clear == cell.1@.0 && taken.seen == cell.1@.1
+        }
+        _ => if window.retired.contains_key(i as int) {
+            let cleared = window.retired[i as int]@;
+            cleared.clear == cell.1@.0 && cleared.seen == cell.1@.1
+        } else {
+            key.initial.contains(cell.1@.1)
+        }
     }
 }
 
@@ -144,20 +155,37 @@ pub(in crate::queues) open spec fn physical_valid<R: Objective, E: Objective, V>
 ) -> bool {
     &&& window.valid(key.window)
     &&& key.window.cells.len() <= usize::MAX
-    &&& reader.ticket == window.first()
-    &&& reader.claimed() == window.claim.is_some()
+    &&& reader.front_parked == window.parked_claim
+    &&& reader.ticket == window.first() - (if window.parked_claim { 1int } else { 0int })
+    &&& reader.claimed() == (window.claim.is_some() && !window.parked_claim)
+    &&& reader.taken == window.taken.is_some()
+    &&& reader.republished == window.republished.is_some()
+    &&& window.parked_claim ==> {
+        &&& window.claim.is_some()
+        &&& window.cleared == 0
+        &&& !reader.claimed() && !reader.loaned() && !reader.taken && !reader.parked
+    }
+    &&& window.taken matches Some(t) ==> {
+        let i = key.index(window.first() - 1);
+        &&& !reader.claimed() && !reader.loaned() && !reader.republished
+        &&& !publication.contains_key(i)
+        &&& !vacant.contains_key(i)
+        &&& reader.seen == t.seen
+    }
     &&& reader.seen.contains(key.initial)
     &&& forall |i: usize| #[trigger] cells.contains_key(i) <==> i < key.window.cells.len()
     &&& forall |i: usize| i < key.window.cells.len() ==> {
         let cell = #[trigger] cells[i];
         &&& cell_valid(key, i, cell, current(publication, i), reader.seen)
-        &&& vacancy_origin(key, window, i, cell)
+        &&& !publication.contains_key(i) ==> vacancy_origin(key, window, i, cell)
     }
+    &&& forall |i: int| #[trigger] window.retired.contains_key(i) ==> reader.seen.contains(window.retired[i]@.seen)
     &&& forall |i: usize| {
         let empty = i < key.window.cells.len() && !publication.contains_key(i);
         let rear = window.reservation().is_some() && i == key.index(window.end());
-        &&& #[trigger] vacant.contains_key(i) ==> empty
-        &&& empty && !rear ==> vacant.contains_key(i)
+        let taken = window.taken.is_some() && i == key.index(window.first() - 1);
+        &&& #[trigger] vacant.contains_key(i) ==> empty && !taken
+        &&& empty && !rear && !taken ==> vacant.contains_key(i)
     }
     &&& forall |i: usize| vacant.contains_key(i) ==>
         (key.vacant)(i, #[trigger] vacant[i], if window.retired.contains_key(i as int) { cells[i].1@.1 } else { key.initial })
@@ -172,7 +200,7 @@ pub(in crate::queues) open spec fn physical_valid<R: Objective, E: Objective, V>
         let i = key.index(window.first() - 1);
         &&& publication.contains_key(i)
         &&& publication[i].0 == window.first() - 1
-        &&& reader.claim == Some(FrontClaim {
+        &&& !window.parked_claim ==> reader.claim == Some(FrontClaim {
             slot: claim.loc,
             stamp: claim.stamp,
             history: (key.claim_history)(cells[i].0),
@@ -196,8 +224,75 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, Phy
     }
 }
 
-pub(in crate::queues) type PhysicalInvariant<R, E, V> =
-    ObjectiveInvariant<PhysicalKey<R, E, V>, LiveParts<R, E, V>, LiveInterval>;
+#[verifier::reject_recursive_types(R)]
+#[verifier::reject_recursive_types(E)]
+#[verifier::reject_recursive_types(V)]
+pub(in crate::queues) tracked struct PhysicalInvariant<R: Objective, E: Objective, V> {
+    tracked inv: ObjectiveInvariant<SpscKey<R, E, V>, SpscParts<R, E, V>, SpscInterval>,
+}
+
+impl<R: Objective, E: Objective, V> PhysicalInvariant<R, E, V> {
+    pub(in crate::queues) closed spec fn spsc_key(&self) -> SpscKey<R, E, V> {
+        self.inv.constant()
+    }
+
+    pub(in crate::queues) open spec fn is_bounded(&self) -> bool {
+        self.spsc_key() is Bounded
+    }
+
+    pub(in crate::queues) open spec fn constant(&self) -> PhysicalKey<R, E, V> {
+        match self.spsc_key() {
+            SpscKey::Bounded(k) => k,
+            SpscKey::Growing(_) => arbitrary(),
+        }
+    }
+
+    pub(in crate::queues) open spec fn growing_key(&self) -> GrowingSpscKey<R, V> {
+        match self.spsc_key() {
+            SpscKey::Growing(k) => k,
+            SpscKey::Bounded(_) => arbitrary(),
+        }
+    }
+
+    pub closed spec fn namespace(&self) -> int {
+        self.inv.namespace()
+    }
+
+    pub(in crate::queues) proof fn new(
+        k: PhysicalKey<R, E, V>, tracked v: LiveParts<R, E, V>, ns: int,
+    ) -> (tracked i: Self)
+        requires LiveInterval::inv(k, v),
+        ensures i.is_bounded(), i.constant() == k, i.spsc_key() == SpscKey::Bounded(k), i.namespace() == ns,
+    {
+        Self { inv: ObjectiveInvariant::new(SpscKey::Bounded(k), spsc_bounded(k, v), ns) }
+    }
+
+    pub(in crate::queues) proof fn new_growing(
+        k: GrowingSpscKey<R, V>, tracked v: GrowingSpscParts<R, E, V>, ns: int,
+    ) -> (tracked i: Self)
+        requires growing_spsc_valid(k, v),
+        ensures !i.is_bounded(), i.growing_key() == k, i.spsc_key() == SpscKey::Growing(k), i.namespace() == ns,
+    {
+        Self { inv: ObjectiveInvariant::new(SpscKey::Growing(k), spsc_growing(k, v), ns) }
+    }
+
+    pub(in crate::queues) proof fn objective(tracked &self)
+        -> (tracked inv: &ObjectiveInvariant<SpscKey<R, E, V>, SpscParts<R, E, V>, SpscInterval>)
+        ensures inv.constant() == self.spsc_key(), inv.namespace() == self.namespace(),
+    {
+        &self.inv
+    }
+
+    pub(in crate::queues) proof fn into_inner(tracked self) -> (tracked value: LiveParts<R, E, V>)
+        requires self.is_bounded(),
+        ensures LiveInterval::inv(self.constant(), value),
+        opens_invariants [self.namespace()]
+    {
+        let ghost key = self.spsc_key();
+        let tracked state = self.inv.into_inner();
+        spsc_into_bounded(state, key)
+    }
+}
 
 pub(in crate::queues) proof fn physical_parts_valid<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, parts: PhysicalParts<R, E, V>,
@@ -242,7 +337,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
 ) -> (tracked out: (PhysicalParts<R, E, V>, Option<R>))
     requires
         PhysicalInterval::inv(key, parts),
-        old(owner).id() == key.reader, !old(owner)@.claimed(),
+        old(owner).id() == key.reader, !old(owner)@.claimed(), !old(owner)@.taken, !old(owner)@.front_parked,
         before.contains(old(owner)@.seen),
         read.order == Ordering::Acquire,
         load_acquire(parts.1.0[key.index(old(owner)@.ticket)].0, before, after,
@@ -252,6 +347,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         final(owner).id() == old(owner).id(),
         final(owner)@.seen == old(owner)@.seen, final(owner)@.loan_floor == old(owner)@.loan_floor,
         final(owner)@.published == old(owner)@.published,
+        !final(owner)@.taken,
         observed == key.vacancy || (key.payload)(observed),
         out.0.1.0 == parts.1.0, out.0.1.1.0@ == parts.1.1.0@,
         out.0.1.1.1.1 == parts.1.1.1.1,
@@ -264,6 +360,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         }),
         out.1.is_none() ==> out.0 == parts && final(owner)@ == old(owner)@ && observed == key.vacancy,
         out.1 matches Some(right) ==> {
+            &&& !final(owner)@.republished
             &&& final(owner)@.ticket == old(owner)@.ticket + 1
             &&& final(owner)@.claim == Some(FrontClaim {
                 slot: parts.1.0[key.index(old(owner)@.ticket)].0.loc(),
@@ -307,7 +404,7 @@ pub(in crate::queues) proof fn receive<R: Objective, E: Objective, V>(
         let ghost claim = FrontClaim {
             slot: point.loc(), stamp: read.timestamp, history: (key.claim_history)(point),
         };
-        reader.update(owner, ReaderProgress { ticket: ticket + 1, claim: Some(claim), ..owner@ });
+        reader.update(owner, ReaderProgress { ticket: ticket + 1, claim: Some(claim), republished: false, ..owner@ });
         assert forall |i: usize| #[trigger] publication.contains_key(i) implies
             agrees_with_window(key, window, cells, publication, i) by {
             assert(agrees_with_window(key, snapshot, cells, publication, i));
@@ -355,7 +452,7 @@ pub(in crate::queues) proof fn advance_claim_view<R: Objective, E: Objective, V>
     assert forall |i: usize| i < key.window.cells.len() implies {
         let cell = #[trigger] cells[i];
         &&& cell_valid(key, i, cell, current(publication@, i), seen@)
-        &&& vacancy_origin(key, window, i, cell)
+        &&& !publication@.contains_key(i) ==> vacancy_origin(key, window, i, cell)
     } by {
         assert(cell_valid(key, i, cells[i], current(publication@, i), prior.seen));
         ThreadView::contains_trans(seen@, prior.seen, cells[i].1@.1);
@@ -432,12 +529,15 @@ pub(in crate::queues) proof fn finish_clear<R: Objective, E: Objective, V>(
     assert forall |i: usize| i < key.window.cells.len() implies {
         let cell = #[trigger] cells[i];
         &&& cell_valid(key, i, cell, current(remaining, i), after)
-        &&& vacancy_origin(key, window, i, cell)
+        &&& !remaining.contains_key(i) ==> vacancy_origin(key, window, i, cell)
     } by {
         if i != index {
             assert(previous_cells[i] == cells[i]);
             assert(cell_valid(key, i, previous_cells[i], current(publication, i), previous.seen));
-            assert(vacancy_origin(key, snapshot, i, previous_cells[i]));
+            if !remaining.contains_key(i) {
+                assert(!publication.contains_key(i));
+                assert(vacancy_origin(key, snapshot, i, previous_cells[i]));
+            }
         }
     };
     assert forall |i: usize| #[trigger] remaining.contains_key(i) implies
@@ -531,6 +631,7 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
             &&& after.end() == before.end() + 1 && after.first() == before.first()
             &&& after.head == before.head && after.tickets == before.tickets
             &&& after.retired == before.retired && after.claim == before.claim
+            &&& after.taken == before.taken && after.republished == before.republished
             &&& after.reservation().is_none()
         }),
         ({
@@ -583,24 +684,39 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
         distinct_slots(key, earlier, ticket);
     };
     assert(cells[index] == owned[index]);
+    if snapshot.taken.is_some() {
+        let taken_ticket = snapshot.first() - 1;
+        distinct_slots(key, taken_ticket, ticket);
+        assert(key.index(taken_ticket) != index);
+    }
     let tracked role = window.release_slot(key.window, right, &owned.tracked_borrow(index).0,
         prior, word, release, reserved);
     let ghost updated = publication.insert(index, (ticket, full));
-    assert forall |i: usize| #[trigger] vacant.contains_key(i)
-        <==> i < key.window.cells.len() && !updated.contains_key(i) by {
+    assert forall |i: usize| {
+        let empty = i < key.window.cells.len() && !updated.contains_key(i);
+        let taken = window.taken.is_some() && i == key.index(window.first() - 1);
+        &&& #[trigger] vacant.contains_key(i) ==> empty && !taken
+        &&& empty && !taken ==> vacant.contains_key(i)
+    } by {
         if i != index {
-            assert(vacant.contains_key(i) <==> i < key.window.cells.len() && !publication.contains_key(i));
+            let old_empty = i < key.window.cells.len() && !publication.contains_key(i);
+            let old_taken = snapshot.taken.is_some() && i == key.index(snapshot.first() - 1);
+            assert(vacant.contains_key(i) ==> old_empty && !old_taken);
+            assert(old_empty && !old_taken ==> vacant.contains_key(i));
         }
     };
     assert forall |i: usize| i < key.window.cells.len() implies {
         let cell = #[trigger] cells[i];
         &&& cell_valid(key, i, cell, current(updated, i), reader@.seen)
-        &&& vacancy_origin(key, window, i, cell)
+        &&& !updated.contains_key(i) ==> vacancy_origin(key, window, i, cell)
     } by {
-        assert(vacancy_origin(key, snapshot, i, old_cells[i]));
         if i != index {
             assert(old_cells[i] == cells[i]);
             assert(cell_valid(key, i, old_cells[i], current(publication, i), reader@.seen));
+            if !updated.contains_key(i) {
+                assert(!publication.contains_key(i));
+                assert(vacancy_origin(key, snapshot, i, old_cells[i]));
+            }
         }
     };
     assert forall |i: usize| #[trigger] updated.contains_key(i)
@@ -678,6 +794,14 @@ pub(in crate::queues) proof fn producer_sees_vacancy<R: Objective, E: Objective,
     if let Some((front, _)) = parts.1.1.1.0.1@ {
         distinct_slots(key, window.first() - 1, window.end());
         assert(front != i);
+    }
+    if window.taken.is_some() {
+        distinct_slots(key, window.first() - 1, window.end());
+        assert(key.index(window.first() - 1) != i);
+    }
+    if let Some(rt) = window.republished {
+        distinct_slots(key, rt, window.end());
+        assert(key.index(rt) != i);
     }
     let (point, receipt) = parts.1.0[i];
     assert(all_cells(parts.1.0, parts.1.1.1.0.1@)[i] == parts.1.0[i]);

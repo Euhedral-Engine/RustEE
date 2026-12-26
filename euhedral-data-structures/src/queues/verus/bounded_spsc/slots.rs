@@ -4,7 +4,7 @@
 use super::{BoundedKey, Claim, RearReservation, ReservedTicket, Window};
 use crate::queues::chunk::SlotStorage;
 use crate::queues::core::Core;
-use crate::queues::role_access::RoleRight;
+use crate::queues::role_access::{RoleFlag, RoleRight};
 use crate::queues::sp_access::verus::HeadFloor;
 use crate::queues::verus::bounded_fifo::{append, remove_front};
 use crate::queues::verus::bounded_reuse_view::{
@@ -40,7 +40,37 @@ impl<R> Window<R> {
             final(self).head == old(self).head, final(self).tickets == old(self).tickets,
             final(self).first() == old(self).first(), final(self).end() == old(self).end(),
             final(self).rights == old(self).rights, final(self).retired == old(self).retired,
-            final(self).claim == old(self).claim, final(self).cleared == old(self).cleared,
+            final(self).claim == old(self).claim, final(self).parked_claim == old(self).parked_claim,
+            final(self).taken == old(self).taken,
+            final(self).republished == old(self).republished, final(self).cleared == old(self).cleared,
+            final(self).released == old(self).released,
+            final(self).end() - key.cells.len() < floor.position / 2,
+    {
+        assert(self.head.positions()[floor.stamp] % 2 == 0);
+        let ticket = self.end();
+        self.reserved = Some(ReservedTicket { ticket });
+        RearReservation { key, ticket, role }
+    }
+
+    /// Cached credit from a published head excludes the previous generation of the rear slot.
+    pub(in crate::queues) proof fn reserve_spsc(
+        tracked &mut self, producer_flag: RoleFlag, key: BoundedKey, floor: HeadFloor, tracked role: RoleRight,
+    ) -> (tracked reservation: RearReservation)
+        requires
+            old(self).valid(key), old(self).reservation().is_none(),
+            role.matches(&producer_flag),
+            floor.matches(old(self).head),
+            old(self).tickets.positions().epoch == floor.position + 2 * key.capacity,
+            2 * old(self).end() < old(self).tickets.positions().epoch,
+        ensures
+            final(self).valid(key), final(self).reservation() == Some(old(self).end()),
+            reservation.matches(key, old(self).end()), reservation.role() == role,
+            final(self).head == old(self).head, final(self).tickets == old(self).tickets,
+            final(self).first() == old(self).first(), final(self).end() == old(self).end(),
+            final(self).rights == old(self).rights, final(self).retired == old(self).retired,
+            final(self).claim == old(self).claim, final(self).parked_claim == old(self).parked_claim,
+            final(self).taken == old(self).taken,
+            final(self).republished == old(self).republished, final(self).cleared == old(self).cleared,
             final(self).released == old(self).released,
             final(self).end() - key.cells.len() < floor.position / 2,
     {
@@ -86,6 +116,8 @@ impl<R> Window<R> {
             final(self).valid(key), final(self).reservation().is_none(), final(self).released == old(self).released + 1,
             role == reservation.role(), final(self).retired == old(self).retired,
             final(self).cleared == old(self).cleared, final(self).claim == old(self).claim,
+            final(self).parked_claim == old(self).parked_claim,
+            final(self).taken == old(self).taken, final(self).republished == old(self).republished,
             final(self).head == old(self).head, final(self).tickets == old(self).tickets,
             final(self).first() == old(self).first(), final(self).end() == old(self).end() + 1,
             final(self).rights == old(self).rights.insert(old(self).end(), (right, Ghost(receipt.timestamp))),
@@ -102,7 +134,7 @@ impl<R> Window<R> {
         tracked &mut self, key: BoundedKey, ticket: int, tracked point: &AtomicPointsTo<V>,
         observed: V, start: ThreadView, after: ThreadView, read: LoadData,
     ) -> (tracked right: R)
-        requires old(self).valid(key), old(self).claim.is_none(),
+        requires old(self).valid(key), old(self).claim.is_none(), old(self).taken.is_none(),
             ticket == old(self).first() < old(self).end(),
             point.loc() == key.cells[ticket % key.cells.len() as int],
             read.order == Ordering::Acquire, read.timestamp == old(self).rights[ticket].1@,
@@ -110,6 +142,9 @@ impl<R> Window<R> {
         ensures
             final(self).valid(key),
             final(self).claim == Some(Claim { loc: point.loc(), stamp: read.timestamp }),
+            !final(self).parked_claim,
+            final(self).taken.is_none(),
+            final(self).republished.is_none(),
             final(self).head == old(self).head, final(self).tickets == old(self).tickets,
             final(self).first() == ticket + 1, final(self).end() == old(self).end(),
             final(self).rights == old(self).rights.remove(ticket), right == old(self).rights[ticket].0,
@@ -121,7 +156,140 @@ impl<R> Window<R> {
         let end = self.end();
         let tracked (right, _) = remove_front(&mut self.rights, ticket, end);
         self.claim = Some(Claim { loc: point.loc(), stamp: read.timestamp });
+        self.republished = None;
         right
+    }
+
+    pub(in crate::queues) proof fn give_back_front(
+        tracked &mut self, key: BoundedKey, tracked right: R, stamp: nat, repub: bool,
+    )
+        requires
+            old(self).valid(key),
+            old(self).claim matches Some(c) && c.stamp == stamp,
+            !old(self).parked_claim,
+        ensures
+            final(self).valid(key),
+            final(self).claim.is_none(),
+            !final(self).parked_claim,
+            final(self).taken.is_none(),
+            final(self).republished == if repub { Some(old(self).first() - 1) } else { None },
+            final(self).head == old(self).head, final(self).tickets == old(self).tickets,
+            final(self).first() == old(self).first() - 1, final(self).end() == old(self).end(),
+            final(self).rights == old(self).rights.insert(old(self).first() - 1, (right, Ghost(stamp))),
+            final(self).retired == old(self).retired,
+            final(self).reservation() == old(self).reservation(),
+            final(self).released == old(self).released,
+            final(self).cleared == old(self).cleared,
+    {
+        let ticket = self.head_ticket() + self.cleared;
+        self.rights.tracked_insert(ticket, (right, Ghost(stamp)));
+        self.claim = None;
+        self.republished = if repub { Some(ticket) } else { None };
+    }
+
+    pub(in crate::queues) proof fn take_claimed<V>(
+        tracked &mut self, key: BoundedKey, tracked point: &AtomicPointsTo<V>,
+        prior: AtomicPointsTo<V>, vacancy: V, clear: StoreData, seen: ThreadView,
+    )
+        requires
+            old(self).valid(key), old(self).claim.is_some(), !old(self).parked_claim,
+            old(self).claim.unwrap().loc == point.loc(),
+            prior.hist().is_max_timestamp(old(self).claim.unwrap().stamp),
+            sees_latest(*point, seen, clear.timestamp),
+            clear.order == Ordering::Relaxed,
+            store_insert_history(prior, *point, vacancy, clear.timestamp, clear.message_view),
+        ensures
+            final(self).valid(key),
+            final(self).claim.is_none(),
+            !final(self).parked_claim,
+            final(self).taken == Some(SlotRetirement {
+                loc: point.loc(), ticket: old(self).head_ticket() + old(self).cleared,
+                clear: clear.timestamp, seen,
+            }),
+            final(self).republished.is_none(),
+            final(self).cleared == old(self).cleared,
+            final(self).head == old(self).head, final(self).tickets == old(self).tickets,
+            final(self).first() == old(self).first(), final(self).end() == old(self).end(),
+            final(self).rights == old(self).rights, final(self).retired == old(self).retired,
+            final(self).reservation() == old(self).reservation(), final(self).released == old(self).released,
+            front_history(*point, clear.timestamp, vacancy, None),
+    {
+        let ticket = self.head_ticket() + self.cleared;
+        let retirement = SlotRetirement {
+            loc: point.loc(), ticket, clear: clear.timestamp, seen,
+        };
+        record_retirement(prior, *point, self.claim.unwrap().stamp, vacancy, clear);
+        self.claim = None;
+        self.taken = Some(retirement);
+        self.republished = None;
+    }
+
+    pub(in crate::queues) proof fn retire_taken(
+        tracked &mut self, key: BoundedKey,
+    )
+        requires
+            old(self).valid(key), old(self).taken.is_some(),
+        ensures
+            final(self).valid(key),
+            final(self).claim.is_none(),
+            !final(self).parked_claim,
+            final(self).taken.is_none(),
+            final(self).republished.is_none(),
+            final(self).cleared == old(self).cleared + 1,
+            final(self).head == old(self).head, final(self).tickets == old(self).tickets,
+            final(self).first() == old(self).first(), final(self).end() == old(self).end(),
+            final(self).rights == old(self).rights,
+            final(self).reservation() == old(self).reservation(), final(self).released == old(self).released,
+            final(self).retired == old(self).retired.insert(
+                (old(self).head_ticket() + old(self).cleared) % key.cells.len() as int,
+                Ghost(old(self).taken.unwrap()),
+            ),
+    {
+        let ticket = self.head_ticket() + self.cleared;
+        let index = ticket % key.cells.len() as int;
+        let retirement = self.taken.unwrap();
+        assert(self.head.positions().contains_key(self.head.tip()));
+        clear_before_head_commit(self.head, retirement);
+        self.retired.tracked_insert(index, Ghost(retirement));
+        self.taken = None;
+        self.cleared = self.cleared + 1;
+        assert forall |i: int| #[trigger] self.retired.contains_key(i)
+            implies self.valid_retirement(key, i) by {
+            if i != index {
+                assert(old(self).retired.contains_key(i));
+                assert(old(self).valid_retirement(key, i));
+            } else {
+                assert(0 <= ticket % (key.cells.len() as int) < key.cells.len());
+            }
+        };
+    }
+
+    pub(in crate::queues) proof fn republish_taken<V>(
+        tracked &mut self, key: BoundedKey, tracked right: R, tracked point: &AtomicPointsTo<V>,
+        prior: AtomicPointsTo<V>, published: V, receipt: StoreData,
+    )
+        requires
+            old(self).valid(key), old(self).taken.is_some(),
+            point.loc() == old(self).taken.unwrap().loc,
+            receipt.order == Ordering::Release, point.hist().is_max_timestamp(receipt.timestamp),
+            store_insert_history(prior, *point, published, receipt.timestamp, receipt.message_view),
+        ensures
+            final(self).valid(key),
+            final(self).claim.is_none(),
+            !final(self).parked_claim,
+            final(self).taken.is_none(),
+            final(self).republished == Some(old(self).first() - 1),
+            final(self).cleared == old(self).cleared,
+            final(self).head == old(self).head, final(self).tickets == old(self).tickets,
+            final(self).first() == old(self).first() - 1, final(self).end() == old(self).end(),
+            final(self).rights == old(self).rights.insert(old(self).first() - 1, (right, Ghost(receipt.timestamp))),
+            final(self).retired == old(self).retired,
+            final(self).reservation() == old(self).reservation(), final(self).released == old(self).released,
+    {
+        let ticket = self.head_ticket() + self.cleared;
+        self.rights.tracked_insert(ticket, (right, Ghost(receipt.timestamp)));
+        self.taken = None;
+        self.republished = Some(ticket);
     }
 
     pub(in crate::queues) proof fn clear_front<V>(
@@ -129,13 +297,14 @@ impl<R> Window<R> {
         prior: AtomicPointsTo<V>, vacancy: V, clear: StoreData, seen: ThreadView,
     )
         requires
-            old(self).valid(key), old(self).claim.is_some(),
+            old(self).valid(key), old(self).claim.is_some(), !old(self).parked_claim,
             old(self).claim.unwrap().loc == point.loc(),
             prior.hist().is_max_timestamp(old(self).claim.unwrap().stamp),
             sees_latest(*point, seen, clear.timestamp),
             clear.order == Ordering::Relaxed,
             store_insert_history(prior, *point, vacancy, clear.timestamp, clear.message_view),
-        ensures final(self).valid(key), final(self).claim.is_none(), final(self).cleared == old(self).cleared + 1,
+        ensures final(self).valid(key), final(self).claim.is_none(), !final(self).parked_claim, final(self).taken.is_none(),
+            final(self).republished == old(self).republished, final(self).cleared == old(self).cleared + 1,
             final(self).head == old(self).head, final(self).tickets == old(self).tickets,
             final(self).first() == old(self).first(), final(self).end() == old(self).end(),
             final(self).rights == old(self).rights,
@@ -169,6 +338,54 @@ impl<R> Window<R> {
                 assert(0 <= ticket % (key.cells.len() as int) < key.cells.len());
             }
         };
+    }
+
+    pub(in crate::queues) proof fn park_claimed_front(tracked &mut self, key: BoundedKey)
+        requires
+            old(self).valid(key),
+            old(self).claim.is_some(),
+            !old(self).parked_claim,
+            old(self).cleared == 0,
+        ensures
+            final(self).valid(key),
+            final(self).parked_claim,
+            final(self).claim == old(self).claim,
+            final(self).taken == old(self).taken,
+            final(self).republished == old(self).republished,
+            final(self).head == old(self).head,
+            final(self).tickets == old(self).tickets,
+            final(self).first() == old(self).first(),
+            final(self).end() == old(self).end(),
+            final(self).rights == old(self).rights,
+            final(self).retired == old(self).retired,
+            final(self).reservation() == old(self).reservation(),
+            final(self).released == old(self).released,
+            final(self).cleared == old(self).cleared,
+    {
+        self.parked_claim = true;
+    }
+
+    pub(in crate::queues) proof fn unpark_claimed_front(tracked &mut self, key: BoundedKey)
+        requires
+            old(self).valid(key),
+            old(self).parked_claim,
+        ensures
+            final(self).valid(key),
+            !final(self).parked_claim,
+            final(self).claim == old(self).claim,
+            final(self).taken == old(self).taken,
+            final(self).republished == old(self).republished,
+            final(self).head == old(self).head,
+            final(self).tickets == old(self).tickets,
+            final(self).first() == old(self).first(),
+            final(self).end() == old(self).end(),
+            final(self).rights == old(self).rights,
+            final(self).retired == old(self).retired,
+            final(self).reservation() == old(self).reservation(),
+            final(self).released == old(self).released,
+            final(self).cleared == old(self).cleared,
+    {
+        self.parked_claim = false;
     }
 
 }

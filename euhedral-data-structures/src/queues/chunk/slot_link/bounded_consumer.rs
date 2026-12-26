@@ -28,6 +28,8 @@ use crate::queues::verus::bounded_physical::{
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::{FrontRead, record_front_reacquire};
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_spsc::{spsc_borrow_bounded, spsc_bounded, spsc_into_bounded};
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
@@ -53,7 +55,9 @@ impl ByteTag {
             Tracked(reader): Tracked<&mut PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
             -> out: (Tracked<Option<R>>, Ghost<FrontRead<u8>>, Tracked<Option<ClaimedPublication<R, u8>>>)
         requires
+            shared.is_bounded(),
             old(reader).id() == shared.constant().reader, old(reader)@.at_published_head(),
+            !old(reader)@.republished, !old(reader)@.front_parked,
             !old(reader)@.parked, old(view)@.contains(old(reader)@.seen),
             shared.constant().index(old(reader)@.ticket) < shared.constant().window.cells.len(),
             self.loc() == shared.constant().window.cells[shared.constant().index(old(reader)@.ticket) as int],
@@ -74,6 +78,7 @@ impl ByteTag {
             final(reader).id() == old(reader).id(),
             final(reader)@.published == old(reader)@.published,
             final(reader)@.seen == old(reader)@.seen, !final(reader)@.loaned(), !final(reader)@.parked,
+            !final(reader)@.taken, !final(reader)@.front_parked, final(reader)@.republished == old(reader)@.republished,
             final(view)@.contains(old(view)@),
             out.0@.is_none() ==> final(reader)@ == old(reader)@,
             out.0@.is_some() ==> {
@@ -90,7 +95,8 @@ impl ByteTag {
         proof_decl! { let tracked owned; let ghost receipt; let tracked claimed; }
         let result = verus_exec_expr! {{
             let observed;
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 let ghost index = key.index(reader@.ticket);
                 let ghost before = view@;
@@ -108,7 +114,7 @@ impl ByteTag {
                 proof {
                     let tracked (next, transferred, Ghost(load), claim) =
                         receive_live(key, live, reader, before, view@, raw, read);
-                    live = next;
+                    spsc = spsc_bounded(key, next);
                     owned = transferred;
                     receipt = load;
                     claimed = claim;
@@ -136,6 +142,7 @@ impl PointerTag {
             Ghost(previous): Ghost<Option<FrontRead<*mut u8>>>
             -> out: (Tracked<Option<R>>, Ghost<FrontRead<*mut u8>>, Tracked<Option<ClaimedPublication<R, *mut u8>>>)
         requires
+            shared.is_bounded(),
             old(reader).id() == shared.constant().reader, !old(reader)@.parked,
             old(view)@.contains(old(reader)@.seen),
             shared.constant().index(old(reader)@.published) < shared.constant().window.cells.len(),
@@ -152,7 +159,7 @@ impl PointerTag {
                 &&& *retained.unwrap() == prior.point &&& old(view)@.contains(prior.after)
                 &&& (shared.constant().payload)(prior.word)
             } else {
-                old(reader)@.at_published_head()
+                old(reader)@.at_published_head() && !old(reader)@.republished && !old(reader)@.front_parked
             },
         ensures
             out.1@.at(self.loc(), old(reader)@.published, shared.constant().index(old(reader)@.published),
@@ -173,6 +180,7 @@ impl PointerTag {
             final(reader)@.published == old(reader)@.published,
             final(reader)@.seen == old(reader)@.seen, !final(reader)@.parked,
             final(reader)@.loaned() == old(reader)@.loaned(),
+            !final(reader)@.taken, final(reader)@.front_parked == old(reader)@.front_parked, final(reader)@.republished == old(reader)@.republished,
             previous matches Some(prior) ==> {
                 &&& out.0@.is_none()
                 &&& out.1@.point == prior.point
@@ -196,7 +204,8 @@ impl PointerTag {
         proof_decl! { let tracked owned; let ghost receipt; let tracked claimed; }
         let result = verus_exec_expr! {{
             let observed;
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 let ghost index = key.index(reader@.published);
                 let ghost before = view@;
@@ -222,10 +231,11 @@ impl PointerTag {
                         receipt = record_front_reacquire(prior, key.vacancy, before, view@, raw, read);
                         owned = None;
                         claimed = None;
+                        spsc = spsc_bounded(key, live);
                     } else {
                         let tracked (next, transferred, Ghost(load), claim) =
                             receive_live(key, live, reader, before, view@, raw, read);
-                        live = next;
+                        spsc = spsc_bounded(key, next);
                         owned = transferred;
                         receipt = load;
                         claimed = claim;
@@ -253,6 +263,7 @@ impl PointerTag {
             Ghost(acquired): Ghost<FrontRead<*mut u8>>
             -> read: (Ghost<AtomicPointsTo<*mut u8>>, Ghost<LoadData>)
         requires
+            shared.is_bounded(),
             reader.id() == shared.constant().reader,
             shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
             acquired.at(self.loc(), reader@.ticket - 1, shared.constant().index(reader@.ticket - 1),
@@ -275,12 +286,13 @@ impl PointerTag {
         proof_decl! { let ghost loaded; let ghost previous; }
         let result = verus_exec_expr! {{
             let observed;
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = spsc_borrow_bounded(&spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 let ghost index = key.index(reader@.ticket - 1);
                 let ghost before = view@;
                 let ghost full;
-                proof { full = claimed_front(key, &live, reader); }
+                proof { full = claimed_front(key, live, reader); }
                 let tracked (point, _) = live.0.1.0.tracked_borrow(index);
                 proof {
                     assert(*point == acquired.point);
@@ -325,6 +337,7 @@ impl ByteTag {
             Tracked(vacancy): Tracked<TaggedVacancy<T>>, Ghost(slots): Ghost<Seq<TaggedSlot<T>>>
             -> clear: Ghost<(AtomicPointsTo<u8>, AtomicPointsTo<u8>, StoreData)>
         requires
+            shared.is_bounded(),
             old(reader).id() == shared.constant().reader, !old(reader)@.parked,
             shared.constant().claim_history == (|point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point))),
             shared.constant().vacancy == EMPTY,
@@ -354,7 +367,8 @@ impl ByteTag {
     pub(in crate::queues::chunk) unsafe fn clear_claimed<T, R: Objective>(&self) {
         proof_decl! { let ghost clear; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 let ghost index = key.index(reader@.ticket - 1);
                 let ghost before = view@;
@@ -379,8 +393,8 @@ impl ByteTag {
                     cells.tracked_insert(index, (point, empty));
                     assert(cells =~= prior.0.1.0.insert(index, (clear.1, empty)));
                     match_tagged_vacancy(slots, index, vacancy, view@);
-                    live = finish_clear_live(key, prior, ((words, (cells, publications)), (writer, (parked, journal))),
-                        reader, write, before, view@, vacancy);
+                    spsc = spsc_bounded(key, finish_clear_live(key, prior, ((words, (cells, publications)), (writer, (parked, journal))),
+                        reader, write, before, view@, vacancy));
                 }
             });
         }};
@@ -411,6 +425,7 @@ impl PointerTag {
             Ghost(acquired): Ghost<FrontRead<*mut u8>>
             -> clear: Ghost<(AtomicPointsTo<*mut u8>, AtomicPointsTo<*mut u8>, StoreData)>
         requires
+            shared.is_bounded(),
             old(reader).id() == shared.constant().reader, !old(reader)@.parked,
             shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
             shared.constant().vacancy == ptr::null_mut::<u8>(),
@@ -438,7 +453,8 @@ impl PointerTag {
         let vacant_word = ptr::null_mut::<u8>();
         proof_decl! { let ghost clear; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 let ghost index = key.index(reader@.ticket - 1);
                 let ghost before = view@;
@@ -463,8 +479,8 @@ impl PointerTag {
                     cells.tracked_insert(index, (point, empty));
                     assert(cells =~= prior.0.1.0.insert(index, (clear.1, empty)));
                     let tracked vacancy = ();
-                    live = finish_clear_live(key, prior, ((words, (cells, publications)), (writer, (parked, journal))),
-                        reader, write, before, view@, vacancy);
+                    spsc = spsc_bounded(key, finish_clear_live(key, prior, ((words, (cells, publications)), (writer, (parked, journal))),
+                        reader, write, before, view@, vacancy));
                 }
             });
         }};

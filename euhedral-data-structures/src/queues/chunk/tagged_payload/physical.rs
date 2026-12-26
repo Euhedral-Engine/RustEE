@@ -1,12 +1,13 @@
 // verus: proven
 //! Objective custody of the physical tagged slot publication.
 
-use super::{FULL, Ordering, PublishedValue, StoreData, TaggedSlot};
+use super::{EMPTY, FULL, Ordering, PublishedValue, ReadableValue, StoreData, TaggedSlot};
 use crate::queues::chunk::retirement::packet::TaggedTerminal;
 use crate::queues::chunk::retirement::packet::{prepare_complete, tagged_key};
 use crate::queues::chunk::retirement::sealed::SlotRetirement;
 use crate::queues::chunk::retirement::slots::pack_tagged;
 use crate::queues::chunk::tagged_allocation::{self, TaggedInitialization, tagged_vacancy};
+use crate::queues::consumer_reader::{ClaimedHistory, FrontClaim};
 use crate::queues::core::Core;
 use crate::queues::core::assembly::activation::BoundedStart;
 use crate::queues::core::assembly::activation::physical::physical_cells;
@@ -23,9 +24,13 @@ use crate::queues::verus::bounded_physical::{
     PhysicalInvariant, PhysicalKey, PhysicalReader, ReaderProgress,
 };
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
-use crate::queues::verus::front_history::FrontMessage;
+use crate::queues::verus::front_history::{FrontMessage, front_history};
 use crate::queues::verus::publication_registry::PublicationInstance;
 use crate::queues::verus::publication_registry::{EnqueuedPublication, stored_agrees_with};
+use crate::queues::verus::sp_credit::sees_latest;
+use crate::queues::verus::spsc_front_park::{
+    BoundedFrontPark, ParkedFrontEntry, new_bounded_front_park, spsc_front_park_namespace,
+};
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::cell::CellId;
@@ -41,7 +46,125 @@ pub tracked struct TaggedBoundedState<T> {
     ghost values: Seq<TaggedSlot<T>>,
     tracked slots: PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>,
     tracked registry: PublicationInstance,
+    tracked front_park: BoundedFrontPark<ReadableValue<T>, PublicationParts<T>, u8>,
 }
+
+/// Validity of an unwrapped tagged front entry parked in namespace 24 (bounded or growing).
+pub(in crate::queues) closed spec fn tagged_parked_front_valid<T>(
+    slots: Seq<TaggedSlot<T>>,
+    registry: InstanceId,
+    fc: FrontClaim,
+    pv: ThreadView,
+    entry: ParkedFrontEntry<ReadableValue<T>, PublicationParts<T>, u8>,
+) -> bool {
+    &&& 0 <= entry.ticket
+    &&& entry.index < slots.len()
+    &&& entry.index as int == entry.ticket % slots.len() as int
+    &&& entry.point.loc() == slots[entry.index as int].state.loc()
+    &&& fc == (FrontClaim {
+        slot: entry.point.loc(),
+        stamp: entry.message.stamp,
+        history: ClaimedHistory::Tag(Ghost(entry.point)),
+    })
+    &&& entry.claim.registry() == registry
+    &&& entry.claim.record().ticket == entry.ticket
+    &&& entry.claim.record().cell == entry.point.loc()
+    &&& entry.claim.record().payload.0.value().value() == entry.readable.item()
+    &&& (!entry.was_republished ==> entry.claim.record().message == entry.message)
+    &&& entry.readable.matches(&slots[entry.index as int], entry.point)
+    &&& entry.readable.receipt().timestamp == entry.message.stamp
+    &&& entry.readable.receipt().message_view == entry.message.message
+    &&& entry.message.word == FULL
+    &&& front_history(entry.point, entry.empty_stamp, EMPTY, Some(entry.message))
+    &&& sees_latest(entry.point, entry.seen, entry.message.stamp)
+    &&& entry.seen.contains(entry.message.message)
+    &&& pv.contains(entry.seen)
+}
+
+pub(in crate::queues::chunk) proof fn tagged_parked_front_valid_later<T>(
+    slots: Seq<TaggedSlot<T>>,
+    registry: InstanceId,
+    fc: FrontClaim,
+    earlier: ThreadView,
+    later: ThreadView,
+    entry: ParkedFrontEntry<ReadableValue<T>, PublicationParts<T>, u8>,
+)
+    requires
+        tagged_parked_front_valid(slots, registry, fc, earlier, entry),
+        later.contains(earlier),
+    ensures
+        tagged_parked_front_valid(slots, registry, fc, later, entry),
+{
+    ThreadView::contains_trans(later, earlier, entry.seen);
+}
+
+pub(in crate::queues::chunk) proof fn prove_tagged_parked_front<T>(
+    slots: Seq<TaggedSlot<T>>,
+    registry: InstanceId,
+    fc: FrontClaim,
+    pv: ThreadView,
+    entry: ParkedFrontEntry<ReadableValue<T>, PublicationParts<T>, u8>,
+)
+    requires
+        0 <= entry.ticket,
+        entry.index < slots.len(),
+        entry.index as int == entry.ticket % slots.len() as int,
+        entry.point.loc() == slots[entry.index as int].state.loc(),
+        fc == (FrontClaim {
+            slot: entry.point.loc(),
+            stamp: entry.message.stamp,
+            history: ClaimedHistory::Tag(Ghost(entry.point)),
+        }),
+        entry.claim.registry() == registry,
+        entry.claim.record().ticket == entry.ticket,
+        entry.claim.record().cell == entry.point.loc(),
+        entry.claim.record().payload.0.value().value() == entry.readable.item(),
+        (!entry.was_republished ==> entry.claim.record().message == entry.message),
+        entry.readable.matches(&slots[entry.index as int], entry.point),
+        entry.readable.receipt().timestamp == entry.message.stamp,
+        entry.readable.receipt().message_view == entry.message.message,
+        entry.message.word == FULL,
+        front_history(entry.point, entry.empty_stamp, EMPTY, Some(entry.message)),
+        sees_latest(entry.point, entry.seen, entry.message.stamp),
+        entry.seen.contains(entry.message.message),
+        pv.contains(entry.seen),
+    ensures
+        tagged_parked_front_valid(slots, registry, fc, pv, entry),
+{}
+
+pub(in crate::queues::chunk) proof fn tagged_parked_front_facts<T>(
+    slots: Seq<TaggedSlot<T>>,
+    registry: InstanceId,
+    fc: FrontClaim,
+    pv: ThreadView,
+    entry: ParkedFrontEntry<ReadableValue<T>, PublicationParts<T>, u8>,
+)
+    requires
+        tagged_parked_front_valid(slots, registry, fc, pv, entry),
+    ensures
+        0 <= entry.ticket,
+        entry.index < slots.len(),
+        entry.index as int == entry.ticket % slots.len() as int,
+        entry.point.loc() == slots[entry.index as int].state.loc(),
+        fc == (FrontClaim {
+            slot: entry.point.loc(),
+            stamp: entry.message.stamp,
+            history: ClaimedHistory::Tag(Ghost(entry.point)),
+        }),
+        entry.claim.registry() == registry,
+        entry.claim.record().ticket == entry.ticket,
+        entry.claim.record().cell == entry.point.loc(),
+        entry.claim.record().payload.0.value().value() == entry.readable.item(),
+        (!entry.was_republished ==> entry.claim.record().message == entry.message),
+        entry.readable.matches(&slots[entry.index as int], entry.point),
+        entry.readable.receipt().timestamp == entry.message.stamp,
+        entry.readable.receipt().message_view == entry.message.message,
+        entry.message.word == FULL,
+        front_history(entry.point, entry.empty_stamp, EMPTY, Some(entry.message)),
+        sees_latest(entry.point, entry.seen, entry.message.stamp),
+        entry.seen.contains(entry.message.message),
+        pv.contains(entry.seen),
+{}
 
 
 
@@ -156,6 +279,7 @@ impl<T> TaggedBoundedState<T> {
         &&& key.records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
             records(data, i, right, point, message))
         &&& key.vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView| tagged_vacancy(data, i, right, seen))
+        &&& key.same_item == (|a: PublicationParts<T>, b: PublicationParts<T>| a.0.value().value() == b.0.value().value())
     }
 
     pub(in crate::queues) closed spec fn registry_id(&self) -> InstanceId { self.registry.id() }
@@ -172,12 +296,30 @@ impl<T> TaggedBoundedState<T> {
 
     pub(in crate::queues) closed spec fn matches_physical_slots(&self) -> bool {
         let key = self.shared_key();
+        &&& self.slots.is_bounded()
         &&& self.has_typed_custody()
         &&& key.registry == Some(self.registry.id())
+        &&& self.front_park.namespace() == spsc_front_park_namespace()
+        &&& self.front_park.constant().park_token == key.front_park
+        &&& self.front_park.constant().entry_valid == (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<ReadableValue<T>, PublicationParts<T>, u8>|
+            tagged_parked_front_valid(self.slot_values(), self.registry.id(), fc, pv, entry))
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: TaggedSlot<T>| slot.bounded_word())
         &&& key.vacancy == crate::queues::queue_utils::EMPTY
         &&& key.payload == crate::queues::chunk::tagged_allocation::tagged_payload_word()
         &&& key.claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point)))
+    }
+
+    pub(in crate::queues::chunk) proof fn borrow_front_park<'a>(
+        tracked &'a self,
+    ) -> (tracked park: &'a BoundedFrontPark<ReadableValue<T>, PublicationParts<T>, u8>)
+        requires self.matches_physical_slots(),
+        ensures
+            park.namespace() == spsc_front_park_namespace(),
+            park.constant().park_token == self.shared_key().front_park,
+            park.constant().entry_valid == (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<ReadableValue<T>, PublicationParts<T>, u8>|
+                tagged_parked_front_valid(self.slot_values(), self.registry_id(), fc, pv, entry)),
+    {
+        &self.front_park
     }
 
     /// Takes the slot state out of the shared invariant at quiescence. The reader is the parked one, taken back
@@ -191,11 +333,11 @@ impl<T> TaggedBoundedState<T> {
             self.matches_physical_slots(),
             writer.id() == self.writer_id(),
             !writer@.reserved,
-            reader matches Some(r) ==> r.id() == self.reader_id() && !r@.claimed() && !r@.parked,
+            reader matches Some(r) ==> r.id() == self.reader_id() && !r@.claimed() && !r@.taken && !r@.parked && !r@.front_parked,
             receipt matches Some(c) ==> {
                 &&& reader.is_none()
                 &&& c.id() == self.reader_parking_id()
-                &&& c.mark() matches Some(m) && m.reader == self.reader_id() && !m.progress.claimed()
+                &&& c.mark() matches Some(m) && m.reader == self.reader_id() && !m.progress.claimed() && !m.progress.taken && !m.progress.front_parked
             },
             receipt.is_none() ==> reader.is_some(),
         ensures
@@ -249,6 +391,7 @@ impl<T> TaggedBoundedState<T> {
         requires self.matches_core(core),
         ensures
             core.retains_slot_values(self.slot_values()),
+            shared.is_bounded(),
             shared.constant() == self.shared_key(),
             shared.constant().window == self.window_key(),
             shared.namespace() == self.namespace(),
@@ -266,6 +409,37 @@ impl<T> TaggedBoundedState<T> {
                 records(self.slot_values(), i, right, point, message)),
             shared.constant().vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView|
                 tagged_vacancy(self.slot_values(), i, right, seen)),
+            shared.constant().same_item == (|a: PublicationParts<T>, b: PublicationParts<T>|
+                a.0.value().value() == b.0.value().value()),
+    {
+        &self.slots
+    }
+
+    pub(in crate::queues::chunk) proof fn borrow_slots_physical<'a>(
+        tracked &'a self,
+    ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>)
+        requires self.matches_physical_slots(),
+        ensures
+            shared.is_bounded(),
+            shared.constant() == self.shared_key(),
+            shared.constant().window == self.window_key(),
+            shared.namespace() == self.namespace(),
+            shared.constant().window.cells == physical_cells(self.slot_values(),
+                |slot: TaggedSlot<T>| slot.bounded_word()),
+            shared.constant().vacancy == crate::queues::queue_utils::EMPTY,
+            shared.constant().payload == crate::queues::chunk::tagged_allocation::tagged_payload_word(),
+            shared.constant().claim_history == (|point: AtomicPointsTo<u8>| crate::queues::consumer_reader::ClaimedHistory::Tag(Ghost(point))),
+            shared.constant().reader == self.reader_id(),
+            shared.constant().registry == Some(self.registry_id()),
+            shared.constant().writer == self.writer_id(),
+            shared.constant().parking == self.reader_parking_id(),
+            shared.constant().initial == self.initial_view(),
+            shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<u8>, message: FrontMessage<u8>|
+                records(self.slot_values(), i, right, point, message)),
+            shared.constant().vacant == (|i: usize, right: Vacancy<T>, seen: ThreadView|
+                tagged_vacancy(self.slot_values(), i, right, seen)),
+            shared.constant().same_item == (|a: PublicationParts<T>, b: PublicationParts<T>|
+                a.0.value().value() == b.0.value().value()),
     {
         &self.slots
     }
@@ -284,18 +458,26 @@ impl<T> TaggedBoundedState<T> {
             out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
             out.2@.contains(seen@), out.2@.contains(allocation_seen@),
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
-            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@, taken: false, republished: false, front_parked: false }),
+            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
     {
         assert(key.cells =~= physical_cells(values, |slot: TaggedSlot<T>| slot.bounded_word()));
         let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen@);
-        let tracked (slots, reader, initial, writer, registry) = tagged_allocation::install_physical(
+        let tracked (slots, reader, initial, writer, registry, front_auth) = tagged_allocation::install_physical_with_front(
             values, key, namespace, |i, data, point, message| records(values, i, data, point, message),
+            |a: PublicationParts<T>, b: PublicationParts<T>| a.0.value().value() == b.0.value().value(),
             init, concrete, floor, seen, allocation_seen);
+        let ghost reg_id = registry.id();
+        let tracked front_park = new_bounded_front_park(
+            front_auth,
+            |fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<ReadableValue<T>, PublicationParts<T>, u8>|
+                tagged_parked_front_valid(values, reg_id, fc, pv, entry),
+        );
         assert(slots.constant().records == (|i: usize, right: PublicationParts<T>,
             point: AtomicPointsTo<u8>, message: FrontMessage<u8>| records(values, i, right, point, message)));
         assert(slots.constant().vacant == (|i: usize, right: Vacancy<T>, view: ThreadView| tagged_vacancy(values, i, right, view)));
-        let tracked state = Self { values, slots, registry };
+        assert(slots.constant().same_item == (|a: PublicationParts<T>, b: PublicationParts<T>| a.0.value().value() == b.0.value().value()));
+        let tracked state = Self { values, slots, registry, front_park };
         assert(state.has_typed_custody());
         (state, reader, initial, writer)
     }
@@ -318,7 +500,7 @@ impl<T> TaggedBoundedState<T> {
             out.2.current_for(out.6@.tickets),
             out.6@.tickets.epoch_word().loc() == core.epoch_counter().loc(),
 
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.5@ }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.5@, taken: false, republished: false, front_parked: false }),
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {
@@ -426,13 +608,15 @@ impl<T> TaggedQuiescent<T> {
         &&& tagged_key(self.values, self.key)
         &&& PhysicalInterval::inv(self.key, self.parts)
         &&& Window::from_parts(self.parts.0).reservation().is_none()
-        &&& self.reader matches Some(r) && r.id() == self.key.reader && !r@.claimed()
+        &&& self.reader matches Some(r) && r.id() == self.key.reader && !r@.claimed() && !r@.taken && !r@.front_parked
             && r@.seen.contains(self.key.initial)
+        &&& self.key.same_item == (|a: PublicationParts<T>, b: PublicationParts<T>| a.0.value().value() == b.0.value().value())
         &&& self.key.registry is Some
         &&& active_matches(self.key, Window::from_parts(self.parts.0), self.parts.1.1.0@, self.journal,
             self.key.registry.unwrap())
         &&& forall |i: usize| #[trigger] self.parts.1.1.0@.contains_key(i)
             ==> self.writer_seen.contains(self.parts.1.1.0@[i].1.message)
+                || self.reader.unwrap()@.seen.contains(self.parts.1.1.0@[i].1.message)
     }
 
     /// The final receiving view covers the allocation's initialization, the reader's clear history and the Release
@@ -451,7 +635,11 @@ impl<T> TaggedQuiescent<T> {
     {
         assert forall |i: usize| #[trigger] self.parts.1.1.0@.contains_key(i)
             implies seen.contains(self.parts.1.1.0@[i].1.message) by {
-            ThreadView::contains_trans(seen, self.writer_seen, self.parts.1.1.0@[i].1.message);
+            if self.writer_seen.contains(self.parts.1.1.0@[i].1.message) {
+                ThreadView::contains_trans(seen, self.writer_seen, self.parts.1.1.0@[i].1.message);
+            } else {
+                ThreadView::contains_trans(seen, self.reader_seen(), self.parts.1.1.0@[i].1.message);
+            }
         }
         ThreadView::contains_trans(seen, self.reader.unwrap()@.seen, self.key.initial);
     }

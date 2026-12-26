@@ -10,11 +10,6 @@ pub(super) fn prefix_fill_source_problems(
     tokens: &[Token],
 ) -> Vec<(usize, String)> {
     let methods: &[(&[Token], &str, &str)] = match path {
-        "euhedral-data-structures/src/queues/core.rs" => &[(
-            tokens,
-            "sp_fill",
-            "200eab05bccf7c4be78a6c6f7bf42c97d9cbb43a948b3cd10e07f3ec6e39efd7",
-        )],
         "euhedral-data-structures/src/queues/core/assembly/mp_reserve.rs" => &[
             (
                 tokens,
@@ -31,15 +26,6 @@ pub(super) fn prefix_fill_source_problems(
             tokens,
             "take_batch",
             "f13af1ffb890a6bf7b832608cc8fd6e178af2abbcd11ae79f63047b6bf14b914",
-        )],
-        "euhedral-data-structures/src/queues/queue/spsc.rs" => &[(
-            unique_item_body(
-                tokens,
-                "impl<T, S: SlotStorage<T>> Producer<T, Single, S> {",
-            )
-            .unwrap_or(&[]),
-            "fill",
-            "cb6c4096c7c938d9d788d819951c90ce5b64178204be3cdce6f8b66782de5432",
         )],
         "euhedral-data-structures/src/queues/queue/role_types/multi_producer.rs" => &[(
             unique_item_body(
@@ -119,12 +105,6 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
             "state = publish(index, item, state);",
             "if index != 1 { state = publish(index, item, state); }",
             "take_batch",
-        ),
-        (
-            "queue/spsc.rs",
-            "unsafe { self.core.sp_fill(items) }",
-            "unsafe { self.core.mp_fill(items) }",
-            "fill",
         ),
         (
             "queue/role_types/multi_producer.rs",

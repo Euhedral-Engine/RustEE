@@ -424,6 +424,9 @@ fn the_initially_free_producer_offers_with_its_original_bounded_writer<
             let ghost role = producer.carried().unwrap();
             let ghost flag = queue.arc().role_fields().producer_flag();
             lease.valid_progress(flag.id(), role.stamp());
+            let tracked auth_credit = vstd::invariant::create_open_invariant_credit();
+            queue.bind_spsc_ready();
+            producer.authenticate_spsc(auth_credit);
             assert(lease.progress().head() == original.key@.head);
             assert(view@.contains(lease.progress().required_view()));
             let ghost prior = BoundedActors {

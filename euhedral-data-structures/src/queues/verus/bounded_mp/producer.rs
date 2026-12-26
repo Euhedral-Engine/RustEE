@@ -1645,6 +1645,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             out.2@.1 == state.1.1.0,
             out.2@.0 == Life::from_parts(out.2@.1),
             out.2@.0.valid(),
+            out.2@.0.loaned_word.is_none(),
             out.2@.0.key == self.key().life_key,
             out.2@.0.instance == self.key().life_instance,
             out.1.without_word(out.2@.0, self.key().life_key.index(position)),

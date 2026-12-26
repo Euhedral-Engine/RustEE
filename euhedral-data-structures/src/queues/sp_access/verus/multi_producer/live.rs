@@ -940,6 +940,7 @@ pub(in crate::queues) open spec fn gen_entry_valid_fields<T, S: SlotStorage<T>>(
     &&& e.instance == f.instance && life.instance == f.instance
     &&& life.key == guarded_key(f.key, f.owner, f.share_id)
     &&& life.valid_with_link(e.link_point@)
+    &&& life.loaned_word.is_none()
     &&& ledger.knows(g) && ledger.identity(g) == f.owner.1@
     &&& f.owner.1@.binds(f.pointer)
     &&& f.owner.1@.chunk_value().slot_values().len() == key.slots
@@ -2686,6 +2687,7 @@ pub(in crate::queues) proof fn open_generation<T, S: SlotStorage<T>>(
         instance == receipt.1@.1.instance,
     ensures
         out.0.valid_with_link(out.1@),
+        out.0.loaned_word.is_none(),
         out.0.key == life_key,
         out.0.instance == instance,
         rest_matches_gen(key, generation, out.0, out.1@, out.2),
@@ -2699,6 +2701,7 @@ pub(in crate::queues) proof fn open_generation<T, S: SlotStorage<T>>(
         && Life::from_parts(GenEntry::from_parts(state.generations[generation]).life).key == life_key
         && Life::from_parts(GenEntry::from_parts(state.generations[generation]).life)
             .valid_with_link(GenEntry::from_parts(state.generations[generation]).link_point@)
+        && Life::from_parts(GenEntry::from_parts(state.generations[generation]).life).loaned_word.is_none()
     ) by {
         reveal(gen_entry_valid_fields);
         assert(gen_entry_valid(key, orig, generation));
@@ -2836,6 +2839,7 @@ pub(in crate::queues) proof fn close_generation<T, S: SlotStorage<T>>(
         rest_matches_gen(key, generation, before, link_point, rest),
         key.observer.is_none() || key.cursor_only,
         life.valid_with_link(link_point),
+        life.loaned_word.is_none(),
         life.key == before.key,
         life.instance == before.instance,
         life.consumed == before.consumed,

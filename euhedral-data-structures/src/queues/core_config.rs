@@ -31,8 +31,10 @@ impl Config {
 
     #[verifier::type_invariant]
     closed spec fn capacity_matches_mode(&self) -> bool {
+        &&& self.valid_credit_window()
         &&& self.bounded_mode() ==> self.credit_window() as int == 2 * self.configured_capacity() as int
         &&& !self.bounded_mode() ==> self.configured_capacity() == u64::MAX
+            && self.credit_window() as int == 2 * (self.ring_layout().slots() as int - 1)
     }
 
     pub(in crate::queues) open spec fn valid_credit_window(&self) -> bool {
@@ -92,7 +94,9 @@ impl Config {
     #[inline]
     pub(super) fn window(&self) -> (window: i64)
         ensures window == self.credit_window(),
+            self.valid_credit_window(),
             self.bounded_mode() ==> window as int == 2 * self.configured_capacity() as int,
+            !self.bounded_mode() ==> window as int == 2 * (self.ring_layout().slots() as int - 1),
         opens_invariants none
         no_unwind
     {

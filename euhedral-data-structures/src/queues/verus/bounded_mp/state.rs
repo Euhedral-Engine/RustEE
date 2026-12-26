@@ -289,6 +289,7 @@ pub(in crate::queues) open spec fn life_inv<T, S: BoundedMpSlotSpec<T>>(
     let life = Life::from_parts(life_parts);
     let rp = consumer_auth@;
     &&& life.valid()
+    &&& life.loaned_word.is_none()
     &&& life.key == key.life_key
     &&& life.instance == key.life_instance
     &&& life.frozen.is_none()
@@ -298,6 +299,7 @@ pub(in crate::queues) open spec fn life_inv<T, S: BoundedMpSlotSpec<T>>(
     &&& consumer_auth.id() == key.consumer_id
     &&& !rp.parked
     &&& !rp.claimed()
+    &&& !rp.taken
     &&& rp.ticket == life.consumed
     &&& 0 <= rp.published <= rp.ticket
     &&& rp.seen.contains(life.floor)

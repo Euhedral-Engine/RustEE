@@ -126,6 +126,7 @@ proof fn open_consumer_entry_facts<T, S: SlotStorage<T>>(
             &&& eg.instance == f.instance && life.instance == f.instance
             &&& life.key == guarded_key(f.key, f.owner, f.share_id)
             &&& life.valid_with_link(eg.link_point@)
+            &&& life.loaned_word.is_none()
             &&& S::accepts(f.key, f.owner.1@.chunk_value().slot_values())
             &&& f.key.slots() == key.slots
             &&& (forall |i: int| 0 <= i < key.slots ==>
@@ -337,6 +338,7 @@ proof fn open_loaned_entry_facts<T, S: SlotStorage<T>>(
             &&& eg.instance == f.instance && life.instance == f.instance
             &&& life.key == guarded_key(f.key, f.owner, f.share_id)
             &&& life.valid_with_link(eg.link_point@)
+            &&& life.loaned_word.is_none()
             &&& S::accepts(f.key, f.owner.1@.chunk_value().slot_values())
             &&& f.key.slots() == key.slots
             &&& (forall |i: int| 0 <= i < key.slots ==>
@@ -618,6 +620,7 @@ proof fn finish_non_frozen_acquire<T, S: SlotStorage<T>>(
             &&& before_life.frozen != Some(consumed)
             &&& before_life.key == guarded_key(meta.key, meta.owner, meta.share_id)
             &&& before_life.valid_with_link(entry.link_point@)
+            &&& before_life.loaned_word.is_none()
             &&& meta.key.slots() == key.slots
             &&& meta.key.empty == S::link_vacancy()
             &&& S::is_link(meta.key.link)
@@ -769,6 +772,7 @@ proof fn finish_retire_slot<T, S: SlotStorage<T>>(
             &&& entry == (GenEntry { life: entry.life, ..prior_entry })
             &&& before_life.key == guarded_key(meta.key, meta.owner, meta.share_id)
             &&& before_life.valid_with_link(entry.link_point@)
+            &&& before_life.loaned_word.is_none()
             &&& meta.key.slots() == key.slots
             &&& before_life.reader@ == old(cursor).reader@
             &&& old(cursor).reader.id() == meta.key.reader

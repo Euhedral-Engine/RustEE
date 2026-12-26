@@ -34,7 +34,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         requires
             tickets.tail_word().loc() == self.tail_counter().loc(),
             tickets.epoch_word().loc() == self.epoch_counter().loc(),
-            tickets.valid(), tickets.visible(old(view)@),
+            tickets.valid(), tickets.owns_tail(), tickets.visible(old(view)@),
         ensures
             represents(out.0, tickets.positions().tail),
             out.1 <==> tickets.positions().tail == tickets.positions().epoch,
@@ -50,6 +50,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         opens_invariants none
         no_unwind
     )]
+    #[allow(dead_code, reason = "used by Verus bounded credit proof clients")]
     pub(in crate::queues) fn sp_sample_offer_credit(&self) -> (i64, bool) {
         proof_decl! {
             let ghost before = view@;
@@ -87,6 +88,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(entry): Tracked<&EntryCache>
             -> observed: Ghost<(LoadData, LoadData, ThreadView)>
         requires
+            shared.is_bounded(),
             shared.constant().window.matches_core(self),
             writer.id() == shared.constant().writer,
             writer@.tickets.valid(),

@@ -211,10 +211,11 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
         other.growing_core()
     };
     proof_decl! {
-        let tracked first = start.slots;
-        let tracked cursors = start.owner;
-        let tracked permissions = start.words;
-        let tracked recycler = start.recycler;
+        let tracked detached = start.detached.tracked_unwrap();
+        let tracked first = detached.slots;
+        let tracked cursors = detached.owner;
+        let tracked permissions = detached.words;
+        let tracked recycler = detached.recycler;
         let ghost first_slots_len = core.ring_layout().slots();
         core.first_slot_custody(first);
         let tracked (
@@ -482,10 +483,11 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         writer.growing_core()
     };
     proof_decl! {
-        let tracked first = start.slots;
-        let tracked cursors = start.owner;
-        let tracked permissions = start.words;
-        let tracked recycler = start.recycler;
+        let tracked detached = start.detached.tracked_unwrap();
+        let tracked first = detached.slots;
+        let tracked cursors = detached.owner;
+        let tracked permissions = detached.words;
+        let tracked recycler = detached.recycler;
         core.first_slot_custody(first);
         let tracked (
             (tail, epoch, Ghost(words), progress, epochs),

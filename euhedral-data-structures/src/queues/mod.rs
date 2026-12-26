@@ -32,6 +32,19 @@ type WriterLease = std::marker::PhantomData<fn()>;
 type WriterState = std::marker::PhantomData<fn()>;
 pub(crate) use self::chunk::bounded_mp_types as pool_types;
 #[cfg(verus_keep_ghost)]
+pub(in crate::queues) type SpscEnqueueMap<T, S> =
+    vstd::map::Map<vstd::prelude::int, SpscEnqueue<T, S>>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SpscEnqueueMap<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) type SpscEmptyObs = verus::publication_registry::EmptyObservation;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SpscEmptyObs = std::marker::PhantomData<fn()>;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) type ErasedEmptyFront = SpscEmptyFront;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type ErasedEmptyFront = std::marker::PhantomData<fn()>;
+#[cfg(verus_keep_ghost)]
 pub(crate) use verus::ownership;
 #[cfg(verus_keep_ghost)]
 pub use verus::ownership::{OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
@@ -43,7 +56,9 @@ pub(crate) type BoundedMpQueueAccess<T> = std::marker::PhantomData<fn() -> T>;
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 #[cfg(verus_keep_ghost)]
-pub use consumer_claim::claim_namespace as consumer_claim_namespace;
+pub use consumer_claim::{
+    Checkout, FlagRefused, FlagReleased, claim_namespace as consumer_claim_namespace,
+};
 pub use partitioned::{
     Dispatch, DispatchHistory, PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue,
     PartitionedPointerMpmcQueue, PartitionedPointerMpscQueue, PartitionedPointerSpmcQueue,
@@ -66,6 +81,10 @@ mod actual_role_ordered_view;
 mod bounded_activation;
 
 #[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/spsc_producer.rs"]
+mod spsc_producer;
+
+#[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/mp_custody.rs"]
 mod mp_custody;
 
@@ -76,7 +95,14 @@ mod raw_chunk_retirement;
 #[cfg(verus_keep_ghost)]
 pub use queue::role_types::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpFillReceipt,
-    MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt,
+    MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt, SpscConsumeTrace,
+    SpscDequeue, SpscDrainTrace, SpscEmptyFront, SpscEnqueue, SpscInspectTrace, SpscPeek,
+};
+#[cfg(verus_keep_ghost)]
+pub use queue::sink::{
+    SinkPush, SinkSpec, TransferTrace, plain_queue_transfer_appends, producer_transfer_advances,
+    producer_transfer_published_views, sink_transferred, sink_transferred_from,
+    vec_deque_transfer_appends, vec_transfer_appends,
 };
 pub use queue::{
     Consumer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSpmcQueue,
@@ -98,6 +124,10 @@ const _: fn() = || {
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::activation::GrowingDetached<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::GrowingStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
@@ -112,6 +142,22 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::chunk_link::SlotRight<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::growing_protocol::consumer_cursor::ConsumerCursor<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::growing_protocol::consumer_cursor::SpscActiveFront<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::growing_protocol::cursor::ProducerCursor<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::single_producer::state::CursorBody<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;

@@ -16,7 +16,7 @@ use crate::queues::chunk::retirement::packet::{
 };
 use crate::queues::chunk::retirement::sealed::SlotRetirement;
 use crate::queues::chunk::retirement::slots::pack_compact;
-use crate::queues::consumer_reader::ClaimedHistory;
+use crate::queues::consumer_reader::{ClaimedHistory, FrontClaim};
 use crate::queues::core::Core;
 use crate::queues::core::assembly::activation::BoundedStart;
 use crate::queues::core::assembly::activation::physical::physical_cells;
@@ -32,10 +32,13 @@ use crate::queues::verus::bounded_physical::{
     PhysicalInterval, PhysicalInvariant, PhysicalKey, PhysicalParts, PhysicalReader, ReaderProgress,
 };
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
-use crate::queues::verus::front_history::{FrontMessage, FrontRead};
+use crate::queues::verus::front_history::{FrontMessage, FrontRead, front_history};
 use crate::queues::verus::publication_registry::PublicationInstance;
 use crate::queues::verus::publication_registry::{EnqueuedPublication, stored_agrees_with};
 use crate::queues::verus::sp_credit::sees_latest;
+use crate::queues::verus::spsc_front_park::{
+    BoundedFrontPark, ParkedFrontEntry, new_bounded_front_park, spsc_front_park_namespace,
+};
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::{PeekPublication, StoreData, store_release};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
@@ -55,7 +58,128 @@ pub tracked struct CompactBoundedState<T: CompactPointer> {
     tracked registry: PublicationInstance,
     tracked parking: CompactParking<T>,
     tracked parking_start: Option<ParkingReceipt>,
+    tracked front_park: BoundedFrontPark<CompactRead<T>, PublicationParts<T>, *mut u8>,
 }
+
+/// Validity of an unwrapped compact front entry parked in namespace 24 (bounded or growing).
+pub(in crate::queues) closed spec fn compact_parked_front_valid<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>,
+    registry: InstanceId,
+    fc: FrontClaim,
+    pv: ThreadView,
+    entry: ParkedFrontEntry<CompactRead<T>, PublicationParts<T>, *mut u8>,
+) -> bool {
+    &&& 0 <= entry.ticket
+    &&& entry.index < slots.len()
+    &&& entry.index as int == entry.ticket % slots.len() as int
+    &&& entry.point.loc() == slots[entry.index as int].ptr.loc()
+    &&& fc == (FrontClaim {
+        slot: entry.point.loc(),
+        stamp: entry.message.stamp,
+        history: ClaimedHistory::Pointer(Ghost(entry.point)),
+    })
+    &&& entry.claim.registry() == registry
+    &&& entry.claim.record().ticket == entry.ticket
+    &&& entry.claim.record().cell == entry.point.loc()
+    &&& packed_item(entry.claim.record().payload) == entry.readable.item()
+    &&& (!entry.was_republished ==> entry.claim.record().message == entry.message)
+    &&& entry.readable.matches(&slots[entry.index as int], entry.point)
+    &&& entry.readable.stamp() == entry.message.stamp
+    &&& entry.readable.raw() == entry.message.word
+    &&& entry.readable.required_view() == entry.message.message
+    &&& entry.message.word.addr() != 0 && entry.message.word.addr() != LINK_ADDRESS
+    &&& front_history(entry.point, entry.empty_stamp, ptr::null_mut::<u8>(), Some(entry.message))
+    &&& sees_latest(entry.point, entry.seen, entry.message.stamp)
+    &&& entry.seen.contains(entry.message.message)
+    &&& pv.contains(entry.seen)
+}
+
+pub(in crate::queues::chunk) proof fn compact_parked_front_valid_later<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>,
+    registry: InstanceId,
+    fc: FrontClaim,
+    earlier: ThreadView,
+    later: ThreadView,
+    entry: ParkedFrontEntry<CompactRead<T>, PublicationParts<T>, *mut u8>,
+)
+    requires
+        compact_parked_front_valid(slots, registry, fc, earlier, entry),
+        later.contains(earlier),
+    ensures
+        compact_parked_front_valid(slots, registry, fc, later, entry),
+{
+    ThreadView::contains_trans(later, earlier, entry.seen);
+}
+
+pub(in crate::queues::chunk) proof fn prove_compact_parked_front<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>,
+    registry: InstanceId,
+    fc: FrontClaim,
+    pv: ThreadView,
+    entry: ParkedFrontEntry<CompactRead<T>, PublicationParts<T>, *mut u8>,
+)
+    requires
+        0 <= entry.ticket,
+        entry.index < slots.len(),
+        entry.index as int == entry.ticket % slots.len() as int,
+        entry.point.loc() == slots[entry.index as int].ptr.loc(),
+        fc == (FrontClaim {
+            slot: entry.point.loc(),
+            stamp: entry.message.stamp,
+            history: ClaimedHistory::Pointer(Ghost(entry.point)),
+        }),
+        entry.claim.registry() == registry,
+        entry.claim.record().ticket == entry.ticket,
+        entry.claim.record().cell == entry.point.loc(),
+        packed_item(entry.claim.record().payload) == entry.readable.item(),
+        (!entry.was_republished ==> entry.claim.record().message == entry.message),
+        entry.readable.matches(&slots[entry.index as int], entry.point),
+        entry.readable.stamp() == entry.message.stamp,
+        entry.readable.raw() == entry.message.word,
+        entry.readable.required_view() == entry.message.message,
+        entry.message.word.addr() != 0 && entry.message.word.addr() != LINK_ADDRESS,
+        front_history(entry.point, entry.empty_stamp, ptr::null_mut::<u8>(), Some(entry.message)),
+        sees_latest(entry.point, entry.seen, entry.message.stamp),
+        entry.seen.contains(entry.message.message),
+        pv.contains(entry.seen),
+    ensures
+        compact_parked_front_valid(slots, registry, fc, pv, entry),
+{}
+
+pub(in crate::queues::chunk) proof fn compact_parked_front_facts<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>,
+    registry: InstanceId,
+    fc: FrontClaim,
+    pv: ThreadView,
+    entry: ParkedFrontEntry<CompactRead<T>, PublicationParts<T>, *mut u8>,
+)
+    requires
+        compact_parked_front_valid(slots, registry, fc, pv, entry),
+    ensures
+        0 <= entry.ticket,
+        entry.index < slots.len(),
+        entry.index as int == entry.ticket % slots.len() as int,
+        entry.point.loc() == slots[entry.index as int].ptr.loc(),
+        fc == (FrontClaim {
+            slot: entry.point.loc(),
+            stamp: entry.message.stamp,
+            history: ClaimedHistory::Pointer(Ghost(entry.point)),
+        }),
+        entry.claim.registry() == registry,
+        entry.claim.record().ticket == entry.ticket,
+        entry.claim.record().cell == entry.point.loc(),
+        packed_item(entry.claim.record().payload) == entry.readable.item(),
+        (!entry.was_republished ==> entry.claim.record().message == entry.message),
+        entry.readable.matches(&slots[entry.index as int], entry.point),
+        entry.readable.stamp() == entry.message.stamp,
+        entry.readable.raw() == entry.message.word,
+        entry.readable.required_view() == entry.message.message,
+        entry.message.word.addr() != 0 && entry.message.word.addr() != LINK_ADDRESS,
+        front_history(entry.point, entry.empty_stamp, ptr::null_mut::<u8>(), Some(entry.message)),
+        sees_latest(entry.point, entry.seen, entry.message.stamp),
+        entry.seen.contains(entry.message.message),
+        pv.contains(entry.seen),
+{}
 
 
 
@@ -97,7 +221,7 @@ pub(in crate::queues) ghost struct CompactHistory {
 
 /// History and private payload record for the same slot publication.
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues) ghost struct CompactCommit<T> {
+pub ghost struct CompactCommit<T> {
     pub(in crate::queues::chunk) history: CompactHistory,
     pub(in crate::queues::chunk) payload: PublicationParts<T>,
 }
@@ -256,6 +380,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &&& key.records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
             records(data, i, right, point, message))
         &&& key.vacant == (|_i: usize, _right: (), _seen: ThreadView| true)
+        &&& key.same_item == (|a: PublicationParts<T>, b: PublicationParts<T>| packed_item(a) == packed_item(b))
     }
 
     pub(in crate::queues) closed spec fn registry_id(&self) -> vstd::tokens::InstanceId {
@@ -268,12 +393,17 @@ impl<T: CompactPointer> CompactBoundedState<T> {
 
     pub(in crate::queues) closed spec fn matches_physical_slots(&self) -> bool {
         let key = self.shared_key();
+        &&& self.slots.is_bounded()
         &&& self.has_typed_custody()
         &&& key.registry == Some(self.registry.id())
         &&& key.window.cells == physical_cells(self.slot_values(), |slot: PointerSlot<T>| slot.bounded_word())
         &&& self.parking.constant().0 == key && self.parking.constant().2@ == self.slot_values()
         &&& self.parking.namespace() == parking_namespace()
         &&& self.parking_start matches Some(start) ==> start.id() == self.parking_identity() && start.mark().is_none()
+        &&& self.front_park.namespace() == spsc_front_park_namespace()
+        &&& self.front_park.constant().park_token == key.front_park
+        &&& self.front_park.constant().entry_valid == (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<CompactRead<T>, PublicationParts<T>, *mut u8>|
+            compact_parked_front_valid(self.slot_values(), self.registry.id(), fc, pv, entry))
         &&& key.vacancy == ptr::null_mut::<u8>()
         &&& key.payload == crate::queues::chunk::compact_allocation::compact_payload_word()
         &&& key.claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point)))
@@ -332,12 +462,12 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             self.matches_physical_slots(),
             writer.id() == self.writer_id(),
             !writer@.reserved,
-            reader matches Some(r) ==> r.id() == self.reader_id() && r@.claimed() == held.is_some() && !r@.parked,
+            reader matches Some(r) ==> r.id() == self.reader_id() && !r@.taken && r@.claimed() == held.is_some() && !r@.parked && !r@.front_parked,
             held matches Some(h) ==> reader.is_some() && self.held_valid(reader.unwrap(), h),
             receipt matches Some(c) ==> {
                 &&& reader.is_none()
                 &&& c.id() == self.reader_parking_id()
-                &&& c.mark() matches Some(m) && m.reader == self.reader_id() && !m.progress.claimed()
+                &&& c.mark() matches Some(m) && m.reader == self.reader_id() && !m.progress.claimed() && !m.progress.taken && !m.progress.front_parked
             },
             receipt.is_none() ==> reader.is_some(),
         ensures
@@ -397,6 +527,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         requires self.matches_core(core),
         ensures
             core.retains_slot_values(self.slot_values()),
+            shared.is_bounded(),
             shared.constant() == self.shared_key(),
             shared.constant().window == self.window_key(),
             shared.constant().window.matches_core(core),
@@ -414,6 +545,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
                 records(self.slot_values(), i, right, point, message)),
             shared.constant().vacant == (|_i: usize, _right: (), _seen: ThreadView| true),
+            shared.constant().same_item == (|a: PublicationParts<T>, b: PublicationParts<T>| packed_item(a) == packed_item(b)),
     {
         &self.slots
     }
@@ -424,12 +556,24 @@ impl<T: CompactPointer> CompactBoundedState<T> {
     ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, (), *mut u8>)
         requires self.matches_physical_slots(),
         ensures
+            shared.is_bounded(),
             shared.constant() == self.shared_key(),
             shared.constant().window == self.window_key(),
             shared.namespace() == self.namespace(),
+            shared.constant().window.cells == physical_cells(self.slot_values(),
+                |slot: PointerSlot<T>| slot.bounded_word()),
+            shared.constant().vacancy == ptr::null_mut::<u8>(),
+            shared.constant().payload == crate::queues::chunk::compact_allocation::compact_payload_word(),
             shared.constant().claim_history == (|point: AtomicPointsTo<*mut u8>| crate::queues::consumer_reader::ClaimedHistory::Pointer(Ghost(point))),
             shared.constant().reader == self.reader_id(),
             shared.constant().registry == Some(self.registry_id()),
+            shared.constant().writer == self.writer_id(),
+            shared.constant().parking == self.reader_parking_id(),
+            shared.constant().initial == self.initial_view(),
+            shared.constant().records == (|i: usize, right: PublicationParts<T>, point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>|
+                records(self.slot_values(), i, right, point, message)),
+            shared.constant().vacant == (|_i: usize, _right: (), _seen: ThreadView| true),
+            shared.constant().same_item == (|a: PublicationParts<T>, b: PublicationParts<T>| packed_item(a) == packed_item(b)),
     {
         &self.slots
     }
@@ -444,6 +588,19 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             parking.namespace() == parking_namespace(),
     {
         &self.parking
+    }
+
+    pub(in crate::queues::chunk) proof fn borrow_front_park<'a>(
+        tracked &'a self,
+    ) -> (tracked park: &'a BoundedFrontPark<CompactRead<T>, PublicationParts<T>, *mut u8>)
+        requires self.matches_physical_slots(),
+        ensures
+            park.namespace() == spsc_front_park_namespace(),
+            park.constant().park_token == self.shared_key().front_park,
+            park.constant().entry_valid == (|fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<CompactRead<T>, PublicationParts<T>, *mut u8>|
+                compact_parked_front_valid(self.slot_values(), self.registry_id(), fc, pv, entry)),
+    {
+        &self.front_park
     }
 
     pub(in crate::queues) closed spec fn parking_identity(&self) -> Loc {
@@ -509,20 +666,28 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             out.0.reader_id() == out.1.id(), out.0.writer_id() == out.3.id(),
             out.0.initial_view() == out.2@, out.0.matches_physical_slots(),
             out.0.has_parking_start(), out.2@.contains(seen@), out.2@.contains(allocation_seen@),
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
-            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@, taken: false, republished: false, front_parked: false }),
+            out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
     {
         assert(key.cells =~= physical_cells(values, |slot: PointerSlot<T>| slot.bounded_word()));
         let tracked concrete = window.initial_for::<PublicationParts<T>>(key, floor, seen@);
-        let tracked (prepared, reader, initial, writer, registry) = compact_allocation::prepare_physical(
+        let tracked (prepared, reader, initial, writer, registry, front_auth) = compact_allocation::prepare_physical_with_front(
             values, key, |i, data, point, message| records(values, i, data, point, message),
+            |a: PublicationParts<T>, b: PublicationParts<T>| packed_item(a) == packed_item(b),
             init, concrete, floor, seen, allocation_seen);
+        let ghost reg_id = registry.id();
+        let tracked front_park = new_bounded_front_park(
+            front_auth,
+            |fc: FrontClaim, pv: ThreadView, entry: ParkedFrontEntry<CompactRead<T>, PublicationParts<T>, *mut u8>|
+                compact_parked_front_valid(values, reg_id, fc, pv, entry),
+        );
         assert(prepared.key().records == (|i: usize, right: PublicationParts<T>,
             point: AtomicPointsTo<*mut u8>, message: FrontMessage<*mut u8>| records(values, i, right, point, message)));
         assert(prepared.key().vacant == (|_i: usize, _right: (), _view: ThreadView| true));
+        assert(prepared.key().same_item == (|a: PublicationParts<T>, b: PublicationParts<T>| packed_item(a) == packed_item(b)));
         let tracked (parking, parking_start) = initialize(prepared.key(), values);
         let tracked slots = prepared.install(namespace);
-        let tracked state = Self { values, slots, registry, parking, parking_start: Some(parking_start) };
+        let tracked state = Self { values, slots, registry, parking, parking_start: Some(parking_start), front_park };
         assert(state.has_typed_custody());
         (state, reader, initial, writer)
     }
@@ -545,7 +710,7 @@ impl<T: CompactPointer> CompactBoundedState<T> {
             out.2.current_for(out.6@.tickets),
             out.6@.tickets.epoch_word().loc() == core.epoch_counter().loc(),
 
-            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.5@ }),
+            out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.5@, taken: false, republished: false, front_parked: false }),
             core.initial_allocation_view() == Some(out.4@),
             out.2 == start.entry_cache(),
     {
@@ -667,6 +832,8 @@ impl<T: CompactPointer> CompactQuiescent<T> {
         &&& Window::from_parts(self.parts.0).reservation().is_none()
         &&& self.reader matches Some(r) && {
             &&& r.id() == self.key.reader
+            &&& !r@.taken
+            &&& !r@.front_parked
             &&& r@.seen.contains(self.key.initial)
             &&& r@.ticket == Window::from_parts(self.parts.0).first()
             &&& r@.claimed() == self.held.is_some()
@@ -680,11 +847,13 @@ impl<T: CompactPointer> CompactQuiescent<T> {
                 &&& HeldCompactFront::claim_facts(read.value(), claim, &self.values[index as int], r, history@.point)
             }
         }
+        &&& self.key.same_item == (|a: PublicationParts<T>, b: PublicationParts<T>| packed_item(a) == packed_item(b))
         &&& self.key.registry is Some
         &&& active_matches(self.key, Window::from_parts(self.parts.0), self.parts.1.1.0@, self.journal,
             self.key.registry.unwrap())
         &&& forall |i: usize| #[trigger] self.parts.1.1.0@.contains_key(i)
             ==> self.writer_seen.contains(self.parts.1.1.0@[i].1.message)
+                || self.reader.unwrap()@.seen.contains(self.parts.1.1.0@[i].1.message)
     }
 
     /// The final receiving view covers the allocation's initialization, the reader's clear history and the Release
@@ -704,7 +873,14 @@ impl<T: CompactPointer> CompactQuiescent<T> {
     {
         assert forall |i: usize| #[trigger] self.parts.1.1.0@.contains_key(i)
             implies seen.contains(self.parts.1.1.0@[i].1.message) by {
-            ThreadView::contains_trans(seen, self.writer_seen, self.parts.1.1.0@[i].1.message);
+            if self.writer_seen.contains(self.parts.1.1.0@[i].1.message) {
+                ThreadView::contains_trans(seen, self.writer_seen, self.parts.1.1.0@[i].1.message);
+            } else {
+                if self.held.is_some() {
+                    ThreadView::contains_trans(seen, self.reader_seen(), self.reader.unwrap()@.seen);
+                }
+                ThreadView::contains_trans(seen, self.reader.unwrap()@.seen, self.parts.1.1.0@[i].1.message);
+            }
         }
         if self.held.is_some() {
             ThreadView::contains_trans(seen, self.reader_seen(), self.reader.unwrap()@.seen);

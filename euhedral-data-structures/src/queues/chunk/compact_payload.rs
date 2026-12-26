@@ -35,7 +35,8 @@ use euhedral_weak_memory::atomic_weak::{
     store_relaxed, store_release,
 };
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 
 #[cfg(verus_keep_ghost)]
 pub(super) mod parked_front;
@@ -159,6 +160,22 @@ impl<T: CompactPointer> CompactRead<T> {
     pub(super) closed spec fn raw(&self) -> *mut u8 { self.write.value() }
     pub(super) closed spec fn stamp(&self) -> nat { self.write.timestamp() }
     pub(super) closed spec fn required_view(&self) -> ThreadView { self.write.message_view() }
+
+    pub(super) proof fn into_lease_matched(
+        tracked self, slot: &PointerSlot<T>, point: AtomicPointsTo<*mut u8>,
+    ) -> (tracked out: (CompactLease<T>, PeekPublication))
+        requires self.matches(slot, point),
+        ensures
+            compact_lease_value(out.0) == self.item(),
+            compact_lease_pointer(out.0) == self.raw(),
+            out.1.recorded_by(point),
+            out.1.value() == self.raw(),
+            out.1.timestamp() == self.stamp(),
+            out.1.message_view() == self.required_view(),
+            compact_lease_visible(out.0, out.1.message_view()),
+    {
+        (self.lease, self.write)
+    }
 }
 
 } // verus!
@@ -452,6 +469,42 @@ pub(super) proof fn expose_staged_release<T: CompactPointer>(
         owner.value().value() == value,
         owner.thread_view().contains(lease_initialized_at(owner.value())),
 {}
+
+pub(super) closed spec fn compact_lease_pointer<T: CompactPointer>(lease: CompactLease<T>) -> *mut u8 {
+    lease.pointer()
+}
+
+pub(super) closed spec fn compact_lease_value<T: CompactPointer>(lease: CompactLease<T>) -> T {
+    lease.value()
+}
+
+pub(super) closed spec fn compact_lease_visible<T: CompactPointer>(
+    lease: CompactLease<T>, view: ThreadView,
+) -> bool {
+    view.contains(lease.initialized_at())
+}
+
+pub(super) proof fn compact_lease_visible_later<T: CompactPointer>(
+    lease: CompactLease<T>, earlier: ThreadView, later: ThreadView,
+)
+    requires compact_lease_visible(lease, earlier), later.contains(earlier),
+    ensures compact_lease_visible(lease, later),
+{
+    ThreadView::contains_trans(later, earlier, lease.initialized_at());
+}
+
+pub(super) unsafe fn recover_compact_lease<T: CompactPointer>(
+    raw: *mut u8,
+    Tracked(lease): Tracked<CompactLease<T>>,
+    Tracked(view): Tracked<&ViewSeen>,
+) -> (value: T)
+    requires raw == compact_lease_pointer(lease), compact_lease_visible(lease, view@),
+    ensures value == compact_lease_value(lease),
+    opens_invariants any
+    no_unwind
+{
+    unsafe { native::recover(raw, Tracked(lease), Tracked(view)) }
+}
 
 pub(super) proof fn pack_release<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, i: usize, point: AtomicPointsTo<*mut u8>,

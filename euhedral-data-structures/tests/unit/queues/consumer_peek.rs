@@ -33,6 +33,7 @@ use vstd::prelude::*;
         old(receiver).arc().compact_bounded_protocol().matches_core(&*old(receiver).arc()),
         old(receiver).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
         old(receiver).carried_reader() matches Some(lease) && lease.at_published_head()
+            && !lease.physical()@.republished && !lease.physical()@.front_parked
             && lease.physical().id() == old(receiver).arc().compact_bounded_protocol().reader_id()
             && lease.parking_receipt().is_some()
             && lease.parking_id() == PointerSlot::<T>::parking_id(old(receiver).arc().bounded_state()),

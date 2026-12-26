@@ -4,9 +4,11 @@
 use super::{TaggedSlot, boxed_storage::box_tagged_slots};
 use crate::collections::vec_support::{vec_push_reserved, vec_with_capacity};
 #[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::FrontClaim;
+#[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::HeadFloor;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::initialization::prepare;
+use crate::queues::verus::bounded_physical::initialization::prepare_with_front;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
 #[cfg(verus_keep_ghost)]
@@ -38,10 +40,15 @@ use euhedral_weak_memory::thread_view::ViewAt;
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::pcell_maybe_uninit::PointsTo;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
+
+#[allow(dead_code, reason = "proof-only alias for tagged link cell permission")]
+pub(super) type TaggedLinkCell<T> = PointsTo<T>;
 
 pub(in crate::queues) type TaggedInitialization<T> = (Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>, ViewSeen);
 
@@ -310,6 +317,23 @@ pub(in crate::queues) closed spec fn tagged_entry_vacant<T>(
     &&& view.contains(clear@.1)
     &&& clear@.1.contains(point.hist().thread_view(clear@.0))
 }
+
+pub(in crate::queues::chunk) proof fn prove_tagged_entry_vacant<T>(
+    slot: TaggedSlot<T>,
+    entry: (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>),
+    view: ThreadView,
+)
+    requires
+        entry.0.id() == slot.value.id(),
+        entry.0.is_uninit(),
+        entry.1.loc() == slot.state.loc(),
+        entry.1.hist().get_value(entry.2@.0) == Some(EMPTY),
+        sees_latest(entry.1, entry.2@.1, entry.2@.0),
+        view.contains(entry.2@.1),
+        entry.2@.1.contains(entry.1.hist().thread_view(entry.2@.0)),
+    ensures
+        tagged_entry_vacant(slot, entry, view),
+{}
 
 /// Every physical slot owns its latest EMPTY word and its uninitialized payload.
 pub(in crate::queues) closed spec fn vacant_tagged<T>(
@@ -707,13 +731,21 @@ pub(in crate::queues) open spec fn tagged_payload_word() -> spec_fn(u8) -> bool 
     |word: u8| word == FULL
 }
 
-/// Installs the original tag histories and returns the original vacant value cells separately.
-pub(in crate::queues) proof fn install_physical<T, R: Objective>(
+/// Installs the original tag histories and returns the front-parking authority paired with `BoundedFrontPark`.
+pub(in crate::queues) proof fn install_physical_with_front<T, R: Objective>(
     slots: Seq<TaggedSlot<T>>, key: BoundedKey, namespace: int,
     records: spec_fn(usize, R, AtomicPointsTo<u8>, crate::queues::verus::front_history::FrontMessage<u8>) -> bool,
+    same_item: spec_fn(R, R) -> bool,
     tracked init: TaggedInitialization<T>, tracked window: Window<R>, floor: HeadFloor, tracked producer_seen: ViewSeen,
     tracked allocation_seen: ViewSeen,
-) -> (tracked out: (PhysicalInvariant<R, ViewAt<PointsTo<T>>, u8>, PhysicalReader, ViewSeen, PhysicalWriter, PublicationInstance))
+) -> (tracked out: (
+    PhysicalInvariant<R, ViewAt<PointsTo<T>>, u8>,
+    PhysicalReader,
+    ViewSeen,
+    PhysicalWriter,
+    PublicationInstance,
+    GhostVarAuth<Option<(ThreadView, (int, FrontClaim))>>,
+))
     requires
         initialized_tagged(slots, init.0, init.1@),
         slots.len() == key.cells.len(), slots.len() <= usize::MAX,
@@ -723,25 +755,29 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         window.tickets.visible(producer_seen@),
         sees_latest(window.head.word(), producer_seen@, window.head.tip()),
         window.tickets.positions().epoch == floor.position + 2 * key.capacity,
-        window.claim.is_none(), window.reservation().is_none(),
+        window.claim.is_none(), !window.parked_claim, window.taken.is_none(), window.republished.is_none(), window.reservation().is_none(),
         window.head_ticket() == 0, window.tail_ticket() == 0,
         window.released == 0, window.cleared == 0,
         window.rights == Map::empty(), window.retired == Map::empty(),
     ensures
+        out.0.is_bounded(),
         out.0.constant().window == key, out.0.constant().vacancy == EMPTY,
         out.0.constant().payload == tagged_payload_word(),
         out.0.constant().claim_history == (|point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point))),
         out.0.constant().records == records,
+        out.0.constant().same_item == same_item,
         out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
         out.0.namespace() == namespace,
         out.0.constant().writer == out.3.id(),
+        out.0.constant().front_park == out.5.id(),
         out.0.constant().registry == Some(out.4.id()),
-        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None }),
+        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
         out.0.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
             tagged_vacancy(slots, i, value, seen)),
-        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
+        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@, taken: false, republished: false, front_parked: false }),
         out.2@.contains(init.1@),
         out.2@.contains(producer_seen@), out.2@.contains(allocation_seen@),
+        out.5@.is_none(),
 {
     let tracked (initial, slot_seen) = init;
     let tracked initialized = slot_seen.join(producer_seen).join(allocation_seen);
@@ -765,10 +801,128 @@ pub(in crate::queues) proof fn install_physical<T, R: Objective>(
         assert(values[i].value() == original[i].0);
         assert(original.contains_key(i));
     };
-    let tracked (prepared, reader, writer, registry) = prepare(key, EMPTY, tagged_payload_word(), |point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point)), initialized@,
-        records, |i, value, seen| tagged_vacancy(slots, i, value, seen),
+    let tracked (prepared, reader, writer, registry, front_auth) = prepare_with_front(
+        key, EMPTY, tagged_payload_word(),
+        |point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point)), initialized@,
+        records, |i, value, seen| tagged_vacancy(slots, i, value, seen), same_item,
         values, window, histories, floor, producer_seen@);
-    (prepared.install(namespace), reader, initialized, writer, registry)
+    (prepared.install(namespace), reader, initialized, writer, registry, front_auth)
+}
+
+/// Installs the original tag histories and returns the original vacant value cells separately.
+pub(in crate::queues) proof fn install_physical<T, R: Objective>(
+    slots: Seq<TaggedSlot<T>>, key: BoundedKey, namespace: int,
+    records: spec_fn(usize, R, AtomicPointsTo<u8>, crate::queues::verus::front_history::FrontMessage<u8>) -> bool,
+    same_item: spec_fn(R, R) -> bool,
+    tracked init: TaggedInitialization<T>, tracked window: Window<R>, floor: HeadFloor, tracked producer_seen: ViewSeen,
+    tracked allocation_seen: ViewSeen,
+) -> (tracked out: (PhysicalInvariant<R, ViewAt<PointsTo<T>>, u8>, PhysicalReader, ViewSeen, PhysicalWriter, PublicationInstance))
+    requires
+        initialized_tagged(slots, init.0, init.1@),
+        slots.len() == key.cells.len(), slots.len() <= usize::MAX,
+        forall |i: usize| i < slots.len() ==> #[trigger] slots[i as int].bounded_word() == key.cells[i as int],
+        window.valid(key), window.first() == 0, window.end() == 0,
+        covers_head_message(window.head, floor), producer_seen@.contains(floor.seen),
+        window.tickets.visible(producer_seen@),
+        sees_latest(window.head.word(), producer_seen@, window.head.tip()),
+        window.tickets.positions().epoch == floor.position + 2 * key.capacity,
+        window.claim.is_none(), !window.parked_claim, window.taken.is_none(), window.republished.is_none(), window.reservation().is_none(),
+        window.head_ticket() == 0, window.tail_ticket() == 0,
+        window.released == 0, window.cleared == 0,
+        window.rights == Map::empty(), window.retired == Map::empty(),
+    ensures
+        out.0.is_bounded(),
+        out.0.constant().window == key, out.0.constant().vacancy == EMPTY,
+        out.0.constant().payload == tagged_payload_word(),
+        out.0.constant().claim_history == (|point: AtomicPointsTo<u8>| ClaimedHistory::Tag(Ghost(point))),
+        out.0.constant().records == records,
+        out.0.constant().same_item == same_item,
+        out.0.constant().reader == out.1.id(), out.0.constant().initial == out.2@,
+        out.0.namespace() == namespace,
+        out.0.constant().writer == out.3.id(),
+        out.0.constant().registry == Some(out.4.id()),
+        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
+        out.0.constant().vacant == (|i: usize, value: ViewAt<PointsTo<T>>, seen: ThreadView|
+            tagged_vacancy(slots, i, value, seen)),
+        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@, taken: false, republished: false, front_parked: false }),
+        out.2@.contains(init.1@),
+        out.2@.contains(producer_seen@), out.2@.contains(allocation_seen@),
+{
+    let tracked (inv, reader, initialized, writer, registry, _front_auth) = install_physical_with_front(
+        slots, key, namespace, records, same_item, init, window, floor, producer_seen, allocation_seen,
+    );
+    (inv, reader, initialized, writer, registry)
+}
+
+/// Separates atomic histories from uninitialized value permissions for a growing chunk life.
+pub(in crate::queues::chunk) proof fn tagged_vacant_to_life_parts<T>(
+    slots: Seq<TaggedSlot<T>>, tracked vacancy: TaggedInitialization<T>, tracked seen: ViewSeen,
+) -> (tracked out: (Map<usize, ViewAt<PointsTo<T>>>, Map<usize, AtomicPointsTo<u8>>, Ghost<Map<usize, nat>>, ViewSeen))
+    requires vacant_tagged(slots, vacancy), slots.len() <= usize::MAX,
+    ensures
+        out.3@.contains(vacancy.1@),
+        out.3@.contains(seen@),
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.0.contains_key(i) ==> tagged_vacancy(slots, i, out.0[i], out.3@),
+        forall |i: usize| #[trigger] out.1.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| i < slots.len() ==> {
+            &&& (#[trigger] out.1[i]).loc() == slots[i as int].state.loc()
+            &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], EMPTY, None)
+            &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+            &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+        },
+{
+    let tracked (raw, slot_seen) = vacancy;
+    let tracked joined = slot_seen.join(seen);
+    let ghost orig = raw;
+    let ghost joined_view = joined@;
+    let tracked (values, histories, ready) = split_tagged(raw, slots.len() as usize, joined);
+    let tracked (points, Ghost(empties)) = split_tagged_points(histories, slots.len() as usize);
+    assert forall |i: usize| i < slots.len() implies tagged_vacancy(slots, i, #[trigger] values[i], ready@) by {
+        assert(values[i].value() == orig[i].0);
+        assert(orig.contains_key(i));
+    };
+    assert forall |i: usize| i < slots.len() implies {
+        &&& (#[trigger] points[i]).loc() == slots[i as int].state.loc()
+        &&& crate::queues::verus::front_history::front_history(points[i], empties[i], EMPTY, None)
+        &&& crate::queues::verus::growing_physical::life::seen_at(points[i], ready@, empties[i])
+        &&& ready@.contains(points[i].hist().thread_view(empties[i]))
+    } by {
+        assert(orig.contains_key(i));
+        assert(points[i] == orig[i].1);
+        assert(empties[i] == orig[i].2@.0);
+        ThreadView::contains_trans(ready@, joined_view, slot_seen@);
+        ThreadView::contains_trans(ready@, slot_seen@, orig[i].2@.1);
+        ThreadView::contains_trans(ready@, orig[i].2@.1, points[i].hist().thread_view(empties[i]));
+        points[i].get_timestamp_monotonic(ready@, orig[i].2@.1);
+    };
+    (values, points, Ghost(empties), ready)
+}
+
+proof fn split_tagged_points(
+    tracked histories: Cells<u8>, len: usize,
+) -> (tracked out: (Map<usize, AtomicPointsTo<u8>>, Ghost<Map<usize, nat>>))
+    requires forall |i: usize| #[trigger] histories.contains_key(i) <==> i < len,
+    ensures
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < len,
+        forall |i: usize| #[trigger] out.1@.contains_key(i) <==> i < len,
+        forall |i: usize| i < len ==> #[trigger] out.0[i] == histories[i].0 && out.1@[i] == histories[i].1@.0,
+    decreases len,
+{
+    if len == 0 {
+        (Map::tracked_empty(), Ghost(Map::empty()))
+    } else {
+        let last = (len - 1) as usize;
+        let tracked mut rest = histories;
+        let tracked (pt, stamp) = rest.tracked_remove(last);
+        assert forall |i: usize| #[trigger] rest.contains_key(i) <==> i < last by {
+            assert(histories.contains_key(i) <==> i < len);
+        };
+        let tracked (mut pts, Ghost(emps)) = split_tagged_points(rest, last);
+        pts.tracked_insert(last, pt);
+        (pts, Ghost(emps.insert(last, stamp@.0)))
+    }
 }
 
 } // verus!

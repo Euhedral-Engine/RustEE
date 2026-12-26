@@ -61,10 +61,11 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
         other.growing_core()
     };
     proof_decl! {
-        let tracked first = start.slots;
-        let tracked cursors = start.owner;
-        let tracked permissions = start.words;
-        let tracked recycler = start.recycler;
+        let tracked detached = start.detached.tracked_unwrap();
+        let tracked first = detached.slots;
+        let tracked cursors = detached.owner;
+        let tracked permissions = detached.words;
+        let tracked recycler = detached.recycler;
         let ghost config = core.configuration();
         core.first_slot_custody(first);
         let ghost initial = permissions.snapshot().0.positions();
@@ -359,10 +360,11 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
         other.growing_core()
     };
     proof_decl! {
-        let tracked first = start.slots;
-        let tracked cursors = start.owner;
-        let tracked permissions = start.words;
-        let tracked recycler = start.recycler;
+        let tracked detached = start.detached.tracked_unwrap();
+        let tracked first = detached.slots;
+        let tracked cursors = detached.owner;
+        let tracked permissions = detached.words;
+        let tracked recycler = detached.recycler;
         let ghost config = core.configuration();
         core.first_slot_custody(first);
         let ghost initial = permissions.snapshot().0.positions();

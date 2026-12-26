@@ -40,7 +40,7 @@ type Enqueue<T> = EnqueuedPublication<PublicationParts<T>, *mut u8>;
         role.reader_id() == Some(old(reader).id()) && owner.reader_enrolled(old(reader).id()),
         old(seen)@.contains(role.required_view()), old(seen)@.contains(old(reader)@.seen),
         old(reader).id() == owner.compact_bounded_protocol().shared_key().reader,
-        old(reader)@.at_published_head(), !old(reader)@.parked,
+        old(reader)@.at_published_head(), !old(reader)@.republished, !old(reader)@.front_parked, !old(reader)@.parked,
         ({
             let key = owner.compact_bounded_protocol().shared_key();
             let index = key.index(old(reader)@.ticket);

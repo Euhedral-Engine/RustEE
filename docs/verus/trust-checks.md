@@ -156,18 +156,27 @@ claimed. The per-observation counter-cycle bounds used by
 (`LiveTailObs`, `LiveEpochObs`, and `LiveHeadObs`) consumed by value at each
 dependent executable step rather than proof-callable axioms.
 
-Slot selection proves bounded queues only. Its LINK follower,
-`follow_selected_link` in `slot_selection.rs`, states `requires false`, so a
-proven caller can reach it only from code Verus shows dead, and the growing
-queue's successor step is not proven there. The source check refuses
-`requires false` in every proven file except that one function. The check
+The source check refuses `requires false` in every proven file with no
+exceptions. Growing SPSC slot selection (`sc_slot_spsc`, `sc_slot_spsc_step`,
+and `sc_advance_chunk_spsc` in `slot_selection.rs` and `growing_handoff.rs`)
+now proves the bounded two-iteration `LINK` traversal directly. The check
 is textual: it refuses a clause that is `false`, `!true` or a parenthesized
 `false`, as well as the last expression of a block that is one of the clauses
 (`({ let k = ..; &&& a &&& false })`). It does not look inside a call, a
 generic argument list or a struct literal (`s == S { a: 1 }, false` and
 `x matches S { a, .. } && b, false` are not caught), so it cannot catch every
-contradiction. It guards against honest mistakes. The
-live-vacancy work removes the exception when it proves the growing step.
+contradiction. It guards against honest mistakes.
+
+`Consumer<T, Single, S>::clear` in `euhedral-data-structures/src/queues/queue/spsc.rs`
+carries a scoped `exec_allows_no_decreases_clause` exception. Each inner
+`sc_drain` pass is bounded and proven to terminate, but a concurrent producer
+can continuously replenish an unbounded queue while `clear` repeats full
+`u64::MAX` passes. The source check matches the exact file, `impl`, and `clear`
+method signature; Verus verifies the full body, loop invariant, and
+partial-correctness contract. Two minimal trusted leaves support single-consumer
+drains and transfers: `queues/core/trusted_drop.rs` (unwind-only `Drop` for
+`HeadCommit`) and `queues/queue/sink/trait_def.rs` (the `Sink<T>` to `SinkSpec<T>`
+trait erasure bridge).
 
 The [single-role checkout audit](../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
 checks the queue module mounts, implementation headers, receipt factory
@@ -197,10 +206,17 @@ invariant and decreasing count on its bounded loop. The source check binds
 that attribute to the teardown loop and checks the shared Rust traversal,
 including recovery of each cell before the cursor advances.
 
-The queue fill source pins bind both producer entries, both native fill loops,
-and multi-producer reservation dispatch to the checked vector prefix cursor in
-`queues/core/assembly/mp_reserve.rs`, `queues/core.rs`, `queues/vec_prefix.rs`,
-`queues/queue/spsc.rs`, and `queues/queue/role_types/multi_producer.rs`.
+The queue fill source pins bind the multi-producer reservation, native `mp_fill` and
+`mp_reserve` dispatch, the multi-producer entry, and the checked vector prefix cursor in
+`queues/core/assembly/mp_reserve.rs`, `queues/vec_prefix.rs`, and
+`queues/queue/role_types/multi_producer.rs`. Single-producer
+`offer`, `fill`, `sp_offer`, `sp_fill`, `sp_make_room`, `sp_refresh_credit`,
+and `sp_grow` are verified directly by Verus in
+`queues/queue/role_types/single_producer.rs` and
+`queues/core/assembly/single_producer.rs`; the source check forbids plain
+duplicates in `queues/core.rs`, `queues/queue/spsc.rs`, and `queues/queue/mpmc.rs`,
+enforces the `Growing` receiver on `sp_grow`, and audits the single-producer atomic word
+effects in `queues/sp_access/native/spsc_words.rs`.
 The batch loop pin binds one callback invocation to each moved index and
 item. The pins include literal values so changes to the dispatch and
 reservation counts require review.

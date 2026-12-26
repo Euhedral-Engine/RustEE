@@ -1,14 +1,7 @@
 //! Multi-producer and multi-consumer handle operations.
 
-use super::{Consumer, Multi, Producer, Queue, Role, Sink, SlotStorage};
+use super::{Consumer, Multi, Queue, Role, SlotStorage};
 use std::sync::Arc;
-
-impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Multi, S> {
-    #[inline]
-    fn push(&mut self, item: T) -> Result<(), T> {
-        self.offer(item)
-    }
-}
 
 impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     /// Caps how many elements one consumer takes per lock hold. A `drain` above the cap releases the

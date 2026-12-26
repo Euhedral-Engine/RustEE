@@ -4,11 +4,15 @@
 use super::{CompactPointer, PointerSlot, boxed_storage::box_compact_slots};
 use crate::collections::vec_support::{vec_push_reserved, vec_with_capacity};
 #[cfg(verus_keep_ghost)]
+use crate::queues::consumer_reader::FrontClaim;
+#[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::LINK_ADDRESS;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::HeadFloor;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::initialization::{InitializedWindow, prepare};
+use crate::queues::verus::bounded_physical::initialization::{
+    InitializedWindow, prepare_with_front,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{PhysicalWriter, WriterProgress};
 #[cfg(verus_keep_ghost)]
@@ -35,6 +39,8 @@ use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use std::ptr;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
 
@@ -285,6 +291,21 @@ pub(in crate::queues) closed spec fn compact_entry_vacant<T: CompactPointer>(
     &&& clear@.1.contains(point.hist().thread_view(clear@.0))
 }
 
+pub(in crate::queues::chunk) proof fn prove_compact_entry_vacant<T: CompactPointer>(
+    slot: PointerSlot<T>,
+    entry: (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>),
+    view: ThreadView,
+)
+    requires
+        entry.0.loc() == slot.ptr.loc(),
+        entry.0.hist().get_value(entry.1@.0) == Some(ptr::null_mut::<u8>()),
+        sees_latest(entry.0, entry.1@.1, entry.1@.0),
+        view.contains(entry.1@.1),
+        entry.1@.1.contains(entry.0.hist().thread_view(entry.1@.0)),
+    ensures
+        compact_entry_vacant(slot, entry, view),
+{}
+
 /// Every physical slot owns its latest null pointer word.
 pub(in crate::queues) closed spec fn vacant_compact<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, vacancy: CompactInitialization,
@@ -516,13 +537,21 @@ pub(in crate::queues::chunk) proof fn split_vacant_compact<T: CompactPointer>(
     (rights, points, Ghost(empties))
 }
 
-/// Packages the actual pointer-word permissions returned by compact allocation.
-pub(in crate::queues) proof fn prepare_physical<T: CompactPointer, R: Objective>(
+/// Packages the actual pointer-word permissions and front-parking authority returned by compact allocation.
+pub(in crate::queues) proof fn prepare_physical_with_front<T: CompactPointer, R: Objective>(
     slots: Seq<PointerSlot<T>>, key: BoundedKey,
     records: spec_fn(usize, R, AtomicPointsTo<*mut u8>, crate::queues::verus::front_history::FrontMessage<*mut u8>) -> bool,
+    same_item: spec_fn(R, R) -> bool,
     tracked init: CompactInitialization, tracked window: Window<R>, floor: HeadFloor, tracked producer_seen: ViewSeen,
     tracked allocation_seen: ViewSeen,
-) -> (tracked out: (InitializedWindow<R, (), *mut u8>, PhysicalReader, ViewSeen, PhysicalWriter, PublicationInstance))
+) -> (tracked out: (
+    InitializedWindow<R, (), *mut u8>,
+    PhysicalReader,
+    ViewSeen,
+    PhysicalWriter,
+    PublicationInstance,
+    GhostVarAuth<Option<(ThreadView, (int, FrontClaim))>>,
+))
     requires
         initialized_compact(slots, init.0, init.1@),
         slots.len() == key.cells.len(), slots.len() <= usize::MAX,
@@ -532,7 +561,7 @@ pub(in crate::queues) proof fn prepare_physical<T: CompactPointer, R: Objective>
         window.tickets.visible(producer_seen@),
         sees_latest(window.head.word(), producer_seen@, window.head.tip()),
         window.tickets.positions().epoch == floor.position + 2 * key.capacity,
-        window.claim.is_none(), window.reservation().is_none(),
+        window.claim.is_none(), !window.parked_claim, window.taken.is_none(), window.republished.is_none(), window.reservation().is_none(),
         window.head_ticket() == 0, window.tail_ticket() == 0,
         window.released == 0, window.cleared == 0,
         window.rights == Map::empty(), window.retired == Map::empty(),
@@ -544,13 +573,16 @@ pub(in crate::queues) proof fn prepare_physical<T: CompactPointer, R: Objective>
         out.0.key().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
         out.0.key().records == records,
         out.0.key().vacant == (|_index: usize, _vacant: (), _seen: ThreadView| true),
+        out.0.key().same_item == same_item,
         out.0.key().reader == out.1.id(), out.0.key().initial == out.2@,
         out.0.key().writer == out.3.id(),
+        out.0.key().front_park == out.5.id(),
         out.0.key().registry == Some(out.4.id()),
-        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None }),
-        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@ }),
+        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
+        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@, taken: false, republished: false, front_parked: false }),
         out.2@.contains(init.1@),
         out.2@.contains(producer_seen@), out.2@.contains(allocation_seen@),
+        out.5@.is_none(),
 {
     let tracked (cells, slot_seen) = init;
     let tracked initialized = slot_seen.join(producer_seen).join(allocation_seen);
@@ -565,9 +597,117 @@ pub(in crate::queues) proof fn prepare_physical<T: CompactPointer, R: Objective>
         assert(slots[i as int].bounded_word() == key.cells[i as int]);
     };
     let tracked vacancies = compact_vacancies(slots.len() as usize);
-    let tracked (prepared, reader, writer, registry) =
-        prepare(key, ptr::null_mut::<u8>(), compact_payload_word(), |point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point)), initialized@, records, |_, _, _| true, vacancies, window, cells, floor, producer_seen@);
+    let tracked (prepared, reader, writer, registry, front_auth) =
+        prepare_with_front(key, ptr::null_mut::<u8>(), compact_payload_word(), |point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point)), initialized@, records, |_, _, _| true, same_item, vacancies, window, cells, floor, producer_seen@);
+    (prepared, reader, initialized, writer, registry, front_auth)
+}
+
+/// Packages the actual pointer-word permissions returned by compact allocation.
+pub(in crate::queues) proof fn prepare_physical<T: CompactPointer, R: Objective>(
+    slots: Seq<PointerSlot<T>>, key: BoundedKey,
+    records: spec_fn(usize, R, AtomicPointsTo<*mut u8>, crate::queues::verus::front_history::FrontMessage<*mut u8>) -> bool,
+    same_item: spec_fn(R, R) -> bool,
+    tracked init: CompactInitialization, tracked window: Window<R>, floor: HeadFloor, tracked producer_seen: ViewSeen,
+    tracked allocation_seen: ViewSeen,
+) -> (tracked out: (InitializedWindow<R, (), *mut u8>, PhysicalReader, ViewSeen, PhysicalWriter, PublicationInstance))
+    requires
+        initialized_compact(slots, init.0, init.1@),
+        slots.len() == key.cells.len(), slots.len() <= usize::MAX,
+        forall |i: usize| i < slots.len() ==> #[trigger] slots[i as int].bounded_word() == key.cells[i as int],
+        window.valid(key), window.first() == 0, window.end() == 0,
+        covers_head_message(window.head, floor), producer_seen@.contains(floor.seen),
+        window.tickets.visible(producer_seen@),
+        sees_latest(window.head.word(), producer_seen@, window.head.tip()),
+        window.tickets.positions().epoch == floor.position + 2 * key.capacity,
+        window.claim.is_none(), !window.parked_claim, window.taken.is_none(), window.republished.is_none(), window.reservation().is_none(),
+        window.head_ticket() == 0, window.tail_ticket() == 0,
+        window.released == 0, window.cleared == 0,
+        window.rights == Map::empty(), window.retired == Map::empty(),
+    ensures
+        out.0.ready(),
+        out.0.key().window == key,
+        out.0.key().vacancy == ptr::null_mut::<u8>(),
+        out.0.key().payload == compact_payload_word(),
+        out.0.key().claim_history == (|point: AtomicPointsTo<*mut u8>| ClaimedHistory::Pointer(Ghost(point))),
+        out.0.key().records == records,
+        out.0.key().vacant == (|_index: usize, _vacant: (), _seen: ThreadView| true),
+        out.0.key().same_item == same_item,
+        out.0.key().reader == out.1.id(), out.0.key().initial == out.2@,
+        out.0.key().writer == out.3.id(),
+        out.0.key().registry == Some(out.4.id()),
+        out.3@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen: producer_seen@, floor, pending_refresh: None, initial: out.2@, park_token: None }),
+        out.1@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: out.2@, taken: false, republished: false, front_parked: false }),
+        out.2@.contains(init.1@),
+        out.2@.contains(producer_seen@), out.2@.contains(allocation_seen@),
+{
+    let tracked (prepared, reader, initialized, writer, registry, _front_auth) = prepare_physical_with_front(
+        slots, key, records, same_item, init, window, floor, producer_seen, allocation_seen,
+    );
     (prepared, reader, initialized, writer, registry)
+}
+
+/// Packages compact slot histories for a growing chunk life.
+pub(in crate::queues::chunk) proof fn compact_vacant_to_life_parts<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, tracked vacancy: CompactInitialization, tracked seen: ViewSeen,
+) -> (tracked out: (Map<usize, ()>, Map<usize, AtomicPointsTo<*mut u8>>, Ghost<Map<usize, nat>>, ViewSeen))
+    requires vacant_compact(slots, vacancy), slots.len() <= usize::MAX,
+    ensures
+        out.3@.contains(vacancy.1@),
+        out.3@.contains(seen@),
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.1.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| i < slots.len() ==> {
+            &&& (#[trigger] out.1[i]).loc() == slots[i as int].ptr.loc()
+            &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], ptr::null_mut::<u8>(), None)
+            &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+            &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+        },
+{
+    let tracked (cells, slot_seen) = vacancy;
+    let tracked ready = slot_seen.join(seen);
+    let ghost orig = cells;
+    let tracked vacancies = compact_vacancies(slots.len() as usize);
+    let tracked (points, Ghost(empties)) = split_compact_points(cells, slots.len() as usize);
+    assert forall |i: usize| i < slots.len() implies {
+        &&& (#[trigger] points[i]).loc() == slots[i as int].ptr.loc()
+        &&& crate::queues::verus::front_history::front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
+        &&& crate::queues::verus::growing_physical::life::seen_at(points[i], ready@, empties[i])
+        &&& ready@.contains(points[i].hist().thread_view(empties[i]))
+    } by {
+        assert(orig.contains_key(i));
+        assert(points[i] == orig[i].0);
+        assert(empties[i] == orig[i].1@.0);
+        ThreadView::contains_trans(ready@, slot_seen@, orig[i].1@.1);
+        ThreadView::contains_trans(ready@, orig[i].1@.1, points[i].hist().thread_view(empties[i]));
+        points[i].get_timestamp_monotonic(ready@, orig[i].1@.1);
+    };
+    (vacancies, points, Ghost(empties), ready)
+}
+
+proof fn split_compact_points(
+    tracked cells: Map<usize, (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>)>, len: usize,
+) -> (tracked out: (Map<usize, AtomicPointsTo<*mut u8>>, Ghost<Map<usize, nat>>))
+    requires forall |i: usize| #[trigger] cells.contains_key(i) <==> i < len,
+    ensures
+        forall |i: usize| #[trigger] out.0.contains_key(i) <==> i < len,
+        forall |i: usize| #[trigger] out.1@.contains_key(i) <==> i < len,
+        forall |i: usize| i < len ==> #[trigger] out.0[i] == cells[i].0 && out.1@[i] == cells[i].1@.0,
+    decreases len,
+{
+    if len == 0 {
+        (Map::tracked_empty(), Ghost(Map::empty()))
+    } else {
+        let last = (len - 1) as usize;
+        let tracked mut rest = cells;
+        let tracked (pt, stamp) = rest.tracked_remove(last);
+        assert forall |i: usize| #[trigger] rest.contains_key(i) <==> i < last by {
+            assert(cells.contains_key(i) <==> i < len);
+        };
+        let tracked (mut pts, Ghost(emps)) = split_compact_points(rest, last);
+        pts.tracked_insert(last, pt);
+        (pts, Ghost(emps.insert(last, stamp@.0)))
+    }
 }
 
 } // verus!

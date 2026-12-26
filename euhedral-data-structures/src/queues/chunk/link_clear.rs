@@ -99,11 +99,23 @@ pub(in crate::queues::chunk) proof fn expose_tagged_link_words<T>(slot: &TaggedS
         TaggedSlot::<T>::link_vacancy() == EMPTY,
 {}
 
+pub(in crate::queues::chunk) proof fn expose_tagged_link_constants<T>(word: u8)
+    ensures
+        TaggedSlot::<T>::is_link(word) <==> word == LINK,
+        TaggedSlot::<T>::link_vacancy() == EMPTY,
+{}
+
 pub(in crate::queues::chunk) proof fn expose_compact_link_words<T: CompactPointer>(
     slot: &PointerSlot<T>, word: *mut u8,
 )
     ensures
         slot.link_location() == slot.ptr.loc(),
+        PointerSlot::<T>::is_link(word) <==> word.addr() == LINK_ADDRESS,
+        PointerSlot::<T>::link_vacancy() == ptr::null_mut::<u8>(),
+{}
+
+pub(in crate::queues::chunk) proof fn expose_compact_link_constants<T: CompactPointer>(word: *mut u8)
+    ensures
         PointerSlot::<T>::is_link(word) <==> word.addr() == LINK_ADDRESS,
         PointerSlot::<T>::link_vacancy() == ptr::null_mut::<u8>(),
 {}

@@ -286,6 +286,7 @@ proof fn commit_claim_gen_entries<T, S: SlotStorage<T>>(
             &&& eg_after.link_handoff == eg_before.link_handoff
         }),
         life.valid(),
+        life.loaned_word.is_none(),
         life.key == old_life.key,
         life.instance == old_life.instance,
         life.end == end_pos / 2,
@@ -499,6 +500,7 @@ pub(in crate::queues) proof fn commit_claim<T, S: SlotStorage<T>>(
         && Life::from_parts(prior_eg.life).instance == prior_meta.instance
         && Life::from_parts(prior_eg.life).key == guarded_key(prior_meta.key, prior_meta.owner, prior_meta.share_id)
         && Life::from_parts(prior_eg.life).valid()
+        && Life::from_parts(prior_eg.life).loaned_word.is_none()
         && prior_meta.owner.1@ == ledger.identity(g)
         && prior_meta.owner.1@.binds(prior_meta.pointer)
         && prior_meta.owner.1@.chunk_value().slot_values().len() == key.slots
@@ -1010,6 +1012,7 @@ proof fn commit_freeze_gen_entries<T, S: SlotStorage<T>>(
             &&& eg_after.link_handoff == eg_before.link_handoff
         }),
         life.valid_with_link(Some(link_point)),
+        life.loaned_word.is_none(),
         life.key == old_life.key,
         life.instance == old_life.instance,
         life.frozen == Some(l / 2),
@@ -1221,6 +1224,196 @@ proof fn commit_freeze_aux_inv<T, S: SlotStorage<T>>(
     };
 }
 
+#[verifier::spinoff_prover]
+proof fn commit_freeze_words_and_phase<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>,
+    prior_state: LiveState<T, S>,
+    state: LiveState<T, S>,
+    g_old: nat,
+    meta: GenFixed<T, S>,
+    current: i64,
+    tail_stamp: nat,
+    write_stamp: nat,
+    l: int,
+    epoch_stamp: nat,
+    before: ThreadView,
+    seen: ThreadView,
+    load_view: ThreadView,
+    store_view: ThreadView,
+)
+    requires
+        live_inv(key, prior_state),
+        !key.words.bounded(),
+        prior_state.tails@.tip() == tail_stamp,
+        prior_state.tails@.positions().contains_key(tail_stamp),
+        prior_state.tail.hist().contains_timestamp(tail_stamp),
+        write_stamp == tail_stamp + 1,
+        prior_state.tails@.positions()[tail_stamp] == l,
+        prior_state.tail.hist().value(tail_stamp) == current,
+        current & RESIZING == 0,
+        represents(current, l),
+        prior_state.tail.hist().thread_view(tail_stamp) == load_view,
+        g_old == prior_state.ledger@.generation_at(tail_stamp),
+        prior_state.generations.contains_key(g_old),
+        meta == GenEntry::from_parts(prior_state.generations[g_old]).fixed@,
+        g_old == key.first_gen ==> meta.key.first == 0,
+        g_old != key.first_gen ==>
+            prior_state.tails@.positions().contains_key(meta.born_tail_stamp)
+            && prior_state.tails@.positions()[meta.born_tail_stamp] == 2 * meta.key.first + INCREMENT,
+        state.tail.loc() == key.words.tail(),
+        state.tail.hist().is_max_timestamp(write_stamp),
+        state.tails@.valid(state.tail),
+        state.tails@.tip() == write_stamp,
+        state.tails@.positions() == prior_state.tails@.positions().insert(write_stamp, l + RESIZING),
+        store_insert_history(prior_state.tail, state.tail, current | RESIZING, write_stamp, store_view),
+        state.tail.hist().value(write_stamp) == current | RESIZING,
+        state.tail.hist().value(write_stamp) & RESIZING != 0,
+        state.tail.hist().thread_view(write_stamp) == store_view,
+        state.tail.get_timestamp(store_view) matches Some(tf) && write_stamp <= tf,
+        store_view.contains(seen),
+        seen.contains(before),
+        store_view.contains(load_view),
+        state.epoch == prior_state.epoch,
+        state.epochs == prior_state.epochs,
+        state.chunk_word == prior_state.chunk_word,
+        state.head == prior_state.head,
+        state.consumer_auth == prior_state.consumer_auth,
+        state.cycle_floor == prior_state.cycle_floor,
+        state.epochs@.positions().contains_key(epoch_stamp),
+        state.epochs@.positions()[epoch_stamp] == l,
+        state.epoch.hist().get_value(epoch_stamp) == Some(current),
+        state.epoch.get_timestamp(before) matches Some(ef) && epoch_stamp <= ef,
+        super::coherence::coherent(state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int),
+        super::head_cover::head_covered_live(
+            state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int,
+            HeadRight::from_parts(state.head),
+        ),
+        state.ledger@.valid(state.chunk_pt(key), state.tail),
+        state.ledger@.tail() == key.words.tail() && state.ledger@.chunk() == key.chunk_loc,
+        state.ledger@.slots() == key.slots,
+        state.ledger@.tip() == write_stamp,
+        key.base.contains(state.ledger@.base()),
+        state.ledger@.staged().is_none(),
+        state.ledger@.generation_at(write_stamp) == g_old,
+        forall |gx: nat| prior_state.ledger@.knows(gx) ==>
+            #[trigger] state.ledger@.knows(gx) && state.ledger@.identity(gx) == prior_state.ledger@.identity(gx),
+        forall |s: nat| prior_state.ledger@.has_tail(s) ==>
+            #[trigger] state.ledger@.has_tail(s) && state.ledger@.generation_at(s) == prior_state.ledger@.generation_at(s),
+        state.generations.dom() =~= prior_state.generations.dom(),
+        forall |gx: nat| prior_state.generations.contains_key(gx) && gx != g_old ==>
+            #[trigger] state.generations[gx] == prior_state.generations[gx],
+        GenEntry::from_parts(state.generations[g_old]).fixed@ == meta,
+        GenEntry::from_parts(state.generations[g_old]).consumer_start
+            == GenEntry::from_parts(prior_state.generations[g_old]).consumer_start,
+        Life::from_parts(GenEntry::from_parts(state.generations[g_old]).life).consumed
+            == Life::from_parts(GenEntry::from_parts(prior_state.generations[g_old]).life).consumed,
+        Life::from_parts(GenEntry::from_parts(state.generations[g_old]).life).vacated
+            == Life::from_parts(GenEntry::from_parts(prior_state.generations[g_old]).life).vacated,
+        state.phase_auth.id() == key.phase_id,
+        state.phase_var.is_none(),
+        state.take.is_none(),
+        state.phase_auth@.frozen_at == Some(l),
+        state.phase_auth@.freeze_stamp == Some(write_stamp),
+        state.phase_auth@.freeze_ticket == Some(current),
+        state.phase_auth@.freeze_view == Some(store_view),
+        state.phase_auth@.freeze_epoch_stamp == Some(epoch_stamp),
+        state.phase_auth@.freeze_link_point == GenEntry::from_parts(state.generations[g_old]).link_point@,
+        state.phase_auth@.freeze_successor_loc == Some(meta.owner.1@.chunk_value().successor_location()),
+        state.phase_auth@.installed_epoch.is_none(),
+        state.phase_auth@.staged_gen.is_none(),
+        state.phase_auth@.staged_lease.is_none(),
+        state.phase_auth@.staged_view.is_none(),
+        state.phase_auth@.epoch_reuse_floor == 2 * meta.key.first,
+    ensures
+        words_valid(key, state),
+        phase_valid(key, state),
+        consumer_valid(key, state),
+{
+    reveal(live_inv);
+    let ghost prior_tail = prior_state.tail;
+    let ghost prior_tails = prior_state.tails@;
+    let ghost progress = state.tails@;
+    let ghost ledger = state.ledger@;
+    assert(words_valid(key, state)) by {
+        prior_tails.positions_cover(prior_tail);
+        assert(prior_tail.hist().contains_timestamp(key.first_tail_stamp));
+        assert(key.first_tail_stamp != write_stamp);
+        assert(ledger.has_tail(key.first_tail_stamp));
+        assert(ledger.knows(key.first_gen));
+        assert(state.tail.get_timestamp(store_view) matches Some(f) && write_stamp <= f);
+        state.tail.get_timestamp_loc(prior_tail, key.base);
+        assert forall |s: nat| #[trigger] progress.positions().contains_key(s) implies
+            (state.tail.get_timestamp(state.tail.hist().thread_view(s)) matches Some(f) && s <= f) by {
+            if s != write_stamp {
+                assert(prior_tails.positions().contains_key(s));
+                state.tail.get_timestamp_loc(prior_tail, prior_tail.hist().thread_view(s));
+            }
+        };
+        reveal(tail_views_monotone);
+        assert forall |s1: nat, s2: nat|
+            #[trigger] progress.positions().contains_key(s1)
+            && #[trigger] progress.positions().contains_key(s2)
+            && s1 <= s2
+            implies state.tail.hist().thread_view(s2).contains(state.tail.hist().thread_view(s1)) by {
+            if s2 != write_stamp {
+                assert(prior_tails.positions().contains_key(s2));
+                assert(prior_tail.hist().contains_timestamp(s2));
+                assert(s2 <= tail_stamp);
+                assert(s1 != write_stamp);
+                assert(prior_tails.positions().contains_key(s1) && prior_tails.positions().contains_key(s2));
+            } else if s1 == write_stamp {
+                ThreadView::contains_refl(store_view);
+            } else {
+                assert(prior_tails.positions().contains_key(s1));
+                assert(s1 <= tail_stamp);
+                assert(prior_tail.hist().thread_view(tail_stamp).contains(prior_tail.hist().thread_view(s1)));
+                ThreadView::contains_trans(store_view, load_view, prior_tail.hist().thread_view(s1));
+            }
+        };
+    };
+    assert(phase_valid(key, state)) by {
+        state.epoch.get_timestamp_monotonic(store_view, seen);
+        state.epoch.get_timestamp_monotonic(seen, before);
+        assert(state.epoch.get_timestamp(store_view) matches Some(ef) && epoch_stamp <= ef);
+        tip_sees_install(
+            prior_tails, prior_tail, state.epochs@, state.epoch, key.words.window() as int,
+            prior_tail.hist().thread_view(tail_stamp),
+        );
+        state.epoch.get_timestamp_monotonic(store_view, prior_tail.hist().thread_view(tail_stamp));
+        if g_old == key.first_gen {
+            assert(meta.key.first == 0);
+            assert(state.epochs@.positions().contains_key(epoch_stamp));
+            assert(key.words.window() <= l);
+            assert(2 * meta.key.first < l);
+        } else {
+            assert(INCREMENT == 2) by (compute);
+            assert(prior_tails.positions()[meta.born_tail_stamp] == 2 * meta.key.first + INCREMENT);
+            prior_tails.positions_cover(prior_tail);
+            assert(prior_tail.hist().contains_timestamp(meta.born_tail_stamp));
+            assert(meta.born_tail_stamp <= tail_stamp);
+            if meta.born_tail_stamp < tail_stamp {
+                assert(prior_tails.positions()[meta.born_tail_stamp] < prior_tails.positions()[tail_stamp]);
+            }
+            assert(2 * meta.key.first < l);
+        }
+    };
+    assert(consumer_valid(key, state)) by {
+        view_covers_tail_seen(
+            prior_tails, prior_tail, state.epochs@, state.epoch, key.words.window() as int,
+            state.consumer_auth@.gen_cover_view, state.consumer_auth@.gen_cover_stamp,
+        );
+        prior_tails.positions_cover(prior_tail);
+        assert(prior_tail.hist().contains_timestamp(state.consumer_auth@.gen_cover_stamp));
+        assert(state.consumer_auth@.gen_cover_stamp != write_stamp);
+        view_covers_tail_after_tail_write(
+            prior_tails, prior_tail, progress, state.tail, state.epochs@, state.epoch,
+            key.words.window() as int, state.consumer_auth@.gen_cover_view,
+            state.consumer_auth@.gen_cover_stamp, current | RESIZING, write_stamp,
+            store_view, l + RESIZING,
+        );
+    };
+}
+
 /// Commits a successful freeze CAS inside `mp_freeze_shared` (1 budget unit spent) and
 /// hands out exclusive resize custody (`FreezeCustody<T, S>`, including `phase: ResizePhaseTok`).
 #[verifier::spinoff_prover]
@@ -1398,6 +1591,7 @@ pub(in crate::queues) proof fn commit_freeze<T, S: SlotStorage<T>>(
         && Life::from_parts(prior_eg.life).instance == prior_meta.instance
         && Life::from_parts(prior_eg.life).key == guarded_key(prior_meta.key, prior_meta.owner, prior_meta.share_id)
         && Life::from_parts(prior_eg.life).valid()
+        && Life::from_parts(prior_eg.life).loaned_word.is_none()
         && prior_meta.owner.0 == Some(prior_meta.owner.1@)
         && prior_meta.owner.1@ == ledger.identity(g_old)
         && prior_meta.owner.1@.binds(prior_meta.pointer)
@@ -1534,85 +1728,10 @@ pub(in crate::queues) proof fn commit_freeze<T, S: SlotStorage<T>>(
         state.auth.tracked_borrow_mut().update(witness.tracked_borrow_mut(), snap);
     }
 
-    assert(words_valid(key, *state)) by {
-        prior_tails.positions_cover(prior_tail);
-        assert(prior_tail.hist().contains_timestamp(key.first_tail_stamp));
-        assert(key.first_tail_stamp != write_stamp);
-        assert(ledger.has_tail(key.first_tail_stamp));
-        assert(ledger.knows(key.first_gen));
-        assert(state.tail.get_timestamp(event.store_message_view) matches Some(f) && write_stamp <= f);
-        state.tail.get_timestamp_loc(prior_tail, key.base);
-        assert forall |s: nat| #[trigger] progress.positions().contains_key(s) implies
-            (state.tail.get_timestamp(state.tail.hist().thread_view(s)) matches Some(f) && s <= f) by {
-            if s != write_stamp {
-                assert(prior_tails.positions().contains_key(s));
-                state.tail.get_timestamp_loc(prior_tail, prior_tail.hist().thread_view(s));
-            }
-        };
-        reveal(tail_views_monotone);
-        assert forall |s1: nat, s2: nat|
-            #[trigger] progress.positions().contains_key(s1)
-            && #[trigger] progress.positions().contains_key(s2)
-            && s1 <= s2
-            implies state.tail.hist().thread_view(s2).contains(state.tail.hist().thread_view(s1)) by {
-            if s2 != write_stamp {
-                assert(prior_tails.positions().contains_key(s2));
-                assert(prior_tail.hist().contains_timestamp(s2));
-                assert(s2 <= tail_stamp);
-                assert(s1 != write_stamp);
-                assert(prior_tails.positions().contains_key(s1) && prior_tails.positions().contains_key(s2));
-            } else if s1 == write_stamp {
-                ThreadView::contains_refl(event.store_message_view);
-            } else {
-                assert(prior_tails.positions().contains_key(s1));
-                assert(s1 <= tail_stamp);
-                assert(prior_tail.hist().thread_view(tail_stamp).contains(prior_tail.hist().thread_view(s1)));
-                ThreadView::contains_trans(event.store_message_view, event.load_message_view, prior_tail.hist().thread_view(s1));
-            }
-        };
-    };
-    assert(phase_valid(key, *state)) by {
-        assert(event.store_message_view.contains(seen@));
-        state.epoch.get_timestamp_monotonic(event.store_message_view, seen@);
-        state.epoch.get_timestamp_monotonic(seen@, before);
-        assert(state.epoch.get_timestamp(event.store_message_view) matches Some(ef) && epoch_stamp <= ef);
-        tip_sees_install(
-            prior_tails, prior_tail, state.epochs@, state.epoch, key.words.window() as int,
-            prior_tail.hist().thread_view(tail_stamp),
-        );
-        state.epoch.get_timestamp_monotonic(event.store_message_view, prior_tail.hist().thread_view(tail_stamp));
-        if g_old == key.first_gen {
-            assert(meta.key.first == 0);
-            assert(state.epochs@.positions().contains_key(epoch_stamp));
-            assert(key.words.window() <= l);
-            assert(2 * meta.key.first < l);
-        } else {
-            assert(INCREMENT == 2) by (compute);
-            assert(prior_tails.positions()[meta.born_tail_stamp] == 2 * meta.key.first + INCREMENT);
-            prior_tails.positions_cover(prior_tail);
-            assert(prior_tail.hist().contains_timestamp(meta.born_tail_stamp));
-            assert(meta.born_tail_stamp <= tail_stamp);
-            if meta.born_tail_stamp < tail_stamp {
-                assert(prior_tails.positions()[meta.born_tail_stamp] < prior_tails.positions()[tail_stamp]);
-            }
-            assert(2 * meta.key.first < l);
-        }
-    };
-    assert(consumer_valid(key, *state)) by {
-        view_covers_tail_seen(
-            prior_tails, prior_tail, state.epochs@, state.epoch, key.words.window() as int,
-            state.consumer_auth@.gen_cover_view, state.consumer_auth@.gen_cover_stamp,
-        );
-        prior_tails.positions_cover(prior_tail);
-        assert(prior_tail.hist().contains_timestamp(state.consumer_auth@.gen_cover_stamp));
-        assert(state.consumer_auth@.gen_cover_stamp != write_stamp);
-        view_covers_tail_after_tail_write(
-            prior_tails, prior_tail, progress, state.tail, state.epochs@, state.epoch,
-            key.words.window() as int, state.consumer_auth@.gen_cover_view,
-            state.consumer_auth@.gen_cover_stamp, current | RESIZING, write_stamp,
-            event.store_message_view, l + RESIZING,
-        );
-    };
+    commit_freeze_words_and_phase(
+        key, prior_state, *state, g_old, meta, current, tail_stamp, write_stamp,
+        l, epoch_stamp, before, seen@, event.load_message_view, event.store_message_view,
+    );
     commit_freeze_gen_entries(
         key, prior_state, *state, g_old, old_life, life, link_point,
         current, write_stamp, event.store_message_view, l,
@@ -2013,6 +2132,7 @@ proof fn commit_finish_gen_entry_new<T, S: SlotStorage<T>>(
         succ_new.hist().get_value(meta_new.successor_empty) == Some(ptr::null_mut::<Chunk<T, S>>()),
         succ_new.get_timestamp(before) matches Some(sf) && meta_new.successor_empty <= sf,
         life_new.valid(),
+        life_new.loaned_word.is_none(),
         life_new.instance == meta_new.instance,
         life_new.key == guarded_key(meta_new.key, meta_new.owner, meta_new.share_id),
         life_new.consumed == l / 2 && life_new.end == l / 2 + 1 && life_new.frozen.is_none(),
@@ -2182,6 +2302,7 @@ proof fn commit_finish_gen_entries<T, S: SlotStorage<T>>(
         succ_new.hist().get_value(meta_new.successor_empty) == Some(ptr::null_mut::<Chunk<T, S>>()),
         succ_new.get_timestamp(before) matches Some(sf) && meta_new.successor_empty <= sf,
         life_new.valid(),
+        life_new.loaned_word.is_none(),
         life_new.instance == meta_new.instance,
         life_new.key == guarded_key(meta_new.key, meta_new.owner, meta_new.share_id),
         life_new.consumed == l / 2 && life_new.end == l / 2 + 1 && life_new.frozen.is_none(),
@@ -3014,6 +3135,7 @@ pub(in crate::queues) proof fn commit_lend_slot<T, S: SlotStorage<T>>(
                     (old_e.successor, (old_e.consumer_start, old_e.link_handoff))),
             ))
             &&& after_life.valid_with_link(lp)
+            &&& after_life.loaned_word.is_none()
             &&& after_life.key == before_life.key
             &&& after_life.instance == before_life.instance
             &&& after_life.consumed == before_life.consumed
@@ -3219,6 +3341,7 @@ pub(in crate::queues) proof fn commit_retire_slot<T, S: SlotStorage<T>>(
                     (old_e.successor, (old_e.consumer_start, old_e.link_handoff))),
             ))
             &&& after_life.valid_with_link(lp)
+            &&& after_life.loaned_word.is_none()
             &&& after_life.key == before_life.key
             &&& after_life.instance == before_life.instance
             &&& after_life.consumed == before_life.consumed + 1

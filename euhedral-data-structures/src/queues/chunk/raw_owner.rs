@@ -22,7 +22,7 @@ use vstd::raw_ptr::ptr_ref;
 verus! {
 
 #[allow(dead_code, reason = "the allocation permissions exist only in proofs")]
-pub(in crate::queues) tracked struct ChunkLease<T, S: SlotStorage<T> = TaggedSlot<T>> {
+pub tracked struct ChunkLease<T, S: SlotStorage<T> = TaggedSlot<T>> {
     tracked lease: BoxLease<Chunk<T, S>>,
     tracked points: PointsTo<Chunk<T, S>>,
 }

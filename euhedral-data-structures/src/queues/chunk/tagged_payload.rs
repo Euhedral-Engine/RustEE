@@ -200,6 +200,22 @@ impl<T> ReadableValue<T> {
 
     pub(super) closed spec fn item(&self) -> T { self.value.value() }
     pub(super) closed spec fn receipt(&self) -> StoreData { self.release }
+
+    pub(super) closed spec fn matches_slot(&self, slot: &TaggedSlot<T>) -> bool {
+        slot.value.id() == self.value.id() && self.value.is_init()
+    }
+
+    pub(super) proof fn expose_matches_slot(&self, slot: &TaggedSlot<T>, tag: AtomicPointsTo<u8>)
+        requires self.matches(slot, tag),
+        ensures self.matches_slot(slot),
+    {}
+
+    pub(super) proof fn into_value(tracked self, slot: &TaggedSlot<T>) -> (tracked perm: PointsTo<T>)
+        requires self.matches_slot(slot),
+        ensures perm.id() == slot.value.id(), perm.is_init(), perm.value() == self.item(),
+    {
+        self.value
+    }
 }
 
 } // verus!
@@ -285,6 +301,23 @@ impl<T> TaggedSlot<T> {
         }
         proof_with! { |= Tracked(published) }
         ()
+    }
+
+    #[inline(always)]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof ties the readable permission to the shared borrow"
+    )]
+    #[verus_spec(result =>
+        with Tracked(readable): Tracked<&'a ReadableValue<T>>
+        requires readable.matches_slot(self),
+        ensures *result == readable.item(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(super) fn borrow_readable<'a>(&'a self) -> &'a T {
+        proof_with! { Tracked(&readable.value) }
+        self.value.borrow()
     }
 
     #[inline(always)]

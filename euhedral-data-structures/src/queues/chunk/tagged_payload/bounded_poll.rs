@@ -50,7 +50,7 @@ impl<T> TaggedSlot<T> {
             protocol.matches_core(core), role.matches(&core.role_fields().consumer_flag()),
             old(view)@.contains(role.required_view()), old(view)@.contains(old(reader)@.seen),
             old(view)@.contains(sample.after), old(reader).id() == protocol.reader_id(),
-            old(reader)@.at_published_head(), !old(reader)@.parked,
+            old(reader)@.at_published_head(), !old(reader)@.republished, !old(reader)@.front_parked, !old(reader)@.parked,
             sample.at(core.head_counter().loc(), old(reader)@.published, sample.before, sample.after),
             head == sample.word, cursor.at(head), cursor.position().first == 2 * old(reader)@.published,
             cursor.position().word == core.head_counter().loc(),

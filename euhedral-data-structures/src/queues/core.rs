@@ -7,18 +7,18 @@
 //! Every method is `unsafe` because it relies on a role contract that the handles in `queue.rs`
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
 
-use self::assembly::growth::Growing;
 #[cfg(test)]
 use self::assembly::mp_reserve::Reservation;
 use super::chunk::{Chunk, ChunkPool, SlotStorage, TaggedSlot};
 use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::core_config::Config;
+#[cfg(test)]
 use super::queue::Sink;
 #[cfg(test)]
-use super::queue_utils::INCREMENT;
-use super::queue_utils::{SHIFT, sp_batch_count, sp_next_ticket, sp_room};
+use super::queue_utils::{INCREMENT, sp_next_ticket};
 use super::role_access::{RoleFlag, RoleFlags};
 use super::sp_access::{ChunkEntry, QueueWord};
+#[cfg(test)]
 use super::vec_prefix::VecPrefixDrain;
 use crate::atomics::CachePadded;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -49,22 +49,6 @@ const _: () = {
 
 unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
 unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
-
-impl<T, S: SlotStorage<T>> Growing<'_, T, S> {
-    /// # Safety
-    ///
-    /// The sole producer must own the entry cache and have exhausted the tail chunk.
-    #[inline]
-    unsafe fn sp_grow(self, tail: i64, waiting_for_entry: &mut bool) -> i64 {
-        let core = self.core();
-        let old = core.producer.read_chunk();
-        let next = self.allocate_chunk::<false>();
-        ChunkEntry::wait_for_entry(waiting_for_entry);
-        unsafe { self.link(old, next, tail) };
-        // SAFETY: This producer just published the successor at its exhausted tail.
-        unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }
-    }
-}
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
     pub(crate) fn pooled_chunks(&self) -> usize {
@@ -101,244 +85,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         };
         use_lock()
     }
-
-    /// The element count at rest within the counter range, or an estimate during concurrent changes.
-    #[inline]
-    pub(crate) fn size_long(&self) -> u64 {
-        // Head first, so a later tail sample includes prior reservations.
-        let head = self.consumer.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
-        let distance = tail.wrapping_sub(head);
-        if distance >= 0 {
-            return (distance as u64) >> SHIFT;
-        }
-
-        // A single producer can publish one window before it advances tail. A consumer that
-        // already took those slots can observe a small negative distance.
-        if self.config.is_bounded() || distance >= -self.config.window() {
-            return 0;
-        }
-        (distance as u64) >> SHIFT
-    }
-
-    // ----- Single producer -----
-
-    /// Appends `item`, or returns it when a bounded queue has no visible space.
-    ///
-    /// # Safety
-    ///
-    /// At most one thread may call the `sp_*` methods at a time, and none may call the `mp_*` ones.
-    #[inline]
-    pub(crate) unsafe fn sp_offer(&self, item: T) -> Result<(), T> {
-        let (tail, exhausted) = self.sp_sample_offer_credit();
-        if exhausted && unsafe { self.sp_make_room(tail) }.is_none() {
-            return Err(item);
-        }
-        // SAFETY: Admission grants this ticket in the current tail chunk. Growth has
-        // advanced the cursor before returning, and the sole producer keeps that chunk
-        // live until it links another successor.
-        unsafe { self.producer_tail_slot(tail).publish(item) };
-        self.tail.sp_publish_tail(sp_next_ticket(tail));
-        Ok(())
-    }
-
-    /// Moves the available prefix and leaves any unaccepted suffix in order.
-    ///
-    /// # Safety
-    ///
-    /// As for [`sp_offer`](Self::sp_offer).
-    #[inline]
-    pub(crate) unsafe fn sp_fill(&self, items: &mut Vec<T>) -> usize {
-        if items.is_empty() {
-            return 0;
-        }
-        let mut drain = VecPrefixDrain::new(items);
-        while drain.remaining() > 0 {
-            let tail = self.tail.sp_load_tail();
-            let mut room = sp_room(self.producer.epoch.sp_load_epoch(), tail);
-            if room <= 0 {
-                let Some(epoch) = (unsafe { self.sp_make_room(tail) }) else {
-                    break;
-                };
-                room = sp_room(epoch, tail);
-            }
-
-            let count = sp_batch_count(room, drain.remaining());
-            let chunk = unsafe { &*self.producer.read_chunk() };
-            let mut position = tail;
-            // SAFETY: The batch count is bounded by the remaining input and producer credit.
-            unsafe {
-                drain.take_batch(count, (), |_, item, ()| {
-                    self.slot_at(chunk, position).publish(item);
-                    position = sp_next_ticket(position);
-                });
-            }
-            self.tail.sp_publish_tail(position);
-        }
-        let taken = drain.taken();
-        drain.close();
-        taken
-    }
-
-    /// Grants room for the next offer and returns the new epoch.
-    ///
-    /// # Safety
-    ///
-    /// The sole producer has exhausted the current chunk's epoch at `tail`.
-    unsafe fn sp_make_room(&self, tail: i64) -> Option<i64> {
-        let Some(growing) = self.growing() else {
-            // SAFETY: a bounded queue stays in its initial chunk.
-            return unsafe { self.sp_refresh_credit(tail) };
-        };
-
-        // SAFETY: this queue has one active producer, which owns this entry cache.
-        let waiting_for_entry = unsafe { self.producer.waiting() };
-        if *waiting_for_entry {
-            // SAFETY: this producer cannot retire the tail chunk before linking its successor.
-            // Entry orders the following head sample after this activation's boundary store.
-            unsafe { self.producer.observe_tail_entry(waiting_for_entry) };
-        }
-        // SAFETY: a clear cache means the initial chunk or an acquired entry.
-        if !*waiting_for_entry && let Some(epoch) = unsafe { self.sp_refresh_credit(tail) } {
-            return Some(epoch);
-        }
-
-        Some(unsafe { growing.sp_grow(tail, waiting_for_entry) })
-    }
-
-    /// # Safety
-    ///
-    /// The sole producer has exhausted the epoch at `tail` and established entry into this chunk.
-    #[inline]
-    unsafe fn sp_refresh_credit(&self, tail: i64) -> Option<i64> {
-        self.consumer
-            .head
-            .refresh(&self.producer.epoch, tail, self.config.window())
-    }
-
-    // ----- Single consumer -----
-
-    /// Removes and returns the first item if its slot is published.
-    ///
-    /// # Safety
-    ///
-    /// At most one thread may call the `sc_*` methods at a time, and the references they return must
-    /// not be used after the next `sc_*` call.
-    #[inline]
-    pub(crate) unsafe fn sc_poll(&self) -> Option<T> {
-        let head = self.consumer.head.sc_load_head();
-        let slot = unsafe { self.sc_slot(head) }?;
-        let item = unsafe { slot.take() };
-        self.consumer
-            .head
-            .sc_publish_head(QueueWord::sc_advance::<false>(head));
-        Some(item)
-    }
-
-    /// Borrows the first item if its slot is published.
-    ///
-    /// # Safety
-    ///
-    /// As for [`sc_poll`](Self::sc_poll).
-    #[inline]
-    pub(crate) unsafe fn sc_peek(&self) -> Option<&T> {
-        let head = self.consumer.head.sc_load_head();
-        let slot = unsafe { self.sc_slot(head) }?;
-        Some(unsafe { slot.peek() })
-    }
-
-    /// Hands up to `limit` elements to `consume`, stopping at an unavailable slot or before the
-    /// first item `stop` accepts.
-    ///
-    /// The head is published at chunk boundaries and on return or unwind. If the consume callback
-    /// panics, the element it was given is consumed and the rest stay queued.
-    ///
-    /// # Safety
-    ///
-    /// As for [`sc_poll`](Self::sc_poll).
-    #[inline]
-    pub(crate) unsafe fn sc_drain(
-        &self,
-        consume: &mut impl FnMut(T),
-        stop: &mut impl FnMut(&T) -> bool,
-        limit: u64,
-    ) -> u64 {
-        let mut commit = HeadCommit {
-            cell: &self.consumer.head,
-            head: self.consumer.head.sc_load_head(),
-        };
-        let mut total = 0;
-        while QueueWord::sc_continue(total, limit) {
-            let Some(slot) = (unsafe { self.sc_slot(commit.head) }) else {
-                break;
-            };
-            if stop(unsafe { slot.peek() }) {
-                break;
-            }
-            let item = unsafe { slot.take() };
-            commit.head = QueueWord::sc_advance::<true>(commit.head);
-            total = QueueWord::sc_accept(total);
-            consume(item);
-        }
-        total
-    }
-
-    /// Moves up to `limit` elements into `sink`, stopping at an unavailable slot or a refusal.
-    ///
-    /// # Safety
-    ///
-    /// As for [`sc_poll`](Self::sc_poll).
-    #[inline]
-    pub(crate) unsafe fn sc_transfer(
-        &self,
-        sink: &mut impl Sink<T>,
-        inspect: &mut impl FnMut(&T),
-        limit: u64,
-    ) -> u64 {
-        let mut commit = HeadCommit {
-            cell: &self.consumer.head,
-            head: self.consumer.head.sc_load_head(),
-        };
-        let mut total = 0;
-        while QueueWord::sc_continue(total, limit) {
-            let Some(slot) = (unsafe { self.sc_slot(commit.head) }) else {
-                break;
-            };
-            inspect(unsafe { slot.peek() });
-            let item = unsafe { slot.take() };
-            // Advance before pushing, so a sink that panics has consumed the element and nothing else.
-            commit.head = QueueWord::sc_advance::<true>(commit.head);
-            match sink.push(item) {
-                Ok(()) => total = QueueWord::sc_accept(total),
-                Err(item) => {
-                    // Nothing else touches this slot while the head stays put: return the element to it.
-                    unsafe { slot.publish(item) };
-                    commit.head = QueueWord::sc_restore(commit.head);
-                    break;
-                }
-            }
-        }
-        total
-    }
 }
 
 impl Drop for ConsumerLock<'_> {
     #[inline]
     fn drop(&mut self) {
         self.release();
-    }
-}
-
-/// Publishes the consumer's head when a drain finishes or unwinds.
-struct HeadCommit<'a> {
-    cell: &'a QueueWord,
-    head: i64,
-}
-
-impl Drop for HeadCommit<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.cell.sc_publish_head(self.head);
     }
 }
 

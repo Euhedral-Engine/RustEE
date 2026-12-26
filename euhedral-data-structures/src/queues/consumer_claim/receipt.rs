@@ -24,7 +24,7 @@ verus! {
 
 /// The flag was cleared by the release store it names.
 #[allow(dead_code, reason = "only the proof reads the receipt")]
-pub(in crate::queues) tracked struct FlagReleased {
+pub tracked struct FlagReleased {
     ghost flag: Loc,
     ghost role: Option<Loc>,
     ghost cell: CellId,
@@ -45,8 +45,18 @@ impl FlagReleased {
 
     pub(in crate::queues) closed spec fn store(&self) -> StoreData { self.store }
 
+    /// Timestamp of the Release store that cleared the role flag.
+    pub closed spec fn stamp(&self) -> nat { self.store.timestamp }
+
+    pub(in crate::queues) proof fn bind_stamp(&self)
+        ensures self.stamp() == self.store().timestamp,
+    {}
+
     /// The mark of the parking receipt the release left in the flag, when it left a marked one.
-    pub(in crate::queues) closed spec fn parked(&self) -> Option<ParkingMark> { self.entry.element().1@ }
+    pub(in crate::queues) closed spec fn parked(&self) -> Option<ParkingMark> { self.entry.element().1@.0 }
+
+    /// SPSC reader progress `(published_ticket, held_peek, front_ready)` handed off by the release.
+    pub closed spec fn spsc_progress(&self) -> Option<(int, bool, bool)> { self.entry.element().1@.1 }
 
     pub(in crate::queues) closed spec fn history(&self) -> InstanceId { self.history.id() }
 
@@ -57,7 +67,9 @@ impl FlagReleased {
 
     pub(in crate::queues) proof fn agrees(tracked &self, tracked read: &ReleaseObservation)
         requires read.instance_id() == self.history(), read.element().0 == self.store().timestamp,
-        ensures read.element().1@ == self.parked(),
+        ensures
+            read.element().1@.0 == self.parked(),
+            read.element().1@.1 == self.spsc_progress(),
     {
         use_type_invariant(self);
         self.history.agrees(self.entry.element(), read.element(), &self.entry, read);
@@ -79,7 +91,9 @@ impl FlagReleased {
         ensures
             receipt.flag() == authority.id(), receipt.role() == role, receipt.cell() == after.loc(),
             receipt.acquired() == acquired,
-            receipt.store() == store, receipt.history() == history.id(), receipt.parked() == entry.element().1@,
+            receipt.store() == store, receipt.history() == history.id(),
+            receipt.parked() == entry.element().1@.0,
+            receipt.spsc_progress() == entry.element().1@.1,
     {
         Self { flag: authority.id(), role, cell: after.loc(), acquired, store, history: history.clone(), entry }
     }

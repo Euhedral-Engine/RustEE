@@ -147,6 +147,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(view): Tracked<&mut ViewSeen>
             -> sample: (Tracked<HeadCursor>, Ghost<HeadSample>)
         requires
+            shared.is_bounded(),
             shared.constant().window.matches_core(self),
             self.retains_first_chunk(binding.pointer(), binding.slot_values()),
             binding.slot_values().len() == self.ring_layout().slots(),
@@ -249,6 +250,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(role): Tracked<&RoleRight> -> receipt: Ghost<StoreData>
         requires
+            shared.is_bounded(),
             shared.constant().window.matches_core(self),
             old(writer).id() == shared.constant().writer, !old(writer)@.reserved,
             role.matches(&self.role_fields().producer_flag()),
@@ -260,6 +262,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             final(writer).id() == old(writer).id(),
             final(writer)@.end == old(writer)@.end, !final(writer)@.reserved,
+            final(writer)@.initial == old(writer)@.initial,
+            final(writer)@.park_token == old(writer)@.park_token,
             final(writer)@.floor == old(writer)@.floor,
             final(writer)@.pending_refresh.is_none(),
             final(writer)@.seen.contains(final(writer)@.floor.seen),
@@ -268,6 +272,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(writer)@.tickets.tail_word().loc() == self.tail_counter().loc(),
             old(writer)@.tickets.tail_word().loc() == self.tail_counter().loc(),
             final(writer)@.tickets.valid(),
+            final(writer)@.tickets.owns_tail(),
             final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.positions() == (ProducerPositions {
                 tail: old(writer)@.tickets.positions().tail + 2,

@@ -79,8 +79,10 @@ impl BoundedAdmission {
             tickets.epoch_word().hist().value(self.epoch.timestamp), self.epoch.timestamp, self.epoch.message_view)
         &&& self.renewal.is_some() == (positions.tail == positions.epoch)
         &&& self.writer.end == prior.writer@.end
+        &&& self.writer.initial == prior.writer@.initial
+        &&& self.writer.park_token == prior.writer@.park_token
         &&& !self.writer.reserved &&& self.writer.pending_refresh.is_none()
-        &&& self.writer.tickets.valid() &&& self.writer.tickets.visible(self.after)
+        &&& self.writer.tickets.valid() &&& self.writer.tickets.owns_tail() &&& self.writer.tickets.visible(self.after)
         &&& self.writer.tickets.tail_word() == tickets.tail_word()
         &&& self.writer.tickets.epoch_word().loc() == tickets.epoch_word().loc()
         &&& self.entry.current_for(self.writer.tickets) &&& self.entry.origin() == self.writer.floor

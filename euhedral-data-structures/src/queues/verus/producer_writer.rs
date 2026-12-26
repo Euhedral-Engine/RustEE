@@ -7,6 +7,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thre
 use vstd::cell::CellId;
 use vstd::prelude::*;
 use vstd::resource::Loc;
+use vstd::resource::ghost_var::GhostVar;
 
 verus! {
 
@@ -16,6 +17,7 @@ pub(in crate::queues) tracked struct WriterState {
     tracked writer: PhysicalWriter,
     tracked entry: EntryCache,
     ghost startup: ThreadView,
+    tracked cursor_park: Option<GhostVar<Option<(ThreadView, EntryCache)>>>,
 }
 
 impl WriterState {
@@ -25,17 +27,28 @@ impl WriterState {
 
     pub(in crate::queues) closed spec fn startup(self) -> ThreadView { self.startup }
 
+    pub(in crate::queues) closed spec fn cursor_park(self) -> Option<GhostVar<Option<(ThreadView, EntryCache)>>> {
+        self.cursor_park
+    }
+
     pub(in crate::queues) open spec fn valid(self) -> bool {
         let writer = self.writer()@;
         &&& !writer.reserved
         &&& writer.pending_refresh.is_none()
         &&& writer.tickets.valid()
+        &&& writer.tickets.owns_tail()
         &&& writer.tickets.visible(writer.seen)
-        &&& writer.tickets.positions().bounded
         &&& 2 * writer.end == writer.tickets.positions().tail
         &&& self.entry().current_for(writer.tickets)
-        &&& self.entry().origin() == writer.floor
+        &&& (writer.tickets.positions().bounded ==> self.entry().floor().is_some() && self.startup() == writer.initial && writer.park_token.is_none())
+        &&& (self.entry().floor().is_some() ==> self.entry().origin() == writer.floor)
+        &&& (self.entry().floor().is_none() ==> self.entry().renewed().is_none())
         &&& writer.seen.contains(writer.floor.seen)
+        &&& match (self.cursor_park(), writer.park_token) {
+            (Some(token), Some(id)) => token.id() == id && (token@ matches Some((_, cached)) && cached == self.entry()),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     pub(in crate::queues) open spec fn head(self) -> CellId {
@@ -43,21 +56,54 @@ impl WriterState {
     }
 
     pub(in crate::queues) open spec fn required_view(self) -> ThreadView {
-        self.writer()@.seen.join(self.startup())
+        let base = self.writer()@.seen.join(self.startup());
+        match self.cursor_park() {
+            Some(token) => match token@ {
+                Some((parked, _)) => base.join(parked),
+                None => base,
+            },
+            None => base,
+        }
     }
 
     pub(in crate::queues) proof fn new(
         tracked writer: PhysicalWriter, tracked entry: EntryCache, startup: ThreadView,
     ) -> (tracked state: Self)
         ensures state.writer() == writer, state.entry() == entry, state.startup() == startup,
+            state.cursor_park().is_none(),
     {
-        Self { writer, entry, startup }
+        Self { writer, entry, startup, cursor_park: None }
+    }
+
+    pub(in crate::queues) proof fn new_with_cursor(
+        tracked writer: PhysicalWriter, tracked entry: EntryCache, startup: ThreadView,
+        tracked cursor_park: GhostVar<Option<(ThreadView, EntryCache)>>,
+    ) -> (tracked state: Self)
+        ensures
+            state.writer() == writer, state.entry() == entry, state.startup() == startup,
+            state.cursor_park() == Some(cursor_park),
+    {
+        Self { writer, entry, startup, cursor_park: Some(cursor_park) }
+    }
+
+    pub(in crate::queues) proof fn borrow_writer(tracked &self) -> (tracked writer: &PhysicalWriter)
+        ensures *writer == self.writer(),
+    {
+        &self.writer
     }
 
     pub(in crate::queues) proof fn into_parts(tracked self) -> (tracked parts: (PhysicalWriter, EntryCache))
         ensures parts == (self.writer(), self.entry()),
     {
         (self.writer, self.entry)
+    }
+
+    pub(in crate::queues) proof fn into_parts_with_cursor(
+        tracked self,
+    ) -> (tracked parts: (PhysicalWriter, EntryCache, Option<GhostVar<Option<(ThreadView, EntryCache)>>>))
+        ensures parts == (self.writer(), self.entry(), self.cursor_park()),
+    {
+        (self.writer, self.entry, self.cursor_park)
     }
 }
 
@@ -90,6 +136,12 @@ impl WriterLease {
         requires self.matches(flag, stamp),
         ensures self.progress().valid(),
     {}
+
+    pub(in crate::queues) proof fn borrow_progress(tracked &self) -> (tracked progress: &WriterState)
+        ensures *progress == self.progress(),
+    {
+        &self.progress
+    }
 
     pub(in crate::queues) proof fn into_progress(
         tracked self, flag: Loc, stamp: nat,

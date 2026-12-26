@@ -180,8 +180,9 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
         ThreadView::contains_trans(received@, seen@, read.after);
         point.get_timestamp_monotonic(received@, seen@);
         point.get_timestamp_monotonic(received@, kept.seen);
-        open_atomic_invariant_in_proof!(view_credit => shared.inner() => live => {
-            live = retain_front_view(key, live, reader, &received);
+        open_atomic_invariant_in_proof!(view_credit => shared.objective().inner() => spsc => {
+            let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
+            spsc = crate::queues::verus::growing_spsc::spsc_bounded(key, retain_front_view(key, live, reader, &received));
         });
         let tracked packet = Self {
             held, key: (key, receipt.id()), front: front_claim, flag,
@@ -222,6 +223,49 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
         Self::retire_current(core, protocol, credit, reader, receipt, seen)
     }
 
+    /// Same as `retire_current`, using `protocol.matches_physical_slots()` without a `Core` reference.
+    pub(in crate::queues::chunk) proof fn retire_current_physical(
+        tracked protocol: &CompactBoundedState<T>,
+        flag: Loc,
+        tracked credit: OpenInvariantCredit,
+        tracked reader: &PhysicalReader,
+        tracked receipt: &mut ParkingReceipt,
+        tracked seen: ViewSeen,
+    ) -> (tracked restored: RestoredCompactFront<T>)
+        requires
+            protocol.matches_physical_slots(),
+            old(receipt).id() == protocol.parking_identity(),
+            old(receipt).matches_reader(*reader, flag),
+            !reader@.loaned(),
+            seen@.contains(reader@.seen),
+        ensures
+            final(receipt).id() == old(receipt).id(), final(receipt).mark().is_none(),
+            ({
+                let index = protocol.shared_key().index(reader@.published);
+                &&& index < protocol.slot_values().len()
+                &&& restored.keeps(&protocol.slot_values()[index as int], protocol, *reader)
+            }),
+            restored.visible(seen@), Some(restored.registry()) == protocol.shared_key().registry,
+            restored.ticket() == reader@.published,
+        opens_invariants [canonical::parking_namespace()]
+    {
+        let tracked parking = protocol.borrow_parking_physical();
+        let tracked front = canonical::take(parking, credit, receipt);
+        let point = match front.front.history {
+            ClaimedHistory::Pointer(word) => word@,
+            _ => { assert(false); arbitrary() },
+        };
+        let ghost slots = protocol.slot_values();
+        let ghost index = protocol.shared_key().index(reader@.published);
+        assert(front.readable_at(slots, point));
+        point.get_timestamp_monotonic(seen@, front.required_view());
+        ThreadView::contains_trans(seen@, front.required_view(), front.readable().required_view());
+        ThreadView::contains_trans(seen@, front.required_view(), front.read.after);
+        let ghost read = front.read;
+        let tracked (claim, readable) = front.held.into_inner(seen);
+        RestoredCompactFront::rebuild(readable, claim, read, &slots[index as int], protocol, *reader, seen@)
+    }
+
     /// The front a parked reader still claims, for a queue that ends with the reader parked: the
     /// same steps as the resume, with no role. The caller's view contains what the reader saw when it
     /// parked, which is where the free flag's last write left it. The front names the reader's
@@ -250,21 +294,9 @@ impl<T: CompactPointer> ParkedCompactFront<T> {
             restored.ticket() == reader@.published,
         opens_invariants [canonical::parking_namespace()]
     {
-        let tracked parking = protocol.borrow_parking(core);
-        let tracked front = canonical::take(parking, credit, receipt);
-        let point = match front.front.history {
-            ClaimedHistory::Pointer(word) => word@,
-            _ => { assert(false); arbitrary() },
-        };
-        let ghost slots = protocol.slot_values();
-        let ghost index = protocol.shared_key().index(reader@.published);
-        assert(front.readable_at(slots, point));
-        point.get_timestamp_monotonic(seen@, front.required_view());
-        ThreadView::contains_trans(seen@, front.required_view(), front.readable().required_view());
-        ThreadView::contains_trans(seen@, front.required_view(), front.read.after);
-        let ghost read = front.read;
-        let tracked (claim, readable) = front.held.into_inner(seen);
-        RestoredCompactFront::rebuild(readable, claim, read, &slots[index as int], protocol, *reader, seen@)
+        Self::retire_current_physical(
+            protocol, core.role_fields().consumer_flag().id(), credit, reader, receipt, seen,
+        )
     }
 
     /// Gives a held front back for good: the front returns to the shared custody and the claimed

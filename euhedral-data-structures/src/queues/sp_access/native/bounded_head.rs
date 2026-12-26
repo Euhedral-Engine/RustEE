@@ -43,6 +43,7 @@ impl QueueWord {
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
             -> sample: (Tracked<HeadCursor>, Ghost<HeadSample>)
         requires
+            shared.is_bounded(),
             self.loc() == shared.constant().window.head,
             reader.id() == shared.constant().reader,
             !reader@.parked,
@@ -63,13 +64,14 @@ impl QueueWord {
         proof_decl! { let tracked cursor; let ghost receipt; }
         let result = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = crate::queues::verus::growing_spsc::spsc_borrow_bounded(&spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 let tracked parts = &live.0.0.0.0;
                 let ghost right = HeadRight::from_parts(*parts);
                 let ghost before = view@;
                 proof {
-                    live_parts_valid(key, live);
+                    live_parts_valid(key, *live);
                     physical_parts_valid(key, live.0);
                     live.0.1.1.1.0.0.agree(reader);
                     let ghost window = Window::from_parts(live.0.0);

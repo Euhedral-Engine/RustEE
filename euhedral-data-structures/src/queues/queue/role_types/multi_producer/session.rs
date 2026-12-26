@@ -5,7 +5,9 @@ use super::super::{Consumer, Multi, Producer, Queue, Role, SlotStorage};
 use crate::collections::vec_support::allocated_capacity;
 use crate::queues::chunk::Chunk;
 use crate::queues::chunk::returned::Published;
-use crate::queues::core::assembly::activation::{BoundedHandleStart, GrowingStart};
+use crate::queues::core::assembly::activation::{
+    BoundedHandleStart, GrowingDetached, GrowingStart,
+};
 use crate::queues::core::assembly::mp_reserve::{published_item, published_on_tail, published_pos};
 use crate::queues::queue_utils::{MAX_SIZE, RESIZING};
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
@@ -1447,13 +1449,13 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         self.bind_growing(max_pooled, start);
         rounded_slots_is_power_of_two(requested_slots);
         let ghost core = *self.arc();
-        let tracked GrowingStart {
+        let tracked GrowingDetached {
             slots: first_slots,
             owner,
             words: initial_words,
             entry: _,
             recycler,
-        } = start;
+        } = start.detached.tracked_unwrap();
         let tracked (binding, slots_init) = first_slots;
         let tracked (ring, take, _give, rec_seen) = recycler;
         let ghost slots_len = core.ring_layout().slots() as nat;

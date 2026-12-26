@@ -61,6 +61,8 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             pointer.addr() != 0,
             allocated.0@.binds(pointer),
             allocated.0@.chunk_value().slot_values().len() == self.target().ring_layout().slots(),
+            allocated.0@.chunk_value().terminal_empty(),
+            allocated.0@.chunk_value().recycle_view().is_none(),
             final(view)@.contains(allocated.0@.initialized_at()),
             final(view)@.contains(old(view)@),
             final(view)@.contains(final(take)@.view),

@@ -220,7 +220,7 @@ impl HeadCursor {
 }
 
 /// Evidence that a thread has seen a particular head publication or sample.
-pub(in crate::queues) ghost struct HeadFloor {
+pub ghost struct HeadFloor {
     pub head: CellId,
     pub stamp: nat,
     pub position: int,

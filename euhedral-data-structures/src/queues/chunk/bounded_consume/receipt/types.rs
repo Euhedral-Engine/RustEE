@@ -30,24 +30,24 @@ pub(in crate::queues) ghost struct ObservedItem<T, V> {
 }
 
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues) tracked struct CompactEnqueueEvidence<T> {
+pub tracked struct CompactEnqueueEvidence<T> {
     pub(super) tracked witness: EnqueuedPublication<CompactReadParts<T>, *mut u8>,
 }
 
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues) tracked struct TaggedEnqueueEvidence<T> {
+pub tracked struct TaggedEnqueueEvidence<T> {
     pub(super) tracked witness: EnqueuedPublication<TaggedReadParts<T>, u8>,
 }
 
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues) tracked struct CompactPollEvidence<T> {
+pub tracked struct CompactPollEvidence<T> {
     pub(super) ghost sample: HeadSample,
     pub(super) ghost events: PollReceipt<CompactReadParts<T>, *mut u8, CompactReload>,
     pub(super) tracked claim: Option<ClaimedPublication<CompactReadParts<T>, *mut u8>>,
 }
 
 #[verifier::reject_recursive_types(T)]
-pub(in crate::queues) tracked struct TaggedPollEvidence<T> {
+pub tracked struct TaggedPollEvidence<T> {
     pub(super) ghost sample: HeadSample,
     pub(super) ghost events: PollReceipt<TaggedReadParts<T>, u8, ()>,
     pub(super) tracked claim: Option<ClaimedPublication<TaggedReadParts<T>, u8>>,

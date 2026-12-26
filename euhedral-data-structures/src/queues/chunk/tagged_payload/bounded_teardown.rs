@@ -39,7 +39,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             !old(self).without_bounded_protocol(),
             old(self).tagged_bounded_protocol().matches_core(old(self)),
             !producer.locked(), !consumer.locked(),
-            producer.holds_writer_role(), consumer.holds_reader_role(), consumer.reader_unparked(),
+            producer.holds_writer_role(), consumer.holds_reader_role(), consumer.reader_unparked(), consumer.reader_front_unparked(),
             producer.visible_in(view@), consumer.visible_in(view@),
             producer.writer_id() == old(self).tagged_bounded_protocol().writer_id(),
             consumer.reader_id() == old(self).tagged_bounded_protocol().reader_id(),

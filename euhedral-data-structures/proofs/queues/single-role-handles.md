@@ -89,7 +89,8 @@ chunk, linking it and installing it as the producer's new chunk require
 that receiver.
 
 The [offer dispatch audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
-checks the plain Rust entry points and the single-producer growth branch.
+checks the verified single-producer entry points, forbids plain duplicates in
+`core.rs` and `queue/spsc.rs`, and audits multi-producer dispatch.
 When the single producer exhausts its bounded credit, it attempts a
 [credit refresh](single-producer-credit.md). If that returns `None`,
 `offer` returns the original item in `Err`. The unbounded path either
@@ -108,13 +109,16 @@ always accepts the item. The [fill loops](vector-prefix-fill.md) use
 the same room decisions. These are normal-return properties, with no
 termination guarantee.
 
-Verus checks the growth decision and receiver invariant. The separate
-[bounded SPSC proof](../../src/queues/queue/role_types/bounded_offer.rs)
-establishes [the original item on refusal](../../src/queues/chunk/bounded_offer.rs)
-under its writer and slot ownership requirements. The public calls use
-the plain dispatch above. Source checks rely on review for name resolution
-and raw chunk provenance. Verus does not check the complete public methods,
-their admission limits or their FIFO behavior.
+Verus checks the growth decision, the receiver invariant, and the complete
+public single-producer [offer and fill methods](../../src/queues/queue/role_types/single_producer.rs)
+along with their [Core implementation](../../src/queues/core/assembly/single_producer.rs)
+across both bounded and growing queues and both slot layouts (`TaggedSlot<T>`
+and `PointerSlot<T>`). Constructor-rooted clients in
+[spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs) verify `offer`,
+`fill`, chunk growth, refusal with the original item unchanged, bounded partial
+suffix preservation, `release_claim`, and re-checkout through `try_producer`.
+Multi-producer public `offer` and `fill` still use the audited native dispatch
+above.
 
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved
@@ -136,31 +140,38 @@ after an ordered thread handoff, and reacquisition after unwind.
 Each role defines one predicate, `droppable(view)`, equal to the precondition of the
 proven `release_claim`. The dispatch assumes it: Rust calls the hook once, and the handle is
 droppable under the dropping thread's view. The proven operations that return or change a
-handle ensure it: the bounded constructors, bounded offer, bounded poll, the bounded peeks of
-the compact slot type, and the checked resume of a parked front. The unbounded constructors and
-the partitioned checkouts have no `droppable` contract yet.
+handle ensure it across both bounded and growing queues and both `TaggedSlot<T>` and
+`PointerSlot<T>`: all SPSC constructors, `try_producer`, `try_consumer` (with
+`attach_spsc_from_queue` for deferred checkouts), single-producer `offer` and `fill`,
+and single-consumer `poll`, `peek`, `drain`, `drain_all`, `drain_while`, `clear`,
+`drain_to`, `drain_to_inspect`, `QueuedBatch::{of, next}`, `size_long`, and `is_empty`.
+Partitioned checkouts and multi-role handles still await their own queue-level proofs.
 
 A consumer stays droppable under any later view that includes the original
-one. For a peeked compact front, the reader is lent to the front, the
-idle parking receipt belongs to this queue, and the claimed front is
-visible to the dropping thread. Before clearing the flag, `release_claim`
-gives `park_held` the credits to restore the word, retain the reader's
-view and park the typed publication. These proof steps use the bounded
-protocol and add no native instructions.
+one (`droppable_later`). For both `TaggedSlot<T>` and `PointerSlot<T>` across
+bounded and growing SPSC queues, a peeked front is held in the consumer's
+`SpscActiveFront` custody. Before clearing the flag, `release_claim` parks any
+held front and growing consumer cursor into the consumer parking protocol
+(restoring any compact word loan and preserving the claimed publication without
+emitting extra native instructions).
 
-The flag records the parking mark at the Release store's timestamp.
-The successful checkout that reads that store takes the matching marked
-reader. The [handoff proof](bounded-consumer.md#public-calls-and-cleanup)
-follows it through the checked resume and poll.
+The flag records both the parking mark and SPSC reader progress
+`(spsc_ticket, spsc_held_peek, spsc_front_ready)` in `release_marks` at the
+Release store's timestamp (`FlagReleased::spsc_progress()`). Under exclusive
+checkout handoff (`Queue::take_consumer_checkout` /
+`Queue::return_consumer_checkout`), the successful `try_consumer` that reads
+that Release store takes the matching reader and transfers its ticket, held-peek,
+and front-ready state through `Consumer::received_spsc_release` and
+`Consumer::attach_spsc_from_queue`, proving unconditionally that
+`peek -> release_claim -> try_consumer -> poll` returns the exact same front
+item across all four bounded/growing and tagged/pointer variants.
 
-The peek of the tagged slot type has no proof at the handle yet. Its front type is `()`, the
-ready predicate of the tagged storage is false, and the empty hook is right only as long as no
-tagged peek can leave a claimed reader behind. A tagged peek must bring its own parking proof.
-
-A first holder of a deferred free flag carries no parking receipt, so it cannot hold a peeked
-front under these contracts. The public `peek` and `poll` of the single consumer run through
-the Core's own loops and not through these handle operations, so the public calls are not yet
-covered by `droppable`.
+The public single-consumer methods in `queues/queue/spsc.rs` (`poll`, `peek`,
+`drain`, `drain_all`, `drain_while`, `clear`, `drain_to`, `drain_to_inspect`,
+`size_long`, `is_empty`) and `QueuedBatch` in `queues/queue/batch.rs` now run
+directly through the verified Core single-consumer paths (`Core::sc_poll`,
+`Core::sc_peek`, `Core::sc_drain`, `Core::sc_transfer`, `Core::size_long`) and
+preserve `droppable` across every normal exit.
 
 An enrolled bounded consumer role carries its affine physical reader in the
 handle while held and in the same flag invariant while free. Enrollment binds
@@ -198,19 +209,27 @@ MPMC uses two multi roles. Compact-pointer queues use the same adapters.
 The [shared core](../../src/queues/core.rs) links chunks and publishes slots
 for every combination.
 
-Queue operations still need to use the tracked rights carried by their
-handles. Single-producer calls need the exclusive producer right and view
-covering the current tail and epoch. Multi-producer calls need a
-valid reservation and the matching chunk and slot rights. Single-consumer
-calls need the exclusive consumer right and a view covering the current
-head. A multi-consumer call needs the same access for the lifetime of its
-successful claim and must release the matching right on exit. Fill and
-transfer also need the exact accepted prefix, the custody of each
-published item, and preservation of the refused item and remaining order.
+Single-producer and single-consumer operations compose their tracked handle
+rights end-to-end across both `TaggedSlot<T>` and `PointerSlot<T>` and both
+bounded and growing queues (`queues/queue/role_types/single_producer.rs`,
+`queues/queue/role_types/single_consumer.rs`, `queues/queue/spsc.rs`,
+`queues/queue/batch.rs`, `queues/queue/sink.rs`,
+`queues/core/assembly/single_producer.rs`, and
+`queues/core/assembly/single_consumer.rs`). Verified clients in
+[spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs) and crate-root
+[spsc_consumer_client.rs](../../tests/unit/spsc_consumer_client.rs) prove
+unconditional ordered FIFO `offer`/`fill`/`poll`/`peek`/`drain`/`drain_while`/
+`clear`/`drain_to`/`drain_to_inspect`/`QueuedBatch`/`size_long` contracts,
+queue-to-queue `drain_to` item preservation through `Producer::borrow_enqueue`,
+custom `RefusingSink<T>` refusal rollback via the blanket `Sink<T>` impl, and
+`peek -> release -> try_consumer -> poll` handoff across all four bounded/growing
+and tagged/pointer variants.
 
-The [producer credit](single-producer-credit.md),
+Multi-producer and multi-consumer composition remains a separate queue-level
+proof obligation: multi-producer calls need their shared reservation and chunk
+and slot rights composed with the wrapper dispatch, and multi-consumer calls
+need their operation-scoped claim rights composed through `mpmc.rs`, alongside
+exclusive `Core::drop` teardown. The [producer credit](single-producer-credit.md),
 [multi-producer reservations](multi-producer-resize.md),
 [consumer claims and head steps](concurrent-consumers.md), and
-[prefix fill](vector-prefix-fill.md) provide checked pieces of those
-contracts. Composing them with the actual wrapper dispatch and shared
-chunk and slot ownership remains a queue-level proof obligation.
+[prefix fill](vector-prefix-fill.md) provide the checked building blocks.

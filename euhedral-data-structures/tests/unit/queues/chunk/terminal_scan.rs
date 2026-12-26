@@ -40,6 +40,7 @@ use vstd::resource::Loc;
         old(chunk).terminal_empty(),
         old(chunk).slot_values() == binding.slot_values(), tagged_key(binding.slot_values(), key),
         PhysicalInterval::inv(key, parts), reader.id() == key.reader, !reader@.claimed(),
+        !reader@.taken, !reader@.front_parked,
         Window::from_parts(parts.0).reservation().is_none(),
         view@.contains(key.initial), view@.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
@@ -80,6 +81,7 @@ fn cleanup_tagged_chunk<T>(chunk: &mut Chunk<T, TaggedSlot<T>>) {
         old(chunk).terminal_empty(),
         old(chunk).slot_values() == binding.slot_values(), compact_key(binding.slot_values(), key),
         PhysicalInterval::inv(key, parts), reader.id() == key.reader, !reader@.claimed(),
+        !reader@.taken, !reader@.front_parked,
         Window::from_parts(parts.0).reservation().is_none(),
         view@.contains(key.initial), view@.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
@@ -125,11 +127,12 @@ fn cleanup_compact_chunk<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>>
         old(chunk).terminal_empty(), old(chunk).slot_values() == slots, slots.len() <= usize::MAX,
         TaggedSlot::<T>::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial),
         writer.id() == writer_id, !writer@.reserved,
-        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked,
+        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked && !r@.taken && !r@.front_parked,
         receipt matches Some(c) ==> {
             &&& reader.is_none()
             &&& c.id() == protocol.reader_parking_id()
             &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+                && !m.progress.taken && !m.progress.front_parked
         },
         receipt.is_none() ==> reader.is_some(),
         view@.contains(writer@.seen),
@@ -190,11 +193,12 @@ fn scan_quiescent_tagged<T>(chunk: &mut Chunk<T, TaggedSlot<T>>) {
         old(chunk).terminal_empty(), old(chunk).slot_values() == slots, slots.len() <= usize::MAX,
         PointerSlot::<T>::bounded_slots_match(protocol, slots, key, namespace, reader_id, writer_id, initial),
         writer.id() == writer_id, !writer@.reserved,
-        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked,
+        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked && !r@.taken && !r@.front_parked,
         receipt matches Some(c) ==> {
             &&& reader.is_none()
             &&& c.id() == protocol.reader_parking_id()
             &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+                && !m.progress.taken && !m.progress.front_parked
         },
         receipt.is_none() ==> reader.is_some(),
         view@.contains(writer@.seen),
@@ -249,7 +253,7 @@ fn scan_quiescent_compact<T: CompactPointer>(chunk: &mut Chunk<T, PointerSlot<T>
         !old(core).without_bounded_protocol(),
         old(core).compact_bounded_protocol().matches_core(old(core)),
         !producer.locked(), !consumer.locked(),
-        producer.holds_writer_role(), consumer.holds_reader_role(), !consumer.reader_unparked(),
+        producer.holds_writer_role(), consumer.holds_reader_role(), !consumer.reader_unparked(), consumer.reader_front_unparked(),
         producer.visible_in(view@), consumer.visible_in(view@),
         producer.writer_id() == old(core).compact_bounded_protocol().writer_id(),
         consumer.reader_id() == old(core).compact_bounded_protocol().reader_id(),

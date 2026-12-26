@@ -7,7 +7,9 @@ use crate::queues::core::Core;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::publications::record_released;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::publication_registry::{EnqueuedPublication, Publication};
+use crate::queues::verus::publication_registry::{
+    EnqueuedPublication, Publication, registry_empties,
+};
 use core::sync::atomic::Ordering;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
@@ -36,7 +38,7 @@ use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, StoreData};
 use euhedral_weak_memory::atomic_weak::{group_view_history, store_release};
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::cell::CellId;
 
 #[cfg(verus_keep_ghost)]
@@ -166,7 +168,8 @@ impl ByteTag {
             let tracked registry = protocol.publication_instance();
         }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 proof {
                     live_parts_valid(key, live);
@@ -210,6 +213,19 @@ impl ByteTag {
                     let ghost record = Publication {
                         ticket: progress.end, cell: self.loc(), message, payload: written.payload,
                     };
+                    assert forall |v: ThreadView| #[trigger] registry_empties(journal.0).contains((progress.end, v)) implies
+                        !v.contains(message.message) by {
+                        let old_cell = all_cells(reserved_cells, loan)[i];
+                        assert(old_cell == (prior, empty));
+                        assert(prior.get_timestamp(v) matches Some(s) && s <= empty@.0);
+                        point.get_timestamp_loc(prior, v);
+                        assert(empty@.0 < release.timestamp);
+                        if v.contains(message.message) {
+                            point.get_timestamp_monotonic(v, message.message);
+                            assert(release.timestamp <= prior.get_timestamp(v).unwrap());
+                            assert(false);
+                        }
+                    };
                     let tracked (journal, receipt) = record_released(key, prior_parts, next,
                         journal, registry, key.registry.unwrap(), record);
                     enqueued = receipt;
@@ -219,7 +235,9 @@ impl ByteTag {
                     authority.update(writer, WriterProgress {
                         end: progress.end + 1, reserved: false, seen: view@, ..progress
                     });
-                    live = assemble(key, next, authority, parked, journal);
+                    spsc = crate::queues::verus::growing_spsc::spsc_bounded(
+                        key, assemble(key, next, authority, parked, journal),
+                    );
                     returned = role;
                 }
             });

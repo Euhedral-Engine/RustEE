@@ -24,7 +24,8 @@ use vstd::prelude::*;
     requires
         old(handle).release_bound(), old(handle).accessible_at(old(view)@),
         old(handle).carried_reader() matches Some(lease)
-            && lease.at_published_head() && S::matches_reader(&*old(handle).arc(), lease.physical()),
+            && lease.at_published_head() && !lease.physical()@.republished && !lease.physical()@.front_parked
+            && S::matches_reader(&*old(handle).arc(), lease.physical()),
         old(handle).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
 )]
 fn poll_and_return<T, S: SlotStorage<T> + BoundedConsume<T>>(handle: &mut Consumer<T, Single, S>) {

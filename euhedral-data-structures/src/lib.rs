@@ -37,6 +37,10 @@ pub mod sync;
 #[path = "../tests/unit/queue_checkout.rs"]
 mod queue_checkout;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/unit/spsc_consumer_client.rs"]
+mod spsc_consumer_client;
+
 /// Compiles and runs the examples in the crate README as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

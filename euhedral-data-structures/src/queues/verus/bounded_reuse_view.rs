@@ -15,7 +15,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-pub(in crate::queues) ghost struct SlotRetirement {
+pub ghost struct SlotRetirement {
     pub loc: CellId,
     pub ticket: int,
     pub clear: nat,
