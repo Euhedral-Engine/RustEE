@@ -26,7 +26,9 @@ use vstd::prelude::*;
 use super::ProtocolKey;
 #[cfg(verus_keep_ghost)]
 use super::fired_history::fire_history;
-use super::progress::{Call, Pending, Progress, Publication, PublishPermit};
+use super::progress::{
+    Call, Pending, Progress, Publication, PublishPermit, SharedMode, UnsharedMode,
+};
 #[cfg(verus_keep_ghost)]
 use super::{CallState, Phase};
 use super::{FireInvariant, FirstClaim, IsThread, ProgressSeed};
@@ -39,6 +41,10 @@ type RecheckResult = (
 );
 type FireAttempt<'a, T> = (
     bool, Option<ClaimGuard<'a, T>>, Tracked<Publication>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<RecordedSite>,
+    Tracked<FirstClaim>,
+);
+type FirstFireAttempt<'a, T> = (
+    Option<ClaimGuard<'a, T>>, Tracked<Publication>, Ghost<Event>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<RecordedSite>,
     Tracked<FirstClaim>,
 );
 type RetryResult<'a, T> = (
@@ -54,19 +60,27 @@ pub(super) struct FiredFlag {
 }
 
 impl FiredFlag {
-    pub closed spec fn wf(&self) -> bool {
+    pub closed spec fn base_wf(&self) -> bool {
         &&& self.inv@.constant().0.loc() == self.loc()
-        &&& self.ledger().wf()
+        &&& self.ledger().base_wf()
         &&& self.ledger().namespace() == self.namespace()
         &&& self.ledger().key().initial == self.initial()
         &&& self.ledger().key().publication == self.inv@.constant().0
         &&& self.inv@.constant().2 == self.ledger().id()
     }
 
+    pub open spec fn wf(&self) -> bool {
+        self.base_wf() && self.ledger().is_shared()
+    }
+
     #[inline]
     pub(super) fn progress(&self) -> (progress: &Progress)
-        requires self.wf(),
-        ensures progress == self.ledger(), progress.wf(), progress.namespace() == self.namespace(),
+        requires self.base_wf(),
+        ensures
+            progress == self.ledger(),
+            progress.base_wf(),
+            progress.is_shared() == self.ledger().is_shared(),
+            progress.namespace() == self.namespace(),
         opens_invariants none
         no_unwind
     {
@@ -84,9 +98,10 @@ impl FiredFlag {
     }
 
     pub proof fn protocol_key_agrees(&self)
-        requires self.wf(),
+        requires self.base_wf(),
         ensures
-            self.ledger().wf(),
+            self.ledger().base_wf(),
+            self.ledger().is_shared() == self.wf(),
             self.ledger().namespace() == self.namespace(),
             self.ledger().key().initial == self.initial(),
             self.ledger().key().publication.loc() == self.loc(),
@@ -135,14 +150,16 @@ impl FiredFlag {
     }
 
     #[inline]
-    pub(super) const fn new<T>(
+    pub(super) const fn new_unshared<T>(
         _slot: &ClaimCell<T>,
         seed: Tracked<ProgressSeed>,
         Ghost(namespace): Ghost<int>,
-    ) -> (flag: Self)
+    ) -> ((flag, unshared): (Self, Tracked<UnsharedMode>))
         requires _slot.intact(), forall|key: ProtocolKey| #[trigger] seed@.wf(key),
         ensures
-            flag.wf(),
+            flag.base_wf(),
+            !flag.ledger().is_shared(),
+            unshared@.instance_id() == flag.ledger().id(),
             flag.namespace() == namespace,
             flag.ledger().key().names(_slot),
             flag.ledger().id() == seed@.id(),
@@ -165,11 +182,168 @@ impl FiredFlag {
         let ghost key = ProtocolKey {
             publication: points_to, initial, slot: _slot.location(), slot_instance: _slot.proof_instance(),
         };
-        let (progress, Tracked(gate)) = Progress::new(seed, Ghost(namespace), Ghost(key));
+        let (progress, Tracked(gate), unshared) = Progress::new_unshared(seed, Ghost(namespace), Ghost(key));
         let tracked inv = FireInvariant::new(
             (points_to, initial, progress.id()), (points_to, (Some(gate), None)), namespace,
         );
-        FiredFlag { atomic, progress, inv: Tracked(inv) }
+        (FiredFlag { atomic, progress, inv: Tracked(inv) }, unshared)
+    }
+
+    #[inline(always)]
+    pub(super) const fn share(self, Tracked(unshared): Tracked<UnsharedMode>) -> (flag: Self)
+        requires self.base_wf(), unshared.instance_id() == self.ledger().id(),
+        ensures
+            flag.wf(),
+            flag.loc() == self.loc(),
+            flag.initial() == self.initial(),
+            flag.namespace() == self.namespace(),
+            flag.ledger().id() == self.ledger().id(),
+            flag.ledger().key() == self.ledger().key(),
+            flag.ledger().registry() == self.ledger().registry(),
+            flag.ledger().occupant_owner() == self.ledger().occupant_owner(),
+            forall|view: ThreadView| #[trigger] flag.timestamp(view) == self.timestamp(view),
+        opens_invariants none
+        no_unwind
+    {
+        FiredFlag {
+            atomic: self.atomic,
+            progress: self.progress.share(Tracked(unshared)),
+            inv: self.inv,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code, reason = "used by UnsharedHook in Verus builds")]
+    pub(super) fn install_shared(&mut self, Tracked(shared): Tracked<SharedMode>)
+        requires old(self).base_wf(), shared.instance_id() == old(self).ledger().id(),
+        ensures
+            final(self).wf(),
+            final(self).loc() == old(self).loc(),
+            final(self).initial() == old(self).initial(),
+            final(self).namespace() == old(self).namespace(),
+            final(self).ledger().id() == old(self).ledger().id(),
+            final(self).ledger().key() == old(self).ledger().key(),
+            final(self).ledger().registry() == old(self).ledger().registry(),
+            final(self).ledger().occupant_owner() == old(self).ledger().occupant_owner(),
+            forall|view: ThreadView| #[trigger] final(self).timestamp(view) == old(self).timestamp(view),
+            forall|ticket: Pending| #[trigger] final(self).ledger().owns(ticket) == old(self).ledger().owns(ticket),
+            forall|call: Call, state: CallState| #[trigger] final(self).ledger().call_is(call, state) == old(self).ledger().call_is(call, state),
+        opens_invariants none
+        no_unwind
+    {
+        self.progress.install_shared(Tracked(shared));
+    }
+
+    #[inline]
+    pub(super) const fn new<T>(
+        _slot: &ClaimCell<T>,
+        seed: Tracked<ProgressSeed>,
+        Ghost(namespace): Ghost<int>,
+    ) -> (flag: Self)
+        requires _slot.intact(), forall|key: ProtocolKey| #[trigger] seed@.wf(key),
+        ensures
+            flag.wf(),
+            flag.namespace() == namespace,
+            flag.ledger().key().names(_slot),
+            flag.ledger().id() == seed@.id(),
+            flag.ledger().registry() == seed@.sites.id(),
+            flag.ledger().occupant_owner() == seed@.occupancy.id(),
+    {
+        let (flag, unshared) = Self::new_unshared(_slot, seed, Ghost(namespace));
+        flag.share(unshared)
+    }
+
+    #[inline]
+    #[allow(dead_code, reason = "used by UnsharedHook in Verus builds")]
+    pub(super) fn publish_first(
+        &self,
+        local: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(ticket): Tracked<&Pending>,
+        Tracked(permit): Tracked<PublishPermit>,
+        Tracked(unshared): Tracked<UnsharedMode>,
+    ) -> ((publication, thread, claim, shared): (Tracked<Publication>, Tracked<IsThread>, Tracked<FirstClaim>, Tracked<SharedMode>))
+        requires
+            self.base_wf(),
+            self.ledger().owns(*ticket),
+            ticket.element().1 == Phase::Publishing,
+            permit.instance_id() == self.ledger().id(),
+            permit.element() == ticket.element().0,
+            unshared.instance_id() == self.ledger().id(),
+        ensures
+            shared@.instance_id() == self.ledger().id(),
+            claim@.instance_id() == self.ledger().id(),
+            claim@.value() == ticket.element().0,
+            publication@.instance_id() == self.ledger().id(),
+            publication@.key() == ticket.element().0,
+            self.advances_publication(publication@, old(view)@, final(view)@),
+            publication@.value().occurred(),
+            publication@.value().thread() == thread@@,
+            final(local).last() == Some(publication@.value()),
+            publication@.value().execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
+            old(local).last().is_some() && old(local).last().unwrap().thread() == publication@.value().thread()
+                ==> euhedral_weak_memory::atomic_weak::full_fence::sequenced_before(
+                    old(local).last().unwrap(), publication@.value(),
+                ),
+            publication@.value().kind() == (EventKind::Write {
+                location: self.loc(), timestamp: self.initial() + 1, seq_cst: true,
+            }),
+            self.timestamp(final(view)@).is_some(),
+            self.initial() + 1 <= self.timestamp(final(view)@).unwrap(),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        broadcast use group_view_history;
+        let tracked publication;
+        let thread;
+        let tracked claim;
+        let tracked shared;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            let ghost before = state.0.hist();
+            proof {
+                if state.1.1.is_some() {
+                    self.tracked_ledger().unshared_excludes_first_claim(&unshared, state.1.1.tracked_borrow());
+                }
+                assert(state.1.1.is_none());
+                assert(state.1.0.is_some());
+                self.inv@.constant().0.get_timestamp_loc(state.0, view@);
+            }
+            let (_previous, Ghost(update), Ghost(written), witness) = self.atomic.swap_sc_event(
+                true, local, Tracked(view), Tracked(&mut state.0),
+            );
+            proof {
+                let ghost source = update.load_timestamp;
+                assert(before.get_value(source) == Some(_previous));
+                assert(before.get(source).is_some());
+                assert(before.contains_timestamp(source));
+                assert(source == self.initial());
+                assert(!_previous);
+                assert(!before.contains_timestamp(source + 1));
+                self.inv@.constant().0.get_timestamp_loc(state.0, view@);
+                let ghost after = state.0.hist();
+                assert forall|t: nat| #[trigger] after.contains_timestamp(t)
+                    implies self.initial() <= t by {
+                    if t != source + 1 {
+                        assert(before.contains_timestamp(t));
+                    }
+                }
+                assert forall|t: nat| #[trigger] after.get_value(t) == Some(false)
+                    implies t == self.initial() by {
+                    assert(t != source + 1);
+                    assert(before.get_value(t) == Some(false));
+                }
+                assert(after.contains_timestamp(self.initial() + 1));
+                let tracked (first, recorded, shared_mode) = self.tracked_ledger().record_first_publication(
+                    ticket, permit, written, state.1.0.tracked_unwrap(), unshared,
+                );
+                claim = first;
+                publication = recorded;
+                shared = shared_mode;
+                state.1 = (None, Some(first));
+            }
+            thread = witness;
+        });
+        (Tracked(publication), thread, Tracked(claim), Tracked(shared))
     }
 
     #[inline]
@@ -273,7 +447,7 @@ impl FiredFlag {
         local: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
     ) -> ((fired, read, thread, claim): (bool, Ghost<Event>, Tracked<IsThread>, Tracked<Option<FirstClaim>>))
-        requires self.wf(),
+        requires self.base_wf(),
         ensures
             claim@.is_some() == fired,
             fired ==> claim@.unwrap().instance_id() == self.ledger().id(),
@@ -338,7 +512,7 @@ impl FiredFlag {
         visit: Tracked<&mut Visit>,
     ) -> ((fired, unlock, fence, read, witness, view, message, recorded, claim): RecheckResult)
         requires
-            self.wf(),
+            self.base_wf(),
             slot.active(),
             slot.custody_matches(),
             slot.ready(initial_view@),
@@ -488,6 +662,94 @@ impl FiredFlag {
     }
 
     #[inline]
+    #[allow(dead_code, reason = "used by UnsharedHook in Verus builds")]
+    pub(super) fn publish_first_and_claim<'a, T>(
+        &mut self,
+        slot: &'a ClaimCell<T>,
+        local: &mut LocalOrder,
+        Tracked(call): Tracked<&mut Call>,
+        Tracked(publisher): Tracked<&mut ViewSeen>,
+        Tracked(unshared): Tracked<UnsharedMode>,
+    ) -> ((guard, publication, attempted, failed, final_view, ticket, recorded, claim): FirstFireAttempt<'a, T>)
+        requires
+            old(self).base_wf(),
+            slot.intact(),
+            slot.occupant_owner() == Some(old(self).ledger().occupant_owner()),
+            old(self).ledger().call_is(*old(call), CallState::idle()),
+            unshared.instance_id() == old(self).ledger().id(),
+        ensures
+            final(self).wf(),
+            final(self).loc() == old(self).loc(),
+            final(self).initial() == old(self).initial(),
+            final(self).namespace() == old(self).namespace(),
+            final(self).ledger().id() == old(self).ledger().id(),
+            final(self).ledger().key() == old(self).ledger().key(),
+            final(self).ledger().registry() == old(self).ledger().registry(),
+            final(self).ledger().occupant_owner() == old(self).ledger().occupant_owner(),
+            forall|view: ThreadView| #[trigger] final(self).timestamp(view) == old(self).timestamp(view),
+            final(self).ledger().call_is(*final(call), CallState::busy(ticket@.element().0)),
+            claim@.instance_id() == final(self).ledger().id(),
+            claim@.value() == ticket@.element().0,
+            publication@.instance_id() == final(self).ledger().id(),
+            publication@.key() == ticket@.element().0,
+            final(self).advances_publication(publication@, old(publisher)@, final(publisher)@),
+            final(self).ledger().owns(ticket@),
+            ticket@.callbacks().is_empty(),
+            ticket@.ran().is_empty(),
+            ticket@.visit@.is_some() == guard.is_none(),
+            recorded@.instance_id() == final(self).ledger().registry(),
+            recorded@.element() == (ticket@.element().0, None),
+            ticket@.element().1 == Phase::Claiming,
+            publication@.value().occurred(),
+            publication@.value().execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
+            attempted@.occurred(),
+            attempted@.execution() == publication@.value().execution(),
+            publication@.value().kind() == (EventKind::Write {
+                location: final(self).loc(), timestamp: final(self).initial() + 1, seq_cst: true,
+            }),
+            sequenced_before(publication@.value(), attempted@),
+            guard.is_some() ==> {
+                &&& guard.unwrap().active()
+                &&& guard.unwrap().custody_matches()
+                &&& guard.unwrap().ready(final_view@@)
+                &&& guard.unwrap().cell() == slot
+                &&& slot.valid(*guard.unwrap().payload_value())
+                &&& final(self).timestamp(guard.unwrap().claim_view()).is_some()
+                &&& final(self).initial() < final(self).timestamp(guard.unwrap().claim_view()).unwrap()
+            },
+            guard.is_none() == failed@.is_some(),
+            failed@.is_some() ==> slot.witnesses_failure(failed@.unwrap(), attempted@),
+            guard.is_none() ==> match attempted@.kind() {
+                EventKind::FailedCas { location, .. } => location == slot.location(),
+                _ => false,
+            },
+        opens_invariants [old(self).namespace(), slot.namespace()]
+        no_unwind
+    {
+        broadcast use group_view_history;
+        let (ticket, recorded, permit) = self.progress().begin_first_fire(Tracked(call), Tracked(&unshared));
+        let (publication, _publisher, claim, shared) =
+            self.publish_first(local, Tracked(&mut *publisher), Tracked(ticket.borrow()), permit, Tracked(unshared));
+        self.install_shared(shared);
+        let tracked mut view = *publisher;
+        let Tracked(mut ticket) = self.progress().advance(ticket, Ghost(Phase::Claiming));
+        let ghost published_view = view@;
+        let ghost entered = ticket;
+        proof { self.ledger().visit_custody(entered, entered.visit); }
+        let (guard, _claim, _claimer, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit));
+        proof {
+            self.ledger().visit_custody(entered, ticket.visit);
+            _publisher.get().agrees(_claimer.get());
+            if guard.is_some() {
+                let acquired = guard.unwrap().claim_view();
+                assert(acquired.contains(published_view));
+                self.inv@.constant().0.get_timestamp_monotonic(acquired, published_view);
+            }
+        }
+        (guard, publication, _claim, failed, Tracked(view), Tracked(ticket), recorded, claim)
+    }
+
+    #[inline]
     pub(super) fn recheck_and_retry<'a, T>(
         &self,
         slot: &'a ClaimCell<T>,
@@ -498,7 +760,7 @@ impl FiredFlag {
         site: Tracked<ReleaseSite>,
     ) -> ((fired, claimed, unlock, fence, read, retry, failed, final_view, pending, message, recorded, fire_claim): RetryResult<'a, T>)
         requires
-            self.wf(),
+            self.base_wf(),
             slot.intact(),
             slot.occupant_owner() == Some(self.ledger().occupant_owner()),
             guard.active(),
@@ -615,7 +877,7 @@ impl FiredFlag {
 
     #[inline]
     pub(super) fn hint(&self) -> bool
-        requires self.wf(),
+        requires self.base_wf(),
         opens_invariants [self.namespace()]
         no_unwind
     {

@@ -291,6 +291,8 @@ euhedral-data-structures/src/queues/verus/ownership.rs Slot objective
 euhedral-data-structures/src/queues/verus/ownership.rs Window objective
 euhedral-data-structures/src/sync/lifecycle.rs GrantedAccess objective
 euhedral-data-structures/src/sync/lifecycle.rs LockCall objective
+euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExColdGuard objective
+euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExHotGuard objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExMutex objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExMutexGuard objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExPoisonError objective
@@ -319,6 +321,7 @@ euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Pend
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs ProgressSeed objective
 euhedral-data-structures/src/sync/completion_hook/verus/progress_machine.rs Ran objective
 euhedral-data-structures/src/sync/completion_hook/verus/protocol_key.rs ProtocolKey objective
+euhedral-data-structures/src/sync/completion_hook/verus/wake.rs DeliveryCut objective
 euhedral-data-structures/src/sync/completion_hook/verus/wake.rs TerminalCut objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawCell objective
 euhedral-data-structures/src/sync/owned/trusted.rs RawRead objective

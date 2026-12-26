@@ -1,7 +1,120 @@
 use super::*;
+#[cfg(not(loom))]
+use crate::sync::ClaimGuard;
+#[cfg(not(loom))]
+use crate::sync::claim_cell::ReleaseSite;
+#[cfg(not(loom))]
+use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
+#[cfg(not(loom))]
+use euhedral_weak_memory::thread_view::ViewSeen;
 use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+
+#[cfg(not(loom))]
+type TestOrder = LocalOrder;
+#[cfg(loom)]
+type TestOrder = HookOrder;
+
+#[cfg(not(loom))]
+type TestStoredCallback = progress::Entry<Callback>;
+#[cfg(loom)]
+type TestStoredCallback = StoredCallback;
+
+#[cfg(not(loom))]
+fn load_fired(hook: &CompletionHook, order: &mut TestOrder) -> bool {
+    // Assumed: a fresh view token; this test-only read has no caller view to pass on.
+    hook.protocol.fired.recheck(order, Tracked::assume_new()).0
+}
+
+#[cfg(loom)]
+fn load_fired(hook: &CompletionHook, order: &mut TestOrder) -> bool {
+    hook.load_fired(order)
+}
+
+#[cfg(not(loom))]
+fn claim_slot<'a>(
+    hook: &'a CompletionHook,
+    _order: &mut TestOrder,
+) -> Option<ClaimGuard<'a, Option<TestStoredCallback>>> {
+    hook.protocol.slot.try_claim()
+}
+
+#[cfg(loom)]
+fn claim_slot<'a>(
+    hook: &'a CompletionHook,
+    order: &mut TestOrder,
+) -> Option<ClaimGuard<'a, Option<TestStoredCallback>>> {
+    hook.claim_slot(order)
+}
+
+#[cfg(not(loom))]
+fn register_with_view(
+    hook: &CompletionHook,
+    slot: ClaimGuard<'_, Option<TestStoredCallback>>,
+    callback: TestStoredCallback,
+    order: &mut TestOrder,
+    view: Tracked<ViewSeen>,
+    (mut call, ticket): (Tracked<Call>, Tracked<Pending>),
+    (site, started): (Tracked<ReleaseSite>, Tracked<RegistrationStart>),
+) -> Result<(), Callback> {
+    let (result, callback, _, ticket, trace, recorded, _, fire_claim) = registration::finish(
+        &hook.protocol.fired,
+        &hook.protocol.slot,
+        slot,
+        callback,
+        order,
+        view,
+        (ticket, site),
+    );
+    registration::finish_registration(
+        hook.protocol.fired.progress(),
+        registration::lend_call(&mut call),
+        ticket,
+        result,
+        callback,
+        registration::with_recheck(trace),
+        (recorded, started, registration::claim_ref(&fire_claim)),
+        |callback| callback(),
+    )
+    .0
+}
+
+#[cfg(not(loom))]
+fn register_claimed(
+    hook: &CompletionHook,
+    slot: ClaimGuard<'_, Option<TestStoredCallback>>,
+    callback: Callback,
+    order: &mut TestOrder,
+) -> Result<(), Callback> {
+    let mut call = hook.protocol.fired.progress().open_call();
+    let (ticket, submission, offer, site, started) = registration::start_registration(
+        &hook.protocol.fired,
+        registration::lend_call(&mut call),
+        registration::ghost_of(&callback),
+    );
+    let offered = progress::Entry::new(callback, submission, offer);
+    register_with_view(
+        hook,
+        slot,
+        offered,
+        order,
+        // Assumed: a fresh view token; the native test entry has no caller view to pass on.
+        Tracked::assume_new(),
+        (call, ticket),
+        (site, started),
+    )
+}
+
+#[cfg(loom)]
+fn register_claimed(
+    hook: &CompletionHook,
+    slot: ClaimGuard<'_, Option<TestStoredCallback>>,
+    callback: Callback,
+    order: &mut TestOrder,
+) -> Result<(), Callback> {
+    hook.register_claimed(slot, callback, order)
+}
 
 fn counting(count: &Arc<AtomicUsize>) -> Callback {
     let count = count.clone();
@@ -152,11 +265,9 @@ fn an_occupied_slot_registrant_runs_the_stored_callback_after_a_concurrent_fire(
         .is_ok()
     );
 
-    let mut order = HookOrder::begin();
-    assert!(!hook.load_fired(&mut order));
-    let slot = hook
-        .claim_slot(&mut order)
-        .expect("the second registration claims the slot");
+    let mut order = TestOrder::begin();
+    assert!(!load_fired(&hook, &mut order));
+    let slot = claim_slot(&hook, &mut order).expect("the second registration claims the slot");
     thread::scope(|scope| {
         assert!(scope.spawn(|| hook.fire()).join().unwrap());
     });
@@ -168,9 +279,8 @@ fn an_occupied_slot_registrant_runs_the_stored_callback_after_a_concurrent_fire(
     let refused_runs = Arc::new(AtomicUsize::new(0));
     let callback = counting(&refused_runs);
     let identity = &*callback as *const (dyn FnOnce() + Send);
-    let refused = hook
-        .register_claimed(slot, callback, &mut order)
-        .expect_err("the slot is occupied");
+    let refused =
+        register_claimed(&hook, slot, callback, &mut order).expect_err("the slot is occupied");
     assert_eq!(ran_on.get(), Some(&thread::current().id()));
     assert!(std::ptr::addr_eq(identity, &*refused));
     assert_eq!(refused_runs.load(StdOrdering::SeqCst), 0);
@@ -186,8 +296,7 @@ fn a_callback_panic_propagates_after_releasing_the_slot() {
     let callback_hook = Arc::clone(&hook);
     assert!(
         hook.register(Box::new(move || {
-            let claim = callback_hook
-                .claim_slot(&mut HookOrder::begin())
+            let claim = claim_slot(&callback_hook, &mut TestOrder::begin())
                 .expect("invocation must happen after release");
             drop(claim);
             resume_unwind(Box::new("stored callback"));

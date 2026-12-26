@@ -37,8 +37,8 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::{
-    ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo, RecordedSite, ReleaseOwner,
-    ReleaseSite, ReleasedMessage,
+    ClaimToken, FailedRead, FlagInvariant, FlagRead, Instance, PayloadPointsTo, RecordedSite,
+    ReleaseOwner, ReleaseSite, ReleasedMessage, SharedMode, UnsharedMode,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewAt;
@@ -56,6 +56,14 @@ type ClaimResult<T> = (
     Tracked<Option<SlotToken>>,
 );
 
+#[allow(dead_code, reason = "used by UnsharedClaimCell in Verus builds")]
+type InitialClaimResult<T> = (
+    Tracked<(ClaimToken, PayloadPointsTo<T>)>,
+    Ghost<Event>,
+    Tracked<IsThread>,
+    Tracked<SharedMode>,
+);
+
 #[verifier::reject_recursive_types(T)]
 pub(super) struct ClaimFlag<T> {
     atomic: PAtomicWeakBool,
@@ -63,13 +71,23 @@ pub(super) struct ClaimFlag<T> {
     instance: Tracked<Instance>,
     #[allow(dead_code, reason = "the fields carry erased proof state")]
     inv: Tracked<FlagInvariant<T>>,
+    #[allow(dead_code, reason = "the fields carry erased proof state")]
+    shared: Tracked<Option<SharedMode>>,
 }
 
 impl<T> ClaimFlag<T> {
-    pub closed spec fn wf(&self) -> bool {
+    pub closed spec fn base_wf(&self) -> bool {
         &&& self.inv@.constant().0 == self.loc()
         &&& self.inv@.constant().1 == self.instance@.id()
         &&& self.instance@.atomic().loc() == self.loc()
+    }
+
+    pub closed spec fn is_shared(&self) -> bool {
+        self.shared@.is_some() && self.shared@.unwrap().instance_id() == self.instance@.id()
+    }
+
+    pub open spec fn wf(&self) -> bool {
+        self.base_wf() && self.is_shared()
     }
 
     pub closed spec fn loc(&self) -> CellId {
@@ -170,6 +188,29 @@ impl<T> ClaimFlag<T> {
         &&& attempt.kind() == (EventKind::FailedCas { location: self.loc(), source: witness.element() })
     }
 
+    pub(super) proof fn read_observed_state(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked observed: &FlagRead,
+    ) -> ((history, current): (AtomicHistory<bool>, (nat, bool)))
+        requires
+            self.base_wf(),
+            observed.instance_id() == self.proof_instance(),
+        ensures
+            history.get_value(observed.element().0) == Some(observed.element().1),
+            super::ownership::claim_history(history, current),
+        opens_invariants [self.namespace()]
+    {
+        let mut snapshot = arbitrary();
+        open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => state => {
+            let tracked (points_to, (current, payload)) = state;
+            self.instance.borrow().observed_state_in_history(observed.element(), &current, observed);
+            snapshot = (points_to.hist(), (current.value().0, current.value().1));
+            state = (points_to, (current, payload));
+        });
+        snapshot
+    }
+
     pub(super) proof fn read_failed_source(
         tracked &self,
         tracked credit: OpenInvariantCredit,
@@ -246,7 +287,7 @@ impl<T> ClaimFlag<T> {
     }
 
     #[inline]
-    pub(super) const fn new(
+    pub(super) const fn new_unshared(
         Tracked(payload): Tracked<PayloadPointsTo<T>>,
         Ghost(namespace): Ghost<int>,
         Ghost(predicate): Ghost<spec_fn(T) -> bool>,
@@ -254,12 +295,14 @@ impl<T> ClaimFlag<T> {
         Ghost(release): Ghost<spec_fn(T, Option<ReleaseOwner>) -> bool>,
         Tracked(occupancy): Tracked<Option<SlotToken>>,
         Ghost(identity): Ghost<spec_fn(T) -> Option<nat>>,
-    ) -> (flag: Self)
+    ) -> ((flag, unshared): (Self, Tracked<UnsharedMode>))
         requires predicate(*payload.value()), release(*payload.value(), None),
             occupancy.is_some() ==> occupancy.unwrap().holds_slot(occupancy.unwrap().instance_id())
                 && occupancy.unwrap().value() == identity(*payload.value()),
         ensures
-            flag.wf(),
+            flag.base_wf(),
+            !flag.is_shared(),
+            unshared@.instance_id() == flag.proof_instance(),
             flag.namespace() == namespace,
             flag.payload() == payload.id(),
             flag.registry() == registry,
@@ -282,28 +325,220 @@ impl<T> ClaimFlag<T> {
             _,
             _,
             _,
+            Tracked(unshared),
+            _,
+            _,
         ) = ClaimOwnership::Instance::start(initial, view@, points_to);
         let tracked inv = FlagInvariant::<T>::new(
             (atomic.loc(), instance.id(), payload_id, predicate, registry, release,
                 if occupancy.is_some() { Some(occupancy.unwrap().instance_id()) } else { None }, identity),
             (points_to, (current, ((Some(frozen), None), occupancy))), namespace,
         );
-        ClaimFlag { atomic, instance: Tracked(instance), inv: Tracked(inv) }
+        (
+            ClaimFlag { atomic, instance: Tracked(instance), inv: Tracked(inv), shared: Tracked(None) },
+            Tracked(unshared.tracked_unwrap()),
+        )
+    }
+
+    #[inline(always)]
+    pub(super) const fn share(self, Tracked(unshared): Tracked<UnsharedMode>) -> (flag: Self)
+        requires self.base_wf(), unshared.instance_id() == self.proof_instance(),
+        ensures
+            flag.wf(),
+            flag.loc() == self.loc(),
+            flag.proof_instance() == self.proof_instance(),
+            flag.namespace() == self.namespace(),
+            flag.payload() == self.payload(),
+            flag.registry() == self.registry(),
+            flag.occupant_owner() == self.occupant_owner(),
+            forall|value: T| #[trigger] flag.payload_identity(value) == self.payload_identity(value),
+            forall|value: T, owner: Option<ReleaseOwner>| #[trigger] flag.valid_release(value, owner) == self.valid_release(value, owner),
+            forall|value: T| #[trigger] flag.valid(value) == self.valid(value),
+            forall|token: ClaimToken| #[trigger] flag.owns(token) == self.owns(token),
+            forall|v: ThreadView| #[trigger] flag.timestamp(v) == self.timestamp(v),
+        opens_invariants none
+        no_unwind
+    {
+        let tracked shared = self.instance.borrow().share(unshared);
+        ClaimFlag {
+            atomic: self.atomic,
+            instance: self.instance,
+            inv: self.inv,
+            shared: Tracked(Some(shared)),
+        }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code, reason = "used by UnsharedClaimCell in Verus builds")]
+    pub(super) fn install_shared(&mut self, Tracked(shared): Tracked<SharedMode>)
+        requires old(self).base_wf(), shared.instance_id() == old(self).proof_instance(),
+        ensures
+            final(self).wf(),
+            final(self).loc() == old(self).loc(),
+            final(self).proof_instance() == old(self).proof_instance(),
+            final(self).namespace() == old(self).namespace(),
+            final(self).payload() == old(self).payload(),
+            final(self).registry() == old(self).registry(),
+            final(self).occupant_owner() == old(self).occupant_owner(),
+            forall|value: T| #[trigger] final(self).payload_identity(value) == old(self).payload_identity(value),
+            forall|value: T, owner: Option<ReleaseOwner>| #[trigger] final(self).valid_release(value, owner) == old(self).valid_release(value, owner),
+            forall|value: T| #[trigger] final(self).valid(value) == old(self).valid(value),
+            forall|token: ClaimToken| #[trigger] final(self).owns(token) == old(self).owns(token),
+            forall|v: ThreadView| #[trigger] final(self).timestamp(v) == old(self).timestamp(v),
+        opens_invariants none
+        no_unwind
+    {
+        self.shared = Tracked(Some(shared));
     }
 
     #[inline]
-    pub(super) fn is_claimed(&self) -> bool
-        requires self.wf(),
+    pub(super) const fn new(
+        Tracked(payload): Tracked<PayloadPointsTo<T>>,
+        Ghost(namespace): Ghost<int>,
+        Ghost(predicate): Ghost<spec_fn(T) -> bool>,
+        Ghost(registry): Ghost<Option<InstanceId>>,
+        Ghost(release): Ghost<spec_fn(T, Option<ReleaseOwner>) -> bool>,
+        Tracked(occupancy): Tracked<Option<SlotToken>>,
+        Ghost(identity): Ghost<spec_fn(T) -> Option<nat>>,
+    ) -> (flag: Self)
+        requires predicate(*payload.value()), release(*payload.value(), None),
+            occupancy.is_some() ==> occupancy.unwrap().holds_slot(occupancy.unwrap().instance_id())
+                && occupancy.unwrap().value() == identity(*payload.value()),
+        ensures
+            flag.wf(),
+            flag.namespace() == namespace,
+            flag.payload() == payload.id(),
+            flag.registry() == registry,
+            flag.occupant_owner() == if occupancy.is_some() { Some(occupancy.unwrap().instance_id()) } else { None },
+            forall|value: T| #[trigger] flag.payload_identity(value) == identity(value),
+            forall|value: T, owner: Option<ReleaseOwner>| #[trigger] flag.valid_release(value, owner) == release(value, owner),
+            forall|value: T| #[trigger] flag.valid(value) == predicate(value),
+    {
+        let (flag, unshared) = Self::new_unshared(
+            Tracked(payload), Ghost(namespace), Ghost(predicate), Ghost(registry), Ghost(release),
+            Tracked(occupancy), Ghost(identity),
+        );
+        flag.share(unshared)
+    }
+
+    #[inline]
+    pub(super) fn is_claimed(&self, Tracked(prior): Tracked<Option<ViewSeen>>)
+        -> ((claimed, observed, seen): (bool, Tracked<FlagRead>, Tracked<ViewSeen>))
+        requires self.base_wf(),
+        ensures
+            observed@.instance_id() == self.proof_instance(),
+            observed@.element().1 == claimed,
+            self.timestamp(seen@@).is_some(),
+            observed@.element().0 <= self.timestamp(seen@@).unwrap(),
+            prior.is_some() ==> seen@@.contains(prior.unwrap()@),
+            prior.is_some() && self.timestamp(prior.unwrap()@).is_some()
+                ==> self.timestamp(prior.unwrap()@).unwrap() <= observed@.element().0,
         opens_invariants [self.namespace()]
         no_unwind
     {
-        let tracked mut view = ViewSeen::new();
+        broadcast use group_view_history;
+        let tracked mut view = if prior.is_some() { prior.tracked_unwrap() } else { ViewSeen::new() };
         let claimed;
+        let tracked observed;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            let (value, _) = self.atomic.load(Ordering::Relaxed, Tracked(&mut view), Tracked(&state.0));
+            proof { self.instance@.atomic().get_timestamp_loc(state.0, view@); }
+            let (value, Ghost(load)) = self.atomic.load(Ordering::Relaxed, Tracked(&mut view), Tracked(&state.0));
             claimed = value;
+            proof {
+                observed = self.instance.borrow().observe_state(load.timestamp, value, &state.1.0);
+                self.instance@.atomic().get_timestamp_loc(state.0, view@);
+            }
         });
-        claimed
+        (claimed, Tracked(observed), Tracked(view))
+    }
+
+    #[inline]
+    #[allow(dead_code, reason = "used by UnsharedClaimCell in Verus builds")]
+    pub(super) fn claim_initial(
+        &self,
+        order: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(unshared): Tracked<UnsharedMode>,
+    ) -> ((token, attempt, thread, shared): InitialClaimResult<T>)
+        requires
+            self.base_wf(),
+            self.occupant_owner().is_none(),
+            unshared.instance_id() == self.proof_instance(),
+        ensures
+            final(view)@.contains(old(view)@),
+            shared@.instance_id() == self.proof_instance(),
+            self.owns(token@.0),
+            token@.1.id() == self.payload(),
+            self.valid(*token@.1.value()),
+            self.valid_release(*token@.1.value(), None),
+            final(view)@.contains(token@.0.value().1),
+            token@.0.value().1.contains(final(view)@),
+            self.timestamp(final(view)@).is_some(),
+            token@.0.value().0 <= self.timestamp(final(view)@).unwrap(),
+            self.timestamp(old(view)@).is_some()
+                ==> self.timestamp(old(view)@).unwrap() < token@.0.value().0,
+            attempt@.kind() == (EventKind::Write {
+                location: self.loc(), timestamp: token@.0.value().0, seq_cst: true,
+            }),
+            attempt@.occurred(),
+            attempt@.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
+            attempt@.thread() == thread@@,
+            final(order).last() == Some(attempt@),
+            old(order).last().is_some() && old(order).last().unwrap().thread() == attempt@.thread()
+                ==> euhedral_weak_memory::atomic_weak::full_fence::sequenced_before(
+                    old(order).last().unwrap(), attempt@,
+                ),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        broadcast use group_view_history;
+        let tracked mut token = None;
+        let tracked mut shared = None;
+        let attempt;
+        let thread;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            let tracked (mut points_to, (mut current, ((mut payload, mut last_site), in_slot))) = state;
+            let ghost before = points_to.hist();
+            proof {
+                self.instance.borrow().unshared_is_initial(&current, &unshared);
+                self.instance@.atomic().get_timestamp_loc(points_to, view@);
+            }
+            let (result, Ghost(update), observed, witness) = self.atomic.compare_exchange_sc_event(
+                false, true, order, Tracked(view), Tracked(&mut points_to),
+            );
+            #[allow(clippy::single_match, reason = "the Err arm holds the Verus impossibility proof")]
+            match result {
+                Ok(_) => {
+                    proof {
+                        let current_state = (current.value().0, current.value().1);
+                        successful_claim(before, current_state, update.load_timestamp, update.store_message_view);
+                        append_message(before, current_state, update.load_timestamp + 1, true, update.store_message_view);
+                        let tracked (Tracked(held), Tracked(shared_mode)) = self.instance.borrow().claim_initial(
+                            update.load_timestamp, update.store_message_view, &mut current, unshared,
+                        );
+                        let tracked frozen = payload.tracked_take();
+                        let tracked acquired = frozen.into_inner(*view);
+                        token = Some((held, acquired));
+                        shared = Some(shared_mode);
+                        last_site = None;
+                        self.instance@.atomic().get_timestamp_loc(points_to, view@);
+                    }
+                }
+                Err(_) => {
+                    proof {
+                        assert(before.get(update.load_timestamp).is_some());
+                        assert(before.contains_timestamp(update.load_timestamp));
+                        assert(update.load_timestamp == current.value().0);
+                        assert(before.value(update.load_timestamp) == false);
+                        assert(false);
+                    }
+                }
+            }
+            proof { state = (points_to, (current, ((payload, last_site), in_slot))); }
+            attempt = observed;
+            thread = witness;
+        });
+        (Tracked(token.tracked_unwrap()), attempt, thread, Tracked(shared.tracked_unwrap()))
     }
 
     #[inline]
@@ -378,6 +613,7 @@ impl<T> ClaimFlag<T> {
                         append_message(before, current_state, update.load_timestamp + 1, true, update.store_message_view);
                         let tracked held = self.instance.borrow().claim(
                             update.load_timestamp, update.store_message_view, &mut current,
+                            self.shared.borrow().tracked_borrow(),
                         );
                         let tracked frozen = payload.tracked_take();
                         let tracked acquired = frozen.into_inner(*view);

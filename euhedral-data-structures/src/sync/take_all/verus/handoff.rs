@@ -1,13 +1,31 @@
 // verus: proven
 //! Identifies the original native pointer in a winning seal's chain.
 
+use super::Linked;
+use super::checked::Taken;
 use super::head::Head;
 use super::head_state::pointer_origins;
 use super::types::{Admission, Seal};
+use core::ptr::NonNull;
 use vstd::prelude::*;
 use vstd::raw_ptr::ptrs_mut_eq_sized;
+use vstd::std_specs::iter::IteratorSpecImpl;
 
 verus! {
+
+// The concrete `next` and `next_owned` specs specify the yielded pointer, order sequence, and
+// returned link lease directly; `NonNull<N>` has no spec-level constructor for a prophetic Seq.
+impl<N: Linked> IteratorSpecImpl for Taken<N> {
+    open spec fn obeys_prophetic_iter_laws(&self) -> bool { false }
+
+    open spec fn remaining(&self) -> Seq<NonNull<N>> { Seq::empty() }
+
+    open spec fn produces(&self) -> Seq<bool> { Seq::empty() }
+
+    open spec fn decrease(&self) -> Option<nat> { Some(self.order().len()) }
+
+    open spec fn peek(&self, _index: int) -> Option<NonNull<N>> { None }
+}
 
 pub(super) proof fn winning_chain_contains<N>(
     tracked head: &Head<N>,

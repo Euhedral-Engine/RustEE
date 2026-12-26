@@ -33,6 +33,7 @@ use lists::{COMMITTED, FILE_LIST, render};
 use rules::{
     atomic_effect_problems, callback_invocation_problems, cleanup_effect_problems, ghost_mounts,
     has_unrestricted_mask, plain_problems, pool_effect_problems, proven_problems,
+    sync_trust_problems,
 };
 use sha256::sha256;
 use tokens::{Token, tokens};
@@ -110,6 +111,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .collect();
         lines.extend(pool_effect_problems(&source.path, tokens));
         lines.extend(cleanup_effect_problems(&source.path, tokens));
+        lines.extend(sync_trust_problems(&source.path, tokens));
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,
@@ -372,6 +374,8 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
                 "fire",
                 "register_call",
                 "fire_call",
+                "register_unshared",
+                "fire_first",
                 "finish_registration",
                 "finish_fire",
             ],
@@ -1827,4 +1831,116 @@ fn a_file_list_changes_with_a_trusted_file_or_a_label() {
     assert_ne!(base, list(&[("src/lib.rs", &edited)]));
     assert_ne!(base, list(&[("src/lib.rs", &proven)]));
     assert!(list(&[("src/lib.rs", "pub fn f() {}\n")]).is_empty());
+}
+
+#[test]
+fn completion_hook_adapter_is_pinned_to_direct_forwarding() {
+    let path = "euhedral-data-structures/src/sync/completion_hook.rs";
+    let source = read_source(&workspace().join(path));
+    let check_hook = |body: &str| {
+        sync_trust_problems(path, &tokens(body))
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect::<Vec<_>>()
+    };
+    assert!(check_hook(&source).is_empty());
+    for (from, to) in [
+        (
+            "registration::Hook::new(Ghost::assume_new())",
+            "registration::Hook::new(Ghost(0))",
+        ),
+        (
+            "self.protocol.register(callback, |callback| callback()).0",
+            "Err(callback)",
+        ),
+        (
+            "self.protocol\n                .fire(|callback| callback(), verus_exec_expr! { Tracked(None) })\n                .0",
+            "false",
+        ),
+        ("Self::new()", "CompletionHook::new()"),
+        (
+            "protocol: registration::Hook<Callback>,",
+            "protocol: registration::Hook<Callback>, extra: u8,",
+        ),
+        (
+            "impl CompletionHook {",
+            "impl CompletionHook { fn extra(&self) {} ",
+        ),
+        (
+            "impl Default for CompletionHook {",
+            "fn leaked_helper() { let _ = Tracked::<()>::assume_new(); }\nimpl Default for CompletionHook {",
+        ),
+    ] {
+        assert!(source.contains(from), "anchor missing: {from}");
+        let mutated = source.replacen(from, to, 1);
+        assert!(
+            names(&check_hook(&mutated), "completion hook forwarding"),
+            "mutation was not caught: {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn sync_unsafe_impl_counts_and_drop_delegations_are_pinned() {
+    let root = workspace();
+    for (relative, expected_count) in [
+        ("euhedral-data-structures/src/sync/claim_cell.rs", 3),
+        ("euhedral-data-structures/src/sync/mailbox.rs", 2),
+        ("euhedral-data-structures/src/sync/owned/trusted.rs", 1),
+        ("euhedral-data-structures/src/sync/take_all.rs", 2),
+        ("euhedral-data-structures/src/sync/waiters.rs", 0),
+    ] {
+        let source = read_source(&root.join(relative));
+        assert!(
+            sync_trust_problems(relative, &tokens(&source)).is_empty(),
+            "{relative}"
+        );
+        let extra = format!("{source}\nunsafe impl Send for Extra {{}}\n");
+        let problems: Vec<String> = sync_trust_problems(relative, &tokens(&extra))
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect();
+        assert!(
+            names(&problems, "sync unsafe impls"),
+            "extra unsafe impl not caught for {relative} (expected {expected_count})"
+        );
+    }
+    for (relative, anchor, replacement) in [
+        (
+            "euhedral-data-structures/src/sync/claim_cell.rs",
+            "guard::release_parts(",
+            "let _ = (",
+        ),
+        (
+            "euhedral-data-structures/src/sync/mailbox.rs",
+            "checked::destroy(&mut self.head, ready);",
+            "let _ = ready;",
+        ),
+        (
+            "euhedral-data-structures/src/sync/take_all/raw.rs",
+            "self.close();",
+            "",
+        ),
+        (
+            "euhedral-data-structures/src/sync/waiters.rs",
+            "self.release_registration();",
+            "",
+        ),
+    ] {
+        let source = read_source(&root.join(relative));
+        assert!(
+            cleanup_effect_problems(relative, &tokens(&source)).is_empty(),
+            "{relative}"
+        );
+        assert!(source.contains(anchor), "anchor missing in {relative}");
+        let mutated = source.replacen(anchor, replacement, 1);
+        let problems: Vec<String> = cleanup_effect_problems(relative, &tokens(&mutated))
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect();
+        assert!(
+            names(&problems, "cleanup effects"),
+            "mutated Drop not caught for {relative}"
+        );
+    }
 }

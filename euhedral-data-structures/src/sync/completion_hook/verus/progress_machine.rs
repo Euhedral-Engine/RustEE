@@ -144,6 +144,12 @@ tokenized_state_machine!(CompletionProgress {
         #[sharding(persistent_map)]
         pub publications: Map<nat, Event>,
 
+        #[sharding(option)]
+        pub unshared_mode: Option<()>,
+
+        #[sharding(persistent_option)]
+        pub shared_mode: Option<()>,
+
         #[sharding(not_tokenized)]
         pub ran_in: Map<nat, nat>,
     }
@@ -174,7 +180,24 @@ tokenized_state_machine!(CompletionProgress {
             init finished_runs = Map::empty();
             init unpublished = Set::empty();
             init publications = Map::empty();
+            init unshared_mode = Some(());
+            init shared_mode = None;
             init ran_in = Map::empty();
+        }
+    }
+
+    transition! {
+        share_hook() {
+            remove unshared_mode -= Some(());
+            add shared_mode (union)= Some(());
+        }
+    }
+
+    property! {
+        unshared_excludes_first_claim(first: nat) {
+            have unshared_mode >= Some(());
+            have first_claim >= Some(first);
+            assert false;
         }
     }
 
@@ -204,6 +227,23 @@ tokenized_state_machine!(CompletionProgress {
 
     transition! {
         begin_fire() {
+            have shared_mode >= Some(());
+            remove calls -= { CallState::idle() };
+            add calls += { CallState::busy(pre.next) };
+            add pending += set { (pre.next, Phase::Publishing) };
+            add unpublished += set { pre.next };
+            add hands += [pre.next => Set::empty()];
+            add ran_by += [pre.next => Set::empty()];
+            update hand_contents = pre.hand_contents.insert(pre.next, Set::empty());
+            update active = pre.active.insert((pre.next, Phase::Publishing));
+            update active_ids = pre.active_ids.insert(pre.next);
+            update next = pre.next + 1;
+        }
+    }
+
+    transition! {
+        begin_first_fire() {
+            have unshared_mode >= Some(());
             remove calls -= { CallState::idle() };
             add calls += { CallState::busy(pre.next) };
             add pending += set { (pre.next, Phase::Publishing) };
@@ -275,7 +315,20 @@ tokenized_state_machine!(CompletionProgress {
 
     transition! {
         claim_first(id: nat, write: Event) {
+            have shared_mode >= Some(());
             have pending >= set { (id, Phase::Publishing) };
+            remove first_gate -= Some(());
+            remove unpublished -= set { id };
+            add publications (union)= [id => write];
+            add first_claim (union)= Some(id);
+        }
+    }
+
+    transition! {
+        claim_first_unshared(id: nat, write: Event) {
+            have pending >= set { (id, Phase::Publishing) };
+            remove unshared_mode -= Some(());
+            add shared_mode (union)= Some(());
             remove first_gate -= Some(());
             remove unpublished -= set { id };
             add publications (union)= [id => write];
@@ -466,6 +519,16 @@ tokenized_state_machine!(CompletionProgress {
     }
 
     #[invariant]
+    pub fn unshared_mode_excludes_publications(&self) -> bool {
+        &&& self.unshared_mode.is_some() != self.shared_mode.is_some()
+        &&& self.unshared_mode.is_some() ==> {
+            &&& self.publications.is_empty()
+            &&& self.first_claim.is_none()
+            &&& self.first_gate.is_some()
+        }
+    }
+
+    #[invariant]
     pub fn publication_is_once_per_fire(&self) -> bool {
         &&& forall|id: nat| #[trigger] self.unpublished.contains(id)
             ==> id < self.next && !self.publications.dom().contains(id)
@@ -611,6 +674,9 @@ tokenized_state_machine!(CompletionProgress {
     #[inductive(empty)]
     fn empty_inductive(post: Self) {}
 
+    #[inductive(share_hook)]
+    fn share_hook_inductive(pre: Self, post: Self) {}
+
     #[inductive(open_call)]
     fn open_call_inductive(pre: Self, post: Self) {}
 
@@ -627,6 +693,17 @@ tokenized_state_machine!(CompletionProgress {
 
     #[inductive(begin_fire)]
     fn begin_fire_inductive(pre: Self, post: Self) {
+        assert forall|id: nat| #[trigger] post.active_ids.contains(id)
+            implies exists|phase: Phase| #[trigger] post.active.contains((id, phase)) by {
+            let phase = if id == pre.next { Phase::Publishing } else {
+                choose|phase: Phase| #[trigger] pre.active.contains((id, phase))
+            };
+            assert(post.active.contains((id, phase)));
+        }
+    }
+
+    #[inductive(begin_first_fire)]
+    fn begin_first_fire_inductive(pre: Self, post: Self) {
         assert forall|id: nat| #[trigger] post.active_ids.contains(id)
             implies exists|phase: Phase| #[trigger] post.active.contains((id, phase)) by {
             let phase = if id == pre.next { Phase::Publishing } else {
@@ -664,6 +741,9 @@ tokenized_state_machine!(CompletionProgress {
 
     #[inductive(claim_first)]
     fn claim_first_inductive(pre: Self, post: Self, id: nat, write: Event) {}
+
+    #[inductive(claim_first_unshared)]
+    fn claim_first_unshared_inductive(pre: Self, post: Self, id: nat, write: Event) {}
 
     #[inductive(publish_later)]
     fn publish_later_inductive(pre: Self, post: Self, id: nat, write: Event, first: nat) {}
@@ -727,7 +807,7 @@ tokenized_state_machine!(CompletionProgress {
     }
 });
 
-objective_tokens!(CompletionProgress { next, active, active_ids, completed, pending, hands, hand_contents, stored, callbacks, awaiting_callback, outcomes, first_gate, first_claim });
+objective_tokens!(CompletionProgress { next, active, active_ids, completed, pending, hands, hand_contents, stored, callbacks, awaiting_callback, outcomes, first_gate, first_claim, unshared_mode, shared_mode });
 
 pub(super) type Instance = CompletionProgress::Instance;
 pub tracked struct Pending {
@@ -802,16 +882,18 @@ impl<T> Ran<T> {
 
 pub(super) type Submission = CompletionProgress::callbacks;
 pub(super) type RegistrationStart = CompletionProgress::registrations;
-pub(super) type RegistrationDecision = CompletionProgress::decisions;
-pub(super) type FirstFireReceipt = CompletionProgress::first_fires;
+pub type RegistrationDecision = CompletionProgress::decisions;
+pub type FirstFireReceipt = CompletionProgress::first_fires;
 pub(super) type PublishPermit = CompletionProgress::unpublished;
-pub(super) type Publication = CompletionProgress::publications;
+pub type Publication = CompletionProgress::publications;
 pub(super) type FirstGate = CompletionProgress::first_gate;
-pub(super) type FirstClaim = CompletionProgress::first_claim;
-pub(super) type Placed = CompletionProgress::placed;
+pub type FirstClaim = CompletionProgress::first_claim;
+pub(super) type UnsharedMode = CompletionProgress::unshared_mode;
+pub(super) type SharedMode = CompletionProgress::shared_mode;
+pub type Placed = CompletionProgress::placed;
 pub(super) type Invoked = CompletionProgress::invoked;
 pub(super) type Call = CompletionProgress::calls;
-pub(super) type Runs = CompletionProgress::finished_runs;
+pub type Runs = CompletionProgress::finished_runs;
 type State = (
     ((CompletionProgress::next, CompletionProgress::active), (CompletionProgress::active_ids, CompletionProgress::completed)),
     (
@@ -826,6 +908,7 @@ pub(super) tracked struct ProgressSeed {
     pub tracked occupancy: SlotOccupancy::Instance,
     pub tracked state: State,
     pub tracked gate: FirstGate,
+    pub tracked unshared: UnsharedMode,
 }
 
 impl ProgressSeed {
@@ -835,6 +918,7 @@ impl ProgressSeed {
 
     pub(super) open spec fn wf(&self, key: ProtocolKey) -> bool {
         &&& self.gate.instance_id() == self.id()
+        &&& self.unshared.instance_id() == self.id()
         &&& ProgressPredicate::inv((self.id(), key, self.sites.id(), self.occupancy.id()), self.state)
     }
 }
