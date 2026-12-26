@@ -1,9 +1,10 @@
 // verus: proven
 //! External-style public contract clients for `crate::collections` mounted outside `crate::collections`.
 
+use crate::atomics::CachePadded;
 use crate::collections::{
-    IndexPool, IndexedHeapIter, LinkProjection, ListHead, ListLink, SlabDrain, SlabIter,
-    SlabIterMut, SlotMapCapacityError, U32SlotMap,
+    IndexPool, IndexedHeapIter, LinkProjection, ListHead, ListLink, Slab, SlabDrain, SlabIter,
+    SlabIterMut, SlotMapCapacityError, U32SlotMap, U32SlotMapIter,
 };
 use vstd::prelude::*;
 
@@ -116,6 +117,85 @@ proof fn link_projection_reexport_client(head: ListHead)
     };
     head.empty_consistent(slots, proj);
     assert(head.consistent(slots, proj));
+}
+
+/// `U32SlotMap::iter`, `IntoIterator::into_iter`, `U32SlotMapIter::clone`, and `U32SlotMap::clone`
+/// expose exact length equality with `map.len()` and exact `entries()`/`get()` preservation.
+proof fn u32_slot_map_iter_len_and_clone<'a>(
+    map: &'a U32SlotMap,
+    iter: U32SlotMapIter<'a>,
+    into_iter: U32SlotMapIter<'a>,
+    iter_clone: U32SlotMapIter<'a>,
+    cloned: U32SlotMap,
+    key: u32,
+    map_len: usize,
+    iter_len: usize,
+    into_len: usize,
+    clone_len: usize,
+    orig_val: Option<usize>,
+    cloned_val: Option<usize>,
+)
+    requires
+        map.well_formed(),
+        call_ensures(U32SlotMap::len, (map,), map_len),
+        call_ensures(U32SlotMap::iter, (map,), iter),
+        call_ensures(<&'a U32SlotMap as IntoIterator>::into_iter, (map,), into_iter),
+        call_ensures(<U32SlotMapIter<'a> as Clone>::clone, (&iter,), iter_clone),
+        call_ensures(<U32SlotMapIter<'a> as ExactSizeIterator>::len, (&iter,), iter_len),
+        call_ensures(<U32SlotMapIter<'a> as ExactSizeIterator>::len, (&into_iter,), into_len),
+        call_ensures(<U32SlotMapIter<'a> as ExactSizeIterator>::len, (&iter_clone,), clone_len),
+        call_ensures(<U32SlotMap as Clone>::clone, (map,), cloned),
+        call_ensures(U32SlotMap::get, (map, key), orig_val),
+        call_ensures(U32SlotMap::get, (&cloned, key), cloned_val),
+{
+    assert(iter.reported_len() == map.entry_count());
+    assert(iter.slot_entries().len() == map.entry_count());
+    assert(iter_len == map_len);
+    assert(into_len == map_len);
+    assert(clone_len == map_len);
+    assert(cloned.well_formed());
+    assert(cloned.entries() == map.entries());
+    assert(call_requires(U32SlotMap::get, (map, key)));
+    assert(call_requires(U32SlotMap::get, (&cloned, key)));
+    assert((map, key).1 == key);
+    assert((&cloned, key).1 == key);
+    match orig_val {
+        Some(v) => {
+            assert(map.entries().contains((key, v)));
+            assert(cloned.entries().contains((key, v)));
+            assert(cloned_val == Some(v));
+        },
+        None => {
+            if let Some(v) = cloned_val {
+                assert(cloned.entries().contains((key, v)));
+                assert(map.entries().contains((key, v)));
+            }
+            assert(cloned_val is None);
+        },
+    }
+    assert(cloned_val == orig_val);
+}
+
+/// `Slab::<u64>::default()` and `CachePadded::<Slab<u64>>::default()` establish `well_formed()`
+/// and empty initial state.
+proof fn slab_default_and_cache_padded_default() {
+    assert(call_requires(<Slab<u64> as Default>::default, ()));
+    assert forall|slab: Slab<u64>|
+        #[trigger] call_ensures(<Slab<u64> as Default>::default, (), slab)
+        implies slab.well_formed()
+            && slab.slots_model().len() == 0
+            && slab.size() == 0
+            && slab.vacancy_order().len() == 0
+            && slab.reserved_slots() == 0 by {}
+
+    assert(call_requires(<CachePadded<Slab<u64>> as Default>::default, ()));
+    assert forall|padded: CachePadded<Slab<u64>>|
+        #[trigger] call_ensures(<CachePadded<Slab<u64>> as Default>::default, (), padded)
+        implies padded.0.well_formed()
+            && padded.0.slots_model().len() == 0
+            && padded.0.size() == 0
+            && padded.0.vacancy_order().len() == 0
+            && padded.0.reserved_slots() == 0 by {}
 }
 
 } // verus!

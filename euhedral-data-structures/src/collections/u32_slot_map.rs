@@ -371,7 +371,9 @@ impl U32SlotMap {
     pub fn iter(&self) -> (iter: U32SlotMapIter<'_>)
         ensures
             iter.slot_entries() == self.entries_in_slot_order(),
+            iter.reported_len() == self.entry_count(),
             iter.verified_source() == self.well_formed(),
+            self.well_formed() ==> iter.slot_entries().len() == self.entry_count(),
             self.well_formed() ==> iter.slot_entries().no_duplicates(),
             forall|pair: (u32, usize)| #[trigger] iter.slot_entries().contains(pair)
                 == self.entries().contains(pair),
@@ -564,6 +566,7 @@ impl Clone for U32SlotMap {
     fn clone(&self) -> (cloned: Self)
         ensures
             cloned.well_formed() == self.well_formed(),
+            cloned.entries() == self.entries(),
             cloned.entries_in_slot_order() == self.entries_in_slot_order(),
             cloned.entry_count() == self.entry_count(),
             cloned.entry_limit() == self.entry_limit(),
@@ -599,7 +602,9 @@ impl<'a> IntoIterator for &'a U32SlotMap {
     fn into_iter(self) -> (iter: Self::IntoIter)
         ensures
             iter.slot_entries() == self.entries_in_slot_order(),
+            iter.reported_len() == self.entry_count(),
             iter.verified_source() == self.well_formed(),
+            self.well_formed() ==> iter.slot_entries().len() == self.entry_count(),
             self.well_formed() ==> iter.slot_entries().no_duplicates(),
             forall|pair: (u32, usize)| #[trigger] iter.slot_entries().contains(pair)
                 == self.entries().contains(pair),
@@ -638,7 +643,10 @@ impl<'a> U32SlotMapIter<'a> {
 
 impl Clone for U32SlotMapIter<'_> {
     fn clone(&self) -> (cloned: Self)
-        ensures cloned.slot_entries() == self.slot_entries(), cloned.verified_source() == self.verified_source(),
+        ensures
+            cloned.slot_entries() == self.slot_entries(),
+            cloned.reported_len() == self.reported_len(),
+            cloned.verified_source() == self.verified_source(),
     {
         proof { use_type_invariant(self); }
         Self {
