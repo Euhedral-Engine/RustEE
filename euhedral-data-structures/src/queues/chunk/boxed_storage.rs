@@ -73,10 +73,29 @@ pub(in crate::queues) type Pending<S, C> = core::marker::PhantomData<fn(S, C)>;
 pub(in crate::queues) type ClaimWindow<S, C> = core::marker::PhantomData<fn(S, C)>;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type Published<S, C> = core::marker::PhantomData<fn(S, C)>;
+
 #[cfg(verus_keep_ghost)]
-pub(super) use crate::queues::sp_access::verus::multi_producer::shared::Protocol;
+pub(super) mod live_window_types {
+    pub(in crate::queues::chunk) use crate::queues::sp_access::verus::multi_producer::live::{
+        LiveGenReceipt as GenReceipt, LiveKey as WindowKey, LiveLease as Lease,
+        LiveMp as WindowPred, LiveRest as WindowRest, LiveStateParts as WindowState,
+    };
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(super) type Protocol<T, S> = core::marker::PhantomData<fn(T, S)>;
+pub(super) mod live_window_types {
+    use core::marker::PhantomData;
+    use vstd::invariant::InvariantPredicate;
+
+    pub type WindowKey<T, S> = PhantomData<fn(T, S)>;
+    pub type WindowState<T, S> = PhantomData<fn(T, S)>;
+    pub struct WindowPred;
+    pub type WindowRest<T, S> = PhantomData<fn(T, S)>;
+    pub type GenReceipt<T, S> = PhantomData<fn(T, S)>;
+    pub type Lease<T, S> = PhantomData<fn(T, S)>;
+
+    impl<T, S> InvariantPredicate<WindowKey<T, S>, WindowState<T, S>> for WindowPred {}
+}
 
 // The compact receiver's front loan exists only in the proof.
 #[cfg(verus_keep_ghost)]

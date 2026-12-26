@@ -36,6 +36,7 @@ mod bounded_refresh;
 mod bounded_tail;
 mod consumer;
 mod entry;
+mod live_ops;
 mod multi_producer;
 mod resize;
 mod shared_claim;

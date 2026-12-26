@@ -1,10 +1,11 @@
 // verus: proven
 //! Each producer keeps a receipt for its own Acquire. A later tail write preserves that evidence.
 
+use crate::queues::chunk::{Chunk, SlotStorage};
 use crate::queues::sp_access::verus::{MpTailHistory, TicketEvidence};
 use crate::queues::verus::growing_physical::tickets::{Ticket, TicketInstance, TicketNext};
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, UpdateData, group_view_history, update_success,
+    AtomicPointsTo, UpdateData, group_view_history, store_insert_history, update_success,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use std::sync::atomic::Ordering;
@@ -114,6 +115,269 @@ pub(in crate::queues) proof fn preserve(
         assert(read.stamp <= prior.tip());
         assert(before.hist().get(read.stamp) == after.hist().get(read.stamp));
         assert(sample.recorded(after, read.seen));
+    };
+}
+
+/// General word-read authentication for any counter history (`tail`, `epoch`, or `head`).
+pub(in crate::queues) open spec fn stored_map_at(
+    value: Stored, index: int, log: TicketInstance, word: AtomicPointsTo<i64>, positions: Map<nat, int>,
+) -> bool {
+    let (read, position) = value.1@;
+    let stamp = read.observation().stamp;
+    &&& value.0.instance_id() == log.id() && value.0.element() == (index, Ghost(value.1.id()))
+    &&& read.recorded(word, read.observation().seen)
+    &&& positions.contains_key(stamp)
+    &&& positions[stamp] == position
+}
+
+pub(in crate::queues) open spec fn recorded_map(
+    entries: ReadLog, log: TicketInstance, word: AtomicPointsTo<i64>, positions: Map<nat, int>,
+) -> bool {
+    &&& entries.0.instance_id() == log.id()
+    &&& forall |i: int| log.first() <= i < entries.0.value() ==>
+        #[trigger] entries.1.contains_key(i) && stored_map_at(entries.1[i], i, log, word, positions)
+}
+
+pub(in crate::queues) proof fn register_word(
+    tracked entries: &mut ReadLog, tracked log: &TicketInstance,
+    word: AtomicPointsTo<i64>, positions: Map<nat, int>, read: TicketEvidence,
+) -> (tracked out: TailRead)
+    requires
+        recorded_map(*old(entries), *log, word, positions),
+        read.recorded(word, read.observation().seen),
+        positions.contains_key(read.observation().stamp),
+    ensures
+        recorded_map(*final(entries), *log, word, positions),
+        issued(out, *log), out.1@ == (read, positions[read.observation().stamp]),
+{
+    let i = entries.0.value();
+    let tracked (auth, entry) = GhostVarAuth::new((read, positions[read.observation().stamp]));
+    let tracked ticket = log.append(i, Ghost(auth.id()), &mut entries.0);
+    entries.1.tracked_insert(i, (ticket, auth));
+    assert forall |j: int| log.first() <= j < entries.0.value() implies
+        #[trigger] entries.1.contains_key(j) && stored_map_at(entries.1[j], j, *log, word, positions) by {
+        if i != j { assert(old(entries).1.contains_key(j)); }
+    };
+    (ticket, entry)
+}
+
+pub(in crate::queues) proof fn authenticate_word(
+    tracked entries: &ReadLog, tracked log: &TicketInstance, tracked receipt: &TailRead,
+    word: AtomicPointsTo<i64>, positions: Map<nat, int>, seen: ThreadView,
+)
+    requires
+        recorded_map(*entries, *log, word, positions), issued(*receipt, *log),
+        seen.contains(receipt.1@.0.observation().seen),
+    ensures
+        receipt.1@.0.recorded(word, seen),
+        positions.contains_key(receipt.1@.0.observation().stamp),
+        positions[receipt.1@.0.observation().stamp] == receipt.1@.1,
+{
+    let index = receipt.0.element().0;
+    log.in_range(receipt.0.element(), &entries.0, &receipt.0);
+    assert(entries.1.contains_key(index));
+    let tracked stored = entries.1.tracked_borrow(index);
+    log.agrees(receipt.0.element(), stored.0.element(), &receipt.0, &stored.0);
+    stored.1.agree(&receipt.1);
+    word.get_timestamp_monotonic(seen, receipt.1@.0.observation().seen);
+}
+
+pub(in crate::queues) proof fn preserve_word(
+    entries: ReadLog, log: TicketInstance, before: AtomicPointsTo<i64>, prior: Map<nat, int>,
+    after: AtomicPointsTo<i64>, current: Map<nat, int>, stored: i64, write: nat, message: ThreadView,
+    position: int,
+)
+    requires
+        recorded_map(entries, log, before, prior),
+        store_insert_history(before, after, stored, write, message),
+        current == prior.insert(write, position),
+    ensures recorded_map(entries, log, after, current),
+{
+    assert forall |i: int| log.first() <= i < entries.0.value() implies
+        #[trigger] entries.1.contains_key(i) && stored_map_at(entries.1[i], i, log, after, current) by {
+        assert(entries.1.contains_key(i));
+        let (sample, _) = entries.1[i].1@;
+        let read = sample.observation();
+        assert(before.hist().contains_timestamp(read.stamp));
+        assert(read.stamp != write);
+        assert(before.hist().get(read.stamp) == after.hist().get(read.stamp));
+        before.get_timestamp_loc(after, read.seen);
+        assert(sample.recorded(after, read.seen));
+    };
+}
+
+/// Authenticated relaxed chunk-pointer observations (`(stamp, pointer, before_view)`).
+pub(in crate::queues) type ChunkEntry<T, S> = (nat, *mut Chunk<T, S>, ThreadView);
+pub(in crate::queues) type ChunkStored<T, S> = (Ticket, GhostVarAuth<ChunkEntry<T, S>>);
+pub(in crate::queues) type ChunkReadLog<T, S> = (TicketNext, Map<int, ChunkStored<T, S>>);
+pub(in crate::queues) type ChunkRead<T, S> = (Ticket, GhostVar<ChunkEntry<T, S>>);
+
+pub(in crate::queues) open spec fn chunk_issued<T, S: SlotStorage<T>>(
+    receipt: ChunkRead<T, S>, log: TicketInstance,
+) -> bool {
+    &&& receipt.0.instance_id() == log.id()
+    &&& receipt.0.element().1@ == receipt.1.id()
+}
+
+pub(in crate::queues) open spec fn chunk_stored_at<T, S: SlotStorage<T>>(
+    value: ChunkStored<T, S>, index: int, log: TicketInstance, chunk: AtomicPointsTo<*mut Chunk<T, S>>,
+) -> bool {
+    let (stamp, pointer, before) = value.1@;
+    &&& value.0.instance_id() == log.id() && value.0.element() == (index, Ghost(value.1.id()))
+    &&& chunk.hist().get_value(stamp) == Some(pointer)
+    &&& chunk.get_timestamp(before) matches Some(floor) ==> floor <= stamp
+}
+
+pub(in crate::queues) open spec fn chunk_recorded<T, S: SlotStorage<T>>(
+    entries: ChunkReadLog<T, S>, log: TicketInstance, chunk: AtomicPointsTo<*mut Chunk<T, S>>,
+) -> bool {
+    &&& entries.0.instance_id() == log.id()
+    &&& forall |i: int| log.first() <= i < entries.0.value() ==>
+        #[trigger] entries.1.contains_key(i) && chunk_stored_at(entries.1[i], i, log, chunk)
+}
+
+pub(in crate::queues) proof fn register_chunk<T, S: SlotStorage<T>>(
+    tracked entries: &mut ChunkReadLog<T, S>, tracked log: &TicketInstance,
+    chunk: AtomicPointsTo<*mut Chunk<T, S>>, stamp: nat, pointer: *mut Chunk<T, S>, before: ThreadView,
+) -> (tracked out: ChunkRead<T, S>)
+    requires
+        chunk_recorded(*old(entries), *log, chunk),
+        chunk.hist().get_value(stamp) == Some(pointer),
+        chunk.get_timestamp(before) matches Some(floor) ==> floor <= stamp,
+    ensures
+        chunk_recorded(*final(entries), *log, chunk),
+        chunk_issued(out, *log), out.1@ == (stamp, pointer, before),
+{
+    let i = entries.0.value();
+    let tracked (auth, entry) = GhostVarAuth::new((stamp, pointer, before));
+    let tracked ticket = log.append(i, Ghost(auth.id()), &mut entries.0);
+    entries.1.tracked_insert(i, (ticket, auth));
+    assert forall |j: int| log.first() <= j < entries.0.value() implies
+        #[trigger] entries.1.contains_key(j) && chunk_stored_at(entries.1[j], j, *log, chunk) by {
+        if i != j { assert(old(entries).1.contains_key(j)); }
+    };
+    (ticket, entry)
+}
+
+pub(in crate::queues) proof fn authenticate_chunk<T, S: SlotStorage<T>>(
+    tracked entries: &ChunkReadLog<T, S>, tracked log: &TicketInstance,
+    tracked receipt: &ChunkRead<T, S>, chunk: AtomicPointsTo<*mut Chunk<T, S>>,
+)
+    requires chunk_recorded(*entries, *log, chunk), chunk_issued(*receipt, *log),
+    ensures
+        chunk.hist().get_value(receipt.1@.0) == Some(receipt.1@.1),
+        chunk.get_timestamp(receipt.1@.2) matches Some(floor) ==> floor <= receipt.1@.0,
+{
+    let index = receipt.0.element().0;
+    log.in_range(receipt.0.element(), &entries.0, &receipt.0);
+    assert(entries.1.contains_key(index));
+    let tracked stored = entries.1.tracked_borrow(index);
+    log.agrees(receipt.0.element(), stored.0.element(), &receipt.0, &stored.0);
+    stored.1.agree(&receipt.1);
+}
+
+pub(in crate::queues) proof fn preserve_chunk<T, S: SlotStorage<T>>(
+    entries: ChunkReadLog<T, S>, log: TicketInstance,
+    before: AtomicPointsTo<*mut Chunk<T, S>>, after: AtomicPointsTo<*mut Chunk<T, S>>,
+    stored: *mut Chunk<T, S>, write: nat, message: ThreadView,
+)
+    requires
+        chunk_recorded(entries, log, before),
+        store_insert_history(before, after, stored, write, message),
+    ensures chunk_recorded(entries, log, after),
+{
+    assert forall |i: int| log.first() <= i < entries.0.value() implies
+        #[trigger] entries.1.contains_key(i) && chunk_stored_at(entries.1[i], i, log, after) by {
+        assert(entries.1.contains_key(i));
+        let (stamp, _, view) = entries.1[i].1@;
+        assert(before.hist().contains_timestamp(stamp));
+        assert(stamp != write);
+        assert(before.hist().get(stamp) == after.hist().get(stamp));
+        before.get_timestamp_loc(after, view);
+    };
+}
+
+/// Persistent registration log for immutable per-generation metadata.
+pub(in crate::queues) type GenStored<E> = (Ticket, GhostVarAuth<(nat, E)>);
+pub(in crate::queues) type GenLog<E> = (TicketNext, Map<int, GenStored<E>>);
+pub(in crate::queues) type GenReceipt<E> = (Ticket, GhostVar<(nat, E)>);
+
+pub(in crate::queues) open spec fn gen_issued<E>(receipt: GenReceipt<E>, log: TicketInstance) -> bool {
+    &&& receipt.0.instance_id() == log.id()
+    &&& receipt.0.element().1@ == receipt.1.id()
+}
+
+pub(in crate::queues) open spec fn gen_stored_at<E>(
+    value: GenStored<E>, index: int, log: TicketInstance, table: Map<nat, E>,
+) -> bool {
+    let (generation, meta) = value.1@;
+    &&& value.0.instance_id() == log.id() && value.0.element() == (index, Ghost(value.1.id()))
+    &&& table.contains_key(generation) && table[generation] == meta
+}
+
+pub(in crate::queues) open spec fn gen_recorded<E>(
+    entries: GenLog<E>, log: TicketInstance, table: Map<nat, E>,
+) -> bool {
+    &&& entries.0.instance_id() == log.id()
+    &&& forall |i: int| log.first() <= i < entries.0.value() ==>
+        #[trigger] entries.1.contains_key(i) && gen_stored_at(entries.1[i], i, log, table)
+}
+
+pub(in crate::queues) proof fn register_gen<E>(
+    tracked entries: &mut GenLog<E>, tracked log: &TicketInstance,
+    table: Map<nat, E>, generation: nat, meta: E,
+) -> (tracked out: GenReceipt<E>)
+    requires
+        gen_recorded(*old(entries), *log, table),
+        table.contains_key(generation), table[generation] == meta,
+    ensures
+        gen_recorded(*final(entries), *log, table),
+        gen_issued(out, *log), out.1@ == (generation, meta),
+{
+    let i = entries.0.value();
+    let tracked (auth, entry) = GhostVarAuth::new((generation, meta));
+    let tracked ticket = log.append(i, Ghost(auth.id()), &mut entries.0);
+    entries.1.tracked_insert(i, (ticket, auth));
+    assert forall |j: int| log.first() <= j < entries.0.value() implies
+        #[trigger] entries.1.contains_key(j) && gen_stored_at(entries.1[j], j, *log, table) by {
+        if i != j { assert(old(entries).1.contains_key(j)); }
+    };
+    (ticket, entry)
+}
+
+pub(in crate::queues) proof fn authenticate_gen<E>(
+    tracked entries: &GenLog<E>, tracked log: &TicketInstance,
+    tracked receipt: &GenReceipt<E>, table: Map<nat, E>,
+)
+    requires gen_recorded(*entries, *log, table), gen_issued(*receipt, *log),
+    ensures
+        table.contains_key(receipt.1@.0),
+        table[receipt.1@.0] == receipt.1@.1,
+{
+    let index = receipt.0.element().0;
+    log.in_range(receipt.0.element(), &entries.0, &receipt.0);
+    assert(entries.1.contains_key(index));
+    let tracked stored = entries.1.tracked_borrow(index);
+    log.agrees(receipt.0.element(), stored.0.element(), &receipt.0, &stored.0);
+    stored.1.agree(&receipt.1);
+}
+
+pub(in crate::queues) proof fn preserve_gen<E>(
+    entries: GenLog<E>, log: TicketInstance, prior: Map<nat, E>, generation: nat, meta: E,
+)
+    requires gen_recorded(entries, log, prior), !prior.contains_key(generation),
+    ensures gen_recorded(entries, log, prior.insert(generation, meta)),
+{
+    let after = prior.insert(generation, meta);
+    assert forall |i: int| log.first() <= i < entries.0.value() implies
+        #[trigger] entries.1.contains_key(i) && gen_stored_at(entries.1[i], i, log, after) by {
+        assert(entries.1.contains_key(i));
+        let (g, m) = entries.1[i].1@;
+        assert(prior.contains_key(g));
+        assert(prior[g] == m);
+        assert(g != generation);
+        assert(after.contains_key(g));
+        assert(after[g] == m);
     };
 }
 

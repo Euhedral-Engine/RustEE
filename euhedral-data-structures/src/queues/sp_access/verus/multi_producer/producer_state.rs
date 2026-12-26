@@ -129,13 +129,18 @@ pub(in crate::queues) proof fn producer_state_start(
     words
 }
 
-/// The validity of the three histories, for the native calls that take it.
+/// The validity and coherence of the three histories, for the native calls that take it.
 pub(in crate::queues) proof fn producer_state_valid(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
     epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, view: ThreadView,
 )
     requires producer_state(tails, tail, epochs, epoch, head, window, view),
-    ensures tails.valid(tail), epochs.valid(epoch), head.valid(),
+    ensures
+        tails.valid(tail),
+        epochs.valid(epoch),
+        head.valid(),
+        coherent(tails, tail, epochs, epoch, window),
+        head_covered(tails, tail, head),
 {
 }
 

@@ -17,7 +17,7 @@ use vstd::prelude::*;
 use super::coherence::{
     coherent, epoch_value_fixes_position_from, renewal_sees_install, seen_by, tail_write_credit,
 };
-use super::{MpEpochHistory, MpTailHistory};
+use super::{MpEpochHistory, MpTailHistory, ResizeClaim};
 use crate::queues::queue_utils::RESIZING;
 use crate::queues::sp_access::verus::HeadRight;
 use crate::queues::sp_access::verus::TicketEvidence;
@@ -400,6 +400,84 @@ pub(in crate::queues) proof fn renewal_fits_from_head(
             assert(false);
         }
     };
+}
+
+/// An unchanged-position head Release store preserves `head_covered` by inheriting the prior
+/// head tip's covering unfrozen tail write.
+pub(in crate::queues) proof fn head_append_keeps_same_position(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, head: HeadRight, after: HeadRight,
+    stored: i64, write: nat, message: ThreadView,
+)
+    requires
+        head.valid(),
+        head_covered(tails, tail, head),
+        store_insert_history(head.word(), after.word(), stored, write, message),
+        after.positions().dom() == head.positions().dom().insert(write),
+        forall |h: nat| head.positions().contains_key(h) ==> #[trigger] after.positions()[h] == head.positions()[h],
+        after.positions()[write] == head.positions()[head.tip()],
+        message.contains(head.word().hist().thread_view(head.tip())),
+    ensures head_covered(tails, tail, after),
+{
+    assert(head.word().hist().contains_timestamp(head.tip()));
+    assert(head.positions().contains_key(head.tip()));
+    head_covered_at(tails, tail, head, head.tip());
+    let covering = choose |t: nat| #![trigger tails.positions()[t]]
+        tails.positions().contains_key(t) && tail.hist().value(t) & RESIZING == 0
+        && head.positions()[head.tip()] <= tails.positions()[t]
+        && head.word().hist().thread_view(head.tip()).contains(tail.hist().thread_view(t));
+    ThreadView::contains_trans(message, head.word().hist().thread_view(head.tip()), tail.hist().thread_view(covering));
+    head_append_keeps(tails, tail, head, after, stored, write, message, covering);
+}
+
+/// A consumer head Release store after acquiring a published `FULL` slot preserves `head_covered`:
+/// the `FULL` Release message view carries the unfrozen tail claim write `t_claim` that granted the
+/// slot, so the consumer's head store view transitively contains `tail.hist().thread_view(t_claim)`.
+pub(in crate::queues) proof fn head_append_keeps_from_full(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, head: HeadRight, after: HeadRight,
+    stored: i64, write: nat, message: ThreadView, full_message_view: ThreadView, t_claim: nat,
+)
+    requires
+        head_covered(tails, tail, head),
+        store_insert_history(head.word(), after.word(), stored, write, message),
+        after.positions().dom() == head.positions().dom().insert(write),
+        forall |h: nat| head.positions().contains_key(h) ==> #[trigger] after.positions()[h] == head.positions()[h],
+        tails.positions().contains_key(t_claim),
+        tail.hist().value(t_claim) & RESIZING == 0,
+        after.positions()[write] <= tails.positions()[t_claim],
+        message.contains(full_message_view),
+        full_message_view.contains(tail.hist().thread_view(t_claim)),
+    ensures head_covered(tails, tail, after),
+{
+    ThreadView::contains_trans(message, full_message_view, tail.hist().thread_view(t_claim));
+    head_append_keeps(tails, tail, head, after, stored, write, message, t_claim);
+}
+
+/// A consumer boundary head Release store at chunk-crossing position `L` preserves `head_covered`
+/// even before the resizer runs `mp_finish_won` / `mp_finish_shared`: the `LINK` Release message
+/// view carries the freeze CAS's `store_message_view`, which (by AcqRel freeze) contains the
+/// pre-freeze unfrozen tail write at `t_unfrozen = claim.freeze().load_timestamp` with position `L`.
+pub(in crate::queues) proof fn head_append_keeps_from_link(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, head: HeadRight, after: HeadRight,
+    stored: i64, write: nat, message: ThreadView, link_message_view: ThreadView, claim: ResizeClaim,
+)
+    requires
+        head_covered(tails, tail, head),
+        store_insert_history(head.word(), after.word(), stored, write, message),
+        after.positions().dom() == head.positions().dom().insert(write),
+        forall |h: nat| head.positions().contains_key(h) ==> #[trigger] after.positions()[h] == head.positions()[h],
+        after.positions()[write] <= claim.sample().logical_tail,
+        tails.positions().contains_key(claim.freeze().load_timestamp),
+        tails.positions()[claim.freeze().load_timestamp] == claim.sample().logical_tail,
+        tail.hist().value(claim.freeze().load_timestamp) & RESIZING == 0,
+        claim.freeze().store_message_view.contains(tail.hist().thread_view(claim.freeze().load_timestamp)),
+        link_message_view.contains(claim.freeze().store_message_view),
+        message.contains(link_message_view),
+    ensures head_covered(tails, tail, after),
+{
+    let t_unfrozen = claim.freeze().load_timestamp;
+    ThreadView::contains_trans(message, link_message_view, claim.freeze().store_message_view);
+    ThreadView::contains_trans(message, claim.freeze().store_message_view, tail.hist().thread_view(t_unfrozen));
+    head_append_keeps(tails, tail, head, after, stored, write, message, t_unfrozen);
 }
 
 } // verus!

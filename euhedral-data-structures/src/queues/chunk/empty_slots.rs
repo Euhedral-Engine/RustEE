@@ -1112,7 +1112,28 @@ pub(in crate::queues::chunk) proof fn tagged_vacancy_but_matches<T>(
     super::link_clear::expose_tagged_link_words(&slots[index as int], 0u8);
 }
 
-proof fn compact_physical_cell_matches<T: CompactPointer>(slot: PointerSlot<T>)
+pub(in crate::queues::chunk) proof fn tagged_vacant_matches<T>(
+    slots: Seq<TaggedSlot<T>>, vacancy: tagged_allocation::TaggedInitialization<T>,
+)
+    ensures
+        TaggedSlot::<T>::slots_vacant(slots, vacancy) == tagged_allocation::vacant_tagged(slots, vacancy),
+        TaggedSlot::<T>::vacancy_view(vacancy) == vacancy.1@,
+{}
+
+pub(in crate::queues::chunk) proof fn compact_vacant_matches<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, vacancy: compact_allocation::CompactInitialization, index: usize,
+)
+    requires index < slots.len(),
+    ensures
+        PointerSlot::<T>::slots_vacant(slots, vacancy) == compact_allocation::vacant_compact(slots, vacancy),
+        PointerSlot::<T>::vacancy_view(vacancy) == vacancy.1@,
+        PointerSlot::<T>::link_cell_vacant(slots, index, ()),
+        <PointerSlot<T> as super::link_clear::LinkWord>::link_vacancy() == core::ptr::null_mut::<u8>(),
+{
+    super::link_clear::expose_compact_link_words(&slots[index as int], core::ptr::null_mut::<u8>());
+}
+
+pub(in crate::queues::chunk) proof fn compact_physical_cell_matches<T: CompactPointer>(slot: PointerSlot<T>)
     ensures PointerSlot::<T>::physical_cell(slot) == slot.bounded_word(),
 {}
 
@@ -1127,6 +1148,32 @@ pub(in crate::queues) proof fn compact_held_ready<T: CompactPointer>(
     ensures PointerSlot::<T>::park_ready(core.compact_bounded_protocol(), front, reader, view),
 {
     front.held_ready_from_core(core, reader, view);
+}
+
+pub(in crate::queues) proof fn tagged_initialized_is_vacant<T>(
+    slots: Seq<TaggedSlot<T>>, init: tagged_allocation::TaggedInitialization<T>,
+)
+    requires TaggedSlot::<T>::slots_initialized(slots, init),
+    ensures
+        TaggedSlot::<T>::slots_vacant(slots, init),
+        TaggedSlot::<T>::vacancy_view(init) == init.1@,
+{
+    tagged_initialization_matches(slots, init);
+    tagged_allocation::initialized_tagged_is_vacant(slots, init);
+    tagged_vacant_matches(slots, init);
+}
+
+pub(in crate::queues) proof fn compact_initialized_is_vacant<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, init: compact_allocation::CompactInitialization,
+)
+    requires PointerSlot::<T>::slots_initialized(slots, init), slots.len() > 0,
+    ensures
+        PointerSlot::<T>::slots_vacant(slots, init),
+        PointerSlot::<T>::vacancy_view(init) == init.1@,
+{
+    compact_initialization_matches(slots, init);
+    compact_allocation::initialized_compact_is_vacant(slots, init);
+    compact_vacant_matches(slots, init, 0);
 }
 
 pub(in crate::queues) proof fn compact_initialization_matches<T: CompactPointer>(

@@ -101,6 +101,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::std_specs::iter::IteratorSpecImpl",
     "vstd::std_specs::vec::axiom_spec_len",
     "vstd::thread::IsThread",
+    "vstd::tokens::CountToken",
     "vstd::tokens::ElementToken",
     "vstd::tokens::UniqueValueToken",
     "vstd::tokens::InstanceId",
@@ -246,9 +247,10 @@ pub(super) fn proven_problems(
                     .checked_sub(2)
                     .is_some_and(|start| allows_atomic_cas_retry(path, tokens, start));
             let guarded_retry = attribute == "exec_allows_no_decreases_clause"
-                && at
-                    .checked_sub(6)
-                    .is_some_and(|start| allows_pool_retry_attribute(path, tokens, start));
+                && at.checked_sub(6).is_some_and(|start| {
+                    allows_pool_retry_attribute(path, tokens, start)
+                        || mp_reserve_retry_attribute(path, tokens, start)
+                });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
@@ -326,6 +328,8 @@ pub(super) fn proven_problems(
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
+                        || mp_reserve_retry_attribute(path, tokens, start)
+                        || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
                 })
             {
@@ -345,6 +349,8 @@ pub(super) fn proven_problems(
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
+                        || mp_reserve_retry_attribute(path, tokens, start)
+                        || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
                 })
             {
@@ -1407,16 +1413,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         "queues/sp_access/native/shared_sample.rs" => &[
             (
                 "mp_read_tail",
-                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&cursor.0))",
+                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&state.tail))",
             ),
             (
                 "mp_read_epoch",
-                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&words.0))",
+                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&state.epoch))",
+            ),
+            (
+                "mp_read_head",
+                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&state.head.0))",
             ),
         ],
         "queues/core/storage/mp_sample.rs" => &[(
             "mp_read_chunk",
-            "self.tail_chunk.load(Ordering::Relaxed, Tracked(&mut *view), Tracked(&words.1))",
+            "self.tail_chunk.load(Ordering::Relaxed, Tracked(&mut *view), Tracked(chunk_ref))",
         )],
         _ => &[],
     };
@@ -2402,6 +2412,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     if file == "queues/core/assembly.rs" {
         for mount in [
             "mod chunk_allocation;",
+            "pub(in crate::queues) mod mp_reserve;",
             "mod mp_resize;",
             "pub(in crate::queues) mod chunk_link;",
         ] {
@@ -2488,10 +2499,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "mp_resize",
             "let core = self.core();
              let next = { self.allocate_chunk::<true>() };
-             { padded_get(&core.producer).write_chunk(next); }
-             { core.epoch_word().mp_install_won(tail, padded_get(&core.config).window()); }
+             { padded_get(&core.producer).mp_write_chunk(next); }
+             { core.epoch_word().mp_install_shared::<T, S>(tail, padded_get(&core.config).window()); }
              unsafe { self.link(prev, next, tail); }
-             let _previous = { core.tail_word().mp_finish_won() };
+             let _previous = { core.tail_word().mp_finish_shared::<T, S>() };
              next",
         ),
         (
@@ -2577,38 +2588,83 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     if file == "queues/queue.rs" && !unconditional_private_module(tokens, "mod spsc;") {
         problems.push((1, "queue must mount its audited spsc module".to_owned()));
     }
-    for (module, role, call) in [
-        (
-            "queues/queue/spsc.rs",
-            "Single",
-            "unsafe { self.core.sp_offer(item) }",
-        ),
-        (
-            "queues/queue/mpmc.rs",
-            "Multi",
-            "unsafe { self.core.mp_offer(item) }",
-        ),
-    ] {
-        if file == module {
-            let owner = format!("impl<T, S: SlotStorage<T>> Producer<T, {role}, S> {{");
-            let producer = unique_item_body(tokens, &owner).unwrap_or(&[]);
-            if unconditional_item_start(tokens, &super::tokens::tokens(&owner)).is_none()
-                || unconditional_item_start(
-                    producer,
-                    &super::tokens::tokens("#[inline] pub fn offer("),
-                )
+    if file == "queues/queue/role_types.rs"
+        && !unconditional_private_module(tokens, "mod multi_producer;")
+    {
+        problems.push((
+            1,
+            "bounded offer dispatch: role_types must mount its audited multi_producer module"
+                .to_owned(),
+        ));
+    }
+    if file == "queues/queue/spsc.rs" {
+        let owner = "impl<T, S: SlotStorage<T>> Producer<T, Single, S> {";
+        let producer = unique_item_body(tokens, owner).unwrap_or(&[]);
+        if unconditional_item_start(tokens, &super::tokens::tokens(owner)).is_none()
+            || unconditional_item_start(producer, &super::tokens::tokens("#[inline] pub fn offer("))
                 .is_none()
+        {
+            problems.push((
+                1,
+                "bounded offer dispatch: expected an unconditional producer method".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[("offer", "unsafe { self.core.sp_offer(item) }")],
+            "bounded offer dispatch",
+        ));
+    }
+    if file == "queues/queue/role_types/multi_producer.rs" {
+        let owner = "#[verus_verify] impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {";
+        let producer = unique_item_body(tokens, owner).unwrap_or(&[]);
+        if unconditional_item_start(tokens, &super::tokens::tokens(owner)).is_none()
+            || unique_item_start(producer, &super::tokens::tokens("pub fn offer(")).is_none()
+        {
+            problems.push((
+                1,
+                "bounded offer dispatch: expected an unconditional producer method".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "offer",
+                "let result = unsafe { self.core.mp_offer(item) }; result",
+            )],
+            "bounded offer dispatch",
+        ));
+    }
+    if file == "queues/core/assembly/mp_reserve.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "mp_offer",
+                "let reserved = unsafe { self.mp_reserve::<true>(INCREMENT) };
+                 match reserved {
+                    Reservation::Reserved { chunk, tail, .. } => {
+                        let result = unsafe { self.mp_publish_offer(chunk, tail, item) };
+                        result
+                    }
+                    Reservation::Full => { Err(item) }
+                 }",
+            )],
+            "chunk successor dispatch",
+        ));
+    }
+    if file == "queues/queue/mpmc.rs" {
+        for name in ["offer", "fill"] {
+            if tokens
+                .windows(2)
+                .any(|pair| pair[0].text == "fn" && pair[1].text == name)
             {
                 problems.push((
                     1,
-                    "bounded offer dispatch: expected an unconditional producer method".to_owned(),
+                    format!(
+                        "bounded offer dispatch: duplicate {name} outside the checked multi_producer module"
+                    ),
                 ));
             }
-            problems.extend(required_effects(
-                tokens,
-                &[("offer", call)],
-                "bounded offer dispatch",
-            ));
         }
     }
     if file == "queues/core.rs" {
@@ -2626,7 +2682,14 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         }
         let growing = unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Growing<'_, T, S> {")
             .unwrap_or(&[]);
-        for name in ["allocate_chunk", "link", "mp_resize"] {
+        for name in [
+            "allocate_chunk",
+            "link",
+            "mp_resize",
+            "mp_offer",
+            "mp_fill",
+            "mp_reserve",
+        ] {
             if tokens
                 .windows(2)
                 .any(|pair| pair[0].text == "fn" && pair[1].text == name)
@@ -2654,15 +2717,6 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                      if exhausted && unsafe { self.sp_make_room(tail) }.is_none() { return Err(item); }
                      unsafe { self.producer_tail_slot(tail).publish(item) };
                      self.tail.sp_publish_tail(sp_next_ticket(tail)); Ok(())",
-                ),
-                (
-                    "mp_offer",
-                    "match unsafe { self.mp_reserve::<true>(INCREMENT) } {
-                        Reservation::Reserved { chunk, tail, .. } => unsafe {
-                            self.mp_publish_offer(chunk, tail, item)
-                        },
-                        Reservation::Full => Err(item),
-                     }",
                 ),
                 (
                     "sp_refresh_credit",
@@ -3689,6 +3743,139 @@ fn epoch_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
         && body.iter().filter(|token| token.text == "cfg_attr").count() == 1
         && body.iter().filter(|token| token.text == "loop").count() == 1)
         .then_some((attribute, open + 1..end))
+}
+
+pub(super) const MP_RESERVE: &str =
+    "euhedral-data-structures/src/queues/core/assembly/mp_reserve.rs";
+
+/// Only `Core::mp_reserve` may omit a termination bound for competing CAS retries.
+/// `Core::mp_fill`, `Core::mp_offer`, and all helpers stay strictly bounded.
+fn mp_reserve_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != MP_RESERVE {
+        return false;
+    }
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        ")",
+        "]",
+    ];
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
+        return false;
+    }
+    let decl = super::tokens::tokens(
+        "pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(",
+    );
+    let matches_decl = tokens
+        .get(start + prefix.len()..start + prefix.len() + decl.len())
+        .is_some_and(|tail| {
+            tail.iter()
+                .map(|token| token.text.as_str())
+                .eq(decl.iter().map(|token| token.text.as_str()))
+        });
+    matches_decl
+        && implementation_item(
+            tokens,
+            start,
+            &[
+                "impl",
+                "<",
+                "T",
+                ",",
+                "S",
+                ":",
+                "SlotStorage",
+                "<",
+                "T",
+                ">",
+                ">",
+                "Core",
+                "<",
+                "T",
+                ",",
+                "S",
+                ">",
+                "{",
+            ],
+        )
+}
+
+/// Loop invariants in `mp_reserve.rs` stay bound to `mp_reserve`'s retry loop and `mp_fill`'s
+/// decreasing prefix-drain loop.
+fn mp_reserve_loop_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != MP_RESERVE {
+        return false;
+    }
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verus_spec",
+        "(",
+        "invariant",
+    ];
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
+        return false;
+    }
+    let spec_end = close_of(tokens, start + prefix.len() - 2);
+    let suffix: Vec<_> = tokens
+        .get(spec_end..)
+        .unwrap_or_default()
+        .iter()
+        .take(10)
+        .map(|token| token.text.as_str())
+        .collect();
+    if suffix.starts_with(&[")", ")", "]", "loop", "{"]) {
+        return method_body(tokens, "mp_reserve")
+            .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])));
+    }
+    if suffix.starts_with(&[
+        ")",
+        ")",
+        "]",
+        "while",
+        "drain",
+        ".",
+        "remaining",
+        "(",
+        ")",
+        ">",
+    ]) {
+        let has_decreases = tokens[start + prefix.len()..spec_end]
+            .windows(8)
+            .any(|part| {
+                part.iter().map(|token| token.text.as_str()).eq([
+                    "decreases",
+                    "incoming",
+                    ".",
+                    "len",
+                    "(",
+                    ")",
+                    "-",
+                    "drain",
+                ])
+            });
+        return has_decreases
+            && method_body(tokens, "mp_fill")
+                .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])));
+    }
+    false
 }
 
 pub(super) const COHORT_PUSH: &str =

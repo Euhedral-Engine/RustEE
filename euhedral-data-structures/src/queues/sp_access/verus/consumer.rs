@@ -56,6 +56,10 @@ impl HeadRight {
         &self.point
     }
 
+    pub(in crate::queues::sp_access) proof fn expose_word(&self)
+        ensures self.word() == self.point,
+    {}
+
     pub(in crate::queues::sp_access) proof fn record_head_release(
         tracked &mut self, prior: Self, value: i64, position: int,
         before: ThreadView, after: ThreadView, write: StoreData,

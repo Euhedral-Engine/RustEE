@@ -156,6 +156,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         &&& self.arc().reader_matches_start(startup, consumer.carried_reader())
     }
 
+    pub(in crate::queues) proof fn open_bounded_with_handles(
+        &self, capacity: u64, startup: &BoundedHandleStart<T, S>, consumer: &Consumer<T, C, S>,
+    )
+        requires self.starts_bounded_with_handles(capacity, *startup, consumer),
+        ensures
+            self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, *startup),
+            self.arc().reader_matches_start(*startup, consumer.carried_reader()),
+    {}
+
     pub closed spec fn writer_starts_here(
         &self, startup: BoundedHandleStart<T, S>, producer: &Producer<T, P, S>,
     ) -> bool {
@@ -528,6 +537,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.2.requested_bounded_capacity() == Some(capacity as u64),
             out.0.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             out.0.configured_ring_slots() > capacity,
+            out.0.issued_producer(&out.1),
+            out.0.issued_consumer(&out.2),
             out.0.starts_bounded_with_handles(capacity as u64, seen.2@, &out.2),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
             out.0.writer_starts_here(seen.2@, &out.1),

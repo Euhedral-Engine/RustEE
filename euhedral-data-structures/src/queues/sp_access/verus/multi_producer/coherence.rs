@@ -179,6 +179,18 @@ pub(in crate::queues) proof fn tail_write_credit(
         && seen_by(epoch, tail.hist().thread_view(s), c)
 }
 
+/// Every unfrozen tail write sits at an even logical position.
+pub(in crate::queues) proof fn coherent_tail_even(
+    tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
+    epoch: AtomicPointsTo<i64>, window: int, s: nat,
+)
+    requires
+        coherent(tails, tail, epochs, epoch, window),
+        tails.positions().contains_key(s), tail.hist().value(s) & RESIZING == 0,
+    ensures
+        tails.positions()[s] % 2 == 0,
+{}
+
 /// The install that closes a free place: the first epoch write above `read` that has no
 /// write right below it.
 pub(in crate::queues) proof fn install_above_free(

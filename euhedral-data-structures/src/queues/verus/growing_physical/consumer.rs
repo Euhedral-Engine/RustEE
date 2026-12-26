@@ -134,6 +134,12 @@ impl<R, E, V> Life<R, E, V> {
         self.marks.tracked_insert(position, auth);
         self.shelved.tracked_insert(position, var);
         self.floor = after;
+        assert forall |i: usize| i < self.key.slots() implies
+            after.contains(#[trigger] self.points[i].hist().thread_view(self.empties[i])) by {
+            old(self).slot_words(i);
+            ThreadView::contains_trans(after, start, old(self).floor);
+            ThreadView::contains_trans(after, old(self).floor, self.points[i].hist().thread_view(self.empties[i]));
+        }
         self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Loaned, taken: None::<E>, lent: Some(record) });
         record
     }
@@ -248,10 +254,14 @@ impl<R, E, V> Life<R, E, V> {
         point.get_timestamp_monotonic(after, cleared);
         assert(after.contains(start));
         ThreadView::contains_trans(after, start, old_floor);
-        assert forall |i: usize| i < slots && i != slot implies seen_at(#[trigger] old_points[i], after, self.empties[i]) by {
+        assert forall |i: usize| i < slots && i != slot implies seen_at(#[trigger] old_points[i], after, self.empties[i])
+            && after.contains(old_points[i].hist().thread_view(self.empties[i])) by {
             before.slot_words(i);
             old_points[i].get_timestamp_monotonic(after, old_floor);
+            ThreadView::contains_trans(after, old_floor, old_points[i].hist().thread_view(self.empties[i]));
         }
+        ThreadView::contains_trans(after, cleared, clear.message_view);
+        assert(after.contains(point.hist().thread_view(clear.timestamp)));
         assert forall |i: usize| i < slots implies after.contains(#[trigger] self.vacated[i].seen) by {
             before.slot_words(i);
             ThreadView::contains_trans(after, old_floor, self.vacated[i].seen);
@@ -369,6 +379,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& self.vacated[i].ticket % slots == i as int
             &&& self.vacated[i].ticket < self.key.first ==> self.vacated[i].seen == self.key.initial
             &&& seen_at(self.points[i], self.vacated[i].seen, self.empties[i])
+            &&& self.vacated[i].seen.contains(self.points[i].hist().thread_view(self.empties[i]))
             &&& self.messages[i] is None
         } by {
             if i != slot {
@@ -444,6 +455,16 @@ impl<R, E, V> Life<R, E, V> {
         self.points.tracked_insert(slot, point);
         self.messages = self.messages.insert(slot, Some(full));
         self.floor = after;
+        assert forall |i: usize| i < self.key.slots() implies
+            after.contains(#[trigger] self.points[i].hist().thread_view(self.empties[i])) by {
+            before.slot_words(i);
+            ThreadView::contains_strict_contains(after, start);
+            ThreadView::contains_trans(after, start, before.floor);
+            ThreadView::contains_trans(after, before.floor, before.points[i].hist().thread_view(self.empties[i]));
+            if i == slot {
+                assert(self.points[slot].hist().get(self.empties[slot]) == before.points[slot].hist().get(self.empties[slot]));
+            }
+        }
         self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Free, taken: None::<E>, lent: None });
     }
 

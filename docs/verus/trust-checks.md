@@ -141,10 +141,25 @@ that attribute to the teardown loop and checks the shared Rust traversal,
 including recovery of each cell before the cursor advances.
 
 The queue fill source pins bind both producer entries, both native fill loops,
-and multi-producer reservation dispatch to the checked vector prefix cursor.
+and multi-producer reservation dispatch to the checked vector prefix cursor in
+`queues/core/assembly/mp_reserve.rs`, `queues/core.rs`, `queues/vec_prefix.rs`,
+`queues/queue/spsc.rs`, and `queues/queue/role_types/multi_producer.rs`.
 The batch loop pin binds one callback invocation to each moved index and
 item. The pins include literal values so changes to the dispatch and
 reservation counts require review.
+
+The multi-producer reservation loop in
+`euhedral-data-structures/src/queues/core/assembly/mp_reserve.rs` permits
+`exec_allows_no_decreases_clause` strictly on `Core::mp_reserve` and permits
+the proof-only loop specification attribute only on `Core::mp_reserve`'s retry
+loop and on `Core::mp_fill`'s decreasing drain loop (`decreases incoming.len()
+- drain.cursor()`). Competing producers can retry `mp_reserve` indefinitely,
+so Verus checks its partial-correctness contract while `Core::mp_fill` proves
+loop termination directly. The workspace test
+`only_mp_reserve_may_omit_its_decreases_clause` rejects the decreases opt-out
+on `mp_fill`, `mp_offer`, any helper method, or any other file. The allowed
+`vstd` path list includes `vstd::tokens::CountToken` for the proven sliding-floor
+cycle budget machine in `sp_access/verus/multi_producer/cycle_budget.rs`.
 
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no

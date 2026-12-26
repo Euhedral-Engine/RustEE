@@ -3,8 +3,8 @@
 
 use crate::queues::queue_utils::{MAX_SIZE, rounded_power_of_two};
 use crate::queues::{
-    MpmcQueue, MpscQueue, Multi, PartitionedSpscQueue, Queue, Role, SlotStorage, SpmcQueue,
-    SpscQueue,
+    CompactPointer, MpmcQueue, MpscQueue, Multi, PartitionedSpscQueue, PointerMpmcQueue, Queue,
+    Role, SlotStorage, SpmcQueue, SpscQueue,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::arithmetic::power2::lemma_pow2_pos;
@@ -226,5 +226,193 @@ fn a_refused_checkout_names_a_configured_partition<T>(queue: &PartitionedSpscQue
             assert(0 <= refused.partition() < queue.configured().len());
             assert(refused.refuses_consumer(queue.configured()[refused.partition()]));
         }
+    }
+}
+
+#[verus_verify]
+#[verus_spec(
+    requires
+        old(tagged_items)@.len() == 3,
+        old(pointer_items)@.len() == 3,
+)]
+fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: CompactPointer>(
+    tagged_first: u64,
+    tagged_items: &mut Vec<u64>,
+    pointer_first: T,
+    pointer_items: &mut Vec<T>,
+) {
+    proof_decl! {
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked tagged_start;
+        let ghost tagged_in = tagged_items@;
+    }
+    let (tagged_q, tagged_p, _tagged_c) = {
+        proof_with! { => (_, _, Tracked(tagged_start)) }
+        MpmcQueue::<u64>::new_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (tagged_session, mut tagged_budget, tagged_obs, _tagged_head, mut tagged_view) =
+            tagged_q.start_live_mp_growing(0, 2, tagged_start, 100, 200);
+        tagged_session.bind_producer(&tagged_q, &tagged_p);
+        let tracked tagged_offer_rcpt;
+        let tracked tagged_fill_rcpt;
+    }
+    let tagged_res = {
+        proof_with! {
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            => Tracked(tagged_offer_rcpt)
+        }
+        tagged_p.offer(tagged_first)
+    };
+    let tagged_moved = {
+        proof_with! {
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            => Tracked(tagged_fill_rcpt)
+        }
+        tagged_p.fill(tagged_items)
+    };
+    proof! {
+        assert(tagged_res == Ok::<(), u64>(()));
+        assert(tagged_session.published_offer(&tagged_offer_rcpt, tagged_first));
+        assert(tagged_moved == 3 && tagged_items@.len() == 0);
+        assert(tagged_session.published_fill_at(&tagged_fill_rcpt, 0, tagged_in[0]));
+        assert(tagged_session.published_fill_at(&tagged_fill_rcpt, 1, tagged_in[1]));
+        assert(tagged_session.published_fill_at(&tagged_fill_rcpt, 2, tagged_in[2]));
+        assert(tagged_fill_rcpt.slot_position(0) < tagged_fill_rcpt.slot_position(1));
+        assert(tagged_fill_rcpt.slot_position(1) < tagged_fill_rcpt.slot_position(2));
+    }
+
+    proof_decl! {
+        let tracked ptr_start;
+        let ghost ptr_in = pointer_items@;
+    }
+    let (ptr_q, ptr_p, _ptr_c) = {
+        proof_with! { => (_, _, Tracked(ptr_start)) }
+        PointerMpmcQueue::<T>::new_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (ptr_session, mut ptr_budget, ptr_obs, _ptr_head, mut ptr_view) =
+            ptr_q.start_live_mp_growing(0, 2, ptr_start, 300, 400);
+        ptr_session.bind_producer(&ptr_q, &ptr_p);
+        let tracked ptr_offer_rcpt;
+        let tracked ptr_fill_rcpt;
+    }
+    let ptr_res = {
+        proof_with! {
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            => Tracked(ptr_offer_rcpt)
+        }
+        ptr_p.offer(pointer_first)
+    };
+    let ptr_moved = {
+        proof_with! {
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            => Tracked(ptr_fill_rcpt)
+        }
+        ptr_p.fill(pointer_items)
+    };
+    proof! {
+        assert(ptr_res == Ok::<(), T>(()));
+        assert(ptr_session.published_offer(&ptr_offer_rcpt, pointer_first));
+        assert(ptr_moved == 3 && pointer_items@.len() == 0);
+        assert(ptr_session.published_fill_at(&ptr_fill_rcpt, 0, ptr_in[0]));
+        assert(ptr_session.published_fill_at(&ptr_fill_rcpt, 1, ptr_in[1]));
+        assert(ptr_session.published_fill_at(&ptr_fill_rcpt, 2, ptr_in[2]));
+        assert(ptr_fill_rcpt.slot_position(0) < ptr_fill_rcpt.slot_position(1));
+        assert(ptr_fill_rcpt.slot_position(1) < ptr_fill_rcpt.slot_position(2));
+    }
+}
+
+#[verus_verify]
+#[verus_spec(
+    requires
+        old(tagged_items)@.len() == 2,
+        old(pointer_items)@.len() == 2,
+)]
+fn external_bounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: CompactPointer>(
+    tagged_item: u64,
+    tagged_items: &mut Vec<u64>,
+    pointer_item: T,
+    pointer_items: &mut Vec<T>,
+) {
+    proof_decl! {
+        assert(2 < MAX_SIZE) by (compute);
+        let tracked tagged_start;
+        let ghost tagged_in = tagged_items@;
+    }
+    let tagged_q = {
+        proof_with! { => Tracked(tagged_start) }
+        MpmcQueue::<u64>::bounded(2)
+    };
+    let tagged_p = tagged_q.producer();
+    proof_decl! {
+        let tracked (tagged_session, mut tagged_budget, tagged_obs, _tagged_head, mut tagged_view) =
+            tagged_q.start_live_mp_bounded(2, tagged_start, 100, 200);
+        tagged_session.bind_producer(&tagged_q, &tagged_p);
+        let tracked tagged_offer_rcpt;
+        let tracked tagged_fill_rcpt;
+    }
+    let tagged_res = {
+        proof_with! {
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            => Tracked(tagged_offer_rcpt)
+        }
+        tagged_p.offer(tagged_item)
+    };
+    let tagged_moved = {
+        proof_with! {
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            => Tracked(tagged_fill_rcpt)
+        }
+        tagged_p.fill(tagged_items)
+    };
+    proof! {
+        match tagged_res {
+            Ok(()) => assert(tagged_session.published_offer(&tagged_offer_rcpt, tagged_item)),
+            Err(back) => assert(back == tagged_item),
+        }
+        assert(0 <= tagged_moved <= 2);
+        assert(tagged_items@ == tagged_in.skip(tagged_moved as int));
+    }
+
+    proof_decl! {
+        let tracked ptr_start;
+        let ghost ptr_in = pointer_items@;
+    }
+    let (ptr_q, ptr_p, ptr_c) = {
+        proof_with! { => (_, _, Tracked(ptr_start)) }
+        PointerMpmcQueue::<T>::bounded_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (ptr_session, mut ptr_budget, ptr_obs, _ptr_head, mut ptr_view) =
+            ptr_q.start_live_mp_bounded_with_handles(2, ptr_start, &ptr_c, 300, 400);
+        ptr_session.bind_producer(&ptr_q, &ptr_p);
+        let tracked ptr_offer_rcpt;
+        let tracked ptr_fill_rcpt;
+    }
+    let ptr_res = {
+        proof_with! {
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            => Tracked(ptr_offer_rcpt)
+        }
+        ptr_p.offer(pointer_item)
+    };
+    let ptr_moved = {
+        proof_with! {
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            => Tracked(ptr_fill_rcpt)
+        }
+        ptr_p.fill(pointer_items)
+    };
+    proof! {
+        match &ptr_res {
+            Ok(()) => assert(ptr_session.published_offer(&ptr_offer_rcpt, pointer_item)),
+            Err(back) => assert(*back == pointer_item),
+        }
+        assert(0 <= ptr_moved <= 2);
+        assert(pointer_items@ == ptr_in.skip(ptr_moved as int));
     }
 }

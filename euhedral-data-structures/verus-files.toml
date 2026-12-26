@@ -296,6 +296,7 @@ proven = [
     "src/queues/core/assembly/growing_handoff.rs",
     "src/queues/core/assembly/growing_handoff/receipts.rs",
     "src/queues/core/assembly/growth.rs",
+    "src/queues/core/assembly/mp_reserve.rs",
     "src/queues/core/assembly/mp_resize.rs",
     "src/queues/core/assembly/producer_credit.rs",
     "src/queues/core/assembly/producer_slot.rs",
@@ -328,6 +329,8 @@ proven = [
     "src/queues/queue/role_types/bounded_offer.rs",
     "src/queues/queue/role_types/bounded_peek.rs",
     "src/queues/queue/role_types/handle_assembly.rs",
+    "src/queues/queue/role_types/multi_producer.rs",
+    "src/queues/queue/role_types/multi_producer/session.rs",
     "src/queues/queue/role_types/role_drop/release.rs",
     "src/queues/queue_utils.rs",
     "src/queues/role_access.rs",
@@ -339,6 +342,7 @@ proven = [
     "src/queues/sp_access/native/bounded_tail.rs",
     "src/queues/sp_access/native/consumer.rs",
     "src/queues/sp_access/native/entry.rs",
+    "src/queues/sp_access/native/live_ops.rs",
     "src/queues/sp_access/native/multi_producer.rs",
     "src/queues/sp_access/native/resize.rs",
     "src/queues/sp_access/native/shared_claim.rs",
@@ -355,8 +359,11 @@ proven = [
     "src/queues/sp_access/verus/multi_producer.rs",
     "src/queues/sp_access/verus/multi_producer/coherence.rs",
     "src/queues/sp_access/verus/multi_producer/custody.rs",
+    "src/queues/sp_access/verus/multi_producer/cycle_budget.rs",
     "src/queues/sp_access/verus/multi_producer/head_boundary.rs",
     "src/queues/sp_access/verus/multi_producer/head_cover.rs",
+    "src/queues/sp_access/verus/multi_producer/live.rs",
+    "src/queues/sp_access/verus/multi_producer/live_transitions.rs",
     "src/queues/sp_access/verus/multi_producer/observations.rs",
     "src/queues/sp_access/verus/multi_producer/pre_crossing.rs",
     "src/queues/sp_access/verus/multi_producer/producer_state.rs",
@@ -480,6 +487,7 @@ proven = [
     "tests/unit/queues/core/actual_arc_role_control.rs",
     "tests/unit/queues/core/linked_handoff.rs",
     "tests/unit/queues/core/mp_custody.rs",
+    "tests/unit/queues/core/mp_live.rs",
     "tests/unit/queues/core/multi_producer_epoch.rs",
     "tests/unit/queues/core/multi_producer_epoch/induction.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
@@ -510,8 +518,8 @@ proven = [
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
-"src/queues/chunk/boxed_storage.rs" = "6d9a8a4b7a18f07d899e6334c4c1a409e5c0b739ba4d07cb299d433919d8db6b"
-"src/queues/chunk/compact_payload/native.rs" = "de5def3a07a45c3e8f107b6d9577c4b489ac14bb78c31da89ace1d5858508b65"
+"src/queues/chunk/boxed_storage.rs" = "d812822681d8487c876f9eb5c285036bb028aa1eaab5efa896291587c6b8224a"
+"src/queues/chunk/compact_payload/native.rs" = "d3ced5b43549b170a601665c3b2a41a5c219bdddd966d8f071d382cf4f09e815"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
 "src/queues/chunk/trusted_drop.rs" = "ff3afe450e7582fb3fcf990033e46bcf87e6de2354b18710afd433ca74f95750"

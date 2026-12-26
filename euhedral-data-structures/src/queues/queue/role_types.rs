@@ -5,7 +5,13 @@ mod bounded_consume;
 mod bounded_offer;
 mod bounded_peek;
 mod handle_assembly;
+mod multi_producer;
 mod role_drop;
+
+#[cfg(verus_keep_ghost)]
+pub use multi_producer::{
+    MpConsumerHead, MpCycleBudget, MpCycleObserver, MpFillReceipt, MpLiveSession, MpOfferReceipt,
+};
 
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;

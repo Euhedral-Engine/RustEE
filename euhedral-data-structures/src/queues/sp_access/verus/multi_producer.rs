@@ -1,10 +1,13 @@
 // verus: proven
 //! Multi-producer initialization, reservations, and resize custody.
 
-mod coherence;
+pub(in crate::queues) mod coherence;
 pub(in crate::queues) mod custody;
+pub(in crate::queues) mod cycle_budget;
 mod head_boundary;
-mod head_cover;
+pub(in crate::queues) mod head_cover;
+pub(in crate::queues) mod live;
+pub(in crate::queues) mod live_transitions;
 pub(in crate::queues) mod observations;
 mod pre_crossing;
 mod producer_state;

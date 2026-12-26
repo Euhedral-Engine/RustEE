@@ -490,6 +490,43 @@ fn check_retry(path: &str, body: &str) -> Vec<String> {
 }
 
 #[test]
+fn only_mp_reserve_may_omit_its_decreases_clause() {
+    let path = rules::MP_RESERVE;
+    let reserve = "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) { #[cfg_attr(verus_keep_ghost, verus_spec(invariant true))] loop {} } }";
+    let reserve_issues = check_retry(path, reserve);
+    assert!(
+        !names(&reserve_issues, "unchecked code") && !names(&reserve_issues, "build switch"),
+        "{reserve_issues:?}"
+    );
+    let fill = "impl<T, S: SlotStorage<T>> Core<T, S> { pub(in crate::queues) unsafe fn mp_fill(&self, items: &mut Vec<T>) -> usize { #[cfg_attr(verus_keep_ghost, verus_spec(invariant true, decreases incoming.len() - drain.cursor()))] while drain.remaining() > 0 {} 0 } }";
+    let fill_issues = check_retry(path, fill);
+    assert!(
+        !names(&fill_issues, "unchecked code") && !names(&fill_issues, "build switch"),
+        "{fill_issues:?}"
+    );
+    for forbidden in [
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues) unsafe fn mp_fill(&self, items: &mut Vec<T>) -> usize { 0 } }",
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues) unsafe fn mp_offer(&self, item: T) -> Result<(), T> { Ok(()) } }",
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn mp_try_claim_branch<const SINGLE: bool>(&self) {} }",
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn mp_try_renew_or_refuse(&self) {} }",
+    ] {
+        assert!(
+            names(&check_retry(path, forbidden), "unchecked code"),
+            "expected rejection for: {forbidden}"
+        );
+    }
+    assert!(names(
+        &check_retry("euhedral-data-structures/src/queues/core.rs", reserve),
+        "unchecked code"
+    ));
+    let missing_decreases = fill.replace(", decreases incoming.len() - drain.cursor()", "");
+    assert!(names(
+        &check_retry(path, &missing_decreases),
+        "build switch"
+    ));
+}
+
+#[test]
 fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
     let path = "euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs";
     let retry =
@@ -1884,9 +1921,9 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "chunk successor dispatch: sp_offer",
         ),
         (
-            "core.rs",
-            "match unsafe { self.mp_reserve::<true>(INCREMENT) }",
-            "let _ = self.shared.pool.pop(); match unsafe { self.mp_reserve::<true>(INCREMENT) }",
+            "core/assembly/mp_reserve.rs",
+            "self.mp_reserve::<true>(INCREMENT)",
+            "self.mp_reserve::<false>(INCREMENT)",
             "chunk successor dispatch: mp_offer",
         ),
         (
@@ -1914,9 +1951,9 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "bounded offer dispatch: offer",
         ),
         (
-            "queue/mpmc.rs",
-            "unsafe { self.core.mp_offer(item) }",
-            "unsafe { self.core.sp_offer(item) }",
+            "queue/role_types/multi_producer.rs",
+            "self.core.mp_offer(item)",
+            "self.core.sp_offer(item)",
             "bounded offer dispatch: offer",
         ),
         (
@@ -2060,7 +2097,7 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         (
             "core/assembly/mp_resize.rs",
             "self.link(prev, next, tail);",
-            "core.tail_word().mp_finish_won(); self.link(prev, next, tail);",
+            "core.tail_word().mp_finish_shared::<T, S>(); self.link(prev, next, tail);",
             "chunk successor dispatch: mp_resize",
         ),
         (

@@ -35,7 +35,7 @@ pub(crate) struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
     /// The chunk that continues this one; set before the `LINK` slot is published.
     pub(in crate::queues) next: ChunkNext<Chunk<T, S>>,
     /// False while a single-producer successor awaits consumer entry.
-    pub(crate) consumer_entered: ChunkEntry,
+    pub(in crate::queues) consumer_entered: ChunkEntry,
     #[allow(dead_code, reason = "the exclusive terminal packet is erased")]
     terminal: Tracked<Option<(S::Terminal, ViewSeen)>>,
     #[allow(dead_code, reason = "the recycler's vacancy packet is erased")]

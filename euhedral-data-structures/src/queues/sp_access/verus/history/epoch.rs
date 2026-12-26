@@ -29,6 +29,19 @@ pub(in crate::queues) tracked struct MpEpochHistory {
 }
 
 impl MpEpochHistory {
+    /// Unpack the logical positions recorded beside the unique epoch word.
+    pub(in crate::queues::sp_access) proof fn with_epoch(
+        tracked record: Ghost<Self>, tracked epoch: &AtomicPointsTo<i64>,
+    ) -> (tracked out: Self)
+        requires record@.valid(*epoch),
+        ensures out == record@,
+    {
+        Self {
+            word: record@.word, positions: record@.positions,
+            tip: record@.tip, installed: record@.installed,
+        }
+    }
+
     pub(in crate::queues) closed spec fn word(self) -> CellId { self.word }
 
     pub(in crate::queues) closed spec fn positions(self) -> Map<nat, int> { self.positions }
