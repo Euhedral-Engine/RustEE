@@ -78,8 +78,10 @@ issuance and the internal clone helper.
 [Public contract checks](../../tests/unit/queue_checkout.rs) cover a bound
 of three on four slots, later handles and both unbounded pool choices.
 Capacity reporting alone does not establish admission, offer or size.
-The `with_max_consume_batch` wrapper has
-[native coverage](../../tests/multi_consumer_queues.rs) only.
+`Queue::with_max_consume_batch` and `Queue::max_consume_batch` are verified in
+[mpmc.rs](../../src/queues/queue/mpmc.rs) (delegating unique-owner `Arc::get_mut`
+configuration to [trusted_drop.rs](../../src/queues/core/trusted_drop.rs)) and
+covered at runtime by [multi_consumer_queues.rs](../../tests/multi_consumer_queues.rs).
 
 Bounded `offer` and `fill` use the existing slots. The
 [checked growth decision](../../src/queues/core/assembly/growth.rs)
@@ -109,16 +111,19 @@ always accepts the item. The [fill loops](vector-prefix-fill.md) use
 the same room decisions. These are normal-return properties, with no
 termination guarantee.
 
-Verus checks the growth decision, the receiver invariant, and the complete
+Verus checks the growth decision, the receiver invariant, the complete
 public single-producer [offer and fill methods](../../src/queues/queue/role_types/single_producer.rs)
-along with their [Core implementation](../../src/queues/core/assembly/single_producer.rs)
+along with their [Core implementation](../../src/queues/core/assembly/single_producer.rs),
+and the public multi-producer [offer, fill, and sink push methods](../../src/queues/queue/role_types/multi_producer.rs)
+with [live multi-producer sessions](../../src/queues/queue/role_types/multi_producer/session.rs)
 across both bounded and growing queues and both slot layouts (`TaggedSlot<T>`
 and `PointerSlot<T>`). Constructor-rooted clients in
-[spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs) verify `offer`,
-`fill`, chunk growth, refusal with the original item unchanged, bounded partial
-suffix preservation, `release_claim`, and re-checkout through `try_producer`.
-Multi-producer public `offer` and `fill` still use the audited native dispatch
-above.
+[spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs) and
+[mpmc_consumer_client.rs](../../tests/unit/mpmc_consumer_client.rs) verify
+`offer`, `fill`, chunk growth, refusal with the original item unchanged, bounded
+partial suffix preservation, cycle-budget replenishment from consumer head
+observations, `Sink<T>` transfer into `Producer<T, Multi, S>`, `release_claim`,
+and re-checkout through `try_producer`.
 
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved
@@ -141,11 +146,12 @@ Each role defines one predicate, `droppable(view)`, equal to the precondition of
 proven `release_claim`. The dispatch assumes it: Rust calls the hook once, and the handle is
 droppable under the dropping thread's view. The proven operations that return or change a
 handle ensure it across both bounded and growing queues and both `TaggedSlot<T>` and
-`PointerSlot<T>`: all SPSC constructors, `try_producer`, `try_consumer` (with
-`attach_spsc_from_queue` for deferred checkouts), single-producer `offer` and `fill`,
+`PointerSlot<T>`: all single-role and multi-role constructors (`SpscQueue`, `SpmcQueue`,
+`MpscQueue`, `MpmcQueue`, and their `Pointer*` variants), `try_producer`, `try_consumer`
+(with `attach_spsc_from_queue` for deferred checkouts), single-producer `offer` and `fill`,
 and single-consumer `poll`, `peek`, `drain`, `drain_all`, `drain_while`, `clear`,
 `drain_to`, `drain_to_inspect`, `QueuedBatch::{of, next}`, `size_long`, and `is_empty`.
-Partitioned checkouts and multi-role handles still await their own queue-level proofs.
+Partitioned queue wrappers still await their own queue-level proof.
 
 A consumer stays droppable under any later view that includes the original
 one (`droppable_later`). For both `TaggedSlot<T>` and `PointerSlot<T>` across
@@ -168,9 +174,13 @@ item across all four bounded/growing and tagged/pointer variants.
 
 The public single-consumer methods in `queues/queue/spsc.rs` (`poll`, `peek`,
 `drain`, `drain_all`, `drain_while`, `clear`, `drain_to`, `drain_to_inspect`,
-`size_long`, `is_empty`) and `QueuedBatch` in `queues/queue/batch.rs` now run
-directly through the verified Core single-consumer paths (`Core::sc_poll`,
-`Core::sc_peek`, `Core::sc_drain`, `Core::sc_transfer`, `Core::size_long`) and
+`size_long`, `is_empty`), the public multi-consumer methods in `queues/queue/mpmc.rs`
+(`with_max_consume_batch`, `max_consume_batch`, `poll`, `peek_with`, `drain`,
+`drain_all`, `drain_while`), `SinkPush<T>` for `Producer<T, Multi, S>` in
+`queues/queue/sink/trait_def.rs`, and `QueuedBatch` in `queues/queue/batch.rs`
+run directly through the verified Core paths (`Core::sc_poll`, `Core::sc_peek`,
+`Core::sc_drain`, `Core::sc_transfer`, `Core::size_long`,
+`Core::try_acquire_consumer_lock_at`) across SPSC, MPSC, SPMC, and MPMC queues and
 preserve `droppable` across every normal exit.
 
 An enrolled bounded consumer role carries its affine physical reader in the
@@ -225,11 +235,15 @@ custom `RefusingSink<T>` refusal rollback via the blanket `Sink<T>` impl, and
 `peek -> release -> try_consumer -> poll` handoff across all four bounded/growing
 and tagged/pointer variants.
 
-Multi-producer and multi-consumer composition remains a separate queue-level
-proof obligation: multi-producer calls need their shared reservation and chunk
-and slot rights composed with the wrapper dispatch, and multi-consumer calls
-need their operation-scoped claim rights composed through `mpmc.rs`, alongside
-exclusive `Core::drop` teardown. The [producer credit](single-producer-credit.md),
-[multi-producer reservations](multi-producer-resize.md),
-[consumer claims and head steps](concurrent-consumers.md), and
-[prefix fill](vector-prefix-fill.md) provide the checked building blocks.
+Multi-producer and multi-consumer composition is now verified across all four
+queue roles (`SpscQueue`, `SpmcQueue`, `MpscQueue`, `MpmcQueue`, both `TaggedSlot<T>`
+and `PointerSlot<T>`, bounded and growing) in `queues/core.rs`, `queues/queue.rs`,
+`queues/queue/mpmc.rs`, `queues/queue/spsc.rs`, `queues/queue/batch.rs`,
+`queues/queue/sink/trait_def.rs`, and `queues/queue/consumer_claims/trusted.rs`.
+External crate-root client [mpmc_consumer_client.rs](../../tests/unit/mpmc_consumer_client.rs)
+verifies multi-consumer `poll`, `peek_with::<R>`, `drain`, `drain_all`, `drain_while`,
+`with_max_consume_batch`, `MpscQueue` single-consumer `peek`/`drain_while` held-front
+authentication, `QueuedBatch` on MPSC, positive head-progress `MpCycleBudget`
+replenishment through public APIs alone, and verified `SinkPush<T>` transfer into
+`Producer<T, Multi, S>`. Partitioned queue adapters (`queues/partitioned/*`) and
+exclusive `Core::drop` teardown remain outside this proof scope.

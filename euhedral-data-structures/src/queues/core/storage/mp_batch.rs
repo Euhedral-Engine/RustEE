@@ -112,7 +112,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let p = batch.0.interval().2 / 2 + offset;
                 &&& occurrence(receipts@[i], batch.0, batch.1@, offset, p,
                     batch.4[p].0.right().mark.id(), old(drain).incoming()[i])
-                &&& authenticated::<T, S, Chunk<T, S>>(shared.constant(), receipts@[i], batch.1@, p,
+                &&& authenticated::<T, S, Chunk<T, S>>(Some(shared.constant()), receipts@[i], batch.1@, p,
                     batch.4[p].0.right().mark.id(), old(drain).incoming()[i], receipts@[i].auth.0.1@.4)
                 &&& final(seen)@.contains(receipts@[i].auth.0.1@.4)
             },

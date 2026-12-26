@@ -95,7 +95,7 @@ impl<T: CompactPointer> PointerSlot<T> {
         };
         proof_decl! {
             let ghost slots = protocol.slot_values();
-            let ghost key = shared.spsc_key();
+            let ghost key = Some(shared.spsc_key());
             let ghost pkey = shared.constant();
             let ghost i = pkey.index(writer@.end);
             assert(self.bounded_word() == pkey.window.cells[i as int]);

@@ -178,7 +178,7 @@ impl RoleFlag {
 
     pub(super) closed spec fn enrollment_id(&self) -> Loc { self.0.enrollment_id() }
 
-    pub(super) closed spec fn ready(&self) -> bool { self.0.ready() }
+    pub(super) closed spec fn ready(&self) -> bool { self.0.ready() && !self.0.monotonic_reader() }
 
     pub(super) closed spec fn needs_initial_reader(&self) -> bool { self.0.needs_initial_reader() }
 

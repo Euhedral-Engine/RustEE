@@ -21,7 +21,7 @@ use crate::queues::verus::bounded_physical::{
 use crate::queues::verus::bounded_spsc::{RearReservation, Window};
 use crate::queues::verus::front_history::FrontMessage;
 use crate::queues::verus::growing_spsc::{
-    SpscInterval, SpscKey, SpscParts, spsc_bounded, spsc_into_bounded,
+    SpscKey, SpscOptInterval, SpscParts, spsc_bounded, spsc_into_bounded,
 };
 use crate::queues::verus::publication_registry::{
     EnqueuedPublication, Publication, PublicationInstance, registry_empties,
@@ -37,7 +37,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-pub(in crate::queues::chunk) type Key<T> = SpscKey<PublicationParts<T>, (), *mut u8>;
+pub(in crate::queues::chunk) type Key<T> = Option<SpscKey<PublicationParts<T>, (), *mut u8>>;
 pub(in crate::queues::chunk) type Live<T> = SpscParts<PublicationParts<T>, (), *mut u8>;
 type BoundedKeyT<T> = PhysicalKey<PublicationParts<T>, (), *mut u8>;
 type BoundedLiveT<T> = LiveParts<PublicationParts<T>, (), *mut u8>;
@@ -64,7 +64,7 @@ pub tracked struct PendingWrite<'a, T> {
 
 impl<'a, T: CompactPointer> CompactWrite<'a, T> {
     pub(super) open spec fn ready_at(self, skey: Key<T>, write: PointerWrite) -> bool {
-        skey matches SpscKey::Bounded(key) && {
+        skey matches Some(SpscKey::Bounded(key)) && {
         let index = key.index(self.writer@.end);
         &&& key.window.matches_core(self.core)
         &&& key.registry == Some(self.registry.id())
@@ -92,7 +92,7 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
     pub(super) open spec fn completion_at(
         self, skey: Key<T>, write: PointerWrite, publication: PeekPublication, result: (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>, EnqueuedPublication<PublicationParts<T>, *mut u8>), after: ThreadView,
     ) -> bool {
-        skey matches SpscKey::Bounded(key) && {
+        skey matches Some(SpscKey::Bounded(key)) && {
         let (role, writer, receipt, enqueued) = result;
         &&& role == self.role
         &&& writer.id() == self.writer.id()
@@ -125,7 +125,7 @@ impl<'a, T: CompactPointer> CompactWrite<'a, T> {
     {}
 }
 
-impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> for CompactWrite<'a, T> {
+impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscOptInterval> for CompactWrite<'a, T> {
     type Pending = PendingWrite<'a, T>;
     type Completed = (RoleRight, PhysicalWriter, Ghost<CompactCommit<T>>, EnqueuedPublication<PublicationParts<T>, *mut u8>);
 
@@ -136,7 +136,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> f
     closed spec fn holds_point(
         self, skey: Key<T>, write: PointerWrite, point: AtomicPointsTo<*mut u8>, pending: PendingWrite<'a, T>,
     ) -> bool {
-        skey matches SpscKey::Bounded(key) && {
+        skey matches Some(SpscKey::Bounded(key)) && {
         let (parts, (authority, (parked, journal))) = pending.state;
         let window = Window::from_parts(parts.0);
         let index = key.index(self.writer@.end);
@@ -213,8 +213,8 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> f
     proof fn prepare(tracked self, skey: Key<T>, write: PointerWrite, tracked spsc: Live<T>)
         -> (tracked out: (AtomicPointsTo<*mut u8>, PendingWrite<'a, T>))
     {
-        let ghost key = match skey { SpscKey::Bounded(k) => k, SpscKey::Growing(_) => arbitrary() };
-        let tracked state = spsc_into_bounded(spsc, skey);
+        let ghost key = match skey { Some(SpscKey::Bounded(k)) => k, _ => arbitrary() };
+        let tracked state = spsc_into_bounded(spsc, skey.unwrap());
         live_parts_valid(key, state);
         physical_parts_valid(key, state.0);
         state.1.0.agree(&self.writer);
@@ -251,7 +251,7 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> f
         tracked point: AtomicPointsTo<*mut u8>, tracked publication: PeekPublication, tracked pending: PendingWrite<'a, T>,
     ) -> (tracked out: (Live<T>, Self::Completed))
     {
-        let ghost key = match skey { SpscKey::Bounded(k) => k, SpscKey::Growing(_) => arbitrary() };
+        let ghost key = match skey { Some(SpscKey::Bounded(k)) => k, _ => arbitrary() };
         let tracked PendingWrite { state, rear, mut writer, owner, empty, registry } = pending;
         let tracked (parts, (mut authority, (parked, journal))) = state;
         let tracked (words, (mut cells, (publications, ((consumer, Ghost(loan)), vacant)))) = parts;

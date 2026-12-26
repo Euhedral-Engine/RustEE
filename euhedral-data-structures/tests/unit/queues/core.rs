@@ -1,5 +1,9 @@
 use super::*;
 use crate::queues::chunk::{EMPTY, FULL, LINK};
+use crate::queues::core::assembly::mp_reserve::Reservation;
+use crate::queues::queue::Sink;
+use crate::queues::queue_utils::{INCREMENT, sp_next_ticket};
+use crate::queues::vec_prefix::VecPrefixDrain;
 use crate::queues::{Multi, Producer};
 use std::cell::{Cell, RefCell};
 use std::mem::{align_of, offset_of, size_of};
@@ -531,7 +535,7 @@ fn the_groups_follow_upstreams_order_each_alone_in_its_own_128_byte_block() {
 #[test]
 fn each_groups_data_fits_inside_its_block_so_dead_space_separates_it_from_the_next() {
     // What follows each group's data, up to the next group, is padding.
-    assert!(size_of::<AtomicI64>() <= 128);
+    assert!(size_of::<std::sync::atomic::AtomicI64>() <= 128);
     assert!(size_of::<ConsumerState<Chunk<u64>>>() <= 128);
     assert!(size_of::<ProducerState<Chunk<u64>>>() <= 128);
     assert!(size_of::<Config>() <= 128);

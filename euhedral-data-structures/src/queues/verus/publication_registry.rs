@@ -446,32 +446,62 @@ pub(in crate::queues) proof fn unclaim_publication<R, V>(
 // and one SPSC reader progress snapshot `(published, held_peek, front_ready)`.
 tokenized_state_machine! { release_marks {
     fields {
+        #[sharding(constant)]
+        pub monotonic: bool,
+
         #[sharding(variable)]
         pub latest: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
 
         #[sharding(persistent_set)]
         pub observed: Set<(nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)>,
+
+        #[sharding(variable)]
+        pub recorded_views: Map<nat, ThreadView>,
+
+        #[sharding(persistent_set)]
+        pub view_tokens: Set<(nat, ThreadView)>,
     }
 
     init! {
         initialize(stamp: nat) {
+            init monotonic = false;
             init latest = (stamp, Ghost((None, None)));
             init observed = Set::empty();
+            init recorded_views = Map::empty();
+            init view_tokens = Set::empty();
         }
     }
 
     init! {
-        initialize_with(stamp: nat, payload: Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>) {
+        initialize_with(
+            monotonic: bool,
+            stamp: nat,
+            payload: Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>,
+        ) {
+            init monotonic = monotonic;
             init latest = (stamp, payload);
             init observed = Set::empty();
+            init recorded_views = Map::empty();
+            init view_tokens = Set::empty();
         }
     }
 
     transition! {
-        publish(entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)) {
+        publish(
+            entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+            msg_view: ThreadView,
+        ) {
             require entry.0 > pre.latest.0;
+            require pre.monotonic && pre.latest.1@.1.is_some() ==> entry.1@.1.is_some();
+            require pre.monotonic ==> (
+                pre.latest.1@.1 matches Some((p0, _, _)) ==> (
+                    entry.1@.1 matches Some((p1, _, _)) ==> p0 <= p1
+                )
+            );
             update latest = entry;
             add observed (union)= set { entry };
+            update recorded_views = pre.recorded_views.insert(entry.0, msg_view);
+            add view_tokens (union)= set { (entry.0, msg_view) };
         }
     }
 
@@ -493,6 +523,29 @@ tokenized_state_machine! { release_marks {
         }
     }
 
+    property! {
+        ordered(
+            a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+            b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+        ) {
+            have observed >= set { a };
+            have observed >= set { b };
+            assert pre.monotonic && a.0 <= b.0 ==> (
+                a.1@.1 matches Some((pa, _, _)) ==> (
+                    b.1@.1 matches Some((pb, _, _)) ==> pa <= pb
+                )
+            );
+        }
+    }
+
+    property! {
+        has_view(entry: (nat, ThreadView)) {
+            have view_tokens >= set { entry };
+            assert pre.recorded_views.contains_key(entry.0)
+                && pre.recorded_views[entry.0] == entry.1;
+        }
+    }
+
     #[invariant]
     pub fn current(&self) -> bool {
         forall |entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
@@ -508,23 +561,127 @@ tokenized_state_machine! { release_marks {
             self.observed.contains(a) && self.observed.contains(b) && a.0 == b.0 ==> a == b
     }
 
+    #[invariant]
+    pub fn monotone_some(&self) -> bool {
+        self.monotonic && self.latest.1@.1.is_none() ==>
+            forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+                #[trigger] self.observed.contains(a) ==> a.1@.1.is_none()
+    }
+
+    #[invariant]
+    pub fn monotone_latest(&self) -> bool {
+        self.monotonic ==> forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+            #[trigger] self.observed.contains(a) ==> (
+                a.1@.1 matches Some((pa, _, _)) ==> (
+                    self.latest.1@.1 matches Some((pl, _, _)) ==> pa <= pl
+                )
+            )
+    }
+
+    #[invariant]
+    pub fn monotone_observed(&self) -> bool {
+        self.monotonic ==> forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+                b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+            #![trigger self.observed.contains(a), self.observed.contains(b)]
+            self.observed.contains(a) && self.observed.contains(b) && a.0 <= b.0 ==> (
+                a.1@.1 matches Some((pa, _, _)) ==> (
+                    b.1@.1 matches Some((pb, _, _)) ==> pa <= pb
+                )
+            )
+    }
+
+    #[invariant]
+    pub fn views_bounded(&self) -> bool {
+        forall |ts: nat| #[trigger] self.recorded_views.contains_key(ts) ==> ts <= self.latest.0
+    }
+
+    #[invariant]
+    pub fn views_recorded(&self) -> bool {
+        forall |e: (nat, ThreadView)| #[trigger] self.view_tokens.contains(e) ==>
+            self.recorded_views.contains_key(e.0) && self.recorded_views[e.0] == e.1
+    }
+
     #[inductive(initialize)]
     fn initialize_inductive(post: Self, stamp: nat) {}
 
     #[inductive(initialize_with)]
     fn initialize_with_inductive(
-        post: Self, stamp: nat, payload: Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>,
+        post: Self,
+        monotonic: bool,
+        stamp: nat,
+        payload: Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>,
     ) {}
 
     #[inductive(publish)]
     fn publish_inductive(
-        pre: Self, post: Self, entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
-    ) {}
+        pre: Self,
+        post: Self,
+        entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+        msg_view: ThreadView,
+    ) {
+        assert forall |e: (nat, ThreadView)| #[trigger] post.view_tokens.contains(e) implies
+            post.recorded_views.contains_key(e.0) && post.recorded_views[e.0] == e.1 by {
+            if e != (entry.0, msg_view) {
+                assert(pre.view_tokens.contains(e));
+                assert(pre.recorded_views.contains_key(e.0));
+                assert(e.0 <= pre.latest.0 < entry.0);
+            }
+        };
+        if post.monotonic {
+            assert forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+                #[trigger] post.observed.contains(a) implies (
+                    a.1@.1 matches Some((pa, _, _)) ==> (
+                        post.latest.1@.1 matches Some((pl, _, _)) ==> pa <= pl
+                    )
+                ) by {
+                if a != entry && a.1@.1.is_some() && post.latest.1@.1.is_some() {
+                    assert(pre.observed.contains(a));
+                    assert(pre.latest.1@.1.is_some());
+                }
+            };
+            assert forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+                    b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+                #[trigger] post.observed.contains(a) && #[trigger] post.observed.contains(b) && a.0 <= b.0 implies (
+                    a.1@.1 matches Some((pa, _, _)) ==> (
+                        b.1@.1 matches Some((pb, _, _)) ==> pa <= pb
+                    )
+                ) by {
+                if a.1@.1.is_some() && b.1@.1.is_some() {
+                    if a == entry && b != entry {
+                        assert(pre.observed.contains(b));
+                        assert(b.0 <= pre.latest.0 < entry.0);
+                    } else if b == entry && a != entry {
+                        assert(pre.observed.contains(a));
+                        assert(pre.latest.1@.1.is_some());
+                    }
+                }
+            };
+        }
+    }
 
     #[inductive(acquire)]
     fn acquire_inductive(
         pre: Self, post: Self, entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
-    ) {}
+    ) {
+        if post.monotonic {
+            assert forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+                    b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+                #[trigger] post.observed.contains(a) && #[trigger] post.observed.contains(b) && a.0 <= b.0 implies (
+                    a.1@.1 matches Some((pa, _, _)) ==> (
+                        b.1@.1 matches Some((pb, _, _)) ==> pa <= pb
+                    )
+                ) by {
+                if a.1@.1.is_some() && b.1@.1.is_some() {
+                    if a == entry && b != entry {
+                        assert(pre.observed.contains(b));
+                        assert(b.0 < pre.latest.0 || b == pre.latest);
+                    } else if b == entry && a != entry {
+                        assert(pre.observed.contains(a));
+                    }
+                }
+            };
+        }
+    }
 }}
 
 } // verus!
@@ -535,6 +692,8 @@ mod release_mark_tokens {
     euhedral_weak_memory::objective_tokens!(release_marks {
         Instance,
         latest,
-        observed
+        observed,
+        recorded_views,
+        view_tokens
     });
 }

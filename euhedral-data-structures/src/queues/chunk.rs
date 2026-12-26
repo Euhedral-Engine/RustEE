@@ -20,6 +20,7 @@ mod trusted_drop;
 
 pub(super) mod spsc_consumer;
 pub(super) mod spsc_ops;
+pub(in crate::queues) mod unified_consumer;
 
 use std::ptr;
 use std::sync::atomic::Ordering;
@@ -38,6 +39,7 @@ pub(crate) use assembly::{Chunk, ChunkPool};
 pub(super) use boxed_storage::ReceiverFront;
 pub(crate) use boxed_storage::bounded_mp_types;
 use boxed_storage::link_types::{LinkPublication, ReleasedSuccessor, StagedLink};
+pub(in crate::queues) use boxed_storage::live_window_types;
 pub(in crate::queues) use boxed_storage::spsc_ops_types;
 pub use compact_payload::PointerSlot;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, StoreData};
@@ -54,6 +56,8 @@ pub(in crate::queues) use link_clear::LinkWord;
 use reuse::ring_length;
 use ring::Ring;
 pub(in crate::queues) use slot_link::mp_consume;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use slot_link::mp_consumer_window;
 pub(in crate::queues) use slot_link::returned;
 use slot_link::{ByteTag, PointerTag};
 use successor::ChunkNext;
@@ -199,7 +203,14 @@ pub trait SlotSpec<T>: sealed::Sealed + returned::Publisher<T> + Sized {
     private_interfaces,
     reason = "the sealed slot adapter stays inside the private chunk module"
 )]
-pub trait SlotOps<T>: SlotSpec<T> + spsc_ops::SpscSlotOps<T> + spsc_consumer::SpscConsumerOps<T> {
+pub trait SlotOps<T>:
+    SlotSpec<T>
+    + spsc_ops::SpscSlotOps<T>
+    + spsc_consumer::SpscConsumerOps<T>
+    + unified_consumer::UnifiedConsumerOps<T>
+    + bounded_mp_slot::BoundedMpSlotSpec<T>
+    + bounded_mp_slot::BoundedMpSlotExec<T>
+{
     #[allow(clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
     fn initialize_slot() -> (result: (
         Self, Tracked<Self::LinkCell>, Tracked<AtomicPointsTo<Self::MarkerWord>>,

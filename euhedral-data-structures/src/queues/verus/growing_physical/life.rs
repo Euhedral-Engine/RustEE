@@ -219,6 +219,81 @@ pub(in crate::queues) tracked struct Handoff<R, E, V> {
     pub(in crate::queues) ghost message: FrontMessage<V>,
 }
 
+/// Residual ticket and mark authorities kept after a frozen life retires at its LINK position.
+/// Proves no producer can hold an active `SlotRight` (`Claimed`) for this generation.
+pub(in crate::queues) tracked struct RetiredLife {
+    pub(in crate::queues) ghost first: int,
+    pub(in crate::queues) ghost frozen: int,
+    pub(in crate::queues) tracked next: TicketNext,
+    pub(in crate::queues) tracked tickets: Map<int, Ticket>,
+    pub(in crate::queues) tracked marks: Map<int, GhostVarAuth<Mark>>,
+}
+
+/// Objective nested-pair representation of `RetiredLife` for `ObjectiveInvariant`.
+pub(in crate::queues) type RetiredLifeParts = (
+    (Ghost<(int, int)>, TicketNext),
+    (Map<int, Ticket>, Map<int, GhostVarAuth<Mark>>),
+);
+
+impl RetiredLife {
+    pub(in crate::queues) open spec fn from_parts(parts: RetiredLifeParts) -> Self {
+        let ((bounds, next), (tickets, marks)) = parts;
+        let (first, frozen) = bounds@;
+        Self { first, frozen, next, tickets, marks }
+    }
+
+    pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: RetiredLifeParts)
+        ensures Self::from_parts(parts) == self,
+    {
+        ((Ghost((self.first, self.frozen)), self.next), (self.tickets, self.marks))
+    }
+
+    pub(in crate::queues) proof fn unpack(tracked parts: RetiredLifeParts) -> (tracked out: Self)
+        ensures out == Self::from_parts(parts),
+    {
+        let tracked ((bounds, next), (tickets, marks)) = parts;
+        let ghost (first, frozen) = bounds@;
+        Self { first, frozen, next, tickets, marks }
+    }
+
+    pub(in crate::queues) open spec fn valid(self, registry: InstanceId, first: int) -> bool {
+        &&& self.first == first
+        &&& first <= self.frozen
+        &&& self.next.instance_id() == registry
+        &&& self.next.value() == self.frozen + 1
+        &&& forall |p: int| #[trigger] self.marks.contains_key(p) <==> first <= p <= self.frozen
+        &&& forall |p: int| #[trigger] self.tickets.contains_key(p) <==> first <= p <= self.frozen
+        &&& forall |p: int| #[trigger] self.tickets.contains_key(p) ==> {
+            &&& self.tickets[p].instance_id() == registry
+            &&& self.tickets[p].element().0 == p
+            &&& self.tickets[p].element().1@ == self.marks[p].id()
+        }
+        &&& forall |p: int| first <= p < self.frozen ==> #[trigger] self.marks[p]@.state is Retired
+        &&& self.marks[self.frozen]@.state is Freezing
+    }
+
+    /// A retired life has no `Claimed` positions left, contradicting any `SlotRight` for its registry.
+    pub(in crate::queues) proof fn contradict_claimed(
+        tracked &self,
+        tracked instance: &TicketInstance,
+        tracked right: &SlotRight,
+    )
+        requires
+            self.valid(instance.id(), instance.first()),
+            right.ticket.instance_id() == instance.id(),
+        ensures
+            false,
+    {
+        use_type_invariant(right);
+        instance.in_range(right.ticket.element(), &self.next, &right.ticket);
+        let ghost p = right.position;
+        assert(self.tickets.contains_key(p));
+        let tracked held = self.tickets.tracked_borrow(p);
+        instance.agrees(right.ticket.element(), held.element(), &right.ticket, held);
+        self.marks.tracked_borrow(p).agree(&right.mark);
+    }
+}
+
 /// The point has a view whose timestamp is at least `stamp`.
 pub(in crate::queues) open spec fn seen_at<V>(point: AtomicPointsTo<V>, view: ThreadView, stamp: nat) -> bool {
     &&& point.get_timestamp(view).is_some()

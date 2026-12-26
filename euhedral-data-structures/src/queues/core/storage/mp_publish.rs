@@ -9,7 +9,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::returned::{
-    Pending, Published, authenticated, delivered, occurrence, publication, ready,
+    Pending, Published, authenticated, delivered, occurrence, publication, ready_for_key,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::INCREMENT;
@@ -78,10 +78,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.index_in_ring(position, p);
         ThreadView::contains_trans(seen, granted, grant.0.right().mark@.seen);
         let tracked (slot_grant, cell, receipt) = grant;
-        Pending {
+        let tracked req = Pending {
             instance, key: meta.key, id: meta.share_id, generation, winner,
             grant: (slot_grant, cell), receipt, offset,
-        }
+        };
+        assert(ready_for_key::<T, S, Chunk<T, S>>(Some(shared.constant()), req, self, meta.pointer, position, seen));
+        req
     }
 
     pub(in crate::queues) open spec fn publishing(
@@ -90,7 +92,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ) -> bool {
         &&& self.tail_counter().loc() == pending.winner.interval().0
         &&& represents(position, 2 * pending.grant.0.right().position)
-        &&& ready::<T, S, Chunk<T, S>>(shared, pending, self, chunk, position, seen)
+        &&& crate::queues::chunk::returned::ready_for_key::<T, S, Chunk<T, S>>(
+            Some(shared.constant()), pending, self, chunk, position, seen,
+        )
     }
 }
 }
@@ -111,7 +115,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             delivered(event@, request, item, old(seen)@, final(seen)@),
             authenticated::<T, S, Chunk<T, S>>(
-                shared.constant(), event@, request.generation, request.grant.0.right().position,
+                Some(shared.constant()), event@, request.generation, request.grant.0.right().position,
                 request.grant.0.right().mark.id(), item, final(seen)@,
             ),
             final(seen)@.contains(old(seen)@),
@@ -124,7 +128,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ) {
         // SAFETY: The original allocation backs the claimed slot through publication.
         let _event = verus_exec_expr! { unsafe {
-            S::publish_reserved(self, chunk, position, item, Tracked(shared), Tracked(request), Tracked(seen))
+            let tracked obj = shared.objective();
+            S::publish_reserved(self, chunk, position, item, Tracked(obj), Tracked(request), Tracked(seen))
         } };
         proof_with! { |= _event }
         ()
@@ -149,7 +154,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let grant = batch.4[p];
                 &&& occurrence(event@, batch.0, batch.1@, 0, p, grant.0.right().mark.id(), item)
                 &&& authenticated::<T, S, Chunk<T, S>>(
-                    shared.constant(), event@, batch.1@, p, grant.0.right().mark.id(), item, final(seen)@,
+                    Some(shared.constant()), event@, batch.1@, p, grant.0.right().mark.id(), item, final(seen)@,
                 )
                 &&& delivered(event@, Pending {
                     instance: batch.3, key: batch.2@.key, id: batch.2@.share_id, generation: batch.1@,

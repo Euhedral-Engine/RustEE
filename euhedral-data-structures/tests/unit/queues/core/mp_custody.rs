@@ -35,31 +35,16 @@ broadcast use {group_view_history, group_thread_view_axioms};
 
 #[verus_verify]
 fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fill: bool) {
-    proof_decl! { let tracked start; }
-    let queue = {
-        proof_with! { => Tracked(start) }
-        MpmcQueue::<u64>::new(2)
-    };
-    let writer = queue.producer();
-    let other = writer.clone();
-    let consumer_handle = queue.consumer();
     proof_decl! {
-        Multi::permits_shared_ownership();
-        queue.bind_growing(0, start);
-        queue.producer_origin(&writer);
-        queue.consumer_origin(&consumer_handle);
-        writer.shared_origin(&other);
-        assert(other.arc() == writer.arc());
-        assert(writer.arc() == consumer_handle.arc() && writer.arc() == queue.arc());
+        crate::queues::verus::chunk_reuse::capacity_limit();
+        let tracked start;
     }
-    let core = {
-        proof_with! { Ghost(0), Tracked(&start) }
-        writer.growing_core()
+    let raw_core = {
+        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        Core::<u64, TaggedSlot<u64>>::new_growing(2, 0, false, false)
     };
-    let peer = {
-        proof_with! { Ghost(0), Tracked(&start) }
-        other.growing_core()
-    };
+    let core = &raw_core;
+    let peer = &raw_core;
     proof_decl! {
         let tracked detached = start.detached.tracked_unwrap();
         let tracked first = detached.slots;
@@ -102,9 +87,9 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
         chunk_word.get_timestamp_monotonic(seen@, ledger.base());
         successor.get_timestamp_monotonic(seen@, ledger.base());
         let ghost generation = ledger.generation_at(initial.tail_stamp);
-        let tracked (shared, mut budget, obs, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
+        let tracked (shared, mut budget, obs, _floor_tok, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
             words, core.tail_chunk_loc(), 2, generation, binding.pointer(),
-            original.chunk_value().slot_values(), ring, 200, 100, serial, serial,
+            original.chunk_value().slot_values(), ring@, 200, 100, serial, serial,
             tail, progress, epoch, epochs, head, chunk_word, ledger, take,
             successor, successor_stamp, key, (Some(original), Ghost(original)), consumer.id(), life, seen,
         );
@@ -336,29 +321,16 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
 
 #[verus_verify]
 fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffix(split: bool) {
-    proof_decl! { let tracked start; }
-    let queue = {
-        proof_with! { => Tracked(start) }
-        MpmcQueue::<u64>::new(4)
-    };
-    let writer = queue.producer();
-    let other = writer.clone();
-    let consumer_handle = queue.consumer();
     proof_decl! {
-        Multi::permits_shared_ownership();
-        queue.bind_growing(0, start);
-        queue.producer_origin(&writer);
-        queue.consumer_origin(&consumer_handle);
-        writer.shared_origin(&other);
+        crate::queues::verus::chunk_reuse::capacity_limit();
+        let tracked start;
     }
-    let core = {
-        proof_with! { Ghost(0), Tracked(&start) }
-        writer.growing_core()
+    let raw_core = {
+        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        Core::<u64, TaggedSlot<u64>>::new_growing(4, 0, false, false)
     };
-    let peer = {
-        proof_with! { Ghost(0), Tracked(&start) }
-        other.growing_core()
-    };
+    let core = &raw_core;
+    let peer = &raw_core;
     proof_decl! {
         let tracked detached = start.detached.tracked_unwrap();
         let tracked first = detached.slots;
@@ -404,9 +376,9 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
         chunk_word.get_timestamp_monotonic(seen@, ledger.base());
         successor.get_timestamp_monotonic(seen@, ledger.base());
         let ghost generation = ledger.generation_at(initial.tail_stamp);
-        let tracked (shared, mut budget, obs, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
+        let tracked (shared, mut budget, obs, _floor_tok, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
             words, core.tail_chunk_loc(), 4, generation, binding.pointer(),
-            original.chunk_value().slot_values(), ring, 200, 100, true, true,
+            original.chunk_value().slot_values(), ring@, 200, 100, true, true,
             tail, progress, epoch, epochs, head, chunk_word, ledger, take,
             successor, successor_stamp, key, (Some(original), Ghost(original)), consumer.id(), life, seen,
         );

@@ -314,6 +314,30 @@ impl<T: CompactPointer> CompactPublication<T> {
         Self::unpack_physical(parts)
     }
 
+    pub(in crate::queues::chunk) proof fn access_recorded(
+        tracked self,
+        slot: &PointerSlot<T>,
+        point: AtomicPointsTo<*mut u8>,
+        tracked seen: ViewSeen,
+    ) -> (tracked readable: CompactRead<T>)
+        requires
+            self.matches(slot, point),
+            seen@.contains(self.required_view()),
+        ensures
+            readable.matches(slot, point),
+            readable.matches_parts(slot, self.physical_parts()),
+            readable.item() == self.item(),
+            readable.raw() == self.raw(),
+            readable.stamp() == self.stamp(),
+            readable.required_view() == self.required_view(),
+    {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        let ghost staged = self.lease.thread_view();
+        let tracked lease = self.lease.into_inner(seen);
+        ThreadView::contains_trans(self.write.message_view(), staged, lease.initialized_at());
+        CompactRead { lease, write: self.write }
+    }
+
     /// What a recorded payload says about the published message.
     pub(in crate::queues::chunk) proof fn records_message(
         slots: Seq<PointerSlot<T>>, index: usize, parts: PublicationParts<T>,
@@ -341,6 +365,42 @@ impl<T: CompactPointer> CompactPublication<T> {
         self.write.recorded_message(point);
         self.pack_physical()
     }
+}
+
+
+impl<T: CompactPointer> CompactRead<T> {
+    pub(in crate::queues::chunk) closed spec fn matches_parts(
+        &self,
+        _slot: &PointerSlot<T>,
+        parts: PublicationParts<T>,
+    ) -> bool {
+        &&& self.lease == parts.0.value()
+        &&& self.write == parts.1@
+        &&& self.write.value() == self.lease.pointer()
+        &&& self.write.message_view().contains(self.lease.initialized_at())
+        &&& self.write.value().addr() != 0
+        &&& self.write.value().addr() != LINK_ADDRESS
+    }
+
+    pub(in crate::queues::chunk) proof fn rebind_from_parts(
+        &self,
+        slots: Seq<PointerSlot<T>>,
+        index: usize,
+        parts: PublicationParts<T>,
+        point: AtomicPointsTo<*mut u8>,
+        message: FrontMessage<*mut u8>,
+    )
+        requires
+            index < slots.len(),
+            self.matches_parts(&slots[index as int], parts),
+            records(slots, index, parts, point, message),
+        ensures
+            self.matches(&slots[index as int], point),
+            self.item() == packed_item(parts),
+            self.raw() == message.word,
+            self.stamp() == message.stamp,
+            self.required_view() == message.message,
+    {}
 }
 
 

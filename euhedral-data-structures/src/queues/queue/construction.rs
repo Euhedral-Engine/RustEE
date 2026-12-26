@@ -77,6 +77,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         self.arc().growing_recycler().max_spec()
     }
 
+    pub(super) proof fn bind_pool_limit(&self)
+        ensures self.pool_limit() == self.arc().growing_recycler().max_spec(),
+    {}
+
     /// The most retired chunks the queue keeps for reuse.
     pub fn max_pooled_chunks(&self) -> (max: usize)
         ensures max == self.pool_limit(),
@@ -87,21 +91,22 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     /// The original chunk, counters, entry and recycler all belong to this queue.
     pub closed spec fn starts_growing(&self, max: usize, start: GrowingStart<T, S>) -> bool {
-        &&& start.detached.is_none() == (!P::MULTI && !C::MULTI)
+        &&& start.detached.is_none()
         &&& self.arc().starts_growing(P::MULTI, max, start)
     }
 
     pub(in crate::queues) proof fn bind_growing(&self, max: usize, start: GrowingStart<T, S>)
         requires self.starts_growing(max, start),
         ensures
-            start.detached.is_none() == (!P::MULTI && !C::MULTI),
+            start.detached.is_none(),
             self.arc().starts_growing(P::MULTI, max, start),
             self.arc().ring_layout().slots() == self.configured_ring_slots(),
     {}
 
     /// True when this queue carries the single-role SPSC protocol (bounded or growing).
     pub closed spec fn spsc_ready(&self) -> bool {
-        self.arc().spsc_attached()
+        &&& self.arc().spsc_attached()
+        &&& (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().spsc_reader_id()))
     }
 
     /// Publication registry identity of this SPSC queue.
@@ -113,13 +118,40 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires self.spsc_ready(),
         ensures
             self.arc().spsc_attached(),
+            C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().spsc_reader_id()),
             self.spsc_registry() == self.arc().spsc_registry_id(),
     {}
 
     pub(super) proof fn expose_spsc_ready(&self)
         ensures
-            self.spsc_ready() == self.arc().spsc_attached(),
+            self.spsc_ready() == (self.arc().spsc_attached()
+                && (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().spsc_reader_id()))),
             self.spsc_registry() == self.arc().spsc_registry_id(),
+    {}
+
+    /// True when this queue carries an active live multi-producer protocol (bounded or growing).
+    pub closed spec fn mp_ready(&self) -> bool {
+        &&& self.arc().mp_attached()
+        &&& (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id()))
+        &&& (!C::MULTI ==> self.arc().reader_enrolled(self.arc().mp_reader_id())
+            && self.arc().reader_parking_id().is_none())
+    }
+
+    pub(in crate::queues) proof fn bind_mp_ready(&self)
+        requires self.mp_ready(),
+        ensures
+            self.arc().mp_attached(),
+            C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id()),
+            !C::MULTI ==> self.arc().reader_enrolled(self.arc().mp_reader_id())
+                && self.arc().reader_parking_id().is_none(),
+    {}
+
+    pub(super) proof fn expose_mp_ready(&self)
+        ensures
+            self.mp_ready() == (self.arc().mp_attached()
+                && (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id()))
+                && (!C::MULTI ==> self.arc().reader_enrolled(self.arc().mp_reader_id())
+                    && self.arc().reader_parking_id().is_none())),
     {}
 
     pub closed spec fn starts_bounded(&self, capacity: u64, start: BoundedStart<T, S>) -> bool {
@@ -127,7 +159,34 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 
     pub closed spec fn starts_bounded_free(&self, capacity: u64, startup: BoundedHandleStart<T, S>) -> bool {
-        self.shared_checkout() && self.arc().starts_with_free_reader(capacity, !P::MULTI && !C::MULTI, startup)
+        &&& self.shared_checkout()
+        &&& if !P::MULTI && C::MULTI {
+            &&& self.arc().bounded_spsc_attached()
+            &&& self.arc().bounded_capacity() == Some(capacity)
+            &&& self.arc().mc_reader_enrolled(self.arc().spsc_reader_id())
+            &&& self.arc().role_fields().consumer_flag().ready()
+            &&& self.arc().role_fields().producer_flag().ready()
+            &&& self.arc().role_fields().consumer_flag().initial_reader_view().is_none()
+            &&& self.arc().role_fields().producer_flag().initial_reader_view().is_none()
+            &&& startup.attached.is_none()
+            &&& startup.detached.is_none()
+            &&& startup.mp_bundle.is_none()
+        } else if P::MULTI {
+            &&& self.arc().bounded_mp_live_ready(capacity)
+            &&& (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id()))
+            &&& (!C::MULTI ==> self.arc().reader_enrolled(self.arc().mp_reader_id())
+                && self.arc().reader_parking_id().is_none())
+            &&& self.arc().role_fields().consumer_flag().ready()
+            &&& self.arc().role_fields().producer_flag().ready()
+            &&& self.arc().role_fields().consumer_flag().initial_reader_view().is_none()
+            &&& self.arc().role_fields().producer_flag().initial_reader_view().is_none()
+            &&& startup.attached.is_none()
+            &&& startup.detached.is_none()
+            &&& startup.mp_bundle matches Some(bundle)
+                && bundle.matches_protocol(self.arc().mp_protocol_opt().unwrap())
+        } else {
+            self.arc().starts_with_free_reader(capacity, true, startup)
+        }
     }
 
     pub closed spec fn bounded_startup_covers(startup: BoundedHandleStart<T, S>, view: ThreadView) -> bool {
@@ -186,7 +245,28 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     )
         requires self.starts_bounded_free(capacity, *startup),
         ensures
-            self.arc().starts_with_free_reader(capacity, !P::MULTI && !C::MULTI, *startup),
+            (!P::MULTI && !C::MULTI) ==> self.arc().starts_with_free_reader(capacity, true, *startup),
+            (!P::MULTI && C::MULTI) ==> {
+                &&& self.arc().bounded_spsc_attached()
+                &&& self.arc().mc_reader_enrolled(self.arc().spsc_reader_id())
+                &&& self.arc().role_fields().consumer_flag().initial_reader_view().is_none()
+                &&& self.arc().role_fields().producer_flag().initial_reader_view().is_none()
+                &&& startup.attached.is_none()
+                &&& startup.detached.is_none()
+                &&& startup.mp_bundle.is_none()
+            },
+            P::MULTI ==> {
+                &&& self.arc().bounded_mp_live_ready(capacity)
+                &&& (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id()))
+                &&& (!C::MULTI ==> self.arc().reader_enrolled(self.arc().mp_reader_id())
+                    && self.arc().reader_parking_id().is_none())
+                &&& self.arc().role_fields().consumer_flag().initial_reader_view().is_none()
+                &&& self.arc().role_fields().producer_flag().initial_reader_view().is_none()
+                &&& startup.attached.is_none()
+                &&& startup.detached.is_none()
+                &&& startup.mp_bundle matches Some(bundle)
+                    && bundle.matches_protocol(self.arc().mp_protocol_opt().unwrap())
+            },
             Self::bounded_producer_startup_view(*startup) == startup.producer_startup@,
             forall |view: ThreadView| #[trigger] Self::bounded_startup_covers(*startup, view)
                 <==> (startup.attached matches Some(actors) ==> view.contains(actors.slots_seen@)),
@@ -195,32 +275,50 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub closed spec fn starts_bounded_with_handles(
         &self, capacity: u64, startup: BoundedHandleStart<T, S>, consumer: &Consumer<T, C, S>,
     ) -> bool {
-        &&& self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, startup)
-        &&& self.arc().reader_matches_start(startup, consumer.carried_reader())
-    }
-
-    pub closed spec fn starts_bounded_mp(
-        &self, capacity: u64, startup: BoundedHandleStart<T, S>, consumer: &Consumer<T, C, S>,
-    ) -> bool {
-        &&& P::MULTI
-        &&& self.starts_bounded_with_handles(capacity, startup, consumer)
-        &&& startup.detached.is_some()
-        &&& startup.detached.unwrap().has_unpacked_slots()
-        &&& startup.detached.unwrap().reader_authority().is_some()
-        &&& if C::MULTI {
-            consumer.shared_mp_ready(startup.detached_reader_id().unwrap())
+        if !P::MULTI && C::MULTI {
+            &&& self.arc().bounded_spsc_attached()
+            &&& self.arc().bounded_capacity() == Some(capacity)
+            &&& self.arc().mc_reader_enrolled(self.arc().spsc_reader_id())
+            &&& consumer.carried_reader().is_none()
+            &&& startup.attached.is_none()
+            &&& startup.detached.is_none()
+            &&& startup.mp_bundle.is_none()
+        } else if P::MULTI {
+            &&& self.arc().bounded_mp_live_ready(capacity)
+            &&& (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id())
+                && consumer.carried_reader().is_none())
+            &&& (!C::MULTI ==> self.arc().reader_enrolled(self.arc().mp_reader_id())
+                && self.arc().reader_parking_id().is_none())
+            &&& startup.attached.is_none()
+            &&& startup.detached.is_none()
+            &&& startup.mp_bundle matches Some(bundle)
+                && bundle.matches_protocol(self.arc().mp_protocol_opt().unwrap())
         } else {
-            consumer.single_mp_ready(startup.detached_reader_id().unwrap())
+            &&& self.arc().starts_with_handles(capacity, true, startup)
+            &&& self.arc().reader_matches_start(startup, consumer.carried_reader())
         }
     }
 
     pub(in crate::queues) proof fn open_bounded_with_handles(
         &self, capacity: u64, startup: &BoundedHandleStart<T, S>, consumer: &Consumer<T, C, S>,
     )
-        requires self.starts_bounded_with_handles(capacity, *startup, consumer),
+        requires self.starts_bounded_with_handles(capacity, *startup, consumer), !(!P::MULTI && C::MULTI),
         ensures
-            self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, *startup),
-            self.arc().reader_matches_start(*startup, consumer.carried_reader()),
+            !P::MULTI ==> {
+                &&& self.arc().starts_with_handles(capacity, true, *startup)
+                &&& self.arc().reader_matches_start(*startup, consumer.carried_reader())
+            },
+            P::MULTI ==> {
+                &&& self.arc().bounded_mp_live_ready(capacity)
+                &&& (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id())
+                    && consumer.carried_reader().is_none())
+                &&& (!C::MULTI ==> self.arc().reader_enrolled(self.arc().mp_reader_id())
+                    && self.arc().reader_parking_id().is_none())
+                &&& startup.attached.is_none()
+                &&& startup.detached.is_none()
+                &&& startup.mp_bundle matches Some(bundle)
+                    && bundle.matches_protocol(self.arc().mp_protocol_opt().unwrap())
+            },
     {}
 
     pub closed spec fn writer_starts_here(
@@ -249,27 +347,21 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires
             self.starts_bounded_with_handles(capacity, *startup, consumer),
             self.writer_starts_here(*startup, producer),
-            !P::MULTI ==> self.producer_here(producer),
-            !C::MULTI ==> self.consumer_here(consumer),
+            !P::MULTI && !C::MULTI,
+            self.producer_here(producer),
+            self.consumer_here(consumer),
         ensures
-            self.arc().starts_with_handles(capacity, !P::MULTI && !C::MULTI, *startup),
+            self.arc().starts_with_handles(capacity, true, *startup),
             self.arc().reader_matches_start(*startup, consumer.carried_reader()),
             startup.attached matches Some(actors) ==> {
                 &&& self.arc().writer_enrolled(actors.writer.id())
                 &&& producer.carried_writer() matches Some(lease)
                     && lease.progress().writer() == actors.writer && lease.progress().entry() == actors.entry
             },
-            !P::MULTI ==> {
-                &&& producer.arc() == self.arc()
-                &&& producer.carried() matches Some(right)
-                &&& right.matches(&self.arc().role_fields().producer_flag())
-            },
-            !C::MULTI ==> consumer.arc() == self.arc(),
-            P::MULTI && self.starts_bounded_mp(capacity, *startup, consumer) ==> {
-                &&& startup.detached.is_some()
-                &&& startup.detached.unwrap().has_unpacked_slots()
-                &&& startup.detached.unwrap().reader_authority().is_some()
-            },
+            producer.arc() == self.arc(),
+            producer.carried() matches Some(right)
+                && right.matches(&self.arc().role_fields().producer_flag()),
+            consumer.arc() == self.arc(),
     {
         self.producer_binding_fact(producer);
         self.consumer_binding_fact(consumer);
@@ -281,6 +373,54 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires self.starts_bounded(capacity, *start),
         ensures self.arc().starts_bounded(capacity, *start),
     {}
+
+    pub(super) proof fn preserve_queue_with_batch(old_q: &Self, new_q: &Self, batch: u64)
+        requires
+            C::MULTI,
+            batch > 0,
+            *new_q.arc() == (*old_q.arc()).with_batch_limit(batch),
+            new_q.checkout@ == old_q.checkout@,
+        ensures
+            new_q.max_consume_batch_spec() == batch,
+            new_q.queue_id() == old_q.queue_id(),
+            new_q.requested_bounded_capacity() == old_q.requested_bounded_capacity(),
+            new_q.configured_ring_slots() == old_q.configured_ring_slots(),
+            new_q.pool_limit() == old_q.pool_limit(),
+            new_q.spsc_ready() == old_q.spsc_ready(),
+            old_q.spsc_ready() ==> new_q.spsc_registry() == old_q.spsc_registry(),
+            new_q.mp_ready() == old_q.mp_ready(),
+            new_q.has_shared_checkout() == old_q.has_shared_checkout(),
+            forall |view: ThreadView| #[trigger] new_q.consumer_checkout_ready(view)
+                == old_q.consumer_checkout_ready(view),
+            forall |view: ThreadView| #[trigger] new_q.producer_checkout_ready(view)
+                == old_q.producer_checkout_ready(view),
+            forall |max: usize, start: GrowingStart<T, S>|
+                #[trigger] new_q.starts_growing(max, start) == old_q.starts_growing(max, start),
+            forall |cap: u64, start: BoundedHandleStart<T, S>|
+                #[trigger] new_q.starts_bounded_free(cap, start) == old_q.starts_bounded_free(cap, start),
+    {
+        (&*old_q.arc()).with_batch_limit_preserves(batch);
+        old_q.bind_arc();
+        new_q.bind_arc();
+        old_q.bind_queue_fields();
+        new_q.bind_queue_fields();
+        old_q.expose_spsc_ready();
+        new_q.expose_spsc_ready();
+        old_q.expose_mp_ready();
+        new_q.expose_mp_ready();
+        old_q.bind_pool_limit();
+        new_q.bind_pool_limit();
+        assert forall |view: ThreadView| #[trigger] new_q.consumer_checkout_ready(view)
+            == old_q.consumer_checkout_ready(view) by {
+            old_q.consumer_checkout_at(view);
+            new_q.consumer_checkout_at(view);
+        };
+        assert forall |view: ThreadView| #[trigger] new_q.producer_checkout_ready(view)
+            == old_q.producer_checkout_ready(view) by {
+            old_q.producer_checkout_at(view);
+            new_q.producer_checkout_at(view);
+        };
+    }
 
 }
 
@@ -297,7 +437,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         with -> birth: Tracked<GrowingStart<T, S>>
         ensures
             queue.starts_growing(0, birth@),
-            !P::MULTI && !C::MULTI ==> queue.spsc_ready(),
+            !P::MULTI ==> queue.spsc_ready(),
+            P::MULTI ==> queue.mp_ready(),
             queue.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             queue.pool_limit() == 0,
             queue.requested_bounded_capacity().is_none(),
@@ -331,11 +472,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             queue.pool_limit() == max_pooled_chunks,
             queue.starts_growing(max_pooled_chunks, birth@),
-            !P::MULTI && !C::MULTI ==> queue.spsc_ready(),
+            !P::MULTI ==> queue.spsc_ready(),
+            P::MULTI ==> queue.mp_ready(),
     )]
     pub fn with_pool(chunk_size: usize, max_pooled_chunks: usize) -> Self {
         proof_decl! {
-            let ghost attach = !P::MULTI && !C::MULTI;
+            let ghost attach = true;
+            let ghost mc_reader = C::MULTI;
             let tracked _producer;
             let tracked _producer_seen;
             let tracked _consumer;
@@ -347,13 +490,17 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked access;
         }
         let core = {
-            proof_with! { Ghost(P::MULTI), Ghost(attach) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_reader_lease), Tracked(_writer_lease), Tracked(birth), Tracked(pending), Tracked(access)) }
+            proof_with! { Ghost(P::MULTI), Ghost(attach), Ghost(mc_reader) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_reader_lease), Tracked(_writer_lease), Tracked(birth), Tracked(pending), Tracked(access)) }
             Core::new_growing(chunk_size, max_pooled_chunks, false, false)
         };
         let queue = {
             proof_with! { Tracked(pending), Tracked(access) }
             Self::from_core(core)
         };
+        proof! {
+            queue.expose_spsc_ready();
+            queue.expose_mp_ready();
+        }
         proof_with! { |= Tracked(birth) }
         queue
     }
@@ -438,7 +585,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue.configured_ring_slots() == rounded_slots((capacity as u64 + 1) as u64),
             queue.configured_ring_slots() > capacity,
             queue.starts_bounded_free(capacity as u64, start@),
-            !P::MULTI && !C::MULTI ==> queue.spsc_ready(),
+            !P::MULTI ==> queue.spsc_ready(),
+            P::MULTI ==> queue.mp_ready(),
             P::MULTI || C::MULTI
                 ==> (forall |view: ThreadView| #[trigger] queue.consumer_checkout_ready(view)),
             P::MULTI || C::MULTI
@@ -452,29 +600,81 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         proof_decl! {
             let ghost attach = !P::MULTI && !C::MULTI;
             let ghost requested = capacity as u64;
-            let tracked _producer;
-            let tracked _producer_seen;
-            let tracked _consumer;
-            let tracked _consumer_seen;
-            let tracked start;
+            let tracked prepared;
             let tracked pending;
             let tracked access;
-            let tracked prepared;
         }
-        let mut core = {
-            proof_with! { Ghost(attach), Ghost(attach) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
-            Core::bounded_with_role_start(capacity, false, false)
+        let core = if !P::MULTI && C::MULTI {
+            proof_decl! {
+                let tracked _producer;
+                let tracked _producer_seen;
+                let tracked _writer_lease;
+            }
+            let core = {
+                proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_writer_lease), Tracked(pending), Tracked(access)) }
+                Core::bounded_spmc(capacity, false)
+            };
+            proof! {
+                prepared = BoundedHandleStart {
+                    attached: None,
+                    checkout_seen: ViewSeen::new(),
+                    words_seen: ViewSeen::new(),
+                    allocation_seen: ViewSeen::new(),
+                    producer_startup: ViewSeen::new(),
+                    detached: None,
+                    mp_bundle: None,
+                };
+            }
+            core
+        } else if P::MULTI {
+            proof_decl! {
+                let tracked _consumer;
+                let tracked _consumer_seen;
+                let tracked _reader_lease;
+                let tracked bundle;
+            }
+            let core = {
+                proof_with! { Ghost(C::MULTI) => (Tracked(_consumer), Tracked(_consumer_seen), Tracked(_reader_lease), Tracked(bundle), Tracked(pending), Tracked(access)) }
+                Core::bounded_mp(capacity, false)
+            };
+            proof! {
+                prepared = BoundedHandleStart {
+                    attached: None,
+                    checkout_seen: ViewSeen::new(),
+                    words_seen: ViewSeen::new(),
+                    allocation_seen: ViewSeen::new(),
+                    producer_startup: ViewSeen::new(),
+                    detached: None,
+                    mp_bundle: Some(bundle),
+                };
+            }
+            core
+        } else {
+            proof_decl! {
+                let tracked _producer;
+                let tracked _producer_seen;
+                let tracked _consumer;
+                let tracked _consumer_seen;
+                let tracked start;
+            }
+            let mut core = {
+                proof_with! { Ghost(attach), Ghost(attach) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+                Core::bounded_with_role_start(capacity, false, false)
+            };
+            {
+                proof_with! { Ghost(requested), Ghost(attach), Tracked(start), Tracked(&pending) => Tracked(prepared) }
+                core.prepare_bounded_free()
+            }
+            core
         };
-        {
-            proof_with! { Ghost(requested), Ghost(attach), Tracked(start), Tracked(&pending) => Tracked(prepared) }
-            core.prepare_bounded_free()
-        }
         let queue = {
             proof_with! { Tracked(pending), Tracked(access) }
             Self::from_core(core)
         };
         proof! {
             queue.bind_arc();
+            queue.expose_spsc_ready();
+            queue.expose_mp_ready();
             queue.bound_free_start_at_core(requested, &prepared);
         }
         proof_with! { |= Tracked(prepared) }
@@ -490,14 +690,21 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<GrowingStart<T, S>>)
         ensures
             out.0.starts_growing(0, seen.2@),
-            !P::MULTI && !C::MULTI ==> out.0.spsc_ready()
+            !P::MULTI ==> out.0.spsc_ready()
                 && out.1.spsc_attached_at(seen.0@@)
                 && out.1.spsc_registry() == out.0.spsc_registry()
-                && out.1.spsc_ticket() == 0
-                && out.2.spsc_attached_at(seen.1@@)
+                && out.1.spsc_ticket() == 0,
+            !P::MULTI && !C::MULTI ==> out.2.spsc_attached_at(seen.1@@)
                 && out.2.spsc_registry() == out.0.spsc_registry()
                 && out.2.spsc_ticket() == 0
                 && !out.2.spsc_held_peek(),
+            !P::MULTI && C::MULTI ==> out.2.spsc_ready()
+                && out.2.spsc_registry() == out.0.spsc_registry(),
+            P::MULTI ==> out.0.mp_ready(),
+            P::MULTI && C::MULTI ==> out.2.mp_ready(),
+            P::MULTI && !C::MULTI ==> out.2.mp_attached_at(seen.1@@)
+                && out.2.mp_consumed() == 0
+                && !out.2.mp_held_peek(),
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == 0,
             out.0.issued_producer(&out.1),
@@ -538,14 +745,21 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires Self::supported_pool_limit(max_pooled_chunks),
         ensures
             out.0.starts_growing(max_pooled_chunks, seen.2@),
-            !P::MULTI && !C::MULTI ==> out.0.spsc_ready()
+            !P::MULTI ==> out.0.spsc_ready()
                 && out.1.spsc_attached_at(seen.0@@)
                 && out.1.spsc_registry() == out.0.spsc_registry()
-                && out.1.spsc_ticket() == 0
-                && out.2.spsc_attached_at(seen.1@@)
+                && out.1.spsc_ticket() == 0,
+            !P::MULTI && !C::MULTI ==> out.2.spsc_attached_at(seen.1@@)
                 && out.2.spsc_registry() == out.0.spsc_registry()
                 && out.2.spsc_ticket() == 0
                 && !out.2.spsc_held_peek(),
+            !P::MULTI && C::MULTI ==> out.2.spsc_ready()
+                && out.2.spsc_registry() == out.0.spsc_registry(),
+            P::MULTI ==> out.0.mp_ready(),
+            P::MULTI && C::MULTI ==> out.2.mp_ready(),
+            P::MULTI && !C::MULTI ==> out.2.mp_attached_at(seen.1@@)
+                && out.2.mp_consumed() == 0
+                && !out.2.mp_held_peek(),
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == max_pooled_chunks,
             out.0.issued_producer(&out.1),
@@ -565,7 +779,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         max_pooled_chunks: usize,
     ) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         proof_decl! {
-            let ghost attach = !P::MULTI && !C::MULTI;
+            let ghost attach = true;
+            let ghost mc_reader = C::MULTI;
             let tracked producer;
             let tracked producer_seen;
             let tracked consumer;
@@ -577,7 +792,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked access;
         }
         let core = {
-            proof_with! { Ghost(P::MULTI), Ghost(attach) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(writer_lease), Tracked(birth), Tracked(pending), Tracked(access)) }
+            proof_with! { Ghost(P::MULTI), Ghost(attach), Ghost(mc_reader) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(writer_lease), Tracked(birth), Tracked(pending), Tracked(access)) }
             Core::new_growing(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
         let out = {
@@ -591,7 +806,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.2.can_use_at(consumer_seen@);
             out.1.can_release_at(producer_seen@);
             out.2.can_release_at(consumer_seen@);
-            if attach {
+            out.0.expose_spsc_ready();
+            out.0.expose_mp_ready();
+            if !P::MULTI {
                 out.0.bind_spsc_ready();
                 let ghost wid = out.1.arc().spsc_writer_id();
                 assert forall |id| #[trigger] out.1.arc().writer_enrolled(id) implies
@@ -600,15 +817,34 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 };
                 out.1.bind_writer_enrollment();
                 out.1.expose_spsc_attached(producer_seen@);
-                let ghost rid = out.2.carried_reader().unwrap().physical().id();
-                assert forall |id: vstd::resource::Loc| #[trigger] out.2.arc().reader_enrolled(id) implies
-                    (out.2.carried_reader() matches Some(lease)
-                        && lease.physical().id() == id
-                        && lease.parking_id() == out.2.arc().reader_parking_id()) by {
-                    out.2.arc().reader_enrollment_unique(id, rid);
-                };
-                out.2.bind_reader_enrollment();
-                out.2.expose_spsc_attached(consumer_seen@);
+                if !mc_reader {
+                    let ghost rid = out.2.carried_reader().unwrap().physical().id();
+                    assert forall |id: vstd::resource::Loc| #[trigger] out.2.arc().reader_enrolled(id) implies
+                        (out.2.carried_reader() matches Some(lease)
+                            && lease.physical().id() == id
+                            && lease.parking_id() == out.2.arc().reader_parking_id()) by {
+                        out.2.arc().reader_enrollment_unique(id, rid);
+                    };
+                    out.2.bind_reader_enrollment();
+                    out.2.expose_spsc_attached(consumer_seen@);
+                } else {
+                    out.2.bind_spsc_ready_from_queue(&out.0);
+                }
+            } else {
+                out.0.bind_mp_ready();
+                if !mc_reader {
+                    let ghost rid = out.2.carried_reader().unwrap().physical().id();
+                    assert forall |id: vstd::resource::Loc| #[trigger] out.2.arc().reader_enrolled(id) implies
+                        (out.2.carried_reader() matches Some(lease)
+                            && lease.physical().id() == id
+                            && lease.parking_id() == out.2.arc().reader_parking_id()) by {
+                        out.2.arc().reader_enrollment_unique(id, rid);
+                    };
+                    out.2.bind_reader_enrollment();
+                    out.2.expose_mp_attached(consumer_seen@);
+                } else {
+                    out.2.bind_mp_ready_from_queue(&out.0);
+                }
             }
         }
         proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth)) }
@@ -639,15 +875,21 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.issued_producer(&out.1),
             out.0.issued_consumer(&out.2),
             out.0.starts_bounded_with_handles(capacity as u64, seen.2@, &out.2),
-            P::MULTI ==> out.0.starts_bounded_mp(capacity as u64, seen.2@, &out.2),
-            !P::MULTI && !C::MULTI ==> out.0.spsc_ready()
+            !P::MULTI ==> out.0.spsc_ready()
                 && out.1.spsc_attached_at(seen.0@@)
                 && out.1.spsc_registry() == out.0.spsc_registry()
-                && out.1.spsc_ticket() == 0
-                && out.2.spsc_attached_at(seen.1@@)
+                && out.1.spsc_ticket() == 0,
+            !P::MULTI && !C::MULTI ==> out.2.spsc_attached_at(seen.1@@)
                 && out.2.spsc_registry() == out.0.spsc_registry()
                 && out.2.spsc_ticket() == 0
                 && !out.2.spsc_held_peek(),
+            !P::MULTI && C::MULTI ==> out.2.spsc_ready()
+                && out.2.spsc_registry() == out.0.spsc_registry(),
+            P::MULTI ==> out.0.mp_ready(),
+            P::MULTI && C::MULTI ==> out.2.mp_ready(),
+            P::MULTI && !C::MULTI ==> out.2.mp_attached_at(seen.1@@)
+                && out.2.mp_consumed() == 0
+                && !out.2.mp_held_peek(),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
             out.0.writer_starts_here(seen.2@, &out.1),
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@) && out.2.droppable(seen.1@@),
@@ -656,77 +898,120 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     )]
     pub fn bounded_with_handles(capacity: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         proof_decl! {
+            let ghost attach = !P::MULTI && !C::MULTI;
+            let ghost spmc = !P::MULTI && C::MULTI;
+            let ghost requested = capacity as u64;
             let tracked producer;
             let tracked producer_seen;
-            let ghost attach = !P::MULTI && !C::MULTI;
-            let ghost mp_single = P::MULTI && !C::MULTI;
-            let ghost mc_reader = P::MULTI && C::MULTI;
             let tracked consumer;
             let tracked consumer_seen;
-            let tracked start;
+            let tracked reader;
+            let tracked writer;
+            let tracked startup;
             let tracked pending;
             let tracked access;
         }
-        let mut core = {
-            proof_with! { Ghost(attach), Ghost(mc_reader), Ghost(P::MULTI) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
-            Core::bounded_for_handles(capacity, !P::MULTI, !C::MULTI)
+        let core = if !P::MULTI && C::MULTI {
+            let core = {
+                proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(writer), Tracked(pending), Tracked(access)) }
+                Core::bounded_spmc(capacity, true)
+            };
+            proof! {
+                consumer = None;
+                consumer_seen = ViewSeen::new();
+                reader = None;
+                startup = BoundedHandleStart {
+                    attached: None,
+                    checkout_seen: ViewSeen::new(),
+                    words_seen: ViewSeen::new(),
+                    allocation_seen: ViewSeen::new(),
+                    producer_startup: ViewSeen::new(),
+                    detached: None,
+                    mp_bundle: None,
+                };
+            }
+            core
+        } else if P::MULTI {
+            proof_decl! { let tracked bundle; }
+            let core = {
+                proof_with! { Ghost(C::MULTI) => (Tracked(consumer), Tracked(consumer_seen), Tracked(reader), Tracked(bundle), Tracked(pending), Tracked(access)) }
+                Core::bounded_mp(capacity, !C::MULTI)
+            };
+            proof! {
+                producer = None;
+                producer_seen = ViewSeen::new();
+                writer = None;
+                startup = BoundedHandleStart {
+                    attached: None,
+                    checkout_seen: ViewSeen::new(),
+                    words_seen: ViewSeen::new(),
+                    allocation_seen: ViewSeen::new(),
+                    producer_startup: ViewSeen::new(),
+                    detached: None,
+                    mp_bundle: Some(bundle),
+                };
+            }
+            core
+        } else {
+            proof_decl! {
+                let tracked raw_producer;
+                let tracked raw_producer_seen;
+                let tracked raw_consumer;
+                let tracked raw_consumer_seen;
+                let tracked start;
+                let tracked prepared;
+            }
+            let mut core = {
+                proof_with! { Ghost(true), Ghost(false), Ghost(false) => (Tracked(raw_producer), Tracked(raw_producer_seen), Tracked(raw_consumer), Tracked(raw_consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+                Core::bounded_for_handles(capacity, true, true)
+            };
+            {
+                proof_with! { Ghost(requested), Ghost(true), Tracked(start), Tracked(&pending), Tracked(raw_consumer), Tracked(raw_producer) => Tracked(prepared) }
+                core.prepare_bounded_handles();
+            }
+            proof! {
+                let tracked (prep_startup, prep_consumer, prep_reader, prep_producer, prep_writer) = prepared;
+                producer = prep_producer;
+                consumer = prep_consumer;
+                reader = prep_reader;
+                writer = prep_writer;
+                producer_seen = {
+                    let tracked joined = raw_producer_seen.join(prep_startup.producer_startup);
+                    ThreadView::join_contains(raw_producer_seen@, prep_startup.producer_startup@);
+                    ThreadView::contains_trans(joined@, raw_producer_seen@, producer.unwrap().required_view());
+                    joined
+                };
+                consumer_seen = {
+                    let tracked joined = raw_consumer_seen.join(prep_startup.checkout_seen);
+                    ThreadView::join_contains(raw_consumer_seen@, prep_startup.checkout_seen@);
+                    ThreadView::contains_refl(prep_startup.checkout_seen@);
+                    if let Some(right) = &consumer {
+                        ThreadView::contains_trans(joined@, raw_consumer_seen@, right.required_view());
+                    }
+                    if let Some(lease) = &reader {
+                        ThreadView::contains_trans(joined@, prep_startup.checkout_seen@, lease.required_view());
+                    }
+                    joined
+                };
+                startup = prep_startup;
+            }
+            core
         };
-        proof_decl! {
-            let ghost requested = capacity as u64;
-            let tracked prepared;
-        }
-        {
-            proof_with! { Ghost(requested), Ghost(attach), Tracked(start), Tracked(&pending), Tracked(consumer), Tracked(producer) => Tracked(prepared) }
-            core.prepare_bounded_handles();
-        }
-        proof_decl! {
-            let tracked (startup, consumer, reader, producer, writer) = prepared;
-            let tracked producer_seen = if attach {
-                let tracked joined = producer_seen.join(startup.producer_startup);
-                ThreadView::join_contains(producer_seen@, startup.producer_startup@);
-                ThreadView::contains_trans(joined@, producer_seen@, producer.unwrap().required_view());
-                joined
-            } else {
-                producer_seen
-            };
-            let tracked consumer_seen = if attach || mp_single {
-                let tracked joined = consumer_seen.join(startup.checkout_seen);
-                ThreadView::join_contains(consumer_seen@, startup.checkout_seen@);
-                ThreadView::contains_refl(startup.checkout_seen@);
-                if let Some(right) = &consumer {
-                    ThreadView::contains_trans(joined@, consumer_seen@, right.required_view());
-                }
-                if let Some(lease) = &reader {
-                    ThreadView::contains_trans(joined@, startup.checkout_seen@, lease.required_view());
-                }
-                joined
-            } else {
-                consumer_seen
-            };
-        }
-        #[allow(
-            unused_mut,
-            reason = "the proof attaches the initial single-consumer view in place"
-        )]
-        let mut out = {
+        let out = {
             proof_with! { Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(pending), Tracked(reader), Tracked(writer), Tracked(access) }
             Self::from_core_with_handles(core)
         };
         proof! {
-            if mp_single {
-                out.2.attach_single_view(consumer_seen);
-            }
             out.0.producer_binding_fact(&out.1);
             out.0.consumer_binding_fact(&out.2);
             out.0.producer_origin(&out.1);
             out.0.consumer_origin(&out.2);
-            if P::MULTI {
-                out.2.expose_mp_ready(startup.detached_reader_id().unwrap());
-            }
+            out.0.expose_spsc_ready();
+            out.0.expose_mp_ready();
             out.1.can_use_at(producer_seen@);
             out.1.can_release_at(producer_seen@);
             out.0.bind_writer_start(startup, &out.1);
-            if attach {
+            if attach || spmc {
                 out.0.bind_spsc_ready();
                 let ghost wid = out.1.arc().spsc_writer_id();
                 assert forall |id| #[trigger] out.1.arc().writer_enrolled(id) implies
@@ -735,15 +1020,34 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 };
                 out.1.bind_writer_enrollment();
                 out.1.expose_spsc_attached(producer_seen@);
-                let ghost rid = out.2.carried_reader().unwrap().physical().id();
-                assert forall |id: vstd::resource::Loc| #[trigger] out.2.arc().reader_enrolled(id) implies
-                    (out.2.carried_reader() matches Some(lease)
-                        && lease.physical().id() == id
-                        && lease.parking_id() == out.2.arc().reader_parking_id()) by {
-                    out.2.arc().reader_enrollment_unique(id, rid);
-                };
-                out.2.bind_reader_enrollment();
-                out.2.expose_spsc_attached(consumer_seen@);
+                if attach {
+                    let ghost rid = out.2.carried_reader().unwrap().physical().id();
+                    assert forall |id: vstd::resource::Loc| #[trigger] out.2.arc().reader_enrolled(id) implies
+                        (out.2.carried_reader() matches Some(lease)
+                            && lease.physical().id() == id
+                            && lease.parking_id() == out.2.arc().reader_parking_id()) by {
+                        out.2.arc().reader_enrollment_unique(id, rid);
+                    };
+                    out.2.bind_reader_enrollment();
+                    out.2.expose_spsc_attached(consumer_seen@);
+                } else {
+                    out.2.bind_spsc_ready_from_queue(&out.0);
+                }
+            } else {
+                out.0.bind_mp_ready();
+                if !C::MULTI {
+                    let ghost rid = out.2.carried_reader().unwrap().physical().id();
+                    assert forall |id: vstd::resource::Loc| #[trigger] out.2.arc().reader_enrolled(id) implies
+                        (out.2.carried_reader() matches Some(lease)
+                            && lease.physical().id() == id
+                            && lease.parking_id() == out.2.arc().reader_parking_id()) by {
+                        out.2.arc().reader_enrollment_unique(id, rid);
+                    };
+                    out.2.bind_reader_enrollment();
+                    out.2.expose_mp_attached(consumer_seen@);
+                } else {
+                    out.2.bind_mp_ready_from_queue(&out.0);
+                }
             }
             out.2.can_use_at(consumer_seen@);
             out.2.can_release_at(consumer_seen@);
@@ -770,26 +1074,69 @@ impl<T, C: Role> Queue<T, Multi, C, TaggedSlot<T>> {
     )]
     pub(crate) fn bounded_mp_pair(capacity: usize, _namespace: Ghost<int>) -> BoundedMpPair<T, C> {
         proof_decl! {
-            let tracked _producer_seen;
-            let tracked _consumer_seen;
-            let tracked startup;
-        }
-        let (_queue, producer, consumer) = {
-            proof_with! { => (Tracked(_producer_seen), Tracked(_consumer_seen), Tracked(startup)) }
-            Self::bounded_with_handles(capacity)
-        };
-        proof_decl! {
             Multi::permits_shared_ownership();
+            let ghost requested = capacity as u64;
+            let tracked raw_producer;
+            let tracked raw_producer_seen;
+            let tracked raw_consumer;
+            let tracked raw_consumer_seen;
+            let tracked start;
+            let tracked pending;
+            let tracked access;
+            let tracked prepared;
+            let tracked shared;
+            let tracked fresh;
+        }
+        let mut core = {
+            proof_with! { Ghost(C::MULTI), Ghost(_namespace@) => (Tracked(raw_producer), Tracked(raw_producer_seen), Tracked(raw_consumer), Tracked(raw_consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+            Core::bounded_for_mp_pair(capacity, !C::MULTI)
+        };
+        {
+            proof_with! { Ghost(requested), Ghost(false), Tracked(start), Tracked(&pending), Tracked(raw_consumer), Tracked(raw_producer) => Tracked(prepared) }
+            core.prepare_bounded_handles();
+        }
+        proof_decl! {
+            let tracked (prep_startup, prep_consumer, prep_reader, prep_producer, prep_writer) = prepared;
+            let tracked consumer_seen = if !C::MULTI {
+                let tracked joined = raw_consumer_seen.join(prep_startup.checkout_seen);
+                ThreadView::join_contains(raw_consumer_seen@, prep_startup.checkout_seen@);
+                ThreadView::contains_refl(prep_startup.checkout_seen@);
+                if let Some(right) = &prep_consumer {
+                    ThreadView::contains_trans(joined@, raw_consumer_seen@, right.required_view());
+                }
+                if let Some(lease) = &prep_reader {
+                    ThreadView::contains_trans(joined@, prep_startup.checkout_seen@, lease.required_view());
+                }
+                joined
+            } else {
+                raw_consumer_seen
+            };
+            let tracked detached = prep_startup.into_detached();
+        }
+        {
+            proof_with! { Ghost(capacity), Ghost(_namespace@), Tracked(detached), Tracked(&pending) => (Tracked(shared), Tracked(fresh)) }
+            core.attach_bounded_mp_access();
+        }
+        #[allow(
+            unused_mut,
+            reason = "the proof attaches the initial single-consumer view in place"
+        )]
+        let (_queue, producer, mut consumer) = {
+            proof_with! { Tracked(prep_producer), Tracked(raw_producer_seen), Tracked(prep_consumer), Tracked(consumer_seen), Tracked(pending), Tracked(prep_reader), Tracked(prep_writer), Tracked(access) }
+            Self::from_core_with_handles(core)
+        };
+        proof! {
+            Multi::permits_shared_ownership();
+            if !C::MULTI {
+                consumer.attach_single_view(consumer_seen);
+            }
             _queue.bind_arc();
+            _queue.bind_queue_fields();
             _queue.producer_origin(&producer);
             _queue.consumer_origin(&consumer);
-            let tracked start = startup.into_detached();
-            let tracked (access, fresh) = BoundedMpAccess::from_start(
-                &_queue.arc(), capacity, producer.queue_id(), _namespace@, start,
-            );
-            access.expose_producer_match(&producer);
-            access.expose_consumer_match(&consumer);
-            let tracked shared = Shared::new(access);
+            consumer.expose_mp_ready(shared@.consumer_id());
+            shared@.expose_producer_match(&producer);
+            shared@.expose_consumer_match(&consumer);
         }
         (
             consumer,

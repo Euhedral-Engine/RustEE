@@ -25,10 +25,10 @@ use super::super::verus::multi_producer::head_cover::{
 };
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::live::{
-    ConsumerGenStart, ConsumerHeadState, ConsumerHeadTok, CycleObserver, EpochRead, FreezeCustody,
-    FrozenLinkHandoff, GenEntry, GenFixed, HeadRead, LiveBatch, LiveSample, LiveShared, LiveSlots,
-    LiveState, LiveWitness, ResizePhase, ResizePhaseTok, authenticate_observer, gen_entry_valid,
-    gen_entry_valid_fields, live_inv, live_mp_inv_iff, observer_period_bounds, open_live_words,
+    ConsumerHeadState, ConsumerHeadTok, CycleObserver, EpochRead, FreezeCustody, GenEntry,
+    GenFixed, HeadRead, LiveBatch, LiveSample, LiveShared, LiveState, LiveWitness, ResizePhase,
+    ResizePhaseTok, authenticate_observer, gen_entry_valid, gen_entry_valid_fields, gen_frozen,
+    gen_intervals_valid, live_inv, live_mp_inv_iff, observer_period_bounds, open_live_words,
     pub_valid, register_epoch_read, register_tail_read, witness_id,
 };
 #[cfg(verus_keep_ghost)]
@@ -43,17 +43,13 @@ use super::super::verus::{
     resize_fields, ticket_observation,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::front_selection::Marker;
-#[cfg(verus_keep_ghost)]
 use crate::queues::core_config::Config;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::INCREMENT;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::SideRight;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::growing_physical::life::{Hold, Reader};
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::growing_physical::shares::{guarded_key, remaining};
+use crate::queues::verus::growing_physical::shares::remaining;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{
     TICKET_PERIOD, exact_wrapping_credit, published_latest, represents, sees_latest,
@@ -64,11 +60,9 @@ use crate::queues::verus::ticket_period::{
     unsigned_ticket_distance,
 };
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, StoreData, UpdateData, group_view_history, update_fail,
-};
+use euhedral_weak_memory::atomic_weak::{StoreData, UpdateData, group_view_history, update_fail};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use std::ptr;
 #[cfg(verus_keep_ghost)]
@@ -192,7 +186,7 @@ impl QueueWord {
         let next_pair;
         proof_decl! { let tracked epoch_receipt; let ghost event; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);
@@ -368,12 +362,15 @@ impl QueueWord {
                     &&& custody.phase@.freeze_ticket == Some(current)
                     &&& custody.phase@.freeze_view == Some(custody.claim.freeze().store_message_view)
                     &&& custody.phase@.freeze_epoch_stamp == Some(custody.claim.sample().epoch_stamp)
-                    &&& custody.phase@.freeze_link_point == Some(custody.exchange.constant().prior)
+                    &&& custody.phase@.freeze_link_point == Some(custody.link_point@)
                     &&& custody.phase@.freeze_successor_loc == Some(custody.claim.sample().successor_cell)
+                    &&& custody.phase@.freeze_meta == Some(meta)
                     &&& custody.phase@.installed_epoch.is_none()
                     &&& custody.phase@.staged_gen.is_none()
                     &&& custody.phase@.staged_lease.is_none()
                     &&& custody.phase@.staged_view.is_none()
+                    &&& custody.phase@.staged_meta.is_none()
+                    &&& custody.phase@.link_published.is_none()
                     &&& custody.head_read == head_read
                     &&& observations::start_bound_issued(custody.start_bound, shared.constant().start_bounds)
                     &&& custody.start_bound.1@ == (call_start_view, custody.claim.freeze().load_timestamp, sample.tail.1@.1)
@@ -385,6 +382,7 @@ impl QueueWord {
                     &&& final(view)@.contains(meta.owner.1@.initialized_at())
                     &&& custody.take.id() == shared.constant().take_id.unwrap() && !custody.take@.pending
                     &&& final(view)@.contains(custody.take@.view)
+                    &&& custody.share.valid(meta.share_id, remaining((link_slot + 1) as nat))
                     &&& custody.share.resource() == meta.owner
                     &&& custody.link_right.position == sample.tail.1@.1 / 2
                     &&& S::link_cell_vacant(slots, link_slot, custody.cell)
@@ -393,16 +391,11 @@ impl QueueWord {
                     &&& custody.successor.hist().is_max_timestamp(custody.successor_empty)
                     &&& custody.successor.hist().get_value(custody.successor_empty) == Some(ptr::null_mut::<Chunk<T, S>>())
                     &&& sees_latest(custody.successor, final(view)@, custody.successor_empty)
-                    &&& custody.exchange.namespace() == shared.constant().exchange_ns
-                    &&& custody.exchange.constant().link == crate::queues::core::assembly::chunk_link::SlotRight::<T, S>::link_test()
-                    &&& custody.exchange.constant().marker.is_none()
-                    &&& custody.exchange.constant().prior.loc() == custody.claim.sample().link_slot
-                    &&& custody.exchange.constant().prior.loc() == slots[link_slot as int].link_location()
-                    &&& custody.exchange.constant().prior.hist().get_value(custody.vacant_stamp) == Some(S::link_vacancy())
-                    &&& sees_latest(custody.exchange.constant().prior, final(view)@, custody.vacant_stamp)
-                    &&& final(view)@.contains(custody.exchange.constant().prior.hist().thread_view(custody.vacant_stamp))
-                    &&& custody.writer.id() == custody.exchange.constant().sender && custody.writer@.is_none()
-                    &&& custody.reader.id() == custody.exchange.constant().receiver && custody.reader@.is_none()
+                    &&& custody.link_point@.loc() == custody.claim.sample().link_slot
+                    &&& custody.link_point@.loc() == slots[link_slot as int].link_location()
+                    &&& custody.link_point@.hist().get_value(custody.vacant_stamp) == Some(S::link_vacancy())
+                    &&& sees_latest(custody.link_point@, final(view)@, custody.vacant_stamp)
+                    &&& final(view)@.contains(custody.link_point@.hist().thread_view(custody.vacant_stamp))
                 },
                 Err(other) => {
                     &&& other != current
@@ -425,7 +418,7 @@ impl QueueWord {
         let result;
         proof_decl! { let tracked out_custody; let ghost event; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);
@@ -566,7 +559,7 @@ impl QueueWord {
         let next_epoch = ticket.wrapping_add(window);
         proof_decl! { let ghost wrote; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);
@@ -620,7 +613,7 @@ impl QueueWord {
     }
 
     /// Reopens the frozen tail under `LiveShared<T, S>` (spends 1 cycle budget unit),
-    /// installs the pre-built new generation, deposits consumer handoff tokens, and returns
+    /// promotes the staged new generation into `generations`, and returns
     /// the resizer's own 1-item `LiveBatch<T, S>`.
     #[inline(always)]
     #[verus_verify(spinoff_prover)]
@@ -634,15 +627,8 @@ impl QueueWord {
             Tracked(claim): Tracked<ResizeClaim>,
             Tracked(phase_tok): Tracked<ResizePhaseTok<T, S>>,
             Tracked(take): Tracked<SideRight>,
-            Tracked(link_word): Tracked<AtomicPointsTo<Marker<S>>>,
-            Tracked(link_handoff): Tracked<ViewAt<FrozenLinkHandoff<T, S>>>,
-            Tracked(life_new): Tracked<LiveSlots<T, S>>,
-            Tracked(succ_new): Tracked<AtomicPointsTo<*mut Chunk<T, S>>>,
-            Ghost(succ_empty_new): Ghost<nat>,
-            Tracked(consumer_start_new): Tracked<ViewAt<ConsumerGenStart<T, S>>>,
             Ghost(meta_new): Ghost<GenFixed<T, S>>,
             Ghost(staged_gen): Ghost<nat>,
-            Ghost(staged_view): Ghost<ThreadView>,
             Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
             Tracked(view): Tracked<&mut ViewSeen>
             -> out: (Tracked<LiveBatch<T, S>>, Tracked<TailRead>, Ghost<UpdateData>)
@@ -660,76 +646,18 @@ impl QueueWord {
             phase_tok@.freeze_stamp == Some(claim.freeze().load_timestamp + 1),
             phase_tok@.freeze_ticket == Some(claim.sample().ticket),
             phase_tok@.freeze_view == Some(claim.freeze().store_message_view),
-            phase_tok@.freeze_link_point.is_some(),
             phase_tok@.installed_epoch == Some((claim.installed().unwrap().0.timestamp, claim.installed().unwrap().1)),
             phase_tok@.staged_gen == Some(staged_gen),
             phase_tok@.staged_lease == Some(meta_new.owner.1@),
-            phase_tok@.staged_view == Some(staged_view),
+            phase_tok@.staged_meta == Some(meta_new),
+            phase_tok@.link_published == Some(claim.linked().unwrap().message_view),
             old(view)@.contains(claim.freeze().store_message_view),
             old(view)@.contains(claim.linked().unwrap().message_view),
             claim.linked().unwrap().message_view.contains(claim.installed().unwrap().1),
-            old(view)@.contains(staged_view),
             claim.sample().ticket & RESIZING == 0,
             represents(claim.sample().ticket, claim.sample().logical_tail),
-            ({
-                let slots = meta_new.owner.1@.chunk_value().slot_values();
-                let lh = link_handoff.value();
-                let prior_lp = phase_tok@.freeze_link_point.unwrap();
-                &&& meta_new.owner.0 == Some(meta_new.owner.1@)
-                &&& meta_new.owner.1@.binds(meta_new.pointer)
-                &&& slots.len() == shared.constant().slots
-                &&& S::accepts(meta_new.key, slots)
-                &&& meta_new.key.first == claim.sample().logical_tail / 2
-                &&& meta_new.key.slots() == shared.constant().slots
-                &&& forall |i: int| 0 <= i < shared.constant().slots
-                    ==> #[trigger] meta_new.key.cells[i] == S::physical_cell(slots[i])
-                &&& meta_new.key.empty == S::link_vacancy()
-                &&& S::is_link(meta_new.key.link)
-                &&& meta_new.instance == life_new.instance
-                &&& meta_new.born_tail_stamp == claim.freeze().load_timestamp + 2
-                &&& meta_new.born_epoch_stamp == claim.installed().unwrap().0.timestamp
-                &&& meta_new.successor_empty == succ_empty_new
-                &&& life_new.valid()
-                &&& life_new.key == guarded_key(meta_new.key, meta_new.owner, meta_new.share_id)
-                &&& life_new.consumed == meta_new.key.first
-                &&& life_new.end == meta_new.key.first
-                &&& life_new.frozen.is_none()
-                &&& succ_new.loc() == meta_new.owner.1@.chunk_value().successor_location()
-                &&& succ_new.hist().is_max_timestamp(succ_empty_new)
-                &&& succ_new.hist().get_value(succ_empty_new) == Some(ptr::null_mut::<Chunk<T, S>>())
-                &&& sees_latest(succ_new, old(view)@, succ_empty_new)
-                &&& old(view)@.contains(meta_new.owner.1@.initialized_at())
-                &&& old(view)@.contains(meta_new.key.initial)
-                &&& old(view)@.contains(consumer_start_new.thread_view())
-                &&& consumer_start_new.value().0.valid(meta_new.share_id, remaining(shared.constant().slots))
-                &&& consumer_start_new.value().0.resource() == meta_new.owner
-                &&& consumer_start_new.value().1.id() == meta_new.key.reader
-                &&& consumer_start_new.value().1@ == (Reader {
-                    consumed: meta_new.key.first, floor: meta_new.key.initial,
-                    hold: Hold::Free, taken: None, lent: None,
-                })
-                &&& old(view)@.contains(link_handoff.thread_view())
-                &&& lh.next_gen == staged_gen
-                &&& lh.freeze_stamp == claim.freeze().load_timestamp + 1
-                &&& lh.publication@.recorded_by(link_word)
-                &&& S::is_link(lh.publication@.marker())
-                &&& link_word.hist().is_max_timestamp(lh.publication@.receipt().timestamp)
-                &&& old(view)@.contains(lh.publication@.receipt().message_view)
-                &&& link_word.get_timestamp(old(view)@) matches Some(lf)
-                    && lh.publication@.receipt().timestamp <= lf
-                &&& euhedral_weak_memory::atomic_weak::store_insert_history(
-                    prior_lp, link_word, lh.publication@.marker(),
-                    lh.publication@.receipt().timestamp, lh.publication@.receipt().message_view,
-                )
-                &&& phase_tok@.freeze_successor_loc == Some(claim.sample().successor_cell)
-                &&& lh.successor.loc() == claim.sample().successor_cell
-                &&& lh.successor.hist().is_max_timestamp(lh.succ_stamp)
-                &&& lh.successor.hist().get_value(lh.succ_stamp) == Some(meta_new.pointer)
-                &&& lh.successor.get_timestamp(lh.succ_stored_at) matches Some(sf) && lh.succ_stamp <= sf
-                &&& old(view)@.contains(lh.succ_stored_at)
-                &&& take.id() == shared.constant().take_id.unwrap() && !take@.pending
-                &&& old(view)@.contains(take@.view)
-            }),
+            take.id() == shared.constant().take_id.unwrap() && !take@.pending,
+            old(view)@.contains(take@.view),
         ensures
             witness_id(*final(witness)) == witness_id(*old(witness)),
             final(view)@.contains(old(view)@),
@@ -749,7 +677,7 @@ impl QueueWord {
         let prev;
         proof_decl! { let tracked batch; let tracked end_read; let ghost event; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);
@@ -765,7 +693,6 @@ impl QueueWord {
                     assert(tail.get_timestamp(claim.freeze().store_message_view) matches Some(f) && freeze_stamp <= f);
                     tail.get_timestamp_monotonic(before, claim.freeze().store_message_view);
                     assert(claim.frozen(tail, before));
-                    state.chunk_word.unwrap().get_timestamp_monotonic(before, staged_view);
                 }
                 let (p, Ghost(up)) = self.0.fetch_add_wrapping(
                     RESIZING, Ordering::Release, Tracked(&mut *view), Tracked(&mut tail),
@@ -809,7 +736,6 @@ impl QueueWord {
                     ThreadView::contains_trans(before, claim.linked().unwrap().message_view, claim.installed().unwrap().1);
                     let tracked (b, er) = commit_finish(
                         key, prior_state, &mut state, phase_tok, progress, budget, claim, take,
-                        link_word, link_handoff, life_new, succ_new, succ_empty_new, consumer_start_new,
                         meta_new, witness, *view, before, p, up,
                     );
                     batch = b;
@@ -885,7 +811,7 @@ impl QueueWord {
     pub(in crate::queues) fn mp_publish_head_shared<T, S: SlotStorage<T>>(&self, value: i64) {
         proof_decl! { let tracked head_read; let ghost wrote; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);
@@ -921,8 +847,9 @@ impl QueueWord {
     #[inline(always)]
     #[verus_verify(spinoff_prover)]
     #[allow(
+        dead_code,
         clippy::extra_unused_type_parameters,
-        reason = "the shared invariant tracks slot storage only in proof mode"
+        reason = "exercised by Verus live-MP unit proofs"
     )]
     #[verus_spec(ticket =>
         with Tracked(shared): Tracked<&LiveShared<T, S>>,
@@ -942,7 +869,7 @@ impl QueueWord {
     pub(in crate::queues) fn mp_read_own_head<T, S: SlotStorage<T>>(&self) -> i64 {
         let ticket;
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked state = LiveState::unpack(parts);
@@ -1033,7 +960,7 @@ impl QueueWord {
         let ready;
         proof_decl! { let tracked mut read_out: Option<TailRead> = None; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);
@@ -1050,14 +977,25 @@ impl QueueWord {
                         reveal(live_inv);
                         reveal(pub_valid);
                         reveal(gen_entry_valid_fields);
+                        reveal(gen_intervals_valid);
                         let ghost consumed = consumer_tok@.gen_consumed;
+                        let ghost gc = state.consumer_auth@.gen_stamp;
                         observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, pr, state.pub_table@);
                         assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()));
                         let ghost (gp, _, _, pv) = state.pub_table@[consumed];
                         assert(state.generations.contains_key(gp));
+                        assert(state.generations.contains_key(gc));
                         assert(gen_entry_valid(key, state, gp));
+                        assert(gen_entry_valid(key, state, gc));
+                        assert(gen_intervals_valid(state.generations));
                         let ghost eg = GenEntry::from_parts(state.generations[gp]);
-                        let ghost lx = crate::queues::verus::growing_physical::life::Life::from_parts(eg.life);
+                        if gp < gc {
+                            assert(gen_frozen(eg) matches Some(fr) && fr <= GenEntry::from_parts(state.generations[gc]).fixed@.key.first);
+                            assert(false);
+                        }
+                        assert(gc <= gp);
+                        assert(eg.life.is_some());
+                        let ghost lx = crate::queues::verus::growing_physical::life::Life::from_parts(eg.life.unwrap());
                         assert(lx.marks.contains_key(consumed) && Some(consumed) != lx.frozen);
                         let ghost granted = lx.marks[consumed]@.granted;
                         let ghost t_cov = choose |t: nat| #[trigger] state.tails@.positions().contains_key(t)

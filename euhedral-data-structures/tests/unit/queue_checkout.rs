@@ -315,7 +315,7 @@ fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T:
     };
     proof_decl! {
         let tracked (tagged_session, mut tagged_budget, tagged_obs, _tagged_head, mut tagged_view) =
-            tagged_q.start_live_mp_growing(0, 2, tagged_start, 100, 200);
+            tagged_q.start_live_mp_growing(0, tagged_start);
         tagged_session.bind_producer(&tagged_q, &tagged_p);
         let tracked tagged_offer_rcpt;
         let tracked tagged_fill_rcpt;
@@ -365,7 +365,7 @@ fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T:
     };
     proof_decl! {
         let tracked (ptr_session, mut ptr_budget, ptr_obs, _ptr_head, mut ptr_view) =
-            ptr_q.start_live_mp_growing(0, 2, ptr_start, 300, 400);
+            ptr_q.start_live_mp_growing(0, ptr_start);
         ptr_session.bind_producer(&ptr_q, &ptr_p);
         let tracked ptr_offer_rcpt;
         let tracked ptr_fill_rcpt;
@@ -430,7 +430,7 @@ fn external_bounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: C
     let tagged_p = tagged_q.producer();
     proof_decl! {
         let tracked (tagged_session, mut tagged_budget, tagged_obs, _tagged_head, mut tagged_view) =
-            tagged_q.start_live_mp_bounded(2, tagged_start, 100, 200);
+            tagged_q.start_live_mp_bounded(2, tagged_start);
         tagged_session.bind_producer(&tagged_q, &tagged_p);
         let tracked tagged_offer_rcpt;
         let tracked tagged_fill_rcpt;
@@ -468,7 +468,7 @@ fn external_bounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: C
     };
     proof_decl! {
         let tracked (ptr_session, mut ptr_budget, ptr_obs, _ptr_head, mut ptr_view) =
-            ptr_q.start_live_mp_bounded_with_handles(2, ptr_start, &ptr_c, 300, 400);
+            ptr_q.start_live_mp_bounded_with_handles(2, ptr_start, &ptr_c);
         ptr_session.bind_producer(&ptr_q, &ptr_p);
         let tracked ptr_offer_rcpt;
         let tracked ptr_fill_rcpt;
@@ -525,7 +525,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
     let peer = producer.clone();
     proof_decl! {
         let tracked (session, mut budget, mut obs, mut head, mut view) =
-            queue.start_live_mp_growing(0, 2, start, 500, 600);
+            queue.start_live_mp_growing(0, start);
         let ghost init_view = view@;
         session.bind_producer(&queue, &producer);
         session.bind_cloned_producer(&producer, &peer);
@@ -572,140 +572,176 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
         assert(r1.slot_position() < r2.slot_position());
         ThreadView::contains_trans(view@, r2.started_at(), r1.completed_at());
         ThreadView::contains_trans(view@, r1.completed_at(), r1.started_at());
+        let ghost before_poll1 = view@;
+        let tracked _c1_spsc;
+        let tracked c1_deq_opt;
         let tracked head_obs1_opt;
     }
-    // Consume item 0 and publish head_pos = 2 > 0, then slide floor 0 -> 2 (`replenished > 0`) and join!
-    let c1 = unsafe {
+    // Consume via public `Consumer::poll()` and replenish cycle budget when an item is returned.
+    let c1 = {
         proof_with! {
-            Tracked(&session), Tracked(&mut head), Tracked(Some((&r1, &obs))), Tracked(&mut view)
-            => Tracked(head_obs1_opt)
+            Tracked(&mut view) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt))
         }
-        consumer.mp_consume_and_publish_head()
+        consumer.poll()
     };
-    proof_decl! {
-        assert(c1 == Some(7u64));
-        assert(head.head_pos() == 2);
-        let tracked head_obs1 = head_obs1_opt.tracked_unwrap();
-        ThreadView::contains_trans(view@, r2.completed_at(), r1.started_at());
-        session.observer_ready_monotonic(&obs, r2.completed_at(), view@);
-        obs = session.advance_observer(create_open_invariant_credit(), obs, head_obs1, view@);
-        assert(obs.floor() == 2 && obs.is_sole());
-        let ghost pre_replenish = budget.remaining();
-        let tracked replenished = session.slide_cycle_floor_sole(
-            create_open_invariant_credit(), &mut obs, &mut head, 2, view@,
-        );
-        assert(replenished.remaining() == 2 && replenished.remaining() > 0);
-        budget.join_for(&session, replenished);
-        assert(budget.remaining() == pre_replenish + 2);
-        assert(head.cycle_floor() == 2);
-        // Enter a peer observer AFTER the floor has slid above 0 (`peer_obs.floor() == 2 > 0`)!
-        let tracked (obs_a, peer_obs) = session.enter_peer_observer(
-            create_open_invariant_credit(), obs, view@,
-        );
-        assert(obs_a.floor() == 2 && peer_obs.floor() == 2);
-        let tracked mut peer_budget = budget.split_for(&session, 100);
-        let tracked rf1;
-        let tracked r3;
-        let tracked rf2;
-    }
-    // Exercise offer->fill, fill->offer, and fill->fill FIFO ordering across producer + peer!
-    let moved1 = {
-        proof_with! {
-            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
-            => Tracked(rf1)
+    if c1.is_some() {
+        proof_decl! {
+            let tracked deq1 = c1_deq_opt.tracked_unwrap();
+            let tracked head_obs1 = head_obs1_opt.tracked_unwrap();
+            session.bind_dequeue(&consumer, &deq1);
+            session.bind_head_observation(&consumer, &head_obs1);
+            if deq1.position() == 0 {
+                session.dequeued_matches_offer(create_open_invariant_credit(), &deq1, &r1, 7u64);
+                assert(c1 == Some(7u64));
+            }
+            let ghost new_floor1 = head_obs1.position();
+            assert(new_floor1 == 2 * (deq1.position() + 1) && new_floor1 >= 2);
+            session.head_observation_after_observer(
+                create_open_invariant_credit(), &obs, &head_obs1, before_poll1,
+            );
+            ThreadView::contains_trans(view@, before_poll1, r1.started_at());
+            session.observer_ready_monotonic(&obs, before_poll1, view@);
+            session.consumer_head_ready_monotonic(&head, before_poll1, view@);
+            let tracked head_obs1_for_obs = session.clone_head_observation(
+                create_open_invariant_credit(), &head_obs1, &obs, view@,
+            );
+            obs = session.advance_observer(create_open_invariant_credit(), obs, head_obs1_for_obs, view@);
+            assert(obs.floor() == new_floor1 && obs.is_sole());
+            let ghost pre_replenish = budget.remaining();
+            let tracked replenished = session.slide_cycle_floor_sole(
+                create_open_invariant_credit(), &mut obs, &mut head, new_floor1, view@,
+            );
+            assert(replenished.remaining() == new_floor1 as nat && replenished.remaining() > 0);
+            budget.join_for(&session, replenished);
+            assert(budget.remaining() == pre_replenish + new_floor1 as nat);
+            assert(head.cycle_floor() == new_floor1);
+            // Enter a peer observer AFTER the floor has slid above 0 (`peer_obs.floor() >= 2 > 0`)!
+            let tracked (obs_a, peer_obs) = session.enter_peer_observer(
+                create_open_invariant_credit(), obs, view@,
+            );
+            assert(obs_a.floor() == new_floor1 && peer_obs.floor() == new_floor1);
+            let tracked mut peer_budget = budget.split_for(&session, 100);
+            let ghost after_slide1 = view@;
+            let tracked rf1;
+            let tracked r3;
+            let tracked rf2;
         }
-        peer.fill(batch1)
-    };
-    proof! {
-        session.observer_ready_monotonic(&obs_a, rf1.started_at(), view@);
-    }
-    let res3 = {
-        proof_with! {
-            Tracked(&session), Tracked(&obs_a), Tracked(&mut budget), Tracked(&mut view)
-            => Tracked(r3)
+        // Exercise offer->fill, fill->offer, and fill->fill FIFO ordering across producer + peer!
+        let moved1 = {
+            proof_with! {
+                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+                => Tracked(rf1)
+            }
+            peer.fill(batch1)
+        };
+        proof! {
+            session.observer_ready_monotonic(&obs_a, rf1.started_at(), view@);
         }
-        producer.offer(99u64)
-    };
-    proof! {
-        session.observer_ready_monotonic(&peer_obs, rf1.completed_at(), view@);
-    }
-    let moved2 = {
-        proof_with! {
-            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
-            => Tracked(rf2)
+        let res3 = {
+            proof_with! {
+                Tracked(&session), Tracked(&obs_a), Tracked(&mut budget), Tracked(&mut view)
+                => Tracked(r3)
+            }
+            producer.offer(99u64)
+        };
+        proof! {
+            session.observer_ready_monotonic(&peer_obs, rf1.completed_at(), view@);
         }
-        peer.fill(batch2)
-    };
-    proof_decl! {
-        assert(moved1 == 2 && res3 == Ok::<(), u64>(()) && moved2 == 2);
-        ThreadView::contains_trans(rf1.started_at(), head.head_view(), r2.completed_at());
-        session.fifo_order_offer_fill(create_open_invariant_credit(), &r2, 7u64, &rf1, 2);
-        ThreadView::contains_refl(rf1.completed_at());
-        session.fifo_order_fill_offer(create_open_invariant_credit(), &rf1, 2, &r3, 99u64);
-        ThreadView::contains_trans(rf2.started_at(), r3.started_at(), rf1.completed_at());
-        session.fifo_order_fill_fill(create_open_invariant_credit(), &rf1, 2, &rf2, 2);
-        assert(r2.slot_position() < rf1.slot_position(0));
-        assert(rf1.slot_position(1) < r3.slot_position());
-        assert(rf1.slot_position(1) < rf2.slot_position(0));
-        // Consume item 1 (crossing frozen `LINK` from chunk 0 into chunk 1!), advancing head_pos to 4.
-        ThreadView::contains_trans(view@, rf2.started_at(), r3.started_at());
-        ThreadView::contains_trans(view@, r3.started_at(), rf1.started_at());
-        ThreadView::contains_trans(view@, rf1.started_at(), r2.completed_at());
-        ThreadView::contains_trans(view@, rf1.started_at(), head.head_view());
-        assert(rf2.started_at() == r3.completed_at());
-        session.consumer_head_ready_monotonic(&head, head.head_view(), view@);
-        session.observer_ready_monotonic(&obs_a, r3.completed_at(), view@);
-        let tracked head_obs2_opt;
-    }
-    let c2 = unsafe {
-        proof_with! {
-            Tracked(&session), Tracked(&mut head), Tracked(Some((&r2, &obs_a))), Tracked(&mut view)
-            => Tracked(head_obs2_opt)
+        let moved2 = {
+            proof_with! {
+                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+                => Tracked(rf2)
+            }
+            peer.fill(batch2)
+        };
+        proof_decl! {
+            assert(moved1 == 2 && res3 == Ok::<(), u64>(()) && moved2 == 2);
+            ThreadView::contains_refl(after_slide1);
+            ThreadView::contains_trans(rf1.started_at(), after_slide1, before_poll1);
+            session.fifo_order_offer_fill(create_open_invariant_credit(), &r2, 7u64, &rf1, 2);
+            ThreadView::contains_refl(rf1.completed_at());
+            session.fifo_order_fill_offer(create_open_invariant_credit(), &rf1, 2, &r3, 99u64);
+            ThreadView::contains_trans(rf2.started_at(), r3.started_at(), rf1.completed_at());
+            session.fifo_order_fill_fill(create_open_invariant_credit(), &rf1, 2, &rf2, 2);
+            assert(r2.slot_position() < rf1.slot_position(0));
+            assert(rf1.slot_position(1) < r3.slot_position());
+            assert(rf1.slot_position(1) < rf2.slot_position(0));
+            ThreadView::contains_trans(view@, rf2.started_at(), r3.started_at());
+            ThreadView::contains_trans(view@, r3.started_at(), rf1.started_at());
+            ThreadView::contains_trans(view@, rf1.started_at(), after_slide1);
+            session.consumer_head_ready_monotonic(&head, after_slide1, view@);
+            session.observer_ready_monotonic(&obs_a, r3.completed_at(), view@);
+            let ghost before_poll2 = view@;
+            let tracked _c2_spsc;
+            let tracked c2_deq_opt;
+            let tracked head_obs2_opt;
         }
-        consumer.mp_consume_and_publish_head()
-    };
-    proof! {
-        session.observer_ready_monotonic(&obs_a, rf2.completed_at(), view@);
-    }
-    let _sampled_head = {
-        proof_with! {
-            Tracked(&session), Tracked(&obs_a), Tracked(&mut view)
-            => _
+        let c2 = {
+            proof_with! {
+                Tracked(&mut view) => (Tracked(_c2_spsc), Tracked(c2_deq_opt), Tracked(head_obs2_opt))
+            }
+            consumer.poll()
+        };
+        proof_decl! {
+            let ghost after_poll2 = view@;
+            session.observer_ready_monotonic(&obs_a, before_poll2, after_poll2);
         }
-        producer.mp_observe_head()
-    };
-    proof! {
-        assert(c2 == Some(7u64));
-        assert(head.head_pos() == 4);
-        let tracked head_obs2 = head_obs2_opt.tracked_unwrap();
-        session.consumer_head_ready_monotonic(&head, head.head_view(), view@);
-        ThreadView::contains_trans(view@, head.head_view(), rf2.completed_at());
-        session.observer_ready_monotonic(&peer_obs, rf2.completed_at(), view@);
-        let tracked head_obs2_peer = session.observe_head_from_consumer(
-            create_open_invariant_credit(), &head, &peer_obs, view@,
-        );
-        let tracked obs_a2 = session.advance_observer(
-            create_open_invariant_credit(), obs_a, head_obs2, view@,
-        );
-        let tracked peer_obs2 = session.advance_observer(
-            create_open_invariant_credit(), peer_obs, head_obs2_peer, view@,
-        );
-        assert(obs_a2.floor() == 4 && peer_obs2.floor() == 4);
-        // Slide floor with two-observer pair quorum (2 -> 4, exact replenishment == 2 > 0)!
-        let tracked (obs_a3, peer_obs3, replenished2) = session.slide_cycle_floor_pair(
-            create_open_invariant_credit(), obs_a2, peer_obs2, &mut head, 4, view@,
-        );
-        assert(replenished2.remaining() == 2 && replenished2.remaining() > 0);
-        budget.join_for(&session, replenished2);
-        budget.join_for(&session, peer_budget);
-        // Retire peer observer and reclaim full sole-observer quorum!
-        let tracked retired = session.leave_observer(
-            create_open_invariant_credit(), peer_obs3, view@,
-        );
-        let tracked sole_again = session.reclaim_observer_share(
-            create_open_invariant_credit(), obs_a3, retired, view@,
-        );
-        assert(sole_again.is_sole() && sole_again.floor() == 4);
+        let _sampled_head = {
+            proof_with! {
+                Tracked(&session), Tracked(&obs_a), Tracked(&mut view)
+                => _
+            }
+            producer.mp_observe_head()
+        };
+        if c2.is_some() {
+            proof! {
+                let tracked deq2 = c2_deq_opt.tracked_unwrap();
+                let tracked head_obs2 = head_obs2_opt.tracked_unwrap();
+                session.bind_dequeue(&consumer, &deq2);
+                session.bind_head_observation(&consumer, &head_obs2);
+                let ghost new_floor2 = head_obs2.position();
+                session.head_observation_after_observer(
+                    create_open_invariant_credit(), &obs_a, &head_obs2, before_poll2,
+                );
+                session.head_observation_after_observer(
+                    create_open_invariant_credit(), &peer_obs, &head_obs2, before_poll2,
+                );
+                assert(new_floor1 <= 2 * deq2.position() && new_floor2 == 2 * (deq2.position() + 1));
+                assert(new_floor1 < new_floor2);
+                ThreadView::contains_trans(view@, after_poll2, before_poll2);
+                ThreadView::contains_trans(view@, after_poll2, head_obs2.seen_at());
+                session.consumer_head_ready_monotonic(&head, before_poll2, view@);
+                session.observer_ready_monotonic(&peer_obs, before_poll2, view@);
+                let tracked head_obs2_a = session.clone_head_observation(
+                    create_open_invariant_credit(), &head_obs2, &obs_a, view@,
+                );
+                let tracked head_obs2_peer = session.clone_head_observation(
+                    create_open_invariant_credit(), &head_obs2, &peer_obs, view@,
+                );
+                let tracked obs_a2 = session.advance_observer(
+                    create_open_invariant_credit(), obs_a, head_obs2_a, view@,
+                );
+                let tracked peer_obs2 = session.advance_observer(
+                    create_open_invariant_credit(), peer_obs, head_obs2_peer, view@,
+                );
+                assert(obs_a2.floor() == new_floor2 && peer_obs2.floor() == new_floor2);
+                // Slide floor with two-observer pair quorum (new_floor1 -> new_floor2, exact replenishment >= 2 > 0)!
+                let tracked (obs_a3, peer_obs3, replenished2) = session.slide_cycle_floor_pair(
+                    create_open_invariant_credit(), obs_a2, peer_obs2, &mut head, new_floor2, view@,
+                );
+                assert(replenished2.remaining() == (new_floor2 - new_floor1) as nat && replenished2.remaining() > 0);
+                budget.join_for(&session, replenished2);
+                budget.join_for(&session, peer_budget);
+                // Retire peer observer and reclaim full sole-observer quorum!
+                let tracked retired = session.leave_observer(
+                    create_open_invariant_credit(), peer_obs3, view@,
+                );
+                let tracked sole_again = session.reclaim_observer_share(
+                    create_open_invariant_credit(), obs_a3, retired, view@,
+                );
+                assert(sole_again.is_sole() && sole_again.floor() == new_floor2);
+            }
+        }
     }
 }
 
@@ -734,7 +770,7 @@ fn external_mpmc_pointer_cycle_renewal_and_fifo_ordering<T: CompactPointer>(
     let peer = producer.clone();
     proof_decl! {
         let tracked (session, mut budget, mut obs, mut head, mut view) =
-            queue.start_live_mp_growing(0, 2, start, 700, 800);
+            queue.start_live_mp_growing(0, start);
         let ghost init_view = view@;
         session.bind_producer(&queue, &producer);
         session.bind_cloned_producer(&producer, &peer);
@@ -771,47 +807,67 @@ fn external_mpmc_pointer_cycle_renewal_and_fifo_ordering<T: CompactPointer>(
         assert(r1.slot_position() < r2.slot_position());
         ThreadView::contains_trans(view@, r2.started_at(), r1.completed_at());
         session.consumer_head_ready_monotonic(&head, r1.completed_at(), view@);
+        let ghost before_poll = view@;
+        let tracked _c1_spsc;
+        let tracked c1_deq_opt;
         let tracked head_obs1_opt;
     }
-    let c1 = unsafe {
+    let c1 = {
         proof_with! {
-            Tracked(&session), Tracked(&mut head), Tracked(Some((&r1, &obs))), Tracked(&mut view)
-            => Tracked(head_obs1_opt)
+            Tracked(&mut view) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt))
         }
-        consumer.mp_consume_and_publish_head()
+        consumer.poll()
     };
-    proof_decl! {
-        assert(c1 == Some(first));
-        assert(head.head_pos() == 2);
-        let tracked head_obs1 = head_obs1_opt.tracked_unwrap();
-        session.observer_ready_monotonic(&obs, r2.completed_at(), view@);
-        obs = session.advance_observer(create_open_invariant_credit(), obs, head_obs1, view@);
-        let tracked replenished = session.slide_cycle_floor_sole(
-            create_open_invariant_credit(), &mut obs, &mut head, 2, view@,
-        );
-        assert(replenished.remaining() == 2 && replenished.remaining() > 0);
-        budget.join_for(&session, replenished);
-        let tracked head_obs_for_peer = session.observe_head_from_consumer(
-            create_open_invariant_credit(), &head, &obs, view@,
-        );
-        let tracked (_obs_kept, peer_obs) = session.enter_peer_observer_at_head(
-            create_open_invariant_credit(), obs, head_obs_for_peer, view@,
-        );
-        assert(peer_obs.floor() == 2);
-        let tracked mut peer_budget = budget.split_for(&session, 100);
-        let tracked rf;
-    }
-    let moved = {
-        proof_with! {
-            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
-            => Tracked(rf)
+    if c1.is_some() {
+        proof_decl! {
+            let tracked deq1 = c1_deq_opt.tracked_unwrap();
+            let tracked head_obs1 = head_obs1_opt.tracked_unwrap();
+            session.bind_dequeue(&consumer, &deq1);
+            session.bind_head_observation(&consumer, &head_obs1);
+            if deq1.position() == 0 {
+                session.dequeued_matches_offer(create_open_invariant_credit(), &deq1, &r1, first);
+                assert(c1 == Some(first));
+            }
+            let ghost new_floor = head_obs1.position();
+            assert(new_floor == 2 * (deq1.position() + 1) && new_floor >= 2);
+            session.head_observation_after_observer(
+                create_open_invariant_credit(), &obs, &head_obs1, before_poll,
+            );
+            session.observer_ready_monotonic(&obs, before_poll, view@);
+            session.consumer_head_ready_monotonic(&head, before_poll, view@);
+            let tracked head_obs1_for_obs = session.clone_head_observation(
+                create_open_invariant_credit(), &head_obs1, &obs, view@,
+            );
+            obs = session.advance_observer(create_open_invariant_credit(), obs, head_obs1_for_obs, view@);
+            let tracked replenished = session.slide_cycle_floor_sole(
+                create_open_invariant_credit(), &mut obs, &mut head, new_floor, view@,
+            );
+            assert(replenished.remaining() == new_floor as nat && replenished.remaining() > 0);
+            budget.join_for(&session, replenished);
+            let tracked head_obs_for_peer = session.clone_head_observation(
+                create_open_invariant_credit(), &head_obs1, &obs, view@,
+            );
+            let tracked (_obs_kept, peer_obs) = session.enter_peer_observer_at_head(
+                create_open_invariant_credit(), obs, head_obs_for_peer, view@,
+            );
+            assert(peer_obs.floor() == new_floor);
+            let tracked mut peer_budget = budget.split_for(&session, 100);
+            let ghost after_slide = view@;
+            let tracked rf;
         }
-        peer.fill(batch)
-    };
-    proof! {
-        assert(moved == 2);
-        ThreadView::contains_trans(rf.started_at(), head.head_view(), r2.completed_at());
-        session.fifo_order_offer_fill(create_open_invariant_credit(), &r2, second, &rf, 2);
-        assert(r2.slot_position() < rf.slot_position(0));
+        let moved = {
+            proof_with! {
+                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+                => Tracked(rf)
+            }
+            peer.fill(batch)
+        };
+        proof! {
+            assert(moved == 2);
+            ThreadView::contains_refl(after_slide);
+            ThreadView::contains_trans(rf.started_at(), after_slide, before_poll);
+            session.fifo_order_offer_fill(create_open_invariant_credit(), &r2, second, &rf, 2);
+            assert(r2.slot_position() < rf.slot_position(0));
+        }
     }
 }

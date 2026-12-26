@@ -171,7 +171,7 @@ pub(in crate::queues) tracked struct GrowingSpscProtocol<T, S: SlotStorage<T>> {
     pub tracked cursor_park: CursorParkInvariant<T, S>,
     pub tracked consumer_park: ConsumerParkInvariant<T, S>,
     pub tracked handoff: GrowingHandoffTable<T, S>,
-    pub tracked ring: RingInvariant<Chunk<T, S>>,
+    pub tracked ring: Shared<RingInvariant<Chunk<T, S>>>,
     pub ghost slots: usize,
     pub ghost max_pooled: usize,
     pub ghost reader_id: Loc,
@@ -218,7 +218,7 @@ impl<T, S: SlotStorage<T>> GrowingSpscProtocol<T, S> {
         &&& self.cursor_park.constant().waiting_id == core.entry_cache_id()
         &&& self.cursor_park.constant().slots == core.ring_layout().slots()
         &&& self.cursor_park.constant().writer_meta == self.writer_meta_id
-        &&& self.cursor_park.constant().ring_head_owner == self.ring.constant().head_owner
+        &&& self.cursor_park.constant().ring_head_owner == self.ring@.constant().head_owner
         &&& self.cursor_park.constant().park_token == self.park_token_id
         &&& self.cursor_park.constant().first_marker == gkey.first_marker
         &&& self.cursor_park.constant().entry_ns == entry_marker_namespace()
@@ -227,7 +227,7 @@ impl<T, S: SlotStorage<T>> GrowingSpscProtocol<T, S> {
         &&& self.consumer_park.constant().head_chunk == core.head_chunk_id()
         &&& self.consumer_park.constant().slots == core.ring_layout().slots()
         &&& self.consumer_park.constant().reader_meta == self.reader_meta_id
-        &&& self.consumer_park.constant().ring_tail_owner == self.ring.constant().tail_owner
+        &&& self.consumer_park.constant().ring_tail_owner == self.ring@.constant().tail_owner
         &&& self.consumer_park.constant().park_token == self.consumer_park_id
         &&& self.consumer_park.constant().entry_ns == entry_marker_namespace()
         &&& self.consumer_park.constant().registry == self.registry.id()
@@ -236,16 +236,17 @@ impl<T, S: SlotStorage<T>> GrowingSpscProtocol<T, S> {
         &&& self.handoff.constant().entry_valid == growing_handoff_entry_valid::<T, S>(
             core.head_counter().loc(), core.ring_layout().slots(), entry_marker_namespace(),
         )
-        &&& core.growing_recycler().ring_matches(self.ring)
+        &&& core.growing_recycler().ring_matches(self.ring@)
         &&& core.growing_recycler().max_spec() == self.max_pooled
-        &&& self.ring.constant().accepts
+        &&& self.ring@.constant().accepts
             == live_accepts::<T, S>(false, core.ring_layout().slots(), core.head_counter().loc())
-        &&& self.ring.constant().required_view == live_required_view::<T, S>()
-        &&& self.ring.namespace() == 1
-        &&& core.reader_enrolled(self.reader_id)
-        &&& core.reader_parking_id().is_none()
+        &&& self.ring@.constant().required_view == live_required_view::<T, S>()
+        &&& self.ring@.namespace() == 1
+        &&& (core.reader_enrolled(self.reader_id) || core.mc_reader_enrolled(self.reader_id))
+        &&& (core.reader_enrolled(self.reader_id) ==> core.reader_parking_id().is_none())
         &&& core.writer_enrolled(self.writer_id)
         &&& core.role_fields().producer_flag().writer_head() == Some(core.head_counter().loc())
+        &&& core.default_sentinel_namespaces()
     }
 }
 
@@ -327,12 +328,12 @@ pub(in crate::queues::core) proof fn prepare_growing_protocol<T, S: SlotStorage<
         words_seen@.contains(entry_right.reset_seen()),
         waiting.id() == waiting_id,
         *waiting.value() == false,
-        recycler.0.constant().accepts == live_accepts::<T, S>(false, slots_len, head_loc),
-        recycler.0.constant().required_view == live_required_view::<T, S>(),
-        recycler.0.namespace() == 1,
-        recycler.0.constant().head_owner == recycler.1.id(),
-        recycler.0.constant().tail_owner == recycler.2.id(),
-        recycler.0.constant().head_owner != recycler.0.constant().tail_owner,
+        recycler.0@.constant().accepts == live_accepts::<T, S>(false, slots_len, head_loc),
+        recycler.0@.constant().required_view == live_required_view::<T, S>(),
+        recycler.0@.namespace() == 1,
+        recycler.0@.constant().head_owner == recycler.1.id(),
+        recycler.0@.constant().tail_owner == recycler.2.id(),
+        recycler.0@.constant().head_owner != recycler.0@.constant().tail_owner,
         recycler.1@.allocating && !recycler.2@.allocating,
         !recycler.1@.pending && !recycler.2@.pending,
         recycler.1@.view == recycler.3@ && recycler.2@.view == recycler.3@,
@@ -368,7 +369,7 @@ pub(in crate::queues::core) proof fn prepare_growing_protocol<T, S: SlotStorage<
             &&& protocol.cursor_park.constant().waiting_id == waiting_id
             &&& protocol.cursor_park.constant().slots == slots_len
             &&& protocol.cursor_park.constant().writer_meta == protocol.writer_meta_id
-            &&& protocol.cursor_park.constant().ring_head_owner == recycler.0.constant().head_owner
+            &&& protocol.cursor_park.constant().ring_head_owner == recycler.0@.constant().head_owner
             &&& protocol.cursor_park.constant().park_token == protocol.park_token_id
             &&& protocol.cursor_park.constant().first_marker == gkey.first_marker
             &&& protocol.cursor_park.constant().entry_ns == entry_marker_namespace()
@@ -377,7 +378,7 @@ pub(in crate::queues::core) proof fn prepare_growing_protocol<T, S: SlotStorage<
             &&& protocol.consumer_park.constant().head_chunk == head_chunk_id
             &&& protocol.consumer_park.constant().slots == slots_len
             &&& protocol.consumer_park.constant().reader_meta == protocol.reader_meta_id
-            &&& protocol.consumer_park.constant().ring_tail_owner == recycler.0.constant().tail_owner
+            &&& protocol.consumer_park.constant().ring_tail_owner == recycler.0@.constant().tail_owner
             &&& protocol.consumer_park.constant().park_token == protocol.consumer_park_id
             &&& protocol.consumer_park.constant().entry_ns == entry_marker_namespace()
             &&& protocol.consumer_park.constant().registry == protocol.registry.id()
@@ -486,7 +487,7 @@ pub(in crate::queues::core) proof fn prepare_growing_protocol<T, S: SlotStorage<
     };
     let tracked (cursor_park, park_token, after_park) = new_cursor_park_with_token(
         head_loc, tail_chunk_loc, waiting_id, slots_len, gkey.writer_meta,
-        ring.constant().head_owner, first_marker, entry_marker_namespace(), entry_cache,
+        ring@.constant().head_owner, first_marker, entry_marker_namespace(), entry_cache,
         park_auth, park_token_init, cursor, init_seen,
     );
 
@@ -517,7 +518,7 @@ pub(in crate::queues::core) proof fn prepare_growing_protocol<T, S: SlotStorage<
     let ghost consumer_park_id = cons_park_auth.id();
     let tracked (consumer_park, parked_parts, after_cons) = new_consumer_park_with_parts(
         head_loc, head_chunk_id, slots_len, gkey.reader_meta,
-        ring.constant().tail_owner, entry_marker_namespace(), registry.id(),
+        ring@.constant().tail_owner, entry_marker_namespace(), registry.id(),
         gkey, parts, &mut reader, cons_park_auth, consumer_cursor, after_park,
     );
     let tracked shared = PhysicalInvariant::new_growing(gkey, parked_parts, bounded_slot_namespace());
@@ -595,10 +596,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 self.bounded_state(), meta.binding.slot_values(), meta.key,
                 bounded_slot_namespace(), meta.reader, meta.writer, meta.initial,
             )
-            &&& self.reader_enrolled(meta.reader)
-            &&& self.reader_parking_id() == S::parking_id(self.bounded_state())
+            &&& (self.reader_enrolled(meta.reader) || self.mc_reader_enrolled(meta.reader))
+            &&& (self.reader_enrolled(meta.reader) ==> self.reader_parking_id() == S::parking_id(self.bounded_state()))
             &&& self.writer_enrolled(meta.writer)
             &&& self.role_fields().producer_flag().writer_head() == Some(self.head_counter().loc())
+            &&& self.default_sentinel_namespaces()
         }
     }
 

@@ -72,7 +72,9 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             allocated.1@.3.entry().is_none(),
             allocated.1@.3.start() == start,
             if CONSUMER_ENTERED {
-                *final(tickets) == *old(tickets)
+                &&& *final(tickets) == *old(tickets)
+                &&& (allocated.1@.3.owner() is None
+                    || allocated.1@.3.owner() == Some(self.target().head_counter().loc()))
             } else {
                 &&& allocated.1@.3.word().loc() != old(tickets).unwrap().active().0
                 &&& final(tickets).is_some()

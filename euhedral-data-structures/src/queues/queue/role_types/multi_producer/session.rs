@@ -1,42 +1,40 @@
 // verus: proven
 //! Live multi-producer session types and constructor-rooted activation proofs.
 
-use super::super::{Consumer, Multi, Producer, Queue, Role, SlotStorage};
+use super::super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::collections::vec_support::allocated_capacity;
 use crate::queues::chunk::Chunk;
 use crate::queues::chunk::returned::Published;
-use crate::queues::core::assembly::activation::{
-    BoundedHandleStart, GrowingDetached, GrowingStart,
-};
+use crate::queues::core::assembly::activation::{BoundedHandleStart, GrowingStart};
+use crate::queues::core::assembly::mp_protocol::{MpStartBundle, mp_live_namespace};
 use crate::queues::core::assembly::mp_reserve::{published_item, published_on_tail, published_pos};
-use crate::queues::queue_utils::{MAX_SIZE, RESIZING};
+use crate::queues::queue_utils::MAX_SIZE;
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     CycleBudgetTok, budget_count, budget_id, budget_join, budget_split, obs_floor, obs_id,
     obs_weight, retired_weight,
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
-    ConsumerCursor, CycleObserver, HeadRead, LiveLease, LiveShared, ObserverShare,
-    advance_observer_with_head, authenticate_pub_unique, distinct_pub_positions,
+    CycleFloorTok, CycleObserver, HeadRead, LiveShared, ObserverShare, advance_observer_with_head,
+    authenticate_pub_unique, clone_head_read, distinct_pub_positions,
     enter_peer_observer as live_enter_peer_observer,
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
-    leave_observer as live_leave_observer,
-    observe_head_from_consumer as live_observe_head_from_consumer,
+    head_bound_after_observer as live_head_bound_after_observer,
+    head_bound_order as live_head_bound_order, leave_observer as live_leave_observer,
     reclaim_observer_share as live_reclaim_observer_share,
     slide_cycle_floor_pair as live_slide_cycle_floor_pair,
-    slide_cycle_floor_sole as live_slide_cycle_floor_sole, start_live_bounded, start_live_growing,
-    tail_read_budget_upper_bound,
+    slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_budget_upper_bound,
 };
 use crate::queues::sp_access::verus::multi_producer::observations::{
     self, PubPosTok, PubReceipt, StartBound, TailRead,
 };
-use crate::queues::sp_access::verus::producer_state_valid;
 use crate::queues::verus::chunk_window::RingInvariant;
-use crate::queues::verus::queue_utils::rounded_slots_is_power_of_two;
+use crate::queues::verus::sp_credit::represents;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 use std::marker::PhantomData;
 use vstd::cell::CellId;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
+use vstd::shared::Shared;
 
 verus! {
 
@@ -45,14 +43,35 @@ broadcast use group_thread_view_axioms;
 /// Full signed 64-bit ticket wrap period in counter units (`2^64`).
 pub spec const MP_TICKET_PERIOD: int = 0x1_0000_0000_0000_0000;
 
+/// Invariant namespace used by live multi-producer sessions.
+pub spec const MP_LIVE_NAMESPACE: int = 25;
+
 /// Shared live multi-producer session tying a queue's `Core` to its objective MP invariant
 /// and optional growing-mode chunk recycler ring.
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
 pub tracked struct MpLiveSession<T, S: SlotStorage<T>> {
-    pub(in crate::queues) tracked shared: LiveShared<T, S>,
-    pub(in crate::queues) tracked ring: Option<RingInvariant<Chunk<T, S>>>,
+    pub(in crate::queues) tracked shared: Shared<LiveShared<T, S>>,
+    pub(in crate::queues) tracked ring: Option<Shared<RingInvariant<Chunk<T, S>>>>,
     pub(in crate::queues) ghost head_chunk_id: CellId,
+}
+
+/// Erased multi-producer sink attachment carried by `Producer<T, Multi, S>` for `Sink::push`.
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub(in crate::queues) tracked struct MpSinkAttachment<T, S: SlotStorage<T>> {
+    pub(in crate::queues) tracked session: MpLiveSession<T, S>,
+    pub(in crate::queues) tracked observer: MpCycleObserver,
+    pub(in crate::queues) tracked budget: MpCycleBudget,
+    pub(in crate::queues) tracked receipts: Map<int, MpOfferReceipt<T, S>>,
+    pub(in crate::queues) ghost count: nat,
+}
+
+/// Erased cross-batch proof state threaded across multi-consumer `drain_while` lock acquisitions.
+pub(in crate::queues) tracked struct McBatchState {
+    pub(in crate::queues) tracked last_rel: Option<crate::queues::consumer_claim::FlagReleased>,
+    pub(in crate::queues) tracked mp_first_bound: Option<StartBound>,
+    pub(in crate::queues) tracked mp_last_read: Option<HeadRead>,
 }
 
 /// Renewable per-observation cycle budget for multi-producer claims and resizes.
@@ -73,13 +92,23 @@ pub tracked struct MpObserverShare {
 /// Authenticated observation of the consumer head position on an `MpLiveSession`.
 pub tracked struct MpHeadObservation {
     pub(in crate::queues) tracked inner: HeadRead,
+    pub(in crate::queues) tracked prior_bound: Option<StartBound>,
 }
 
-/// Sole-consumer cursor and head progress handle synchronized with an `MpLiveSession`.
+/// Authenticated consumption receipt for one item removed from a live multi-producer queue.
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub tracked struct MpDequeue<T, S: SlotStorage<T>> {
+    pub(in crate::queues) tracked receipt: PubReceipt<T>,
+    pub(in crate::queues) ghost _storage: PhantomData<S>,
+}
+
+/// Exclusive cycle-floor authority synchronized with an `MpLiveSession`.
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
 pub tracked struct MpConsumerHead<T, S: SlotStorage<T>> {
-    pub(in crate::queues) tracked inner: ConsumerCursor<T, S>,
+    pub(in crate::queues) tracked floor: CycleFloorTok,
+    pub(in crate::queues) ghost _phantom: PhantomData<(T, S)>,
 }
 
 /// Authenticated verification receipt for one `Producer<T, Multi, S>::offer` call.
@@ -165,62 +194,139 @@ proof fn extract_fill_auth<T, S: SlotStorage<T>>(
 }
 
 impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
+    /// Whether two session handles refer to the same underlying shared protocol and recycler.
+    pub closed spec fn same_session(&self, other: &Self) -> bool {
+        &&& self.shared@ == other.shared@
+        &&& self.head_chunk_id == other.head_chunk_id
+        &&& match (&self.ring, &other.ring) {
+            (Some(a), Some(b)) => a@ == b@,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Duplicates this shared session handle so multiple producers or consumers can hold it.
+    pub proof fn clone_session(tracked &self) -> (tracked copy: Self)
+        ensures
+            copy.same_session(self),
+            copy.is_bounded() == self.is_bounded(),
+            copy.window() == self.window(),
+            copy.namespace() == self.namespace(),
+            forall |p: &Producer<T, Multi, S>| #[trigger] copy.matches_producer(p) == self.matches_producer(p),
+            forall |b: &MpCycleBudget| #[trigger] copy.owns_budget(b) == self.owns_budget(b),
+            forall |o: &MpCycleObserver, v: ThreadView|
+                #[trigger] copy.observer_ready(o, v) == self.observer_ready(o, v),
+            forall |r: &MpOfferReceipt<T, S>, x: T|
+                #[trigger] copy.published_offer(r, x) == self.published_offer(r, x),
+    {
+        let tracked shared = Shared::clone(&self.shared);
+        let tracked ring = match &self.ring {
+            Some(r) => Some(Shared::clone(r)),
+            None => None,
+        };
+        MpLiveSession {
+            shared,
+            ring,
+            head_chunk_id: self.head_chunk_id,
+        }
+    }
+
+    /// Transfers queue/consumer/head/receipt predicates across cloned session handles.
+    pub proof fn same_session_consumer<C: Role>(&self, other: &Self, consumer: &Consumer<T, C, S>, queue: &Queue<T, Multi, C, S>)
+        requires self.same_session(other),
+        ensures
+            self.matches_consumer(consumer) == other.matches_consumer(consumer),
+            self.matches_queue(queue) == other.matches_queue(queue),
+    {}
+
+    pub(super) proof fn matches_producer_by_arc(
+        &self,
+        a: &Producer<T, Multi, S>,
+        b: &Producer<T, Multi, S>,
+    )
+        requires
+            self.matches_producer(a),
+            a.arc() == b.arc(),
+        ensures
+            self.matches_producer(b),
+    {}
+
     /// Whether this live session belongs to `producer`'s underlying queue.
     pub closed spec fn matches_producer(&self, producer: &Producer<T, Multi, S>) -> bool {
         let ring = match &self.ring {
-            Some(r) => Some(r),
+            Some(r) => Some(&r@),
             None => None,
         };
-        &&& (*producer.arc()).live_mp_ready(&self.shared, ring)
+        &&& (*producer.arc()).mp_attached()
+        &&& (*producer.arc()).mp_live_shared() == self.shared@
+        &&& (*producer.arc()).live_mp_ready(&self.shared@, ring)
         &&& (*producer.arc()).head_chunk_id() == self.head_chunk_id
-        &&& self.shared.constant().observer.is_none()
+        &&& self.shared@.constant().observer.is_none()
     }
 
     /// Whether this live session belongs to `consumer`'s underlying queue.
     pub closed spec fn matches_consumer<C: Role>(&self, consumer: &Consumer<T, C, S>) -> bool {
         let ring = match &self.ring {
-            Some(r) => Some(r),
+            Some(r) => Some(&r@),
             None => None,
         };
-        &&& (*consumer.arc()).live_mp_ready(&self.shared, ring)
+        &&& (*consumer.arc()).mp_attached()
+        &&& (*consumer.arc()).mp_live_shared() == self.shared@
+        &&& (*consumer.arc()).live_mp_ready(&self.shared@, ring)
         &&& (*consumer.arc()).head_chunk_id() == self.head_chunk_id
-        &&& self.shared.constant().observer.is_none()
+        &&& self.shared@.constant().observer.is_none()
     }
 
     /// Whether this live session belongs to `queue`'s underlying core.
     pub closed spec fn matches_queue<C: Role>(&self, queue: &Queue<T, Multi, C, S>) -> bool {
         let ring = match &self.ring {
-            Some(r) => Some(r),
+            Some(r) => Some(&r@),
             None => None,
         };
-        &&& (*queue.arc()).live_mp_ready(&self.shared, ring)
+        &&& (*queue.arc()).mp_attached()
+        &&& (*queue.arc()).mp_live_shared() == self.shared@
+        &&& (*queue.arc()).live_mp_ready(&self.shared@, ring)
         &&& (*queue.arc()).head_chunk_id() == self.head_chunk_id
-        &&& self.shared.constant().observer.is_none()
+        &&& self.shared@.constant().observer.is_none()
     }
 
     /// Whether the underlying queue is bounded.
     pub closed spec fn is_bounded(&self) -> bool {
-        self.shared.constant().words.bounded()
+        self.shared@.constant().words.bounded()
     }
 
     /// The queue's configured credit window in counter units.
     pub closed spec fn window(&self) -> int {
-        self.shared.constant().words.window() as int
+        self.shared@.constant().words.window() as int
     }
 
     /// Whether `budget` belongs to this session's cycle budget instance.
     pub closed spec fn owns_budget(&self, budget: &MpCycleBudget) -> bool {
-        budget_id(budget.inner) == self.shared.constant().cycle.id()
+        budget_id(budget.inner) == self.shared@.constant().cycle.id()
     }
 
     /// Whether `observer` is ready for observations at `view`.
     pub closed spec fn observer_ready(&self, observer: &MpCycleObserver, view: ThreadView) -> bool {
-        self.shared.constant().observer_ready(observer.inner, view)
+        self.shared@.constant().observer_ready(observer.inner, view)
     }
 
     /// Whether `retired` is a retired observer quorum share from this session.
     pub closed spec fn owns_observer_share(&self, retired: &MpObserverShare) -> bool {
-        retired.inner.token.instance_id() == self.shared.constant().cycle.id()
+        retired.inner.token.instance_id() == self.shared@.constant().cycle.id()
+    }
+
+    /// Whether `head_obs` is a valid authenticated head observation for this session.
+    pub closed spec fn head_observation_valid(&self, head_obs: &MpHeadObservation) -> bool {
+        let key = self.shared@.constant();
+        let (ev, pos) = head_obs.inner.1@;
+        &&& observations::issued(head_obs.inner, key.head_reads)
+        &&& ev.observation().word == key.words.head()
+        &&& ev.observation().seen.contains(key.base)
+        &&& ev.observation().seen.contains(ev.observation().message)
+        &&& represents(ev.observation().ticket, pos)
+        &&& pos % 2 == 0
+        &&& (head_obs.prior_bound matches Some(sb) ==>
+            observations::start_bound_issued(sb, key.head_bounds))
     }
 
     /// Whether `head_obs` is an authenticated head observation valid for `observer`.
@@ -229,36 +335,28 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         head_obs: &MpHeadObservation,
         observer: &MpCycleObserver,
     ) -> bool {
-        self.shared.constant().head_read_ok(head_obs.inner, observer.inner)
+        self.shared@.constant().head_read_ok(head_obs.inner, observer.inner)
     }
 
-    /// Whether `head` is a ready sole-consumer cursor for this session at `view`.
+    /// Whether `deq` is an authenticated consumption receipt belonging to this session.
+    pub closed spec fn dequeued(&self, deq: &MpDequeue<T, S>) -> bool {
+        &&& observations::pub_issued(deq.receipt, self.shared@.constant().pub_log)
+        &&& 0 <= deq.receipt.1@.0
+    }
+
+    /// Whether `head` is the cycle-floor authority for this session at `view`.
     pub closed spec fn consumer_head_ready(
         &self,
         head: &MpConsumerHead<T, S>,
         view: ThreadView,
     ) -> bool {
-        let key = self.shared.constant();
-        let meta = head.inner.gen_receipt.1@.1;
-        &&& key.consumer_cursor_ready(head.inner, view)
-        &&& head.inner.head_tok@.head_pos == 2 * head.inner.head_tok@.gen_consumed
-        &&& (key.words.bounded() ==> {
-            &&& meta.pointer == key.first_pointer
-            &&& meta.owner.1@ == key.bounded_lease.unwrap()
-            &&& meta.owner.0.is_none()
-        })
-        &&& (!key.words.bounded() ==> {
-            &&& head.inner.head_chunk matches Some(hc) && hc.id() == self.head_chunk_id
-            &&& meta.owner.0 == Some(meta.owner.1@)
-        })
-        &&& meta.owner.1@.binds(meta.pointer)
-        &&& meta.owner.1@.chunk_value().slot_values().len() == key.slots
-        &&& meta.key.slots() == key.slots
+        &&& head.floor.id() == self.shared@.constant().cycle_floor_id
+        &&& view.contains(self.shared@.constant().base)
     }
 
     /// Whether an offer receipt authentically published `item` on this session's queue.
     pub closed spec fn published_offer(&self, receipt: &MpOfferReceipt<T, S>, item: T) -> bool {
-        let key = self.shared.constant();
+        let key = self.shared@.constant();
         &&& receipt.tail_word == key.words.tail()
         &&& receipt.item == Some(item)
         &&& 0 <= receipt.position
@@ -283,7 +381,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
 
     /// Whether a fill receipt authentically bound `moved` published items and call boundaries to this session.
     pub closed spec fn published_fill(&self, receipt: &MpFillReceipt<T, S>, moved: nat) -> bool {
-        let key = self.shared.constant();
+        let key = self.shared@.constant();
         &&& receipt.tail_word == key.words.tail()
         &&& receipt.count == moved
         &&& receipt.end_view.contains(receipt.start_view)
@@ -308,7 +406,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         idx: int,
         item: T,
     ) -> bool {
-        let key = self.shared.constant();
+        let key = self.shared@.constant();
         &&& receipt.tail_word == key.words.tail()
         &&& receipt.entries.contains_key(idx)
         &&& receipt.entries[idx].1 == item
@@ -325,7 +423,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
 
     /// The invariant namespace of this live session.
     pub closed spec fn namespace(&self) -> int {
-        self.shared.namespace()
+        self.shared@.namespace()
     }
 
     /// Transfers `matches_queue` to any producer issued by the same queue.
@@ -339,6 +437,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             queue.issued_producer(producer),
         ensures
             self.matches_producer(producer),
+            producer.mp_ready(),
     {
         queue.producer_origin(producer);
     }
@@ -354,6 +453,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             origin.shares_producer(cloned),
         ensures
             self.matches_producer(cloned),
+            cloned.mp_ready(),
     {
         origin.shared_origin(cloned);
     }
@@ -369,8 +469,12 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             queue.issued_consumer(consumer),
         ensures
             self.matches_consumer(consumer),
+            queue.mp_ready() ==> consumer.mp_ready(),
     {
         queue.consumer_origin(consumer);
+        if queue.mp_ready() {
+            consumer.bind_mp_ready_from_queue(queue);
+        }
     }
 
     /// Transfers `matches_consumer` to a clone of an already-bound multi-consumer handle.
@@ -384,8 +488,24 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             origin.shares_consumer(cloned),
         ensures
             self.matches_consumer(cloned),
+            origin.mp_ready() ==> cloned.mp_ready(),
     {
         origin.shared_origin(cloned);
+    }
+
+    /// Transfers `matches_consumer` across `&mut self` updates on the same consumer handle.
+    pub proof fn bind_same_consumer<C: Role>(
+        &self,
+        prior: &Consumer<T, C, S>,
+        next: &Consumer<T, C, S>,
+    )
+        requires
+            self.matches_consumer(prior),
+            next.same_handle_as(prior),
+        ensures
+            self.matches_consumer(next),
+    {
+        next.bind_same_handle(prior);
     }
 
     /// Registers a peer producer observer from any active observer (at any floor `>= 0`),
@@ -411,7 +531,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             out.1.is_initial() == existing.is_initial(),
         opens_invariants [self.namespace()]
     {
-        let tracked (kept, peer) = live_enter_peer_observer(&self.shared, credit, existing.inner, view);
+        let tracked (kept, peer) = live_enter_peer_observer(self.shared.borrow(), credit, existing.inner, view);
         (MpCycleObserver { inner: kept }, MpCycleObserver { inner: peer })
     }
 
@@ -439,7 +559,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         opens_invariants [self.namespace()]
     {
         let tracked (kept, peer) = live_enter_peer_observer_at_head(
-            &self.shared, credit, existing.inner, head_obs.inner, view,
+            self.shared.borrow(), credit, existing.inner, head_obs.inner, view,
         );
         (MpCycleObserver { inner: kept }, MpCycleObserver { inner: peer })
     }
@@ -465,7 +585,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         opens_invariants [self.namespace()]
     {
         let tracked inner = advance_observer_with_head(
-            &self.shared, credit, obs.inner, head_obs.inner, view,
+            self.shared.borrow(), credit, obs.inner, head_obs.inner, view,
         );
         MpCycleObserver { inner }
     }
@@ -484,7 +604,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             retired.share() == obs.share(),
         opens_invariants [self.namespace()]
     {
-        let tracked inner = live_leave_observer(&self.shared, credit, obs.inner);
+        let tracked inner = live_leave_observer(self.shared.borrow(), credit, obs.inner);
         MpObserverShare { inner }
     }
 
@@ -507,33 +627,193 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         opens_invariants [self.namespace()]
     {
         let tracked inner = live_reclaim_observer_share(
-            &self.shared, credit, obs.inner, retired.inner, view,
+            self.shared.borrow(), credit, obs.inner, retired.inner, view,
         );
         MpCycleObserver { inner }
     }
 
-    /// Mints an authenticated head observation from the consumer head's latest published position.
-    pub proof fn observe_head_from_consumer(
+    /// Binds a consumer-produced [`MpDequeue`] receipt to this live session.
+    pub proof fn bind_dequeue<C: Role>(
+        &self,
+        consumer: &Consumer<T, C, S>,
+        deq: &MpDequeue<T, S>,
+    )
+        requires
+            self.matches_consumer(consumer),
+            deq.matches_consumer(consumer),
+        ensures
+            self.dequeued(deq),
+    {}
+
+    /// Binds a consumer-produced [`MpHeadObservation`] to this live session.
+    pub proof fn bind_head_observation<C: Role>(
+        &self,
+        consumer: &Consumer<T, C, S>,
+        head_obs: &MpHeadObservation,
+    )
+        requires
+            self.matches_consumer(consumer),
+            head_obs.matches_consumer(consumer),
+        ensures
+            self.head_observation_valid(head_obs),
+    {}
+
+    /// Authenticates that a dequeued item at `offer.slot_position()` equals the offered item.
+    pub proof fn dequeued_matches_offer(
         tracked &self,
         tracked credit: OpenInvariantCredit,
-        tracked head: &MpConsumerHead<T, S>,
-        tracked obs: &MpCycleObserver,
-        view: ThreadView,
-    ) -> (tracked head_obs: MpHeadObservation)
+        tracked deq: &MpDequeue<T, S>,
+        tracked offer: &MpOfferReceipt<T, S>,
+        offered: T,
+    )
         requires
-            self.consumer_head_ready(head, view),
-            self.observer_ready(obs, view),
+            self.dequeued(deq),
+            self.published_offer(offer, offered),
+            deq.position() == offer.slot_position(),
         ensures
-            self.head_observation_ok(&head_obs, obs),
-            head_obs.position() == head.head_pos(),
-            head_obs.seen_at() == head.head_view(),
-            view.contains(head_obs.seen_at()),
+            deq.item() == offered,
         opens_invariants [self.namespace()]
     {
-        let tracked inner = live_observe_head_from_consumer(
-            &self.shared, credit, &head.inner.head_tok, &obs.inner,
+        let tracked pr = offer.pub_receipt.tracked_borrow();
+        authenticate_pub_unique(self.shared.borrow(), credit, &deq.receipt, pr);
+    }
+
+    /// Authenticates that a dequeued item at `fill.slot_position(idx)` equals the filled item.
+    pub proof fn dequeued_matches_fill_at(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked deq: &MpDequeue<T, S>,
+        tracked fill: &MpFillReceipt<T, S>,
+        idx: int,
+        filled: T,
+    )
+        requires
+            self.dequeued(deq),
+            self.published_fill_at(fill, idx, filled),
+            deq.position() == fill.slot_position(idx),
+        ensures
+            deq.item() == filled,
+        opens_invariants [self.namespace()]
+    {
+        let tracked pr = fill.pub_receipts.tracked_borrow(idx);
+        authenticate_pub_unique(self.shared.borrow(), credit, &deq.receipt, pr);
+    }
+
+    /// Authenticates that a single consumer's currently held front item (from `peek` or a
+    /// `drain_while` stop) at `offer.slot_position()` equals the offered item.
+    pub proof fn mp_held_matches_offer(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked consumer: &Consumer<T, Single, S>,
+        tracked offer: &MpOfferReceipt<T, S>,
+        offered: T,
+        view: ThreadView,
+    )
+        requires
+            self.matches_consumer(consumer),
+            consumer.mp_attached_at(view),
+            consumer.mp_held_item().is_some(),
+            self.published_offer(offer, offered),
+            consumer.mp_consumed() == offer.slot_position(),
+        ensures
+            consumer.mp_held_item() == Some(offered),
+        opens_invariants [self.namespace()]
+    {
+        let tracked held_pr = consumer.borrow_mp_held_receipt(view);
+        let tracked pr = offer.pub_receipt.tracked_borrow();
+        authenticate_pub_unique(self.shared.borrow(), credit, held_pr, pr);
+    }
+
+    /// Authenticates that a single consumer's currently held front item (from `peek` or a
+    /// `drain_while` stop) at `fill.slot_position(idx)` equals the filled item.
+    pub proof fn mp_held_matches_fill_at(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked consumer: &Consumer<T, Single, S>,
+        tracked fill: &MpFillReceipt<T, S>,
+        idx: int,
+        filled: T,
+        view: ThreadView,
+    )
+        requires
+            self.matches_consumer(consumer),
+            consumer.mp_attached_at(view),
+            consumer.mp_held_item().is_some(),
+            self.published_fill_at(fill, idx, filled),
+            consumer.mp_consumed() == fill.slot_position(idx),
+        ensures
+            consumer.mp_held_item() == Some(filled),
+        opens_invariants [self.namespace()]
+    {
+        let tracked held_pr = consumer.borrow_mp_held_receipt(view);
+        let tracked pr = fill.pub_receipts.tracked_borrow(idx);
+        authenticate_pub_unique(self.shared.borrow(), credit, held_pr, pr);
+    }
+
+    /// Clones a valid head observation for any active observer whose floor is at or below the observed head.
+    pub proof fn clone_head_observation(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked head_obs: &MpHeadObservation,
+        tracked obs: &MpCycleObserver,
+        view: ThreadView,
+    ) -> (tracked copy: MpHeadObservation)
+        requires
+            self.head_observation_valid(head_obs),
+            self.observer_ready(obs, view),
+            obs.floor() <= head_obs.position(),
+        ensures
+            self.head_observation_valid(&copy),
+            self.head_observation_ok(&copy, obs),
+            copy.position() == head_obs.position(),
+            copy.seen_at() == head_obs.seen_at(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked inner = clone_head_read(
+            self.shared.borrow(), credit, &head_obs.inner, &obs.inner,
         );
-        MpHeadObservation { inner }
+        MpHeadObservation { inner, prior_bound: None }
+    }
+
+    /// Orders an earlier head observation at or below a later consumer head release's prior position.
+    pub proof fn head_observation_order(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked earlier: &MpHeadObservation,
+        tracked later: &MpHeadObservation,
+    )
+        requires
+            self.head_observation_valid(earlier),
+            self.head_observation_valid(later),
+            later.release_before() matches Some(b) && b.contains(earlier.seen_at()),
+        ensures
+            later.prior_position().is_some(),
+            earlier.position() <= later.prior_position().unwrap(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked sb = later.prior_bound.tracked_borrow();
+        live_head_bound_order(self.shared.borrow(), credit, &earlier.inner, sb);
+    }
+
+    /// Orders any observer ready at `obs_view` at or below a later consumer head release's prior position.
+    pub proof fn head_observation_after_observer(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked obs: &MpCycleObserver,
+        tracked head_obs: &MpHeadObservation,
+        obs_view: ThreadView,
+    )
+        requires
+            self.observer_ready(obs, obs_view),
+            self.head_observation_valid(head_obs),
+            head_obs.release_before() matches Some(b) && b.contains(obs_view),
+        ensures
+            head_obs.prior_position().is_some(),
+            obs.floor() <= head_obs.prior_position().unwrap(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked sb = head_obs.prior_bound.tracked_borrow();
+        live_head_bound_after_observer(self.shared.borrow(), credit, &obs.inner, sb, obs_view);
     }
 
     /// Slides the shared cycle floor up to `new_floor` when a sole observer holds the full quorum,
@@ -551,7 +831,6 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             old(obs).is_sole(),
             self.consumer_head_ready(old(head), view),
             old(head).cycle_floor() <= new_floor <= old(obs).floor(),
-            new_floor <= old(head).head_pos(),
         ensures
             self.observer_ready(final(obs), view),
             final(obs).id() == old(obs).id(),
@@ -559,17 +838,13 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             final(obs).share() == old(obs).share(),
             final(obs).is_sole(),
             self.consumer_head_ready(final(head), view),
-            final(head).head_pos() == old(head).head_pos(),
-            final(head).head_view() == old(head).head_view(),
-            final(head).gen_consumed() == old(head).gen_consumed(),
-            final(head).gen_stamp() == old(head).gen_stamp(),
             final(head).cycle_floor() == new_floor,
             self.owns_budget(&replenished),
             replenished.remaining() == (new_floor - old(head).cycle_floor()) as nat,
         opens_invariants [self.namespace()]
     {
         let tracked inner = live_slide_cycle_floor_sole(
-            &self.shared, credit, &mut obs.inner, &mut head.inner.head_tok, new_floor,
+            self.shared.borrow(), credit, &mut obs.inner, &mut head.floor, new_floor, view,
         );
         MpCycleBudget { inner }
     }
@@ -592,7 +867,6 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.consumer_head_ready(old(head), view),
             old(head).cycle_floor() <= new_floor <= obs1.floor(),
             new_floor <= obs2.floor(),
-            new_floor <= old(head).head_pos(),
         ensures
             self.observer_ready(&out.0, view),
             out.0.id() == obs1.id(),
@@ -603,17 +877,13 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             out.1.floor() == obs2.floor(),
             out.1.share() == obs2.share(),
             self.consumer_head_ready(final(head), view),
-            final(head).head_pos() == old(head).head_pos(),
-            final(head).head_view() == old(head).head_view(),
-            final(head).gen_consumed() == old(head).gen_consumed(),
-            final(head).gen_stamp() == old(head).gen_stamp(),
             final(head).cycle_floor() == new_floor,
             self.owns_budget(&out.2),
             out.2.remaining() == (new_floor - old(head).cycle_floor()) as nat,
         opens_invariants [self.namespace()]
     {
         let tracked (o1, o2, extra) = live_slide_cycle_floor_pair(
-            &self.shared, credit, obs1.inner, obs2.inner, &mut head.inner.head_tok, new_floor,
+            self.shared.borrow(), credit, obs1.inner, obs2.inner, &mut head.floor, new_floor, view,
         );
         (MpCycleObserver { inner: o1 }, MpCycleObserver { inner: o2 }, MpCycleBudget { inner: extra })
     }
@@ -639,7 +909,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         let tracked sb2 = second.start_bound.tracked_borrow();
         ThreadView::contains_trans(second.start_view, first.end_view, er1.1@.0.observation().seen);
         fifo_order_positions(
-            &self.shared, credit, er1, sb2, first.position, second.position,
+            self.shared.borrow(), credit, er1, sb2, first.position, second.position,
         );
     }
 
@@ -665,7 +935,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         let tracked sb2 = second.start_bound.tracked_borrow();
         ThreadView::contains_trans(second.start_view, first.end_view, er1.1@.0.observation().seen);
         fifo_order_positions(
-            &self.shared, credit, er1, sb2, first.position, second.entries[0].0,
+            self.shared.borrow(), credit, er1, sb2, first.position, second.entries[0].0,
         );
     }
 
@@ -691,7 +961,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         let tracked sb2 = second.start_bound.tracked_borrow();
         ThreadView::contains_trans(second.start_view, first.end_view, er1.1@.0.observation().seen);
         fifo_order_positions(
-            &self.shared, credit, er1, sb2, first.entries[(moved - 1) as int].0, second.position,
+            self.shared.borrow(), credit, er1, sb2, first.entries[(moved - 1) as int].0, second.position,
         );
     }
 
@@ -718,7 +988,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         let tracked sb2 = second.start_bound.tracked_borrow();
         ThreadView::contains_trans(second.start_view, first.end_view, er1.1@.0.observation().seen);
         fifo_order_positions(
-            &self.shared, credit, er1, sb2,
+            self.shared.borrow(), credit, er1, sb2,
             first.entries[(moved1 - 1) as int].0, second.entries[0].0,
         );
     }
@@ -748,7 +1018,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     {
         let tracked tok1 = first.pos_tok.tracked_take();
         let tracked tok2 = second.pos_tok.tracked_borrow();
-        let tracked tok1_back = distinct_pub_positions(&self.shared, credit, tok1, tok2);
+        let tracked tok1_back = distinct_pub_positions(self.shared.borrow(), credit, tok1, tok2);
         first.pos_tok = Some(tok1_back);
     }
 
@@ -771,7 +1041,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     {
         let tracked pr1 = first.pub_receipt.tracked_borrow();
         let tracked pr2 = second.pub_receipt.tracked_borrow();
-        authenticate_pub_unique(&self.shared, credit, pr1, pr2);
+        authenticate_pub_unique(self.shared.borrow(), credit, pr1, pr2);
     }
 
     /// Bounds an accepted offer's logical position from above using the caller's held budget share
@@ -795,7 +1065,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         opens_invariants [self.namespace()]
     {
         let tracked er = receipt.end_read.tracked_borrow();
-        tail_read_budget_upper_bound(&self.shared, credit, &head.inner.head_tok, &budget.inner, er);
+        tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, er);
     }
 
     /// Advances a ready observer witness to any later thread view.
@@ -811,7 +1081,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         ensures
             self.observer_ready(obs, new_view),
     {
-        ThreadView::contains_trans(new_view, old_view, self.shared.constant().base);
+        ThreadView::contains_trans(new_view, old_view, self.shared@.constant().base);
         if let Some(hr) = obs.inner.anchor {
             ThreadView::contains_trans(new_view, old_view, hr.1@.0.observation().seen);
         }
@@ -830,17 +1100,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         ensures
             self.consumer_head_ready(head, new_view),
     {
-        let key = self.shared.constant();
-        let cursor = head.inner;
-        ThreadView::contains_trans(new_view, old_view, key.base);
-        ThreadView::contains_trans(new_view, old_view, cursor.head_tok@.head_view);
-        ThreadView::contains_trans(new_view, old_view, cursor.head_tok@.gen_cover_view);
-        ThreadView::contains_trans(new_view, old_view, cursor.reader@.floor);
-        ThreadView::contains_trans(new_view, old_view, cursor.gen_receipt.1@.1.owner.1@.initialized_at());
-        assert forall |i: usize| i < key.slots && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
-            new_view.contains(cursor.head_tok@.gen_vacated[i].seen) by {
-            ThreadView::contains_trans(new_view, old_view, cursor.head_tok@.gen_vacated[i].seen);
-        };
+        ThreadView::contains_trans(new_view, old_view, self.shared@.constant().base);
     }
 
     pub(super) proof fn open_producer_head_call(
@@ -853,10 +1113,10 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.matches_producer(producer),
             self.observer_ready(observer, view),
         ensures
-            (*producer.arc()).head_counter().loc() == self.shared.constant().words.head(),
-            self.shared.constant().observer.is_none(),
-            self.shared.constant().observer_ready(observer.inner, view),
-            self.shared.namespace() == self.namespace(),
+            (*producer.arc()).head_counter().loc() == self.shared@.constant().words.head(),
+            self.shared@.constant().observer.is_none(),
+            self.shared@.constant().observer_ready(observer.inner, view),
+            self.shared@.namespace() == self.namespace(),
     {}
 
     pub(super) proof fn close_producer_head_call(
@@ -866,15 +1126,16 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         view: ThreadView,
     ) -> (tracked head_obs: MpHeadObservation)
         requires
-            self.shared.constant().observer_ready(observer.inner, view),
-            self.shared.constant().head_read_ok(head_read, observer.inner),
+            self.shared@.constant().observer_ready(observer.inner, view),
+            self.shared@.constant().head_read_ok(head_read, observer.inner),
             view.contains(head_read.1@.0.observation().seen),
         ensures
             self.observer_ready(observer, view),
+            self.head_observation_valid(&head_obs),
             self.head_observation_ok(&head_obs, observer),
             view.contains(head_obs.seen_at()),
     {
-        MpHeadObservation { inner: head_read }
+        MpHeadObservation { inner: head_read, prior_bound: None }
     }
 
     pub(super) proof fn open_producer_call(
@@ -890,117 +1151,17 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.observer_ready(observer, view),
         ensures
             (*producer.arc()).live_mp_ready(
-                &self.shared,
+                &self.shared@,
                 match &self.ring {
-                    Some(r) => Some(r),
+                    Some(r) => Some(&r@),
                     None => None,
                 },
             ),
-            self.shared.constant().observer.is_none(),
-            self.shared.constant().observer_ready(observer.inner, view),
-            budget_id(budget.inner) == self.shared.constant().cycle.id(),
+            self.shared@.constant().observer.is_none(),
+            self.shared@.constant().observer_ready(observer.inner, view),
+            budget_id(budget.inner) == self.shared@.constant().cycle.id(),
             budget_count(budget.inner) == budget.remaining(),
-            self.shared.constant().words.bounded() == self.is_bounded(),
-    {}
-
-    pub(super) proof fn open_consumer_call<C: Role>(
-        &self,
-        consumer: &Consumer<T, C, S>,
-        head: &MpConsumerHead<T, S>,
-        view: ThreadView,
-    )
-        requires
-            self.matches_consumer(consumer),
-            self.consumer_head_ready(head, view),
-        ensures
-            (*consumer.arc()).live_publication_ready(&self.shared),
-            self.shared.constant().observer.is_none(),
-            self.shared.constant().consumer_cursor_ready(head.inner, view),
-            head.inner.head_tok@.head_pos == 2 * head.inner.head_tok@.gen_consumed,
-            self.shared.constant().words.bounded() ==> {
-                &&& (*consumer.arc()).retains_first_chunk(
-                    self.shared.constant().first_pointer, self.shared.constant().first_slots,
-                )
-                &&& (*consumer.arc()).bounded_lease() == self.shared.constant().bounded_lease.unwrap()
-                &&& head.inner.gen_receipt.1@.1.pointer == self.shared.constant().first_pointer
-                &&& head.inner.gen_receipt.1@.1.owner.1@ == (*consumer.arc()).bounded_lease()
-                &&& head.inner.gen_receipt.1@.1.owner.0.is_none()
-            },
-            !self.shared.constant().words.bounded() ==> {
-                &&& head.inner.head_chunk matches Some(hc) && hc.id() == (*consumer.arc()).head_chunk_id()
-                &&& head.inner.gen_receipt.1@.1.owner.0 == Some(head.inner.gen_receipt.1@.1.owner.1@)
-            },
-            head.inner.gen_receipt.1@.1.owner.1@.binds(head.inner.gen_receipt.1@.1.pointer),
-            head.inner.gen_receipt.1@.1.owner.1@.chunk_value().slot_values().len() == self.shared.constant().slots,
-            head.inner.gen_receipt.1@.1.key.slots() == self.shared.constant().slots,
-            head.head_pos() == head.inner.head_tok@.head_pos,
-            head.gen_consumed() == head.inner.head_tok@.gen_consumed,
-            head.cycle_floor() == head.inner.head_tok@.cycle_floor,
-    {}
-
-    pub(super) proof fn open_offer_hint(
-        &self,
-        receipt: &MpOfferReceipt<T, S>,
-        obs: &MpCycleObserver,
-        view: ThreadView,
-    )
-        requires
-            receipt.accepted(),
-            self.published_offer(receipt, receipt.item().unwrap()),
-            view.contains(receipt.completed_at()),
-            self.observer_ready(obs, view),
-        ensures
-            receipt.item().is_some(),
-            receipt.pub_receipt.is_some(),
-            observations::pub_issued(receipt.pub_receipt.unwrap(), self.shared.constant().pub_log),
-            receipt.pub_receipt.unwrap().1@.0 == receipt.slot_position(),
-            receipt.pub_receipt.unwrap().1@.3 == receipt.item().unwrap(),
-            receipt.completed_at().contains(receipt.pub_receipt.unwrap().1@.4),
-            self.shared.constant().observer_ready(obs.inner, view),
-            obs_floor(obs.inner.token) == obs.floor(),
-    {}
-
-    pub(super) proof fn close_consumer_call<C: Role>(
-        &self,
-        consumer: &Consumer<T, C, S>,
-        head: &MpConsumerHead<T, S>,
-        head_obs: Option<&MpHeadObservation>,
-        obs_hint: Option<&MpCycleObserver>,
-        view: ThreadView,
-    )
-        requires
-            self.matches_consumer(consumer),
-            self.shared.constant().consumer_cursor_ready(head.inner, view),
-            head.inner.head_tok@.head_pos == 2 * head.inner.head_tok@.gen_consumed,
-            self.shared.constant().words.bounded() ==> {
-                &&& (*consumer.arc()).retains_first_chunk(
-                    self.shared.constant().first_pointer, self.shared.constant().first_slots,
-                )
-                &&& (*consumer.arc()).bounded_lease() == self.shared.constant().bounded_lease.unwrap()
-                &&& head.inner.gen_receipt.1@.1.pointer == self.shared.constant().first_pointer
-                &&& head.inner.gen_receipt.1@.1.owner.1@ == (*consumer.arc()).bounded_lease()
-                &&& head.inner.gen_receipt.1@.1.owner.0.is_none()
-            },
-            !self.shared.constant().words.bounded() ==> {
-                &&& head.inner.head_chunk matches Some(hc) && hc.id() == (*consumer.arc()).head_chunk_id()
-                &&& head.inner.gen_receipt.1@.1.owner.0 == Some(head.inner.gen_receipt.1@.1.owner.1@)
-            },
-            head.inner.gen_receipt.1@.1.owner.1@.binds(head.inner.gen_receipt.1@.1.pointer),
-            head.inner.gen_receipt.1@.1.owner.1@.chunk_value().slot_values().len() == self.shared.constant().slots,
-            head.inner.gen_receipt.1@.1.key.slots() == self.shared.constant().slots,
-            (head_obs, obs_hint) matches (Some(ho), Some(obs)) ==>
-                self.shared.constant().head_read_ok(ho.inner, obs.inner),
-        ensures
-            self.consumer_head_ready(head, view),
-            head.head_pos() == head.inner.head_tok@.head_pos,
-            head.head_view() == head.inner.head_tok@.head_view,
-            head.cycle_floor() == head.inner.head_tok@.cycle_floor,
-            head.gen_consumed() == head.inner.head_tok@.gen_consumed,
-            head_obs matches Some(ho) ==> {
-                &&& ho.position() == ho.inner.1@.1
-                &&& ho.seen_at() == ho.inner.1@.0.observation().seen
-                &&& (obs_hint matches Some(obs) ==> self.head_observation_ok(ho, obs))
-            },
+            self.shared@.constant().words.bounded() == self.is_bounded(),
     {}
 
     pub(super) proof fn close_offer_call(
@@ -1017,8 +1178,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     ) -> (tracked receipt: MpOfferReceipt<T, S>)
         requires
             end_view.contains(start_view),
-            self.shared.constant().observer_ready(observer.inner, end_view),
-            budget_id(budget.inner) == self.shared.constant().cycle.id(),
+            self.shared@.constant().observer_ready(observer.inner, end_view),
+            budget_id(budget.inner) == self.shared@.constant().cycle.id(),
             event.is_some() == result.is_ok(),
             start_bound.is_some() == result.is_ok(),
             end_read.is_some() == result.is_ok(),
@@ -1027,19 +1188,19 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
                 let sb = start_bound.unwrap();
                 let er = end_read.unwrap();
                 let p = published_pos(sent);
-                &&& published_on_tail(sent, self.shared.constant().words.tail())
+                &&& published_on_tail(sent, self.shared@.constant().words.tail())
                 &&& published_item(sent, item)
                 &&& 0 <= p
-                &&& observations::pub_issued(sent.auth.0, self.shared.constant().pub_log)
+                &&& observations::pub_issued(sent.auth.0, self.shared@.constant().pub_log)
                 &&& sent.auth.0.1@.0 == p
                 &&& sent.auth.0.1@.3 == item
                 &&& sent.auth.0.1@.4 == end_view
-                &&& sent.auth.1.instance_id() == self.shared.constant().pub_slots.id()
+                &&& sent.auth.1.instance_id() == self.shared@.constant().pub_slots.id()
                 &&& sent.auth.1.element() == p
-                &&& observations::start_bound_issued(sb, self.shared.constant().start_bounds)
+                &&& observations::start_bound_issued(sb, self.shared@.constant().start_bounds)
                 &&& sb.1@.0 == start_view
                 &&& sb.1@.2 == 2 * p
-                &&& observations::issued(er, self.shared.constant().tail_reads)
+                &&& observations::issued(er, self.shared@.constant().tail_reads)
                 &&& end_view.contains(er.1@.0.observation().seen)
                 &&& 2 * p + 1 <= er.1@.1
             },
@@ -1063,7 +1224,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             let tracked Published { auth: (pr, pt), .. } = sent;
             ThreadView::contains_refl(end_view);
             MpOfferReceipt {
-                tail_word: self.shared.constant().words.tail(),
+                tail_word: self.shared@.constant().words.tail(),
                 start_view,
                 end_view,
                 position,
@@ -1076,7 +1237,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             }
         } else {
             MpOfferReceipt {
-                tail_word: self.shared.constant().words.tail(),
+                tail_word: self.shared@.constant().words.tail(),
                 start_view,
                 end_view,
                 position: 0int,
@@ -1105,22 +1266,22 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     ) -> (tracked receipt: MpFillReceipt<T, S>)
         requires
             end_view.contains(start_view),
-            self.shared.constant().observer_ready(observer.inner, end_view),
-            budget_id(budget.inner) == self.shared.constant().cycle.id(),
+            self.shared@.constant().observer_ready(observer.inner, end_view),
+            budget_id(budget.inner) == self.shared@.constant().cycle.id(),
             0 <= moved <= old_items@.len(),
             allocated_capacity(final_items) == allocated_capacity(old_items),
             forall |i: int| #[trigger] events.contains_key(i) <==> 0 <= i < moved,
             forall |i: int| #[trigger] events.contains_key(i) ==> {
                 let sent = events[i];
                 let p = published_pos(sent);
-                &&& published_on_tail(sent, self.shared.constant().words.tail())
+                &&& published_on_tail(sent, self.shared@.constant().words.tail())
                 &&& published_item(sent, old_items@[i])
                 &&& 0 <= p
-                &&& observations::pub_issued(sent.auth.0, self.shared.constant().pub_log)
+                &&& observations::pub_issued(sent.auth.0, self.shared@.constant().pub_log)
                 &&& sent.auth.0.1@.0 == p
                 &&& sent.auth.0.1@.3 == old_items@[i]
                 &&& end_view.contains(sent.auth.0.1@.4)
-                &&& sent.auth.1.instance_id() == self.shared.constant().pub_slots.id()
+                &&& sent.auth.1.instance_id() == self.shared@.constant().pub_slots.id()
                 &&& sent.auth.1.element() == p
             },
             forall |i: int, j: int| 0 <= i < j < moved ==>
@@ -1130,10 +1291,10 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             moved > 0 ==> {
                 let sb = start_bound.unwrap();
                 let er = end_read.unwrap();
-                &&& observations::start_bound_issued(sb, self.shared.constant().start_bounds)
+                &&& observations::start_bound_issued(sb, self.shared@.constant().start_bounds)
                 &&& sb.1@.0 == start_view
                 &&& sb.1@.2 == 2 * published_pos(events[0])
-                &&& observations::issued(er, self.shared.constant().tail_reads)
+                &&& observations::issued(er, self.shared@.constant().tail_reads)
                 &&& end_view.contains(er.1@.0.observation().seen)
                 &&& 2 * published_pos(events[moved - 1]) + 1 <= er.1@.1
             },
@@ -1159,10 +1320,10 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             |i: int| (published_pos(events[i]), old_items@[i]),
         );
         let tracked (pub_receipts, pos_toks) = extract_fill_auth(
-            self.shared.constant(), events, old_items@, end_view, moved as nat,
+            self.shared@.constant(), events, old_items@, end_view, moved as nat,
         );
         let tracked receipt = MpFillReceipt {
-            tail_word: self.shared.constant().words.tail(),
+            tail_word: self.shared@.constant().words.tail(),
             start_view,
             end_view,
             count: moved as nat,
@@ -1312,32 +1473,298 @@ impl MpHeadObservation {
     pub closed spec fn seen_at(&self) -> ThreadView {
         self.inner.1@.0.observation().seen
     }
+
+    /// Starting view of the consumer head release that produced this observation, if any.
+    pub closed spec fn release_before(&self) -> Option<ThreadView> {
+        match self.prior_bound {
+            Some(sb) => Some(sb.1@.0),
+            None => None,
+        }
+    }
+
+    /// Prior head counter position before the consumer head release, if any.
+    pub closed spec fn prior_position(&self) -> Option<int> {
+        match self.prior_bound {
+            Some(sb) => Some(sb.1@.2),
+            None => None,
+        }
+    }
+
+    /// Whether this head observation was issued by `consumer`'s live-MP protocol.
+    pub closed spec fn matches_consumer<T, C: Role, S: SlotStorage<T>>(
+        &self,
+        consumer: &Consumer<T, C, S>,
+    ) -> bool {
+        &&& consumer.arc().mp_attached()
+        &&& ({
+            let key = consumer.arc().mp_live_shared().constant();
+            let (ev, pos) = self.inner.1@;
+            &&& observations::issued(self.inner, key.head_reads)
+            &&& ev.observation().word == key.words.head()
+            &&& ev.observation().seen.contains(key.base)
+            &&& ev.observation().seen.contains(ev.observation().message)
+            &&& represents(ev.observation().ticket, pos)
+            &&& pos % 2 == 0
+            &&& (self.prior_bound matches Some(sb) ==>
+                observations::start_bound_issued(sb, key.head_bounds))
+        })
+    }
+
+    pub(in crate::queues) proof fn from_head_release<T, C: Role, S: SlotStorage<T>>(
+        consumer: &Consumer<T, C, S>,
+        tracked inner: HeadRead,
+        tracked prior_bound: Option<StartBound>,
+    ) -> (tracked obs: Self)
+        requires
+            consumer.arc().mp_attached(),
+            ({
+                let key = consumer.arc().mp_live_shared().constant();
+                let (ev, pos) = inner.1@;
+                &&& observations::issued(inner, key.head_reads)
+                &&& ev.observation().word == key.words.head()
+                &&& ev.observation().seen.contains(key.base)
+                &&& ev.observation().seen.contains(ev.observation().message)
+                &&& represents(ev.observation().ticket, pos)
+                &&& pos % 2 == 0
+                &&& (prior_bound matches Some(sb) ==>
+                    observations::start_bound_issued(sb, key.head_bounds))
+            }),
+        ensures
+            obs.matches_consumer(consumer),
+            obs.position() == inner.1@.1,
+            obs.seen_at() == inner.1@.0.observation().seen,
+            obs.release_before() == match prior_bound {
+                Some(sb) => Some(sb.1@.0),
+                None => None,
+            },
+            obs.prior_position() == match prior_bound {
+                Some(sb) => Some(sb.1@.2),
+                None => None,
+            },
+    {
+        Self { inner, prior_bound }
+    }
+
+    pub(in crate::queues) proof fn combine_passes<T, C: Role, S: SlotStorage<T>>(
+        consumer: &Consumer<T, C, S>,
+        tracked first: Self,
+        tracked last: Self,
+    ) -> (tracked combined: Self)
+        requires
+            first.matches_consumer(consumer),
+            last.matches_consumer(consumer),
+        ensures
+            combined.matches_consumer(consumer),
+            combined.position() == last.position(),
+            combined.seen_at() == last.seen_at(),
+            combined.release_before() == first.release_before(),
+            combined.prior_position() == first.prior_position(),
+    {
+        Self { inner: last.inner, prior_bound: first.prior_bound }
+    }
+
+    pub(in crate::queues) proof fn same_handle_matches<T, C: Role, S: SlotStorage<T>>(
+        &self,
+        a: &Consumer<T, C, S>,
+        b: &Consumer<T, C, S>,
+    )
+        requires
+            self.matches_consumer(a),
+            b.same_handle_as(a),
+        ensures
+            self.matches_consumer(b),
+    {
+        b.bind_same_handle(a);
+    }
+}
+
+impl<T, S: SlotStorage<T>> MpDequeue<T, S> {
+    /// Logical FIFO slot position of the consumed item.
+    pub closed spec fn position(&self) -> int {
+        self.receipt.1@.0
+    }
+
+    /// Value of the consumed item.
+    pub closed spec fn item(&self) -> T {
+        self.receipt.1@.3
+    }
+
+    /// Thread view at which this item was published.
+    pub closed spec fn published_view(&self) -> ThreadView {
+        self.receipt.1@.4
+    }
+
+    /// Whether this consumption receipt was issued by `consumer`'s live-MP protocol.
+    pub closed spec fn matches_consumer<C: Role>(&self, consumer: &Consumer<T, C, S>) -> bool {
+        &&& consumer.arc().mp_attached()
+        &&& observations::pub_issued(self.receipt, consumer.arc().mp_live_shared().constant().pub_log)
+        &&& 0 <= self.receipt.1@.0
+    }
+
+    pub(in crate::queues) proof fn from_pub_receipt<C: Role>(
+        consumer: &Consumer<T, C, S>,
+        tracked receipt: PubReceipt<T>,
+    ) -> (tracked deq: Self)
+        requires
+            consumer.arc().mp_attached(),
+            observations::pub_issued(receipt, consumer.arc().mp_live_shared().constant().pub_log),
+            0 <= receipt.1@.0,
+        ensures
+            deq.matches_consumer(consumer),
+            deq.position() == receipt.1@.0,
+            deq.item() == receipt.1@.3,
+            deq.published_view() == receipt.1@.4,
+    {
+        Self { receipt, _storage: PhantomData }
+    }
+
+    pub(in crate::queues) proof fn same_handle_matches<C: Role>(
+        &self,
+        a: &Consumer<T, C, S>,
+        b: &Consumer<T, C, S>,
+    )
+        requires
+            self.matches_consumer(a),
+            b.same_handle_as(a),
+        ensures
+            self.matches_consumer(b),
+    {
+        b.bind_same_handle(a);
+    }
+
+    /// Any valid dequeue receipt occupies a non-negative logical FIFO slot position.
+    pub proof fn position_nonneg<C: Role>(&self, consumer: &Consumer<T, C, S>)
+        requires
+            self.matches_consumer(consumer),
+        ensures
+            0 <= self.position(),
+    {}
+}
+
+pub(in crate::queues) proof fn wrap_mp_dequeue_map<T, C: Role, S: SlotStorage<T>>(
+    consumer: &Consumer<T, C, S>,
+    tracked raw: Map<int, PubReceipt<T>>,
+    len: int,
+    base_pos: int,
+) -> (tracked wrapped: Map<int, MpDequeue<T, S>>)
+    requires
+        consumer.arc().mp_attached(),
+        0 <= base_pos,
+        0 <= len,
+        forall |i: int| #[trigger] raw.contains_key(i) <==> 0 <= i < len,
+        forall |i: int| 0 <= i < len ==> {
+            let r = #[trigger] raw[i];
+            &&& observations::pub_issued(r, consumer.arc().mp_live_shared().constant().pub_log)
+            &&& r.1@.0 == base_pos + i
+        },
+    ensures
+        forall |i: int| #[trigger] wrapped.contains_key(i) <==> 0 <= i < len,
+        forall |i: int| 0 <= i < len ==> {
+            let d = #[trigger] wrapped[i];
+            &&& d.matches_consumer(consumer)
+            &&& d.position() == base_pos + i
+            &&& d.item() == raw[i].1@.3
+        },
+    decreases len,
+{
+    if len == 0 {
+        Map::tracked_empty()
+    } else {
+        let tracked mut rest = raw;
+        let tracked last = rest.tracked_remove(len - 1);
+        let tracked mut out = wrap_mp_dequeue_map(consumer, rest, len - 1, base_pos);
+        out.tracked_insert(len - 1, MpDequeue::from_pub_receipt(consumer, last));
+        out
+    }
+}
+
+pub(in crate::queues) proof fn append_mp_dequeue_map<T, C: Role, S: SlotStorage<T>>(
+    consumer: &Consumer<T, C, S>,
+    tracked first: &mut Map<int, MpDequeue<T, S>>,
+    first_len: int,
+    tracked second: Map<int, MpDequeue<T, S>>,
+    second_len: int,
+    second_base: int,
+)
+    requires
+        0 <= first_len,
+        0 <= second_len,
+        forall |i: int| #[trigger] old(first).contains_key(i) <==> 0 <= i < first_len,
+        forall |i: int| 0 <= i < first_len ==> (#[trigger] old(first)[i]).matches_consumer(consumer),
+        forall |i: int, j: int| 0 <= i < j < first_len ==>
+            (#[trigger] old(first)[i]).position() < (#[trigger] old(first)[j]).position(),
+        first_len > 0 && second_len > 0 ==> old(first)[first_len - 1].position() < second_base,
+        forall |i: int| #[trigger] second.contains_key(i) <==> 0 <= i < second_len,
+        forall |i: int| 0 <= i < second_len ==> {
+            let d = #[trigger] second[i];
+            &&& d.matches_consumer(consumer)
+            &&& d.position() == second_base + i
+        },
+    ensures
+        forall |i: int| #[trigger] final(first).contains_key(i) <==> 0 <= i < first_len + second_len,
+        forall |i: int| 0 <= i < first_len ==> final(first)[i] == old(first)[i],
+        forall |i: int| 0 <= i < second_len ==> final(first)[first_len + i] == second[i],
+        forall |i: int| 0 <= i < first_len + second_len ==> (#[trigger] final(first)[i]).matches_consumer(consumer),
+        forall |i: int, j: int| 0 <= i < j < first_len + second_len ==>
+            (#[trigger] final(first)[i]).position() < (#[trigger] final(first)[j]).position(),
+    decreases second_len,
+{
+    if second_len > 0 {
+        let ghost orig_first = *first;
+        let tracked mut rest = second;
+        let tracked last = rest.tracked_remove(second_len - 1);
+        append_mp_dequeue_map(consumer, first, first_len, rest, second_len - 1, second_base);
+        let ghost before_ins = *first;
+        first.tracked_insert(first_len + second_len - 1, last);
+        assert forall |i: int| 0 <= i < second_len implies final(first)[first_len + i] == second[i] by {
+            if i < second_len - 1 {
+                assert(before_ins[first_len + i] == rest[i]);
+            }
+        };
+        assert forall |i: int, j: int| 0 <= i < j < first_len + second_len implies
+            (#[trigger] final(first)[i]).position() < (#[trigger] final(first)[j]).position() by {
+            if j == first_len + second_len - 1 {
+                assert(final(first)[j] == last);
+                if i < first_len {
+                    if i < first_len - 1 {
+                        assert(orig_first[i].position() < orig_first[first_len - 1].position());
+                    }
+                    assert(orig_first[first_len - 1].position() < second_base);
+                } else {
+                    let k = i - first_len;
+                    assert(before_ins[first_len + k] == rest[k]);
+                    assert(final(first)[i].position() == second_base + k);
+                }
+            } else {
+                assert(before_ins[i].position() < before_ins[j].position());
+            }
+        };
+    }
+}
+
+pub(in crate::queues) proof fn head_bound_order_in_core<T, S: SlotStorage<T>>(
+    tracked core: &crate::queues::core::Core<T, S>,
+    tracked credit: OpenInvariantCredit,
+    tracked earlier: &HeadRead,
+    tracked later_bound: &StartBound,
+)
+    requires
+        core.mp_attached(),
+        observations::issued(*earlier, core.mp_live_shared().constant().head_reads),
+        observations::start_bound_issued(*later_bound, core.mp_live_shared().constant().head_bounds),
+        later_bound.1@.0.contains(earlier.1@.0.observation().seen),
+    ensures
+        earlier.1@.1 <= later_bound.1@.2,
+    opens_invariants [mp_live_namespace()]
+{
+    let tracked proto = core.borrow_mp_protocol();
+    live_head_bound_order(proto.shared.borrow(), credit, earlier, later_bound);
 }
 
 impl<T, S: SlotStorage<T>> MpConsumerHead<T, S> {
-    /// Latest published consumer head counter position (`2 * items_published`).
-    pub closed spec fn head_pos(&self) -> int {
-        self.inner.head_tok@.head_pos
-    }
-
-    /// Thread view of the latest consumer head release.
-    pub closed spec fn head_view(&self) -> ThreadView {
-        self.inner.head_tok@.head_view
-    }
-
     /// Current shared cycle floor tracked by the session.
     pub closed spec fn cycle_floor(&self) -> int {
-        self.inner.head_tok@.cycle_floor
-    }
-
-    /// Number of logical item positions consumed so far.
-    pub closed spec fn gen_consumed(&self) -> int {
-        self.inner.head_tok@.gen_consumed
-    }
-
-    /// Generation timestamp of the chunk currently held by the consumer cursor.
-    pub closed spec fn gen_stamp(&self) -> nat {
-        self.inner.head_tok@.gen_stamp
+        self.floor@
     }
 }
 
@@ -1410,10 +1837,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
     pub proof fn start_live_mp_growing(
         &self,
         max_pooled: usize,
-        requested_slots: u64,
         tracked start: GrowingStart<T, S>,
-        ns: int,
-        exchange_ns: int,
     ) -> (tracked out: (
         MpLiveSession<T, S>,
         MpCycleBudget,
@@ -1423,16 +1847,10 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
     ))
         requires
             self.starts_growing(max_pooled, start),
-            requested_slots >= 2,
-            self.configured_ring_slots() == crate::queues::queue_utils::rounded_slots(
-                requested_slots,
-            ),
-            ns != exchange_ns,
-            ns != 1,
-            exchange_ns != 1,
         ensures
             out.0.matches_queue(self),
             !out.0.is_bounded(),
+            out.0.namespace() == MP_LIVE_NAMESPACE,
             out.0.window() == 2 * (self.configured_ring_slots() as int - 1),
             out.0.owns_budget(&out.1),
             out.1.remaining() == (MP_TICKET_PERIOD - 1 - out.0.window()) as nat,
@@ -1441,115 +1859,28 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
             out.2.is_sole(),
             out.2.floor() == 0,
             out.0.consumer_head_ready(&out.3, out.4@),
-            out.3.head_pos() == 0,
-            out.3.head_view() == out.4@,
             out.3.cycle_floor() == 0,
-            out.3.gen_consumed() == 0,
     {
         self.bind_growing(max_pooled, start);
-        rounded_slots_is_power_of_two(requested_slots);
         let ghost core = *self.arc();
-        let tracked GrowingDetached {
-            slots: first_slots,
-            owner,
-            words: initial_words,
-            entry: _,
-            recycler,
-        } = start.detached.tracked_unwrap();
-        let tracked (binding, slots_init) = first_slots;
-        let tracked (ring, take, _give, rec_seen) = recycler;
-        let ghost slots_len = core.ring_layout().slots() as nat;
-        core.first_slot_custody((binding, slots_init));
-        let tracked (
-            (tail, epoch, Ghost(words), progress, epochs),
-            (lease, front, chunk_word, successor, Ghost(successor_stamp)),
-            ledger,
-            head,
-            entry,
+        let tracked MpStartBundle {
+            shared,
+            ring,
+            budget,
+            observer,
+            floor,
             seen,
-        ) = core.start_mp((binding, slots_init), initial_words, owner);
-        let ghost original = lease;
-        let ghost pre_rec = seen@;
-        assert(0i64 & RESIZING == 0) by (compute);
-        producer_state_valid(progress, tail, epochs, epoch, head, words.window() as int, pre_rec);
-        let tracked seen = seen.join(rec_seen);
-        let ghost pre_life = seen@;
-        let tracked vac_seen = S::vacancy_seen(&slots_init);
-        let tracked mut seen = seen.join(vac_seen);
-        let ghost post_vac_join = seen@;
-        S::initial_vacancies(original.chunk_value().slot_values(), slots_init);
-        let tracked (life, consumer_share, reader, Ghost(key)) =
-            S::begin_vacant_life::<LiveLease<T, S>>(
-                original.chunk_value().slot_values(),
-                slots_init,
-                (Some(lease), Ghost(original)),
-                0,
-                &mut seen,
-            );
-        ThreadView::contains_trans(seen@, post_vac_join, pre_life);
-        ThreadView::contains_trans(seen@, pre_life, pre_rec);
-        ThreadView::contains_trans(seen@, pre_rec, ledger.base());
-        ThreadView::contains_trans(seen@, pre_rec, original.initialized_at());
-        ThreadView::contains_trans(seen@, pre_rec, tail.hist().thread_view(progress.tip()));
-        ThreadView::contains_trans(seen@, pre_rec, head.word().hist().thread_view(head.tip()));
-        ThreadView::contains_trans(seen@, pre_life, take@.view);
-        tail.get_timestamp_monotonic(seen@, pre_rec);
-        epoch.get_timestamp_monotonic(seen@, pre_rec);
-        head.word().get_timestamp_monotonic(seen@, pre_rec);
-        chunk_word.get_timestamp_monotonic(seen@, pre_rec);
-        successor.get_timestamp_monotonic(seen@, pre_rec);
-        assert forall |i: usize| i < slots_len && #[trigger] life.vacated.contains_key(i) implies
-            seen@.contains(life.vacated[i].seen) by {
-            life.slot_words(i);
-        };
-        let ghost generation = ledger.generation_at(progress.tip());
-        let tracked (shared, budget, obs, consumer_tok, first_gen_receipt, _witness) =
-            start_live_growing(
-                words,
-                core.tail_chunk_loc(),
-                slots_len,
-                generation,
-                binding@.pointer(),
-                original.chunk_value().slot_values(),
-                ring,
-                exchange_ns,
-                ns,
-                false,
-                false,
-                tail,
-                progress,
-                epoch,
-                epochs,
-                head,
-                chunk_word,
-                ledger,
-                take,
-                successor,
-                successor_stamp,
-                key,
-                (Some(original), Ghost(original)),
-                consumer_share.id(),
-                life,
-                seen,
-            );
+        } = start.mp_bundle.tracked_unwrap();
         let tracked session = MpLiveSession {
             shared,
-            ring: Some(ring),
+            ring,
             head_chunk_id: core.head_chunk_id(),
-        };
-        let tracked cursor = ConsumerCursor {
-            head_tok: consumer_tok,
-            share: Some(consumer_share),
-            reader,
-            entry: None,
-            head_chunk: Some(front),
-            gen_receipt: first_gen_receipt,
         };
         (
             session,
             MpCycleBudget { inner: budget },
-            MpCycleObserver { inner: obs },
-            MpConsumerHead { inner: cursor },
+            MpCycleObserver { inner: observer },
+            MpConsumerHead { floor, _phantom: PhantomData },
             seen,
         )
     }
@@ -1559,8 +1890,6 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         &self,
         capacity: u64,
         tracked start: BoundedHandleStart<T, S>,
-        ns: int,
-        exchange_ns: int,
     ) -> (tracked out: (
         MpLiveSession<T, S>,
         MpCycleBudget,
@@ -1571,10 +1900,10 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         requires
             1 <= capacity < MAX_SIZE,
             self.starts_bounded_free(capacity, start),
-            ns != exchange_ns,
         ensures
             out.0.matches_queue(self),
             out.0.is_bounded(),
+            out.0.namespace() == MP_LIVE_NAMESPACE,
             out.0.window() == 2 * capacity as int,
             out.0.owns_budget(&out.1),
             out.1.remaining() == (MP_TICKET_PERIOD - 1 - 2 * capacity as int) as nat,
@@ -1583,99 +1912,28 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
             out.2.is_sole(),
             out.2.floor() == 0,
             out.0.consumer_head_ready(&out.3, out.4@),
-            out.3.head_pos() == 0,
-            out.3.head_view() == out.4@,
             out.3.cycle_floor() == 0,
-            out.3.gen_consumed() == 0,
     {
         self.bound_free_start_at_core(capacity, &start);
-        rounded_slots_is_power_of_two((capacity + 1) as u64);
         let ghost core = *self.arc();
-        let tracked bounded_start = start.detached.tracked_unwrap();
-        let tracked (
-            first_slots,
-            (tail, epoch, Ghost(words), progress, epochs),
-            ledger,
-            head,
-            entry,
-            mut seen,
-        ) = core.start_bounded_mp(capacity, bounded_start);
-        core.first_slot_custody(first_slots);
-        let tracked (binding, slots_init) = first_slots;
-        let ghost original = core.bounded_lease();
-        let ghost slots_len = core.ring_layout().slots() as nat;
-        let ghost pre_life = seen@;
-        assert(0i64 & RESIZING == 0) by (compute);
-        producer_state_valid(progress, tail, epochs, epoch, head, words.window() as int, pre_life);
-        let tracked vac_seen = S::vacancy_seen(&slots_init);
-        let tracked mut seen = seen.join(vac_seen);
-        let ghost post_vac_join = seen@;
-        S::initial_vacancies(original.chunk_value().slot_values(), slots_init);
-        let tracked (life, consumer_share, reader, Ghost(key)) =
-            S::begin_vacant_life::<LiveLease<T, S>>(
-                original.chunk_value().slot_values(),
-                slots_init,
-                (None, Ghost(original)),
-                0,
-                &mut seen,
-            );
-        ThreadView::contains_trans(seen@, post_vac_join, pre_life);
-        ThreadView::contains_trans(seen@, pre_life, ledger.base());
-        ThreadView::contains_trans(seen@, pre_life, original.initialized_at());
-        ThreadView::contains_trans(seen@, pre_life, tail.hist().thread_view(progress.tip()));
-        ThreadView::contains_trans(seen@, pre_life, head.word().hist().thread_view(head.tip()));
-        tail.get_timestamp_monotonic(seen@, pre_life);
-        epoch.get_timestamp_monotonic(seen@, pre_life);
-        head.word().get_timestamp_monotonic(seen@, pre_life);
-        core.bounded_tail_word().get_timestamp_monotonic(seen@, pre_life);
-        assert forall |i: usize| i < slots_len && #[trigger] life.vacated.contains_key(i) implies
-            seen@.contains(life.vacated[i].seen) by {
-            life.slot_words(i);
-        };
-        let ghost generation = core.bounded_tail_stamp();
-        let tracked (shared, budget, obs, consumer_tok, first_gen_receipt, _witness) =
-            start_live_bounded(
-                words,
-                core.tail_chunk_loc(),
-                slots_len,
-                generation,
-                binding@.pointer(),
-                original.chunk_value().slot_values(),
-                core.bounded_tail_word(),
-                exchange_ns,
-                ns,
-                false,
-                false,
-                tail,
-                progress,
-                epoch,
-                epochs,
-                head,
-                ledger,
-                key,
-                (None, Ghost(original)),
-                consumer_share.id(),
-                life,
-                seen,
-            );
+        let tracked MpStartBundle {
+            shared,
+            ring,
+            budget,
+            observer,
+            floor,
+            seen,
+        } = start.mp_bundle.tracked_unwrap();
         let tracked session = MpLiveSession {
             shared,
-            ring: None,
+            ring,
             head_chunk_id: core.head_chunk_id(),
-        };
-        let tracked cursor = ConsumerCursor {
-            head_tok: consumer_tok,
-            share: Some(consumer_share),
-            reader,
-            entry: None,
-            head_chunk: None,
-            gen_receipt: first_gen_receipt,
         };
         (
             session,
             MpCycleBudget { inner: budget },
-            MpCycleObserver { inner: obs },
-            MpConsumerHead { inner: cursor },
+            MpCycleObserver { inner: observer },
+            MpConsumerHead { floor, _phantom: PhantomData },
             seen,
         )
     }
@@ -1686,8 +1944,6 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         capacity: u64,
         tracked start: BoundedHandleStart<T, S>,
         consumer: &Consumer<T, C, S>,
-        ns: int,
-        exchange_ns: int,
     ) -> (tracked out: (
         MpLiveSession<T, S>,
         MpCycleBudget,
@@ -1698,10 +1954,10 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         requires
             1 <= capacity < MAX_SIZE,
             self.starts_bounded_with_handles(capacity, start, consumer),
-            ns != exchange_ns,
         ensures
             out.0.matches_queue(self),
             out.0.is_bounded(),
+            out.0.namespace() == MP_LIVE_NAMESPACE,
             out.0.window() == 2 * capacity as int,
             out.0.owns_budget(&out.1),
             out.1.remaining() == (MP_TICKET_PERIOD - 1 - 2 * capacity as int) as nat,
@@ -1710,99 +1966,28 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
             out.2.is_sole(),
             out.2.floor() == 0,
             out.0.consumer_head_ready(&out.3, out.4@),
-            out.3.head_pos() == 0,
-            out.3.head_view() == out.4@,
             out.3.cycle_floor() == 0,
-            out.3.gen_consumed() == 0,
     {
         self.open_bounded_with_handles(capacity, &start, consumer);
-        rounded_slots_is_power_of_two((capacity + 1) as u64);
         let ghost core = *self.arc();
-        let tracked bounded_start = start.detached.tracked_unwrap();
-        let tracked (
-            first_slots,
-            (tail, epoch, Ghost(words), progress, epochs),
-            ledger,
-            head,
-            entry,
-            mut seen,
-        ) = core.start_bounded_mp(capacity, bounded_start);
-        core.first_slot_custody(first_slots);
-        let tracked (binding, slots_init) = first_slots;
-        let ghost original = core.bounded_lease();
-        let ghost slots_len = core.ring_layout().slots() as nat;
-        let ghost pre_life = seen@;
-        assert(0i64 & RESIZING == 0) by (compute);
-        producer_state_valid(progress, tail, epochs, epoch, head, words.window() as int, pre_life);
-        let tracked vac_seen = S::vacancy_seen(&slots_init);
-        let tracked mut seen = seen.join(vac_seen);
-        let ghost post_vac_join = seen@;
-        S::initial_vacancies(original.chunk_value().slot_values(), slots_init);
-        let tracked (life, consumer_share, reader, Ghost(key)) =
-            S::begin_vacant_life::<LiveLease<T, S>>(
-                original.chunk_value().slot_values(),
-                slots_init,
-                (None, Ghost(original)),
-                0,
-                &mut seen,
-            );
-        ThreadView::contains_trans(seen@, post_vac_join, pre_life);
-        ThreadView::contains_trans(seen@, pre_life, ledger.base());
-        ThreadView::contains_trans(seen@, pre_life, original.initialized_at());
-        ThreadView::contains_trans(seen@, pre_life, tail.hist().thread_view(progress.tip()));
-        ThreadView::contains_trans(seen@, pre_life, head.word().hist().thread_view(head.tip()));
-        tail.get_timestamp_monotonic(seen@, pre_life);
-        epoch.get_timestamp_monotonic(seen@, pre_life);
-        head.word().get_timestamp_monotonic(seen@, pre_life);
-        core.bounded_tail_word().get_timestamp_monotonic(seen@, pre_life);
-        assert forall |i: usize| i < slots_len && #[trigger] life.vacated.contains_key(i) implies
-            seen@.contains(life.vacated[i].seen) by {
-            life.slot_words(i);
-        };
-        let ghost generation = core.bounded_tail_stamp();
-        let tracked (shared, budget, obs, consumer_tok, first_gen_receipt, _witness) =
-            start_live_bounded(
-                words,
-                core.tail_chunk_loc(),
-                slots_len,
-                generation,
-                binding@.pointer(),
-                original.chunk_value().slot_values(),
-                core.bounded_tail_word(),
-                exchange_ns,
-                ns,
-                false,
-                false,
-                tail,
-                progress,
-                epoch,
-                epochs,
-                head,
-                ledger,
-                key,
-                (None, Ghost(original)),
-                consumer_share.id(),
-                life,
-                seen,
-            );
+        let tracked MpStartBundle {
+            shared,
+            ring,
+            budget,
+            observer,
+            floor,
+            seen,
+        } = start.mp_bundle.tracked_unwrap();
         let tracked session = MpLiveSession {
             shared,
-            ring: None,
+            ring,
             head_chunk_id: core.head_chunk_id(),
-        };
-        let tracked cursor = ConsumerCursor {
-            head_tok: consumer_tok,
-            share: Some(consumer_share),
-            reader,
-            entry: None,
-            head_chunk: None,
-            gen_receipt: first_gen_receipt,
         };
         (
             session,
             MpCycleBudget { inner: budget },
-            MpCycleObserver { inner: obs },
-            MpConsumerHead { inner: cursor },
+            MpCycleObserver { inner: observer },
+            MpConsumerHead { floor, _phantom: PhantomData },
             seen,
         )
     }

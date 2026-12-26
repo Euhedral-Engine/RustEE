@@ -1,3 +1,4 @@
+// verus: proven
 //! The chunked ring-buffer queue behind every queue flavour (`BaseConcurrentQueue` upstream).
 //!
 //! Elements live in power-of-two ring chunks. Counters advance by [`INCREMENT`] per element and wrap
@@ -7,28 +8,31 @@
 //! Every method is `unsafe` because it relies on a role contract that the handles in `queue.rs`
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
 
-#[cfg(test)]
-use self::assembly::mp_reserve::Reservation;
 use super::chunk::{Chunk, ChunkPool, SlotStorage, TaggedSlot};
-use super::consumer_claim::{ConsumerLock, QueueClaim};
+use super::consumer_claim::{self, ConsumerLock, QueueClaim};
+#[cfg(verus_keep_ghost)]
+use super::consumer_claim::{
+    ConsumerRight, FlagRefused, FlagReleased, belongs_to, claim_namespace,
+};
 use super::core_config::Config;
-#[cfg(test)]
-use super::queue::Sink;
-#[cfg(test)]
-use super::queue_utils::{INCREMENT, sp_next_ticket};
-use super::role_access::{RoleFlag, RoleFlags};
-use super::sp_access::{ChunkEntry, QueueWord};
-#[cfg(test)]
-use super::vec_prefix::VecPrefixDrain;
+use super::role_access::RoleFlags;
+use super::sp_access::QueueWord;
+#[cfg(verus_keep_ghost)]
+use super::verus::chunk_history::CountSamples;
+#[cfg(verus_keep_ghost)]
+use super::verus::chunk_window::IdleRights;
 use crate::atomics::CachePadded;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
+use std::sync::atomic::Ordering;
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
 
 pub(super) mod assembly;
 pub(super) mod consumer_lock;
 mod indexing;
 pub(super) mod initial_chunk;
-#[path = "../../tests/unit/queues/core/linked_handoff.rs"]
-mod linked_handoff;
 mod mp_reserve;
 mod sc_consume;
 mod storage;
@@ -36,75 +40,252 @@ pub(super) mod trusted_drop;
 pub(crate) use assembly::Core;
 pub(super) use storage::{ConsumerState, ProducerState};
 
-const _: () = {
-    assert!(size_of::<RoleFlag>() == size_of::<AtomicBool>());
-    assert!(align_of::<RoleFlag>() == align_of::<AtomicBool>());
-    assert!(size_of::<RoleFlags>() == size_of::<[AtomicBool; 2]>());
-    assert!(align_of::<RoleFlags>() == align_of::<AtomicBool>());
-    assert!(size_of::<ChunkEntry>() == size_of::<AtomicBool>());
-    assert!(align_of::<ChunkEntry>() == align_of::<AtomicBool>());
-    assert!(size_of::<QueueWord>() == size_of::<AtomicI64>());
-    assert!(align_of::<QueueWord>() == align_of::<AtomicI64>());
-};
-
-unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
-unsafe impl<T: Send, S: SlotStorage<T>> Sync for Core<T, S> {}
-
+#[verus_verify]
 impl<T, S: SlotStorage<T>> Core<T, S> {
-    pub(crate) fn pooled_chunks(&self) -> usize {
-        self.shared.pool.len()
+    #[verus_spec(count =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<IdleRights>
+            -> sampled: Ghost<CountSamples>
+        requires
+            self.recycler_invariant().constant().observes_idle(idle, old(view)@),
+        ensures
+            count <= self.pool_limit(),
+            count <= self.growing_recycler().max_spec(),
+            self.bounded_capacity().is_some() ==> count == 0,
+            count == sampled@.count(self.pool_limit()),
+            idle matches Some((head, tail)) ==> count == tail@.position - head@.position,
+            sampled@.valid(
+                self.pool_limit(),
+                self.recycler_invariant().constant().head,
+                self.recycler_invariant().constant().tail,
+            ),
+            final(view)@.contains(old(view)@),
+        opens_invariants [self.recycler_namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn pooled_chunks(&self) -> usize {
+        proof_decl! {
+            let tracked ring = self.borrow_recycler_ring();
+            let ghost sampled;
+        }
+        let count = {
+            proof_with! { Tracked(ring), Tracked(view), Tracked(idle) => Ghost(sampled) }
+            self.pool_ref().len()
+        };
+        proof_with! { |= Ghost(sampled) }
+        count
     }
 
-    pub(crate) fn chunks_allocated(&self) -> usize {
-        self.shared.chunks_allocated.load(Ordering::Relaxed)
+    #[verus_spec(count =>
+        ensures true,
+        no_unwind
+    )]
+    pub(in crate::queues) fn chunks_allocated(&self) -> usize {
+        self.chunks_allocated_ref().load(Ordering::Relaxed)
     }
 
     #[inline]
-    pub(crate) fn max_consume_batch(&self) -> u64 {
-        self.config.max_consume_batch()
+    #[verus_spec(batch =>
+        ensures
+            batch == self.batch_limit(),
+            batch > 0,
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn max_consume_batch(&self) -> u64 {
+        self.config_ref().max_consume_batch()
     }
 
     /// Sets the batch cap while the queue is still unshared.
-    pub(crate) fn set_max_consume_batch(&mut self, batch: u64) {
-        self.config.set_max_consume_batch(batch);
+    #[verus_spec(
+        requires batch > 0,
+        ensures
+            *final(self) == (*old(self)).with_batch_limit(batch),
+            final(self).batch_limit() == batch,
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn set_max_consume_batch(&mut self, batch: u64) {
+        self.set_batch_config(batch);
     }
 
     // ----- Consumer lock (multiple consumers) -----
 
+    /// Becomes the active consumer unless another one is, advancing `view` via the Acquire CAS.
+    #[inline(always)]
+    #[verus_spec(acquired =>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(prev_release): Tracked<Option<&FlagReleased>>
+            -> out: (Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>)
+        requires
+            prev_release matches Some(rel) ==> {
+                &&& rel.flag() == self.claim_flag()
+                &&& rel.history() == self.claim_history()
+                &&& rel.monotonic()
+                &&& old(view)@.contains(rel.store().message_view)
+            },
+        ensures
+            final(view)@.contains(old(view)@),
+            acquired == out.0@.is_some(),
+            acquired ==> (out.0@ matches Some(right) && {
+                &&& belongs_to(right, self.claim_flag())
+                &&& right.1@ == final(view)@
+                &&& (forall |id: Loc| #[trigger] self.mc_reader_enrolled(id) ==> {
+                    &&& right.2 matches Some(lease)
+                    &&& lease.physical().id() == id
+                    &&& lease.head() == self.head_counter().loc()
+                })
+                &&& (self.has_mc_consumer_protocol() ==> (
+                    prev_release matches Some(rel) ==> (
+                        rel.spsc_progress() matches Some((prev_pub, _, _)) ==> (
+                            right.2 matches Some(lease)
+                                ==> prev_pub <= lease.physical()@.published
+                        )
+                    )
+                ))
+            }),
+            !acquired ==> (out.1@ matches Some(refusal)
+                && refusal.flag() == self.claim_flag() && refusal.cell() == self.claim_cell()),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn try_acquire_consumer_lock_at(&self) -> bool {
+        proof_decl! {
+            let tracked (shared, receipt) = self.borrow_mc_lock_parts();
+            let tracked right;
+            let tracked refused;
+        }
+        let acquired = {
+            proof_with! { Tracked(view), Tracked(shared), Tracked(receipt), Tracked(prev_release) => (Tracked(right), Tracked(refused)) }
+            consumer_claim::try_acquire_claim_at(self.mc_lock_ref())
+        };
+        proof_with! { |= (Tracked(right), Tracked(refused)) }
+        acquired
+    }
+
+    /// Creates an unwind guard for an already-acquired multi-consumer lock.
+    #[inline(always)]
+    #[verus_spec(guard =>
+        ensures
+            !guard.active(),
+            guard.id() == self.claim_flag(),
+            guard.flag_cell() == self.claim_cell(),
+            guard.namespace() == claim_namespace(),
+            guard.release_history() == self.claim_history(),
+            self.has_mc_consumer_protocol() ==> guard.monotonic_reader(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn consumer_lock_guard(&self) -> ConsumerLock<'_> {
+        proof_decl! {
+            let tracked (_shared, _receipt) = self.borrow_mc_lock_parts();
+        }
+        consumer_claim::guard_acquired_claim(self.mc_lock_ref())
+    }
+
     /// Becomes the active consumer unless another one is, without waiting.
     #[inline]
-    pub(crate) fn try_lock_consumers(&self) -> Option<ConsumerLock<'_>> {
-        self.mc_lock.try_lock()
+    #[allow(
+        dead_code,
+        reason = "used by with_consumer_lock and verified consumer lock clients"
+    )]
+    #[verus_spec(guard =>
+        with -> refused: Tracked<Option<FlagRefused>>
+        ensures
+            guard is Some ==> {
+                let lock = guard.unwrap();
+                &&& lock.active()
+                &&& lock.id() == self.claim_flag()
+                &&& lock.flag_cell() == self.claim_cell()
+                &&& lock.namespace() == claim_namespace()
+                &&& lock.held_right() matches Some(right) && {
+                    &&& belongs_to(right, self.claim_flag())
+                    &&& (forall |id: Loc| #[trigger] self.mc_reader_enrolled(id) ==> {
+                        &&& right.2 matches Some(lease)
+                        &&& lease.physical().id() == id
+                        &&& lease.head() == self.head_counter().loc()
+                    })
+                }
+            },
+            guard is None ==> (refused@ matches Some(refusal)
+                && refusal.flag() == self.claim_flag() && refusal.cell() == self.claim_cell()),
+        opens_invariants [claim_namespace()]
+        no_unwind
+    )]
+    pub(in crate::queues) fn try_lock_consumers(&self) -> Option<ConsumerLock<'_>> {
+        proof_decl! {
+            let tracked (shared, receipt) = self.borrow_mc_lock_parts();
+            let tracked refused;
+        }
+        let guard = {
+            proof_with! { Tracked(shared), Tracked(receipt) => Tracked(refused) }
+            consumer_claim::try_lock_claim(self.mc_lock_ref())
+        };
+        proof_with! { |= Tracked(refused) }
+        guard
     }
 
     /// Runs the operation while the consumer guard is live, including during unwinding.
     #[inline(always)]
-    pub(crate) fn with_consumer_lock<R>(&self, unavailable: R, use_lock: impl FnOnce() -> R) -> R {
-        let Some(_lock) = self.try_lock_consumers() else {
-            return unavailable;
-        };
-        use_lock()
-    }
-}
-
-impl Drop for ConsumerLock<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-impl<T, S: SlotStorage<T>> Drop for Core<T, S> {
-    fn drop(&mut self) {
-        Self::retire_arc_adoption(self);
-        // The chain starts at the head chunk. Each chunk contains its own destructor panics.
-        // SAFETY: this is the last queue owner and teardown holds exclusive access.
-        let mut chunk = unsafe { self.consumer.read_chunk() };
-        while !chunk.is_null() {
-            // SAFETY: Every allocation in the remaining chain belongs to this exclusive destructor.
-            let (_boxed, next) = unsafe { super::chunk::raw_owner::reclaim_chunk(chunk) };
-            chunk = next;
+    #[allow(
+        dead_code,
+        reason = "verified consumer lock wrapper retained alongside direct try_acquire_consumer_lock_at"
+    )]
+    #[verus_spec(result =>
+        with -> outcome: (Ghost<bool>, Tracked<Option<FlagReleased>>, Tracked<Option<FlagRefused>>)
+        requires use_lock.requires(()),
+        ensures
+            outcome.0@ ==> {
+                &&& call_ensures(use_lock, (), result)
+                &&& outcome.1@ matches Some(rel)
+                    && rel.flag() == self.claim_flag()
+                    && rel.cell() == self.claim_cell()
+                &&& outcome.2@.is_none()
+            },
+            !outcome.0@ ==> {
+                &&& result == unavailable
+                &&& outcome.1@.is_none()
+                &&& outcome.2@ matches Some(refusal)
+                    && refusal.flag() == self.claim_flag()
+                    && refusal.cell() == self.claim_cell()
+            },
+        opens_invariants any
+    )]
+    pub(in crate::queues) fn with_consumer_lock<R>(
+        &self,
+        unavailable: R,
+        use_lock: impl FnOnce() -> R,
+    ) -> R {
+        proof_decl! {
+            let tracked refused;
+            let tracked mut released_out = None;
+            let tracked mut refused_out = None;
+            let ghost mut ran = false;
         }
+        let guard = {
+            proof_with! { => Tracked(refused) }
+            self.try_lock_consumers()
+        };
+        #[allow(
+            clippy::unnecessary_unwrap,
+            reason = "moving the guard out with `if let` leaves a resolved-value assumption in the proof log"
+        )]
+        let result = if guard.is_some() {
+            let lock = guard.unwrap();
+            let value = use_lock();
+            let _released = consumer_lock::finish_consumer_lock(lock);
+            proof_decl! {
+                ran = true;
+                released_out = Some(_released.get());
+            }
+            value
+        } else {
+            proof_decl! {
+                refused_out = refused;
+            }
+            unavailable
+        };
+        proof_with! { |= (Ghost(ran), Tracked(released_out), Tracked(refused_out)) }
+        result
     }
 }
 

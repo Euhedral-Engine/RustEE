@@ -748,7 +748,7 @@ pub(super) proof fn bind_and_release_link<T, S: SlotStorage<T>>(
     opens_invariants [old_marker@.namespace()]
 {
     let tracked mut bound_link_opt: Option<StagedLink<Chunk<T, S>>> = None;
-    open_atomic_invariant_in_proof!(bind_credit => old_marker.borrow().inner() => mstate => {
+    open_atomic_invariant_in_proof!(bind_credit => old_marker.borrow().objective().inner() => mstate => {
         let tracked (old_entry_right, claim_auth, seen_auth, bound_var) =
             open_active_bound(old_marker.borrow(), mstate, &old_active);
         let tracked bound_link = staged_link.bind_cursor(

@@ -225,6 +225,26 @@ impl<T> PublishedValue<T> {
         Self::unpack_physical(parts)
     }
 
+    pub(in crate::queues::chunk) proof fn access_recorded(
+        tracked self,
+        slot: &TaggedSlot<T>,
+        tag: AtomicPointsTo<u8>,
+        tracked view: ViewSeen,
+    ) -> (tracked readable: ReadableValue<T>)
+        requires
+            self.matches(slot, tag),
+            view@.contains(self.required_view()),
+        ensures
+            readable.matches(slot, tag),
+            readable.matches_slot(slot),
+            readable.matches_parts(slot, self.physical_parts()),
+            readable.item() == self.item(),
+            readable.receipt() == self.receipt(),
+    {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        ReadableValue { value: self.value.into_inner(view), release: self.release, tag: self.tag }
+    }
+
     pub(in crate::queues::chunk) proof fn pack_recorded(
         tracked self, slots: Seq<TaggedSlot<T>>, index: usize, point: AtomicPointsTo<u8>,
     ) -> (tracked parts: PublicationParts<T>)
@@ -244,6 +264,56 @@ impl<T> PublishedValue<T> {
     }
 }
 
+
+impl<T> ReadableValue<T> {
+    pub(in crate::queues::chunk) closed spec fn matches_parts(
+        &self,
+        slot: &TaggedSlot<T>,
+        parts: PublicationParts<T>,
+    ) -> bool {
+        &&& self.matches_slot(slot)
+        &&& self.value == parts.0.value()
+        &&& self.release == parts.1@.0
+        &&& self.tag == parts.1@.1
+        &&& slot.state.loc() == self.tag
+    }
+
+    pub(in crate::queues::chunk) proof fn rebind_from_parts(
+        &self,
+        slots: Seq<TaggedSlot<T>>,
+        index: usize,
+        parts: PublicationParts<T>,
+        point: AtomicPointsTo<u8>,
+        message: FrontMessage<u8>,
+    )
+        requires
+            index < slots.len(),
+            self.matches_parts(&slots[index as int], parts),
+            records(slots, index, parts, point, message),
+        ensures
+            self.matches(&slots[index as int], point),
+            self.matches_slot(&slots[index as int]),
+            self.item() == parts.0.value().value(),
+            self.receipt().timestamp == message.stamp,
+            self.receipt().message_view == message.message,
+            message.word == FULL,
+    {}
+}
+
+pub(in crate::queues::chunk) proof fn tagged_records_message<T>(
+    slots: Seq<TaggedSlot<T>>,
+    index: usize,
+    parts: PublicationParts<T>,
+    point: AtomicPointsTo<u8>,
+    message: FrontMessage<u8>,
+)
+    requires
+        records(slots, index, parts, point, message),
+    ensures
+        message.word == FULL,
+        message.stamp == parts.1@.0.timestamp,
+        message.message == parts.1@.0.message_view,
+{}
 
 impl<T> TaggedBoundedState<T> {
     pub(in crate::queues) closed spec fn slot_values(&self) -> Seq<TaggedSlot<T>> {

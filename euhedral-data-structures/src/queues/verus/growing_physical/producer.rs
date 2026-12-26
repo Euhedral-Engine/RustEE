@@ -353,7 +353,6 @@ impl<R, E, V> Life<R, E, V> {
     ) -> (tracked word: AtomicPointsTo<V>)
         requires
             old(self).valid_with_link(link_point),
-            old(self).loaned_word.is_none(),
             right.ticket.instance_id() == old(self).key.registry,
         ensures
             final(self).without_word(*old(self), old(self).key.index(right.position)),
@@ -362,9 +361,11 @@ impl<R, E, V> Life<R, E, V> {
             ),
             old(self).with_link_word(link_point).points.contains_key(old(self).key.index(right.position)),
             word == old(self).with_link_word(link_point).points[old(self).key.index(right.position)],
+            word == old(self).with_link_word(link_point).all_points()[old(self).key.index(right.position)],
             word.loc() == old(self).key.cells[old(self).key.index(right.position) as int],
             link_point matches Some(_) ==> old(self).key.index(right.position)
                 != old(self).key.index(old(self).frozen.unwrap()),
+            old(self).loaned_word matches Some((li, _)) ==> old(self).key.index(right.position) != li,
     {
         use_type_invariant(right);
         let ghost full = self.with_link_word(link_point);
@@ -385,6 +386,14 @@ impl<R, E, V> Life<R, E, V> {
         assert(full.live(position));
         full.key.index_is_mod(position);
         assert(slot < full.key.slots());
+        if let Some((li, _)) = self.loaned_word {
+            assert(full.hold() is Loaned);
+            assert(full.state(full.consumed) is Loaned);
+            assert(full.state(position) is Claimed);
+            assert(position != full.consumed);
+            full.live_slots_differ(position, full.consumed);
+            assert(slot != li);
+        }
         full.slot_words(slot);
         match link_point {
             None => {
@@ -417,7 +426,6 @@ impl<R, E, V> Life<R, E, V> {
     )
         requires
             before.valid_with_link(link_point),
-            before.loaned_word.is_none(),
             old(self).without_word(before, before.key.index(right.position)),
             right.ticket.instance_id() == before.key.registry,
             (before.key.full)(word), store.order == Ordering::Release,
@@ -431,7 +439,7 @@ impl<R, E, V> Life<R, E, V> {
             final(self).reader@ == before.reader@,
             final(self).instance == before.instance,
             final(self).valid_with_link(link_point),
-            final(self).loaned_word.is_none(),
+            final(self).loaned_word == before.loaned_word,
             final(self).key == before.key, final(self).consumed == before.consumed,
             final(self).end == before.end, final(self).frozen == before.frozen,
             final(self).floor == before.floor, final(self).vacated == before.vacated,
@@ -442,6 +450,8 @@ impl<R, E, V> Life<R, E, V> {
             final(self).with_link_word(link_point).valid(),
             final(self).with_link_word(link_point).points
                 == before.with_link_word(link_point).points.insert(before.key.index(right.position), point),
+            final(self).with_link_word(link_point).all_points()
+                == before.with_link_word(link_point).all_points().insert(before.key.index(right.position), point),
             final(self).messages == before.messages.insert(before.key.index(right.position),
                 Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
             final(self).marks.dom() == before.marks.dom(),
@@ -468,6 +478,12 @@ impl<R, E, V> Life<R, E, V> {
                 check_right(&self.instance, &self.next, &right.ticket);
                 self.right_state(&right.ticket, &right.mark);
                 let ghost slot = before.key.index(right.position);
+                if let Some((li, _)) = before.loaned_word {
+                    assert(before.state(before.consumed) is Loaned);
+                    assert(right.position != before.consumed);
+                    before.live_slots_differ(right.position, before.consumed);
+                    assert(slot != li);
+                }
                 before.slot_words(slot);
                 assert(before.points[slot].hist().contains_timestamp(before.empties[slot]));
                 self.publish(before, right, record, point, word, store, start, after);
@@ -497,6 +513,12 @@ impl<R, E, V> Life<R, E, V> {
                     full_before.key.same_slot_same_position(position, link_pos);
                 }
                 assert(slot != link_slot);
+                if let Some((li, _)) = before.loaned_word {
+                    assert(full_before.state(full_before.consumed) is Loaned);
+                    assert(position != full_before.consumed);
+                    full_before.live_slots_differ(position, full_before.consumed);
+                    assert(slot != li);
+                }
                 full_before.key.index_is_mod(position);
                 assert(slot < full_before.key.slots());
                 full_before.slot_words(slot);
@@ -522,6 +544,7 @@ impl<R, E, V> Life<R, E, V> {
                 assert(point.hist().get(self.empties[slot]) == full_before.points[slot].hist().get(self.empties[slot]));
                 let ghost full_after = self.with_link_word(link_point);
                 assert(full_after.points =~= full_before.points.insert(slot, point));
+                assert(full_after.all_points() =~= full_before.all_points().insert(slot, point));
                 assert(full_after.marks.dom() =~= full_before.marks.dom());
                 assert(full_after.rights_valid());
                 assert(full_after.records_valid()) by {
@@ -533,13 +556,13 @@ impl<R, E, V> Life<R, E, V> {
                     };
                     assert forall |p: int| #[trigger] full_after.records.contains_key(p) implies
                         (full_after.key.records)(full_after.key.index(p), full_after.records[p],
-                            full_after.points[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
                         if p != position {
                             assert(full_before.records.contains_key(p));
                             if full_before.key.index(p) == slot {
                                 full_before.key.same_slot_same_position(p, position);
                             }
-                            assert(full_after.points[full_after.key.index(p)] == full_before.points[full_before.key.index(p)]);
+                            assert(full_after.all_points()[full_after.key.index(p)] == full_before.all_points()[full_before.key.index(p)]);
                             assert(full_after.message(p) == full_before.message(p));
                         }
                     };
@@ -551,7 +574,7 @@ impl<R, E, V> Life<R, E, V> {
                     };
                     assert forall |p: int| #[trigger] full_after.links.contains_key(p) implies
                         (full_after.key.link_records)(full_after.key.index(p), full_after.links[p],
-                            full_after.points[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
                         assert(full_before.links.contains_key(p));
                         if full_before.key.index(p) == slot {
                             full_before.key.same_slot_same_position(p, position);
@@ -559,8 +582,8 @@ impl<R, E, V> Life<R, E, V> {
                     };
                     assert forall |p: int| #[trigger] full_after.marks.contains_key(p) && full_after.state(p) is Loaned implies {
                         &&& (full_after.key.records)(full_after.key.index(p), full_after.reader@.lent.unwrap(),
-                            full_after.points[full_after.key.index(p)], full_after.message(p).unwrap())
-                        &&& seen_at(full_after.points[full_after.key.index(p)], full_after.floor, full_after.message(p).unwrap().stamp)
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap())
+                        &&& seen_at(full_after.all_points()[full_after.key.index(p)], full_after.floor, full_after.message(p).unwrap().stamp)
                     } by {
                         assert(p != position);
                         assert(full_before.marks.contains_key(p) && full_before.state(p) is Loaned);
@@ -591,8 +614,8 @@ impl<R, E, V> Life<R, E, V> {
                         &&& full_after.consumed - full_after.key.slots() <= full_after.vacated[i].ticket < full_after.consumed
                         &&& full_after.vacated[i].ticket % full_after.key.slots() == i as int
                         &&& full_after.vacated[i].ticket < full_after.key.first ==> full_after.vacated[i].seen == full_after.key.initial
-                        &&& seen_at(full_after.points[i], full_after.vacated[i].seen, full_after.empties[i])
-                        &&& full_after.vacated[i].seen.contains(full_after.points[i].hist().thread_view(full_after.empties[i]))
+                        &&& seen_at(full_after.all_points()[i], full_after.vacated[i].seen, full_after.empties[i])
+                        &&& full_after.vacated[i].seen.contains(full_after.all_points()[i].hist().thread_view(full_after.empties[i]))
                         &&& full_after.messages[i] is None
                     } by {
                         assert(full_before.vacant.contains_key(i));

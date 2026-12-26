@@ -3,7 +3,7 @@
 //! out, retire the position or publish the item again, and read LINK.
 
 use super::life::{
-    Handoff, Hold, Life, Mark, PosState, Reader, Vacated, release_into_empty, seen_at,
+    Handoff, Hold, Life, Mark, PosState, Reader, RetiredLife, Vacated, release_into_empty, seen_at,
 };
 use super::ring::one_ring_back_same_slot;
 use crate::queues::verus::front_history::{
@@ -189,6 +189,92 @@ impl<R, E, V> Life<R, E, V> {
         assert(self.rights_valid());
         assert(self.records_valid());
         assert(self.words_valid());
+        assert(self.vacancies_valid());
+    }
+
+    /// Gives a repacked record back at the current consumed position and advances `floor` to `after`.
+    pub(in crate::queues) proof fn give_back_repacked(
+        tracked &mut self,
+        tracked reader: &mut GhostVar<Reader<R, E>>,
+        tracked record: R,
+        after: ThreadView,
+    )
+        requires
+            old(self).valid(),
+            old(self).loaned_word.is_none(),
+            old(reader).id() == old(self).key.reader,
+            old(reader)@.hold == Hold::Loaned,
+            after.contains(old(self).floor),
+            (old(self).key.records)(
+                old(self).key.index(old(self).consumed),
+                record,
+                old(self).points[old(self).key.index(old(self).consumed)],
+                old(self).message(old(self).consumed).unwrap(),
+            ),
+        ensures
+            final(self).reader@.taken == old(self).reader@.taken,
+            final(self).instance == old(self).instance,
+            final(self).valid(),
+            final(self).key == old(self).key,
+            final(self).consumed == old(self).consumed,
+            final(self).end == old(self).end,
+            final(self).frozen == old(self).frozen,
+            final(self).link_view == old(self).link_view,
+            final(self).vacated == old(self).vacated,
+            final(self).links == old(self).links,
+            final(self).vacant == old(self).vacant,
+            final(self).points == old(self).points,
+            final(self).empties == old(self).empties,
+            final(self).messages == old(self).messages,
+            final(self).loaned_word == old(self).loaned_word,
+            final(self).floor == after,
+            final(self).records == old(self).records.insert(old(self).consumed, record),
+            final(self).marks.dom() == old(self).marks.dom(),
+            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
+            forall |p: int| old(self).marks.contains_key(p) && p != old(self).consumed ==>
+                #[trigger] final(self).marks[p] == old(self).marks[p],
+            final(self).state(old(self).consumed) == PosState::Published,
+            final(self).stamp(old(self).consumed) == old(self).stamp(old(self).consumed),
+            final(self).reader@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(reader).id() == old(reader).id(),
+            final(reader)@ == (Reader { consumed: old(self).consumed, floor: after, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(self).marks[old(self).consumed]@.seen == old(self).marks[old(self).consumed]@.seen,
+            final(self).marks[old(self).consumed]@.granted == old(self).marks[old(self).consumed]@.granted,
+    {
+        self.agree_reader(reader);
+        let ghost before = *self;
+        let ghost position = self.consumed;
+        assert(self.marks.contains_key(position) && self.state(position) is Loaned);
+        let ghost slot = self.key.index(position);
+        self.key.index_is_mod(position);
+        let tracked mut auth = self.marks.tracked_remove(position);
+        let tracked mut var = self.shelved.tracked_remove(position);
+        let ghost mark = auth@;
+        auth.update(&mut var, Mark { state: PosState::Published, ..mark });
+        self.marks.tracked_insert(position, auth);
+        self.shelved.tracked_insert(position, var);
+        self.records.tracked_insert(position, record);
+        self.floor = after;
+        self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Free, taken: None::<E>, lent: None });
+        assert(self.rights_valid());
+        assert(self.records_valid());
+        assert(self.words_valid()) by {
+            assert forall |i: usize| #[trigger] self.empties.contains_key(i) implies {
+                &&& self.messages.contains_key(i) && self.vacated.contains_key(i)
+                &&& self.all_points()[i].loc() == self.key.cells[i as int]
+                &&& crate::queues::verus::front_history::front_history(
+                    self.all_points()[i], self.empties[i], self.key.empty, self.messages[i],
+                )
+                &&& super::life::seen_at(self.all_points()[i], self.floor, self.empties[i])
+                &&& self.floor.contains(self.all_points()[i].hist().thread_view(self.empties[i]))
+                &&& self.floor.contains(self.vacated[i].seen)
+            } by {
+                before.slot_words(i);
+                self.points[i].get_timestamp_monotonic(after, before.floor);
+                ThreadView::contains_trans(after, before.floor, before.points[i].hist().thread_view(before.empties[i]));
+                ThreadView::contains_trans(after, before.floor, before.vacated[i].seen);
+            };
+        };
         assert(self.vacancies_valid());
     }
 
@@ -1372,6 +1458,840 @@ impl<R, E, V> Life<R, E, V> {
                 };
             },
         }
+    }
+
+    /// Withdraws the front slot's atomic word while its record is loaned under either active or
+    /// delegated-LINK validity (for compact peek on MP queues).
+    #[verifier::spinoff_prover]
+    pub(in crate::queues) proof fn withdraw_front_word_with_link(
+        tracked &mut self,
+        tracked reader: &GhostVar<Reader<R, E>>,
+        link_point: Option<AtomicPointsTo<V>>,
+    ) -> (tracked point: AtomicPointsTo<V>)
+        requires
+            old(self).valid_with_link(link_point),
+            old(self).loaned_word.is_none(),
+            reader.id() == old(self).key.reader,
+            reader@.hold == Hold::Loaned,
+            link_point.is_some() ==> reader@.consumed < old(self).frozen.unwrap(),
+        ensures
+            final(self).valid_with_link(link_point),
+            final(self).loaned_word == Some((old(self).key.index(old(self).consumed), point)),
+            point == old(self).with_link_word(link_point).points[old(self).key.index(old(self).consumed)],
+            point.loc() == old(self).key.cells[old(self).key.index(old(self).consumed) as int],
+            final(self).points == old(self).points.remove(old(self).key.index(old(self).consumed)),
+            final(self).with_link_word(link_point).all_points() == old(self).with_link_word(link_point).all_points(),
+            *final(self) == (Life {
+                points: old(self).points.remove(old(self).key.index(old(self).consumed)),
+                loaned_word: Some((old(self).key.index(old(self).consumed), point)),
+                ..*old(self)
+            }),
+    {
+        match link_point {
+            None => self.withdraw_front_word(reader),
+            Some(lp) => {
+                let ghost full_before = old(self).with_link_word(link_point);
+                assert(full_before.valid());
+                self.reader.agree(reader);
+                let ghost position = self.consumed;
+                let ghost slot = self.key.index(position);
+                let ghost link_pos = self.frozen.unwrap();
+                let ghost link_slot = self.key.index(link_pos);
+                self.key.index_is_mod(position);
+                assert(full_before.live(position) && full_before.live(link_pos));
+                if slot == link_slot {
+                    full_before.key.same_slot_same_position(position, link_pos);
+                }
+                assert(slot != link_slot);
+                full_before.slot_words(slot);
+                let tracked point = self.points.tracked_remove(slot);
+                self.loaned_word = Some((slot, point));
+                let ghost full_after = self.with_link_word(link_point);
+                assert(full_after == (Life {
+                    points: full_after.points,
+                    loaned_word: full_after.loaned_word,
+                    ..full_before
+                }));
+                assert(full_after.all_points() =~= full_before.all_points());
+                assert forall |i: usize| #[trigger] full_after.points.contains_key(i) <==> (
+                    i < full_after.key.slots() && !(full_after.loaned_word matches Some((li, _)) && li == i)
+                ) by {
+                    assert(full_before.points.contains_key(i) <==> i < full_before.key.slots());
+                };
+                assert(full_after.links_consistent()) by {
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) && full_after.live(p) implies
+                        (full_after.frozen == Some(p) || !full_after.state(p).at_link()) by {
+                        assert(full_before.marks.contains_key(p));
+                    };
+                };
+                assert(full_after.rights_valid()) by {
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) <==> full_after.key.first <= p < full_after.end by {
+                        assert(full_before.marks.contains_key(p) <==> full_before.key.first <= p < full_before.end);
+                    };
+                    assert forall |p: int| #[trigger] full_after.tickets.contains_key(p) <==> full_after.key.first <= p < full_after.end by {
+                        assert(full_before.tickets.contains_key(p) <==> full_before.key.first <= p < full_before.end);
+                    };
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) implies {
+                        &&& full_before.marks.contains_key(p)
+                        &&& full_after.marks[p]@.first == full_after.key.first
+                        &&& full_after.marks[p]@.position == p
+                        &&& (full_after.state(p) is Retired <==> p < full_after.consumed)
+                        &&& (full_after.shelved.contains_key(p) <==> full_after.state(p).shelved())
+                        &&& (full_after.state(p) is Loaned ==> p == full_after.consumed)
+                        &&& (full_after.state(p) is Taken ==> p == full_after.consumed)
+                    } by {
+                        assert(full_before.marks.contains_key(p));
+                    };
+                    assert forall |p: int| #[trigger] full_after.tickets.contains_key(p) implies {
+                        &&& full_before.tickets.contains_key(p)
+                        &&& full_after.tickets[p].instance_id() == full_after.key.registry
+                        &&& full_after.tickets[p].element().0 == p
+                        &&& full_after.tickets[p].element().1@ == full_after.marks[p].id()
+                    } by {
+                        assert(full_before.tickets.contains_key(p));
+                    };
+                    assert forall |p: int| #[trigger] full_after.shelved.contains_key(p) implies {
+                        &&& full_after.marks.contains_key(p)
+                        &&& full_after.shelved[p].id() == full_after.marks[p].id()
+                        &&& full_after.shelved[p]@ == full_after.marks[p]@
+                    } by {
+                        assert(full_before.shelved.contains_key(p));
+                    };
+                };
+                assert(full_after.records_valid()) by {
+                    assert forall |p: int| #[trigger] full_after.records.contains_key(p) <==>
+                        (full_after.marks.contains_key(p) && full_after.state(p) is Published) by {
+                        assert(full_before.records.contains_key(p) <==> (full_before.marks.contains_key(p) && full_before.state(p) is Published));
+                    };
+                    assert forall |p: int| #[trigger] full_after.records.contains_key(p) implies
+                        (full_after.key.records)(full_after.key.index(p), full_after.records[p],
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                        assert(full_before.records.contains_key(p));
+                    };
+                    assert forall |p: int| #[trigger] full_after.links.contains_key(p) <==>
+                        (full_after.marks.contains_key(p) && full_after.state(p) is Linked) by {
+                        assert(full_before.links.contains_key(p) <==> (full_before.marks.contains_key(p) && full_before.state(p) is Linked));
+                    };
+                    assert forall |p: int| #[trigger] full_after.links.contains_key(p) implies
+                        (full_after.key.link_records)(full_after.key.index(p), full_after.links[p],
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                        assert(full_before.links.contains_key(p));
+                    };
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) && full_after.state(p) is Loaned implies {
+                        &&& (full_after.key.records)(full_after.key.index(p), full_after.reader@.lent.unwrap(),
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap())
+                        &&& seen_at(full_after.all_points()[full_after.key.index(p)], full_after.floor, full_after.message(p).unwrap().stamp)
+                    } by {
+                        assert(full_before.marks.contains_key(p));
+                    };
+                };
+                assert(full_after.words_valid());
+                assert(full_after.vacancies_valid()) by {
+                    assert forall |i: usize| #[trigger] full_after.vacant.contains_key(i) <==> (i < full_after.key.slots() && !full_after.occupied(i)) by {
+                        assert(full_before.vacant.contains_key(i) <==> (i < full_before.key.slots() && !full_before.occupied(i)));
+                        if full_after.occupied(i) {
+                            let q = choose |q: int| full_after.live(q) && #[trigger] full_after.key.index(q) == i;
+                            assert(full_before.live(q) && full_before.key.index(q) == i);
+                        }
+                        if full_before.occupied(i) {
+                            let q = choose |q: int| full_before.live(q) && #[trigger] full_before.key.index(q) == i;
+                            assert(full_after.live(q) && full_after.key.index(q) == i);
+                        }
+                    };
+                    assert forall |i: usize| #[trigger] full_after.vacant.contains_key(i) implies {
+                        &&& full_after.vacated.contains_key(i)
+                        &&& (full_after.key.vacant)(i, full_after.vacant[i], full_after.vacated[i].seen)
+                        &&& full_after.consumed - full_after.key.slots() <= full_after.vacated[i].ticket < full_after.consumed
+                        &&& full_after.vacated[i].ticket % full_after.key.slots() == i as int
+                        &&& full_after.vacated[i].ticket < full_after.key.first ==> full_after.vacated[i].seen == full_after.key.initial
+                        &&& seen_at(full_after.all_points()[i], full_after.vacated[i].seen, full_after.empties[i])
+                        &&& full_after.vacated[i].seen.contains(full_after.all_points()[i].hist().thread_view(full_after.empties[i]))
+                        &&& full_after.messages[i] is None
+                    } by {
+                        assert(full_before.vacant.contains_key(i));
+                        full_before.slot_words(i);
+                    };
+                };
+                assert(full_after.valid());
+                point
+            },
+        }
+    }
+
+    /// Restores the front slot's atomic word under either active or delegated-LINK validity.
+    #[verifier::spinoff_prover]
+    pub(in crate::queues) proof fn restore_front_word_with_link(
+        tracked &mut self,
+        tracked reader: &GhostVar<Reader<R, E>>,
+        link_point: Option<AtomicPointsTo<V>>,
+        tracked point: AtomicPointsTo<V>,
+    )
+        requires
+            old(self).valid_with_link(link_point),
+            reader.id() == old(self).key.reader,
+            reader@.hold == Hold::Loaned,
+            link_point.is_some() ==> reader@.consumed < old(self).frozen.unwrap(),
+            old(self).loaned_word == Some((old(self).key.index(old(self).consumed), point)),
+        ensures
+            final(self).valid_with_link(link_point),
+            final(self).loaned_word.is_none(),
+            final(self).points == old(self).points.insert(old(self).key.index(old(self).consumed), point),
+            final(self).with_link_word(link_point).all_points() == old(self).with_link_word(link_point).all_points(),
+            *final(self) == (Life {
+                points: old(self).points.insert(old(self).key.index(old(self).consumed), point),
+                loaned_word: None,
+                ..*old(self)
+            }),
+    {
+        match link_point {
+            None => self.restore_front_word(reader, point),
+            Some(lp) => {
+                let ghost full_before = old(self).with_link_word(link_point);
+                assert(full_before.valid());
+                self.reader.agree(reader);
+                let ghost position = self.consumed;
+                let ghost slot = self.key.index(position);
+                let ghost link_pos = self.frozen.unwrap();
+                let ghost link_slot = self.key.index(link_pos);
+                self.key.index_is_mod(position);
+                assert(full_before.live(position) && full_before.live(link_pos));
+                if slot == link_slot {
+                    full_before.key.same_slot_same_position(position, link_pos);
+                }
+                assert(slot != link_slot);
+                self.points.tracked_insert(slot, point);
+                self.loaned_word = None;
+                let ghost full_after = self.with_link_word(link_point);
+                assert(full_after == (Life {
+                    points: full_after.points,
+                    loaned_word: full_after.loaned_word,
+                    ..full_before
+                }));
+                assert(full_after.all_points() =~= full_before.all_points());
+                assert forall |i: usize| #[trigger] full_after.points.contains_key(i) <==> (
+                    i < full_after.key.slots() && !(full_after.loaned_word matches Some((li, _)) && li == i)
+                ) by {
+                    assert(full_before.points.contains_key(i) <==> (
+                        i < full_before.key.slots() && i != slot
+                    ));
+                };
+                assert(full_after.links_consistent()) by {
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) && full_after.live(p) implies
+                        (full_after.frozen == Some(p) || !full_after.state(p).at_link()) by {
+                        assert(full_before.marks.contains_key(p));
+                    };
+                };
+                assert(full_after.rights_valid()) by {
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) <==> full_after.key.first <= p < full_after.end by {
+                        assert(full_before.marks.contains_key(p) <==> full_before.key.first <= p < full_before.end);
+                    };
+                    assert forall |p: int| #[trigger] full_after.tickets.contains_key(p) <==> full_after.key.first <= p < full_after.end by {
+                        assert(full_before.tickets.contains_key(p) <==> full_before.key.first <= p < full_before.end);
+                    };
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) implies {
+                        &&& full_before.marks.contains_key(p)
+                        &&& full_after.marks[p]@.first == full_after.key.first
+                        &&& full_after.marks[p]@.position == p
+                        &&& (full_after.state(p) is Retired <==> p < full_after.consumed)
+                        &&& (full_after.shelved.contains_key(p) <==> full_after.state(p).shelved())
+                        &&& (full_after.state(p) is Loaned ==> p == full_after.consumed)
+                        &&& (full_after.state(p) is Taken ==> p == full_after.consumed)
+                    } by {
+                        assert(full_before.marks.contains_key(p));
+                    };
+                    assert forall |p: int| #[trigger] full_after.tickets.contains_key(p) implies {
+                        &&& full_before.tickets.contains_key(p)
+                        &&& full_after.tickets[p].instance_id() == full_after.key.registry
+                        &&& full_after.tickets[p].element().0 == p
+                        &&& full_after.tickets[p].element().1@ == full_after.marks[p].id()
+                    } by {
+                        assert(full_before.tickets.contains_key(p));
+                    };
+                    assert forall |p: int| #[trigger] full_after.shelved.contains_key(p) implies {
+                        &&& full_after.marks.contains_key(p)
+                        &&& full_after.shelved[p].id() == full_after.marks[p].id()
+                        &&& full_after.shelved[p]@ == full_after.marks[p]@
+                    } by {
+                        assert(full_before.shelved.contains_key(p));
+                    };
+                };
+                assert(full_after.records_valid()) by {
+                    assert forall |p: int| #[trigger] full_after.records.contains_key(p) <==>
+                        (full_after.marks.contains_key(p) && full_after.state(p) is Published) by {
+                        assert(full_before.records.contains_key(p) <==> (full_before.marks.contains_key(p) && full_before.state(p) is Published));
+                    };
+                    assert forall |p: int| #[trigger] full_after.records.contains_key(p) implies
+                        (full_after.key.records)(full_after.key.index(p), full_after.records[p],
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                        assert(full_before.records.contains_key(p));
+                    };
+                    assert forall |p: int| #[trigger] full_after.links.contains_key(p) <==>
+                        (full_after.marks.contains_key(p) && full_after.state(p) is Linked) by {
+                        assert(full_before.links.contains_key(p) <==> (full_before.marks.contains_key(p) && full_before.state(p) is Linked));
+                    };
+                    assert forall |p: int| #[trigger] full_after.links.contains_key(p) implies
+                        (full_after.key.link_records)(full_after.key.index(p), full_after.links[p],
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                        assert(full_before.links.contains_key(p));
+                    };
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) && full_after.state(p) is Loaned implies {
+                        &&& (full_after.key.records)(full_after.key.index(p), full_after.reader@.lent.unwrap(),
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap())
+                        &&& seen_at(full_after.all_points()[full_after.key.index(p)], full_after.floor, full_after.message(p).unwrap().stamp)
+                    } by {
+                        assert(full_before.marks.contains_key(p));
+                    };
+                };
+                assert(full_after.words_valid());
+                assert(full_after.vacancies_valid()) by {
+                    assert forall |i: usize| #[trigger] full_after.vacant.contains_key(i) <==> (i < full_after.key.slots() && !full_after.occupied(i)) by {
+                        assert(full_before.vacant.contains_key(i) <==> (i < full_before.key.slots() && !full_before.occupied(i)));
+                        if full_after.occupied(i) {
+                            let q = choose |q: int| full_after.live(q) && #[trigger] full_after.key.index(q) == i;
+                            assert(full_before.live(q) && full_before.key.index(q) == i);
+                        }
+                        if full_before.occupied(i) {
+                            let q = choose |q: int| full_before.live(q) && #[trigger] full_before.key.index(q) == i;
+                            assert(full_after.live(q) && full_after.key.index(q) == i);
+                        }
+                    };
+                    assert forall |i: usize| #[trigger] full_after.vacant.contains_key(i) implies {
+                        &&& full_after.vacated.contains_key(i)
+                        &&& (full_after.key.vacant)(i, full_after.vacant[i], full_after.vacated[i].seen)
+                        &&& full_after.consumed - full_after.key.slots() <= full_after.vacated[i].ticket < full_after.consumed
+                        &&& full_after.vacated[i].ticket % full_after.key.slots() == i as int
+                        &&& full_after.vacated[i].ticket < full_after.key.first ==> full_after.vacated[i].seen == full_after.key.initial
+                        &&& seen_at(full_after.all_points()[i], full_after.vacated[i].seen, full_after.empties[i])
+                        &&& full_after.vacated[i].seen.contains(full_after.all_points()[i].hist().thread_view(full_after.empties[i]))
+                        &&& full_after.messages[i] is None
+                    } by {
+                        assert(full_before.vacant.contains_key(i));
+                        full_before.slot_words(i);
+                    };
+                };
+                assert(full_after.valid());
+            },
+        }
+    }
+
+    /// Gives the lent record back unchanged under either active or delegated-LINK validity.
+    #[verifier::spinoff_prover]
+    pub(in crate::queues) proof fn give_back_with_link(
+        tracked &mut self,
+        tracked reader: &mut GhostVar<Reader<R, E>>,
+        link_point: Option<AtomicPointsTo<V>>,
+        tracked record: R,
+    )
+        requires
+            old(self).valid_with_link(link_point),
+            old(self).loaned_word.is_none(),
+            old(reader).id() == old(self).key.reader,
+            old(reader)@.hold == Hold::Loaned,
+            Some(record) == old(reader)@.lent,
+            link_point.is_some() ==> old(reader)@.consumed < old(self).frozen.unwrap(),
+        ensures
+            final(self).reader@.taken == old(self).reader@.taken,
+            final(self).instance == old(self).instance,
+            final(self).valid_with_link(link_point),
+            final(self).loaned_word.is_none(),
+            final(self).key == old(self).key,
+            final(self).consumed == old(self).consumed,
+            final(self).end == old(self).end,
+            final(self).frozen == old(self).frozen,
+            final(self).link_view == old(self).link_view,
+            final(self).vacated == old(self).vacated,
+            final(self).links == old(self).links,
+            final(self).vacant == old(self).vacant,
+            final(self).points == old(self).points,
+            final(self).empties == old(self).empties,
+            final(self).messages == old(self).messages,
+            final(self).floor == old(self).floor,
+            final(self).records == old(self).records.insert(old(self).consumed, record),
+            old(self).marks.contains_key(old(self).consumed),
+            final(self).marks.dom() == old(self).marks.dom(),
+            forall |p: int| old(self).marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == old(self).marks[p].id(),
+            forall |p: int| old(self).marks.contains_key(p) && p != old(self).consumed ==>
+                #[trigger] final(self).marks[p] == old(self).marks[p],
+            final(self).state(old(self).consumed) == PosState::Published,
+            final(self).stamp(old(self).consumed) == old(self).stamp(old(self).consumed),
+            final(self).reader@ == (Reader { consumed: old(self).consumed, floor: old(self).floor, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(reader).id() == old(reader).id(),
+            final(reader)@ == (Reader { consumed: old(self).consumed, floor: old(self).floor, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(self).marks[old(self).consumed]@.seen == old(self).marks[old(self).consumed]@.seen,
+            final(self).marks[old(self).consumed]@.granted == old(self).marks[old(self).consumed]@.granted,
+    {
+        match link_point {
+            None => {
+                self.reader.agree(reader);
+                assert(old(self).marks.contains_key(old(self).consumed));
+                self.give_back(reader, record);
+            },
+            Some(_) => {
+                let ghost full_before = old(self).with_link_word(link_point);
+                assert(full_before.valid());
+                self.reader.agree(reader);
+                let ghost position = self.consumed;
+                let ghost slot = self.key.index(position);
+                assert(full_before.marks.contains_key(position) && full_before.state(position) is Loaned);
+                assert((full_before.key.records)(slot, record, full_before.points[slot], full_before.message(position).unwrap()));
+                let tracked mut auth = self.marks.tracked_remove(position);
+                let tracked mut var = self.shelved.tracked_remove(position);
+                let ghost mark = auth@;
+                auth.update(&mut var, Mark { state: PosState::Published, ..mark });
+                self.marks.tracked_insert(position, auth);
+                self.shelved.tracked_insert(position, var);
+                self.records.tracked_insert(position, record);
+                self.reader.update(reader, Reader { consumed: position, floor: self.floor, hold: Hold::Free, taken: None::<E>, lent: None });
+                let ghost full_after = self.with_link_word(link_point);
+                assert(full_after.points =~= full_before.points);
+                assert forall |p: int| #[trigger] full_after.marks.contains_key(p) <==> full_after.key.first <= p < full_after.end by {
+                    assert(full_before.marks.contains_key(p) <==> full_before.key.first <= p < full_before.end);
+                };
+                assert forall |p: int| #[trigger] full_after.tickets.contains_key(p) <==> full_after.key.first <= p < full_after.end by {
+                    assert(full_before.tickets.contains_key(p) <==> full_before.key.first <= p < full_before.end);
+                };
+                assert forall |p: int| #[trigger] full_after.marks.contains_key(p) implies {
+                    &&& full_before.marks.contains_key(p)
+                    &&& full_after.marks[p]@.first == full_after.key.first
+                    &&& full_after.marks[p]@.position == p
+                    &&& (full_after.state(p) is Retired <==> p < full_after.consumed)
+                    &&& (full_after.shelved.contains_key(p) <==> full_after.state(p).shelved())
+                    &&& (full_after.state(p) is Loaned ==> p == full_after.consumed)
+                    &&& (full_after.state(p) is Taken ==> p == full_after.consumed)
+                } by {
+                    assert(full_before.marks.contains_key(p));
+                };
+                assert forall |p: int| #[trigger] full_after.tickets.contains_key(p) implies {
+                    &&& full_before.tickets.contains_key(p)
+                    &&& full_after.tickets[p].instance_id() == full_after.key.registry
+                    &&& full_after.tickets[p].element().0 == p
+                    &&& full_after.tickets[p].element().1@ == full_after.marks[p].id()
+                } by {
+                    assert(full_before.tickets.contains_key(p));
+                };
+                assert forall |p: int| #[trigger] full_after.shelved.contains_key(p) implies {
+                    &&& full_after.marks.contains_key(p)
+                    &&& full_after.shelved[p].id() == full_after.marks[p].id()
+                    &&& full_after.shelved[p]@ == full_after.marks[p]@
+                } by {
+                    if p != position {
+                        assert(full_before.shelved.contains_key(p));
+                    }
+                };
+                assert(full_after.reader@.hold == full_after.hold());
+                assert(full_after.links_consistent()) by {
+                    if let Some(link) = full_after.frozen {
+                        assert(full_before.marks.contains_key(link));
+                        assert(link != position);
+                    }
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) && full_after.live(p) implies
+                        (full_after.frozen == Some(p) || !full_after.state(p).at_link()) by {
+                        assert(full_before.marks.contains_key(p));
+                    };
+                };
+                assert(full_after.rights_valid());
+                assert(full_after.records_valid()) by {
+                    assert forall |p: int| #[trigger] full_after.records.contains_key(p) <==>
+                        (full_after.marks.contains_key(p) && full_after.state(p) is Published) by {
+                        if p != position {
+                            assert(full_before.records.contains_key(p) <==> (full_before.marks.contains_key(p) && full_before.state(p) is Published));
+                        }
+                    };
+                    assert forall |p: int| #[trigger] full_after.records.contains_key(p) implies
+                        (full_after.key.records)(full_after.key.index(p), full_after.records[p],
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                        if p != position {
+                            assert(full_before.records.contains_key(p));
+                        }
+                    };
+                    assert forall |p: int| #[trigger] full_after.links.contains_key(p) <==>
+                        (full_after.marks.contains_key(p) && full_after.state(p) is Linked) by {
+                        assert(full_before.links.contains_key(p) <==> (full_before.marks.contains_key(p) && full_before.state(p) is Linked));
+                    };
+                    assert forall |p: int| #[trigger] full_after.links.contains_key(p) implies
+                        (full_after.key.link_records)(full_after.key.index(p), full_after.links[p],
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                        assert(full_before.links.contains_key(p));
+                    };
+                };
+                assert(full_after.words_valid());
+                assert(full_after.vacancies_valid()) by {
+                    assert forall |i: usize| #[trigger] full_after.vacant.contains_key(i) <==> (i < full_after.key.slots() && !full_after.occupied(i)) by {
+                        assert(full_before.vacant.contains_key(i) <==> (i < full_before.key.slots() && !full_before.occupied(i)));
+                        if full_after.occupied(i) {
+                            let q = choose |q: int| full_after.live(q) && #[trigger] full_after.key.index(q) == i;
+                            assert(full_before.live(q) && full_before.key.index(q) == i);
+                        }
+                        if full_before.occupied(i) {
+                            let q = choose |q: int| full_before.live(q) && #[trigger] full_before.key.index(q) == i;
+                            assert(full_after.live(q) && full_after.key.index(q) == i);
+                        }
+                    };
+                    assert forall |i: usize| #[trigger] full_after.vacant.contains_key(i) implies {
+                        &&& full_after.vacated.contains_key(i)
+                        &&& (full_after.key.vacant)(i, full_after.vacant[i], full_after.vacated[i].seen)
+                        &&& full_after.consumed - full_after.key.slots() <= full_after.vacated[i].ticket < full_after.consumed
+                        &&& full_after.vacated[i].ticket % full_after.key.slots() == i as int
+                        &&& full_after.vacated[i].ticket < full_after.key.first ==> full_after.vacated[i].seen == full_after.key.initial
+                        &&& seen_at(full_after.all_points()[i], full_after.vacated[i].seen, full_after.empties[i])
+                        &&& full_after.vacated[i].seen.contains(full_after.all_points()[i].hist().thread_view(full_after.empties[i]))
+                        &&& full_after.messages[i] is None
+                    } by {
+                        assert(full_before.vacant.contains_key(i));
+                        full_before.slot_words(i);
+                    };
+                };
+            },
+        }
+    }
+
+    /// Publishes a new record at the taken position under either active or delegated-LINK validity.
+    #[verifier::spinoff_prover]
+    pub(in crate::queues) proof fn republish_with_link(
+        tracked &mut self,
+        before: Life<R, E, V>,
+        link_point: Option<AtomicPointsTo<V>>,
+        tracked reader: &mut GhostVar<Reader<R, E>>,
+        tracked record: R,
+        tracked point: AtomicPointsTo<V>,
+        word: V,
+        store: StoreData,
+        start: ThreadView,
+        after: ThreadView,
+    )
+        requires
+            before.valid_with_link(link_point),
+            before.loaned_word.is_none(),
+            old(self).without_word(before, before.key.index(before.consumed)),
+            old(reader).id() == before.key.reader,
+            old(reader)@.hold == Hold::Taken,
+            link_point.is_some() ==> old(reader)@.consumed < before.frozen.unwrap(),
+            start.contains(old(reader)@.floor),
+            (before.key.full)(word),
+            store.order == Ordering::Release,
+            store_release(
+                before.with_link_word(link_point).points[before.key.index(old(reader)@.consumed)],
+                point, start, after, word, store.timestamp, store.message_view,
+            ),
+            (before.key.records)(before.key.index(old(reader)@.consumed), record, point,
+                FrontMessage { stamp: store.timestamp, word, message: store.message_view }),
+        ensures
+            final(self).reader@.taken == None,
+            final(self).instance == before.instance,
+            final(self).valid_with_link(link_point),
+            final(self).loaned_word.is_none(),
+            final(self).key == before.key,
+            final(self).consumed == before.consumed,
+            final(self).end == before.end,
+            final(self).frozen == before.frozen,
+            final(self).link_view == before.link_view,
+            final(self).vacated == before.vacated,
+            final(self).links == before.links,
+            final(self).vacant == before.vacant,
+            final(self).empties == before.empties,
+            final(self).floor == after,
+            final(self).records == before.records.insert(before.consumed, record),
+            final(self).points == before.points.insert(before.key.index(before.consumed), point),
+            final(self).messages == before.messages.insert(before.key.index(before.consumed),
+                Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view })),
+            before.marks.contains_key(before.consumed),
+            final(self).marks.dom() == before.marks.dom(),
+            forall |p: int| before.marks.contains_key(p) ==> #[trigger] final(self).marks[p].id() == before.marks[p].id(),
+            forall |p: int| before.marks.contains_key(p) && p != before.consumed ==>
+                #[trigger] final(self).marks[p] == before.marks[p],
+            final(self).state(before.consumed) == PosState::Published,
+            final(self).stamp(before.consumed) == store.timestamp,
+            final(self).reader@ == (Reader { consumed: before.consumed, floor: after, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(reader).id() == old(reader).id(),
+            final(reader)@ == (Reader { consumed: before.consumed, floor: after, hold: Hold::Free, taken: None::<E>, lent: None::<R> }),
+            final(self).marks[before.consumed]@.seen == before.marks[before.consumed]@.seen,
+            final(self).marks[before.consumed]@.granted == before.marks[before.consumed]@.granted,
+    {
+        match link_point {
+            None => {
+                self.reader.agree(reader);
+                assert(before.marks.contains_key(before.consumed));
+                self.republish(before, reader, record, point, word, store, start, after);
+            },
+            Some(_) => {
+                let ghost full_before = before.with_link_word(link_point);
+                assert(full_before.valid());
+                self.reader.agree(reader);
+                let ghost position = self.consumed;
+                let ghost slot = self.key.index(position);
+                let ghost link_pos = before.frozen.unwrap();
+                let ghost link_slot = self.key.index(link_pos);
+                self.key.index_is_mod(position);
+                assert(slot < self.key.slots());
+                assert(full_before.live(position) && full_before.live(link_pos));
+                if slot == link_slot {
+                    full_before.key.same_slot_same_position(position, link_pos);
+                }
+                assert(slot != link_slot);
+                assert(full_before.marks.contains_key(position) && full_before.state(position) is Taken);
+                full_before.slot_words(slot);
+                assert(full_before.messages[slot] == None::<FrontMessage<V>>);
+                full_before.points[slot].get_timestamp_monotonic(start, self.floor);
+                release_into_empty(full_before.points[slot], point, self.empties[slot],
+                    self.key.empty, start, after, word, store);
+                let ghost full_msg = FrontMessage { stamp: store.timestamp, word, message: store.message_view };
+                let tracked mut auth = self.marks.tracked_remove(position);
+                let tracked mut var = self.shelved.tracked_remove(position);
+                let ghost mark = auth@;
+                auth.update(&mut var, Mark { state: PosState::Published, stamp: store.timestamp, ..mark });
+                self.marks.tracked_insert(position, auth);
+                self.shelved.tracked_insert(position, var);
+                self.records.tracked_insert(position, record);
+                self.points.tracked_insert(slot, point);
+                self.messages = self.messages.insert(slot, Some(full_msg));
+                self.floor = after;
+                self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Free, taken: None::<E>, lent: None });
+                let ghost full_after = self.with_link_word(link_point);
+                assert(full_after.points =~= full_before.points.insert(slot, point));
+                assert forall |i: usize| i < self.key.slots() implies {
+                    &&& seen_at(#[trigger] full_after.points[i], after, self.empties[i])
+                    &&& after.contains(full_after.points[i].hist().thread_view(self.empties[i]))
+                    &&& after.contains(self.vacated[i].seen)
+                } by {
+                    full_before.slot_words(i);
+                    ThreadView::contains_strict_contains(after, start);
+                    ThreadView::contains_trans(after, start, before.floor);
+                    ThreadView::contains_trans(after, before.floor, full_before.points[i].hist().thread_view(self.empties[i]));
+                    ThreadView::contains_trans(after, before.floor, self.vacated[i].seen);
+                    if i == slot {
+                        assert(point.hist().get(self.empties[slot]) == full_before.points[slot].hist().get(self.empties[slot]));
+                        point.get_timestamp_loc(full_before.points[slot], before.floor);
+                        point.get_timestamp_monotonic(after, before.floor);
+                    } else {
+                        full_before.points[i].get_timestamp_monotonic(after, before.floor);
+                    }
+                };
+                assert forall |p: int| #[trigger] full_after.marks.contains_key(p) <==> full_after.key.first <= p < full_after.end by {
+                    assert(full_before.marks.contains_key(p) <==> full_before.key.first <= p < full_before.end);
+                };
+                assert forall |p: int| #[trigger] full_after.tickets.contains_key(p) <==> full_after.key.first <= p < full_after.end by {
+                    assert(full_before.tickets.contains_key(p) <==> full_before.key.first <= p < full_before.end);
+                };
+                assert forall |p: int| #[trigger] full_after.marks.contains_key(p) implies {
+                    &&& full_before.marks.contains_key(p)
+                    &&& full_after.marks[p]@.first == full_after.key.first
+                    &&& full_after.marks[p]@.position == p
+                    &&& (full_after.state(p) is Retired <==> p < full_after.consumed)
+                    &&& (full_after.shelved.contains_key(p) <==> full_after.state(p).shelved())
+                    &&& (full_after.state(p) is Loaned ==> p == full_after.consumed)
+                    &&& (full_after.state(p) is Taken ==> p == full_after.consumed)
+                } by {
+                    assert(full_before.marks.contains_key(p));
+                };
+                assert forall |p: int| #[trigger] full_after.tickets.contains_key(p) implies {
+                    &&& full_before.tickets.contains_key(p)
+                    &&& full_after.tickets[p].instance_id() == full_after.key.registry
+                    &&& full_after.tickets[p].element().0 == p
+                    &&& full_after.tickets[p].element().1@ == full_after.marks[p].id()
+                } by {
+                    assert(full_before.tickets.contains_key(p));
+                };
+                assert forall |p: int| #[trigger] full_after.shelved.contains_key(p) implies {
+                    &&& full_after.marks.contains_key(p)
+                    &&& full_after.shelved[p].id() == full_after.marks[p].id()
+                    &&& full_after.shelved[p]@ == full_after.marks[p]@
+                } by {
+                    if p != position {
+                        assert(full_before.shelved.contains_key(p));
+                    }
+                };
+                assert(full_after.reader@.hold == full_after.hold());
+                assert(full_after.links_consistent()) by {
+                    if let Some(link) = full_after.frozen {
+                        assert(full_before.marks.contains_key(link));
+                        assert(link != position);
+                    }
+                    assert forall |p: int| #[trigger] full_after.marks.contains_key(p) && full_after.live(p) implies
+                        (full_after.frozen == Some(p) || !full_after.state(p).at_link()) by {
+                        assert(full_before.marks.contains_key(p));
+                    };
+                };
+                assert(full_after.rights_valid());
+                assert(full_after.records_valid()) by {
+                    assert forall |p: int| #[trigger] full_after.records.contains_key(p) <==>
+                        (full_after.marks.contains_key(p) && full_after.state(p) is Published) by {
+                        if p != position {
+                            assert(full_before.records.contains_key(p) <==> (full_before.marks.contains_key(p) && full_before.state(p) is Published));
+                        }
+                    };
+                    assert forall |p: int| #[trigger] full_after.records.contains_key(p) implies
+                        (full_after.key.records)(full_after.key.index(p), full_after.records[p],
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                        if p != position {
+                            assert(full_before.records.contains_key(p));
+                            if full_before.key.index(p) == slot {
+                                full_before.key.same_slot_same_position(p, position);
+                            }
+                        }
+                    };
+                    assert forall |p: int| #[trigger] full_after.links.contains_key(p) <==>
+                        (full_after.marks.contains_key(p) && full_after.state(p) is Linked) by {
+                        assert(full_before.links.contains_key(p) <==> (full_before.marks.contains_key(p) && full_before.state(p) is Linked));
+                    };
+                    assert forall |p: int| #[trigger] full_after.links.contains_key(p) implies
+                        (full_after.key.link_records)(full_after.key.index(p), full_after.links[p],
+                            full_after.all_points()[full_after.key.index(p)], full_after.message(p).unwrap()) by {
+                        assert(full_before.links.contains_key(p));
+                        if full_before.key.index(p) == slot {
+                            full_before.key.same_slot_same_position(p, position);
+                        }
+                    };
+                };
+                assert(full_after.words_valid()) by {
+                    assert(full_after.message(position).unwrap().message == store.message_view);
+                    ThreadView::contains_trans(store.message_view, start, before.floor);
+                    ThreadView::contains_trans(store.message_view, before.floor, before.marks[position]@.granted);
+                };
+                assert(full_after.vacancies_valid()) by {
+                    assert forall |i: usize| #[trigger] full_after.vacant.contains_key(i) <==> (i < full_after.key.slots() && !full_after.occupied(i)) by {
+                        assert(full_before.vacant.contains_key(i) <==> (i < full_before.key.slots() && !full_before.occupied(i)));
+                        if full_after.occupied(i) {
+                            let q = choose |q: int| full_after.live(q) && #[trigger] full_after.key.index(q) == i;
+                            assert(full_before.live(q) && full_before.key.index(q) == i);
+                        }
+                        if full_before.occupied(i) {
+                            let q = choose |q: int| full_before.live(q) && #[trigger] full_before.key.index(q) == i;
+                            assert(full_after.live(q) && full_after.key.index(q) == i);
+                        }
+                    };
+                    assert forall |i: usize| #[trigger] full_after.vacant.contains_key(i) implies {
+                        &&& full_after.vacated.contains_key(i)
+                        &&& (full_after.key.vacant)(i, full_after.vacant[i], full_after.vacated[i].seen)
+                        &&& full_after.consumed - full_after.key.slots() <= full_after.vacated[i].ticket < full_after.consumed
+                        &&& full_after.vacated[i].ticket % full_after.key.slots() == i as int
+                        &&& full_after.vacated[i].ticket < full_after.key.first ==> full_after.vacated[i].seen == full_after.key.initial
+                        &&& seen_at(full_after.all_points()[i], full_after.vacated[i].seen, full_after.empties[i])
+                        &&& full_after.vacated[i].seen.contains(full_after.all_points()[i].hist().thread_view(full_after.empties[i]))
+                        &&& full_after.messages[i] is None
+                    } by {
+                        assert(full_before.vacant.contains_key(i));
+                        full_before.slot_words(i);
+                        assert(i != slot) by {
+                            if i == slot {
+                                assert(full_before.live(position) && full_before.key.index(position) == slot);
+                                assert(full_before.occupied(slot));
+                            }
+                        };
+                    };
+                };
+            },
+        }
+    }
+
+    /// Consumes a frozen `Life` whose delegated LINK slot is at `consumed`, returning every other
+    /// slot's vacancy and word permission plus the residual retired ticket/mark authorities.
+    #[verifier::spinoff_prover]
+    pub(in crate::queues) proof fn retire_frozen_link(
+        tracked self,
+        tracked reader: &GhostVar<Reader<R, E>>,
+        link_point: AtomicPointsTo<V>,
+    ) -> (tracked out: (
+        Map<usize, E>,
+        Map<usize, AtomicPointsTo<V>>,
+        Ghost<Map<usize, nat>>,
+        RetiredLife,
+    ))
+        requires
+            self.valid_with_link(Some(link_point)),
+            self.loaned_word.is_none(),
+            reader.id() == self.key.reader,
+            reader@.hold == Hold::Free,
+            self.frozen == Some(self.consumed),
+        ensures
+            ({
+                let slots = self.key.slots();
+                let link_slot = self.key.index(self.consumed);
+                &&& forall |i: usize| #[trigger] out.0.contains_key(i) <==> (i < slots && i != link_slot)
+                &&& forall |i: usize| #[trigger] out.0.contains_key(i) ==> (self.key.vacant)(i, out.0[i], self.floor)
+                &&& forall |i: usize| #[trigger] out.1.contains_key(i) <==> (i < slots && i != link_slot)
+                &&& forall |i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots
+                &&& forall |i: usize| i < slots && i != link_slot ==> {
+                    &&& (#[trigger] out.1[i]).loc() == self.key.cells[i as int]
+                    &&& seen_at(out.1[i], self.floor, out.2@[i])
+                    &&& self.floor.contains(out.1[i].hist().thread_view(out.2@[i]))
+                    &&& front_history(out.1[i], out.2@[i], self.key.empty, None)
+                }
+                &&& out.3.valid(self.key.registry, self.key.first)
+                &&& out.3.frozen == self.consumed
+                &&& out.3.marks == self.marks
+                &&& out.3.tickets == self.tickets
+                &&& out.3.next == self.next
+            }),
+    {
+        let ghost full = self.with_link_word(Some(link_point));
+        assert(full.valid());
+        self.reader.agree(reader);
+        let ghost position = self.consumed;
+        let ghost slots = self.key.slots();
+        let ghost link_slot = self.key.index(position);
+        self.key.index_is_mod(position);
+        assert(full.end == position + 1);
+        assert forall |i: usize| #[trigger] self.vacant.contains_key(i) <==> (i < slots && i != link_slot) by {
+            assert(full.vacant.contains_key(i) <==> (i < slots && !full.occupied(i)));
+            if i == link_slot {
+                assert(full.live(position) && full.key.index(position) == link_slot);
+                assert(full.occupied(link_slot));
+            } else if i < slots && full.occupied(i) {
+                let q = choose |q: int| full.live(q) && #[trigger] full.key.index(q) == i;
+                assert(q == position);
+                assert(false);
+            }
+        };
+        assert forall |i: usize| #[trigger] self.vacant.contains_key(i) implies (self.key.vacant)(i, self.vacant[i], self.floor) by {
+            assert(full.vacant.contains_key(i));
+            full.slot_words(i);
+            assert(self.floor.contains(self.vacated[i].seen));
+            assert((full.key.vacant)(i, full.vacant[i], full.vacated[i].seen));
+        };
+        assert forall |i: usize| #[trigger] self.points.contains_key(i) <==> (i < slots && i != link_slot) by {
+            assert(full.points.contains_key(i) <==> i < slots);
+            assert(!self.points.contains_key(link_slot));
+            if i < slots && i != link_slot {
+                assert(full.points.contains_key(i));
+                assert(self.points.contains_key(i));
+            }
+        };
+        assert forall |i: usize| i < slots && i != link_slot implies {
+            &&& (#[trigger] self.points[i]).loc() == self.key.cells[i as int]
+            &&& seen_at(self.points[i], self.floor, self.empties[i])
+            &&& self.floor.contains(self.points[i].hist().thread_view(self.empties[i]))
+            &&& front_history(self.points[i], self.empties[i], self.key.empty, None)
+        } by {
+            full.slot_words(i);
+            assert(full.vacant.contains_key(i));
+            assert(full.points[i] == self.points[i]);
+            assert(full.messages[i] is None);
+        };
+        let ghost empties = self.empties;
+        let ghost first = self.key.first;
+        let ghost registry = self.key.registry;
+        assert(full.marks[position]@.state is Freezing);
+        assert forall |p: int| first <= p < position implies #[trigger] full.marks[p]@.state is Retired by {
+            assert(full.marks.contains_key(p));
+        };
+        let tracked Life { next, tickets, marks, vacant, points, .. } = self;
+        let tracked retired = RetiredLife { first, frozen: position, next, tickets, marks };
+        assert(retired.valid(registry, first)) by {
+            assert forall |p: int| #[trigger] retired.marks.contains_key(p) <==> first <= p <= position by {
+                assert(full.marks.contains_key(p) <==> first <= p < full.end);
+            };
+            assert forall |p: int| #[trigger] retired.tickets.contains_key(p) <==> first <= p <= position by {
+                assert(full.tickets.contains_key(p) <==> first <= p < full.end);
+            };
+            assert forall |p: int| #[trigger] retired.tickets.contains_key(p) implies {
+                &&& retired.tickets[p].instance_id() == registry
+                &&& retired.tickets[p].element().0 == p
+                &&& retired.tickets[p].element().1@ == retired.marks[p].id()
+            } by {
+                assert(full.tickets.contains_key(p));
+            };
+        };
+        (vacant, points, Ghost(empties), retired)
     }
 }
 

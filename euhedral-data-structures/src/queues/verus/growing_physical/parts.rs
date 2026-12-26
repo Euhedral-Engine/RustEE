@@ -74,6 +74,14 @@ impl<R, E, V> Life<R, E, V> {
         &parts.1.0.0
     }
 
+    pub(in crate::queues) proof fn borrow_point_parts(tracked parts: &LifeParts<R, E, V>, slot: usize)
+        -> (tracked pt: &AtomicPointsTo<V>)
+        requires Self::from_parts(*parts).points.contains_key(slot),
+        ensures *pt == Self::from_parts(*parts).points[slot],
+    {
+        parts.1.1.1.1.tracked_borrow(slot)
+    }
+
     pub(in crate::queues) proof fn from_parts_spec_pack(self)
         ensures Self::from_parts(self.spec_pack()) == self,
     {}

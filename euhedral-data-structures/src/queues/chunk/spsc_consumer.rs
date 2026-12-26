@@ -46,7 +46,7 @@ use super::tagged_payload::physical::{
 };
 #[cfg(verus_keep_ghost)]
 use super::tagged_payload::{PublishedValue, ReadableValue};
-use super::{CompactPointer, EMPTY, PointerSlot, TaggedSlot};
+use super::{CompactPointer, EMPTY, PointerSlot, SlotSpec, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 use super::{FULL, LINK};
 use crate::queues::consumer_reader::PhysicalReader;
@@ -57,7 +57,7 @@ use crate::queues::queue_utils::compact_slot_state;
 use crate::queues::verus::bounded_physical::front_loan::{restore_current, withdraw};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::live::{
-    claimed_front, receive_live_spsc, retire_taken_live_spsc,
+    LiveInterval, claimed_front, receive_live_spsc, retire_taken_live_spsc,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::front_history::{FrontMessage, front_history};
@@ -82,10 +82,9 @@ use crate::queues::verus::sp_credit::sees_latest;
 use crate::queues::verus::spsc_front_park::ParkedFrontEntry;
 use core::ptr;
 use core::sync::atomic::Ordering;
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, group_view_history, load_acquire,
-};
+use euhedral_weak_memory::atomic_weak::{LoadData, group_view_history, load_acquire};
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, group_thread_view_axioms};
@@ -93,10 +92,10 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, group_thread_view_ax
 use proof::{
     SpscFrontWordLoan, SpscReadCtx, SpscWriteCtx, borrow_spsc_read_point,
     bounded_republish_front_ctx, close_spsc_reobserve, close_spsc_take_poll,
-    close_spsc_take_transfer, compact_handoff_to_but, extract_spsc_front_word, open_spsc_read,
-    spsc_front_ticket, spsc_observe_done, spsc_observe_ready, spsc_republish_done,
-    spsc_republish_ready, spsc_take_poll_done, spsc_take_ready, spsc_take_transfer_done,
-    tagged_handoff_to_but,
+    close_spsc_take_transfer, compact_handoff_to_but, compact_mp_rest_to_but,
+    extract_spsc_front_word, open_spsc_read, spsc_front_ticket, spsc_observe_done,
+    spsc_observe_ready, spsc_republish_done, spsc_republish_ready, spsc_take_poll_done,
+    spsc_take_ready, spsc_take_transfer_done, tagged_handoff_to_but, tagged_mp_rest_to_but,
 };
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::InvariantPredicate;
@@ -122,9 +121,156 @@ broadcast use {group_view_history, group_thread_view_axioms};
     private_interfaces,
     reason = "internal to the sealed SPSC consumer protocol"
 )]
-pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> {
+pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> + SlotSpec<T> {
     /// True when `peek_spsc` borrows the slot's atomic word permission (`PointerSlot`).
     spec fn spsc_needs_word_loan() -> bool;
+
+    /// Injectivity of `Self::spsc_claim_history()` on atomic word permissions.
+    proof fn claim_history_injective(
+        a: AtomicPointsTo<Self::MarkerWord>,
+        b: AtomicPointsTo<Self::MarkerWord>,
+    )
+        requires (Self::spsc_claim_history())(a) == (Self::spsc_claim_history())(b),
+        ensures a == b;
+
+    /// True when `readable` matches `slot`, `point`, `msg`, and logical item `item`.
+    spec fn front_readable_matches_record(
+        slot: &Self,
+        readable: Self::FrontReadable,
+        point: AtomicPointsTo<Self::MarkerWord>,
+        msg: FrontMessage<Self::MarkerWord>,
+        item: T,
+    ) -> bool;
+
+    /// True when `readable` was unpacked directly from `rec` at `slot` (point-independent).
+    spec fn front_readable_from_record(
+        slot: &Self,
+        readable: Self::FrontReadable,
+        rec: Self::Record,
+    ) -> bool;
+
+    /// Rebinds a `FrontReadable` unpacked from `rec` to any current slot point recording `rec`.
+    proof fn front_readable_rebind_point(
+        slot: &Self,
+        slots: Seq<Self>,
+        index: usize,
+        readable: Self::FrontReadable,
+        rec: Self::Record,
+        point: AtomicPointsTo<Self::MarkerWord>,
+        msg: FrontMessage<Self::MarkerWord>,
+    )
+        requires
+            index < slots.len(),
+            *slot == slots[index as int],
+            Self::front_readable_from_record(slot, readable, rec),
+            (Self::spsc_records(slots))(index, Some(rec), point, msg),
+        ensures
+            Self::front_readable_matches_record(slot, readable, point, msg, Self::item(rec));
+
+    /// A published slot record uniquely determines its front message (word, timestamp, message view).
+    proof fn record_determines_message(
+        slots: Seq<Self>,
+        index: usize,
+        rec: Self::Record,
+        pt1: AtomicPointsTo<Self::MarkerWord>,
+        msg1: FrontMessage<Self::MarkerWord>,
+        pt2: AtomicPointsTo<Self::MarkerWord>,
+        msg2: FrontMessage<Self::MarkerWord>,
+    )
+        requires
+            (Self::spsc_records(slots))(index, Some(rec), pt1, msg1),
+            (Self::spsc_records(slots))(index, Some(rec), pt2, msg2),
+        ensures
+            msg1 == msg2;
+
+    /// Upgrades a matched `FrontReadable` (with word loan when needed) to `front_readable_valid`.
+    proof fn front_readable_matches_implies_valid(
+        slot: &Self,
+        readable: Self::FrontReadable,
+        point: AtomicPointsTo<Self::MarkerWord>,
+        msg: FrontMessage<Self::MarkerWord>,
+        item: T,
+        word_loan: Option<AtomicPointsTo<Self::MarkerWord>>,
+        view: ThreadView,
+    )
+        requires
+            Self::front_readable_matches_record(slot, readable, point, msg, item),
+            word_loan.is_some() == Self::spsc_needs_word_loan(),
+            word_loan matches Some(wpt) ==> wpt == point,
+            Self::spsc_needs_word_loan() ==> sees_latest(point, view, msg.stamp),
+            Self::spsc_needs_word_loan() ==> view.contains(msg.message),
+        ensures
+            Self::front_readable_valid(slot, readable, word_loan, view),
+            Self::spsc_readable_item(readable) == item;
+
+    /// Relates `Publisher::accepts` (used in `LiveShared`) to `SpscSlotSpec` predicates.
+    proof fn accepts_implies_spsc_key(
+        key: crate::queues::verus::growing_physical::life::LifeKey<
+            Self::Record, Self::Vacancy, Self::MarkerWord,
+        >,
+        slots: Seq<Self>,
+    )
+        requires Self::accepts(key, slots),
+        ensures
+            key.empty == Self::link_vacancy(),
+            key.full == Self::spsc_payload_word(),
+            key.vacant == Self::spsc_vacant(slots),
+            forall |idx: usize, rec: Self::Record, pt: AtomicPointsTo<Self::MarkerWord>, msg: FrontMessage<Self::MarkerWord>|
+                #![trigger (key.records)(idx, rec, pt, msg)]
+                #![trigger (Self::spsc_records(slots))(idx, Some(rec), pt, msg)]
+                (key.records)(idx, rec, pt, msg) <==> (Self::spsc_records(slots))(idx, Some(rec), pt, msg),
+            forall |w: Self::MarkerWord| #[trigger] (key.full)(w) ==> Self::is_payload_word(w);
+
+    /// True when `readable` (plus optional `word_loan` for compact slots) permits borrowing `*slot`.
+    spec fn front_readable_valid(
+        slot: &Self,
+        readable: Self::FrontReadable,
+        word_loan: Option<AtomicPointsTo<Self::MarkerWord>>,
+        view: ThreadView,
+    ) -> bool;
+
+    /// Monotonicity of `front_readable_valid` under view extension.
+    proof fn front_readable_valid_later(
+        slot: &Self,
+        readable: Self::FrontReadable,
+        word_loan: Option<AtomicPointsTo<Self::MarkerWord>>,
+        earlier: ThreadView,
+        later: ThreadView,
+    )
+        requires
+            Self::front_readable_valid(slot, readable, word_loan, earlier),
+            later.contains(earlier),
+        ensures
+            Self::front_readable_valid(slot, readable, word_loan, later);
+
+    /// Converts non-LINK retired vacancies and word points from an MP chunk crossing into `Self::Initialization`.
+    proof fn mp_rest_to_but(
+        slots: Seq<Self>,
+        index: usize,
+        tracked rest: Map<usize, Self::Vacancy>,
+        tracked points: Map<usize, AtomicPointsTo<Self::MarkerWord>>,
+        empties: Map<usize, nat>,
+        floor: ThreadView,
+        tracked seen: ViewSeen,
+    ) -> (tracked init: Self::Initialization)
+        requires
+            index < slots.len(),
+            slots.len() <= usize::MAX,
+            seen@.contains(floor),
+            forall |i: usize| #[trigger] rest.contains_key(i) <==> (i < slots.len() && i != index),
+            forall |i: usize| #[trigger] rest.contains_key(i) ==>
+                (Self::spsc_vacant(slots))(i, rest[i], floor),
+            forall |i: usize| #[trigger] points.contains_key(i) <==> (i < slots.len() && i != index),
+            forall |i: usize| #[trigger] empties.contains_key(i) <==> i < slots.len(),
+            forall |i: usize| i < slots.len() && i != index ==> {
+                &&& (#[trigger] points[i]).loc() == slots[i as int].link_location()
+                &&& seen_at(points[i], floor, empties[i])
+                &&& floor.contains(points[i].hist().thread_view(empties[i]))
+                &&& front_history(points[i], empties[i], Self::link_vacancy(), None)
+            },
+        ensures
+            Self::slots_vacant_but(slots, init, index),
+            Self::vacancy_view(init) == seen@;
 
     /// Restores any lent front atomic word back into `shared` without runtime instructions.
     proof fn restore_held_word_spsc(
@@ -257,7 +403,17 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> {
             entry.index as int == entry.ticket % (slots.len() as int),
             fc.history == (Self::spsc_claim_history())(entry.point),
             entry.claim.registry() == registry,
-            entry.claim.record().ticket == entry.ticket;
+            entry.claim.record().ticket == entry.ticket,
+            Self::spsc_readable_item(entry.readable) == Self::item(entry.claim.record().payload),
+            Self::front_readable_matches_record(
+                &slots[entry.index as int],
+                entry.readable,
+                entry.point,
+                entry.message,
+                Self::item(entry.claim.record().payload),
+            ),
+            sees_latest(entry.point, pv, entry.message.stamp),
+            pv.contains(entry.message.message);
 
     /// Resumes a legacy marked `ParkingReceipt` (bounded `PointerSlot`) into a unified `SpscHeldFront`.
     proof fn resume_legacy_parking_spsc(
@@ -299,9 +455,10 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> {
 
 /// Sealed unified single-consumer slot operations for [`TaggedSlot`] and [`PointerSlot`].
 #[allow(
+    dead_code,
     private_bounds,
     private_interfaces,
-    reason = "internal to the sealed SPSC consumer protocol"
+    reason = "SPSC-only slot operations superseded at runtime by unified_consumer"
 )]
 pub(in crate::queues) trait SpscConsumerOps<T>: SpscConsumerProof<T> + SpscSlotOps<T> {
     /// Observes the front slot with one Acquire load across bounded and growing queues.
@@ -362,6 +519,29 @@ pub(in crate::queues) trait SpscConsumerOps<T>: SpscConsumerProof<T> + SpscSlotO
         ensures
             *item == Self::spsc_readable_item(held.front.readable),
             *item == Self::item(held.front.claim.record().payload),
+        opens_invariants none
+        no_unwind;
+
+    /// Borrows a front payload in place without opening any invariants across SPSC, live MP, and bounded MP.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold exclusive consumer access and keep the slot's chunk and front custody live for `'a`.
+    unsafe fn peek_front_readable<'a>(
+        &'a self,
+        Tracked(readable): Tracked<&'a Self::FrontReadable>,
+        Tracked(word_loan): Tracked<Option<&'a AtomicPointsTo<Self::MarkerWord>>>,
+        Tracked(view): Tracked<&'a ViewSeen>,
+    ) -> (item: &'a T)
+        requires
+            Self::front_readable_valid(
+                self,
+                *readable,
+                match word_loan { Some(pt) => Some(*pt), None => None },
+                view@,
+            ),
+        ensures
+            *item == Self::spsc_readable_item(*readable),
         opens_invariants none
         no_unwind;
 
@@ -461,8 +641,333 @@ pub(in crate::queues) trait SpscConsumerOps<T>: SpscConsumerProof<T> + SpscSlotO
 }
 
 #[verifier::spinoff_prover]
+#[allow(clippy::too_many_arguments, reason = "proof-only split helper for bounded tagged observe")]
+pub(super) proof fn finish_tagged_observe_bounded<T>(
+    slot: &TaggedSlot<T>,
+    tracked shared: &SpscShared<TaggedSlot<T>>,
+    tracked registry: &SpscRegistry,
+    slots: Seq<TaggedSlot<T>>,
+    idx: usize,
+    ticket: int,
+    raw: u8,
+    read: LoadData,
+    before: ThreadView,
+    tracked after: ViewSeen,
+    tracked live: crate::queues::verus::bounded_physical::live::LiveParts<TaggedRecord<T>, TaggedVacancy<T>, u8>,
+    pt_val: AtomicPointsTo<u8>,
+    tracked reader: &mut PhysicalReader,
+    tracked held_opt: Option<ParkedFrontEntry<ReadableValue<T>, TaggedRecord<T>, u8>>,
+) -> (tracked out: (
+    SpscParts<TaggedRecord<T>, TaggedVacancy<T>, u8>,
+    SpscObserveOut<T, TaggedSlot<T>>,
+))
+    requires
+        shared.is_bounded(),
+        shared.spsc_key().registry() == Some(registry.id()),
+        TaggedSlot::<T>::spsc_bounded_key_typed(shared.constant(), slots),
+        shared.constant().vacancy == EMPTY,
+        shared.constant().payload == TaggedSlot::<T>::spsc_payload_word(),
+        shared.constant().claim_history == TaggedSlot::<T>::spsc_claim_history(),
+        shared.constant().same_item == TaggedSlot::<T>::spsc_same_item(),
+        slots.len() == shared.spsc_key().slots(),
+        0 < slots.len() <= usize::MAX,
+        0 <= ticket,
+        idx < slots.len(),
+        idx as int == ticket % slots.len() as int,
+        *slot == slots[idx as int],
+        ticket == spsc_front_ticket(*old(reader)),
+        old(reader).id() == shared.constant().reader,
+        !old(reader)@.loaned() && !old(reader)@.taken && !old(reader)@.parked && !old(reader)@.front_parked,
+        before.contains(old(reader)@.seen),
+        after@.contains(before),
+        held_opt.is_some() == old(reader)@.claimed(),
+        held_opt matches Some(hf) ==> {
+            &&& !old(reader)@.republished
+            &&& hf.ticket == ticket
+            &&& hf.index == idx
+            &&& crate::queues::chunk::tagged_payload::physical::tagged_parked_front_valid(
+                slots, registry.id(), old(reader)@.claim.unwrap(), before, hf,
+            )
+        },
+        LiveInterval::inv(shared.constant(), live),
+        live.0.1.0.contains_key(idx),
+        pt_val == live.0.1.0[idx].0,
+        pt_val.loc() == slot.state.loc(),
+        old(reader)@.claimed() ==>
+            (shared.constant().claim_history)(pt_val) == old(reader)@.claim.unwrap().history,
+        read.order == Ordering::Acquire,
+        load_acquire(pt_val, before, after@, raw, read.timestamp, read.message_view),
+    ensures
+        SpscInterval::inv(shared.spsc_key(), out.0),
+        spsc_observe_done(
+            slot, shared, registry, *old(reader), *final(reader),
+            None, None,
+            match held_opt {
+                Some(front) => Some(SpscHeldFront { phantom: core::marker::PhantomData, front, word_loan: None }),
+                None => None,
+            },
+            before, after@, slots, false, raw, out.1,
+        ),
+{
+    let ghost bkey = shared.constant();
+    expose_tagged_spsc_spec::<T>(slots);
+    expose_tagged_link_constants::<T>(LINK);
+    expose_tagged_link_words(slot, LINK);
+    if held_opt.is_some() {
+        let tracked hf = held_opt.tracked_unwrap();
+        tagged_parked_front_facts(slots, registry.id(), reader@.claim.unwrap(), before, hf);
+        assert(pt_val == hf.point);
+        pt_val.get_timestamp_monotonic(before, hf.seen);
+        assert(read.timestamp == hf.message.stamp);
+        assert(raw == FULL);
+        let tracked updated = ParkedFrontEntry {
+            readable: hf.readable,
+            claim: hf.claim,
+            ticket: hf.ticket,
+            index: hf.index,
+            point: hf.point,
+            empty_stamp: hf.empty_stamp,
+            message: hf.message,
+            seen: after@,
+            was_republished: hf.was_republished,
+        };
+        pt_val.get_timestamp_monotonic(after@, before);
+        ThreadView::contains_trans(after@, before, hf.seen);
+        ThreadView::contains_trans(after@, hf.seen, hf.message.message);
+        prove_tagged_parked_front(slots, registry.id(), reader@.claim.unwrap(), after@, updated);
+        (
+            spsc_bounded(bkey, live),
+            SpscObserveOut {
+                full: Some(SpscHeldFront {
+                    phantom: core::marker::PhantomData, front: updated, word_loan: None,
+                }),
+                link: None,
+                empty: None,
+            },
+        )
+    } else {
+        let ghost was_repub = reader@.republished;
+        let tracked (next_live, rec_opt, Ghost(front_read), claim_opt, empty_opt) =
+            receive_live_spsc(bkey, live, registry, reader, before, after@, raw, read);
+        let tracked next_spsc = spsc_bounded(bkey, next_live);
+        if raw == EMPTY {
+            assert(rec_opt.is_none());
+            (next_spsc, SpscObserveOut { full: None, link: None, empty: empty_opt })
+        } else {
+            assert(raw == FULL);
+            let tracked rec = rec_opt.tracked_unwrap();
+            let tracked claim = claim_opt.tracked_unwrap();
+            let ghost msg = front_read.publication.unwrap();
+            let tracked pub_val = PublishedValue::unpack_recorded(slots, idx, rec, front_read.point, msg);
+            let tracked readable = pub_val.access(slot, front_read.point, after);
+            returned::expose_tagged_item(claim.record().payload);
+            returned::expose_tagged_item(rec);
+            if was_repub {
+                assert((bkey.same_item)(claim.record().payload, rec));
+            } else {
+                assert(claim.record().payload == rec);
+            }
+            front_read.point.get_timestamp_monotonic(after@, before);
+            let tracked entry = ParkedFrontEntry {
+                readable,
+                claim,
+                ticket,
+                index: idx,
+                point: front_read.point,
+                empty_stamp: front_read.empty,
+                message: msg,
+                seen: after@,
+                was_republished: was_repub,
+            };
+            prove_tagged_parked_front(slots, registry.id(), reader@.claim.unwrap(), after@, entry);
+            (
+                next_spsc,
+                SpscObserveOut {
+                    full: Some(SpscHeldFront {
+                        phantom: core::marker::PhantomData, front: entry, word_loan: None,
+                    }),
+                    link: None,
+                    empty: None,
+                },
+            )
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+#[allow(clippy::too_many_arguments, reason = "proof-only split helper for bounded compact observe")]
+pub(super) proof fn finish_compact_observe_bounded<T: CompactPointer>(
+    slot: &PointerSlot<T>,
+    tracked shared: &SpscShared<PointerSlot<T>>,
+    tracked registry: &SpscRegistry,
+    slots: Seq<PointerSlot<T>>,
+    idx: usize,
+    ticket: int,
+    loaded: *mut u8,
+    read: LoadData,
+    before: ThreadView,
+    tracked after: ViewSeen,
+    for_peek: bool,
+    tracked live: crate::queues::verus::bounded_physical::live::LiveParts<CompactRecord<T>, (), *mut u8>,
+    pt_val: AtomicPointsTo<*mut u8>,
+    tracked reader: &mut PhysicalReader,
+    tracked held_opt: Option<ParkedFrontEntry<CompactRead<T>, CompactRecord<T>, *mut u8>>,
+) -> (tracked out: (
+    SpscParts<CompactRecord<T>, (), *mut u8>,
+    SpscObserveOut<T, PointerSlot<T>>,
+))
+    requires
+        shared.is_bounded(),
+        shared.spsc_key().registry() == Some(registry.id()),
+        PointerSlot::<T>::spsc_bounded_key_typed(shared.constant(), slots),
+        shared.constant().vacancy == ptr::null_mut::<u8>(),
+        shared.constant().payload == PointerSlot::<T>::spsc_payload_word(),
+        shared.constant().claim_history == PointerSlot::<T>::spsc_claim_history(),
+        shared.constant().same_item == PointerSlot::<T>::spsc_same_item(),
+        slots.len() == shared.spsc_key().slots(),
+        0 < slots.len() <= usize::MAX,
+        0 <= ticket,
+        idx < slots.len(),
+        idx as int == ticket % slots.len() as int,
+        *slot == slots[idx as int],
+        ticket == spsc_front_ticket(*old(reader)),
+        old(reader).id() == shared.constant().reader,
+        !old(reader)@.loaned() && !old(reader)@.taken && !old(reader)@.parked && !old(reader)@.front_parked,
+        before.contains(old(reader)@.seen),
+        after@.contains(before),
+        held_opt.is_some() == old(reader)@.claimed(),
+        held_opt matches Some(hf) ==> {
+            &&& !old(reader)@.republished
+            &&& hf.ticket == ticket
+            &&& hf.index == idx
+            &&& crate::queues::chunk::compact_payload::physical::compact_parked_front_valid(
+                slots, registry.id(), old(reader)@.claim.unwrap(), before, hf,
+            )
+        },
+        LiveInterval::inv(shared.constant(), live),
+        live.0.1.0.contains_key(idx),
+        pt_val == live.0.1.0[idx].0,
+        pt_val.loc() == slot.ptr.loc(),
+        old(reader)@.claimed() ==>
+            (shared.constant().claim_history)(pt_val) == old(reader)@.claim.unwrap().history,
+        read.order == Ordering::Acquire,
+        load_acquire(pt_val, before, after@, loaded, read.timestamp, read.message_view),
+    ensures
+        SpscInterval::inv(shared.spsc_key(), out.0),
+        spsc_observe_done(
+            slot, shared, registry, *old(reader), *final(reader),
+            None, None,
+            match held_opt {
+                Some(front) => Some(SpscHeldFront { phantom: core::marker::PhantomData, front, word_loan: None }),
+                None => None,
+            },
+            before, after@, slots, for_peek,
+            if loaded.addr() == 0 { EMPTY } else if loaded.addr() == crate::queues::queue_utils::LINK_ADDRESS { LINK } else { FULL },
+            out.1,
+        ),
+{
+    let ghost bkey = shared.constant();
+    expose_compact_spsc_spec::<T>(slots);
+    expose_compact_link_constants::<T>(PointerSlot::<T>::spsc_link_word());
+    expose_compact_link_words(slot, PointerSlot::<T>::spsc_link_word());
+    if held_opt.is_some() {
+        let tracked hf = held_opt.tracked_unwrap();
+        compact_parked_front_facts(slots, registry.id(), reader@.claim.unwrap(), before, hf);
+        assert(pt_val == hf.point);
+        pt_val.get_timestamp_monotonic(before, hf.seen);
+        assert(read.timestamp == hf.message.stamp);
+        assert(loaded == hf.message.word);
+        let tracked updated = ParkedFrontEntry {
+            readable: hf.readable,
+            claim: hf.claim,
+            ticket: hf.ticket,
+            index: hf.index,
+            point: hf.point,
+            empty_stamp: hf.empty_stamp,
+            message: hf.message,
+            seen: after@,
+            was_republished: hf.was_republished,
+        };
+        pt_val.get_timestamp_monotonic(after@, before);
+        ThreadView::contains_trans(after@, before, hf.seen);
+        ThreadView::contains_trans(after@, hf.seen, hf.message.message);
+        prove_compact_parked_front(slots, registry.id(), reader@.claim.unwrap(), after@, updated);
+        let tracked (next_live, wl) = if for_peek {
+            let tracked (rest, loan) = withdraw(bkey, live, reader);
+            assert(loan.cell().0 == updated.point);
+            (rest, Some(SpscFrontWordLoan { bounded: Some(loan), growing: None }))
+        } else {
+            (live, None)
+        };
+        (
+            spsc_bounded(bkey, next_live),
+            SpscObserveOut {
+                full: Some(SpscHeldFront {
+                    phantom: core::marker::PhantomData, front: updated, word_loan: wl,
+                }),
+                link: None,
+                empty: None,
+            },
+        )
+    } else {
+        let ghost was_repub = reader@.republished;
+        let tracked (next_live, rec_opt, Ghost(front_read), claim_opt, empty_opt) =
+            receive_live_spsc(bkey, live, registry, reader, before, after@, loaded, read);
+        if loaded.addr() == 0 {
+            assert(loaded == ptr::null_mut::<u8>());
+            assert(rec_opt.is_none());
+            (spsc_bounded(bkey, next_live), SpscObserveOut { full: None, link: None, empty: empty_opt })
+        } else {
+            assert(loaded.addr() != crate::queues::queue_utils::LINK_ADDRESS);
+            let tracked rec = rec_opt.tracked_unwrap();
+            let tracked claim = claim_opt.tracked_unwrap();
+            let ghost msg = front_read.publication.unwrap();
+            let tracked pub_val = CompactPublication::unpack_recorded(slots, idx, rec, front_read.point, msg);
+            let tracked readable = pub_val.access(slot, front_read.point, after);
+            returned::expose_compact_item(claim.record().payload);
+            returned::expose_compact_item(rec);
+            if was_repub {
+                assert((bkey.same_item)(claim.record().payload, rec));
+            } else {
+                assert(claim.record().payload == rec);
+            }
+            front_read.point.get_timestamp_monotonic(after@, before);
+            let tracked entry = ParkedFrontEntry {
+                readable,
+                claim,
+                ticket,
+                index: idx,
+                point: front_read.point,
+                empty_stamp: front_read.empty,
+                message: msg,
+                seen: after@,
+                was_republished: was_repub,
+            };
+            prove_compact_parked_front(slots, registry.id(), reader@.claim.unwrap(), after@, entry);
+            let tracked (final_live, wl) = if for_peek {
+                let tracked (rest, loan) = withdraw(bkey, next_live, reader);
+                assert(loan.cell().0 == entry.point);
+                (rest, Some(SpscFrontWordLoan { bounded: Some(loan), growing: None }))
+            } else {
+                (next_live, None)
+            };
+            (
+                spsc_bounded(bkey, final_live),
+                SpscObserveOut {
+                    full: Some(SpscHeldFront {
+                        phantom: core::marker::PhantomData, front: entry, word_loan: wl,
+                    }),
+                    link: None,
+                    empty: None,
+                },
+            )
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
 #[allow(clippy::too_many_arguments, reason = "proof-only split helper for growing tagged observe")]
-proof fn finish_tagged_observe_growing<T>(
+pub(super) proof fn finish_tagged_observe_growing<T>(
     slot: &TaggedSlot<T>,
     tracked shared: &SpscShared<TaggedSlot<T>>,
     tracked registry: &SpscRegistry,
@@ -685,7 +1190,7 @@ proof fn finish_tagged_observe_growing<T>(
 
 #[verifier::spinoff_prover]
 #[allow(clippy::too_many_arguments, reason = "proof-only split helper for growing compact reobserve")]
-proof fn finish_compact_observe_growing_held<T: CompactPointer>(
+pub(super) proof fn finish_compact_observe_growing_held<T: CompactPointer>(
     slot: &PointerSlot<T>,
     tracked shared: &SpscShared<PointerSlot<T>>,
     tracked registry: &SpscRegistry,
@@ -837,7 +1342,7 @@ proof fn finish_compact_observe_growing_held<T: CompactPointer>(
 
 #[verifier::spinoff_prover]
 #[allow(clippy::too_many_arguments, reason = "proof-only split helper for growing compact fresh observe")]
-proof fn finish_compact_observe_growing_fresh<T: CompactPointer>(
+pub(super) proof fn finish_compact_observe_growing_fresh<T: CompactPointer>(
     slot: &PointerSlot<T>,
     tracked shared: &SpscShared<PointerSlot<T>>,
     tracked registry: &SpscRegistry,
@@ -1036,7 +1541,127 @@ proof fn finish_compact_observe_growing_fresh<T: CompactPointer>(
 verus! {
 
 impl<T> SpscConsumerProof<T> for TaggedSlot<T> {
-    closed spec fn spsc_needs_word_loan() -> bool { false }
+    open spec fn spsc_needs_word_loan() -> bool { false }
+
+    proof fn claim_history_injective(a: AtomicPointsTo<u8>, b: AtomicPointsTo<u8>) {
+        expose_tagged_spsc_spec::<T>(Seq::empty());
+    }
+
+    closed spec fn front_readable_matches_record(
+        slot: &Self,
+        readable: ReadableValue<T>,
+        point: AtomicPointsTo<u8>,
+        msg: FrontMessage<u8>,
+        item: T,
+    ) -> bool {
+        &&& readable.matches(slot, point)
+        &&& readable.matches_slot(slot)
+        &&& readable.item() == item
+        &&& readable.receipt().timestamp == msg.stamp
+        &&& readable.receipt().message_view == msg.message
+    }
+
+    closed spec fn front_readable_from_record(
+        slot: &Self,
+        readable: ReadableValue<T>,
+        rec: TaggedRecord<T>,
+    ) -> bool {
+        readable.matches_parts(slot, rec)
+    }
+
+    proof fn front_readable_rebind_point(
+        slot: &Self,
+        slots: Seq<Self>,
+        index: usize,
+        readable: ReadableValue<T>,
+        rec: TaggedRecord<T>,
+        point: AtomicPointsTo<u8>,
+        msg: FrontMessage<u8>,
+    ) {
+        expose_tagged_spsc_spec::<T>(slots);
+        returned::expose_tagged_item(rec);
+        readable.rebind_from_parts(slots, index, rec, point, msg);
+    }
+
+    proof fn record_determines_message(
+        slots: Seq<Self>,
+        index: usize,
+        rec: TaggedRecord<T>,
+        pt1: AtomicPointsTo<u8>,
+        msg1: FrontMessage<u8>,
+        pt2: AtomicPointsTo<u8>,
+        msg2: FrontMessage<u8>,
+    ) {
+        expose_tagged_spsc_spec::<T>(slots);
+        super::tagged_payload::physical::tagged_records_message(slots, index, rec, pt1, msg1);
+        super::tagged_payload::physical::tagged_records_message(slots, index, rec, pt2, msg2);
+    }
+
+    proof fn front_readable_matches_implies_valid(
+        slot: &Self,
+        readable: ReadableValue<T>,
+        point: AtomicPointsTo<u8>,
+        msg: FrontMessage<u8>,
+        item: T,
+        word_loan: Option<AtomicPointsTo<u8>>,
+        view: ThreadView,
+    ) {
+        expose_tagged_spsc_spec::<T>(Seq::empty());
+        assert(Self::front_readable_matches_record(slot, readable, point, msg, item));
+        assert(readable.matches_slot(slot));
+        assert(Self::front_readable_valid(slot, readable, word_loan, view));
+    }
+
+    proof fn accepts_implies_spsc_key(
+        key: crate::queues::verus::growing_physical::life::LifeKey<
+            Self::Record, Self::Vacancy, Self::MarkerWord,
+        >,
+        slots: Seq<Self>,
+    ) {
+        returned::expose_tagged_accepts::<T>(key, slots);
+        expose_tagged_spsc_spec::<T>(slots);
+        expose_tagged_link_constants::<T>(FULL);
+        assert forall |w: u8| #[trigger] (key.full)(w) implies Self::is_payload_word(w) by {
+            assert(w == FULL);
+            crate::queues::chunk::link_clear::expose_tagged_link_spec::<T>(w);
+        };
+    }
+
+    closed spec fn front_readable_valid(
+        slot: &Self,
+        readable: ReadableValue<T>,
+        _word_loan: Option<AtomicPointsTo<u8>>,
+        _view: ThreadView,
+    ) -> bool {
+        readable.matches_slot(slot)
+    }
+
+    proof fn front_readable_valid_later(
+        _slot: &Self,
+        _readable: ReadableValue<T>,
+        _word_loan: Option<AtomicPointsTo<u8>>,
+        _earlier: ThreadView,
+        _later: ThreadView,
+    ) {}
+
+    proof fn mp_rest_to_but(
+        slots: Seq<Self>,
+        index: usize,
+        tracked rest: Map<usize, TaggedVacancy<T>>,
+        tracked points: Map<usize, AtomicPointsTo<u8>>,
+        empties: Map<usize, nat>,
+        floor: ThreadView,
+        tracked seen: ViewSeen,
+    ) -> (tracked init: Self::Initialization) {
+        expose_tagged_spsc_spec::<T>(slots);
+        expose_tagged_link_constants::<T>(EMPTY);
+        assert forall |i: usize| i < slots.len() implies #[trigger] slots[i as int].link_location() == slots[i as int].state.loc() by {
+            expose_tagged_link_words(&slots[i as int], EMPTY);
+        };
+        let tracked init = tagged_mp_rest_to_but(slots, index, rest, points, empties, floor, seen);
+        tagged_vacancy_but_matches(slots, init, index, arbitrary());
+        init
+    }
 
     proof fn restore_held_word_spsc(
         tracked shared: &SpscShared<Self>,
@@ -1140,6 +1765,10 @@ impl<T> SpscConsumerProof<T> for TaggedSlot<T> {
     ) {
         expose_tagged_spsc_spec::<T>(slots);
         tagged_parked_front_facts(slots, registry, fc, pv, entry);
+        entry.readable.expose_matches_slot(&slots[entry.index as int], entry.point);
+        returned::expose_tagged_item(entry.claim.record().payload);
+        entry.point.get_timestamp_monotonic(pv, entry.seen);
+        ThreadView::contains_trans(pv, entry.seen, entry.message.message);
     }
 
     proof fn resume_legacy_parking_spsc(
@@ -1162,7 +1791,134 @@ impl<T> SpscConsumerProof<T> for TaggedSlot<T> {
 }
 
 impl<T: CompactPointer> SpscConsumerProof<T> for PointerSlot<T> {
-    closed spec fn spsc_needs_word_loan() -> bool { true }
+    open spec fn spsc_needs_word_loan() -> bool { true }
+
+    proof fn claim_history_injective(a: AtomicPointsTo<*mut u8>, b: AtomicPointsTo<*mut u8>) {
+        expose_compact_spsc_spec::<T>(Seq::empty());
+    }
+
+    closed spec fn front_readable_matches_record(
+        slot: &Self,
+        readable: CompactRead<T>,
+        point: AtomicPointsTo<*mut u8>,
+        msg: FrontMessage<*mut u8>,
+        item: T,
+    ) -> bool {
+        &&& readable.matches(slot, point)
+        &&& readable.item() == item
+        &&& readable.raw() == msg.word
+        &&& readable.stamp() == msg.stamp
+        &&& readable.required_view() == msg.message
+    }
+
+    closed spec fn front_readable_from_record(
+        slot: &Self,
+        readable: CompactRead<T>,
+        rec: CompactRecord<T>,
+    ) -> bool {
+        readable.matches_parts(slot, rec)
+    }
+
+    proof fn front_readable_rebind_point(
+        slot: &Self,
+        slots: Seq<Self>,
+        index: usize,
+        readable: CompactRead<T>,
+        rec: CompactRecord<T>,
+        point: AtomicPointsTo<*mut u8>,
+        msg: FrontMessage<*mut u8>,
+    ) {
+        expose_compact_spsc_spec::<T>(slots);
+        returned::expose_compact_item(rec);
+        readable.rebind_from_parts(slots, index, rec, point, msg);
+    }
+
+    proof fn record_determines_message(
+        slots: Seq<Self>,
+        index: usize,
+        rec: CompactRecord<T>,
+        pt1: AtomicPointsTo<*mut u8>,
+        msg1: FrontMessage<*mut u8>,
+        pt2: AtomicPointsTo<*mut u8>,
+        msg2: FrontMessage<*mut u8>,
+    ) {
+        expose_compact_spsc_spec::<T>(slots);
+        CompactPublication::<T>::records_message(slots, index, rec, pt1, msg1);
+        CompactPublication::<T>::records_message(slots, index, rec, pt2, msg2);
+    }
+
+    proof fn front_readable_matches_implies_valid(
+        slot: &Self,
+        readable: CompactRead<T>,
+        point: AtomicPointsTo<*mut u8>,
+        msg: FrontMessage<*mut u8>,
+        item: T,
+        word_loan: Option<AtomicPointsTo<*mut u8>>,
+        view: ThreadView,
+    ) {
+        expose_compact_spsc_spec::<T>(Seq::empty());
+        assert(Self::front_readable_matches_record(slot, readable, point, msg, item));
+        assert(Self::spsc_needs_word_loan());
+        assert(word_loan == Some(point));
+        assert(Self::front_readable_valid(slot, readable, word_loan, view));
+    }
+
+    proof fn accepts_implies_spsc_key(
+        key: crate::queues::verus::growing_physical::life::LifeKey<
+            Self::Record, Self::Vacancy, Self::MarkerWord,
+        >,
+        slots: Seq<Self>,
+    ) {
+        returned::expose_compact_accepts::<T>(key, slots);
+        expose_compact_spsc_spec::<T>(slots);
+        expose_compact_link_constants::<T>(ptr::null_mut());
+        assert forall |w: *mut u8| #[trigger] (key.full)(w) implies Self::is_payload_word(w) by {
+            crate::queues::chunk::link_clear::expose_compact_link_spec::<T>(w);
+        };
+    }
+
+    closed spec fn front_readable_valid(
+        slot: &Self,
+        readable: CompactRead<T>,
+        word_loan: Option<AtomicPointsTo<*mut u8>>,
+        view: ThreadView,
+    ) -> bool {
+        &&& word_loan matches Some(pt)
+        &&& readable.matches(slot, pt)
+        &&& sees_latest(pt, view, readable.stamp())
+        &&& view.contains(readable.required_view())
+    }
+
+    proof fn front_readable_valid_later(
+        slot: &Self,
+        readable: CompactRead<T>,
+        word_loan: Option<AtomicPointsTo<*mut u8>>,
+        earlier: ThreadView,
+        later: ThreadView,
+    ) {
+        let pt = word_loan.unwrap();
+        pt.get_timestamp_monotonic(later, earlier);
+        ThreadView::contains_trans(later, earlier, readable.required_view());
+    }
+
+    proof fn mp_rest_to_but(
+        slots: Seq<Self>,
+        index: usize,
+        tracked _rest: Map<usize, ()>,
+        tracked points: Map<usize, AtomicPointsTo<*mut u8>>,
+        empties: Map<usize, nat>,
+        floor: ThreadView,
+        tracked seen: ViewSeen,
+    ) -> (tracked init: Self::Initialization) {
+        expose_compact_spsc_spec::<T>(slots);
+        expose_compact_link_constants::<T>(ptr::null_mut());
+        assert forall |i: usize| i < slots.len() implies #[trigger] slots[i as int].link_location() == slots[i as int].ptr.loc() by {
+            expose_compact_link_words(&slots[i as int], ptr::null_mut());
+        };
+        let tracked init = compact_mp_rest_to_but(slots, index, points, empties, floor, seen);
+        compact_vacancy_but_matches(slots, init, index);
+        init
+    }
 
     proof fn restore_held_word_spsc(
         tracked shared: &SpscShared<Self>,
@@ -1256,6 +2012,9 @@ impl<T: CompactPointer> SpscConsumerProof<T> for PointerSlot<T> {
     ) {
         expose_compact_spsc_spec::<T>(slots);
         compact_parked_front_facts(slots, registry, fc, pv, entry);
+        returned::expose_compact_item(entry.claim.record().payload);
+        entry.point.get_timestamp_monotonic(pv, entry.seen);
+        ThreadView::contains_trans(pv, entry.seen, entry.message.message);
     }
 
     proof fn resume_legacy_parking_spsc(
@@ -1284,6 +2043,57 @@ impl<T: CompactPointer> SpscConsumerProof<T> for PointerSlot<T> {
         SpscHeldFront { phantom: core::marker::PhantomData, front, word_loan: None }
     }
 }
+
+pub(in crate::queues::chunk) proof fn expose_tagged_front_readable<T>(
+    slot: &TaggedSlot<T>,
+    readable: ReadableValue<T>,
+    rec: Option<TaggedRecord<T>>,
+    point: AtomicPointsTo<u8>,
+    msg: FrontMessage<u8>,
+    item: T,
+    word_loan: Option<AtomicPointsTo<u8>>,
+    view: ThreadView,
+)
+    ensures
+        TaggedSlot::<T>::front_readable_matches_record(slot, readable, point, msg, item) == (
+            readable.matches(slot, point)
+            && readable.matches_slot(slot)
+            && readable.item() == item
+            && readable.receipt().timestamp == msg.stamp
+            && readable.receipt().message_view == msg.message
+        ),
+        rec matches Some(r) ==>
+            TaggedSlot::<T>::front_readable_from_record(slot, readable, r) == readable.matches_parts(slot, r),
+        TaggedSlot::<T>::front_readable_valid(slot, readable, word_loan, view) == readable.matches_slot(slot),
+{}
+
+pub(in crate::queues::chunk) proof fn expose_compact_front_readable<T: CompactPointer>(
+    slot: &PointerSlot<T>,
+    readable: CompactRead<T>,
+    rec: Option<CompactRecord<T>>,
+    point: AtomicPointsTo<*mut u8>,
+    msg: FrontMessage<*mut u8>,
+    item: T,
+    word_loan: Option<AtomicPointsTo<*mut u8>>,
+    view: ThreadView,
+)
+    ensures
+        PointerSlot::<T>::front_readable_matches_record(slot, readable, point, msg, item) == (
+            readable.matches(slot, point)
+            && readable.item() == item
+            && readable.raw() == msg.word
+            && readable.stamp() == msg.stamp
+            && readable.required_view() == msg.message
+        ),
+        rec matches Some(r) ==>
+            PointerSlot::<T>::front_readable_from_record(slot, readable, r) == readable.matches_parts(slot, r),
+        PointerSlot::<T>::front_readable_valid(slot, readable, word_loan, view) == (
+            word_loan matches Some(pt)
+            && readable.matches(slot, pt)
+            && sees_latest(pt, view, readable.stamp())
+            && view.contains(readable.required_view())
+        ),
+{}
 
 } // verus!
 
@@ -1476,6 +2286,21 @@ impl<T> SpscConsumerOps<T> for TaggedSlot<T> {
             returned::expose_tagged_item(held.front.claim.record().payload);
         }
         proof_with! { Tracked(&held.front.readable) }
+        self.borrow_readable()
+    }
+
+    #[inline(always)]
+    unsafe fn peek_front_readable<'a>(
+        &'a self,
+        _readable: Tracked<&'a Self::FrontReadable>,
+        _word_loan: Tracked<Option<&'a AtomicPointsTo<u8>>>,
+        _view: Tracked<&'a ViewSeen>,
+    ) -> &'a T {
+        proof_decl! {
+            let tracked readable = _readable.get();
+            expose_tagged_spsc_spec::<T>(Seq::empty());
+        }
+        proof_with! { Tracked(readable) }
         self.borrow_readable()
     }
 
@@ -1961,6 +2786,23 @@ impl<T: CompactPointer> SpscConsumerOps<T> for PointerSlot<T> {
             };
         }
         proof_with! { Tracked(&held.front.readable), Tracked(point_ref), Tracked(view) }
+        self.peek_payload()
+    }
+
+    #[inline(always)]
+    unsafe fn peek_front_readable<'a>(
+        &'a self,
+        _readable: Tracked<&'a Self::FrontReadable>,
+        _word_loan: Tracked<Option<&'a AtomicPointsTo<*mut u8>>>,
+        _view: Tracked<&'a ViewSeen>,
+    ) -> &'a T {
+        proof_decl! {
+            let tracked readable = _readable.get();
+            let tracked point_ref = _word_loan.get().tracked_unwrap();
+            let tracked view = _view.get();
+            expose_compact_spsc_spec::<T>(Seq::empty());
+        }
+        proof_with! { Tracked(readable), Tracked(point_ref), Tracked(view) }
         self.peek_payload()
     }
 

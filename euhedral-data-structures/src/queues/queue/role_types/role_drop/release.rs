@@ -94,6 +94,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             final(self).carried_reader().is_none(),
             final(self).held_front().is_none(),
             final(self).carried_spsc_active().is_none(),
+            final(self).carried_mp_active().is_none(),
             released.0@.order == Ordering::Release,
             released.0@.timestamp > old(self).carried().unwrap().stamp(),
             released.0@.message_view == final(view)@,
@@ -125,12 +126,15 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         let flag = self.core.role_flags().consumer();
         let _protocol = self.core.borrow_bounded_protocol();
         proof! {
+            use_type_invariant(&*self);
             self.bind_arc();
             self.bind_custody();
             self.can_release_at(view@);
             self.held_releasable_is(view@);
             self.spsc_releasable_is(view@);
+            self.mp_releasable_is(view@);
             self.expose_spsc_attached(view@);
+            self.expose_mp_attached(view@);
             assert(self.accessible_at(view@) && self.role_bound());
             ThreadView::contains_refl(view@);
             if self.front@.is_some() {
@@ -171,6 +175,19 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
                     head, flag_id, right.stamp(), parking_id, physical, receipt,
                 );
                 Some(parked)
+            } else if self.mp_active@.is_some() {
+                let tracked lease = self.reader.borrow_mut().tracked_take();
+                let tracked active = self.mp_active.borrow_mut().tracked_take();
+                let ghost parking_id = lease.parking_id();
+                let tracked (Ghost(head), mut physical, receipt) =
+                    lease.into_spsc(flag_id, right.stamp());
+                (&*self.core).park_mp_active(
+                    active, &mut physical, view, restore_credit, view_credit,
+                );
+                let tracked parked = ReaderLease::from_spsc(
+                    head, flag_id, right.stamp(), parking_id, physical, receipt,
+                );
+                Some(parked)
             } else if self.reader@.is_some() {
                 Some(self.reader.borrow_mut().tracked_take())
             } else {
@@ -182,6 +199,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         }
         proof! {
             ThreadView::contains_trans(mid, before, right.required_view());
+            ThreadView::contains_refl(mid);
         }
         {
             proof_with! { Tracked(right), Tracked(view), Tracked(reader), Tracked(None), Tracked(exclusive) => (Ghost(released), Tracked(receipt)) }

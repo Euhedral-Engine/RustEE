@@ -4,18 +4,24 @@
 
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod proof;
+#[cfg(verus_keep_ghost)]
+use crate::queues::chunk::boxed_storage::link_types::{LinkPublication, StagedLink};
 use crate::queues::chunk::boxed_storage::live_window_types;
 pub(in crate::queues) use crate::queues::chunk::boxed_storage::{
-    BatchProgress, ClaimWindow, Pending, Published,
+    BatchProgress, ClaimWindow, MpLinkRequest, Pending, Published,
 };
 use crate::queues::chunk::front_selection::FrontWord;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::front_selection::Marker;
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::sealed::Sealed;
-use crate::queues::chunk::{Chunk, CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
+use crate::queues::chunk::successor::native;
+use crate::queues::chunk::{
+    Chunk, CompactPointer, LINK_ADDRESS, PointerSlot, SlotStorage, TaggedSlot,
+};
 use crate::queues::core::Core;
 use euhedral_weak_memory::thread_view::{Objective, ViewSeen};
+use std::ptr;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
@@ -40,23 +46,27 @@ use crate::queues::chunk::tagged_allocation::{
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::tagged_payload::PublishedValue;
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::{EMPTY, FULL, LINK, LINK_ADDRESS};
+use crate::queues::chunk::{EMPTY, FULL, LINK};
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::MAX_SIZE;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::TailReservation;
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::multi_producer::{live, observations};
+use crate::queues::sp_access::verus::multi_producer::{live, live_transitions, observations};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::growing_physical::life::{Hold, Life, LifeKey, PosState, Reader};
+use crate::queues::verus::chunk_access::SuccessorWrite;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::growing_physical::loan::{self, Loan};
+use crate::queues::verus::growing_physical::life::{
+    Hold, Life, LifeKey, PosState, Reader, SlotRight,
+};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_physical::loan::{self, Loan, Released};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_physical::shares::{Guarded, distribute, guarded_key, remaining};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_physical::tickets::{TicketInstance, empty_tickets};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::represents;
+use crate::queues::verus::sp_credit::{represents, sees_latest};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history, store_release};
 #[cfg(verus_keep_ghost)]
@@ -64,7 +74,9 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, group_thread_view_ax
 #[cfg(verus_keep_ghost)]
 use proof::{Key, Record, Slots, Vacancy};
 #[cfg(verus_keep_ghost)]
-use std::ptr;
+use std::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::frac_opt::Frac;
 #[cfg(verus_keep_ghost)]
@@ -88,6 +100,9 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
     type WindowRest;
     type GenReceipt;
     type PubAuth;
+    type LinkPayload;
+    type LinkRest;
+    type LinkOut;
 
     spec fn size(core: &Self::Queue) -> int;
     spec fn index(core: &Self::Queue, position: i64) -> int;
@@ -131,13 +146,14 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
         life_key: LifeKey<Record<S, Self>, Vacancy<S, Self>, Marker<S>>,
         tracked instance: TicketInstance,
         tracked receipt: &Self::GenReceipt,
+        tracked right: &SlotRight,
     ) -> (tracked out: (Slots<S, Self>, Ghost<Option<AtomicPointsTo<Marker<S>>>>, Self::WindowRest))
         requires
             Self::WindowPred::inv(key, state),
             Self::window_ready(key, generation, life_key, instance, *receipt),
+            right.ticket.instance_id() == life_key.registry,
         ensures
             out.0.valid_with_link(out.1@),
-            out.0.loaned_word.is_none(),
             out.0.key == life_key,
             out.0.instance == instance,
             Self::window_rest(key, generation, out.0, out.1@, out.2);
@@ -157,7 +173,7 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
         requires
             Self::window_rest(key, generation, before, link_point, rest),
             life.valid_with_link(link_point),
-            life.loaned_word.is_none(),
+            life.loaned_word == before.loaned_word,
             life.key == before.key,
             life.instance == before.instance,
             life.consumed == before.consumed,
@@ -183,11 +199,11 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
                 let full = life.with_link_word(link_point);
                 let slot = before.key.index(position);
                 &&& full.messages[slot] matches Some(msg)
-                &&& full.points[slot].get_timestamp(pub_view) matches Some(f) && msg.stamp <= f
+                &&& full.all_points()[slot].get_timestamp(pub_view) matches Some(f) && msg.stamp <= f
             }),
             forall |i: usize| i < before.key.slots() && i != before.key.index(position) ==>
-                #[trigger] life.with_link_word(link_point).points[i]
-                    == before.with_link_word(link_point).points[i]
+                #[trigger] life.with_link_word(link_point).all_points()[i]
+                    == before.with_link_word(link_point).all_points()[i]
                 && life.with_link_word(link_point).messages[i]
                     == before.with_link_word(link_point).messages[i],
             forall |p: int| before.marks.contains_key(p) && p != position ==> #[trigger] life.marks[p] == before.marks[p],
@@ -196,13 +212,105 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
             forall |p: int| before.records.contains_key(p) && p != position ==>
                 #[trigger] life.records.contains_key(p) && life.records[p] == before.records[p],
             forall |i: usize| i < before.key.slots() ==>
-                #[trigger] life.with_link_word(link_point).points[i].loc()
-                    == before.with_link_word(link_point).points[i].loc()
-                && life.with_link_word(link_point).points[i].hist().get(life.empties[i])
-                    == before.with_link_word(link_point).points[i].hist().get(before.empties[i]),
+                #[trigger] life.with_link_word(link_point).all_points()[i].loc()
+                    == before.with_link_word(link_point).all_points()[i].loc()
+                && life.with_link_word(link_point).all_points()[i].hist().get(life.empties[i])
+                    == before.with_link_word(link_point).all_points()[i].hist().get(before.empties[i]),
         ensures
             Self::WindowPred::inv(key, out.0),
             Self::pub_auth_valid(key, out.1, generation, position, mark_id, record, pub_view);
+
+    spec fn mp_link_ready(
+        key: Self::WindowKey,
+        share: Frac<Self::Lease>,
+        payload: Self::LinkPayload,
+        slot_idx: int,
+        seen: ThreadView,
+    ) -> bool;
+
+    spec fn mp_link_rest(
+        key: Self::WindowKey,
+        payload: Self::LinkPayload,
+        link_point: AtomicPointsTo<Marker<S>>,
+        write: SuccessorWrite<Self>,
+        share: Frac<Self::Lease>,
+        orig_seen: ThreadView,
+        before: ThreadView,
+        rest: Self::LinkRest,
+    ) -> bool;
+
+    spec fn mp_link_done(
+        key: Self::WindowKey,
+        payload: Self::LinkPayload,
+        out: Self::LinkOut,
+        orig_seen: ThreadView,
+        after: ThreadView,
+    ) -> bool;
+
+    proof fn open_mp_link(
+        key: Self::WindowKey,
+        tracked state: Self::WindowState,
+        tracked payload: Self::LinkPayload,
+        share: Frac<Self::Lease>,
+        slot_idx: int,
+        slot_loc: CellId,
+        orig_seen: ThreadView,
+        before: ThreadView,
+    ) -> (tracked out: (
+        AtomicPointsTo<Marker<S>>,
+        StagedLink<Self>,
+        Ghost<nat>,
+        Ghost<AtomicPointsTo<*mut Self>>,
+        Self::LinkRest,
+    ))
+        requires
+            Self::WindowPred::inv(key, state),
+            Self::mp_link_ready(key, share, payload, slot_idx, orig_seen),
+            0 <= slot_idx < Self::slots(share.resource()).len(),
+            before.contains(orig_seen),
+            slot_loc == Self::slots(share.resource())[slot_idx].link_location(),
+        ensures
+            out.0.loc() == slot_loc,
+            out.0.loc() == out.1.write().slot,
+            out.1.write().cell.matches(out.3@),
+            out.1.source().is_none(),
+            before.contains(out.1.write().cell.stored_at()),
+            sees_latest(out.0, before, out.2@),
+            before.contains(out.0.hist().thread_view(out.2@)),
+            out.0.hist().get_value(out.2@) == Some(S::link_vacancy()),
+            Self::mp_link_rest(key, payload, out.0, out.1.write(), share, orig_seen, before, out.4);
+
+    proof fn close_mp_link(
+        key: Self::WindowKey,
+        payload: Self::LinkPayload,
+        prior_link_word: AtomicPointsTo<Marker<S>>,
+        write: SuccessorWrite<Self>,
+        share: Frac<Self::Lease>,
+        orig_seen: ThreadView,
+        before: ThreadView,
+        after: ThreadView,
+        tracked link_word: AtomicPointsTo<Marker<S>>,
+        tracked link_share: Released<Frac<Self::Lease>>,
+        tracked publication: LinkPublication<Self, Marker<S>>,
+        tracked rest: Self::LinkRest,
+    ) -> (tracked out: (Self::WindowState, Self::LinkOut))
+        requires
+            Self::mp_link_rest(key, payload, prior_link_word, write, share, orig_seen, before, rest),
+            loan::valid(link_share),
+            loan::value(link_share) == share,
+            before.contains(link_share.0.thread_view()),
+            publication.successor() == write,
+            S::is_link(publication.marker()),
+            publication.recorded_by(link_word),
+            publication.receipt().order == Ordering::Release,
+            sees_latest(link_word, after, publication.receipt().timestamp),
+            store_release(
+                prior_link_word, link_word, before, after,
+                publication.marker(), publication.receipt().timestamp, publication.receipt().message_view,
+            ),
+        ensures
+            Self::WindowPred::inv(key, out.0),
+            Self::mp_link_done(key, payload, out.1, orig_seen, after);
 
     /// # Safety
     /// The caller holds this allocation's lease (or the queue retains the stationary chunk)
@@ -307,7 +415,7 @@ pub(in crate::queues::chunk) proof fn tagged_accepts<T>(key: Key<TaggedSlot<T>>,
     ensures TaggedSlot::<T>::accepts(key, slots),
 {}
 
-pub(super) proof fn expose_tagged_accepts<T>(key: Key<TaggedSlot<T>>, slots: Seq<TaggedSlot<T>>)
+pub(in crate::queues::chunk) proof fn expose_tagged_accepts<T>(key: Key<TaggedSlot<T>>, slots: Seq<TaggedSlot<T>>)
     requires TaggedSlot::<T>::accepts(key, slots),
     ensures key == tagged_key(slots, key.first, key.initial, key.registry, key.reader),
 {}
@@ -316,7 +424,7 @@ pub(in crate::queues::chunk) proof fn expose_tagged_item<T>(record: <TaggedSlot<
     ensures TaggedSlot::<T>::item(record) == record.0.value().value(),
 {}
 
-pub(super) proof fn expose_compact_accepts<T: CompactPointer>(key: Key<PointerSlot<T>>, slots: Seq<PointerSlot<T>>)
+pub(in crate::queues::chunk) proof fn expose_compact_accepts<T: CompactPointer>(key: Key<PointerSlot<T>>, slots: Seq<PointerSlot<T>>)
     requires PointerSlot::<T>::accepts(key, slots),
     ensures
         key.cells == Seq::new(slots.len(), |i: int| slots[i].ptr.loc()),
@@ -352,10 +460,45 @@ pub(in crate::queues) trait Publisher<T>: Payload<T> {
             ),
             final(seen)@.contains(old(seen)@),
         opens_invariants any;
+
+    /// # Safety
+    /// The caller holds exclusive freeze custody on `pointer`'s LINK slot at `position`
+    /// and its staged successor chunk.
+    unsafe fn publish_mp_link<C: Allocation<Self>>(
+        core: &C::Queue,
+        pointer: *mut C,
+        position: i64,
+        Tracked(shared): Tracked<&ClaimWindow<Self, C>>,
+        Tracked(request): Tracked<MpLinkRequest<Self, C>>,
+        Tracked(seen): Tracked<&mut ViewSeen>,
+    ) -> (out: Tracked<C::LinkOut>)
+        requires mp_link_call_ready::<T, Self, C>(shared, request, core, pointer, position, old(seen)@),
+        ensures
+            C::mp_link_done(shared.constant(), request.payload, out@, old(seen)@, final(seen)@),
+            final(seen)@.contains(old(seen)@),
+        opens_invariants any;
 }
 
-pub(in crate::queues) open spec fn ready<T, S: Payload<T>, C: Allocation<S>>(
-    shared: &ClaimWindow<S, C>, pending: Pending<S, C>, core: &C::Queue, pointer: *mut C, position: i64, seen: ThreadView,
+pub(in crate::queues) open spec fn mp_link_call_ready<T, S: Payload<T>, C: Allocation<S>>(
+    shared: &ClaimWindow<S, C>,
+    request: MpLinkRequest<S, C>,
+    core: &C::Queue,
+    pointer: *mut C,
+    position: i64,
+    seen: ThreadView,
+) -> bool {
+    let owner = request.share.resource();
+    let slots = C::slots(owner);
+    let slot_idx = C::index(core, position);
+    &&& 0 <= slot_idx < slots.len()
+    &&& C::size(core) == slots.len()
+    &&& C::binds(core, owner, pointer)
+    &&& seen.contains(C::initialized(owner))
+    &&& C::mp_link_ready(shared.constant(), request.share, request.payload, slot_idx, seen)
+}
+
+pub(in crate::queues) open spec fn ready_for_key<T, S: Payload<T>, C: Allocation<S>>(
+    key: C::WindowKey, pending: Pending<S, C>, core: &C::Queue, pointer: *mut C, position: i64, seen: ThreadView,
 ) -> bool {
     let k = pending.key;
     let (grant, cell) = pending.grant;
@@ -363,7 +506,7 @@ pub(in crate::queues) open spec fn ready<T, S: Payload<T>, C: Allocation<S>>(
     let owner = grant.share().resource();
     let slots = C::slots(owner);
     let index = k.index(p);
-    &&& C::window_ready(shared.constant(), pending.generation, guarded_key(k, owner, pending.id), pending.instance, pending.receipt)
+    &&& C::window_ready(key, pending.generation, guarded_key(k, owner, pending.id), pending.instance, pending.receipt)
     &&& S::accepts(k, slots)
     &&& index < k.slots() && k.slots() == slots.len()
     &&& C::size(core) == slots.len()
@@ -378,6 +521,12 @@ pub(in crate::queues) open spec fn ready<T, S: Payload<T>, C: Allocation<S>>(
     &&& grant.share().valid(pending.id, remaining((index + 1) as nat))
     &&& (k.vacant)(index, cell, grant.right().mark@.seen)
     &&& 0 <= pending.offset && pending.winner.interval().2 + 2 * pending.offset == 2 * p < pending.winner.interval().3
+}
+
+pub(in crate::queues) open spec fn ready<T, S: Payload<T>, C: Allocation<S>>(
+    shared: &ClaimWindow<S, C>, pending: Pending<S, C>, core: &C::Queue, pointer: *mut C, position: i64, seen: ThreadView,
+) -> bool {
+    ready_for_key::<T, S, C>(shared.constant(), pending, core, pointer, position, seen)
 }
 
 pub(in crate::queues) closed spec fn delivered<T, S: Payload<T>, C: Allocation<S>>(
@@ -450,6 +599,9 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
     type WindowRest = live_window_types::WindowRest<T, S>;
     type GenReceipt = live_window_types::GenReceipt<T, S>;
     type PubAuth = live_window_types::PubAuth<T>;
+    type LinkPayload = live_window_types::MpLinkPayload<T, S>;
+    type LinkRest = live_window_types::MpLinkRest<T, S>;
+    type LinkOut = live_window_types::MpLinkOut<T, S>;
 
     open spec fn size(core: &Self::Queue) -> int { core.ring_layout().slots() as int }
     open spec fn index(core: &Self::Queue, position: i64) -> int { core.slot_index(position) }
@@ -467,7 +619,7 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
     open spec fn owned_initialized(lease: Self::OwnedLease) -> ThreadView { lease.initialized_at() }
 
     open spec fn pub_auth_valid(
-        key: Self::WindowKey,
+        opt_key: Self::WindowKey,
         auth: Self::PubAuth,
         generation: nat,
         position: int,
@@ -475,52 +627,60 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
         record: S::Record,
         pub_view: ThreadView,
     ) -> bool {
-        &&& 0 <= position
-        &&& observations::pub_issued(auth.0, key.pub_log)
-        &&& auth.0.1@ == (position, generation, mark_id, S::item(record), pub_view)
-        &&& auth.1.instance_id() == key.pub_slots.id()
-        &&& auth.1.element() == position
+        opt_key matches Some(key) && {
+            &&& 0 <= position
+            &&& observations::pub_issued(auth.0, key.pub_log)
+            &&& auth.0.1@ == (position, generation, mark_id, S::item(record), pub_view)
+            &&& auth.1.instance_id() == key.pub_slots.id()
+            &&& auth.1.element() == position
+        }
     }
 
     open spec fn window_ready(
-        key: Self::WindowKey,
+        opt_key: Self::WindowKey,
         generation: nat,
         life_key: LifeKey<Record<S, Self>, Vacancy<S, Self>, Marker<S>>,
         instance: TicketInstance,
         receipt: Self::GenReceipt,
     ) -> bool {
-        &&& key.observer.is_none() || key.cursor_only
-        &&& observations::gen_issued(receipt, key.gen_log)
-        &&& receipt.1@.0 == generation
-        &&& life_key == guarded_key(receipt.1@.1.key, receipt.1@.1.owner, receipt.1@.1.share_id)
-        &&& instance == receipt.1@.1.instance
+        opt_key matches Some(key) && {
+            &&& key.observer.is_none() || key.cursor_only
+            &&& observations::gen_issued(receipt, key.gen_log)
+            &&& receipt.1@.0 == generation
+            &&& life_key == guarded_key(receipt.1@.1.key, receipt.1@.1.owner, receipt.1@.1.share_id)
+            &&& instance == receipt.1@.1.instance
+        }
     }
 
     open spec fn window_rest(
-        key: Self::WindowKey,
+        opt_key: Self::WindowKey,
         generation: nat,
         life: Slots<S, Self>,
         link_point: Option<AtomicPointsTo<Marker<S>>>,
         rest: Self::WindowRest,
     ) -> bool {
-        &&& key.observer.is_none() || key.cursor_only
-        &&& live::rest_matches_gen(key, generation, life, link_point, rest)
+        opt_key matches Some(key) && {
+            &&& key.observer.is_none() || key.cursor_only
+            &&& live::rest_matches_gen(key, generation, life, link_point, rest)
+        }
     }
 
     proof fn open_generation(
-        key: Self::WindowKey,
+        opt_key: Self::WindowKey,
         tracked state: Self::WindowState,
         generation: nat,
         life_key: LifeKey<Record<S, Self>, Vacancy<S, Self>, Marker<S>>,
         tracked instance: TicketInstance,
         tracked receipt: &Self::GenReceipt,
+        tracked right: &SlotRight,
     ) -> (tracked out: (Slots<S, Self>, Ghost<Option<AtomicPointsTo<Marker<S>>>>, Self::WindowRest)) {
+        let ghost key = opt_key.unwrap();
         live::live_mp_inv_iff(key, state);
-        live::open_generation(key, live::LiveState::unpack(state), generation, life_key, instance, receipt)
+        live::open_generation(key, live::LiveState::unpack(state), generation, life_key, instance, receipt, right)
     }
 
     proof fn close_generation(
-        key: Self::WindowKey,
+        opt_key: Self::WindowKey,
         generation: nat,
         position: int,
         mark_id: vstd::resource::Loc,
@@ -531,12 +691,95 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
         before: Slots<S, Self>,
         tracked rest: Self::WindowRest,
     ) -> (tracked out: (Self::WindowState, Self::PubAuth)) {
+        let ghost key = opt_key.unwrap();
         let tracked (next_state, pub_auth) = live::close_generation(
             key, generation, position, mark_id, S::item(record), pub_view, life, link_point, before, rest,
         );
         let tracked packed = next_state.pack();
         live::live_mp_inv_iff(key, packed);
         (packed, pub_auth)
+    }
+
+    open spec fn mp_link_ready(
+        opt_key: Self::WindowKey,
+        share: Frac<Self::Lease>,
+        payload: Self::LinkPayload,
+        slot_idx: int,
+        seen: ThreadView,
+    ) -> bool {
+        opt_key matches Some(key) && live_transitions::mp_link_payload_ready(key, share, payload, slot_idx, seen)
+    }
+
+    open spec fn mp_link_rest(
+        opt_key: Self::WindowKey,
+        payload: Self::LinkPayload,
+        link_point: AtomicPointsTo<Marker<S>>,
+        write: SuccessorWrite<Self>,
+        share: Frac<Self::Lease>,
+        orig_seen: ThreadView,
+        before: ThreadView,
+        rest: Self::LinkRest,
+    ) -> bool {
+        opt_key matches Some(key)
+            && live_transitions::mp_link_rest_valid(key, payload, link_point, write, share, orig_seen, before, rest)
+    }
+
+    open spec fn mp_link_done(
+        opt_key: Self::WindowKey,
+        payload: Self::LinkPayload,
+        out: Self::LinkOut,
+        orig_seen: ThreadView,
+        after: ThreadView,
+    ) -> bool {
+        opt_key matches Some(key)
+            && live_transitions::mp_link_out_valid(key, payload, out, orig_seen, after)
+    }
+
+    proof fn open_mp_link(
+        opt_key: Self::WindowKey,
+        tracked state: Self::WindowState,
+        tracked payload: Self::LinkPayload,
+        share: Frac<Self::Lease>,
+        slot_idx: int,
+        slot_loc: CellId,
+        orig_seen: ThreadView,
+        before: ThreadView,
+    ) -> (tracked out: (
+        AtomicPointsTo<Marker<S>>,
+        StagedLink<Self>,
+        Ghost<nat>,
+        Ghost<AtomicPointsTo<*mut Self>>,
+        Self::LinkRest,
+    )) {
+        let ghost key = opt_key.unwrap();
+        live::live_mp_inv_iff(key, state);
+        live_transitions::open_mp_link_state(
+            key, live::LiveState::unpack(state), payload, share, slot_idx, slot_loc, orig_seen, before,
+        )
+    }
+
+    proof fn close_mp_link(
+        opt_key: Self::WindowKey,
+        payload: Self::LinkPayload,
+        prior_link_word: AtomicPointsTo<Marker<S>>,
+        write: SuccessorWrite<Self>,
+        share: Frac<Self::Lease>,
+        orig_seen: ThreadView,
+        before: ThreadView,
+        after: ThreadView,
+        tracked link_word: AtomicPointsTo<Marker<S>>,
+        tracked link_share: Released<Frac<Self::Lease>>,
+        tracked publication: LinkPublication<Self, Marker<S>>,
+        tracked rest: Self::LinkRest,
+    ) -> (tracked out: (Self::WindowState, Self::LinkOut)) {
+        let ghost key = opt_key.unwrap();
+        let tracked (next_state, link_out) = live_transitions::commit_publish_mp_link(
+            key, payload, prior_link_word, write, share, orig_seen, before, after,
+            link_word, link_share, publication, rest,
+        );
+        let tracked packed = next_state.pack();
+        live::live_mp_inv_iff(key, packed);
+        (packed, link_out)
     }
 
     #[inline(always)]
@@ -720,7 +963,7 @@ impl<T> Publisher<T> for TaggedSlot<T> {
                 let tracked (mut live, Ghost(link_point), rest) = C::open_generation(
                     key, state, pending.generation,
                     guarded_key(pending.key, loan.value().resource(), pending.id),
-                    instance, &receipt,
+                    instance, &receipt, &right,
                 );
                 let ghost before = live;
                 let tracked mut point = live.extract_claimed_word(&right, link_point);
@@ -740,17 +983,18 @@ impl<T> Publisher<T> for TaggedSlot<T> {
                     ThreadView::contains_trans(seen@, start, base);
                     ThreadView::contains_trans(seen@, start, right.mark@.granted);
                     assert forall |idx: usize| idx < before.key.slots() && idx != i implies
-                        #[trigger] live.with_link_word(link_point).points[idx]
-                            == before.with_link_word(link_point).points[idx]
+                        #[trigger] live.with_link_word(link_point).all_points()[idx]
+                            == before.with_link_word(link_point).all_points()[idx]
                         && live.with_link_word(link_point).messages[idx]
                             == before.with_link_word(link_point).messages[idx] by {};
                     assert forall |idx: usize| idx < before.key.slots() implies
-                        #[trigger] live.with_link_word(link_point).points[idx].loc()
-                            == before.with_link_word(link_point).points[idx].loc()
-                        && live.with_link_word(link_point).points[idx].hist().get(live.empties[idx])
-                            == before.with_link_word(link_point).points[idx].hist().get(before.empties[idx]) by {
+                        #[trigger] live.with_link_word(link_point).all_points()[idx].loc()
+                            == before.with_link_word(link_point).all_points()[idx].loc()
+                        && live.with_link_word(link_point).all_points()[idx].hist().get(live.empties[idx])
+                            == before.with_link_word(link_point).all_points()[idx].hist().get(before.empties[idx]) by {
                         if idx != i {
-                            assert(live.with_link_word(link_point).points[idx] == before.with_link_word(link_point).points[idx]);
+                            assert(live.with_link_word(link_point).all_points()[idx]
+                                == before.with_link_word(link_point).all_points()[idx]);
                         }
                     };
                     let tracked (next_state, pub_auth) = C::close_generation(
@@ -767,6 +1011,63 @@ impl<T> Publisher<T> for TaggedSlot<T> {
                 }
             });
             Tracked(sent)
+        }}
+    }
+
+    #[inline(always)]
+    unsafe fn publish_mp_link<C: Allocation<Self>>(
+        core: &C::Queue,
+        pointer: *mut C,
+        position: i64,
+        _shared: Tracked<&ClaimWindow<Self, C>>,
+        _request: Tracked<MpLinkRequest<Self, C>>,
+        _seen: Tracked<&mut ViewSeen>,
+    ) -> Tracked<C::LinkOut> {
+        proof_decl! {
+            let tracked shared = _shared.get();
+            let tracked MpLinkRequest { share, payload } = _request.get();
+            let tracked seen = _seen.get();
+            let ghost orig_seen = seen@;
+            let ghost orig_payload = payload;
+            let ghost orig_share = share;
+            let ghost slot_idx = C::index(core, position);
+            let tracked loan = Loan::start(share, seen);
+            let ghost before_store = seen@;
+            ThreadView::contains_trans(before_store, orig_seen, C::initialized(orig_share.resource()));
+        }
+        // SAFETY: The frozen resizer holds this LINK slot's share through the Release store.
+        let slot = verus_exec_expr! { unsafe {
+            C::borrow_slot(core, pointer, position, Tracked(loan.borrow().borrow()), Tracked(&*seen))
+        } };
+        proof_decl! {
+            expose_tagged_link_words(slot, EMPTY);
+            expose_tagged_link_words(slot, LINK);
+            let ghost slot_loc = slot.state.atomic.loc();
+            let tracked out;
+        }
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.inner() => state => {
+                let ghost key = shared.constant();
+                let tracked (mut link_word, staged_link, Ghost(vacant_stamp), Ghost(successor), rest) =
+                    C::open_mp_link(key, state, payload, orig_share, slot_idx, slot_loc, orig_seen, before_store);
+                let ghost prior_link_word = link_word;
+                let ghost write = staged_link.write();
+                let (Tracked(publication), Tracked(_released_succ)) = native::publish_byte_link::<C>(
+                    &slot.state.atomic, Tracked(&mut link_word), Tracked(&mut *seen),
+                    Tracked(staged_link), Ghost(successor), Ghost(vacant_stamp),
+                );
+                proof {
+                    let tracked link_share = loan.finish();
+                    ThreadView::contains_trans(seen@, before_store, orig_seen);
+                    let tracked (next_state, link_out) = C::close_mp_link(
+                        key, orig_payload, prior_link_word, write, orig_share,
+                        orig_seen, before_store, seen@, link_word, link_share, publication, rest,
+                    );
+                    state = next_state;
+                    out = link_out;
+                }
+            });
+            Tracked(out)
         }}
     }
 }
@@ -915,7 +1216,7 @@ impl<T: CompactPointer> Publisher<T> for PointerSlot<T> {
                 let tracked (mut live, Ghost(link_point), rest) = C::open_generation(
                     key, state, pending.generation,
                     guarded_key(pending.key, loan.value().resource(), pending.id),
-                    instance, &receipt,
+                    instance, &receipt, &right,
                 );
                 let ghost before = live;
                 let tracked mut point = live.extract_claimed_word(&right, link_point);
@@ -936,17 +1237,18 @@ impl<T: CompactPointer> Publisher<T> for PointerSlot<T> {
                     ThreadView::contains_trans(seen@, start, base);
                     ThreadView::contains_trans(seen@, start, right.mark@.granted);
                     assert forall |idx: usize| idx < before.key.slots() && idx != i implies
-                        #[trigger] live.with_link_word(link_point).points[idx]
-                            == before.with_link_word(link_point).points[idx]
+                        #[trigger] live.with_link_word(link_point).all_points()[idx]
+                            == before.with_link_word(link_point).all_points()[idx]
                         && live.with_link_word(link_point).messages[idx]
                             == before.with_link_word(link_point).messages[idx] by {};
                     assert forall |idx: usize| idx < before.key.slots() implies
-                        #[trigger] live.with_link_word(link_point).points[idx].loc()
-                            == before.with_link_word(link_point).points[idx].loc()
-                        && live.with_link_word(link_point).points[idx].hist().get(live.empties[idx])
-                            == before.with_link_word(link_point).points[idx].hist().get(before.empties[idx]) by {
+                        #[trigger] live.with_link_word(link_point).all_points()[idx].loc()
+                            == before.with_link_word(link_point).all_points()[idx].loc()
+                        && live.with_link_word(link_point).all_points()[idx].hist().get(live.empties[idx])
+                            == before.with_link_word(link_point).all_points()[idx].hist().get(before.empties[idx]) by {
                         if idx != i {
-                            assert(live.with_link_word(link_point).points[idx] == before.with_link_word(link_point).points[idx]);
+                            assert(live.with_link_word(link_point).all_points()[idx]
+                                == before.with_link_word(link_point).all_points()[idx]);
                         }
                     };
                     let tracked (next_state, pub_auth) = C::close_generation(
@@ -963,6 +1265,65 @@ impl<T: CompactPointer> Publisher<T> for PointerSlot<T> {
                 }
             });
             Tracked(sent)
+        }}
+    }
+
+    #[inline(always)]
+    unsafe fn publish_mp_link<C: Allocation<Self>>(
+        core: &C::Queue,
+        pointer: *mut C,
+        position: i64,
+        _shared: Tracked<&ClaimWindow<Self, C>>,
+        _request: Tracked<MpLinkRequest<Self, C>>,
+        _seen: Tracked<&mut ViewSeen>,
+    ) -> Tracked<C::LinkOut> {
+        proof_decl! {
+            let tracked shared = _shared.get();
+            let tracked MpLinkRequest { share, payload } = _request.get();
+            let tracked seen = _seen.get();
+            let ghost orig_seen = seen@;
+            let ghost orig_payload = payload;
+            let ghost orig_share = share;
+            let ghost slot_idx = C::index(core, position);
+            let tracked loan = Loan::start(share, seen);
+            let ghost before_store = seen@;
+            ThreadView::contains_trans(before_store, orig_seen, C::initialized(orig_share.resource()));
+        }
+        // SAFETY: The frozen resizer holds this LINK slot's share through the Release store.
+        let slot = verus_exec_expr! { unsafe {
+            C::borrow_slot(core, pointer, position, Tracked(loan.borrow().borrow()), Tracked(&*seen))
+        } };
+        // Strict provenance: the marker is the null pointer moved to the LINK address.
+        let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);
+        proof_decl! {
+            expose_compact_link_words(slot, ptr::null_mut::<u8>());
+            expose_compact_link_words(slot, marker);
+            let ghost slot_loc = slot.ptr.atomic.loc();
+            let tracked out;
+        }
+        verus_exec_expr! {{
+            open_atomic_invariant!(shared.inner() => state => {
+                let ghost key = shared.constant();
+                let tracked (mut link_word, staged_link, Ghost(vacant_stamp), Ghost(successor), rest) =
+                    C::open_mp_link(key, state, payload, orig_share, slot_idx, slot_loc, orig_seen, before_store);
+                let ghost prior_link_word = link_word;
+                let ghost write = staged_link.write();
+                let (Tracked(publication), Tracked(_released_succ)) = native::publish_pointer_link::<C>(
+                    &slot.ptr.atomic, marker, Tracked(&mut link_word), Tracked(&mut *seen),
+                    Tracked(staged_link), Ghost(successor), Ghost(vacant_stamp),
+                );
+                proof {
+                    let tracked link_share = loan.finish();
+                    ThreadView::contains_trans(seen@, before_store, orig_seen);
+                    let tracked (next_state, link_out) = C::close_mp_link(
+                        key, orig_payload, prior_link_word, write, orig_share,
+                        orig_seen, before_store, seen@, link_word, link_share, publication, rest,
+                    );
+                    state = next_state;
+                    out = link_out;
+                }
+            });
+            Tracked(out)
         }}
     }
 }

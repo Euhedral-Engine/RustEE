@@ -15,10 +15,10 @@ const ROLES: &str = "role_access.rs";
 const HANDLES: &str = "queue/role_types/handle_assembly.rs";
 
 // A helper anywhere in this module could construct a refusal from its private fields.
-const RECEIPT_SHA: &str = "2e5f8e0eeae4d6ac189329652d496b56303a41ff5a2c2845e2f159320e3cae60";
+const RECEIPT_SHA: &str = "e42b96bba0ee7f048ca2273636493eea67ade33cb1e806646a496a046ece3f85";
 
 // Withdrawal opens the private flag invariant. As a sibling of receipt it can also see both mint methods.
-const TEARDOWN_SHA: &str = "47627f0233956bc48d91cc94ec630b7b30e709a5f0ff35b407c97f906c2bb0ac";
+const TEARDOWN_SHA: &str = "64d6b33061180913846381151ea8dc6ddea0f620efecff511a69559310abe2e6";
 
 const MOUNTS: &[(&str, &[&str])] = &[
     (
@@ -45,7 +45,12 @@ const METHODS: &[(&str, &str, &str)] = &[
     (
         CLAIM,
         "try_acquire",
-        "ce1bdf45dcf05fe7f0ec4c7c630b91c335e3025f417dbe8a59be50ab06973c7e",
+        "598d40fbbfe23b40df4e8bee642844941e36d7f25758b9db49de2c0aedd228eb",
+    ),
+    (
+        CLAIM,
+        "try_acquire_inner",
+        "44575cb7423d48cbe44b3b67535290316ca1c55101fe80d495a008d58a76bba4",
     ),
     (
         CLAIM,
@@ -85,12 +90,12 @@ const METHODS: &[(&str, &str, &str)] = &[
     (
         HANDLES,
         "producer_handle",
-        "d29d9256cd0e9509017a31869e6892fd795bf34c068b384731a3bdc714c59f3b",
+        "092c4daddd52d64b0a4bac7e16fe9ef839db4d3c21c31ac314e810ed6695f677",
     ),
     (
         HANDLES,
         "consumer_handle",
-        "cbc8f8ba298ffbf7cd8f33f7174b4a74310c577259b3cb8559d6ec4d2c7072bd",
+        "9ab49eb2768dd81726cc74f87a1e3c71e1ecd75227577edf934c64b4716b8c8e",
     ),
     (
         HANDLES,
@@ -100,7 +105,7 @@ const METHODS: &[(&str, &str, &str)] = &[
     (
         HANDLES,
         "acquire_consumer",
-        "75d223ab3faea314905bc8b1ee25cccba020303df7627552d2db45089e16318b",
+        "9a7b4102894dff5c9e6a3148a0276f17d9be27bff8a9476a5cd397fbd158d5e7",
     ),
     (
         HANDLES,
@@ -226,7 +231,8 @@ pub(super) fn problems(sources: &[Source], tokenized: &[Vec<Token>]) -> Vec<Stri
         }
     }
     for &(name, method, pin) in METHODS {
-        let before_brace = (method == "try_acquire").then_some("no_unwind");
+        let before_brace =
+            matches!(method, "try_acquire" | "try_acquire_inner").then_some("no_unwind");
         let digest = files.get(name).and_then(|(source, words)| {
             let implementation = unique_item_body(words, owner(name, method))?;
             if !occurs_once(implementation, &format!("fn {method}")) {

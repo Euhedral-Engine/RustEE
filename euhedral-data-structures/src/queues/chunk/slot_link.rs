@@ -6,6 +6,8 @@ use vstd::prelude::*;
 
 mod bounded_consumer;
 pub(in crate::queues) mod mp_consume;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod mp_consumer_window;
 pub(in crate::queues) mod returned;
 mod tagged_release;
 
@@ -196,7 +198,7 @@ impl ByteTag {
     pub(super) fn publish_link<T>(&self) {
         #[allow(unused_variables, reason = "the receipts erase from native Rust")]
         let receipts = verus_exec_expr! { native::publish_byte_link::<T>(
-            &self.atomic, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
+            &self.atomic, Tracked(point), Tracked(view), Tracked(staged), Ghost(*successor), Ghost(vacant),
         ) };
         proof_with! { |= receipts }
         ()
@@ -514,7 +516,7 @@ impl PointerTag {
     pub(super) fn publish_link<T>(&self, marker: *mut u8) {
         #[allow(unused_variables, reason = "the receipts erase from native Rust")]
         let receipts = verus_exec_expr! { native::publish_pointer_link::<T>(
-            &self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
+            &self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged), Ghost(*successor), Ghost(vacant),
         ) };
         proof_with! { |= receipts }
         ()
@@ -688,7 +690,7 @@ impl<T> LinkPublisher for TaggedSlot<T> {
                 let tracked (owners, mut point) = take_vacant(shared.constant(), state, writer);
                 let (Tracked(publication), Tracked(producer)) = native::publish_byte_link::<C>(
                     &self.state.atomic, Tracked(&mut point), Tracked(view),
-                    Tracked(staged), Tracked(successor), Ghost(vacant),
+                    Tracked(staged), Ghost(*successor), Ghost(vacant),
                 );
                 proof {
                     made = publication;
@@ -743,7 +745,7 @@ impl<T: CompactPointer> LinkPublisher for PointerSlot<T> {
                 let tracked (owners, mut point) = take_vacant(shared.constant(), state, writer);
                 let (Tracked(publication), Tracked(producer)) = native::publish_pointer_link::<C>(
                     &self.ptr.atomic, marker, Tracked(&mut point), Tracked(view),
-                    Tracked(staged), Tracked(successor), Ghost(vacant),
+                    Tracked(staged), Ghost(*successor), Ghost(vacant),
                 );
                 proof {
                     made = publication;

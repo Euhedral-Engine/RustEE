@@ -88,15 +88,17 @@ before entry and credit reuse afterward.
 
 ## Caller obligations
 
-Single-producer (`offer`, `fill`) and single-consumer (`poll`, `peek`, `drain`,
-`drain_all`, `drain_while`, `clear`, `drain_to`, `drain_to_inspect`,
-`QueuedBatch`, `size_long`, `is_empty`) operations now discharge their Core,
-slot, cursor, entry-marker, growth-link, and chunk-retirement obligations inside
-Verus across both `TaggedSlot<T>` and `PointerSlot<T>` and both bounded and
-growing SPSC queues. Multi-producer `mp_offer`, `mp_fill`, and `mp_reserve` and
-multi-consumer paths in [core.rs](../../src/queues/core.rs) and
-[mpmc.rs](../../src/queues/queue/mpmc.rs), as well as exclusive `Core::drop`
-teardown, remain outside the SPSC proof.
+Single-producer (`offer`, `fill`), multi-producer (`offer`, `fill`, `Sink::push`),
+single-consumer (`poll`, `peek`, `drain`, `drain_all`, `drain_while`, `clear`,
+`drain_to`, `drain_to_inspect`, `QueuedBatch`, `size_long`, `is_empty`), and
+multi-consumer (`with_max_consume_batch`, `max_consume_batch`, `poll`, `peek_with`,
+`drain`, `drain_all`, `drain_while`) operations discharge their Core, slot, cursor,
+entry-marker, growth-link, and chunk-retirement obligations inside Verus across
+both `TaggedSlot<T>` and `PointerSlot<T>` and both bounded and growing SPSC,
+MPSC, SPMC, and MPMC queues in [core.rs](../../src/queues/core.rs),
+[queue.rs](../../src/queues/queue.rs), [spsc.rs](../../src/queues/queue/spsc.rs),
+and [mpmc.rs](../../src/queues/queue/mpmc.rs). Partitioned queue wrappers and
+exclusive `Core::drop` teardown remain outside this proof.
 The [consumer's checked head steps](concurrent-consumers.md#single-consumer-head)
 preserve a nondecreasing logical head when the consumer supplies the
 head right and the view of its latest write.

@@ -17,6 +17,7 @@ mod verus;
 #[cfg(verus_keep_ghost)]
 use verus::publication_registry::release_marks::{
     Instance as ReleaseHistory, latest as LatestRelease, observed as ReleaseObservation,
+    recorded_views as ReleaseViews, view_tokens as ReleaseViewToken,
 };
 #[cfg(not(verus_keep_ghost))]
 type ReleaseHistory = ();
@@ -24,6 +25,10 @@ type ReleaseHistory = ();
 type LatestRelease = ();
 #[cfg(not(verus_keep_ghost))]
 type ReleaseObservation = ();
+#[cfg(not(verus_keep_ghost))]
+type ReleaseViews = ();
+#[cfg(not(verus_keep_ghost))]
+type ReleaseViewToken = ();
 #[cfg(verus_keep_ghost)]
 use verus::producer_writer::{WriterLease, WriterState};
 #[cfg(not(verus_keep_ghost))]
@@ -53,6 +58,59 @@ pub(crate) type BoundedMpQueueAccess<T> =
     vstd::shared::Shared<verus::bounded_mp::BoundedMpAccess<T, TaggedSlot<T>>>;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) type BoundedMpQueueAccess<T> = std::marker::PhantomData<fn() -> T>;
+
+// Erased proof-only witnesses carried in verified core and handle modules vanish from native code.
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod erased_queue_types {
+    pub(in crate::queues) use super::core::assembly::RawUnifiedActiveFront as UnifiedActiveFront;
+    pub(in crate::queues) use super::queue::role_types::{
+        McBatchState as ErasedMcBatchState, RawMpSinkAttachment as MpSinkAttachment,
+    };
+    pub(in crate::queues) type ErasedRecyclerRing<T, S> =
+        vstd::shared::Shared<super::verus::chunk_window::RingInvariant<super::chunk::Chunk<T, S>>>;
+    pub(in crate::queues) type ErasedCoreMpProtocol<T, S> =
+        super::core::assembly::mp_protocol::CoreMpProtocol<T, S>;
+    pub(in crate::queues) type ErasedBoundedMpProtocol<T, S> =
+        vstd::shared::Shared<super::verus::bounded_mp::BoundedMpAccess<T, S>>;
+    pub(in crate::queues) type ErasedInactiveSpscInv<S> = super::verus::growing_spsc::SpscOptInv<
+        <S as super::chunk::front_selection::FrontWord>::Record,
+        <S as super::chunk::front_selection::FrontWord>::Vacancy,
+        <S as super::chunk::LinkWord>::MarkerWord,
+    >;
+    pub(in crate::queues) type ErasedInactiveMpInv<T, S> =
+        super::sp_access::verus::multi_producer::live::LiveOptInv<T, S>;
+    pub(in crate::queues) type ErasedInactiveBmpInv<T, S> =
+        super::verus::bounded_mp::BoundedMpOptInv<T, S>;
+    pub(in crate::queues) type ErasedInactiveMarkerInv = super::verus::entry_markers::MarkerOptInv;
+    pub(in crate::queues) type ErasedMpActiveFront<T, S> =
+        super::core::assembly::mp_protocol::MpActiveFront<T, S>;
+    pub(in crate::queues) type ErasedSpscDequeueMap<T, S> =
+        vstd::map::Map<vstd::prelude::int, super::queue::role_types::SpscDequeue<T, S>>;
+    pub(in crate::queues) type ErasedMpDequeueMap<T, S> =
+        vstd::map::Map<vstd::prelude::int, super::queue::role_types::MpDequeue<T, S>>;
+    pub(in crate::queues) type ErasedMpHeadObsOpt =
+        Option<super::queue::role_types::MpHeadObservation>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) mod erased_queue_types {
+    use core::marker::PhantomData;
+
+    pub(in crate::queues) type UnifiedActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedMcBatchState = ();
+    pub(in crate::queues) type MpSinkAttachment<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedRecyclerRing<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedCoreMpProtocol<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedBoundedMpProtocol<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedInactiveSpscInv<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type ErasedInactiveMpInv<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedInactiveBmpInv<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedInactiveMarkerInv = PhantomData<fn()>;
+    pub(in crate::queues) type ErasedMpActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedSpscDequeueMap<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedMpDequeueMap<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type ErasedMpHeadObsOpt = ();
+}
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 #[cfg(verus_keep_ghost)]
@@ -94,14 +152,15 @@ mod raw_chunk_retirement;
 
 #[cfg(verus_keep_ghost)]
 pub use queue::role_types::{
-    MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpFillReceipt,
+    MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt, SpscConsumeTrace,
     SpscDequeue, SpscDrainTrace, SpscEmptyFront, SpscEnqueue, SpscInspectTrace, SpscPeek,
 };
 #[cfg(verus_keep_ghost)]
 pub use queue::sink::{
-    SinkPush, SinkSpec, TransferTrace, plain_queue_transfer_appends, producer_transfer_advances,
-    producer_transfer_published_views, sink_transferred, sink_transferred_from,
+    SinkPush, SinkSpec, TransferTrace, mp_producer_transfer_published_views,
+    mp_producer_transfer_publishes, plain_queue_transfer_appends, producer_transfer_advances,
+    producer_transfer_published_views, sink_has_budget, sink_transferred, sink_transferred_from,
     vec_deque_transfer_appends, vec_transfer_appends,
 };
 pub use queue::{
@@ -120,6 +179,21 @@ const _: fn() = || {
     impl<T> AmbiguousIfObjective<()> for T {}
     impl<T: Objective> AmbiguousIfObjective<u8> for T {}
 
+    let _ = <crate::queues::chunk::unified_consumer::proof_types::UnifiedBmpHeld<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+        crate::queues::chunk::Chunk<u64, crate::queues::chunk::TaggedSlot<u64>>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::chunk::unified_consumer::proof_types::UnifiedMpHeld<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+        crate::queues::chunk::Chunk<u64, crate::queues::chunk::TaggedSlot<u64>>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::chunk::unified_consumer::proof_types::UnifiedObserveOut<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+        crate::queues::chunk::Chunk<u64, crate::queues::chunk::TaggedSlot<u64>>,
+    > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::BoundedStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
@@ -157,6 +231,18 @@ const _: fn() = || {
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::mp_protocol::MpActiveFront<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::mp_protocol::MpStartBundle<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::core::assembly::mp_protocol::UnifiedActiveFront<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::single_producer::state::CursorBody<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
@@ -166,6 +252,10 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::sp_access::verus::multi_producer::custody::ChunkGenerations<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::sp_access::verus::multi_producer::live_consumer_transitions::MpCrossLinkRetirement<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;

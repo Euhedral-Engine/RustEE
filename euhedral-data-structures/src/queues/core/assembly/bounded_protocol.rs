@@ -32,9 +32,13 @@ use crate::queues::verus::bounded_physical::live::{PhysicalWriter, writer_matche
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::{PhysicalReader, ReaderProgress};
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
+#[cfg(verus_keep_ghost)]
 use crate::queues::{WriterLease, WriterState};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
 #[cfg(verus_keep_ghost)]
@@ -202,6 +206,32 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures self.reader_enrolled(reader), self.reader_parking_id() == parking,
     {}
 
+    pub(super) proof fn expose_reader_enrollment_none(&self)
+        requires self.bounded_reader_enrollment@.is_none(),
+        ensures
+            forall |id: Loc| !#[trigger] self.reader_enrolled(id),
+            self.reader_parking_id().is_none(),
+    {}
+
+    pub(super) proof fn preserve_reader_enrollment_with_batch(self, batch: u64)
+        requires batch > 0,
+        ensures
+            self.with_batch_limit(batch).reader_parking_id() == self.reader_parking_id(),
+            forall |id: Loc| #[trigger] self.with_batch_limit(batch).reader_enrolled(id) == self.reader_enrolled(id),
+            forall |id: Loc| #[trigger] self.with_batch_limit(batch).writer_enrolled(id) == self.writer_enrolled(id),
+    {}
+
+    pub(super) proof fn preserve_reader_enrollment_same(&self, prior: &Self)
+        requires
+            self.bounded_reader_enrollment@ == prior.bounded_reader_enrollment@,
+            self.bounded_writer_enrollment@ == prior.bounded_writer_enrollment@,
+            self.role_fields() == prior.role_fields(),
+        ensures
+            self.reader_parking_id() == prior.reader_parking_id(),
+            forall |id: Loc| #[trigger] self.reader_enrolled(id) == prior.reader_enrolled(id),
+            forall |id: Loc| #[trigger] self.writer_enrolled(id) == prior.writer_enrolled(id),
+    {}
+
     #[inline(always)]
     pub(in crate::queues) fn reader_enrollment(&self) -> (enrollment: Tracked<Option<&ReaderEnrollment>>)
         ensures
@@ -355,6 +385,151 @@ impl<T> Core<T, TaggedSlot<T>> {
 
 } // verus!
 
+verus! {
+
+broadcast use group_thread_view_axioms;
+
+/// Builds the bounded SPMC protocol, reader, and writer state directly inside `Core::build`
+/// before creating `mc_lock` and `RoleFlags`.
+#[allow(clippy::type_complexity, reason = "proof-only startup bundle")]
+pub(super) proof fn prepare_bounded_spmc_protocol<T, S: SlotStorage<T>>(
+    head_loc: CellId,
+    tail_loc: CellId,
+    epoch_loc: CellId,
+    head_chunk_id: CellId,
+    tail_chunk_loc: CellId,
+    capacity: usize,
+    pointer: *mut crate::queues::chunk::Chunk<T, S>,
+    slot_values: Seq<S>,
+    tracked initialization: <S as Sealed>::Initialization,
+    tracked tickets: crate::queues::sp_access::verus::ProducerTickets,
+    tracked head: crate::queues::sp_access::verus::HeadRight,
+    tracked entry_cache: EntryCache,
+    tracked words_seen: ViewSeen,
+    tracked allocation_seen: ViewSeen,
+    defer_writer: bool,
+) -> (tracked out: (
+    S::BoundedProtocol,
+    Ghost<BoundedSpscMeta<T, S>>,
+    PhysicalReader,
+    Option<WriterState>,
+    Option<ViewAt<WriterState>>,
+    ViewSeen,
+))
+    requires
+        0 < capacity < slot_values.len(),
+        slot_values.len() <= usize::MAX,
+        pointer.addr() != 0,
+        S::slots_initialized(slot_values, initialization),
+        head.valid(), head.word().loc() == head_loc,
+        head.positions()[head.tip()] == 0,
+        crate::queues::verus::sp_credit::sees_latest(head.word(), words_seen@, head.tip()),
+        tickets.valid(), tickets.owns_tail(), tickets.positions().bounded,
+        tickets.positions().head == head_loc,
+        tickets.tail_word().loc() == tail_loc,
+        tickets.epoch_word().loc() == epoch_loc,
+        tickets.positions().window as int == 2 * capacity as int,
+        tickets.positions().tail == 0,
+        tickets.positions().epoch == tickets.positions().window,
+        tickets.positions().pending.is_none(),
+        tickets.visible(words_seen@),
+        tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp).contains(allocation_seen@),
+        tickets.epoch_word().hist().thread_view(tickets.positions().epoch_stamp).contains(S::vacancy_view(initialization)),
+        words_seen@.contains(allocation_seen@),
+        words_seen@.contains(S::vacancy_view(initialization)),
+        entry_cache.current_for(tickets),
+        entry_cache.entered(head),
+        entry_cache.start() == 0,
+        entry_cache.floor() == Some(entry_cache.origin()),
+        entry_cache.origin().head == head_loc,
+        entry_cache.origin().position == 0,
+        crate::queues::verus::bounded_reuse_view::covers_head_message(head, entry_cache.origin()),
+        words_seen@.contains(entry_cache.origin().seen),
+    ensures
+        ({
+            let (protocol, meta, reader, writer_opt, parked_opt, cover) = out;
+            let m = meta@;
+            &&& m.binding == (super::FirstChunkBinding::<T, S> { head_cell: head_chunk_id, chunk: pointer, slots: slot_values })
+            &&& m.key.head == head_loc
+            &&& m.key.epoch == epoch_loc
+            &&& m.key.tail == tail_loc
+            &&& m.key.head_chunk == head_chunk_id
+            &&& m.key.tail_chunk == tail_chunk_loc
+            &&& m.key.capacity == capacity
+            &&& m.key.cells == physical_cells(slot_values, |slot: S| S::physical_cell(slot))
+            &&& m.reader == reader.id()
+            &&& m.initial.contains(allocation_seen@)
+            &&& m.initial.contains(words_seen@)
+            &&& S::bounded_slots_match(
+                protocol, slot_values, m.key, bounded_slot_namespace(), m.reader, m.writer, m.initial,
+            )
+            &&& !reader@.parked && reader@.at_published_head() && reader@.published == 0 && !reader@.front_parked
+            &&& reader@.seen == m.initial
+            &&& cover@.contains(m.initial)
+            &&& cover@.contains(words_seen@)
+            &&& cover@.contains(reader@.seen)
+            &&& writer_opt.is_some() == !defer_writer
+            &&& parked_opt.is_some() == defer_writer
+            &&& writer_opt matches Some(ws) ==> {
+                &&& ws.valid()
+                &&& ws.head() == head_loc
+                &&& ws.writer().id() == m.writer
+                &&& ws.writer()@.end == 0
+                &&& cover@.contains(ws.required_view())
+            }
+            &&& parked_opt matches Some(pw) ==> {
+                &&& pw.value().valid()
+                &&& pw.value().head() == head_loc
+                &&& pw.value().writer().id() == m.writer
+                &&& pw.thread_view().contains(pw.value().required_view())
+                &&& cover@.contains(pw.thread_view())
+            }
+        }),
+{
+    let ghost binding = super::FirstChunkBinding::<T, S> {
+        head_cell: head_chunk_id,
+        chunk: pointer,
+        slots: slot_values,
+    };
+    let ghost cells = physical_cells(slot_values, |slot: S| S::physical_cell(slot));
+    let ghost key = BoundedKey {
+        head: head_loc,
+        epoch: epoch_loc,
+        tail: tail_loc,
+        head_chunk: head_chunk_id,
+        tail_chunk: tail_chunk_loc,
+        capacity,
+        cells,
+    };
+    let tracked window = Window::<()>::empty(key, head, tickets);
+    match_slot_start(key, entry_cache.origin(), words_seen@, cells, window);
+    let tracked (protocol, reader, slots_seen, writer) = S::start_bounded_slots(
+        slot_values, key, bounded_slot_namespace(), entry_cache.origin(), words_seen, allocation_seen, initialization, window,
+    );
+    project_slot_progress(reader, slots_seen@, writer, window, entry_cache.origin(), words_seen@);
+    let ghost meta = BoundedSpscMeta {
+        binding,
+        key,
+        reader: reader.id(),
+        writer: writer.id(),
+        initial: slots_seen@,
+    };
+    let tracked state = WriterState::new(writer, entry_cache, slots_seen@);
+    let tracked observed = words_seen.join(slots_seen);
+    ThreadView::join_contains(words_seen@, slots_seen@);
+    if defer_writer {
+        let tracked (parked, cover) = ViewAt::new_incl(state, observed);
+        ThreadView::contains_trans(cover@, observed@, words_seen@);
+        ThreadView::contains_trans(cover@, observed@, slots_seen@);
+        (protocol, Ghost(meta), reader, None, Some(parked), cover)
+    } else {
+        assert(observed@.contains(state.required_view()));
+        (protocol, Ghost(meta), reader, Some(state), None, observed)
+    }
+}
+
+} // verus!
+
 #[verus_verify]
 impl<T> Core<T, TaggedSlot<T>> {
     /// Installs the typed permissions before sharing this Core.
@@ -369,7 +544,8 @@ impl<T> Core<T, TaggedSlot<T>> {
             Tracked(start): Tracked<BoundedStart<T, TaggedSlot<T>>>, Tracked(pending): Tracked<&Unpublished>
             -> aux: Tracked<(PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen, PhysicalWriter)>
         requires
-            old(self).without_bounded_protocol(), old(self).accepts_adoption(*pending),
+            old(self).without_bounded_protocol(), old(self).without_mp_protocols(),
+            old(self).accepts_adoption(*pending),
             old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
         ensures
             !final(self).without_bounded_protocol(),
@@ -450,7 +626,8 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             Tracked(start): Tracked<BoundedStart<T, PointerSlot<T>>>, Tracked(pending): Tracked<&Unpublished>
             -> aux: Tracked<(PhysicalReader, EntryCache, ViewSeen, ViewSeen, ViewSeen, PhysicalWriter)>
         requires
-            old(self).without_bounded_protocol(), old(self).accepts_adoption(*pending),
+            old(self).without_bounded_protocol(), old(self).without_mp_protocols(),
+            old(self).accepts_adoption(*pending),
             old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
         ensures
             !final(self).without_bounded_protocol(),
@@ -506,8 +683,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(consumer): Tracked<Option<RoleRight>>, Tracked(producer): Tracked<Option<RoleRight>>
             -> prepared: Tracked<(BoundedHandleStart<T, S>, Option<RoleRight>, Option<ReaderLease>, Option<RoleRight>, Option<WriterLease>)>
         requires
-            old(self).without_bounded_protocol(), old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
+            old(self).without_bounded_protocol(), old(self).without_mp_protocols(),
+            old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
             old(self).accepts_adoption(*pending), 0 < capacity <= usize::MAX,
+            attach ==> old(self).default_sentinel_namespaces(),
             if producer.is_none() {
                 old(self).starts_bounded_unpacked(capacity, start)
             } else {
@@ -537,11 +716,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             (!attach && consumer.is_some() && producer.is_none()) ==> {
                 &&& prepared@.0.detached.unwrap().reader_authority().is_some()
                 &&& prepared@.2.is_some()
+                &&& final(self).reader_enrolled(prepared@.0.detached.unwrap().reader_authority().unwrap().id())
+                &&& final(self).reader_parking_id().is_none()
             },
             (!attach && consumer.is_none() && producer.is_none()) ==> {
                 &&& prepared@.0.detached.unwrap().reader_authority() == start.reader_authority()
                 &&& prepared@.2.is_none()
                 &&& final(self).mc_reader_enrolled(start.reader_authority().unwrap().id())
+                &&& final(self).reader_parking_id().is_none()
             },
             (!attach && producer.is_some()) ==> prepared@.2.is_none(),
             prepared@.1.is_some() == consumer.is_some(),
@@ -577,6 +759,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(self).entry_cache_id() == old(self).entry_cache_id(),
             final(self).claim_flag() == old(self).claim_flag(),
             final(self).claim_cell() == old(self).claim_cell(),
+            final(self).without_mp_protocols() == old(self).without_mp_protocols(),
+            final(self).without_mc_reader_enrollment() == old(self).without_mc_reader_enrollment(),
+            final(self).inactive_spsc_ns() == old(self).inactive_spsc_ns(),
+            final(self).inactive_mp_ns() == old(self).inactive_mp_ns(),
+            final(self).inactive_bmp_ns() == old(self).inactive_bmp_ns(),
+            final(self).inactive_marker_ns() == old(self).inactive_marker_ns(),
             final(self).accepts_adoption(*pending), final(self).has_adoption_phase(),
         opens_invariants [old(self).role_fields().consumer_flag().namespace(), old(self).role_fields().producer_flag().namespace()]
         no_unwind
@@ -613,6 +801,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 startup = BoundedHandleStart {
                     attached: Some(initial), checkout_seen: actors.slots_seen, words_seen: actors.words_seen,
                     allocation_seen: actors.allocation_seen, producer_startup, detached: None,
+                    mp_bundle: None,
                 };
                 request = Some((right, lease));
                 writer_request = Some((writing, writer));
@@ -635,7 +824,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 startup = BoundedHandleStart {
                     attached: None, checkout_seen: init_seen, words_seen: init_seen,
                     allocation_seen: start.allocation_seen, producer_startup: ViewSeen::new(),
-                    detached: Some(start),
+                    detached: Some(start), mp_bundle: None,
                 };
                 request = Some((right, lease));
                 writer_request = None;
@@ -645,7 +834,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 protocol = None;
                 startup = BoundedHandleStart {
                     attached: None, checkout_seen: ViewSeen::new(), words_seen: ViewSeen::new(), allocation_seen: ViewSeen::new(),
-                    producer_startup: ViewSeen::new(), detached: Some(start),
+                    producer_startup: ViewSeen::new(), detached: Some(start), mp_bundle: None,
                 };
                 request = None;
                 writer_request = None;
@@ -702,6 +891,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 if mp_single {
                     let ghost auth_id = startup.detached.unwrap().reader_authority().unwrap().id();
                     self.bind_reader_enrollment(auth_id, None);
+                } else {
+                    self.expose_reader_enrollment_none();
                 }
             }
             self.retain_pending_adoption(&prior, pending);

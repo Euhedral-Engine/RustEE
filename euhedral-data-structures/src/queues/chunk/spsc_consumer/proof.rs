@@ -605,7 +605,7 @@ pub(in crate::queues) open spec fn spsc_republish_done<T, S: SpscSlotSpec<T>>(
 }
 
 /// Extracted bounded front cell context for clearing or republishing inside one invariant open.
-pub(super) type BoundedFrontCtx<R, E, V> = (
+pub(in crate::queues::chunk) type BoundedFrontCtx<R, E, V> = (
     WindowParts<R>,
     Cells<V>,
     Ghost<Map<usize, (int, FrontMessage<V>)>>,
@@ -620,7 +620,7 @@ pub(super) type BoundedFrontCtx<R, E, V> = (
 );
 
 #[verifier::opaque]
-pub(super) closed spec fn bounded_front_ctx_ready<R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) closed spec fn bounded_front_ctx_ready<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>,
     ctx: BoundedFrontCtx<R, E, V>,
     prior_point: AtomicPointsTo<V>,
@@ -692,6 +692,7 @@ pub(super) proof fn bounded_borrow_front_word<'a, R: Objective, E: Objective, V>
         ({
             let idx = key.index(spsc_front_ticket(*reader));
             &&& idx < key.window.cells.len()
+            &&& live.0.1.0.contains_key(idx)
             &&& *point == live.0.1.0[idx].0
             &&& point.loc() == key.window.cells[idx as int]
             &&& (reader@.claimed() ==> (key.claim_history)(*point) == reader@.claim.unwrap().history)
@@ -816,7 +817,7 @@ pub(super) proof fn bounded_take_front_ctx<R: Objective, E: Objective, V>(
     spsc_bounded(key, next)
 }
 
-pub(super) proof fn bounded_republish_front_ctx<R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) proof fn bounded_republish_front_ctx<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>,
     tracked ctx: BoundedFrontCtx<R, E, V>,
     tracked point: AtomicPointsTo<V>,
@@ -998,6 +999,49 @@ pub(super) proof fn tagged_handoff_to_but<T>(
     (init, cell, tag)
 }
 
+/// Converts the non-LINK retired tagged slots from an MP chunk crossing into `TaggedInitialization`.
+pub(super) proof fn tagged_mp_rest_to_but<T>(
+    slots: Seq<TaggedSlot<T>>,
+    link: usize,
+    tracked rest: Map<usize, TaggedVacancy<T>>,
+    tracked points: Map<usize, AtomicPointsTo<u8>>,
+    empties: Map<usize, nat>,
+    floor: ThreadView,
+    tracked seen: ViewSeen,
+) -> (tracked init: TaggedInitialization<T>)
+    requires
+        link < slots.len(),
+        slots.len() <= usize::MAX,
+        seen@.contains(floor),
+        forall |i: usize| #[trigger] rest.contains_key(i) <==> (i < slots.len() && i != link),
+        forall |i: usize| #[trigger] rest.contains_key(i) ==>
+            tagged_vacancy(slots, i, rest[i], floor),
+        forall |i: usize| #[trigger] points.contains_key(i) <==> (i < slots.len() && i != link),
+        forall |i: usize| #[trigger] empties.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| i < slots.len() && i != link ==> {
+            &&& (#[trigger] points[i]).loc() == slots[i as int].state.loc()
+            &&& seen_at(points[i], floor, empties[i])
+            &&& floor.contains(points[i].hist().thread_view(empties[i]))
+            &&& front_history(points[i], empties[i], EMPTY, None)
+        },
+    ensures
+        super::super::tagged_allocation::vacant_tagged_but(slots, init, link),
+        init.1@ == seen@,
+{
+    assert forall |i: usize| i < slots.len() && i != link implies
+        #[trigger] tagged_handoff_entry(slots, i, rest, points, empties, seen@)
+    by {
+        assert(rest.contains_key(i));
+        assert(points.contains_key(i));
+        assert(empties.contains_key(i));
+        super::super::tagged_allocation::tagged_vacancy_later(slots, i, rest[i], floor, seen@);
+        points[i].get_timestamp_monotonic(seen@, floor);
+        ThreadView::contains_trans(seen@, floor, points[i].hist().thread_view(empties[i]));
+    };
+    let tracked map = collect_tagged_handoff(slots, link, slots.len(), rest, points, empties, seen);
+    assemble_tagged_but(slots, map, seen, link)
+}
+
 spec fn compact_handoff_entry<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>,
     i: usize,
@@ -1110,7 +1154,44 @@ pub(super) proof fn compact_handoff_to_but<T: CompactPointer>(
     (init, (), tag)
 }
 
-pub(super) type GrowingFrontCtx<R, E, V> = (
+/// Converts the non-LINK retired compact slots from an MP chunk crossing into `CompactInitialization`.
+pub(super) proof fn compact_mp_rest_to_but<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>,
+    link: usize,
+    tracked points: Map<usize, AtomicPointsTo<*mut u8>>,
+    empties: Map<usize, nat>,
+    floor: ThreadView,
+    tracked seen: ViewSeen,
+) -> (tracked init: CompactInitialization)
+    requires
+        link < slots.len(),
+        slots.len() <= usize::MAX,
+        seen@.contains(floor),
+        forall |i: usize| #[trigger] points.contains_key(i) <==> (i < slots.len() && i != link),
+        forall |i: usize| #[trigger] empties.contains_key(i) <==> i < slots.len(),
+        forall |i: usize| i < slots.len() && i != link ==> {
+            &&& (#[trigger] points[i]).loc() == slots[i as int].ptr.loc()
+            &&& seen_at(points[i], floor, empties[i])
+            &&& floor.contains(points[i].hist().thread_view(empties[i]))
+            &&& front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
+        },
+    ensures
+        super::super::compact_allocation::vacant_compact_but(slots, init, link),
+        init.1@ == seen@,
+{
+    assert forall |i: usize| i < slots.len() && i != link implies
+        #[trigger] compact_handoff_entry(slots, i, points, empties, seen@)
+    by {
+        assert(points.contains_key(i));
+        assert(empties.contains_key(i));
+        points[i].get_timestamp_monotonic(seen@, floor);
+        ThreadView::contains_trans(seen@, floor, points[i].hist().thread_view(empties[i]));
+    };
+    let tracked map = collect_compact_handoff(slots, link, slots.len(), points, empties, seen);
+    assemble_compact_but(slots, map, seen, link)
+}
+
+pub(in crate::queues::chunk) type GrowingFrontCtx<R, E, V> = (
     GrowingSpscParts<R, E, V>,
     Life<Option<R>, E, V>,
     GhostVar<LifeReader<Option<R>, E>>,
@@ -1122,7 +1203,7 @@ pub(super) type GrowingFrontCtx<R, E, V> = (
 #[verifier::reject_recursive_types(R)]
 #[verifier::reject_recursive_types(E)]
 #[verifier::reject_recursive_types(V)]
-pub(super) tracked struct SpscReadCtx<R: Objective, E: Objective, V> {
+pub(in crate::queues::chunk) tracked struct SpscReadCtx<R: Objective, E: Objective, V> {
     pub tracked bounded: Option<LiveParts<R, E, V>>,
     pub tracked growing: Option<GrowingFrontCtx<R, E, V>>,
 }
@@ -1131,12 +1212,12 @@ pub(super) tracked struct SpscReadCtx<R: Objective, E: Objective, V> {
 #[verifier::reject_recursive_types(R)]
 #[verifier::reject_recursive_types(E)]
 #[verifier::reject_recursive_types(V)]
-pub(super) tracked struct SpscWriteCtx<R: Objective, E: Objective, V> {
+pub(in crate::queues::chunk) tracked struct SpscWriteCtx<R: Objective, E: Objective, V> {
     pub tracked bounded: Option<(BoundedFrontCtx<R, E, V>, Ghost<AtomicPointsTo<V>>)>,
     pub tracked growing: Option<GrowingFrontCtx<R, E, V>>,
 }
 
-pub(super) open spec fn spsc_read_ctx_valid<R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) open spec fn spsc_read_ctx_valid<R: Objective, E: Objective, V>(
     skey: SpscKey<R, E, V>,
     ctx: SpscReadCtx<R, E, V>,
     reader: PhysicalReader,
@@ -1191,7 +1272,7 @@ pub(super) open spec fn spsc_read_ctx_valid<R: Objective, E: Objective, V>(
     }
 }
 
-pub(super) proof fn open_spsc_read<R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) proof fn open_spsc_read<R: Objective, E: Objective, V>(
     skey: SpscKey<R, E, V>,
     tracked spsc: SpscParts<R, E, V>,
     tracked reader: &mut PhysicalReader,
@@ -1286,7 +1367,7 @@ pub(super) proof fn open_spsc_read<R: Objective, E: Objective, V>(
     }
 }
 
-pub(super) proof fn borrow_spsc_read_point<'a, R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) proof fn borrow_spsc_read_point<'a, R: Objective, E: Objective, V>(
     skey: SpscKey<R, E, V>,
     tracked ctx: &'a SpscReadCtx<R, E, V>,
     tracked reader: &PhysicalReader,
@@ -1301,6 +1382,7 @@ pub(super) proof fn borrow_spsc_read_point<'a, R: Objective, E: Objective, V>(
                 let live = ctx.bounded.unwrap();
                 let idx = bkey.index(spsc_front_ticket(*reader));
                 &&& idx < bkey.window.cells.len()
+                &&& live.0.1.0.contains_key(idx)
                 &&& *point == live.0.1.0[idx].0
                 &&& point.loc() == bkey.window.cells[idx as int]
                 &&& (reader@.claimed() ==> (bkey.claim_history)(*point) == reader@.claim.unwrap().history)
@@ -1333,7 +1415,7 @@ pub(super) proof fn borrow_spsc_read_point<'a, R: Objective, E: Objective, V>(
 }
 
 #[verifier::spinoff_prover]
-pub(super) proof fn close_spsc_reobserve<R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) proof fn close_spsc_reobserve<R: Objective, E: Objective, V>(
     skey: SpscKey<R, E, V>,
     tracked ctx: SpscReadCtx<R, E, V>,
     tracked reader: &PhysicalReader,
@@ -1375,7 +1457,7 @@ pub(super) proof fn close_spsc_reobserve<R: Objective, E: Objective, V>(
     }
 }
 
-pub(super) proof fn extract_spsc_front_word<R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) proof fn extract_spsc_front_word<R: Objective, E: Objective, V>(
     skey: SpscKey<R, E, V>,
     tracked spsc: SpscParts<R, E, V>,
     tracked reader: &PhysicalReader,
@@ -1495,7 +1577,7 @@ proof fn close_spsc_retire_growing<R: Objective, E: Objective, V>(
 }
 
 #[verifier::spinoff_prover]
-pub(super) proof fn close_spsc_take_poll<R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) proof fn close_spsc_take_poll<R: Objective, E: Objective, V>(
     skey: SpscKey<R, E, V>,
     tracked ctx: SpscWriteCtx<R, E, V>,
     tracked point: AtomicPointsTo<V>,
@@ -1607,7 +1689,7 @@ pub(super) proof fn close_spsc_take_poll<R: Objective, E: Objective, V>(
 }
 
 #[verifier::spinoff_prover]
-pub(super) proof fn close_spsc_take_transfer<R: Objective, E: Objective, V>(
+pub(in crate::queues::chunk) proof fn close_spsc_take_transfer<R: Objective, E: Objective, V>(
     skey: SpscKey<R, E, V>,
     tracked ctx: SpscWriteCtx<R, E, V>,
     tracked point: AtomicPointsTo<V>,
