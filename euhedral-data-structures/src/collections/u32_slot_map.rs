@@ -9,9 +9,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
 
-#[cfg(verus_keep_ghost)]
-use super::u32_slot_map_support::supported_table_capacity;
-use super::u32_slot_map_support::{boxed_slots, max_supported_table_capacity};
+use super::u32_slot_map_support::boxed_slots;
 #[cfg(verus_keep_ghost)]
 use super::verus::u32_slot_map::*;
 
@@ -88,17 +86,14 @@ pub struct U32SlotMap {
 impl U32SlotMap {
     /// Maximum `max_entries` supported by [`with_max_entries`](Self::with_max_entries) on this
     /// target.
-    pub exec const MAX_ENTRIES: usize
-        ensures
-            Self::MAX_ENTRIES == Self::maximum_entry_limit(),
-            2 * Self::maximum_entry_limit() <= isize::MAX as usize,
+    pub const MAX_ENTRIES: usize = if usize::MAX > u32::MAX as usize {
+        0x8000_0000usize
+    } else {
+        0x0400_0000usize
+    };
 
-    {
-        max_supported_table_capacity() / 2
-    }
-
-    pub closed spec fn maximum_entry_limit() -> usize {
-        (supported_table_capacity() / 2) as usize
+    pub open spec fn maximum_entry_limit() -> usize {
+        Self::MAX_ENTRIES
     }
 
     pub closed spec fn entries(&self) -> ISet<(u32, usize)> {

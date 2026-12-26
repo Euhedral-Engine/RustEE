@@ -2313,6 +2313,7 @@ impl ListHead {
         self.writes_own_links_on(before, after, projection, old_order);
     }
 
+    #[verifier::spinoff_prover]
     #[verifier::rlimit(24)]
     proof fn push_preserves<T>(&self, previous: &Self, before: Seq<Option<T>>, after: Seq<Option<T>>,
         projection: LinkProjection<T>, slot: usize, back: bool, pushed: bool)
