@@ -5,7 +5,7 @@ use super::{Consumer, Producer, Queue, Role, Single, SlotStorage};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::role_types::SpscDequeue;
+use super::role_types::{SpscDequeue, SpscEmptyFront};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
@@ -203,7 +203,7 @@ impl QueuedBatch {
     /// Takes the next item within the budget. An unavailable front item spends the rest of the batch.
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>
-            -> receipt: Tracked<Option<SpscDequeue<T, S>>>
+            -> out: (Tracked<Option<SpscDequeue<T, S>>>, Tracked<Option<SpscEmptyFront>>)
         requires
             old(consumer).spsc_attached_at(old(view)@),
         ensures
@@ -215,16 +215,19 @@ impl QueuedBatch {
             final(consumer).can_use(final(view)@),
             final(consumer).carries_enrolled_reader(),
             final(view)@.contains(old(view)@),
-            result.is_some() == receipt@.is_some(),
-            old(self).remaining() == 0 ==> result.is_none() && final(self).remaining() == 0,
+            result.is_some() == out.0@.is_some(),
+            old(self).remaining() == 0 ==> result.is_none() && final(self).remaining() == 0 && out.1@.is_none(),
             old(self).remaining() > 0 && old(consumer).spsc_held_peek() ==> result.is_some(),
+            old(self).remaining() > 0 && old(consumer).spsc_front_ready() ==> result.is_some(),
+            old(self).remaining() > 0 ==> (result.is_none() == out.1@.is_some()),
             match result {
                 Some(v) => {
                     &&& old(self).remaining() > 0
                     &&& final(self).remaining() == old(self).remaining() - 1
                     &&& final(consumer).spsc_ticket() == old(consumer).spsc_ticket() + 1
                     &&& !final(consumer).spsc_held_peek()
-                    &&& receipt@ matches Some(deq)
+                    &&& !final(consumer).spsc_front_ready()
+                    &&& out.0@ matches Some(deq)
                         && deq.registry() == old(consumer).spsc_registry()
                         && deq.ticket() == old(consumer).spsc_ticket()
                         && deq.item() == v
@@ -232,6 +235,15 @@ impl QueuedBatch {
                 None => {
                     &&& final(self).remaining() == 0
                     &&& final(consumer).spsc_ticket() == old(consumer).spsc_ticket()
+                    &&& (old(self).remaining() > 0 ==> {
+                        &&& !final(consumer).spsc_held_peek()
+                        &&& !final(consumer).spsc_front_ready()
+                        &&& out.1@ matches Some(e)
+                            && e.registry() == old(consumer).spsc_registry()
+                            && e.ticket() == old(consumer).spsc_ticket()
+                            && e.observed_from().contains(old(view)@)
+                            && final(view)@.contains(e.observed_from())
+                    })
                 }
             },
         opens_invariants any
@@ -242,6 +254,7 @@ impl QueuedBatch {
     ) -> Option<T> {
         proof_decl! {
             let tracked mut out_receipt: Option<SpscDequeue<T, S>> = None;
+            let tracked mut out_empty: Option<SpscEmptyFront> = None;
         }
         let item = if self.left == 0 {
             proof! {
@@ -252,18 +265,24 @@ impl QueuedBatch {
             None
         } else {
             self.left -= 1;
-            proof_decl! { let tracked poll_receipt; }
+            proof_decl! {
+                let tracked poll_receipt;
+                let tracked poll_empty;
+            }
             let item = {
-                proof_with! { Tracked(view) => Tracked(poll_receipt) }
+                proof_with! { Tracked(view) => (Tracked(poll_receipt), Tracked(poll_empty)) }
                 consumer.poll()
             };
             if item.is_none() {
                 self.left = 0;
             }
-            proof! { out_receipt = poll_receipt; }
+            proof! {
+                out_receipt = poll_receipt;
+                out_empty = poll_empty;
+            }
             item
         };
-        proof_with! { |= Tracked(out_receipt) }
+        proof_with! { |= (Tracked(out_receipt), Tracked(out_empty)) }
         item
     }
 }

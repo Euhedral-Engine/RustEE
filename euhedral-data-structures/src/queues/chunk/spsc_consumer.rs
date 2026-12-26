@@ -605,13 +605,14 @@ proof fn finish_tagged_observe_growing<T>(
                     phantom: core::marker::PhantomData, front: updated, word_loan: None,
                 }),
                 link: None,
+                empty: None,
             },
         )
     } else if raw == EMPTY {
-        let tracked next_parts = growing_poll_empty(
-            gkey, parts, rl, rl_reader, before_rl_parts, reader, rm, read, before, after@, raw,
+        let tracked (next_parts, empty_obs) = growing_poll_empty(
+            gkey, parts, rl, rl_reader, before_rl_parts, registry, reader, rm, read, before, after@, raw,
         );
-        (spsc_growing(gkey, next_parts), SpscObserveOut { full: None, link: None })
+        (spsc_growing(gkey, next_parts), SpscObserveOut { full: None, link: None, empty: Some(empty_obs) })
     } else if raw == LINK {
         let tracked (next_parts, handoff, Ghost(meta)) = growing_read_link(
             gkey, parts, rl, rl_reader, before_rl_parts, before_rl,
@@ -635,6 +636,7 @@ proof fn finish_tagged_observe_growing<T>(
                     old_gen,
                     old_idx: idx,
                 }),
+                empty: None,
             },
         )
     } else {
@@ -675,6 +677,7 @@ proof fn finish_tagged_observe_growing<T>(
                     phantom: core::marker::PhantomData, front: entry, word_loan: None,
                 }),
                 link: None,
+                empty: None,
             },
         )
     }
@@ -827,6 +830,7 @@ proof fn finish_compact_observe_growing_held<T: CompactPointer>(
                 phantom: core::marker::PhantomData, front: updated, word_loan: wl,
             }),
             link: None,
+            empty: None,
         },
     )
 }
@@ -939,10 +943,10 @@ proof fn finish_compact_observe_growing_fresh<T: CompactPointer>(
         assert(gkey.link.addr() == crate::queues::queue_utils::LINK_ADDRESS);
         assert(loaded != gkey.link);
         assert(loaded == ptr::null_mut::<u8>());
-        let tracked next_parts = growing_poll_empty(
-            gkey, parts, rl, rl_reader, before_rl_parts, reader, rm, read, before, after@, loaded,
+        let tracked (next_parts, empty_obs) = growing_poll_empty(
+            gkey, parts, rl, rl_reader, before_rl_parts, registry, reader, rm, read, before, after@, loaded,
         );
-        (spsc_growing(gkey, next_parts), SpscObserveOut { full: None, link: None })
+        (spsc_growing(gkey, next_parts), SpscObserveOut { full: None, link: None, empty: Some(empty_obs) })
     } else if loaded.addr() == crate::queues::queue_utils::LINK_ADDRESS {
         assert(loaded == gkey.vacancy || (gkey.payload)(loaded) || loaded == gkey.link);
         assert(!((gkey.payload)(loaded)));
@@ -971,6 +975,7 @@ proof fn finish_compact_observe_growing_fresh<T: CompactPointer>(
                     old_gen,
                     old_idx: idx,
                 }),
+                empty: None,
             },
         )
     } else {
@@ -1020,6 +1025,7 @@ proof fn finish_compact_observe_growing_fresh<T: CompactPointer>(
                     phantom: core::marker::PhantomData, front: entry, word_loan: wl,
                 }),
                 link: None,
+                empty: None,
             },
         )
     }
@@ -1382,16 +1388,17 @@ impl<T> SpscConsumerOps<T> for TaggedSlot<T> {
                                     phantom: core::marker::PhantomData, front: updated, word_loan: None,
                                 }),
                                 link: None,
+                                empty: None,
                             };
                             spsc = spsc_bounded(bkey, live);
                         } else {
                             let ghost was_repub = reader@.republished;
-                            let tracked (next_live, rec_opt, Ghost(front_read), claim_opt) =
-                                receive_live_spsc(bkey, live, reader, before, view@, raw, read);
+                            let tracked (next_live, rec_opt, Ghost(front_read), claim_opt, empty_opt) =
+                                receive_live_spsc(bkey, live, registry, reader, before, view@, raw, read);
                             spsc = spsc_bounded(bkey, next_live);
                             if raw == EMPTY {
                                 assert(rec_opt.is_none());
-                                out_obs = SpscObserveOut { full: None, link: None };
+                                out_obs = SpscObserveOut { full: None, link: None, empty: empty_opt };
                             } else {
                                 assert(raw == FULL);
                                 let tracked rec = rec_opt.tracked_unwrap();
@@ -1424,6 +1431,7 @@ impl<T> SpscConsumerOps<T> for TaggedSlot<T> {
                                         phantom: core::marker::PhantomData, front: entry, word_loan: None,
                                     }),
                                     link: None,
+                                    empty: None,
                                 };
                             }
                         }
@@ -1839,17 +1847,18 @@ impl<T: CompactPointer> SpscConsumerOps<T> for PointerSlot<T> {
                                     phantom: core::marker::PhantomData, front: updated, word_loan: wl,
                                 }),
                                 link: None,
+                                empty: None,
                             };
                             spsc = spsc_bounded(bkey, next_live);
                         } else {
                             let ghost was_repub = reader@.republished;
-                            let tracked (next_live, rec_opt, Ghost(front_read), claim_opt) =
-                                receive_live_spsc(bkey, live, reader, before, view@, loaded, read);
+                            let tracked (next_live, rec_opt, Ghost(front_read), claim_opt, empty_opt) =
+                                receive_live_spsc(bkey, live, registry, reader, before, view@, loaded, read);
                             if loaded.addr() == 0 {
                                 assert(loaded == ptr::null_mut::<u8>());
                                 assert(rec_opt.is_none());
                                 spsc = spsc_bounded(bkey, next_live);
-                                out_obs = SpscObserveOut { full: None, link: None };
+                                out_obs = SpscObserveOut { full: None, link: None, empty: empty_opt };
                             } else {
                                 assert(loaded.addr() != crate::queues::queue_utils::LINK_ADDRESS);
                                 let tracked rec = rec_opt.tracked_unwrap();
@@ -1890,6 +1899,7 @@ impl<T: CompactPointer> SpscConsumerOps<T> for PointerSlot<T> {
                                         phantom: core::marker::PhantomData, front: entry, word_loan: wl,
                                     }),
                                     link: None,
+                                    empty: None,
                                 };
                             }
                         }

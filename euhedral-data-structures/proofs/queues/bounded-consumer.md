@@ -136,7 +136,7 @@ holds the reader.
 The [public single-consumer API](../../src/queues/queue/spsc.rs) (`poll`,
 `peek`, `drain`, `drain_all`, `drain_while`, `clear`, `drain_to`,
 `drain_to_inspect`, `size_long`, `is_empty`) and
-[QueuedBatch](../../src/queues/queue/batch.rs) now call the verified unified
+[QueuedBatch](../../src/queues/queue/batch.rs) call the verified unified
 paths in [single_consumer.rs](../../src/queues/core/assembly/single_consumer.rs)
 and [slot_selection.rs](../../src/queues/core/assembly/slot_selection.rs) across
 both `TaggedSlot<T>` and `PointerSlot<T>` and both bounded and growing SPSC
@@ -145,27 +145,57 @@ queues.
 `Core::sc_slot_spsc` performs the bounded two-iteration slot selection loop
 (at most one `LINK` hop to the successor chunk via `Core::sc_advance_chunk_spsc`,
 followed by observation in the successor chunk), retiring the predecessor chunk
-to the recycler and proving termination without `requires false`. Both
-`Core::sc_poll` and `Core::sc_peek` reuse `Core::sc_slot_spsc` and track any
-peeked front in `SpscActiveFront` custody across `peek -> peek -> poll` and
-`peek -> release_claim -> try_consumer -> attach_spsc_from_queue -> poll`.
+to the recycler and proving termination without `requires false`. On an
+unpublished front, slot observation mints an authenticated
+`EmptyObservation` / `SpscEmptyFront` witness from the publication registry's
+recorded empty views (and growing generation invariants guarantee every
+successor publication view covers its predecessor's `LINK` release view).
+Calling `SpscEmptyFront::excludes_visible` against any `SpscEnqueue` receipt
+whose `published_view()` is covered by the caller's pre-call `ThreadView`
+derives a contradiction, ruling out vacuous `None` or zero-progress outcomes on
+`poll`, `peek`, `drain`, `drain_all`, `drain_while`, `clear`, `drain_to`,
+`drain_to_inspect`, and `QueuedBatch::next`.
 
+Both `Core::sc_poll` and `Core::sc_peek` reuse `Core::sc_slot_spsc` and track
+any peeked front in `SpscActiveFront` custody across `peek -> peek -> poll` and
+`peek -> release_claim -> try_consumer -> received_spsc_release -> attach_spsc_from_queue -> poll`.
 For compact queues (`PointerSlot<T>`), a held front carries the Acquire that
 selected it, the reader's claim, and the borrowed word permission; `restore`
 returns the word on poll or role release and `reissue` withdraws it again on
 reattachment. For tagged queues (`TaggedSlot<T>`), `SpscActiveFront` carries
 the held item claim and slot custody in the same uniform state, so repeated
-peeks and release/re-checkout handoff preserve the exact front item on both
+peeks and release/re-checkout handoff preserve `spsc_ticket()`,
+`spsc_held_peek()`, `spsc_front_ready()`, and the exact front item on both
 representations.
 
 `Core::sc_drain` and `Core::sc_transfer` batch head publication through
 `HeadCommit::finish` (with an unwind-only destructor in
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs) to commit already-removed
-items on callback panic). On sink refusal during `sc_transfer`, the refused item
-is kept in place and `QueueWord::sc_restore` restores the consumer's head cursor
-so no item is lost or reordered. [Sink](../../src/queues/queue/sink.rs) proves
-exact FIFO append/advance for `Vec<T>`, `VecDeque<T>`, `PlainQueue<T>`,
-`Producer<T, Single, S>`, and external `Sink<T>` implementations.
+items on callback panic). `Consumer::{drain, drain_all, drain_while}` return
+ghost callback traces (`SpscConsumeTrace<T, F>` and `SpscDrainTrace<T, F, G>`)
+recording `call_ensures` for every delivered item and every checked `stop`
+predicate element (including the stopped element held at the front via
+`spsc_held_peek()` and `spsc_held_item()`). Likewise,
+`Consumer::drain_to_inspect` returns `SpscInspectTrace<T, I>` proving
+`call_ensures` on `inspect` for every transferred item and for any refused
+front item. Because the pinned Verus toolchain does not support closures capturing a
+mutable reference, Verus clients that accumulate into a `Vec<T>` or `VecDeque<T>`
+use `Consumer::drain_to` directly (which proves exact FIFO append), while
+`drain*` and `drain_to_inspect` verify callback invocation and `stop` predicates
+through `call_ensures` traces.
+
+On sink refusal during `sc_transfer`, the refused item is republished into the
+front slot, `QueueWord::sc_restore` restores the consumer's head cursor, and
+`Consumer::spsc_front_ready()` remains true so the immediate next `poll()` or
+`peek()` unconditionally yields that refused item.
+[Sink](../../src/queues/queue/sink.rs) uses a single blanket `Sink<T>` impl for
+`K: SinkPush<T>` under Verus ([trait_def.rs](../../src/queues/queue/sink/trait_def.rs))
+and proves exact FIFO append/advance and publication-receipt preservation for
+`Vec<T>`, `VecDeque<T>`, `PlainQueue<T>`, `Producer<T, Single, S>` (via
+`Producer::enqueued_ticket`, `Producer::borrow_enqueue`, and
+`producer_transfer_published_views`), and external custom `Sink<T>`
+implementations such as `RefusingSink<T>` in
+[spsc_consumer_client.rs](../../tests/unit/spsc_consumer_client.rs).
 
 Final exclusive `Core::drop` cleanup still requires the returned reader and
 visibility of the remaining items in the same allocation.

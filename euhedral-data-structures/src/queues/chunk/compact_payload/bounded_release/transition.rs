@@ -24,7 +24,7 @@ use crate::queues::verus::growing_spsc::{
     SpscInterval, SpscKey, SpscParts, spsc_bounded, spsc_into_bounded,
 };
 use crate::queues::verus::publication_registry::{
-    EnqueuedPublication, Publication, PublicationInstance,
+    EnqueuedPublication, Publication, PublicationInstance, registry_empties,
 };
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PeekPublication, group_view_history};
@@ -186,6 +186,21 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> f
         &&& parked_reader(parked).is_some() == parts.1.1.1.0.0@.parked
         &&& (parked_reader(parked) matches Some(reader) ==> reader.id() == key.reader
             && reader@ == parts.1.1.1.0.0@ && !reader@.claimed() && !reader@.taken && !reader@.front_parked)
+        &&& forall |t: int, v: ThreadView| #[trigger] registry_empties(journal.0).contains((t, v)) ==> {
+            let idx = key.index(t);
+            &&& t <= window.end()
+            &&& (t == window.end() ==> {
+                let c = all_cells(parts.1.0, parts.1.1.1.0.1@).insert(index, (point, pending.empty))[idx];
+                c.0.get_timestamp(v) matches Some(s) && s <= c.1@.0
+            })
+        }
+        &&& parts.1.1.1.0.0@.republished ==> {
+            let ridx = key.index(parts.1.1.1.0.0@.ticket);
+            let cell = all_cells(parts.1.0, parts.1.1.1.0.1@).insert(index, (point, pending.empty))[ridx];
+            &&& parts.1.1.0@.contains_key(ridx)
+            &&& cell.0.get_timestamp(parts.1.1.1.0.0@.seen) matches Some(s)
+                && parts.1.1.0@[ridx].1.stamp <= s
+        }
         }
     }
 
@@ -268,8 +283,33 @@ impl<'a, T: CompactPointer> PeekWriteTransition<Key<T>, Live<T>, SpscInterval> f
         let tracked (next, role) = finish_release(key, parts, rear, recorded,
             prior, write.1, store, write.2, after);
         let ghost record = Publication { ticket: progress.end, cell: write.0, message, payload: receipt.payload };
+        assert forall |v: ThreadView| #[trigger] registry_empties(journal.0).contains((progress.end, v)) implies
+            !v.contains(message.message) by {
+            let c = all_cells(cells, loan).insert(i, (prior, empty))[i];
+            assert(c == (prior, empty));
+            assert(prior.get_timestamp(v) matches Some(s) && s <= empty@.0);
+            point.get_timestamp_loc(prior, v);
+            assert(empty@.0 < store.timestamp);
+            if v.contains(message.message) {
+                point.get_timestamp_monotonic(v, message.message);
+                assert(store.timestamp <= prior.get_timestamp(v).unwrap());
+                assert(false);
+            }
+        };
         let tracked (journal, enqueued) = record_released(key, prior_parts, next, journal, registry,
             key.registry.unwrap(), record);
+        assert forall |t: int, v: ThreadView| #[trigger] registry_empties(journal.0).contains((t, v)) implies
+            t < Window::from_parts(next.0).end() by {
+            assert(t <= progress.end);
+            assert(Window::from_parts(next.0).end() == progress.end + 1);
+        };
+        if next.1.1.1.0.0@.republished {
+            let ghost ridx = key.index(next.1.1.1.0.0@.ticket);
+            distinct_slots(key, next.1.1.1.0.0@.ticket, progress.end);
+            assert(ridx != i);
+            assert(all_cells(next.1.0, next.1.1.1.0.1@)[ridx] == all_cells(prior_cells, loan)[ridx]);
+            assert(next.1.1.0@[ridx] == publications@[ridx]);
+        }
         physical_parts_valid(key, next);
         progress.tickets.tail_word().get_timestamp_monotonic(after, progress.seen);
         progress.tickets.epoch_word().get_timestamp_monotonic(after, progress.seen);

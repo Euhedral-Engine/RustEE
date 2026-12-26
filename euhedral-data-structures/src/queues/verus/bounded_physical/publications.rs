@@ -5,9 +5,9 @@ use crate::queues::verus::bounded_spsc::Window;
 use crate::queues::verus::publication_registry::{
     ClaimedPublication, EnqueuedPublication, Publication, PublicationInstance, PublicationRegistry,
     StoredPublication, claim_publication, claim_publication_item, record_publication,
-    registry_matches, stored_matches, stored_matches_item, unclaim_publication,
+    registry_empties, registry_matches, stored_matches, stored_matches_item, unclaim_publication,
 };
-use euhedral_weak_memory::thread_view::Objective;
+use euhedral_weak_memory::thread_view::{Objective, ThreadView};
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
@@ -54,6 +54,8 @@ pub(in crate::queues) proof fn record_released<R: Objective, E: Objective, V>(
         instance.id() == registry_id,
         key.window.cells.len() > 0,
         active_matches(key, Window::from_parts(before.0), before.1.1.0@, active, registry_id),
+        forall |v: ThreadView| #[trigger] registry_empties(active.0).contains((record.ticket, v)) ==>
+            !v.contains(record.message.message),
         ({
             let older = Window::from_parts(before.0);
             let recent = Window::from_parts(after.0);
@@ -71,6 +73,7 @@ pub(in crate::queues) proof fn record_released<R: Objective, E: Objective, V>(
         }),
     ensures
         active_matches(key, Window::from_parts(after.0), after.1.1.0@, out.0, registry_id),
+        registry_empties(out.0.0) == registry_empties(active.0),
         out.1.record() == record, out.1.registry() == registry_id,
 {
     let tracked (mut registry, mut pending) = active;
@@ -118,6 +121,7 @@ pub(super) proof fn record_claimed<R: Objective, E: Objective, V>(
         }),
     ensures
         active_matches(key, Window::from_parts(after.0), after.1.1.0@, out.0, registry_id),
+        registry_empties(out.0.0) == registry_empties(active.0),
         out.1.record() == record, out.1.registry() == registry_id,
 {
     let tracked (registry, mut pending) = active;
@@ -152,6 +156,7 @@ pub(super) proof fn record_claimed_spsc<R: Objective, E: Objective, V>(
         }),
     ensures
         active_matches(key, Window::from_parts(after.0), after.1.1.0@, out.0, registry_id),
+        registry_empties(out.0.0) == registry_empties(active.0),
         out.1.registry() == registry_id,
         out.1.record().ticket == ticket,
         out.1.record().cell == key.window.cells[key.index(ticket) as int],
@@ -215,6 +220,7 @@ pub(super) proof fn record_unclaimed<R: Objective, E: Objective, V>(
         }),
     ensures
         active_matches(key, Window::from_parts(after.0), after.1.1.0@, out, registry_id),
+        registry_empties(out.0) == registry_empties(active.0),
 {
     let tracked (registry, mut pending) = active;
     let tracked stored = unclaim_publication(claim);

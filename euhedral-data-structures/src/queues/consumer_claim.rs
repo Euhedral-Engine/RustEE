@@ -2,6 +2,8 @@
 //! Native queue claims and their exclusive role permissions.
 
 #[cfg(verus_keep_ghost)]
+use super::chunk::compact_payload::ParkingMark;
+#[cfg(verus_keep_ghost)]
 use super::consumer_reader::parked_reader_matches;
 use super::consumer_reader::{
     EnrollmentValue, ParkedReader, PhysicalReader, ReaderEnrollment, ReaderLease,
@@ -15,7 +17,7 @@ use euhedral_weak_memory::atomic_weak::{
 };
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
-pub(in crate::queues) use receipt::{FlagRefused, FlagReleased};
+pub use receipt::{FlagRefused, FlagReleased};
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 #[cfg(verus_keep_ghost)]
@@ -61,6 +63,24 @@ type SharedClaim = ObjectiveInvariant<ClaimKey, State, ClaimPredicate>;
 
 struct ClaimPredicate;
 
+pub(super) open spec fn reader_release_entry(
+    reader: Option<ParkedReader>,
+) -> (Option<ParkingMark>, Option<(int, bool, bool)>) {
+    match reader {
+        Some(returned) => {
+            let mark = if returned.1.1.is_some() {
+                returned.1.1.unwrap().value().mark()
+            } else {
+                None
+            };
+            let held = returned.1.0@.front_parked || mark.is_some();
+            let ready = held || returned.1.0@.republished;
+            (mark, Some((returned.1.0@.published, held, ready)))
+        }
+        None => (None, None),
+    }
+}
+
 impl InvariantPredicate<ClaimKey, State> for ClaimPredicate {
     closed spec fn inv(key: ClaimKey, state: State) -> bool {
         let ((points, (log, (tip, checkout))), ((authority, available), (reader, ((enrolled, pending), writer)))) = state;
@@ -70,9 +90,7 @@ impl InvariantPredicate<ClaimKey, State> for ClaimPredicate {
         &&& checkout@ matches Some((stamp, seen)) ==> key.2.is_some() && !locked && stamp == latest && seen == view
         &&& log.id() == key.6 && tip.instance_id() == key.6
         &&& tip.value().0 <= latest
-        &&& !locked ==> tip.value() == (latest, Ghost(if reader.is_some() && reader.unwrap().1.1.is_some() {
-            reader.unwrap().1.1.unwrap().value().mark()
-        } else { None }))
+        &&& !locked ==> tip.value() == (latest, Ghost(reader_release_entry(reader)))
         &&& points.loc() == key.0
         &&& authority.id() == key.1
         &&& history.is_max_timestamp(latest)
@@ -207,7 +225,7 @@ impl QueueClaim {
             &&& (self.reader_role() || self.writer_role())
             &&& self.key@.4.is_none()
             &&& ClaimPredicate::inv(self.key@, state)
-            &&& state.0.1.1.0.value().1@.is_none()
+            &&& state.0.1.1.0.value().1@ == (None::<ParkingMark>, None::<(int, bool, bool)>)
             &&& !state.1.0.0@.1 && state.1.0.0@.3.is_none()
             &&& state.0.0.hist().is_singleton(state.1.0.0@.0, (false, state.1.0.0@.2))
         }
@@ -403,17 +421,22 @@ impl QueueClaim {
             if initial.is_some() {
                 let tracked reader = initial.tracked_unwrap();
                 let ghost prior_key = self.key@;
-                let tracked ((points, history), ((mut authority, available), (_, ((mut enrolled, pending), _)))) =
+                let tracked ((points, (_old_log, (_old_tip, checkout))), ((mut authority, available), (_, ((mut enrolled, pending), _)))) =
                     self.initial_free.borrow_mut().tracked_take();
                 let ghost stamp = authority@.0;
                 let ghost written = authority@.2;
                 let tracked mut claim = available.tracked_unwrap();
                 let tracked mut enrollment = pending.tracked_unwrap();
                 let ghost id = Some(reader.id());
+                let ghost init_entry = (
+                    None::<ParkingMark>,
+                    Some((reader@.published, reader@.front_parked, reader@.front_parked || reader@.republished)),
+                );
+                let tracked (Tracked(log), Tracked(tip), _) = ReleaseHistory::initialize_with(stamp, Ghost(init_entry));
                 authority.update(&mut claim, (stamp, false, written, id, None));
                 enrolled.update(&mut enrollment, (id, None));
-                let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, None, prior_key.5, prior_key.6, prior_key.7);
-                let tracked state = ((points, history), ((authority, Some(claim)), (Some(((Ghost(head), None), (reader, None))), ((enrolled, None), None))));
+                let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, None, prior_key.5, log.id(), prior_key.7);
+                let tracked state = ((points, (log, (tip, checkout))), ((authority, Some(claim)), (Some(((Ghost(head), None), (reader, None))), ((enrolled, None), None))));
                 self.key = Ghost(key);
                 *self.invariant.borrow_mut() = Some(SharedClaim::new(key, state, claim_namespace()));
                 let tracked witness = ReaderEnrollment { token: enrollment };
@@ -521,17 +544,22 @@ impl QueueClaim {
             if initial.is_some() {
                 let tracked reader = initial.tracked_unwrap();
                 let ghost prior_key = self.key@;
-                let tracked ((points, history), ((mut authority, available), (_, ((mut enrolled, pending), _)))) =
+                let tracked ((points, (_old_log, (_old_tip, checkout))), ((mut authority, available), (_, ((mut enrolled, pending), _)))) =
                     self.initial_free.borrow_mut().tracked_take();
                 let ghost stamp = authority@.0;
                 let ghost written = authority@.2;
                 let tracked mut claim = available.tracked_unwrap();
                 let tracked mut enrollment = pending.tracked_unwrap();
                 let ghost id = Some(reader.id());
+                let ghost init_entry = (
+                    None::<ParkingMark>,
+                    Some((reader@.published, reader@.front_parked, reader@.front_parked || reader@.republished)),
+                );
+                let tracked (Tracked(log), Tracked(tip), _) = ReleaseHistory::initialize_with(stamp, Ghost(init_entry));
                 authority.update(&mut claim, (stamp, false, written, id, parking_id));
                 enrolled.update(&mut enrollment, (id, parking_id));
-                let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, Some((stamp, reader@.seen)), prior_key.5, prior_key.6, prior_key.7);
-                let tracked state = ((points, history), ((authority, Some(claim)), (Some(((Ghost(head), None), (reader, None))), ((enrolled, None), None))));
+                let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, Some((stamp, reader@.seen)), prior_key.5, log.id(), prior_key.7);
+                let tracked state = ((points, (log, (tip, checkout))), ((authority, Some(claim)), (Some(((Ghost(head), None), (reader, None))), ((enrolled, None), None))));
                 self.key = Ghost(key);
                 *self.invariant.borrow_mut() = Some(SharedClaim::new(key, state, claim_namespace()));
                 let tracked witness = ReaderEnrollment { token: enrollment };
@@ -728,8 +756,15 @@ impl QueueClaim {
             out.0 ==> (out.6@ matches Some(read) && {
                 &&& read.instance_id() == self.release_history()
                 &&& read.element().0 == out.2@.0.load_timestamp
-                &&& read.element().1@ matches Some(mark) ==> (out.3@ matches Some(lease)
+                &&& read.element().1@.0 matches Some(mark) ==> (out.3@ matches Some(lease)
                     && lease.parking_receipt() matches Some(kept) && kept.mark() == Some(mark))
+                &&& read.element().1@.1 matches Some((ticket, held, ready)) ==> (out.3@ matches Some(lease) && {
+                    let h = lease.physical()@.front_parked
+                        || (lease.parking_receipt() matches Some(kept) && kept.mark().is_some());
+                    &&& lease.physical()@.published == ticket
+                    &&& h == held
+                    &&& (h || lease.physical()@.republished) == ready
+                })
             }),
             out.0 ==> out.5@.is_none(),
             !out.0 ==> (out.5@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()
@@ -1043,6 +1078,13 @@ impl QueueClaim {
             released.1@.acquired() == token@.0,
             released.1@.store() == released.0@, released.1@.history() == self.release_history(),
             released.1@.parked() == ReaderLease::returned_mark(reader),
+            released.1@.spsc_progress() == match reader {
+                Some(lease) => {
+                    let h = lease.physical()@.front_parked || ReaderLease::returned_mark(reader).is_some();
+                    Some((lease.physical()@.published, h, h || lease.physical()@.republished))
+                }
+                None => None,
+            },
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind
@@ -1119,15 +1161,11 @@ impl QueueClaim {
                     assert(store.message_view.contains(parked.thread_view()));
                     assert(parked.value().valid());
                 }
-                let ghost parked_mark = if returned_reader.is_some() && returned_reader.unwrap().1.1.is_some() {
-                    returned_reader.unwrap().1.1.unwrap().value().mark()
-                } else {
-                    None
-                };
+                let ghost release_entry = reader_release_entry(returned_reader);
                 if exclusive.is_some() {
                     checkout.update(exclusive.tracked_borrow_mut(), Some((store.timestamp, view@)));
                 }
-                let tracked entry = log.publish((store.timestamp, Ghost(parked_mark)), &mut tip);
+                let tracked entry = log.publish((store.timestamp, Ghost(release_entry)), &mut tip);
                 receipt = FlagReleased::mint(&authority, token@.3, latest, points_before, points, before_release, view@, store, &log, entry);
                 state = ((points, (log, (tip, checkout))), ((authority, Some(token)), (returned_reader, (enrollment, returned_writer))));
             }

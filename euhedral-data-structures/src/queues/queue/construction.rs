@@ -98,6 +98,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             self.spsc_registry() == self.arc().spsc_registry_id(),
     {}
 
+    pub(super) proof fn expose_spsc_ready(&self)
+        ensures
+            self.spsc_ready() == self.arc().spsc_attached(),
+            self.spsc_registry() == self.arc().spsc_registry_id(),
+    {}
+
     pub closed spec fn starts_bounded(&self, capacity: u64, start: BoundedStart<T, S>) -> bool {
         self.arc().starts_bounded(capacity, start)
     }

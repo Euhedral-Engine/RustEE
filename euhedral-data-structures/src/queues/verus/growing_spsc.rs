@@ -21,7 +21,7 @@ use super::growing_physical::parts::LifeParts;
 use super::growing_physical::tickets::{TicketInstance, empty_tickets};
 use super::publication_registry::{
     EnqueuedPublication, Publication, PublicationInstance, empty_registry, record_publication,
-    registry_matches, stored_matches, stored_matches_item,
+    registry_empties, registry_matches, stored_matches, stored_matches_item,
 };
 use super::sp_credit::sees_latest;
 use crate::queues::sp_access::verus::{
@@ -57,6 +57,7 @@ pub ghost struct GrowingWriterMeta<R, E, V> {
     pub entered: bool,
     pub growing: bool,
     pub in_flight: Option<int>,
+    pub prev_link_view: Option<ThreadView>,
 }
 
 #[verifier::reject_recursive_types(R)]
@@ -347,7 +348,11 @@ pub(in crate::queues) open spec fn growing_life_valid<R, E, V>(
         &&& lf.frozen == Some(life_of(parts, (g + 1) as nat).key.first)
         &&& lf.key.first < lf.frozen.unwrap()
         &&& lf.state(lf.frozen.unwrap()) is Linked
+        &&& forall |p: int| #[trigger] lf.marks.contains_key(p) && lf.live(p) && p != lf.frozen.unwrap() ==>
+            !(lf.state(p) is Claimed)
     })
+    &&& (g + 1 < wgen ==>
+        parts.handoff_meta@[(g + 1) as nat].link_view.contains(parts.handoff_meta@[g].link_view))
     &&& (g > rgen ==> {
         &&& lf.consumed == lf.key.first
         &&& lf.floor == lf.key.initial
@@ -376,6 +381,7 @@ pub(in crate::queues) open spec fn growing_life_valid<R, E, V>(
         &&& lf.records[t] matches Some(rec)
         &&& parts.journal.1.contains_key(t)
         &&& key.registry matches Some(reg)
+        &&& (g > rgen ==> lf.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
         &&& if g == rgen && parts.front_republished == Some(t) {
             stored_matches_item(parts.journal.1[t], reg, t, lf.key.cells[idx as int], rec, key.same_item)
         } else {
@@ -413,6 +419,10 @@ pub(in crate::queues) open spec fn growing_writer_valid<R, E, V>(
     &&& (!wm.growing ==> w.tickets.positions().pending.is_none())
     &&& w.tickets.visible(w.seen)
     &&& w.seen.contains(wl.key.initial)
+    &&& (wm.generation == 0 ==> wm.prev_link_view.is_none())
+    &&& (wm.generation > 0 ==> (wm.prev_link_view matches Some(lv) && w.seen.contains(lv)))
+    &&& (parts.reader_meta@.generation < wm.generation ==>
+        wm.prev_link_view == Some(parts.handoff_meta@[(wm.generation - 1) as nat].link_view))
     &&& covers_head_message(parts.head, w.floor)
     &&& w.seen.contains(w.floor.seen)
     &&& parts.tickets.is_some() == !wm.growing
@@ -543,6 +553,7 @@ pub(in crate::queues) open spec fn growing_spsc_valid<R: Objective, E: Objective
     })
     &&& rp.republished == parts.front_republished.is_some()
     &&& (parts.front_republished matches Some(t) ==> {
+        let idx = rl.key.index(t);
         &&& rl.hold() is Free
         &&& t == rl.consumed
         &&& rl.consumed < rl.end
@@ -550,6 +561,8 @@ pub(in crate::queues) open spec fn growing_spsc_valid<R: Objective, E: Objective
         &&& !(rl.state(t) is Claimed)
         &&& !(rl.state(t) is Freezing)
         &&& !(rl.state(t) is Linked)
+        &&& rl.messages[idx] matches Some(msg)
+        &&& seen_at(rl.all_points()[idx], rp.seen, msg.stamp)
     })
     &&& (forall |g: nat| #[trigger] parts.lives.contains_key(g) <==> rgen <= g <= wgen)
     &&& (forall |g: nat| #[trigger] parts.entry_bounds.contains_key(g) <==> rgen <= g <= wgen)
@@ -576,6 +589,15 @@ pub(in crate::queues) open spec fn growing_spsc_valid<R: Objective, E: Objective
     &&& (forall |g: nat| rgen <= g < wgen ==> #[trigger] handoff_meta_matches(key, parts, g, parts.handoff_meta@[g]))
     &&& key.registry matches Some(reg)
         && registry_matches(parts.journal.0, reg, parts.writer@.end)
+    &&& (forall |t: int, v: ThreadView| #[trigger] registry_empties(parts.journal.0).contains((t, v)) ==> {
+        let wl = life_of(parts, wgen);
+        let idx = wl.key.index(t);
+        &&& t <= parts.writer@.end
+        &&& (t == parts.writer@.end ==> {
+            ||| (wl.all_points()[idx].get_timestamp(v) matches Some(s) && s <= wl.empties[idx])
+            ||| (parts.writer_meta@.prev_link_view matches Some(lv) && !v.contains(lv))
+        })
+    })
     &&& (forall |t: int| #[trigger] parts.journal.1.contains_key(t) ==> t < parts.writer@.end)
     &&& (forall |g: nat| rgen <= g <= wgen ==> #[trigger] growing_life_valid(key, parts, g))
     &&& growing_writer_valid(key, parts)
@@ -795,6 +817,29 @@ proof fn chain_first_monotone<R: Objective, E: Objective, V>(
     }
 }
 
+/// Orders `LINK` release views monotonically along the live chain of linked chunks.
+pub(in crate::queues) proof fn chain_link_views_monotone<R: Objective, E: Objective, V>(
+    key: GrowingSpscKey<R, V>, parts: GrowingSpscParts<R, E, V>, lo: nat, hi: nat,
+)
+    requires
+        growing_spsc_valid(key, parts),
+        parts.reader_meta@.generation <= lo <= hi < parts.writer_meta@.generation,
+    ensures
+        parts.handoff_meta@[hi].link_view.contains(parts.handoff_meta@[lo].link_view),
+    decreases hi - lo,
+{
+    if lo < hi {
+        let prev = (hi - 1) as nat;
+        chain_link_views_monotone(key, parts, lo, prev);
+        assert(growing_life_valid(key, parts, prev));
+        ThreadView::contains_trans(
+            parts.handoff_meta@[hi].link_view,
+            parts.handoff_meta@[prev].link_view,
+            parts.handoff_meta@[lo].link_view,
+        );
+    }
+}
+
 /// If the consumer's advertised head has passed the current chunk's start, the consumer is in the current chunk.
 pub(in crate::queues) proof fn head_past_start_means_same_generation<R: Objective, E: Objective, V>(
     key: GrowingSpscKey<R, V>, parts: GrowingSpscParts<R, E, V>,
@@ -1010,6 +1055,7 @@ pub(in crate::queues) proof fn prepare_growing_spsc<R: Objective, E: Objective, 
             initial, park_token: Some(park_token),
         }),
         out.4@.generation == 0, out.4@.entered, !out.4@.growing, out.4@.in_flight.is_none(),
+        out.4@.prev_link_view.is_none(),
         out.4@.instance == out.7, out.4@.entry_bound == entry_bound.id(),
         out.4@.share_id == share_id, out.4@.marker_claim == marker_claim,
         out.4@.life_key.cells == cells, out.4@.life_key.first == 0,
@@ -1051,7 +1097,7 @@ pub(in crate::queues) proof fn prepare_growing_spsc<R: Objective, E: Objective, 
     let tracked (wmeta_auth, wmeta_var) = GhostVarAuth::new(GrowingWriterMeta {
         generation: 0, life_key, instance: inst_ghost, entry_bound: entry_bound.id(),
         share_id, marker_claim,
-        entered: true, growing: false, in_flight: None,
+        entered: true, growing: false, in_flight: None, prev_link_view: None,
     });
     let tracked (rmeta_auth, rmeta_var) = GhostVarAuth::new(GrowingReaderMeta {
         generation: 0, life_key, instance: inst_ghost, entry_bound: entry_bound.id(),
@@ -1188,16 +1234,17 @@ pub(in crate::queues) proof fn growing_claim_slot<R: Objective, E: Objective, V>
                 assert(before_wl.floor.contains(before_wl.all_points()[i].hist().thread_view(before_wl.empties[i])));
             };
             assert forall |t: int| #[trigger] wl.records.contains_key(t) implies {
-                let idx = wl.key.index(t);
+                let ti = wl.key.index(t);
                 &&& t < parts.writer@.end
                 &&& wl.records[t] matches Some(rec)
                 &&& parts.journal.1.contains_key(t)
                 &&& key.registry matches Some(reg)
+                &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[idx as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item)
                 } else {
                     stored_matches(parts.journal.1[t], reg, Publication {
-                        ticket: t, cell: wl.key.cells[idx as int], message: wl.message(t).unwrap(), payload: rec,
+                        ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,
                     })
                 }
             } by {
@@ -1294,13 +1341,41 @@ pub(in crate::queues) proof fn growing_publish_slot<R: Objective, E: Objective, 
     let ghost pub_rec = Publication {
         ticket: prior_w.end, cell: before_wl.key.cells[idx as int], message: msg, payload: record,
     };
+    ThreadView::contains_trans(after, start, prior_w.seen);
+    if wgen > 0 {
+        let ghost lv = prior_wm.prev_link_view.unwrap();
+        ThreadView::contains_trans(after, prior_w.seen, lv);
+    }
+    assert forall |v: ThreadView| #[trigger] registry_empties(parts.journal.0).contains((prior_w.end, v)) implies
+        !v.contains(msg.message) by {
+        assert(before_wl.all_points()[idx] == before_wl.points[idx]);
+        if before_wl.all_points()[idx].get_timestamp(v) matches Some(s) && s <= before_wl.empties[idx] {
+            let ghost s = before_wl.all_points()[idx].get_timestamp(v).unwrap();
+            wl.slot_words(idx);
+            point.get_timestamp_loc(before_wl.points[idx], v);
+            assert(wl.messages[idx] == Some(msg));
+            assert(wl.empties[idx] == before_wl.empties[idx]);
+            assert(before_wl.empties[idx] < store.timestamp);
+            if v.contains(msg.message) {
+                point.get_timestamp_monotonic(v, msg.message);
+                assert(store.timestamp <= s);
+                assert(false);
+            }
+        } else {
+            let ghost lv = prior_wm.prev_link_view.unwrap();
+            assert(!v.contains(lv));
+            if v.contains(msg.message) {
+                ThreadView::contains_trans(v, msg.message, lv);
+                assert(false);
+            }
+        }
+    };
     let tracked (mut reg, mut pending) = parts.journal;
     let tracked (stored, enqueued) = record_publication(pub_inst, &mut reg, pub_rec);
     pending.tracked_insert(prior_w.end, stored);
     parts.journal = (reg, pending);
     parts.released = parts.released + 1;
     prior_w.tickets.visible_later(prior_w.seen, after);
-    ThreadView::contains_trans(after, start, prior_w.seen);
     ThreadView::contains_trans(after, prior_w.seen, before_wl.key.initial);
     ThreadView::contains_trans(after, prior_w.seen, prior_w.floor.seen);
     parts.writer.update(writer, WriterProgress {
@@ -1319,6 +1394,10 @@ pub(in crate::queues) proof fn growing_publish_slot<R: Objective, E: Objective, 
         if let Some(ft) = parts.front_republished {
             assert(ft != prior_w.end);
             assert(wl.state(ft) == before_wl.state(ft));
+            let ghost fidx = before_wl.key.index(ft);
+            before_wl.live_slots_differ(prior_w.end, ft);
+            assert(wl.all_points()[fidx] == before_wl.all_points()[fidx]);
+            assert(wl.messages[fidx] == before_wl.messages[fidx]);
         }
     }
     assert forall |g: nat| #[trigger] parts.lives.contains_key(g) <==> rgen <= g <= wgen by {
@@ -1367,6 +1446,7 @@ pub(in crate::queues) proof fn growing_publish_slot<R: Objective, E: Objective, 
                 &&& wl.records[t] matches Some(rec)
                 &&& parts.journal.1.contains_key(t)
                 &&& key.registry matches Some(r)
+                &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
                     stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item)
                 } else {
@@ -1398,6 +1478,7 @@ pub(in crate::queues) proof fn growing_publish_slot<R: Objective, E: Objective, 
                 &&& lf.records[t] matches Some(rec)
                 &&& parts.journal.1.contains_key(t)
                 &&& key.registry matches Some(r)
+                &&& (g > rgen ==> lf.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
                     stored_matches_item(parts.journal.1[t], r, t, lf.key.cells[ti as int], rec, key.same_item)
                 } else {
@@ -1451,6 +1532,9 @@ pub(in crate::queues) proof fn growing_record_entry<R: Objective, E: Objective, 
     assert(growing_life_valid(key, parts, wgen));
     prior_w.tickets.visible_later(prior_w.seen, after);
     ThreadView::contains_trans(after, prior_w.seen, prior_wm.life_key.initial);
+    if wgen > 0 {
+        ThreadView::contains_trans(after, prior_w.seen, prior_wm.prev_link_view.unwrap());
+    }
     parts.writer.update(writer, WriterProgress { floor: entry_floor, seen: after, ..prior_w });
     parts.writer_meta.update(wmeta, GrowingWriterMeta { entered: true, ..prior_wm });
     assert forall |g: nat| rgen <= g < wgen implies
@@ -1554,16 +1638,17 @@ pub(in crate::queues) proof fn growing_begin_grow<R: Objective, E: Objective, V>
                 assert(before_wl.floor.contains(before_wl.all_points()[i].hist().thread_view(before_wl.empties[i])));
             };
             assert forall |t: int| #[trigger] wl.records.contains_key(t) implies {
-                let idx = wl.key.index(t);
+                let ti = wl.key.index(t);
                 &&& t < parts.writer@.end
                 &&& wl.records[t] matches Some(rec)
                 &&& parts.journal.1.contains_key(t)
                 &&& key.registry matches Some(reg)
+                &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[idx as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item)
                 } else {
                     stored_matches(parts.journal.1[t], reg, Publication {
-                        ticket: t, cell: wl.key.cells[idx as int], message: wl.message(t).unwrap(), payload: rec,
+                        ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,
                     })
                 }
             } by {
@@ -1663,6 +1748,7 @@ pub(in crate::queues) proof fn growing_link_and_advance<R: Objective, E: Objecti
             entered: false,
             growing: true,
             in_flight: None,
+            prev_link_view: Some(store.message_view),
         }),
         !old(meta_auth)@.contains_key(old(wmeta)@.generation),
         final(meta_auth).id() == old(meta_auth).id(),
@@ -1743,6 +1829,40 @@ pub(in crate::queues) proof fn growing_link_and_advance<R: Objective, E: Objecti
     ThreadView::contains_trans(after, start, prior_w.seen);
     ThreadView::contains_trans(after, start, next_life.key.initial);
     ThreadView::contains_trans(store.message_view, start, next_life.key.initial);
+    if wgen > 0 {
+        let ghost prev_lv = wmeta@.prev_link_view.unwrap();
+        ThreadView::contains_trans(after, prior_w.seen, prev_lv);
+    }
+    let ghost link_idx = before_wl.key.index(prior_w.end);
+    before_wl.key.index_is_mod(prior_w.end);
+    assert forall |t: int, v: ThreadView| #[trigger] registry_empties(parts.journal.0).contains((t, v)) implies {
+        &&& t <= prior_w.end
+        &&& (t == prior_w.end ==> !v.contains(meta.link_view))
+    } by {
+        if t == prior_w.end {
+            assert(before_wl.all_points()[link_idx] == before_wl.points[link_idx]);
+            if before_wl.all_points()[link_idx].get_timestamp(v) matches Some(s) && s <= before_wl.empties[link_idx] {
+                let ghost s = before_wl.all_points()[link_idx].get_timestamp(v).unwrap();
+                wl.slot_words(link_idx);
+                point.get_timestamp_loc(before_wl.points[link_idx], v);
+                assert(wl.empties[link_idx] == before_wl.empties[link_idx]);
+                assert(wl.messages[link_idx] == Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view }));
+                assert(before_wl.empties[link_idx] < store.timestamp);
+                if v.contains(meta.link_view) {
+                    point.get_timestamp_monotonic(v, meta.link_view);
+                    assert(store.timestamp <= s);
+                    assert(false);
+                }
+            } else {
+                let ghost prev_lv = wmeta@.prev_link_view.unwrap();
+                assert(!v.contains(prev_lv));
+                if v.contains(meta.link_view) {
+                    ThreadView::contains_trans(v, meta.link_view, prev_lv);
+                    assert(false);
+                }
+            }
+        }
+    };
     prior_w.tickets.visible_later(prior_w.seen, after);
     ThreadView::contains_trans(after, prior_w.seen, prior_w.floor.seen);
     head_past_start_means_same_generation(key, before_parts);
@@ -1766,6 +1886,7 @@ pub(in crate::queues) proof fn growing_link_and_advance<R: Objective, E: Objecti
         entered: false,
         growing: true,
         in_flight: None,
+        prev_link_view: Some(store.message_view),
     });
     assert(life_of(parts, wgen) == wl);
     assert(life_of(parts, ngen) == next_life);
@@ -1780,6 +1901,10 @@ pub(in crate::queues) proof fn growing_link_and_advance<R: Objective, E: Objecti
         if let Some(ft) = parts.front_republished {
             assert(ft != prior_w.end);
             assert(wl.state(ft) == before_wl.state(ft));
+            let ghost fidx = before_wl.key.index(ft);
+            before_wl.live_slots_differ(prior_w.end, ft);
+            assert(wl.all_points()[fidx] == before_wl.all_points()[fidx]);
+            assert(wl.messages[fidx] == before_wl.messages[fidx]);
         }
     }
     assert forall |g: nat| #[trigger] parts.lives.contains_key(g) <==> rgen <= g <= ngen by {
@@ -1848,6 +1973,7 @@ pub(in crate::queues) proof fn growing_link_and_advance<R: Objective, E: Objecti
                 &&& wl.records[t] matches Some(rec)
                 &&& parts.journal.1.contains_key(t)
                 &&& key.registry matches Some(r)
+                &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
                     stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item)
                 } else {
@@ -1922,6 +2048,9 @@ pub(in crate::queues) proof fn growing_finish_grow<R: Objective, E: Objective, V
     assert(life_of(parts, wgen).frozen.is_none());
     ThreadView::contains_trans(after, prior_w.seen, prior_wm.life_key.initial);
     ThreadView::contains_trans(after, prior_w.seen, prior_w.floor.seen);
+    if wgen > 0 {
+        ThreadView::contains_trans(after, prior_w.seen, prior_wm.prev_link_view.unwrap());
+    }
     let tracked grow_tail = parts.grow_tail.tracked_take();
     let tracked tickets = tickets.rejoin_tail(grow_tail);
     let ghost full_tickets = tickets;
@@ -1982,6 +2111,9 @@ pub(in crate::queues) proof fn growing_commit_tail<R: Objective, E: Objective, V
     let ghost rgen = parts.reader_meta@.generation;
     ThreadView::contains_trans(after, prior_w.seen, parts.writer_meta@.life_key.initial);
     ThreadView::contains_trans(after, prior_w.seen, prior_w.floor.seen);
+    if wgen > 0 {
+        ThreadView::contains_trans(after, prior_w.seen, parts.writer_meta@.prev_link_view.unwrap());
+    }
     parts.tickets = Some(tickets);
     parts.released = (parts.released - count) as nat;
     parts.writer.update(writer, WriterProgress { tickets, seen: after, ..prior_w });
@@ -2096,6 +2228,9 @@ pub(in crate::queues) proof fn growing_install_credit<R: Objective, E: Objective
     let ghost wgen = parts.writer_meta@.generation;
     let ghost rgen = parts.reader_meta@.generation;
     ThreadView::contains_trans(after, prior_w.seen, parts.writer_meta@.life_key.initial);
+    if wgen > 0 {
+        ThreadView::contains_trans(after, prior_w.seen, parts.writer_meta@.prev_link_view.unwrap());
+    }
     parts.tickets = Some(tickets);
     parts.writer.update(writer, WriterProgress {
         tickets, seen: after, floor, pending_refresh: None, ..prior_w

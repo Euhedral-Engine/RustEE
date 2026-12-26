@@ -92,7 +92,7 @@ use crate::queues::verus::growing_spsc::{
     growing_publish_slot, spsc_bounded, spsc_growing, spsc_into_bounded, spsc_into_growing,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::publication_registry::Publication;
+use crate::queues::verus::publication_registry::{Publication, registry_empties};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 #[cfg(verus_keep_ghost)]
@@ -202,6 +202,7 @@ pub(in crate::queues) open spec fn spsc_publish_done<T, S: SpscSlotSpec<T>>(
     &&& enqueued.record().ticket == old_writer@.end
     &&& enqueued.record().cell == slot.link_location()
     &&& S::item(enqueued.record().payload) == value
+    &&& new_view.contains(enqueued.record().message.message)
 }
 
 pub(in crate::queues) open spec fn spsc_link_ready<T, S: SpscSlotSpec<T>, C: returned::Allocation<S>, X: Objective>(
@@ -440,6 +441,19 @@ proof fn bounded_publish_commit<R: Objective, E: Objective, V>(
     );
     let ghost pub_rec = Publication {
         ticket: progress.end, cell: key.window.cells[idx as int], message, payload: record,
+    };
+    assert forall |v: ThreadView| #[trigger] registry_empties(journal.0).contains((progress.end, v)) implies
+        !v.contains(message.message) by {
+        let old_cell = all_cells(reserved_cells, loan)[idx];
+        assert(old_cell == (prior, empty));
+        assert(prior.get_timestamp(v) matches Some(s) && s <= empty@.0);
+        point.get_timestamp_loc(prior, v);
+        assert(empty@.0 < release.timestamp);
+        if v.contains(message.message) {
+            point.get_timestamp_monotonic(v, message.message);
+            assert(release.timestamp <= prior.get_timestamp(v).unwrap());
+            assert(false);
+        }
     };
     let tracked (journal, receipt) = record_released(
         key, prior_parts, next, journal, registry, key.registry.unwrap(), pub_rec,
@@ -834,6 +848,7 @@ proof fn growing_link_commit<R: Objective, E: Objective, V>(
             entered: false,
             growing: true,
             in_flight: None,
+            prev_link_view: Some(release.message_view),
         }),
         !old(meta_auth)@.contains_key(old(wmeta)@.generation),
         final(meta_auth).id() == old(meta_auth).id(),
@@ -1101,6 +1116,7 @@ pub(in crate::queues) trait SpscSlotOps<T>: SpscSlotSpec<T> {
                 entered: false,
                 growing: true,
                 in_flight: None,
+                prev_link_view: Some(final(view)@),
             }),
             final(view)@.contains(old(view)@),
             published@ matches Some(rel) ==> {

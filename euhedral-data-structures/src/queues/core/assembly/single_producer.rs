@@ -792,6 +792,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         && enq.registry() == self.spsc_registry_id()
                         && enq.record().ticket == state.writer()@.end
                         && S::item(enq.record().payload) == item
+                        && final(view)@.contains(enq.record().message.message)
                 }
                 Err(returned) => {
                     &&& returned == item
@@ -944,6 +945,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         };
         proof_decl! {
             let tracked (role, enqueued) = _published.get();
+            let ghost after_publish = view@;
+            ThreadView::contains_trans(after_publish, after_slot, after_room);
             let ghost logical_tail = writer@.tickets.positions().tail;
             assert(represents(tail, logical_tail));
         }
@@ -963,6 +966,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof_decl! {
             let ghost after_tail = view@;
+            ThreadView::contains_trans(after_tail, after_publish, after_slot);
             ThreadView::contains_trans(after_tail, after_slot, after_room);
             ThreadView::contains_trans(after_tail, after_room, before);
             ThreadView::contains_trans(after_tail, before, startup);
@@ -991,6 +995,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 *view = view.join(req);
                 ThreadView::contains_trans(view@, parked_v, before);
                 ThreadView::contains_trans(view@, parked_v, role.required_view());
+                ThreadView::contains_trans(parked_v, after_tail, after_publish);
+                ThreadView::contains_trans(view@, parked_v, after_publish);
+                ThreadView::contains_trans(view@, after_publish, enqueued.record().message.message);
                 ws
             } else {
                 let tracked ws = WriterState::new(writer, entry, startup);
@@ -998,6 +1005,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 *view = view.join(req);
                 ThreadView::contains_trans(view@, after_tail, before);
                 ThreadView::contains_trans(view@, after_tail, role.required_view());
+                ThreadView::contains_trans(view@, after_tail, after_publish);
+                ThreadView::contains_trans(view@, after_publish, enqueued.record().message.message);
                 ws
             };
         }
@@ -1078,7 +1087,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& r.registry() == registry.id()
                 &&& r.record().ticket == base_writer.end + (i - cursor)
                 &&& S::item(r.record().payload) == input[i]
-            } by {};
+                &&& view@.contains(r.record().message.message)
+            } by {
+                if i < cursor + _index as int {
+                    ThreadView::contains_trans(view@, before, receipts[i].record().message.message);
+                }
+            };
             let tracked next_state = (SpBatchState {
                 shared, registry, writer, wmeta, instance, role, receipts,
                 base_writer, base_wmeta, base_instance, base_role, base_view, input, cursor, count,
@@ -1166,6 +1180,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     assert(self.configuration().bounded_mode());
                     ThreadView::contains_trans(view@, after_loads, iter_before);
                     ThreadView::contains_trans(view@, iter_before, before);
+                    assert forall |i: int| 0 <= i < drain.cursor() as int implies
+                        view@.contains((#[trigger] all_receipts[i]).record().message.message) by {
+                        ThreadView::contains_trans(view@, iter_before, all_receipts[i].record().message.message);
+                    };
                     let tracked unchanged = (SpFillContext {
                         shared, registry, writer, entry, role,
                         receipts: all_receipts, orig_writer_id, orig_end, orig_initial,
@@ -1325,11 +1343,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& enq.registry() == self.spsc_registry_id()
                 &&& enq.record().ticket == orig_end + i
                 &&& S::item(enq.record().payload) == incoming[i]
+                &&& done_view@.contains(enq.record().message.message)
             } by {
                 if i < iter_cursor {
                     assert(!batch_receipts.contains_key(i));
+                    ThreadView::contains_trans(after_tail, iter_before, all_receipts[i].record().message.message);
                 } else {
                     assert(batch_receipts.contains_key(i));
+                    ThreadView::contains_trans(after_tail, done_batch_view, batch_receipts[i].record().message.message);
                 }
             };
             let tracked next_state = (SpFillContext {
@@ -1379,6 +1400,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& enq.registry() == self.spsc_registry_id()
                 &&& enq.record().ticket == state.writer()@.end + i
                 &&& S::item(enq.record().payload) == old(items)@[i]
+                &&& final(view)@.contains(enq.record().message.message)
             },
         opens_invariants any
     )]
@@ -1485,6 +1507,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 *view = view.join(req);
                 ThreadView::contains_trans(view@, parked_v, before);
                 ThreadView::contains_trans(view@, parked_v, role.required_view());
+                assert forall |i: int| 0 <= i < taken as int implies
+                    view@.contains((#[trigger] all_receipts[i]).record().message.message) by {
+                    ThreadView::contains_trans(parked_v, after_loop, all_receipts[i].record().message.message);
+                    ThreadView::contains_trans(view@, parked_v, all_receipts[i].record().message.message);
+                };
                 ws
             } else {
                 let tracked ws = WriterState::new(writer, entry, startup);
@@ -1492,6 +1519,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 *view = view.join(req);
                 ThreadView::contains_trans(view@, after_loop, before);
                 ThreadView::contains_trans(view@, after_loop, role.required_view());
+                assert forall |i: int| 0 <= i < taken as int implies
+                    view@.contains((#[trigger] all_receipts[i]).record().message.message) by {
+                    ThreadView::contains_trans(view@, after_loop, all_receipts[i].record().message.message);
+                };
                 ws
             };
         }

@@ -15,7 +15,7 @@ use crate::queues::WriterLease;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
-use receipt::wrap_receipt_map;
+use receipt::{record_enqueue_map, wrap_receipt_map};
 
 verus! {
 
@@ -51,14 +51,24 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             match result {
                 Ok(()) => {
                     &&& final(self).spsc_ticket() == old(self).spsc_ticket() + 1
+                    &&& (forall |t: int| t != old(self).spsc_ticket() ==>
+                        #[trigger] final(self).enqueued_ticket(t) == old(self).enqueued_ticket(t))
+                    &&& final(self).enqueued_ticket(old(self).spsc_ticket()) matches Some(stored)
+                        && stored.registry() == old(self).spsc_registry()
+                        && stored.ticket() == old(self).spsc_ticket()
+                        && stored.item() == item
+                        && final(view)@.contains(stored.published_view())
                     &&& receipt@ matches Some(enq)
                         && enq.registry() == old(self).spsc_registry()
                         && enq.ticket() == old(self).spsc_ticket()
                         && enq.item() == item
+                        && final(view)@.contains(enq.published_view())
                 }
                 Err(returned) => {
                     &&& returned == item
                     &&& final(self).spsc_ticket() == old(self).spsc_ticket()
+                    &&& (forall |t: int| #[trigger] final(self).enqueued_ticket(t)
+                        == old(self).enqueued_ticket(t))
                 }
             },
         opens_invariants any
@@ -91,6 +101,14 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             let tracked next_lease = WriterLease::bind(flag.id(), next_role.stamp(), next_state);
             *self.writer.borrow_mut() = Some(next_lease);
             *self.custody.borrow_mut() = Some(next_role);
+            let tracked wrapped = if raw_receipt.is_some() {
+                let tracked enq = SpscEnqueue::wrap(raw_receipt.tracked_unwrap());
+                let tracked copy = enq.duplicate();
+                self.enqueues.borrow_mut().tracked_insert(enq.ticket(), copy);
+                Some(enq)
+            } else {
+                None
+            };
             self.bind_arc();
             self.bind_custody();
             self.bind_same_handle(old(self));
@@ -102,11 +120,6 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             self.can_use_at(view@);
             self.can_release_at(view@);
             self.expose_spsc_attached(view@);
-            let tracked wrapped = if raw_receipt.is_some() {
-                Some(SpscEnqueue::wrap(raw_receipt.tracked_unwrap()))
-            } else {
-                None
-            };
         }
         proof_with! { |= Tracked(wrapped) }
         result
@@ -137,12 +150,20 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             final(items)@ == old(items)@.skip(taken as int),
             old(self).requested_bounded_capacity().is_none() ==> taken == old(items)@.len(),
             final(self).spsc_ticket() == old(self).spsc_ticket() + taken as int,
+            forall |t: int| !(old(self).spsc_ticket() <= t < old(self).spsc_ticket() + taken as int) ==>
+                #[trigger] final(self).enqueued_ticket(t) == old(self).enqueued_ticket(t),
             forall |i: int| #[trigger] receipts@.contains_key(i) <==> 0 <= i < taken as int,
             forall |i: int| 0 <= i < taken as int ==> {
                 let enq = #[trigger] receipts@[i];
                 &&& enq.registry() == old(self).spsc_registry()
                 &&& enq.ticket() == old(self).spsc_ticket() + i
                 &&& enq.item() == old(items)@[i]
+                &&& final(view)@.contains(enq.published_view())
+                &&& final(self).enqueued_ticket(old(self).spsc_ticket() + i) matches Some(stored)
+                    && stored.registry() == old(self).spsc_registry()
+                    && stored.ticket() == old(self).spsc_ticket() + i
+                    && stored.item() == old(items)@[i]
+                    && final(view)@.contains(stored.published_view())
             },
         opens_invariants any
     )]
@@ -177,6 +198,10 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             let tracked next_lease = WriterLease::bind(flag.id(), next_role.stamp(), next_state);
             *self.writer.borrow_mut() = Some(next_lease);
             *self.custody.borrow_mut() = Some(next_role);
+            let tracked wrapped = wrap_receipt_map(
+                raw_receipts, taken as int, reg, base_ticket, incoming, view@,
+            );
+            record_enqueue_map(self.enqueues.borrow_mut(), &wrapped, taken as int, base_ticket);
             self.bind_arc();
             self.bind_custody();
             self.bind_same_handle(old(self));
@@ -188,9 +213,6 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             self.can_use_at(view@);
             self.can_release_at(view@);
             self.expose_spsc_attached(view@);
-            let tracked wrapped = wrap_receipt_map(
-                raw_receipts, taken as int, reg, base_ticket, incoming,
-            );
         }
         proof_with! { |= Tracked(wrapped) }
         taken

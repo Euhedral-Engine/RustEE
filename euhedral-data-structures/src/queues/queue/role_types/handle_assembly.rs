@@ -160,7 +160,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             custody.is_some() ==> handle.release_bound(),
     )]
     fn producer_handle(&self) -> Producer<T, P, S> {
-        let handle = verus_exec_expr! { Producer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody), writer: Tracked(writer) } };
+        let handle = verus_exec_expr! { Producer {
+            core: Arc::clone(&self.core),
+            role: PhantomData,
+            custody: Tracked(custody),
+            writer: Tracked(writer),
+            enqueues: Tracked(Map::tracked_empty()),
+        } };
         proof! {
             self.bind_arc();
             handle.bind_arc();
@@ -517,7 +523,13 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
     #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
         handle.arc() == self.arc(), handle.carried().is_none())]
     pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
-        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), writer: Tracked(None) } };
+        let handle = verus_exec_expr! { Self {
+            core: Arc::clone(&self.core),
+            role: PhantomData,
+            custody: Tracked(None),
+            writer: Tracked(None),
+            enqueues: Tracked(Map::tracked_empty()),
+        } };
         proof! {
             self.bind_arc();
             handle.bind_arc();

@@ -31,13 +31,28 @@ type WriterLease = std::marker::PhantomData<fn()>;
 #[cfg(not(verus_keep_ghost))]
 type WriterState = std::marker::PhantomData<fn()>;
 #[cfg(verus_keep_ghost)]
+pub(in crate::queues) type SpscEnqueueMap<T, S> =
+    vstd::map::Map<vstd::prelude::int, SpscEnqueue<T, S>>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SpscEnqueueMap<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) type SpscEmptyObs = verus::publication_registry::EmptyObservation;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SpscEmptyObs = std::marker::PhantomData<fn()>;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) type ErasedEmptyFront = SpscEmptyFront;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type ErasedEmptyFront = std::marker::PhantomData<fn()>;
+#[cfg(verus_keep_ghost)]
 pub(crate) use verus::ownership;
 #[cfg(verus_keep_ghost)]
 pub use verus::ownership::{OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 #[cfg(verus_keep_ghost)]
-pub use consumer_claim::claim_namespace as consumer_claim_namespace;
+pub use consumer_claim::{
+    Checkout, FlagRefused, FlagReleased, claim_namespace as consumer_claim_namespace,
+};
 pub use partitioned::{
     Dispatch, DispatchHistory, PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue,
     PartitionedPointerMpmcQueue, PartitionedPointerMpscQueue, PartitionedPointerSpmcQueue,
@@ -74,11 +89,15 @@ mod mp_custody;
 mod raw_chunk_retirement;
 
 #[cfg(verus_keep_ghost)]
-pub use queue::role_types::{SpscDequeue, SpscEnqueue, SpscPeek};
+pub use queue::role_types::{
+    SpscConsumeTrace, SpscDequeue, SpscDrainTrace, SpscEmptyFront, SpscEnqueue, SpscInspectTrace,
+    SpscPeek,
+};
 #[cfg(verus_keep_ghost)]
 pub use queue::sink::{
     SinkPush, SinkSpec, TransferTrace, plain_queue_transfer_appends, producer_transfer_advances,
-    sink_transferred, sink_transferred_from, vec_deque_transfer_appends, vec_transfer_appends,
+    producer_transfer_published_views, sink_transferred, sink_transferred_from,
+    vec_deque_transfer_appends, vec_transfer_appends,
 };
 pub use queue::{
     Consumer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSpmcQueue,

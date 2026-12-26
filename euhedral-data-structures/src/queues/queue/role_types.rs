@@ -10,12 +10,13 @@ pub(in crate::queues::queue) mod single_consumer;
 mod single_producer;
 
 #[cfg(verus_keep_ghost)]
-pub use single_consumer::{SpscDequeue, SpscPeek};
+pub use single_consumer::{
+    SpscConsumeTrace, SpscDequeue, SpscDrainTrace, SpscEmptyFront, SpscInspectTrace, SpscPeek,
+};
 #[cfg(verus_keep_ghost)]
 pub use single_producer::SpscEnqueue;
 
 use super::{Core, SlotStorage, TaggedSlot};
-use crate::queues::WriterLease;
 use crate::queues::chunk::ReceiverFront;
 use crate::queues::chunk::spsc_ops_types::SpscActiveFront as ErasedSpscActiveFront;
 use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused, FlagReleased};
@@ -25,6 +26,7 @@ use crate::queues::consumer_reader::ReaderLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::GrowingStart;
 use crate::queues::role_access::RoleRight;
+use crate::queues::{SpscEnqueueMap, WriterLease};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use std::marker::PhantomData;
@@ -125,6 +127,8 @@ pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) custody: Tracked<Option<RoleRight>>,
     #[allow(dead_code, reason = "physical writer custody is erased from the native handle")]
     pub(super) writer: Tracked<Option<WriterLease>>,
+    #[allow(dead_code, reason = "published SPSC receipts are erased from the native handle")]
+    pub(super) enqueues: Tracked<SpscEnqueueMap<T, S>>,
 }
 
 /// The consuming side of a [`Queue`].
@@ -264,6 +268,109 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         self.consumer_checkout_covered(view)
     }
 
+    pub closed spec fn has_shared_checkout(&self) -> bool {
+        self.shared_checkout()
+    }
+
+    pub closed spec fn consumer_flag_ready(&self, view: ThreadView) -> bool {
+        &&& self.arc().role_fields().consumer_flag().ready()
+        &&& self.arc().role_fields().consumer_flag().covers_startup(view)
+    }
+
+    pub closed spec fn consumer_checkout_token(&self, pass: Checkout) -> bool {
+        pass.id() == self.arc().role_fields().consumer_flag().checkout_id()
+    }
+
+    pub closed spec fn consumer_released(&self, receipt: &FlagReleased) -> bool {
+        &&& receipt.flag() == self.arc().role_fields().consumer_flag().id()
+        &&& receipt.history() == self.arc().role_fields().consumer_flag().release_history()
+    }
+
+    /// Withdraws the queue's exclusive consumer checkout token for a release -> try_consumer handoff.
+    pub proof fn take_consumer_checkout(tracked &mut self, view: ThreadView) -> (tracked pass: Checkout)
+        requires
+            old(self).consumer_checkout_ready(view),
+        ensures
+            !final(self).has_shared_checkout(),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).spsc_ready() == old(self).spsc_ready(),
+            final(self).spsc_registry() == old(self).spsc_registry(),
+            forall |h: &Consumer<T, C, S>| #[trigger] final(self).consumer_here(h) == old(self).consumer_here(h),
+            forall |h: &Producer<T, P, S>| #[trigger] final(self).producer_here(h) == old(self).producer_here(h),
+            forall |v: ThreadView| #[trigger] final(self).consumer_flag_ready(v) == old(self).consumer_flag_ready(v),
+            forall |v: ThreadView| #[trigger] old(self).consumer_checkout_ready(v) ==> final(self).consumer_flag_ready(v),
+            forall |v: ThreadView| #[trigger] final(self).producer_checkout_ready(v) == old(self).producer_checkout_ready(v),
+            forall |r: &FlagReleased| #[trigger] final(self).consumer_released(r) == old(self).consumer_released(r),
+            final(self).consumer_flag_ready(view),
+            final(self).consumer_checkout_token(pass),
+            pass@.is_none(),
+    {
+        self.expose_spsc_ready();
+        let tracked pass = self.checkout.borrow_mut().tracked_take();
+        self.expose_spsc_ready();
+        pass
+    }
+
+    /// Returns the queue's exclusive consumer checkout token after re-checkout.
+    pub proof fn return_consumer_checkout(tracked &mut self, tracked pass: Checkout)
+        requires
+            !old(self).has_shared_checkout(),
+            old(self).consumer_checkout_token(pass),
+            pass@.is_none(),
+        ensures
+            final(self).has_shared_checkout(),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).spsc_ready() == old(self).spsc_ready(),
+            final(self).spsc_registry() == old(self).spsc_registry(),
+            forall |h: &Consumer<T, C, S>| #[trigger] final(self).consumer_here(h) == old(self).consumer_here(h),
+            forall |h: &Producer<T, P, S>| #[trigger] final(self).producer_here(h) == old(self).producer_here(h),
+            forall |v: ThreadView| #[trigger] final(self).consumer_flag_ready(v) == old(self).consumer_flag_ready(v),
+            forall |v: ThreadView| #[trigger] final(self).consumer_flag_ready(v) ==> final(self).consumer_checkout_ready(v),
+            forall |v: ThreadView| #[trigger] final(self).producer_checkout_ready(v) == old(self).producer_checkout_ready(v),
+            forall |r: &FlagReleased| #[trigger] final(self).consumer_released(r) == old(self).consumer_released(r),
+    {
+        self.expose_spsc_ready();
+        *self.checkout.borrow_mut() = Some(pass);
+        self.expose_spsc_ready();
+    }
+
+    /// Ties a queue's checkout token predicate to a consumer handle belonging to the same queue.
+    pub proof fn consumer_checkout_for(&self, handle: &Consumer<T, C, S>, pass: Checkout)
+        requires
+            self.consumer_here(handle),
+        ensures
+            handle.checkout_matches(pass) == self.consumer_checkout_token(pass),
+    {}
+
+    /// Proves `reserved_checkout(pass, view)` from `consumer_flag_ready` and a release reservation.
+    pub proof fn prove_reserved_checkout(&self, pass: Checkout, view: ThreadView)
+        requires
+            self.consumer_flag_ready(view),
+            self.consumer_checkout_token(pass),
+            pass@ matches Some((_, seen)) && (view == seen || view.contains(seen)),
+        ensures
+            self.reserved_checkout(pass, view),
+    {
+        if let Some((_, seen)) = pass@ {
+            if view == seen {
+                ThreadView::contains_refl(view);
+            }
+        }
+    }
+
+    /// Derives `consumer_flag_ready(after)` from `consumer_checkout_ready(before)` at a later view.
+    pub proof fn consumer_flag_ready_later(&self, before: ThreadView, after: ThreadView)
+        requires
+            self.consumer_flag_ready(before),
+            after.contains(before),
+        ensures
+            self.consumer_flag_ready(after),
+    {
+        if let Some(startup) = self.arc().role_fields().consumer_flag().initial_reader_view() {
+            ThreadView::contains_trans(after, before, startup);
+        }
+    }
+
     pub(super) open spec fn shared_checkout(&self) -> bool {
         self.checkout@ matches Some(pass) && pass.id() == self.arc().role_fields().consumer_flag().checkout_id()
             && pass@.is_none()
@@ -358,8 +465,32 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
 
     pub(in crate::queues) closed spec fn carried_writer(&self) -> Option<WriterLease> { self.writer@ }
 
+    /// Publication receipt recorded by this producer handle for `ticket`, if published by it.
+    pub closed spec fn enqueued_ticket(&self, ticket: int) -> Option<SpscEnqueue<T, S>> {
+        if self.enqueues@.contains_key(ticket) {
+            Some(self.enqueues@[ticket])
+        } else {
+            None
+        }
+    }
+
+    /// Borrows the [`SpscEnqueue`] witness recorded for `ticket`.
+    pub proof fn borrow_enqueue(tracked &self, ticket: int) -> (tracked enq: &SpscEnqueue<T, S>)
+        requires
+            self.enqueued_ticket(ticket).is_some(),
+        ensures
+            Some(*enq) == self.enqueued_ticket(ticket),
+    {
+        self.enqueues.borrow().tracked_borrow(ticket)
+    }
+
     pub(super) proof fn bind_custody(&self)
-        ensures self.carried() == self.custody@, self.carried_writer() == self.writer@,
+        ensures
+            self.carried() == self.custody@,
+            self.carried_writer() == self.writer@,
+            forall |t: int| #[trigger] self.enqueued_ticket(t) == (
+                if self.enqueues@.contains_key(t) { Some(self.enqueues@[t]) } else { None }
+            ),
     {}
 
     pub closed spec fn carries_enrolled_writer(&self) -> bool {
@@ -892,6 +1023,107 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         }
     }
 
+    /// True when the front ticket is guaranteed visible to this consumer without racing a producer
+    /// (either held from an earlier `peek`/`drain_while` stop, or republished after a `drain_to` refusal).
+    pub closed spec fn spsc_front_ready(&self) -> bool {
+        self.spsc_held_peek()
+            || (self.carried_reader() matches Some(lease) && lease.physical()@.republished)
+    }
+
+    /// Value of the currently held active SPSC peeked front item, if any.
+    pub closed spec fn spsc_held_item(&self) -> Option<T> {
+        match self.carried_spsc_active() {
+            Some(active) => match active.held {
+                Some(hf) => Some(S::item(hf.front.claim.record().payload)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Ties a currently held active SPSC peeked front item to the matching [`SpscEnqueue`] publication.
+    pub proof fn spsc_held_agrees_with(
+        tracked &self,
+        tracked enq: &SpscEnqueue<T, S>,
+        view: ThreadView,
+    )
+        requires
+            self.spsc_attached_at(view),
+            self.spsc_held_item().is_some(),
+            self.spsc_registry() == enq.registry(),
+            self.spsc_ticket() == enq.ticket(),
+        ensures
+            self.spsc_held_item() == Some(enq.item()),
+    {
+        let tracked active = self.spsc_active.borrow().tracked_borrow();
+        let tracked hf = active.held.tracked_borrow();
+        let ghost lease = self.reader@.unwrap();
+        let ghost slots = crate::queues::core::assembly::spsc_active_slots(&*self.core, active.cursor);
+        S::spsc_parked_front_claim_facts(
+            slots, self.core.spsc_registry_id(), lease.physical()@.claim.unwrap(), view, hf.front,
+        );
+        let tracked enq_inner = enq.borrow_inner();
+        hf.front.claim.agrees_with(enq_inner);
+    }
+
+    /// Matches `pass` against this consumer handle's underlying queue checkout token.
+    pub closed spec fn checkout_matches(&self, pass: Checkout) -> bool {
+        pass.id() == self.arc().role_fields().consumer_flag().checkout_id()
+    }
+
+    /// Ties a release receipt from `release_claim` to this consumer handle's queue.
+    pub closed spec fn matches_release(&self, receipt: &FlagReleased) -> bool {
+        &&& receipt.flag() == self.arc().role_fields().consumer_flag().id()
+        &&& receipt.history() == self.arc().role_fields().consumer_flag().release_history()
+    }
+
+    /// Transfers `matches_release` from a consumer handle to its owning queue.
+    pub proof fn release_matches_queue<P: Role>(
+        &self,
+        queue: &Queue<T, P, C, S>,
+        receipt: &FlagReleased,
+    )
+        requires
+            queue.consumer_here(self),
+            self.matches_release(receipt),
+        ensures
+            queue.consumer_released(receipt),
+    {}
+
+    /// Transfers SPSC reader progress `(spsc_ticket, spsc_held_peek, spsc_front_ready)` across an
+    /// exclusive `release_claim -> try_consumer` handoff.
+    pub proof fn received_spsc_release<P: Role>(
+        tracked &self,
+        queue: &Queue<T, P, C, S>,
+        tracked release: &FlagReleased,
+        pass: Checkout,
+        returned: Checkout,
+        view: ThreadView,
+    )
+        requires
+            queue.consumer_here(self),
+            queue.consumer_released(release),
+            queue.took_reservation(pass, returned, self),
+            self.carries_ready_reader(),
+            self.can_release(view),
+            release.spsc_progress().is_some(),
+            pass@ matches Some((stamp, _)) && stamp == release.stamp(),
+        ensures
+            ({
+                let (ticket, held, ready) = release.spsc_progress().unwrap();
+                &&& self.spsc_ticket() == ticket
+                &&& self.spsc_held_peek() == held
+                &&& self.spsc_front_ready() == ready
+            }),
+            queue.consumer_checkout_token(returned),
+            returned@.is_none(),
+    {
+        self.can_release_at(view);
+        release.bind_stamp();
+        let tracked right = self.custody.borrow().tracked_borrow();
+        right.received_spsc_release(&queue.arc().role_fields().consumer_flag(), self.reader@, release);
+    }
+
     pub(in crate::queues) proof fn expose_spsc_attached(&self, view: ThreadView)
         ensures
             self.spsc_attached_at(view) <==> (
@@ -907,6 +1139,17 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
                     lease.physical()@.front_parked
                     || (lease.parking_receipt() matches Some(r) && r.mark().is_some())
                 ),
+            },
+            self.spsc_front_ready() == (
+                self.spsc_held_peek()
+                || (self.carried_reader() matches Some(lease) && lease.physical()@.republished)
+            ),
+            self.spsc_held_item() == match self.carried_spsc_active() {
+                Some(active) => match active.held {
+                    Some(hf) => Some(S::item(hf.front.claim.record().payload)),
+                    None => None,
+                },
+                None => None,
             },
     {}
 

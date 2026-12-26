@@ -182,6 +182,19 @@ class MountedProofClients(unittest.TestCase):
                 f':owning_module {module} :mode {mode} :body (Block)))\n'
             )
             self.assertEqual(vir_trust.check({"c": honest}, proven, {"c"}, sourced), [])
+            impl_method = (
+                f'(@ "{path}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::impl&%0::method) '
+                f':owning_module {module} :mode {mode} :body (Block)))\n'
+            )
+            impl_stub = impl_method.replace("::method)", "::extra)").replace(
+                ":body (Block)", ":attrs (FunctionAttrs :is_external_body true) :body None"
+            )
+            impl_twin = impl_method.replace("::method)", "::_VERUS_VERIFIED_extra)")
+            self.assertEqual(vir_trust.check({"c": impl_method + impl_stub + impl_twin}, proven, {"c"}, sourced), [])
+            bad_sub = impl_method.replace("::impl&%0::method)", "::sub::method)")
+            self.assertTrue(vir_trust.check({"c": honest + bad_sub}, proven, {"c"}, sourced))
+            bad_src = impl_method.replace(path, "c/src/other.rs")
+            self.assertTrue(vir_trust.check({"c": honest + bad_src}, proven, {"c"}, sourced))
             assume = "(Block (> AssertAssume :is_assume true :expr (False) :msg None))"
             for source, name, owner in (
                 (path, module + "::client", ""),

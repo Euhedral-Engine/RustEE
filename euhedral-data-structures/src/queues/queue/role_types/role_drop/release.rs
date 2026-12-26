@@ -83,11 +83,11 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             -> released: (Ghost<StoreData>, Tracked<FlagReleased>)
         requires
             old(self).droppable(old(view)@),
-            *old(exclusive) matches Some(pass) ==> pass.id() == old(self).arc().role_fields().consumer_flag().checkout_id()
+            *old(exclusive) matches Some(pass) ==> old(self).checkout_matches(pass)
                 && pass@.is_none(),
         ensures
             final(exclusive).is_some() == old(exclusive).is_some(),
-            *final(exclusive) matches Some(pass) ==> pass.id() == old(self).arc().role_fields().consumer_flag().checkout_id()
+            *final(exclusive) matches Some(pass) ==> old(self).checkout_matches(pass)
                 && pass@ == Some((released.0@.timestamp, final(view)@)),
             final(self).arc() == old(self).arc(),
             final(self).carried().is_none(),
@@ -99,7 +99,9 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             released.0@.message_view == final(view)@,
             released.1@.flag() == old(self).arc().role_fields().consumer_flag().id(),
             released.1@.store() == released.0@,
+            released.1@.stamp() == released.0@.timestamp,
             released.1@.history() == old(self).arc().role_fields().consumer_flag().release_history(),
+            old(self).matches_release(&released.1@),
             old(self).held_front().is_none() ==>
                 released.1@.parked() == ReaderLease::returned_mark(old(self).carried_reader()),
             old(self).held_front().is_some() ==> (released.1@.parked() matches Some(mark) && {
@@ -109,6 +111,12 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
                 &&& mark.reader == prior.id() &&& mark.ticket == prior@.published
                 &&& prior@.claim == Some(mark.claim)
             }),
+            old(self).spsc_attached_at(old(view)@) ==>
+                released.1@.spsc_progress() == Some((
+                    old(self).spsc_ticket(),
+                    old(self).spsc_held_peek(),
+                    old(self).spsc_front_ready(),
+                )),
             final(view)@.contains(old(view)@),
         opens_invariants any
         no_unwind
@@ -122,6 +130,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             self.can_release_at(view@);
             self.held_releasable_is(view@);
             self.spsc_releasable_is(view@);
+            self.expose_spsc_attached(view@);
             assert(self.accessible_at(view@) && self.role_bound());
             ThreadView::contains_refl(view@);
             if self.front@.is_some() {
@@ -180,10 +189,54 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         }
         proof! {
             ThreadView::contains_trans(view@, mid, before);
+            receipt.bind_stamp();
             self.bind_arc();
             self.bind_custody();
         }
         proof_with! { |= (Ghost(released), Tracked(receipt)) }
+        ()
+    }
+
+    /// Crate-visible alias of `release_claim` exposing only public contract predicates so
+    /// crate-root proof clients can verify `Drop::drop` handoff through `Queue::try_consumer`.
+    #[inline]
+    #[allow(
+        dead_code,
+        clippy::unused_unit,
+        reason = "verified crate-root proof client exercises Drop::drop handoff"
+    )]
+    #[verus_spec(
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(exclusive): Tracked<&mut Option<Checkout>>
+            -> released: Tracked<FlagReleased>
+        requires
+            old(self).droppable(old(view)@),
+            *old(exclusive) matches Some(pass) ==> old(self).checkout_matches(pass)
+                && pass@.is_none(),
+        ensures
+            final(exclusive).is_some() == old(exclusive).is_some(),
+            *final(exclusive) matches Some(pass) ==> old(self).checkout_matches(pass)
+                && pass@ == Some((released@.stamp(), final(view)@)),
+            old(self).matches_release(&released@),
+            old(self).spsc_attached_at(old(view)@) ==>
+                released@.spsc_progress() == Some((
+                    old(self).spsc_ticket(),
+                    old(self).spsc_held_peek(),
+                    old(self).spsc_front_ready(),
+                )),
+            final(view)@.contains(old(view)@),
+        opens_invariants any
+        no_unwind
+    )]
+    pub(crate) fn release_handoff(&mut self) {
+        proof_decl! {
+            let ghost _store;
+            let tracked receipt;
+        }
+        {
+            proof_with! { Tracked(view), Tracked(exclusive) => (Ghost(_store), Tracked(receipt)) }
+            self.release_claim();
+        }
+        proof_with! { |= Tracked(receipt) }
         ()
     }
 }

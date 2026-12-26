@@ -119,6 +119,7 @@ pub(in crate::queues) open spec fn front_history<V>(
             &&& empty < full.stamp
             &&& point.hist().is_max_timestamp(full.stamp)
             &&& point.hist().get(full.stamp) == Some((full.word, full.message))
+            &&& point.get_timestamp(full.message) matches Some(s) && full.stamp <= s
             &&& forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp)
                 && empty < stamp ==> stamp == full.stamp
         },
@@ -194,6 +195,7 @@ pub(in crate::queues) proof fn record_publication<V>(
         front_history(prior, empty, vacancy, None),
         store_insert_history(prior, after, full.word, full.stamp, full.message),
         after.hist().is_max_timestamp(full.stamp),
+        after.get_timestamp(full.message) matches Some(s) && full.stamp <= s,
     ensures front_history(after, empty, vacancy, Some(full)),
 {
     assert(prior.hist().contains_timestamp(empty));

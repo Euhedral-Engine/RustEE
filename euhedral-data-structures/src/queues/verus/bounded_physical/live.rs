@@ -20,7 +20,10 @@ use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::{
     FrontMessage, FrontRead, classify_acquire, record_publication,
 };
-use crate::queues::verus::publication_registry::ClaimedPublication;
+use crate::queues::verus::publication_registry::{
+    ClaimedPublication, EmptyObservation, PublicationInstance, record_empty_published,
+    record_empty_unpublished, registry_empties,
+};
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
@@ -106,6 +109,23 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<PhysicalKey<R, E, V>, Liv
         &&& forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
             ==> writer@.seen.contains(parts.1.1.0@[i].1.message)
                 || parts.1.1.1.0.0@.seen.contains(parts.1.1.0@[i].1.message)
+        &&& forall |t: int, v: ThreadView| #[trigger] registry_empties(journal.0).contains((t, v)) ==> {
+            let win = Window::from_parts(parts.0);
+            let idx = key.index(t);
+            &&& t <= win.end()
+            &&& (t == win.end() ==> {
+                let cell = all_cells(parts.1.0, parts.1.1.1.0.1@)[idx];
+                cell.0.get_timestamp(v) matches Some(s) && s <= cell.1@.0
+            })
+        }
+        &&& parts.1.1.1.0.0@.republished ==> {
+            let idx = key.index(parts.1.1.1.0.0@.ticket);
+            let cell = all_cells(parts.1.0, parts.1.1.1.0.1@)[idx];
+            &&& parts.1.1.0@.contains_key(idx)
+            &&& parts.1.1.0@[idx].0 == parts.1.1.1.0.0@.ticket
+            &&& cell.0.get_timestamp(parts.1.1.1.0.0@.seen) matches Some(s)
+                && parts.1.1.0@[idx].1.stamp <= s
+        }
         &&& parked_well_formed(parked) && parked_mark_id(parked) == key.parking
         &&& parked_front_id(parked) == key.front_park
         &&& parked_front_token(parked).is_some() == Window::from_parts(parts.0).parked_claim
@@ -149,6 +169,23 @@ pub(in crate::queues) proof fn live_parts_valid<R: Objective, E: Objective, V>(
         forall |i: usize| #[trigger] live.0.1.1.0@.contains_key(i)
             ==> live.1.0@.seen.contains(live.0.1.1.0@[i].1.message)
                 || live.0.1.1.1.0.0@.seen.contains(live.0.1.1.0@[i].1.message),
+        forall |t: int, v: ThreadView| #[trigger] registry_empties(live.1.1.1.0).contains((t, v)) ==> {
+            let win = Window::from_parts(live.0.0);
+            let idx = key.index(t);
+            &&& t <= win.end()
+            &&& (t == win.end() ==> {
+                let cell = all_cells(live.0.1.0, live.0.1.1.1.0.1@)[idx];
+                cell.0.get_timestamp(v) matches Some(s) && s <= cell.1@.0
+            })
+        },
+        live.0.1.1.1.0.0@.republished ==> {
+            let idx = key.index(live.0.1.1.1.0.0@.ticket);
+            let cell = all_cells(live.0.1.0, live.0.1.1.1.0.1@)[idx];
+            &&& live.0.1.1.0@.contains_key(idx)
+            &&& live.0.1.1.0@[idx].0 == live.0.1.1.1.0.0@.ticket
+            &&& cell.0.get_timestamp(live.0.1.1.1.0.0@.seen) matches Some(s)
+                && live.0.1.1.0@[idx].1.stamp <= s
+        },
         parked_well_formed(live.1.1.0) && parked_mark_id(live.1.1.0) == key.parking,
         parked_front_id(live.1.1.0) == key.front_park,
         parked_front_token(live.1.1.0).is_some() == Window::from_parts(live.0.0).parked_claim,
@@ -190,6 +227,23 @@ pub(in crate::queues) proof fn assemble<R: Objective, E: Objective, V>(
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
             ==> writer@.seen.contains(parts.1.1.0@[i].1.message)
                 || parts.1.1.1.0.0@.seen.contains(parts.1.1.0@[i].1.message),
+        forall |t: int, v: ThreadView| #[trigger] registry_empties(journal.0).contains((t, v)) ==> {
+            let win = Window::from_parts(parts.0);
+            let idx = key.index(t);
+            &&& t <= win.end()
+            &&& (t == win.end() ==> {
+                let cell = all_cells(parts.1.0, parts.1.1.1.0.1@)[idx];
+                cell.0.get_timestamp(v) matches Some(s) && s <= cell.1@.0
+            })
+        },
+        parts.1.1.1.0.0@.republished ==> {
+            let idx = key.index(parts.1.1.1.0.0@.ticket);
+            let cell = all_cells(parts.1.0, parts.1.1.1.0.1@)[idx];
+            &&& parts.1.1.0@.contains_key(idx)
+            &&& parts.1.1.0@[idx].0 == parts.1.1.1.0.0@.ticket
+            &&& cell.0.get_timestamp(parts.1.1.1.0.0@.seen) matches Some(s)
+                && parts.1.1.0@[idx].1.stamp <= s
+        },
         parked_well_formed(parked) && parked_mark_id(parked) == key.parking,
         parked_front_id(parked) == key.front_park,
         parked_front_token(parked).is_some() == Window::from_parts(parts.0).parked_claim,
@@ -292,11 +346,19 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
 /// Transfers the observed front for any SPSC consumer cursor (including mid-batch or republished fronts).
 pub(in crate::queues) proof fn receive_live_spsc<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, tracked live: LiveParts<R, E, V>,
+    tracked pub_inst: &PublicationInstance,
     tracked reader: &mut PhysicalReader, before: ThreadView, after: ThreadView,
     observed: V, read: LoadData,
-) -> (tracked out: (LiveParts<R, E, V>, Option<R>, Ghost<FrontRead<V>>, Option<ClaimedPublication<R, V>>))
+) -> (tracked out: (
+    LiveParts<R, E, V>,
+    Option<R>,
+    Ghost<FrontRead<V>>,
+    Option<ClaimedPublication<R, V>>,
+    Option<EmptyObservation>,
+))
     requires
         LiveInterval::inv(key, live),
+        key.registry == Some(pub_inst.id()),
         old(reader).id() == key.reader,
         !old(reader)@.claimed(), !old(reader)@.taken, !old(reader)@.loaned(), !old(reader)@.parked, !old(reader)@.front_parked,
         before.contains(old(reader)@.seen), read.order == Ordering::Acquire,
@@ -315,8 +377,10 @@ pub(in crate::queues) proof fn receive_live_spsc<R: Objective, E: Objective, V>(
         out.2@.point == live.0.1.0[key.index(old(reader)@.ticket)].0,
         out.2@.word == observed, out.2@.read == read,
         observed == key.vacancy || (key.payload)(observed),
+        old(reader)@.republished ==> out.1.is_some(),
         out.1.is_none() == out.2@.publication.is_none(),
         out.1.is_none() == out.3.is_none(),
+        out.1.is_none() == out.4.is_some(),
         out.3 matches Some(claim) ==> {
             &&& Some(claim.registry()) == key.registry
             &&& claim.record().ticket == out.2@.ticket
@@ -328,7 +392,12 @@ pub(in crate::queues) proof fn receive_live_spsc<R: Objective, E: Objective, V>(
                 &&& claim.record().payload == out.1.unwrap()
             }
         },
-        out.1.is_none() ==> final(reader)@ == old(reader)@ && out.0 == live,
+        out.4 matches Some(empty) ==> {
+            &&& empty.registry() == pub_inst.id()
+            &&& empty.ticket() == old(reader)@.ticket
+            &&& empty.observed_from() == before
+        },
+        out.1.is_none() ==> final(reader)@ == old(reader)@ && out.0.0 == live.0,
         out.1.is_some() ==> {
             &&& !final(reader)@.republished
             &&& final(reader)@.ticket == old(reader)@.ticket + 1
@@ -340,33 +409,65 @@ pub(in crate::queues) proof fn receive_live_spsc<R: Objective, E: Objective, V>(
 {
     live_parts_valid(key, live);
     physical_parts_valid(key, live.0);
-    let tracked (parts, (writer, (parked, journal))) = live;
+    let tracked (parts, (writer, (parked, mut journal))) = live;
     parts.1.1.1.0.0.agree(reader);
     let ghost ticket = reader@.ticket;
     let ghost index = key.index(ticket);
     let ghost cell = parts.1.0[index];
     let ghost full = current(parts.1.1.0@, index);
+    let ghost was_repub = reader@.republished;
     assert(cell_valid(key, index, cell, full, reader@.seen));
     cell.0.get_timestamp_monotonic(reader@.seen, cell.1@.1);
     cell.0.get_timestamp_monotonic(before, cell.1@.1);
     classify_acquire(cell.0, before, after, cell.1@.0, key.vacancy, full, observed, read);
+    if read.timestamp == cell.1@.0 && was_repub {
+        assert(parts.1.1.0@.contains_key(index));
+        assert(full == Some(parts.1.1.0@[index].1));
+        cell.0.get_timestamp_monotonic(before, reader@.seen);
+        assert(parts.1.1.0@[index].1.stamp <= read.timestamp);
+        assert(cell.1@.0 < parts.1.1.0@[index].1.stamp);
+        assert(false);
+    }
     let ghost receipt = FrontRead {
         point: cell.0, ticket, index, word: observed,
         before, after, read, empty: cell.1@.0, current: full,
         publication: if read.timestamp == cell.1@.0 { None } else { full },
     };
     let ghost prior = parts;
+    let ghost prior_win = Window::from_parts(prior.0);
     let tracked (next, right) = receive(key, parts, reader, before, after, observed, read);
     physical_parts_valid(key, next);
     next.1.1.1.0.0.agree(reader);
-    let tracked (journal, claim) = if right.is_some() {
+    let tracked (journal, claim, empty_obs) = if right.is_some() {
         let tracked (journal, claim) = record_claimed_spsc(key, prior, next, journal, key.registry.unwrap(), ticket);
-        (journal, Some(claim))
+        (journal, Some(claim), None)
     } else {
-        (journal, None)
+        assert(!was_repub);
+        assert(ticket == prior_win.first());
+        assert(ticket <= prior_win.end());
+        assert(read.timestamp == cell.1@.0);
+        let tracked obs = if ticket == prior_win.end() {
+            assert(cell.0.get_timestamp(before).is_some());
+            assert(cell.0.get_timestamp(before).unwrap() <= cell.1@.0);
+            record_empty_unpublished(pub_inst, &mut journal.0, ticket, before)
+        } else {
+            assert(prior_win.rights.contains_key(ticket));
+            assert(journal.1.contains_key(ticket));
+            assert(prior_win.republished.is_none());
+            let ghost msg = full.unwrap();
+            assert(journal.1[ticket].1@.message == msg);
+            if before.contains(msg.message) {
+                cell.0.get_timestamp_monotonic(before, msg.message);
+                assert(msg.stamp <= read.timestamp);
+                assert(cell.1@.0 < msg.stamp);
+                assert(false);
+            }
+            record_empty_published(pub_inst, &mut journal.0, journal.1.tracked_borrow(ticket), before)
+        };
+        (journal, None, Some(obs))
     };
     let tracked live = assemble(key, next, writer, parked, journal);
-    (live, right, Ghost(receipt), claim)
+    (live, right, Ghost(receipt), claim, empty_obs)
 }
 
 /// Gives a claimed bounded front back into the shared invariant without mutating the slot word.
@@ -388,7 +489,8 @@ pub(in crate::queues) proof fn give_back_live_spsc<R: Objective, E: Objective, V
             &&& claim.record().ticket == ticket
             &&& claim.record().cell == key.window.cells[idx as int]
             &&& if was_republished {
-                (key.same_item)(claim.record().payload, right)
+                &&& (key.same_item)(claim.record().payload, right)
+                &&& live.0.1.0[idx].0.get_timestamp(old(reader)@.seen) matches Some(s) && full.stamp <= s
             } else {
                 claim.record().message == full && claim.record().payload == right
             }
@@ -528,6 +630,25 @@ pub(in crate::queues) proof fn take_front_live_spsc<R: Objective, E: Objective, 
         }
     };
     window.head.word().get_timestamp_monotonic(after, previous.seen);
+    assert forall |t: int, v: ThreadView| #[trigger] registry_empties(journal.0).contains((t, v)) implies {
+        let idx = key.index(t);
+        &&& t <= window.end()
+        &&& (t == window.end() ==> {
+            let cell = all_cells(cells, None)[idx];
+            cell.0.get_timestamp(v) matches Some(s) && s <= cell.1@.0
+        })
+    } by {
+        if t == window.end() {
+            let idx = key.index(t);
+            let old_cell = all_cells(prior.0.1.0, None)[idx];
+            let new_cell = all_cells(cells, None)[idx];
+            assert(old_cell.0.get_timestamp(v) matches Some(s) && s <= old_cell.1@.0);
+            new_cell.0.get_timestamp_loc(old_cell.0, v);
+            if idx == index {
+                assert(prior.0.1.0[index].1@.0 < clear.timestamp);
+            }
+        }
+    };
     let tracked next = pack_physical(key, window, cells, remaining, authority, vacant, None);
     assemble(key, next, writer, parked, journal)
 }
@@ -707,6 +828,22 @@ pub(in crate::queues) proof fn republish_taken_live_spsc<R: Objective, E: Object
         }
     };
     window.head.word().get_timestamp_monotonic(after, previous.seen);
+    assert forall |t: int, v: ThreadView| #[trigger] registry_empties(journal.0).contains((t, v)) implies {
+        let idx = key.index(t);
+        &&& t <= window.end()
+        &&& (t == window.end() ==> {
+            let cell = all_cells(cells, None)[idx];
+            cell.0.get_timestamp(v) matches Some(s) && s <= cell.1@.0
+        })
+    } by {
+        if t == window.end() {
+            let idx = key.index(t);
+            let old_cell = all_cells(prior.0.1.0, None)[idx];
+            let new_cell = all_cells(cells, None)[idx];
+            assert(old_cell.0.get_timestamp(v) matches Some(s) && s <= old_cell.1@.0);
+            new_cell.0.get_timestamp_loc(old_cell.0, v);
+        }
+    };
     let tracked next = pack_physical(key, window, cells, updated, authority, vacant, None);
     assert forall |other: int| #[trigger] snapshot_win.rights.contains_key(other) implies
         next.1.1.0@[key.index(other)] == prior.0.1.1.0@[key.index(other)] by {
@@ -794,6 +931,25 @@ pub(in crate::queues) proof fn finish_clear_live<R: Objective, E: Objective, V>(
         assert(prior.0.1.1.0@.contains_key(j));
         if !writer@.seen.contains(next.1.1.0@[j].1.message) {
             ThreadView::contains_trans(after, old(reader)@.seen, next.1.1.0@[j].1.message);
+        }
+    };
+    assert forall |t: int, v: ThreadView| #[trigger] registry_empties(journal.0).contains((t, v)) implies {
+        let idx = key.index(t);
+        &&& t <= Window::from_parts(next.0).end()
+        &&& (t == Window::from_parts(next.0).end() ==> {
+            let cell = all_cells(next.1.0, next.1.1.1.0.1@)[idx];
+            cell.0.get_timestamp(v) matches Some(s) && s <= cell.1@.0
+        })
+    } by {
+        if t == Window::from_parts(next.0).end() {
+            let idx = key.index(t);
+            let old_cell = all_cells(prior.0.1.0, prior.0.1.1.1.0.1@)[idx];
+            let new_cell = all_cells(next.1.0, next.1.1.1.0.1@)[idx];
+            assert(old_cell.0.get_timestamp(v) matches Some(s) && s <= old_cell.1@.0);
+            new_cell.0.get_timestamp_loc(old_cell.0, v);
+            if idx == i {
+                assert(prior.0.1.0[i].1@.0 < clear.timestamp);
+            }
         }
     };
     assemble(key, next, writer, parked, journal)

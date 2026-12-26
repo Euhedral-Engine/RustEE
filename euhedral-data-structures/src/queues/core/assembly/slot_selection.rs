@@ -3,6 +3,7 @@
 
 use super::{Core, SlotStorage};
 use crate::atomics::padding::padded_get;
+use crate::queues::SpscEmptyObs;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::EMPTY;
 use crate::queues::chunk::front_selection::{
@@ -42,6 +43,8 @@ use crate::queues::core::assembly::growing_protocol::consumer_cursor::ConsumerCu
 pub(in crate::queues) use crate::queues::core::assembly::growing_protocol::consumer_cursor::SpscActiveFront;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::{HeadCursor, HeadSample};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::EmptyObservation;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::represents;
 #[cfg(verus_keep_ghost)]
@@ -212,6 +215,7 @@ trait SpscSlotStep<T, S: SlotStorage<T>> {
         Tracked(active): Tracked<&mut ErasedSpscActiveFront<T, S>>,
         Tracked(reader): Tracked<&mut PhysicalReader>,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(empty_out): Tracked<&mut Map<int, SpscEmptyObs>>,
         Ghost(for_peek): Ghost<bool>,
         Ghost(crossed): Ghost<bool>,
     ) -> (step: Option<Option<*mut Chunk<T, S>>>)
@@ -221,6 +225,7 @@ trait SpscSlotStep<T, S: SlotStorage<T>> {
             core.slot_index(head) == spsc_front_ticket(*old(reader)) % (core.ring_layout().slots() as int),
             represents(head, 2 * spsc_front_ticket(*old(reader))),
             spsc_consumer_active(core, old(active).cursor, old(active).held, *old(reader), old(view)@, false),
+            !old(empty_out).contains_key(0),
             shared.is_bounded() == core.configuration().bounded_mode(),
             shared.spsc_key().registry() == Some(registry.id()),
             shared.spsc_key().reader() == core.spsc_reader_id(),
@@ -252,8 +257,10 @@ trait SpscSlotStep<T, S: SlotStorage<T>> {
             old(reader)@.published <= final(reader)@.published,
             spsc_front_ticket(*final(reader)) == spsc_front_ticket(*old(reader)),
             crossed ==> step.is_some(),
+            (old(active).held.is_some() || old(reader)@.republished) ==> step matches Some(Some(_)),
             match step {
                 Some(Some(chunk_ptr)) => {
+                    &&& !final(empty_out).contains_key(0)
                     &&& spsc_consumer_active(
                         core, final(active).cursor, final(active).held, *final(reader), final(view)@,
                         for_peek && S::spsc_needs_word_loan(),
@@ -273,17 +280,26 @@ trait SpscSlotStep<T, S: SlotStorage<T>> {
                 }
                 Some(None) => {
                     &&& old(active).held.is_none()
+                    &&& !old(reader)@.republished
                     &&& spsc_consumer_active(
                         core, final(active).cursor, final(active).held, *final(reader), final(view)@, false,
                     )
                     &&& final(active).held.is_none()
                     &&& final(reader)@.ticket == old(reader)@.ticket
                     &&& !final(reader)@.claimed()
+                    &&& !final(reader)@.republished
+                    &&& final(empty_out).contains_key(0)
+                    &&& final(empty_out)[0].registry() == registry.id()
+                    &&& final(empty_out)[0].ticket() == spsc_front_ticket(*old(reader))
+                    &&& final(empty_out)[0].observed_from() == old(view)@
                 }
                 None => {
+                    &&& !final(empty_out).contains_key(0)
                     &&& !core.configuration().bounded_mode()
                     &&& old(active).held.is_none()
+                    &&& !old(reader)@.republished
                     &&& final(active).held.is_none()
+                    &&& !final(reader)@.republished
                     &&& spsc_consumer_active(
                         core, final(active).cursor, final(active).held, *final(reader), final(view)@, false,
                     )
@@ -376,6 +392,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>,
             Ghost(for_peek): Ghost<bool>
+            -> empty: Tracked<Option<EmptyObservation>>
         requires
             spsc_consumer_active(self, old(active).cursor, old(active).held, *old(reader), old(view)@, false),
             represents(head, 2 * spsc_front_ticket(*old(reader))),
@@ -387,8 +404,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ),
             old(reader)@.published <= final(reader)@.published,
             spsc_front_ticket(*final(reader)) == spsc_front_ticket(*old(reader)),
-            old(active).held.is_some() ==> found.is_some(),
+            (old(active).held.is_some() || old(reader)@.republished) ==> found.is_some(),
             found.is_some() == final(active).held.is_some(),
+            found.is_none() == empty@.is_some(),
             found matches Some((chunk_ptr, idx)) ==> {
                 &&& chunk_ptr == spsc_active_chunk_ptr(self, final(active).cursor)
                 &&& idx as int == self.slot_index(head)
@@ -408,6 +426,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& final(active).held.is_none()
                 &&& final(reader)@.ticket == old(reader)@.ticket
                 &&& !final(reader)@.claimed()
+                &&& !final(reader)@.republished
+                &&& empty@ matches Some(e)
+                    && e.registry() == self.spsc_registry_id()
+                    && e.ticket() == spsc_front_ticket(*old(reader))
+                    && e.observed_from().contains(old(view)@)
+                    && final(view)@.contains(e.observed_from())
             },
         opens_invariants any
     )]
@@ -422,10 +446,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost orig_pub = reader@.published;
             let ghost orig_view = view@;
             let ghost orig_held = active.held;
+            let ghost orig_repub = reader@.republished;
             let ghost mut crossed = false;
             self.index_in_ring(head, orig_ticket);
             let ghost slot_idx = self.slot_index(head);
             let tracked (shared, registry) = self.borrow_spsc_invariant();
+            let tracked mut out_empty: Option<EmptyObservation> = None;
+            let tracked mut empty_map = Map::<int, EmptyObservation>::tracked_empty();
         }
         let mut _result: Option<(*mut Chunk<T, S>, usize)> = None;
         verus_exec_expr! {
@@ -433,6 +460,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 invariant_except_break
                     spsc_consumer_active(self, active.cursor, active.held, *reader, view@, false),
                     active.held == orig_held,
+                    !crossed ==> reader@.republished == orig_repub,
+                    crossed ==> !orig_repub,
+                    out_empty.is_none(),
+                    !empty_map.contains_key(0),
                     crossed ==> {
                         &&& !self.configuration().bounded_mode()
                         &&& active.held.is_none()
@@ -476,8 +507,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         _result.is_some() && for_peek && S::spsc_needs_word_loan(),
                     ),
                     spsc_front_ticket(*reader) == orig_ticket,
-                    orig_held.is_some() ==> _result.is_some(),
+                    (orig_held.is_some() || orig_repub) ==> _result.is_some(),
                     _result.is_some() == active.held.is_some(),
+                    _result.is_none() == out_empty.is_some(),
                     _result matches Some((chunk_ptr, out_idx)) ==> {
                         &&& chunk_ptr == spsc_active_chunk_ptr(self, active.cursor)
                         &&& out_idx as int == self.slot_index(head)
@@ -497,6 +529,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         &&& active.held.is_none()
                         &&& reader@.ticket == orig_ticket
                         &&& !reader@.claimed()
+                        &&& !reader@.republished
+                        &&& out_empty matches Some(e)
+                            && e.registry() == self.spsc_registry_id()
+                            && e.ticket() == orig_ticket
+                            && e.observed_from().contains(orig_view)
+                            && view@.contains(e.observed_from())
                     },
                 decreases if crossed { 0nat } else { 1nat },
             {
@@ -506,7 +544,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     Self::sc_slot_spsc_step(
                         self, head, idx, Tracked(shared), Tracked(registry),
                         Tracked(&mut *active), Tracked(&mut *reader),
-                        Tracked(&mut *view), Ghost(for_peek), Ghost(crossed),
+                        Tracked(&mut *view), Tracked(&mut empty_map), Ghost(for_peek), Ghost(crossed),
                     )
                 };
                 proof { ThreadView::contains_trans(view@, iter_view, orig_view); }
@@ -514,7 +552,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     Some(found) => {
                         _result = match found {
                             Some(chunk_ptr) => Some((chunk_ptr, idx)),
-                            None => None,
+                            None => {
+                                proof { out_empty = Some(empty_map.tracked_remove(0)); }
+                                None
+                            }
                         };
                         break;
                     }
@@ -524,6 +565,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 }
             }
         }
+        proof_with! { |= Tracked(out_empty) }
         _result
     }
 
@@ -625,10 +667,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         opens_invariants any
     )]
     pub(in crate::queues::core) unsafe fn sc_slot<'a>(&'a self, head: i64) -> Option<&'a S> {
+        proof_decl! { let tracked _empty; }
         let Some((chunk_ptr, idx)) = (unsafe {
             proof_with! {
                 Tracked(&mut *active), Tracked(&mut *reader),
-                Tracked(&mut *view), Ghost(for_peek)
+                Tracked(&mut *view), Ghost(for_peek) => Tracked(_empty)
             }
             self.sc_slot_spsc(head)
         }) else {
@@ -759,6 +802,7 @@ impl<T, S: SlotStorage<T>> SpscSlotStep<T, S> for Core<T, S> {
         _active: Tracked<&mut ErasedSpscActiveFront<T, S>>,
         _reader: Tracked<&mut PhysicalReader>,
         _view: Tracked<&mut ViewSeen>,
+        _empty_out: Tracked<&mut Map<int, SpscEmptyObs>>,
         _for_peek: Ghost<bool>,
         _crossed: Ghost<bool>,
     ) -> Option<Option<*mut Chunk<T, S>>> {
@@ -768,6 +812,7 @@ impl<T, S: SlotStorage<T>> SpscSlotStep<T, S> for Core<T, S> {
             let tracked active = _active.get();
             let tracked reader = _reader.get();
             let tracked view = _view.get();
+            let tracked empty_out = _empty_out.get();
             let ghost for_peek = _for_peek@;
             let ghost crossed = _crossed@;
             let ghost orig_ticket = spsc_front_ticket(*reader);
@@ -896,6 +941,7 @@ impl<T, S: SlotStorage<T>> SpscSlotStep<T, S> for Core<T, S> {
             }
             _ => {
                 proof_decl! {
+                    let tracked empty_obs = _obs.get().empty.tracked_unwrap();
                     if !core.configuration().bounded_mode() {
                         let tracked c = rebuilt_cursor.tracked_unwrap();
                         let tracked proto = core.borrow_growing_protocol();
@@ -904,6 +950,7 @@ impl<T, S: SlotStorage<T>> SpscSlotStep<T, S> for Core<T, S> {
                     } else {
                         ThreadView::contains_trans(view@, iter_view, core.initial_allocation_view().unwrap());
                     }
+                    empty_out.tracked_insert(0, empty_obs);
                 }
                 Some(None)
             }

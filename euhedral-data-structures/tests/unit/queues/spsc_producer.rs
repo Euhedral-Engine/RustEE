@@ -4,7 +4,7 @@
 use super::queue::role_types::single_requires_exclusive_ownership;
 use super::queue_utils::MAX_SIZE;
 use super::{CompactPointer, PointerSpscQueue, SpscQueue};
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -425,172 +425,350 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
     y: T,
 ) {
     proof! { single_requires_exclusive_ownership(); }
-    // 1. Growing TaggedSlot: offer -> peek -> release_claim -> try_consumer -> poll.
+    // 1. Growing TaggedSlot: offer -> peek -> release_claim -> try_consumer -> poll == Some(55).
     proof_decl! {
         let tracked mut gp_view;
         let tracked mut gc_view;
         let tracked _gbirth;
     }
-    let (gqueue, mut gprod, mut gcons) = {
+    let (mut gqueue, mut gprod, mut gcons) = {
         proof_with! { => (Tracked(gp_view), Tracked(gc_view), Tracked(_gbirth)) }
         SpscQueue::<u64>::new_with_handles(2)
     };
-    proof_decl! { let tracked gr0; }
-    let _ = {
+    proof_decl! { let ghost ginit_cons = gcons; let tracked gr0; }
+    let gok0 = {
         proof_with! { Tracked(&mut gp_view) => Tracked(gr0) }
         gprod.offer(55)
     };
+    proof_decl! {
+        assert(gok0.is_ok());
+        let tracked ge0 = gr0.tracked_unwrap();
+        let ghost gpre_c = gc_view@;
+        let ghost gpre_p = gp_view@;
+        let tracked mut gc_view = gc_view.join(gp_view);
+        ThreadView::join_contains(gpre_c, gpre_p);
+        gcons.spsc_attached_later(gpre_c, gc_view@);
+        ThreadView::contains_trans(gc_view@, gpre_p, ge0.published_view());
+        let ghost gjoined = gc_view@;
+    }
     {
-        proof_decl! { let tracked _pk; }
-        let _ = {
-            proof_with! { Tracked(&mut gc_view) => Tracked(_pk) }
+        proof_decl! { let tracked _pk; let tracked gemp; }
+        let gpk = {
+            proof_with! { Tracked(&mut gc_view) => (Tracked(_pk), Tracked(gemp)) }
             gcons.peek()
         };
+        proof! {
+            if gpk.is_none() {
+                gemp.tracked_unwrap().excludes_visible(&ge0, gjoined);
+                assert(false);
+            }
+            assert(gcons.spsc_held_peek() && gcons.spsc_ticket() == 0);
+        }
     }
-    proof_decl! { let ghost _rel_s; let tracked _rel_r; }
+    proof_decl! {
+        gcons.same_handle_preserves_consumer(&ginit_cons, &gqueue);
+        let ghost grel_view = gc_view@;
+        let ghost gorig_cons = gcons;
+        let tracked gpass = gqueue.take_consumer_checkout(grel_view);
+        gqueue.consumer_checkout_for(&gcons, gpass);
+        let tracked mut gexcl = Some(gpass);
+        let ghost _rel_s;
+        let tracked grel_r;
+    }
     {
-        proof_with! { Tracked(&mut gc_view), Tracked(&mut None) => (Ghost(_rel_s), Tracked(_rel_r)) }
+        proof_with! { Tracked(&mut gc_view), Tracked(&mut gexcl) => (Ghost(_rel_s), Tracked(grel_r)) }
         gcons.release_claim();
     }
+    proof_decl! {
+        gorig_cons.release_matches_queue(&gqueue, &grel_r);
+        gqueue.consumer_flag_ready_later(grel_view, gc_view@);
+        let ghost gres_pass = gexcl.unwrap();
+        gqueue.consumer_checkout_for(&gorig_cons, gres_pass);
+        gqueue.prove_reserved_checkout(gres_pass, gc_view@);
+    }
     let re_g = {
-        proof_with! { Tracked(&mut gc_view), Tracked(None), Tracked(&mut None) => _ }
+        proof_with! { Tracked(&mut gc_view), Tracked(None), Tracked(&mut gexcl) => _ }
         gqueue.try_consumer()
     };
-    if re_g.is_some() {
-        let mut c2 = re_g.unwrap();
-        proof! { c2.attach_spsc_from_queue(&gqueue, gc_view@); }
-        proof_decl! { let tracked _d; }
-        let _ = {
-            proof_with! { Tracked(&mut gc_view) => Tracked(_d) }
-            c2.poll()
-        };
-        proof! { assert(c2.droppable(gc_view@)); }
+    proof! { assert(re_g.is_some()); }
+    let mut c2 = re_g.unwrap();
+    proof! {
+        let tracked gret = gexcl.tracked_take();
+        c2.received_spsc_release(&gqueue, &grel_r, gres_pass, gret, gc_view@);
+        c2.attach_spsc_from_queue(&gqueue, gc_view@);
+        gqueue.return_consumer_checkout(gret);
+    }
+    proof_decl! { let tracked gd; let tracked _gd_emp; }
+    let gpolled = {
+        proof_with! { Tracked(&mut gc_view) => (Tracked(gd), Tracked(_gd_emp)) }
+        c2.poll()
+    };
+    proof! {
+        assert(gpolled.is_some());
+        gd.tracked_unwrap().agrees_with(&ge0);
+        assert(gpolled == Some(55u64));
+        assert(c2.droppable(gc_view@));
     }
 
-    // 2. Growing PointerSlot: offer -> peek -> release_claim -> try_consumer -> poll.
+    // 2. Growing PointerSlot: offer -> peek -> release_claim -> try_consumer -> poll == Some(x).
     proof_decl! {
         let tracked mut pp_view;
         let tracked mut pc_view;
         let tracked _pbirth;
     }
-    let (pqueue, mut pprod, mut pcons) = {
+    let (mut pqueue, mut pprod, mut pcons) = {
         proof_with! { => (Tracked(pp_view), Tracked(pc_view), Tracked(_pbirth)) }
         PointerSpscQueue::<T>::new_with_handles(2)
     };
-    proof_decl! { let tracked pr0; }
-    let _ = {
+    proof_decl! { let ghost pinit_cons = pcons; let tracked pr0; }
+    let pok0 = {
         proof_with! { Tracked(&mut pp_view) => Tracked(pr0) }
         pprod.offer(x)
     };
+    proof_decl! {
+        assert(pok0.is_ok());
+        let tracked pe0 = pr0.tracked_unwrap();
+        let ghost ppre_c = pc_view@;
+        let ghost ppre_p = pp_view@;
+        let tracked mut pc_view = pc_view.join(pp_view);
+        ThreadView::join_contains(ppre_c, ppre_p);
+        pcons.spsc_attached_later(ppre_c, pc_view@);
+        ThreadView::contains_trans(pc_view@, ppre_p, pe0.published_view());
+        let ghost pjoined = pc_view@;
+    }
     {
-        proof_decl! { let tracked _pk; }
-        let _ = {
-            proof_with! { Tracked(&mut pc_view) => Tracked(_pk) }
+        proof_decl! { let tracked _pk; let tracked pemp; }
+        let ppk = {
+            proof_with! { Tracked(&mut pc_view) => (Tracked(_pk), Tracked(pemp)) }
             pcons.peek()
         };
+        proof! {
+            if ppk.is_none() {
+                pemp.tracked_unwrap().excludes_visible(&pe0, pjoined);
+                assert(false);
+            }
+            assert(pcons.spsc_held_peek() && pcons.spsc_ticket() == 0);
+        }
     }
-    proof_decl! { let ghost _rel_s; let tracked _rel_r; }
+    proof_decl! {
+        pcons.same_handle_preserves_consumer(&pinit_cons, &pqueue);
+        let ghost prel_view = pc_view@;
+        let ghost porig_cons = pcons;
+        let tracked ppass = pqueue.take_consumer_checkout(prel_view);
+        pqueue.consumer_checkout_for(&pcons, ppass);
+        let tracked mut pexcl = Some(ppass);
+        let ghost _rel_s;
+        let tracked prel_r;
+    }
     {
-        proof_with! { Tracked(&mut pc_view), Tracked(&mut None) => (Ghost(_rel_s), Tracked(_rel_r)) }
+        proof_with! { Tracked(&mut pc_view), Tracked(&mut pexcl) => (Ghost(_rel_s), Tracked(prel_r)) }
         pcons.release_claim();
     }
+    proof_decl! {
+        porig_cons.release_matches_queue(&pqueue, &prel_r);
+        pqueue.consumer_flag_ready_later(prel_view, pc_view@);
+        let ghost pres_pass = pexcl.unwrap();
+        pqueue.consumer_checkout_for(&porig_cons, pres_pass);
+        pqueue.prove_reserved_checkout(pres_pass, pc_view@);
+    }
     let re_p = {
-        proof_with! { Tracked(&mut pc_view), Tracked(None), Tracked(&mut None) => _ }
+        proof_with! { Tracked(&mut pc_view), Tracked(None), Tracked(&mut pexcl) => _ }
         pqueue.try_consumer()
     };
-    if re_p.is_some() {
-        let mut c2 = re_p.unwrap();
-        proof! { c2.attach_spsc_from_queue(&pqueue, pc_view@); }
-        proof_decl! { let tracked _d; }
-        let _ = {
-            proof_with! { Tracked(&mut pc_view) => Tracked(_d) }
-            c2.poll()
-        };
-        proof! { assert(c2.droppable(pc_view@)); }
+    proof! { assert(re_p.is_some()); }
+    let mut c2 = re_p.unwrap();
+    proof! {
+        let tracked pret = pexcl.tracked_take();
+        c2.received_spsc_release(&pqueue, &prel_r, pres_pass, pret, pc_view@);
+        c2.attach_spsc_from_queue(&pqueue, pc_view@);
+        pqueue.return_consumer_checkout(pret);
+    }
+    proof_decl! { let tracked pd; let tracked _pd_emp; }
+    let ppolled = {
+        proof_with! { Tracked(&mut pc_view) => (Tracked(pd), Tracked(_pd_emp)) }
+        c2.poll()
+    };
+    proof! {
+        assert(ppolled.is_some());
+        pd.tracked_unwrap().agrees_with(&pe0);
+        assert(ppolled == Some(x));
+        assert(c2.droppable(pc_view@));
     }
 
-    // 3. Bounded TaggedSlot: offer -> peek -> release_claim -> try_consumer -> poll.
+    // 3. Bounded TaggedSlot: offer -> peek -> release_claim -> try_consumer -> poll == Some(88).
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! {
         let tracked mut bp_view;
         let tracked mut bc_view;
         let tracked _bstart;
     }
-    let (bqueue, mut bprod, mut bcons) = {
+    let (mut bqueue, mut bprod, mut bcons) = {
         proof_with! { => (Tracked(bp_view), Tracked(bc_view), Tracked(_bstart)) }
         SpscQueue::<u64>::bounded_with_handles(3)
     };
-    proof_decl! { let tracked br0; }
-    let _ = {
+    proof_decl! { let ghost binit_cons = bcons; let tracked br0; }
+    let bok0 = {
         proof_with! { Tracked(&mut bp_view) => Tracked(br0) }
         bprod.offer(88)
     };
-    {
-        proof_decl! { let tracked _pk; }
-        let _ = {
-            proof_with! { Tracked(&mut bc_view) => Tracked(_pk) }
-            bcons.peek()
+    proof_decl! {
+        let ghost bpre_c = bc_view@;
+        let ghost bpre_p = bp_view@;
+        let tracked mut bc_view = bc_view.join(bp_view);
+        ThreadView::join_contains(bpre_c, bpre_p);
+        bcons.spsc_attached_later(bpre_c, bc_view@);
+    }
+    if bok0.is_ok() {
+        proof_decl! {
+            let tracked be0 = br0.tracked_unwrap();
+            ThreadView::contains_trans(bc_view@, bpre_p, be0.published_view());
+            let ghost bjoined = bc_view@;
+        }
+        {
+            proof_decl! { let tracked _pk; let tracked bemp; }
+            let bpk = {
+                proof_with! { Tracked(&mut bc_view) => (Tracked(_pk), Tracked(bemp)) }
+                bcons.peek()
+            };
+            proof! {
+                if bpk.is_none() {
+                    bemp.tracked_unwrap().excludes_visible(&be0, bjoined);
+                    assert(false);
+                }
+                assert(bcons.spsc_held_peek() && bcons.spsc_ticket() == 0);
+            }
+        }
+        proof_decl! {
+            bcons.same_handle_preserves_consumer(&binit_cons, &bqueue);
+            let ghost brel_view = bc_view@;
+            let ghost borig_cons = bcons;
+            let tracked bpass = bqueue.take_consumer_checkout(brel_view);
+            bqueue.consumer_checkout_for(&bcons, bpass);
+            let tracked mut bexcl = Some(bpass);
+            let ghost _rel_s;
+            let tracked brel_r;
+        }
+        {
+            proof_with! { Tracked(&mut bc_view), Tracked(&mut bexcl) => (Ghost(_rel_s), Tracked(brel_r)) }
+            bcons.release_claim();
+        }
+        proof_decl! {
+            borig_cons.release_matches_queue(&bqueue, &brel_r);
+            bqueue.consumer_flag_ready_later(brel_view, bc_view@);
+            let ghost bres_pass = bexcl.unwrap();
+            bqueue.consumer_checkout_for(&borig_cons, bres_pass);
+            bqueue.prove_reserved_checkout(bres_pass, bc_view@);
+        }
+        let re_b = {
+            proof_with! { Tracked(&mut bc_view), Tracked(None), Tracked(&mut bexcl) => _ }
+            bqueue.try_consumer()
         };
-    }
-    proof_decl! { let ghost _rel_s; let tracked _rel_r; }
-    {
-        proof_with! { Tracked(&mut bc_view), Tracked(&mut None) => (Ghost(_rel_s), Tracked(_rel_r)) }
-        bcons.release_claim();
-    }
-    let re_b = {
-        proof_with! { Tracked(&mut bc_view), Tracked(None), Tracked(&mut None) => _ }
-        bqueue.try_consumer()
-    };
-    if re_b.is_some() {
+        proof! { assert(re_b.is_some()); }
         let mut c2 = re_b.unwrap();
-        proof! { c2.attach_spsc_from_queue(&bqueue, bc_view@); }
-        proof_decl! { let tracked _d; }
-        let _ = {
-            proof_with! { Tracked(&mut bc_view) => Tracked(_d) }
+        proof! {
+            let tracked bret = bexcl.tracked_take();
+            c2.received_spsc_release(&bqueue, &brel_r, bres_pass, bret, bc_view@);
+            c2.attach_spsc_from_queue(&bqueue, bc_view@);
+            bqueue.return_consumer_checkout(bret);
+        }
+        proof_decl! { let tracked bd; let tracked _bd_emp; }
+        let bpolled = {
+            proof_with! { Tracked(&mut bc_view) => (Tracked(bd), Tracked(_bd_emp)) }
             c2.poll()
         };
-        proof! { assert(c2.droppable(bc_view@)); }
+        proof! {
+            assert(bpolled.is_some());
+            bd.tracked_unwrap().agrees_with(&be0);
+            assert(bpolled == Some(88u64));
+            assert(c2.droppable(bc_view@));
+        }
     }
 
-    // 4. Bounded PointerSlot: offer -> peek -> release_claim -> try_consumer -> poll.
+    // 4. Bounded PointerSlot: offer -> peek -> release_claim -> try_consumer -> poll == Some(y).
     proof_decl! {
         let tracked mut bpp_view;
         let tracked mut bpc_view;
         let tracked _bpstart;
     }
-    let (bpqueue, mut bpprod, mut bpcons) = {
+    let (mut bpqueue, mut bpprod, mut bpcons) = {
         proof_with! { => (Tracked(bpp_view), Tracked(bpc_view), Tracked(_bpstart)) }
         PointerSpscQueue::<T>::bounded_with_handles(3)
     };
-    proof_decl! { let tracked bpr0; }
-    let _ = {
+    proof_decl! { let ghost bpinit_cons = bpcons; let tracked bpr0; }
+    let bpok0 = {
         proof_with! { Tracked(&mut bpp_view) => Tracked(bpr0) }
         bpprod.offer(y)
     };
-    {
-        proof_decl! { let tracked _pk; }
-        let _ = {
-            proof_with! { Tracked(&mut bpc_view) => Tracked(_pk) }
-            bpcons.peek()
+    proof_decl! {
+        let ghost bppre_c = bpc_view@;
+        let ghost bppre_p = bpp_view@;
+        let tracked mut bpc_view = bpc_view.join(bpp_view);
+        ThreadView::join_contains(bppre_c, bppre_p);
+        bpcons.spsc_attached_later(bppre_c, bpc_view@);
+    }
+    if bpok0.is_ok() {
+        proof_decl! {
+            let tracked bpe0 = bpr0.tracked_unwrap();
+            ThreadView::contains_trans(bpc_view@, bppre_p, bpe0.published_view());
+            let ghost bpjoined = bpc_view@;
+        }
+        {
+            proof_decl! { let tracked _pk; let tracked bpemp; }
+            let bppk = {
+                proof_with! { Tracked(&mut bpc_view) => (Tracked(_pk), Tracked(bpemp)) }
+                bpcons.peek()
+            };
+            proof! {
+                if bppk.is_none() {
+                    bpemp.tracked_unwrap().excludes_visible(&bpe0, bpjoined);
+                    assert(false);
+                }
+                assert(bpcons.spsc_held_peek() && bpcons.spsc_ticket() == 0);
+            }
+        }
+        proof_decl! {
+            bpcons.same_handle_preserves_consumer(&bpinit_cons, &bpqueue);
+            let ghost bprel_view = bpc_view@;
+            let ghost bporig_cons = bpcons;
+            let tracked bppass = bpqueue.take_consumer_checkout(bprel_view);
+            bpqueue.consumer_checkout_for(&bpcons, bppass);
+            let tracked mut bpexcl = Some(bppass);
+            let ghost _rel_s;
+            let tracked bprel_r;
+        }
+        {
+            proof_with! { Tracked(&mut bpc_view), Tracked(&mut bpexcl) => (Ghost(_rel_s), Tracked(bprel_r)) }
+            bpcons.release_claim();
+        }
+        proof_decl! {
+            bporig_cons.release_matches_queue(&bpqueue, &bprel_r);
+            bpqueue.consumer_flag_ready_later(bprel_view, bpc_view@);
+            let ghost bpres_pass = bpexcl.unwrap();
+            bpqueue.consumer_checkout_for(&bporig_cons, bpres_pass);
+            bpqueue.prove_reserved_checkout(bpres_pass, bpc_view@);
+        }
+        let re_bp = {
+            proof_with! { Tracked(&mut bpc_view), Tracked(None), Tracked(&mut bpexcl) => _ }
+            bpqueue.try_consumer()
         };
-    }
-    proof_decl! { let ghost _rel_s; let tracked _rel_r; }
-    {
-        proof_with! { Tracked(&mut bpc_view), Tracked(&mut None) => (Ghost(_rel_s), Tracked(_rel_r)) }
-        bpcons.release_claim();
-    }
-    let re_bp = {
-        proof_with! { Tracked(&mut bpc_view), Tracked(None), Tracked(&mut None) => _ }
-        bpqueue.try_consumer()
-    };
-    if re_bp.is_some() {
+        proof! { assert(re_bp.is_some()); }
         let mut c2 = re_bp.unwrap();
-        proof! { c2.attach_spsc_from_queue(&bpqueue, bpc_view@); }
-        proof_decl! { let tracked _d; }
-        let _ = {
-            proof_with! { Tracked(&mut bpc_view) => Tracked(_d) }
+        proof! {
+            let tracked bpret = bpexcl.tracked_take();
+            c2.received_spsc_release(&bpqueue, &bprel_r, bpres_pass, bpret, bpc_view@);
+            c2.attach_spsc_from_queue(&bpqueue, bpc_view@);
+            bpqueue.return_consumer_checkout(bpret);
+        }
+        proof_decl! { let tracked bpd; let tracked _bpd_emp; }
+        let bppolled = {
+            proof_with! { Tracked(&mut bpc_view) => (Tracked(bpd), Tracked(_bpd_emp)) }
             c2.poll()
         };
-        proof! { assert(c2.droppable(bpc_view@)); }
+        proof! {
+            assert(bppolled.is_some());
+            bpd.tracked_unwrap().agrees_with(&bpe0);
+            assert(bppolled == Some(y));
+            assert(c2.droppable(bpc_view@));
+        }
     }
 }

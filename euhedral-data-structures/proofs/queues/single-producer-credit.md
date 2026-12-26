@@ -80,8 +80,11 @@ before entry and credit reuse afterward.
   `new_with_handles`, `with_pool_and_handles`, `bounded`,
   `bounded_with_handles`) in
   [spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs), emitting
-  per-item `SpscEnqueue` publication receipts and preserving `droppable` and
-  exact remaining suffix order on bounded partial fills.
+  per-item `SpscEnqueue` publication receipts carrying `published_view()`,
+  recording each published receipt in `Producer::enqueued_ticket` (borrowable
+  via `Producer::borrow_enqueue` for queue-to-queue `Sink<T>` transfers), and
+  preserving `droppable` and exact remaining suffix order on bounded partial
+  fills.
 
 ## Caller obligations
 

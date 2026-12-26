@@ -9,13 +9,11 @@
 
 use super::{push_vec, push_vec_deque};
 use crate::queues::plain_queue::PlainQueue;
-use crate::queues::queue::{Producer, Single, SlotStorage};
+use crate::queues::queue::{Multi, Producer, Single, SlotStorage};
 use std::collections::VecDeque;
 
 #[cfg(verus_keep_ghost)]
 use super::SinkSpec;
-#[cfg(verus_keep_ghost)]
-use crate::queues::queue::Multi;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
@@ -56,6 +54,14 @@ impl<T> Sink<T> for PlainQueue<T> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Single, S> {
+    #[inline]
+    fn push(&mut self, item: T) -> Result<(), T> {
+        self.offer(item)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Multi, S> {
     #[inline]
     fn push(&mut self, item: T) -> Result<(), T> {
         self.offer(item)
@@ -118,6 +124,10 @@ pub trait Sink<T>: SinkPush<T> {
 
 #[cfg(verus_keep_ghost)]
 #[verus_verify]
+impl<T, K: SinkPush<T>> Sink<T> for K {}
+
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
 impl<T> SinkPush<T> for Vec<T> {
     #[inline]
     fn push_with_view(&mut self, item: T, view: Tracked<&mut ViewSeen>) -> Result<(), T> {
@@ -128,10 +138,6 @@ impl<T> SinkPush<T> for Vec<T> {
 
 #[cfg(verus_keep_ghost)]
 #[verus_verify]
-impl<T> Sink<T> for Vec<T> {}
-
-#[cfg(verus_keep_ghost)]
-#[verus_verify]
 impl<T> SinkPush<T> for VecDeque<T> {
     #[inline]
     fn push_with_view(&mut self, item: T, view: Tracked<&mut ViewSeen>) -> Result<(), T> {
@@ -139,10 +145,6 @@ impl<T> SinkPush<T> for VecDeque<T> {
         push_vec_deque(self, item)
     }
 }
-
-#[cfg(verus_keep_ghost)]
-#[verus_verify]
-impl<T> Sink<T> for VecDeque<T> {}
 
 #[cfg(verus_keep_ghost)]
 #[verus_verify]
@@ -158,10 +160,6 @@ impl<T> SinkPush<T> for PlainQueue<T> {
 
 #[cfg(verus_keep_ghost)]
 #[verus_verify]
-impl<T> Sink<T> for PlainQueue<T> {}
-
-#[cfg(verus_keep_ghost)]
-#[verus_verify]
 impl<T, S: SlotStorage<T>> SinkPush<T> for Producer<T, Single, S> {
     #[inline]
     fn push_with_view(&mut self, item: T, view: Tracked<&mut ViewSeen>) -> Result<(), T> {
@@ -173,10 +171,6 @@ impl<T, S: SlotStorage<T>> SinkPush<T> for Producer<T, Single, S> {
         self.offer(item)
     }
 }
-
-#[cfg(verus_keep_ghost)]
-#[verus_verify]
-impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Single, S> {}
 
 #[cfg(verus_keep_ghost)]
 #[verus_verify]

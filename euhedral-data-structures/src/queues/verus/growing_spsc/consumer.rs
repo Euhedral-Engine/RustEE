@@ -12,12 +12,15 @@ use crate::queues::verus::bounded_reuse_view::{
     SlotRetirement, covers_head_message, head_carries, retain_acquired_head,
 };
 use crate::queues::verus::front_history::FrontMessage;
-use crate::queues::verus::growing_physical::life::{Handoff, Hold, Life, PosState, Reader};
+use crate::queues::verus::growing_physical::life::{
+    Handoff, Hold, Life, PosState, Reader, seen_at,
+};
 use crate::queues::verus::growing_physical::parts::LifeParts;
 use crate::queues::verus::growing_physical::tickets::TicketInstance;
 use crate::queues::verus::publication_registry::{
-    ClaimedPublication, Publication, claim_publication, claim_publication_item, stored_matches,
-    stored_matches_item, unclaim_publication,
+    ClaimedPublication, EmptyObservation, Publication, PublicationInstance, claim_publication,
+    claim_publication_item, record_empty_published, record_empty_unpublished, registry_empties,
+    stored_matches, stored_matches_item, unclaim_publication,
 };
 use crate::queues::verus::sp_credit::{represents, sees_latest};
 use core::sync::atomic::Ordering;
@@ -78,6 +81,10 @@ pub(in crate::queues) proof fn growing_unpark_consumer<R: Objective, E: Objectiv
     ThreadView::contains_trans(view, prior_r.seen, rl.floor);
     ThreadView::contains_trans(view, prior_r.seen, parts.reader_meta@.last_head.seen);
     parts.head.word().get_timestamp_monotonic(view, prior_r.seen);
+    if let Some(ft) = parts.front_republished {
+        let ghost fidx = rl.key.index(ft);
+        rl.all_points()[fidx].get_timestamp_monotonic(view, prior_r.seen);
+    }
     park_auth.update(&mut parts.consumer_park_token, None);
     parts.reader.update(reader, ReaderProgress {
         ticket: prior_r.published + (if parked_claim.is_some() { 1int } else { 0int }),
@@ -149,6 +156,10 @@ pub(in crate::queues) proof fn growing_park_consumer<R: Objective, E: Objective,
     ThreadView::contains_trans(view, prior_r.seen, rl.floor);
     ThreadView::contains_trans(view, prior_r.seen, parts.reader_meta@.last_head.seen);
     parts.head.word().get_timestamp_monotonic(view, prior_r.seen);
+    if let Some(ft) = parts.front_republished {
+        let ghost fidx = rl.key.index(ft);
+        rl.all_points()[fidx].get_timestamp_monotonic(view, prior_r.seen);
+    }
     let ghost parked_claim = match prior_r.claim {
         Some(fc) => Some((prior_r.published, fc)),
         None => None,
@@ -300,6 +311,7 @@ pub(in crate::queues) proof fn growing_classify_front_acquire<R: Objective, E: O
             &&& observed == msg.word
             &&& load.message_view == msg.message
         },
+        observed == rl.key.empty ==> load.timestamp == rl.empties[rl.key.index(rl.consumed)],
         (rl.key.full)(observed) ==> rl.messages[rl.key.index(rl.consumed)] == rl.message(rl.consumed),
 {
     let ghost t = rl.consumed;
@@ -429,21 +441,24 @@ pub(in crate::queues) proof fn growing_reobserve_front<R: Objective, E: Objectiv
     parts
 }
 
-/// Closes an unmodified consumer front `Life` back into `GrowingSpscParts` after an empty Acquire.
+/// Closes an unmodified consumer front `Life` back into `GrowingSpscParts` after an empty Acquire,
+/// recording the authenticated empty-front witness for `reader@.ticket` at `start`.
 pub(in crate::queues) proof fn growing_poll_empty<R: Objective, E: Objective, V>(
     key: GrowingSpscKey<R, V>,
     tracked mut parts: GrowingSpscParts<R, E, V>,
     tracked rl: Life<Option<R>, E, V>,
     tracked rl_reader: GhostVar<Reader<Option<R>, E>>,
     before_rl_parts: LifeParts<Option<R>, E, V>,
+    tracked pub_inst: &PublicationInstance,
     tracked reader: &PhysicalReader,
     tracked rmeta: &GrowingReaderToken<R, E, V>,
     load: LoadData,
     start: ThreadView,
     after: ThreadView,
     observed: V,
-) -> (tracked out: GrowingSpscParts<R, E, V>)
+) -> (tracked out: (GrowingSpscParts<R, E, V>, EmptyObservation))
     requires
+        key.registry == Some(pub_inst.id()),
         reader.id() == key.reader,
         rmeta.id() == key.reader_meta,
         reader@.loaned(),
@@ -463,9 +478,14 @@ pub(in crate::queues) proof fn growing_poll_empty<R: Objective, E: Objective, V>
         load_acquire(rl.points[rl.key.index(reader@.ticket)], start, after, observed,
             load.timestamp, load.message_view),
     ensures
-        growing_spsc_valid(key, out),
+        growing_spsc_valid(key, out.0),
+        !reader@.republished,
+        out.1.registry() == pub_inst.id(),
+        out.1.ticket() == reader@.ticket,
+        out.1.observed_from() == start,
 {
     let ghost rgen = rmeta@.generation;
+    let ghost wgen = parts.writer_meta@.generation;
     let ghost orig = GrowingSpscParts {
         lives: parts.lives.insert(
             rgen,
@@ -475,51 +495,233 @@ pub(in crate::queues) proof fn growing_poll_empty<R: Objective, E: Objective, V>
     };
     parts.reader.agree(reader);
     parts.reader_meta.agree(rmeta);
+    let ghost t = reader@.ticket;
     assert(growing_life_valid(key, orig, rgen));
+    let ghost idx = rl.key.index(t);
+    rl.key.index_is_mod(t);
     assert(rl.hold() is Free);
     assert(rl.loaned_word.is_none());
-    assert(rl.consumed == reader@.ticket);
+    assert(rl.consumed == t);
     ThreadView::contains_trans(start, reader@.seen, rl.floor);
     rl.poll_empty(&rl_reader, load, start, after, observed);
+    rl.slot_words(idx);
+    let ghost point = rl.points[idx];
+    growing_classify_front_acquire(&rl, start, after, observed, load);
+    assert(load.timestamp == rl.empties[idx]);
+    // A republished front already has `seen_at(point, reader@.seen, msg.stamp)` with `msg.stamp > empties[idx]`.
+    if reader@.republished {
+        assert(orig.front_republished == Some(t));
+        let ghost msg = rl.messages[idx].unwrap();
+        assert(rl.all_points()[idx] == point);
+        point.get_timestamp_monotonic(start, reader@.seen);
+        assert(msg.stamp <= load.timestamp);
+        assert(rl.empties[idx] < msg.stamp);
+        assert(false);
+    }
+    assert(orig.front_republished.is_none());
+    super::chain_first_monotone(key, orig, rgen, wgen);
+    assert(growing_writer_valid(key, orig));
+    assert(t <= parts.writer@.end) by {
+        if rgen == wgen {
+            let wl = life_of(orig, wgen);
+            assert(wl == rl);
+            if !orig.writer@.reserved {
+                assert(wl.end == orig.writer@.end);
+            } else if !orig.writer_meta@.growing {
+                assert(wl.end == orig.writer@.end + 1);
+                assert(wl.state(orig.writer@.end) is Claimed);
+                assert(!(wl.state(orig.writer@.end) is Retired));
+            } else if wl.frozen.is_some() {
+                assert(wl.frozen == Some(orig.writer@.end));
+            } else {
+                assert(wl.consumed == orig.writer@.end);
+            }
+        } else {
+            assert(rl.consumed <= life_of(orig, wgen).key.first);
+            assert(2 * life_of(orig, wgen).key.first <= orig.writer@.tickets.positions().tail);
+            assert(orig.writer@.end == orig.writer@.tickets.positions().tail / 2 + orig.released);
+        }
+    };
+    let tracked (mut reg_auth, pending) = parts.journal;
+    let tracked empty_obs = if t == parts.writer@.end {
+        if rgen == wgen {
+            point.get_timestamp_monotonic(start, rl.floor);
+            assert(point.get_timestamp(start).is_some());
+            assert(point.get_timestamp(start).unwrap() <= rl.empties[idx]);
+        } else {
+            assert(rgen < wgen);
+            let ghost ngen = (rgen + 1) as nat;
+            super::chain_first_monotone(key, orig, ngen, wgen);
+            assert(rl.frozen == Some(life_of(orig, ngen).key.first));
+            assert(t == rl.frozen.unwrap());
+            assert(rl.state(t) is Linked);
+            assert(handoff_meta_matches(key, orig, rgen, orig.handoff_meta@[rgen]));
+            let ghost rmeta_ho = orig.handoff_meta@[rgen];
+            let ghost rmsg = rl.messages[idx].unwrap();
+            assert(rmsg.stamp == rmeta_ho.link_stamp && rmsg.message == rmeta_ho.link_view);
+            assert(rl.empties[idx] < rmsg.stamp);
+            if start.contains(rmeta_ho.link_view) {
+                point.get_timestamp_monotonic(start, rmeta_ho.link_view);
+                assert(rmsg.stamp <= load.timestamp);
+                assert(false);
+            }
+            super::chain_link_views_monotone(key, orig, rgen, (wgen - 1) as nat);
+            let ghost last_lv = orig.handoff_meta@[(wgen - 1) as nat].link_view;
+            assert(parts.writer_meta@.prev_link_view == Some(last_lv));
+            if start.contains(last_lv) {
+                ThreadView::contains_trans(start, last_lv, rmeta_ho.link_view);
+                assert(false);
+            }
+        }
+        record_empty_unpublished(pub_inst, &mut reg_auth, t, start)
+    } else {
+        assert(t < parts.writer@.end);
+        if rgen == wgen || t < rl.frozen.unwrap() {
+            assert(t < rl.end) by {
+                if rgen == wgen {
+                    assert(t < orig.writer@.end <= rl.end);
+                } else {
+                    assert(t < rl.frozen.unwrap() < rl.end);
+                }
+            };
+            assert(rl.live(t));
+            assert(rl.state(t) is Published) by {
+                assert(rl.rights_valid());
+                assert(rl.marks.contains_key(t));
+                assert(rl.links_consistent());
+                assert(!(rl.state(t) is Retired));
+                assert(!(rl.state(t) is Loaned));
+                assert(!(rl.state(t) is Taken));
+                if rgen == wgen {
+                    assert(rl.frozen matches Some(fr) ==> fr == orig.writer@.end);
+                    assert(rl.frozen matches Some(fr) ==> t != fr);
+                    assert(!rl.state(t).at_link());
+                    assert(!(rl.state(t) is Claimed));
+                    assert(!(rl.state(t) is Freezing));
+                    assert(!(rl.state(t) is Linked));
+                } else {
+                    assert(rl.frozen == Some(life_of(orig, (rgen + 1) as nat).key.first));
+                    assert(t != rl.frozen.unwrap());
+                    assert(!rl.state(t).at_link());
+                    assert(!(rl.state(t) is Claimed));
+                }
+            };
+            assert(rl.records.contains_key(t));
+            assert(pending.contains_key(t));
+            let ghost msg = rl.message(t).unwrap();
+            assert(rl.messages[idx] == Some(msg));
+            assert(pending[t].1@.message == msg);
+            if start.contains(msg.message) {
+                point.get_timestamp_monotonic(start, msg.message);
+                assert(msg.stamp <= load.timestamp);
+                assert(rl.empties[idx] < msg.stamp);
+                assert(false);
+            }
+            record_empty_published(pub_inst, &mut reg_auth, pending.tracked_borrow(t), start)
+        } else {
+            assert(rgen < wgen);
+            let ghost ngen = (rgen + 1) as nat;
+            assert(rl.frozen == Some(life_of(orig, ngen).key.first));
+            assert(t == rl.frozen.unwrap());
+            assert(rl.state(t) is Linked);
+            assert(handoff_meta_matches(key, orig, rgen, orig.handoff_meta@[rgen]));
+            let ghost rmeta_ho = orig.handoff_meta@[rgen];
+            let ghost rmsg = rl.messages[idx].unwrap();
+            assert(rmsg.stamp == rmeta_ho.link_stamp && rmsg.message == rmeta_ho.link_view);
+            assert(rl.empties[idx] < rmsg.stamp);
+            if start.contains(rmeta_ho.link_view) {
+                point.get_timestamp_monotonic(start, rmeta_ho.link_view);
+                assert(rmsg.stamp <= load.timestamp);
+                assert(false);
+            }
+            assert(growing_life_valid(key, orig, ngen));
+            let ghost next_lf = life_of(orig, ngen);
+            assert(next_lf.key.first == t && next_lf.consumed == t);
+            assert(next_lf.hold() is Free);
+            assert(t < next_lf.end) by {
+                if ngen < wgen {
+                    assert(next_lf.frozen matches Some(nf) && next_lf.key.first < nf);
+                    let ghost nf = next_lf.frozen.unwrap();
+                    assert(next_lf.live(nf));
+                } else {
+                    assert(ngen == wgen);
+                    assert(t < orig.writer@.end <= next_lf.end);
+                }
+            };
+            assert(next_lf.state(t) is Published) by {
+                assert(next_lf.live(t));
+                assert(next_lf.rights_valid());
+                assert(next_lf.marks.contains_key(t));
+                assert(next_lf.links_consistent());
+                assert(!(next_lf.state(t) is Retired));
+                assert(!(next_lf.state(t) is Loaned));
+                assert(!(next_lf.state(t) is Taken));
+                if ngen < wgen {
+                    assert(next_lf.frozen matches Some(nf) && t < nf);
+                    assert(!next_lf.state(t).at_link());
+                    assert(!(next_lf.state(t) is Claimed));
+                } else {
+                    assert(ngen == wgen);
+                    assert(next_lf.frozen matches Some(fr) ==> fr == orig.writer@.end);
+                    assert(next_lf.frozen matches Some(fr) ==> t != fr);
+                    assert(!next_lf.state(t).at_link());
+                    assert(!(next_lf.state(t) is Claimed));
+                    assert(!(next_lf.state(t) is Freezing));
+                    assert(!(next_lf.state(t) is Linked));
+                }
+            };
+            assert(next_lf.records.contains_key(t));
+            assert(pending.contains_key(t));
+            let ghost pub_msg = next_lf.message(t).unwrap();
+            assert(pending[t].1@.message == pub_msg);
+            assert(pub_msg.message.contains(rmeta_ho.link_view));
+            if start.contains(pub_msg.message) {
+                ThreadView::contains_trans(start, pub_msg.message, rmeta_ho.link_view);
+                assert(false);
+            }
+            record_empty_published(pub_inst, &mut reg_auth, pending.tracked_borrow(t), start)
+        }
+    };
+    parts.journal = (reg_auth, pending);
     let ghost inst = rl.instance;
     parts.lives.tracked_insert(rgen, (rl.pack(), (Ghost((inst, rmeta@.share_id, rmeta@.marker_claim)), rl_reader)));
     assert(parts.lives.dom() =~= orig.lives.dom());
     assert(life_of(parts, rgen) == rl);
     assert(parts.lives[rgen].1 == orig.lives[rgen].1);
-    assert forall |g: nat| #[trigger] parts.lives.contains_key(g) <==> rgen <= g <= parts.writer_meta@.generation by {
-        assert(orig.lives.contains_key(g) <==> rgen <= g <= orig.writer_meta@.generation);
+    assert forall |g: nat| #[trigger] parts.lives.contains_key(g) <==> rgen <= g <= wgen by {
+        assert(orig.lives.contains_key(g) <==> rgen <= g <= wgen);
     };
-    assert forall |g: nat| #[trigger] parts.entry_bounds.contains_key(g) <==> rgen <= g <= parts.writer_meta@.generation by {
-        assert(orig.entry_bounds.contains_key(g) <==> rgen <= g <= orig.writer_meta@.generation);
+    assert forall |g: nat| #[trigger] parts.entry_bounds.contains_key(g) <==> rgen <= g <= wgen by {
+        assert(orig.entry_bounds.contains_key(g) <==> rgen <= g <= wgen);
     };
-    assert forall |g: nat| #[trigger] parts.retired.contains_key(g) <==> rgen <= g <= parts.writer_meta@.generation by {
-        assert(orig.retired.contains_key(g) <==> rgen <= g <= orig.writer_meta@.generation);
+    assert forall |g: nat| #[trigger] parts.retired.contains_key(g) <==> rgen <= g <= wgen by {
+        assert(orig.retired.contains_key(g) <==> rgen <= g <= wgen);
     };
     let ghost min_g = match parts.pending_handoff { Some((pg, _)) => pg, None => rgen };
-    assert forall |g: nat| #[trigger] parts.handoff_meta@.contains_key(g) <==> min_g <= g < parts.writer_meta@.generation by {
-        assert(orig.handoff_meta@.contains_key(g) <==> min_g <= g < orig.writer_meta@.generation);
+    assert forall |g: nat| #[trigger] parts.handoff_meta@.contains_key(g) <==> min_g <= g < wgen by {
+        assert(orig.handoff_meta@.contains_key(g) <==> min_g <= g < wgen);
     };
-    assert forall |g: nat| rgen <= g < parts.writer_meta@.generation implies
+    assert forall |g: nat| rgen <= g < wgen implies
         #[trigger] handoff_meta_matches(key, parts, g, parts.handoff_meta@[g]) by {
         assert(handoff_meta_matches(key, orig, g, orig.handoff_meta@[g]));
         assert(life_of(parts, g) == life_of(orig, g));
         assert(life_of(parts, (g + 1) as nat) == life_of(orig, (g + 1) as nat));
     };
-    assert forall |g: nat| rgen <= g <= parts.writer_meta@.generation implies
+    assert forall |g: nat| rgen <= g <= wgen implies
         #[trigger] growing_life_valid(key, parts, g) by {
         assert(growing_life_valid(key, orig, g));
         assert(life_of(parts, g) == life_of(orig, g));
         assert(parts.entry_bounds[g] == orig.entry_bounds[g]);
         assert(parts.retired[g] == orig.retired[g]);
         assert(parts.head == orig.head);
-        assert(parts.journal == orig.journal);
+        assert(parts.journal.1 == orig.journal.1);
         assert(parts.writer@.end == orig.writer@.end);
-        if g < parts.writer_meta@.generation {
+        if g < wgen {
             assert(life_of(parts, (g + 1) as nat) == life_of(orig, (g + 1) as nat));
         }
     };
     assert(growing_writer_valid(key, parts));
-    parts
+    (parts, empty_obs)
 }
 
 /// Lends the published front record and claims its FIFO journal receipt on a full Acquire load.
@@ -722,6 +924,7 @@ pub(in crate::queues) proof fn growing_lend_front<R: Objective, E: Objective, V>
                 &&& lf.records[p] matches Some(r2)
                 &&& parts.journal.1.contains_key(p)
                 &&& key.registry matches Some(rg)
+                &&& (g > rgen ==> lf.message(p).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(p) {
                     stored_matches_item(parts.journal.1[p], rg, p, lf.key.cells[pi as int], r2, key.same_item)
                 } else {
@@ -897,6 +1100,7 @@ pub(in crate::queues) proof fn growing_give_back_front<R: Objective, E: Objectiv
                 &&& lf.records[p] matches Some(r2)
                 &&& parts.journal.1.contains_key(p)
                 &&& key.registry matches Some(rg)
+                &&& (g > rgen ==> lf.message(p).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(p) {
                     stored_matches_item(parts.journal.1[p], rg, p, lf.key.cells[pi as int], r2, key.same_item)
                 } else {
@@ -1323,6 +1527,27 @@ pub(in crate::queues) proof fn growing_take_front<R: Objective, E: Objective, V>
     if wgen == rgen {
         assert(before_rl.state(t) is Loaned);
         assert(rl.state(t) is Taken);
+        assert forall |et: int, ev: ThreadView| #[trigger] registry_empties(parts.journal.0).contains((et, ev)) implies {
+            let eidx = rl.key.index(et);
+            &&& et <= parts.writer@.end
+            &&& (et == parts.writer@.end ==> {
+                ||| (rl.all_points()[eidx].get_timestamp(ev) matches Some(s) && s <= rl.empties[eidx])
+                ||| (parts.writer_meta@.prev_link_view matches Some(lv) && !ev.contains(lv))
+            })
+        } by {
+            if et == parts.writer@.end {
+                let eidx = rl.key.index(et);
+                if before_rl.all_points()[eidx].get_timestamp(ev) matches Some(s) && s <= before_rl.empties[eidx] {
+                    rl.all_points()[eidx].get_timestamp_loc(before_rl.all_points()[eidx], ev);
+                    if eidx == before_rl.key.index(t) {
+                        before_rl.slot_words(eidx);
+                        ThreadView::contains_trans(start, prior_r.seen, before_rl.floor);
+                        before_rl.points[eidx].get_timestamp_monotonic(start, before_rl.floor);
+                        assert(before_rl.empties[eidx] < clear.timestamp);
+                    }
+                }
+            }
+        };
     }
     assert(growing_writer_valid(key, parts));
     (parts, held)
@@ -1651,6 +1876,7 @@ pub(in crate::queues) proof fn growing_republish_front<R: Objective, E: Objectiv
                 &&& lf.records[p] matches Some(r2)
                 &&& parts.journal.1.contains_key(p)
                 &&& key.registry matches Some(rg)
+                &&& (g > rgen ==> lf.message(p).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& stored_matches(parts.journal.1[p], rg, Publication {
                     ticket: p, cell: lf.key.cells[pi as int], message: lf.message(p).unwrap(), payload: r2,
                 })
@@ -1664,7 +1890,27 @@ pub(in crate::queues) proof fn growing_republish_front<R: Objective, E: Objectiv
     if wgen == rgen {
         assert(before_rl.state(t) is Taken);
         assert(rl.state(t) is Published);
+        assert forall |et: int, ev: ThreadView| #[trigger] registry_empties(parts.journal.0).contains((et, ev)) implies {
+            let eidx = rl.key.index(et);
+            &&& et <= parts.writer@.end
+            &&& (et == parts.writer@.end ==> {
+                ||| (rl.all_points()[eidx].get_timestamp(ev) matches Some(s) && s <= rl.empties[eidx])
+                ||| (parts.writer_meta@.prev_link_view matches Some(lv) && !ev.contains(lv))
+            })
+        } by {
+            if et == parts.writer@.end {
+                let eidx = rl.key.index(et);
+                if before_rl.all_points()[eidx].get_timestamp(ev) matches Some(s) && s <= before_rl.empties[eidx] {
+                    rl.all_points()[eidx].get_timestamp_loc(before_rl.all_points()[eidx], ev);
+                }
+            }
+        };
     }
+    let ghost tidx = before_rl.key.index(t);
+    before_rl.key.index_is_mod(t);
+    rl.slot_words(tidx);
+    assert(rl.all_points()[tidx] == point);
+    assert(seen_at(rl.all_points()[tidx], after, store.timestamp));
     assert(growing_writer_valid(key, parts));
     parts
 }
@@ -1711,6 +1957,7 @@ pub(in crate::queues) proof fn growing_read_link<R: Objective, E: Objective, V>(
             load.timestamp, load.message_view),
     ensures
         growing_spsc_valid(key, out.0),
+        !old(reader)@.republished,
         out.0.pending_handoff == Some((old(rmeta)@.generation, out.2@)),
         final(reader).id() == old(reader).id(),
         final(reader)@ == (ReaderProgress {
@@ -1802,6 +2049,14 @@ pub(in crate::queues) proof fn growing_read_link<R: Objective, E: Objective, V>(
     };
     parts.head.word().get_timestamp_monotonic(after, prior_r.seen);
     let tracked handoff = rl.read_link(&rl_reader, load, start, after, observed);
+    assert(!prior_r.republished) by {
+        if prior_r.republished {
+            assert(orig.front_republished == Some(t));
+            assert(before_rl.state(t) is Published);
+            assert(before_rl.state(t) is Linked);
+            assert(false);
+        }
+    };
     // Because `before_rl` has `state(t) is Linked`, `rgen < wgen`.
     assert(rgen < wgen) by {
         if rgen == wgen {
@@ -2020,6 +2275,10 @@ pub(in crate::queues) proof fn growing_commit_head<R: Objective, E: Objective, V
     ThreadView::contains_trans(write.message_view, prior_r.seen, rl.floor);
     if !prior_r.loaned() {
         ThreadView::contains_trans(after, prior_r.seen, parts.consumer_park_token@.unwrap().0);
+    }
+    if let Some(ft) = parts.front_republished {
+        let ghost fidx = rl.key.index(ft);
+        rl.all_points()[fidx].get_timestamp_monotonic(after, prior_r.seen);
     }
     let ghost new_floor = HeadFloor {
         head: key.head, stamp: write.timestamp, position: 2 * target, seen: after,

@@ -7,7 +7,9 @@ use crate::queues::core::Core;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::publications::record_released;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::publication_registry::{EnqueuedPublication, Publication};
+use crate::queues::verus::publication_registry::{
+    EnqueuedPublication, Publication, registry_empties,
+};
 use core::sync::atomic::Ordering;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
@@ -36,7 +38,7 @@ use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, StoreData};
 use euhedral_weak_memory::atomic_weak::{group_view_history, store_release};
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::cell::CellId;
 
 #[cfg(verus_keep_ghost)]
@@ -210,6 +212,19 @@ impl ByteTag {
                         prior, FULL, release, before, view@);
                     let ghost record = Publication {
                         ticket: progress.end, cell: self.loc(), message, payload: written.payload,
+                    };
+                    assert forall |v: ThreadView| #[trigger] registry_empties(journal.0).contains((progress.end, v)) implies
+                        !v.contains(message.message) by {
+                        let old_cell = all_cells(reserved_cells, loan)[i];
+                        assert(old_cell == (prior, empty));
+                        assert(prior.get_timestamp(v) matches Some(s) && s <= empty@.0);
+                        point.get_timestamp_loc(prior, v);
+                        assert(empty@.0 < release.timestamp);
+                        if v.contains(message.message) {
+                            point.get_timestamp_monotonic(v, message.message);
+                            assert(release.timestamp <= prior.get_timestamp(v).unwrap());
+                            assert(false);
+                        }
                     };
                     let tracked (journal, receipt) = record_released(key, prior_parts, next,
                         journal, registry, key.registry.unwrap(), record);

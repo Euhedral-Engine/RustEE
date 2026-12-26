@@ -155,12 +155,16 @@ held front and growing consumer cursor into the consumer parking protocol
 (restoring any compact word loan and preserving the claimed publication without
 emitting extra native instructions).
 
-The flag records the parking mark at the Release store's timestamp.
-The successful checkout that reads that store takes the matching marked
-reader and, on SPSC queues, reattaches the parked front and growing cursor via
-`attach_spsc_from_queue` so that `peek -> release_claim -> try_consumer -> poll`
-returns the exact same front item across all four bounded/growing and
-tagged/pointer variants.
+The flag records both the parking mark and SPSC reader progress
+`(spsc_ticket, spsc_held_peek, spsc_front_ready)` in `release_marks` at the
+Release store's timestamp (`FlagReleased::spsc_progress()`). Under exclusive
+checkout handoff (`Queue::take_consumer_checkout` /
+`Queue::return_consumer_checkout`), the successful `try_consumer` that reads
+that Release store takes the matching reader and transfers its ticket, held-peek,
+and front-ready state through `Consumer::received_spsc_release` and
+`Consumer::attach_spsc_from_queue`, proving unconditionally that
+`peek -> release_claim -> try_consumer -> poll` returns the exact same front
+item across all four bounded/growing and tagged/pointer variants.
 
 The public single-consumer methods in `queues/queue/spsc.rs` (`poll`, `peek`,
 `drain`, `drain_all`, `drain_while`, `clear`, `drain_to`, `drain_to_inspect`,
@@ -205,19 +209,21 @@ MPMC uses two multi roles. Compact-pointer queues use the same adapters.
 The [shared core](../../src/queues/core.rs) links chunks and publishes slots
 for every combination.
 
-Single-producer and single-consumer operations now compose their tracked handle
+Single-producer and single-consumer operations compose their tracked handle
 rights end-to-end across both `TaggedSlot<T>` and `PointerSlot<T>` and both
 bounded and growing queues (`queues/queue/role_types/single_producer.rs`,
 `queues/queue/role_types/single_consumer.rs`, `queues/queue/spsc.rs`,
 `queues/queue/batch.rs`, `queues/queue/sink.rs`,
 `queues/core/assembly/single_producer.rs`, and
-`queues/core/assembly/single_consumer.rs`). Verified external-module clients in
-[spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs) and
+`queues/core/assembly/single_consumer.rs`). Verified clients in
+[spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs) and crate-root
 [spsc_consumer_client.rs](../../tests/unit/spsc_consumer_client.rs) prove
-FIFO offer/fill/poll/peek/drain/transfer/batch/size contracts, exact `Sink<T>`
-append and refusal rollback across `Vec`, `VecDeque`, `PlainQueue`,
-`Producer<Single>`, and custom sinks, plus `release_claim` and re-checkout
-handoff.
+unconditional ordered FIFO `offer`/`fill`/`poll`/`peek`/`drain`/`drain_while`/
+`clear`/`drain_to`/`drain_to_inspect`/`QueuedBatch`/`size_long` contracts,
+queue-to-queue `drain_to` item preservation through `Producer::borrow_enqueue`,
+custom `RefusingSink<T>` refusal rollback via the blanket `Sink<T>` impl, and
+`peek -> release -> try_consumer -> poll` handoff across all four bounded/growing
+and tagged/pointer variants.
 
 Multi-producer and multi-consumer composition remains a separate queue-level
 proof obligation: multi-producer calls need their shared reservation and chunk

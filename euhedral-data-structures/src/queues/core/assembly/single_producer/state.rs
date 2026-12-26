@@ -410,6 +410,7 @@ pub(super) open spec fn sp_batch_valid<'a, T, S: SlotStorage<T>>(
         &&& r.registry() == state.registry.id()
         &&& r.record().ticket == state.base_writer.end + (i - state.cursor)
         &&& S::item(r.record().payload) == state.input[i]
+        &&& view@.contains(r.record().message.message)
     })
 }
 
@@ -476,6 +477,7 @@ pub(super) open spec fn sp_fill_state_valid<'a, T, S: SlotStorage<T>>(
         &&& enq.registry() == core.spsc_registry_id()
         &&& enq.record().ticket == st.orig_end + i
         &&& S::item(enq.record().payload) == st.incoming[i]
+        &&& view@.contains(enq.record().message.message)
     })
 }
 

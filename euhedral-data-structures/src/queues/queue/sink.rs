@@ -7,8 +7,8 @@ mod trait_def;
 
 #[cfg(verus_keep_ghost)]
 pub use spec::{
-    plain_queue_transfer_appends, producer_transfer_advances, vec_deque_transfer_appends,
-    vec_transfer_appends,
+    plain_queue_transfer_appends, producer_transfer_advances, producer_transfer_published_views,
+    vec_deque_transfer_appends, vec_transfer_appends,
 };
 pub use trait_def::Sink;
 #[cfg(verus_keep_ghost)]

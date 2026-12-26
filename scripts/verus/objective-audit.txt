@@ -400,6 +400,7 @@ euhedral-data-structures/src/queues/verus/ownership.rs Reservation objective
 euhedral-data-structures/src/queues/verus/ownership.rs Slot objective
 euhedral-data-structures/src/queues/verus/ownership.rs Window objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs ClaimedPublication objective
+euhedral-data-structures/src/queues/verus/publication_registry.rs EmptyObservation objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs EnqueuedPublication objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs Publication objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterLease objective
@@ -652,7 +653,12 @@ euhedral-data-structures/src/queues/chunk/spsc_consumer/proof.rs SpscWriteCtx ob
 euhedral-data-structures/src/queues/core/assembly/growing_protocol/consumer_cursor.rs ConsumerCursor contains-negative
 euhedral-data-structures/src/queues/core/assembly/growing_protocol/consumer_cursor.rs ConsumerParkKey objective
 euhedral-data-structures/src/queues/core/assembly/growing_protocol/consumer_cursor.rs SpscActiveFront contains-negative
+euhedral-data-structures/src/queues/core/assembly/single_consumer.rs DrainStep objective
+euhedral-data-structures/src/queues/queue/role_types/single_consumer.rs SpscConsumeTrace objective
 euhedral-data-structures/src/queues/queue/role_types/single_consumer.rs SpscDequeue objective
+euhedral-data-structures/src/queues/queue/role_types/single_consumer.rs SpscDrainTrace objective
+euhedral-data-structures/src/queues/queue/role_types/single_consumer.rs SpscEmptyFront objective
+euhedral-data-structures/src/queues/queue/role_types/single_consumer.rs SpscInspectTrace objective
 euhedral-data-structures/src/queues/queue/role_types/single_consumer.rs SpscPeek objective
 euhedral-data-structures/src/queues/queue/sink.rs TransferStep objective
 euhedral-data-structures/src/queues/queue/sink.rs TransferTrace objective

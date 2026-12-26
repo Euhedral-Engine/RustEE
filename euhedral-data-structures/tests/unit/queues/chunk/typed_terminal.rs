@@ -80,6 +80,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
         second.0.hist().is_singleton(second.1@.0, (vacancy, second.1@.1)),
         second.0.get_timestamp(second.1@.1) matches Some(stamp) && second.1@.0 <= stamp,
         release.order == Ordering::Release, first.hist().is_max_timestamp(release.timestamp),
+        first.get_timestamp(release.message_view) matches Some(stamp) && release.timestamp <= stamp,
         store_insert_history(before, first, message, release.timestamp, release.message_view),
         payload(message), message != vacancy,
         records(0, full, first, FrontMessage { stamp: release.timestamp, word: message, message: release.message_view }),

@@ -121,14 +121,22 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Single, S> {
     open spec fn sink_accepted(
         old_self: &Self,
         new_self: &Self,
-        _item: T,
+        item: T,
         _old_view: ThreadView,
-        _new_view: ThreadView,
+        new_view: ThreadView,
     ) -> bool {
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
         &&& new_self.spsc_registry() == old_self.spsc_registry()
         &&& new_self.spsc_ticket() == old_self.spsc_ticket() + 1
+        &&& (forall |t: int| t != old_self.spsc_ticket() ==>
+            #[trigger] new_self.enqueued_ticket(t) == old_self.enqueued_ticket(t))
+        &&& new_self.enqueued_ticket(old_self.spsc_ticket()) matches Some(enq) && {
+            &&& enq.registry() == old_self.spsc_registry()
+            &&& enq.ticket() == old_self.spsc_ticket()
+            &&& enq.item() == item
+            &&& new_view.contains(enq.published_view())
+        }
     }
 
     open spec fn sink_refused(
@@ -138,10 +146,13 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Single, S> {
         _old_view: ThreadView,
         _new_view: ThreadView,
     ) -> bool {
+        &&& old_self.requested_bounded_capacity().is_some()
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
         &&& new_self.spsc_registry() == old_self.spsc_registry()
         &&& new_self.spsc_ticket() == old_self.spsc_ticket()
+        &&& (forall |t: int| #[trigger] new_self.enqueued_ticket(t)
+            == old_self.enqueued_ticket(t))
     }
 
     proof fn sink_ready_later(&self, before: ThreadView, after: ThreadView) {
@@ -330,7 +341,8 @@ proof fn plain_queue_transfer_appends_trace<T>(
     }
 }
 
-/// Transfers into a single-producer [`Producer`] preserve handle identity and advance its ticket by `items.len()`.
+/// Transfers into a single-producer [`Producer`] preserve handle identity, advance its ticket
+/// by `items.len()`, and bind every transferred ticket to its [`SpscEnqueue`] publication receipt.
 pub proof fn producer_transfer_advances<T, S: SlotStorage<T>>(
     initial: Producer<T, Single, S>,
     final_sink: Producer<T, Single, S>,
@@ -343,10 +355,61 @@ pub proof fn producer_transfer_advances<T, S: SlotStorage<T>>(
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
         final_sink.spsc_registry() == initial.spsc_registry(),
         final_sink.spsc_ticket() == initial.spsc_ticket() + items.len(),
+        forall |t: int| !(initial.spsc_ticket() <= t < initial.spsc_ticket() + items.len()) ==>
+            #[trigger] final_sink.enqueued_ticket(t) == initial.enqueued_ticket(t),
+        forall |i: int| 0 <= i < items.len() ==> {
+            let enq_opt = #[trigger] final_sink.enqueued_ticket(initial.spsc_ticket() + i);
+            &&& enq_opt matches Some(enq)
+            &&& enq.registry() == initial.spsc_registry()
+            &&& enq.ticket() == initial.spsc_ticket() + i
+            &&& enq.item() == items[i]
+        },
 {
     let trace = choose |trace: TransferTrace<T, Producer<T, Single, S>>|
         #[trigger] sink_transferred(initial, final_sink, items, trace);
     producer_transfer_advances_trace(initial, final_sink, items, trace);
+}
+
+/// Transfers into a single-producer [`Producer`] whose step views are covered by `final_view`
+/// also establish `final_view.contains(enq.published_view())` for every transferred ticket.
+pub proof fn producer_transfer_published_views<T, S: SlotStorage<T>>(
+    initial: Producer<T, Single, S>,
+    final_sink: Producer<T, Single, S>,
+    items: Seq<T>,
+    trace: TransferTrace<T, Producer<T, Single, S>>,
+    final_view: ThreadView,
+)
+    requires
+        sink_transferred(initial, final_sink, items, trace),
+        forall |i: int| 0 <= i < items.len() ==>
+            final_view.contains((#[trigger] trace.step_views[i]).1),
+    ensures
+        final_sink.same_handle_as(&initial),
+        final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        final_sink.spsc_registry() == initial.spsc_registry(),
+        final_sink.spsc_ticket() == initial.spsc_ticket() + items.len(),
+        forall |t: int| !(initial.spsc_ticket() <= t < initial.spsc_ticket() + items.len()) ==>
+            #[trigger] final_sink.enqueued_ticket(t) == initial.enqueued_ticket(t),
+        forall |i: int| 0 <= i < items.len() ==> {
+            let enq_opt = #[trigger] final_sink.enqueued_ticket(initial.spsc_ticket() + i);
+            &&& enq_opt matches Some(enq)
+            &&& enq.registry() == initial.spsc_registry()
+            &&& enq.ticket() == initial.spsc_ticket() + i
+            &&& enq.item() == items[i]
+            &&& final_view.contains(enq.published_view())
+        },
+{
+    producer_transfer_advances_trace(initial, final_sink, items, trace);
+    assert forall |i: int| 0 <= i < items.len() implies {
+        let enq_opt = #[trigger] final_sink.enqueued_ticket(initial.spsc_ticket() + i);
+        &&& enq_opt matches Some(enq)
+        &&& final_view.contains(enq.published_view())
+    } by {
+        let step_view = trace.step_views[i];
+        let enq = final_sink.enqueued_ticket(initial.spsc_ticket() + i).unwrap();
+        assert(step_view.1.contains(enq.published_view()));
+        ThreadView::contains_trans(final_view, step_view.1, enq.published_view());
+    };
 }
 
 proof fn producer_transfer_advances_trace<T, S: SlotStorage<T>>(
@@ -362,6 +425,16 @@ proof fn producer_transfer_advances_trace<T, S: SlotStorage<T>>(
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
         final_sink.spsc_registry() == initial.spsc_registry(),
         final_sink.spsc_ticket() == initial.spsc_ticket() + items.len(),
+        forall |t: int| !(initial.spsc_ticket() <= t < initial.spsc_ticket() + items.len()) ==>
+            #[trigger] final_sink.enqueued_ticket(t) == initial.enqueued_ticket(t),
+        forall |i: int| 0 <= i < items.len() ==> {
+            let enq_opt = #[trigger] final_sink.enqueued_ticket(initial.spsc_ticket() + i);
+            &&& enq_opt matches Some(enq)
+            &&& enq.registry() == initial.spsc_registry()
+            &&& enq.ticket() == initial.spsc_ticket() + i
+            &&& enq.item() == items[i]
+            &&& trace.step_views[i].1.contains(enq.published_view())
+        },
     decreases items.len(),
 {
     if items.len() == 0 {
@@ -385,6 +458,23 @@ proof fn producer_transfer_advances_trace<T, S: SlotStorage<T>>(
         if trace.refused.is_some() {
             final_sink.same_handle_trans(&trace.states[n + 1], &initial);
         }
+        assert forall |i: int| 0 <= i < items.len() implies {
+            let enq_opt = #[trigger] final_sink.enqueued_ticket(initial.spsc_ticket() + i);
+            &&& enq_opt matches Some(enq)
+            &&& enq.registry() == initial.spsc_registry()
+            &&& enq.ticket() == initial.spsc_ticket() + i
+            &&& enq.item() == items[i]
+            &&& trace.step_views[i].1.contains(enq.published_view())
+        } by {
+            if i < n {
+                assert(prefix.step_views[i] == trace.step_views[i]);
+                assert(initial.spsc_ticket() + i != trace.states[n].spsc_ticket());
+                assert(trace.states[n + 1].enqueued_ticket(initial.spsc_ticket() + i)
+                    == trace.states[n].enqueued_ticket(initial.spsc_ticket() + i));
+            }
+            assert(final_sink.enqueued_ticket(initial.spsc_ticket() + i)
+                == trace.states[n + 1].enqueued_ticket(initial.spsc_ticket() + i));
+        };
     }
 }
 

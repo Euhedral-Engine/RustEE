@@ -931,6 +931,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             super::spsc_consumer_active(self, out.0.cursor, out.0.held, *final(reader), view@, false),
             out.0.held.is_some() == (old(reader)@.front_parked
                 || (receipt matches Some(r) && r.mark().is_some())),
+            (out.0.held.is_some() || final(reader)@.republished)
+                == (old(reader)@.front_parked
+                    || (receipt matches Some(r) && r.mark().is_some())
+                    || old(reader)@.republished),
             out.1.is_some() == receipt.is_some(),
             out.1 matches Some(r) ==> {
                 &&& r.id() == receipt.unwrap().id()
@@ -1088,6 +1092,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(reader)@.at_published_head(),
             !final(reader)@.parked,
             final(reader)@.front_parked == active.held.is_some(),
+            final(reader)@.republished == old(reader)@.republished,
             final(view)@.contains(old(view)@),
             final(view)@.contains(final(reader)@.seen),
         opens_invariants any

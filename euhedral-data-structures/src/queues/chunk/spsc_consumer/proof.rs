@@ -51,7 +51,7 @@ use crate::queues::verus::growing_spsc::{
     SpscParts, growing_spsc_valid, spsc_bounded, spsc_growing, spsc_into_bounded,
     spsc_into_growing,
 };
-use crate::queues::verus::publication_registry::ClaimedPublication;
+use crate::queues::verus::publication_registry::{ClaimedPublication, EmptyObservation};
 use crate::queues::verus::sp_credit::{published_latest, sees_latest};
 use crate::queues::verus::spsc_front_park::ParkedFrontEntry;
 use core::ptr;
@@ -321,6 +321,7 @@ impl<S: FrontWord> SpscLinkObserved<S> {
 pub(in crate::queues) tracked struct SpscObserveOut<T, S: SpscSlotSpec<T>> {
     pub tracked full: Option<SpscHeldFront<T, S>>,
     pub tracked link: Option<SpscLinkObserved<S>>,
+    pub tracked empty: Option<EmptyObservation>,
 }
 
 /// Common environment matching a consumer's current chunk slots against the unified SPSC invariant.
@@ -422,16 +423,22 @@ pub(in crate::queues) open spec fn spsc_observe_done<T, S: SpscSlotSpec<T>>(
     &&& (state == EMPTY || state == FULL || state == LINK)
     &&& (shared.is_bounded() ==> state != LINK)
     &&& (old_held.is_some() ==> state == FULL)
+    &&& (old_reader@.republished ==> state == FULL)
     &&& (!shared.is_bounded() && old_held.is_none()
         && old_reader@.ticket == old_rmeta.unwrap()@.life_key.first ==> state != LINK)
     &&& match state {
         EMPTY => {
             &&& out.full.is_none() && out.link.is_none()
+            &&& !old_reader@.republished
+            &&& out.empty matches Some(e)
+                && e.registry() == registry.id()
+                && e.ticket() == old_reader@.ticket
+                && e.observed_from() == old_view
             &&& new_reader@ == old_reader@
             &&& new_rmeta == old_rmeta
         }
         FULL => {
-            &&& out.link.is_none()
+            &&& out.link.is_none() && out.empty.is_none()
             &&& out.full matches Some(hf)
             &&& hf.valid_for(shared, registry.id(), slots, new_reader, new_view, need_loan)
             &&& hf.front.ticket == spsc_front_ticket(old_reader)
@@ -450,7 +457,8 @@ pub(in crate::queues) open spec fn spsc_observe_done<T, S: SpscSlotSpec<T>>(
         LINK => {
             &&& !shared.is_bounded()
             &&& old_held.is_none()
-            &&& out.full.is_none()
+            &&& !old_reader@.republished
+            &&& out.full.is_none() && out.empty.is_none()
             &&& out.link matches Some(obs)
             &&& old_rmeta matches Some(orm)
             &&& new_rmeta matches Some(nrm)

@@ -3,6 +3,7 @@
 
 use super::super::trusted_drop::{HeadCommit, forget_head_commit};
 use super::{Core, SlotStorage};
+use crate::queues::SpscEmptyObs;
 use crate::queues::chunk::spsc_ops_types::{
     SpscActiveFront as ErasedSpscActiveFront, SpscClaimed, SpscHeadCursor,
 };
@@ -33,11 +34,15 @@ use crate::queues::chunk::spsc_ops_types::{SpscReaderToken, SpscTicketInstance};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::ReaderProgress;
 #[cfg(verus_keep_ghost)]
+use crate::queues::queue::role_types::{SpscDrainTrace, SpscInspectTrace};
+#[cfg(verus_keep_ghost)]
 use crate::queues::queue::sink::{TransferTrace, sink_transferred};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::bounded_physical::PhysicalInvariant;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_spsc::{GrowingReaderMeta, GrowingReaderToken};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::EmptyObservation;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::represents;
 #[cfg(verus_keep_ghost)]
@@ -50,6 +55,35 @@ use vstd::resource::frac_opt::Frac;
 verus! {
 
 broadcast use group_thread_view_axioms;
+
+/// Ghost outcome of a single SPSC drain step (tuple variants avoid shared VIR field names).
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(F)]
+#[verifier::reject_recursive_types(G)]
+#[allow(dead_code, reason = "proof-only step tag erased from native builds")]
+ghost enum DrainStep<T, F, G> {
+    Empty,
+    Stopped {
+        stop_s0: G,
+        stop_item: T,
+        stop_s1: G,
+    },
+    Consumed {
+        cons_s0: G,
+        cons_item: T,
+        cons_s1: G,
+        cons_c0: F,
+        cons_c1: F,
+    },
+}
+
+type DrainStepResult<T, F, G> = (bool, Ghost<DrainStep<T, F, G>>, Tracked<Option<SpscEmptyObs>>);
+type TransferStepResult<T, I> = (
+    bool,
+    Ghost<TransferStep<T>>,
+    Ghost<Option<(I, T, I)>>,
+    Tracked<Option<SpscEmptyObs>>,
+);
 
 /// Per-iteration verified drain step kept in a `verus!` trait so `sc_drain` carries no loop attribute.
 trait ScDrainStep<T, S: SlotStorage<T>> {
@@ -70,7 +104,7 @@ trait ScDrainStep<T, S: SlotStorage<T>> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(claims): Tracked<&mut Map<int, SpscClaimed<S>>>,
         Ghost(orig_published): Ghost<int>,
-    ) -> (continued: bool)
+    ) -> (res: DrainStepResult<T, F, G>)
         requires
             *old(total) < limit,
             old(head_cursor).valid(),
@@ -109,8 +143,39 @@ trait ScDrainStep<T, S: SlotStorage<T>> {
             final(reader)@.published <= spsc_front_ticket(*final(reader)),
             forall |x: T| #[trigger] call_requires(*final(consume), (x,)),
             forall |x: &T| #[trigger] call_requires(*final(stop), (x,)),
-            continued ==> *final(total) == *old(total) + 1 && final(active).held.is_none(),
-            !continued ==> *final(total) == *old(total),
+            res.0 == (res.1@ is Consumed),
+            res.0 ==> *final(total) == *old(total) + 1 && final(active).held.is_none() && !final(reader)@.republished,
+            !res.0 ==> *final(total) == *old(total),
+            (old(active).held.is_some() || old(reader)@.republished) ==> !(res.1@ is Empty),
+            res.1@ is Empty ==> {
+                &&& *final(consume) == *old(consume)
+                &&& *final(stop) == *old(stop)
+                &&& final(active).held.is_none()
+                &&& !final(reader)@.republished
+                &&& res.2@ matches Some(e)
+                    && e.registry() == core.spsc_registry_id()
+                    && e.ticket() == orig_published + *old(total) as int
+                    && e.observed_from().contains(old(view)@)
+                    && final(view)@.contains(e.observed_from())
+            },
+            res.1@ matches DrainStep::Stopped { stop_s0, stop_item, stop_s1 } ==> {
+                &&& res.2@.is_none()
+                &&& *final(consume) == *old(consume)
+                &&& stop_s0 == *old(stop) && stop_s1 == *final(stop) && stop_s1 == stop_s0
+                &&& final(active).held matches Some(hf)
+                    && S::item(hf.front.claim.record().payload) == stop_item
+            },
+            res.1@ matches DrainStep::Stopped { stop_item, .. } ==>
+                exists |v: &T| *v == stop_item && #[trigger] call_ensures(*old(stop), (v,), true),
+            res.1@ matches DrainStep::Consumed { cons_s0, cons_item, cons_s1, cons_c0, cons_c1 } ==> {
+                &&& res.2@.is_none()
+                &&& cons_s0 == *old(stop) && cons_s1 == *final(stop) && cons_s1 == cons_s0
+                &&& cons_c0 == *old(consume) && cons_c1 == *final(consume) && cons_c1 == cons_c0
+                &&& cons_item == S::item(final(claims)[*old(total) as int].record().payload)
+                &&& call_ensures(cons_c0, (cons_item,), ())
+            },
+            res.1@ matches DrainStep::Consumed { cons_item, .. } ==>
+                exists |v: &T| *v == cons_item && #[trigger] call_ensures(*old(stop), (v,), false),
             forall |i: int| #[trigger] final(claims).contains_key(i) <==> 0 <= i < *final(total) as int,
             forall |i: int| 0 <= i < *old(total) as int ==> final(claims)[i] == old(claims)[i],
             forall |i: int| 0 <= i < *final(total) as int ==> {
@@ -140,7 +205,7 @@ trait ScTransferStep<T, S: SlotStorage<T>> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(claims): Tracked<&mut Map<int, SpscClaimed<S>>>,
         Ghost(orig_published): Ghost<int>,
-    ) -> (res: (bool, Ghost<TransferStep<T>>))
+    ) -> (res: TransferStepResult<T, I>)
         requires
             *old(total) < limit,
             old(head_cursor).valid(),
@@ -181,21 +246,49 @@ trait ScTransferStep<T, S: SlotStorage<T>> {
             final(sink).sink_ready(final(view)@),
             forall |x: &T| #[trigger] call_requires(*final(inspect), (x,)),
             res.0 == (res.1@ is Accepted),
-            res.0 ==> *final(total) == *old(total) + 1,
+            res.0 ==> *final(total) == *old(total) + 1 && !final(reader)@.republished,
             !res.0 ==> *final(total) == *old(total),
+            (old(active).held.is_some() || old(reader)@.republished) ==> !(res.1@ is Empty),
             match res.1@ {
-                TransferStep::Empty => *final(sink) == *old(sink),
+                TransferStep::Empty => {
+                    &&& *final(sink) == *old(sink)
+                    &&& *final(inspect) == *old(inspect)
+                    &&& !final(reader)@.republished
+                    &&& res.2@.is_none()
+                    &&& res.3@ matches Some(e)
+                        && e.registry() == core.spsc_registry_id()
+                        && e.ticket() == orig_published + *old(total) as int
+                        && e.observed_from().contains(old(view)@)
+                        && final(view)@.contains(e.observed_from())
+                }
                 TransferStep::Accepted { accepted_before, accepted_after } => {
+                    &&& res.3@.is_none()
                     &&& accepted_after.contains(accepted_before)
+                    &&& final(view)@.contains(accepted_after)
                     &&& K::sink_accepted(
                         old(sink), final(sink),
                         S::item(final(claims)[*old(total) as int].record().payload),
                         accepted_before, accepted_after,
                     )
+                    &&& res.2@ matches Some(ins)
+                        && ins.0 == *old(inspect)
+                        && ins.2 == *final(inspect)
+                        && ins.2 == ins.0
+                        && ins.1 == S::item(final(claims)[*old(total) as int].record().payload)
+                        && (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
                 }
                 TransferStep::Refused { refused_item, refused_before, refused_after } => {
+                    &&& res.3@.is_none()
+                    &&& final(reader)@.republished
                     &&& refused_after.contains(refused_before)
+                    &&& final(view)@.contains(refused_after)
                     &&& K::sink_refused(old(sink), final(sink), refused_item, refused_before, refused_after)
+                    &&& res.2@ matches Some(ins)
+                        && ins.0 == *old(inspect)
+                        && ins.2 == *final(inspect)
+                        && ins.2 == ins.0
+                        && ins.1 == refused_item
+                        && (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
                 }
             },
             forall |i: int| #[trigger] final(claims).contains_key(i) <==> 0 <= i < *final(total) as int,
@@ -357,7 +450,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(active): Tracked<&mut SpscActiveFront<T, S>>,
             Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> claim: Tracked<Option<SpscClaimed<S>>>
+            -> out: (Tracked<Option<SpscClaimed<S>>>, Tracked<Option<EmptyObservation>>)
         requires
             spsc_consumer_active(
                 self, old(active).cursor, old(active).held, *old(reader), old(view)@, false,
@@ -370,19 +463,28 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ),
             final(active).held.is_none(),
             !final(reader)@.claimed(),
+            !final(reader)@.republished,
             final(reader)@.published == spsc_front_ticket(*final(reader)),
-            result.is_some() == claim@.is_some(),
+            (old(active).held.is_some() || old(reader)@.republished) ==> result.is_some(),
+            result.is_some() == out.0@.is_some(),
+            result.is_none() == out.1@.is_some(),
             match result {
                 Some(v) => {
                     &&& final(reader)@.published == old(reader)@.published + 1
-                    &&& claim@ matches Some(c)
+                    &&& out.0@ matches Some(c)
                     &&& c.registry() == self.spsc_registry_id()
                     &&& c.record().ticket == old(reader)@.published
                     &&& S::item(c.record().payload) == v
                 }
                 None => {
                     &&& old(active).held.is_none()
+                    &&& !old(reader)@.republished
                     &&& final(reader)@.published == old(reader)@.published
+                    &&& out.1@ matches Some(e)
+                        && e.registry() == self.spsc_registry_id()
+                        && e.ticket() == old(reader)@.published
+                        && e.observed_from().contains(old(view)@)
+                        && final(view)@.contains(e.observed_from())
                 }
             },
         opens_invariants any
@@ -403,17 +505,20 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.head_word()
                 .sc_load_spsc_head::<S::Record, S::Vacancy, S::MarkerWord>()
         };
-        proof! {
+        proof_decl! {
             spsc_consumer_active_later(self, active.cursor, active.held, *reader, orig_view, view@, false);
+            let tracked sel_empty;
         }
         let slot_chunk = unsafe {
             proof_with! {
                 Tracked(&mut *active), Tracked(&mut *reader), Tracked(&mut *view), Ghost(false)
+                => Tracked(sel_empty)
             }
             self.sc_slot_spsc(head)
         };
         proof_decl! {
             let tracked mut out_claim: Option<SpscClaimed<S>> = None;
+            let tracked mut out_empty: Option<EmptyObservation> = None;
         }
         let result = if let Some((chunk_ptr, idx)) = slot_chunk {
             proof_decl! {
@@ -494,10 +599,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
             Some(item)
         } else {
-            proof! { ThreadView::contains_trans(view@, _head_sample.after, orig_view); }
+            proof! {
+                let tracked e = sel_empty.tracked_unwrap();
+                ThreadView::contains_trans(e.observed_from(), _head_sample.after, orig_view);
+                ThreadView::contains_trans(view@, _head_sample.after, orig_view);
+                out_empty = Some(e);
+            }
             None
         };
-        proof_with! { |= Tracked(out_claim) }
+        proof_with! { |= (Tracked(out_claim), Tracked(out_empty)) }
         result
     }
 
@@ -512,6 +622,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(active): Tracked<&mut SpscActiveFront<T, S>>,
             Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>
+            -> empty: Tracked<Option<EmptyObservation>>
         requires
             spsc_consumer_active(
                 self, old(active).cursor, old(active).held, *old(reader), old(view)@, false,
@@ -525,8 +636,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ),
             final(reader)@.published == old(reader)@.published,
             final(reader)@.published == spsc_front_ticket(*final(reader)),
-            old(active).held.is_some() ==> selected.is_some(),
+            (old(active).held.is_some() || old(reader)@.republished) ==> selected.is_some(),
             selected.is_some() == final(active).held.is_some(),
+            selected.is_none() == empty@.is_some(),
+            !final(reader)@.republished,
             match selected {
                 Some((chunk_ptr, idx)) => {
                     &&& final(active).held matches Some(hf)
@@ -536,7 +649,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& hf.front.claim.registry() == self.spsc_registry_id()
                     &&& hf.front.claim.record().ticket == old(reader)@.published
                 }
-                None => !final(reader)@.claimed(),
+                None => {
+                    &&& !final(reader)@.claimed()
+                    &&& empty@ matches Some(e)
+                        && e.registry() == self.spsc_registry_id()
+                        && e.ticket() == old(reader)@.published
+                        && e.observed_from().contains(old(view)@)
+                        && final(view)@.contains(e.observed_from())
+                }
             },
         opens_invariants any
     )]
@@ -557,16 +677,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.head_word()
                 .sc_load_spsc_head::<S::Record, S::Vacancy, S::MarkerWord>()
         };
-        proof! {
+        proof_decl! {
             spsc_consumer_active_later(self, active.cursor, active.held, *reader, orig_view, view@, false);
+            let tracked sel_empty;
         }
         let slot_chunk = unsafe {
             proof_with! {
                 Tracked(&mut *active), Tracked(&mut *reader), Tracked(&mut *view), Ghost(true)
+                => Tracked(sel_empty)
             }
             self.sc_slot_spsc(head)
         };
-        if let Some((chunk_ptr, idx)) = slot_chunk {
+        proof_decl! {
+            let tracked mut out_empty: Option<EmptyObservation> = None;
+        }
+        let result = if let Some((chunk_ptr, idx)) = slot_chunk {
             proof! {
                 ThreadView::contains_trans(view@, _head_sample.after, orig_view);
                 let tracked (_, registry) = self.borrow_spsc_invariant();
@@ -578,9 +703,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
             Some((chunk_ptr, idx))
         } else {
-            proof! { ThreadView::contains_trans(view@, _head_sample.after, orig_view); }
+            proof! {
+                let tracked e = sel_empty.tracked_unwrap();
+                ThreadView::contains_trans(e.observed_from(), _head_sample.after, orig_view);
+                ThreadView::contains_trans(view@, _head_sample.after, orig_view);
+                out_empty = Some(e);
+            }
             None
-        }
+        };
+        proof_with! { |= Tracked(out_empty) }
+        result
     }
 
     /// Borrows the first item if its slot is published.
@@ -597,7 +729,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(active): Tracked<&'a mut SpscActiveFront<T, S>>,
             Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&'a mut ViewSeen>
-            -> claim: Tracked<Option<&'a SpscClaimed<S>>>
+            -> out: (Tracked<Option<&'a SpscClaimed<S>>>, Tracked<Option<EmptyObservation>>)
         requires
             spsc_consumer_active(
                 self, old(active).cursor, old(active).held, *old(reader), old(view)@, false,
@@ -611,26 +743,36 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ),
             final(reader)@.published == old(reader)@.published,
             final(reader)@.published == spsc_front_ticket(*final(reader)),
-            old(active).held.is_some() ==> result.is_some(),
+            (old(active).held.is_some() || old(reader)@.republished) ==> result.is_some(),
             result.is_some() == final(active).held.is_some(),
-            result.is_some() == claim@.is_some(),
+            result.is_some() == out.0@.is_some(),
+            result.is_none() == out.1@.is_some(),
+            !final(reader)@.republished,
             match result {
                 Some(r) => {
                     &&& final(active).held matches Some(hf)
-                    &&& claim@ matches Some(c)
+                    &&& out.0@ matches Some(c)
                     &&& *c == hf.front.claim
                     &&& c.registry() == self.spsc_registry_id()
                     &&& c.record().ticket == old(reader)@.published
                     &&& *r == S::item(c.record().payload)
                     &&& *r == S::spsc_readable_item(hf.front.readable)
                 }
-                None => !final(reader)@.claimed(),
+                None => {
+                    &&& !final(reader)@.claimed()
+                    &&& out.1@ matches Some(e)
+                        && e.registry() == self.spsc_registry_id()
+                        && e.ticket() == old(reader)@.published
+                        && e.observed_from().contains(old(view)@)
+                        && final(view)@.contains(e.observed_from())
+                }
             },
         opens_invariants any
     )]
     pub(in crate::queues) unsafe fn sc_peek<'a>(&'a self) -> Option<&'a T> {
+        proof_decl! { let tracked sel_empty; }
         let selected = unsafe {
-            proof_with! { Tracked(&mut *active), Tracked(&mut *reader), Tracked(&mut *view) }
+            proof_with! { Tracked(&mut *active), Tracked(&mut *reader), Tracked(&mut *view) => Tracked(sel_empty) }
             self.sc_peek_select()
         };
         proof_decl! {
@@ -670,7 +812,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         } else {
             None
         };
-        proof_with! { |= Tracked(out_claim) }
+        proof_with! { |= (Tracked(out_claim), Tracked(sel_empty)) }
         result
     }
 
@@ -688,14 +830,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(active): Tracked<&mut SpscActiveFront<T, S>>,
             Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> claims: Tracked<Map<int, SpscClaimed<S>>>
+            -> out: (
+                Tracked<Map<int, SpscClaimed<S>>>,
+                Ghost<SpscDrainTrace<T, F, G>>,
+                Tracked<Option<EmptyObservation>>,
+            )
         requires
             spsc_consumer_active(
                 self, old(active).cursor, old(active).held, *old(reader), old(view)@, false,
             ),
             old(reader)@.published == spsc_front_ticket(*old(reader)),
-            forall |x: T| #[trigger] call_requires(*old(consume), (x,)),
-            forall |x: &T| #[trigger] call_requires(*old(stop), (x,)),
+            limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
+            limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
         ensures
             final(view)@.contains(old(view)@),
             spsc_consumer_active(
@@ -704,14 +850,52 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             total <= limit,
             final(reader)@.published == old(reader)@.published + total as int,
             final(reader)@.published == spsc_front_ticket(*final(reader)),
-            forall |x: T| #[trigger] call_requires(*final(consume), (x,)),
-            forall |x: &T| #[trigger] call_requires(*final(stop), (x,)),
-            forall |i: int| #[trigger] claims@.contains_key(i) <==> 0 <= i < total as int,
+            limit == 0 || (forall |x: T| #[trigger] call_requires(*final(consume), (x,))),
+            limit == 0 || (forall |x: &T| #[trigger] call_requires(*final(stop), (x,))),
+            forall |i: int| #[trigger] out.0@.contains_key(i) <==> 0 <= i < total as int,
             forall |i: int| 0 <= i < total as int ==> {
-                let c = #[trigger] claims@[i];
+                let c = #[trigger] out.0@[i];
                 &&& c.registry() == self.spsc_registry_id()
                 &&& c.record().ticket == old(reader)@.published + i
             },
+            out.1@.deliveries.len() == total as int,
+            forall |i: int| 0 <= i < total as int ==> {
+                let d = #[trigger] out.1@.deliveries[i];
+                &&& d.0 == if i == 0 { *old(consume) } else { out.1@.deliveries[i - 1].2 }
+                &&& d.0 == *old(consume)
+                &&& d.2 == *old(consume)
+                &&& d.1 == S::item(out.0@[i].record().payload)
+                &&& call_ensures(d.0, (d.1,), ())
+            },
+            total as int <= out.1@.checked.len() <= total as int + 1,
+            limit == 0 ==> out.1@.checked.len() == 0,
+            total == limit ==> out.1@.checked.len() == total as int,
+            forall |i: int| 0 <= i < out.1@.checked.len() ==> {
+                let c = #[trigger] out.1@.checked[i];
+                &&& c.0 == if i == 0 { *old(stop) } else { out.1@.checked[i - 1].3 }
+                &&& c.0 == *old(stop)
+                &&& c.3 == *old(stop)
+                &&& c.2 == (i == total as int)
+                &&& (exists |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), c.2))
+                &&& (i < total as int ==> c.1 == S::item(out.0@[i].record().payload))
+            },
+            out.1@.checked.len() == total as int + 1 ==> {
+                &&& total < limit
+                &&& out.1@.checked[total as int].2
+                &&& final(active).held matches Some(hf)
+                    && S::item(hf.front.claim.record().payload) == out.1@.checked[total as int].1
+            },
+            out.2@.is_some() <==> (total < limit && out.1@.checked.len() == total as int),
+            out.2@ matches Some(e) ==> {
+                &&& e.registry() == self.spsc_registry_id()
+                &&& e.ticket() == old(reader)@.published + total as int
+                &&& e.observed_from().contains(old(view)@)
+                &&& final(view)@.contains(e.observed_from())
+                &&& final(active).held.is_none()
+                &&& !final(reader)@.republished
+            },
+            (limit > 0 && (old(active).held.is_some() || old(reader)@.republished))
+                ==> (total > 0 || out.1@.checked.len() == 1),
         opens_invariants any
     )]
     pub(in crate::queues) unsafe fn sc_drain<F: FnMut(T), G: FnMut(&T) -> bool>(
@@ -724,6 +908,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked (shared, _) = self.borrow_spsc_invariant();
             let ghost orig_view = view@;
             let ghost orig_pub = reader@.published;
+            let ghost orig_consume = *consume;
+            let ghost orig_stop = *stop;
+            let ghost orig_front_ready = active.held.is_some() || reader@.republished;
+            let ghost mut deliveries = Seq::<(F, T, F)>::empty();
+            let ghost mut checked = Seq::<(G, T, bool, G)>::empty();
+            let tracked mut empty_obs: Option<EmptyObservation> = None;
             let tracked mut head_cursor;
             let ghost _head_sample;
             let tracked mut claims = Map::<int, SpscClaimed<S>>::tracked_empty();
@@ -746,6 +936,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let mut total = 0u64;
         verus_exec_expr! {
             while total < limit
+                invariant_except_break
+                    empty_obs.is_none(),
+                    checked.len() == total as int,
+                    total == 0 ==> (active.held.is_some() || reader@.republished) == orig_front_ready,
                 invariant
                     total <= limit,
                     view@.contains(orig_view),
@@ -760,26 +954,96 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     spsc_consumer_active(self, active.cursor, active.held, *reader, view@, false),
                     spsc_front_ticket(*reader) == orig_pub + total as int,
                     reader@.published <= spsc_front_ticket(*reader),
-                    forall |x: T| #[trigger] call_requires(*consume, (x,)),
-                    forall |x: &T| #[trigger] call_requires(*stop, (x,)),
+                    limit == 0 || (forall |x: T| #[trigger] call_requires(*consume, (x,))),
+                    limit == 0 || (forall |x: &T| #[trigger] call_requires(*stop, (x,))),
                     forall |i: int| #[trigger] claims.contains_key(i) <==> 0 <= i < total as int,
                     forall |i: int| 0 <= i < total as int ==> {
                         let c = #[trigger] claims[i];
                         &&& c.registry() == self.spsc_registry_id()
                         &&& c.record().ticket == orig_pub + i
                     },
+                    deliveries.len() == total as int,
+                    *consume == orig_consume,
+                    *consume == if total == 0 { orig_consume } else { deliveries[total as int - 1].2 },
+                    forall |i: int| 0 <= i < total as int ==> {
+                        let d = #[trigger] deliveries[i];
+                        &&& d.0 == if i == 0 { orig_consume } else { deliveries[i - 1].2 }
+                        &&& d.0 == orig_consume
+                        &&& d.2 == orig_consume
+                        &&& d.1 == S::item(claims[i].record().payload)
+                        &&& call_ensures(d.0, (d.1,), ())
+                    },
+                    total as int <= checked.len() <= total as int + 1,
+                    limit == 0 ==> checked.len() == 0,
+                    total == limit ==> checked.len() == total as int,
+                    *stop == orig_stop,
+                    *stop == if checked.len() == 0 { orig_stop } else { checked[checked.len() - 1].3 },
+                    forall |i: int| 0 <= i < checked.len() ==> {
+                        let c = #[trigger] checked[i];
+                        &&& c.0 == if i == 0 { orig_stop } else { checked[i - 1].3 }
+                        &&& c.0 == orig_stop
+                        &&& c.3 == orig_stop
+                        &&& c.2 == (i == total as int)
+                        &&& (exists |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), c.2))
+                        &&& (i < total as int ==> c.1 == S::item(claims[i].record().payload))
+                    },
+                    checked.len() == total as int + 1 ==> {
+                        &&& total < limit
+                        &&& checked[total as int].2
+                        &&& active.held matches Some(hf)
+                            && S::item(hf.front.claim.record().payload) == checked[total as int].1
+                    },
+                    empty_obs matches Some(e) ==> {
+                        &&& total < limit
+                        &&& checked.len() == total as int
+                        &&& e.registry() == self.spsc_registry_id()
+                        &&& e.ticket() == orig_pub + total as int
+                        &&& e.observed_from().contains(orig_view)
+                        &&& view@.contains(e.observed_from())
+                        &&& active.held.is_none()
+                        &&& !reader@.republished
+                    },
+                ensures
+                    empty_obs.is_some() <==> (total < limit && checked.len() == total as int),
+                    (limit > 0 && orig_front_ready) ==> (total > 0 || checked.len() == 1),
                 decreases limit - total,
             {
                 let ghost iter_view = view@;
+                let ghost iter_total = total;
                 // SAFETY: The sole consumer owns the active SPSC cursor.
-                let more = unsafe {
+                let (more, _step, _step_empty) = unsafe {
                     Self::sc_drain_step(
                         self, consume, stop, &mut commit.head, &mut total, limit,
                         Tracked(&mut head_cursor), Tracked(&mut *active), Tracked(&mut *reader),
                         Tracked(&mut *view), Tracked(&mut claims), Ghost(orig_pub),
                     )
                 };
-                proof { ThreadView::contains_trans(view@, iter_view, orig_view); }
+                proof {
+                    ThreadView::contains_trans(view@, iter_view, orig_view);
+                    match _step@ {
+                        DrainStep::Empty => {
+                            let tracked e = _step_empty.get().tracked_unwrap();
+                            ThreadView::contains_trans(e.observed_from(), iter_view, orig_view);
+                            empty_obs = Some(e);
+                        }
+                        DrainStep::Stopped { stop_s0, stop_item, stop_s1 } => {
+                            checked = checked.push((stop_s0, stop_item, true, stop_s1));
+                            assert(checked[iter_total as int] == (stop_s0, stop_item, true, stop_s1));
+                            let ghost v = choose |v: &T| *v == stop_item && #[trigger] call_ensures(stop_s0, (v,), true);
+                            assert(*v == checked[iter_total as int].1
+                                && call_ensures(checked[iter_total as int].0, (v,), checked[iter_total as int].2));
+                        }
+                        DrainStep::Consumed { cons_s0, cons_item, cons_s1, cons_c0, cons_c1 } => {
+                            checked = checked.push((cons_s0, cons_item, false, cons_s1));
+                            deliveries = deliveries.push((cons_c0, cons_item, cons_c1));
+                            assert(checked[iter_total as int] == (cons_s0, cons_item, false, cons_s1));
+                            assert(deliveries[iter_total as int] == (cons_c0, cons_item, cons_c1));
+                            let ghost v = choose |v: &T| *v == cons_item && #[trigger] call_ensures(cons_s0, (v,), false);
+                            assert(*v == checked[iter_total as int].1
+                                && call_ensures(checked[iter_total as int].0, (v,), checked[iter_total as int].2));
+                        }
+                    }
+                }
                 if !more {
                     break;
                 }
@@ -807,6 +1071,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof! {
             ThreadView::contains_trans(view@, before_finish, orig_view);
+            if let Some(e) = &empty_obs {
+                ThreadView::contains_trans(view@, before_finish, e.observed_from());
+            }
             if !self.configuration().bounded_mode() {
                 let tracked (head_chunk, share, marker, entry_seen, instance, give, Ghost(c_seen)) =
                     cursor_rest.tracked_unwrap();
@@ -830,7 +1097,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 active.held = Some(hf_val);
             }
         }
-        proof_with! { |= Tracked(claims) }
+        proof_with! { |= (Tracked(claims), Ghost(SpscDrainTrace { deliveries, checked }), Tracked(empty_obs)) }
         total
     }
 
@@ -844,14 +1111,19 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(active): Tracked<&mut SpscActiveFront<T, S>>,
             Tracked(reader): Tracked<&mut PhysicalReader>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> out: (Tracked<Map<int, SpscClaimed<S>>>, Ghost<TransferTrace<T, K>>)
+            -> out: (
+                Tracked<Map<int, SpscClaimed<S>>>,
+                Ghost<TransferTrace<T, K>>,
+                Ghost<SpscInspectTrace<T, I>>,
+                Tracked<Option<EmptyObservation>>,
+            )
         requires
             spsc_consumer_active(
                 self, old(active).cursor, old(active).held, *old(reader), old(view)@, false,
             ),
             old(reader)@.published == spsc_front_ticket(*old(reader)),
             old(sink).sink_ready(old(view)@),
-            forall |x: &T| #[trigger] call_requires(*old(inspect), (x,)),
+            limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(inspect), (x,))),
         ensures
             final(view)@.contains(old(view)@),
             spsc_consumer_active(
@@ -861,7 +1133,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(reader)@.published == old(reader)@.published + total as int,
             final(reader)@.published == spsc_front_ticket(*final(reader)),
             final(sink).sink_ready(final(view)@),
-            forall |x: &T| #[trigger] call_requires(*final(inspect), (x,)),
+            limit == 0 || (forall |x: &T| #[trigger] call_requires(*final(inspect), (x,))),
             forall |i: int| #[trigger] out.0@.contains_key(i) <==> 0 <= i < total as int,
             forall |i: int| 0 <= i < total as int ==> {
                 let c = #[trigger] out.0@[i];
@@ -874,6 +1146,31 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Seq::new(total as nat, |i: int| S::item(out.0@[i].record().payload)),
                 out.1@,
             ),
+            forall |i: int| 0 <= i < total as int ==>
+                final(view)@.contains((#[trigger] out.1@.step_views[i]).1),
+            out.1@.refused matches Some((_, _, rv1)) ==> final(view)@.contains(rv1),
+            out.1@.refused.is_some() ==> total < limit && final(reader)@.republished,
+            out.3@.is_some() <==> (total < limit && out.1@.refused.is_none()),
+            out.3@ matches Some(e) ==> {
+                &&& e.registry() == self.spsc_registry_id()
+                &&& e.ticket() == old(reader)@.published + total as int
+                &&& e.observed_from().contains(old(view)@)
+                &&& final(view)@.contains(e.observed_from())
+                &&& final(active).held.is_none()
+                &&& !final(reader)@.republished
+            },
+            (limit > 0 && (old(active).held.is_some() || old(reader)@.republished))
+                ==> (total > 0 || out.1@.refused.is_some()),
+            out.2@.inspected.len() == total as int + (if out.1@.refused.is_some() { 1int } else { 0int }),
+            forall |i: int| 0 <= i < out.2@.inspected.len() ==> {
+                let ins = #[trigger] out.2@.inspected[i];
+                &&& ins.0 == if i == 0 { *old(inspect) } else { out.2@.inspected[i - 1].2 }
+                &&& ins.0 == *old(inspect)
+                &&& ins.2 == *old(inspect)
+                &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
+                &&& (i < total as int ==> ins.1 == S::item(out.0@[i].record().payload))
+                &&& (i == total as int ==> (out.1@.refused matches Some((ri, _, _)) && ins.1 == ri))
+            },
         opens_invariants any
     )]
     pub(in crate::queues) unsafe fn sc_transfer<K: Sink<T>, I: FnMut(&T)>(
@@ -887,9 +1184,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost orig_view = view@;
             let ghost orig_pub = reader@.published;
             let ghost orig_sink = *sink;
+            let ghost orig_inspect = *inspect;
+            let ghost orig_front_ready = active.held.is_some() || reader@.republished;
             let ghost mut trace_states = seq![*sink];
             let ghost mut trace_views = Seq::<(ThreadView, ThreadView)>::empty();
             let ghost mut trace_refused: Option<(T, ThreadView, ThreadView)> = None;
+            let ghost mut inspected = Seq::<(I, T, I)>::empty();
+            let tracked mut empty_obs: Option<EmptyObservation> = None;
             let tracked mut head_cursor;
             let ghost _head_sample;
             let tracked mut claims = Map::<int, SpscClaimed<S>>::tracked_empty();
@@ -915,6 +1216,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             while total < limit
                 invariant_except_break
                     trace_refused.is_none(),
+                    empty_obs.is_none(),
+                    inspected.len() == total as int,
+                    total == 0 ==> (active.held.is_some() || reader@.republished) == orig_front_ready,
                     sink_transferred(
                         orig_sink,
                         *sink,
@@ -936,12 +1240,39 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     spsc_front_ticket(*reader) == orig_pub + total as int,
                     reader@.published <= spsc_front_ticket(*reader),
                     sink.sink_ready(view@),
-                    forall |x: &T| #[trigger] call_requires(*inspect, (x,)),
+                    limit == 0 || (forall |x: &T| #[trigger] call_requires(*inspect, (x,))),
                     forall |i: int| #[trigger] claims.contains_key(i) <==> 0 <= i < total as int,
                     forall |i: int| 0 <= i < total as int ==> {
                         let c = #[trigger] claims[i];
                         &&& c.registry() == self.spsc_registry_id()
                         &&& c.record().ticket == orig_pub + i
+                    },
+                    trace_views.len() == total as int,
+                    forall |i: int| 0 <= i < total as int ==>
+                        view@.contains((#[trigger] trace_views[i]).1),
+                    trace_refused matches Some((_, _, rv1)) ==> view@.contains(rv1),
+                    trace_refused.is_some() ==> total < limit && reader@.republished,
+                    inspected.len() == total as int + (if trace_refused.is_some() { 1int } else { 0int }),
+                    *inspect == orig_inspect,
+                    *inspect == if inspected.len() == 0 { orig_inspect } else { inspected[inspected.len() - 1].2 },
+                    forall |i: int| 0 <= i < inspected.len() ==> {
+                        let ins = #[trigger] inspected[i];
+                        &&& ins.0 == if i == 0 { orig_inspect } else { inspected[i - 1].2 }
+                        &&& ins.0 == orig_inspect
+                        &&& ins.2 == orig_inspect
+                        &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
+                        &&& (i < total as int ==> ins.1 == S::item(claims[i].record().payload))
+                        &&& (i == total as int ==> (trace_refused matches Some((ri, _, _)) && ins.1 == ri))
+                    },
+                    empty_obs matches Some(e) ==> {
+                        &&& total < limit
+                        &&& trace_refused.is_none()
+                        &&& e.registry() == self.spsc_registry_id()
+                        &&& e.ticket() == orig_pub + total as int
+                        &&& e.observed_from().contains(orig_view)
+                        &&& view@.contains(e.observed_from())
+                        &&& active.held.is_none()
+                        &&& !reader@.republished
                     },
                 ensures
                     sink_transferred(
@@ -950,12 +1281,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         Seq::new(total as nat, |i: int| S::item(claims[i].record().payload)),
                         TransferTrace { states: trace_states, step_views: trace_views, refused: trace_refused },
                     ),
+                    empty_obs.is_some() <==> (total < limit && trace_refused.is_none()),
+                    (limit > 0 && orig_front_ready) ==> (total > 0 || trace_refused.is_some()),
                 decreases limit - total,
             {
                 let ghost iter_view = view@;
                 let ghost iter_total = total;
                 // SAFETY: The sole consumer owns the active SPSC cursor.
-                let (more, _step) = unsafe {
+                let (more, _step, _step_ins, _step_empty) = unsafe {
                     Self::sc_transfer_step(
                         self, sink, inspect, &mut commit.head, &mut total, limit,
                         Tracked(&mut head_cursor), Tracked(&mut *active), Tracked(&mut *reader),
@@ -964,15 +1297,27 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 };
                 proof {
                     ThreadView::contains_trans(view@, iter_view, orig_view);
+                    assert forall |i: int| 0 <= i < iter_total as int implies
+                        view@.contains((#[trigger] trace_views[i]).1) by {
+                        ThreadView::contains_trans(view@, iter_view, trace_views[i].1);
+                    };
                     match _step@ {
-                        TransferStep::Empty => {}
+                        TransferStep::Empty => {
+                            let tracked e = _step_empty.get().tracked_unwrap();
+                            ThreadView::contains_trans(e.observed_from(), iter_view, orig_view);
+                            empty_obs = Some(e);
+                        }
                         TransferStep::Accepted { accepted_before, accepted_after } => {
                             trace_states = trace_states.push(*sink);
                             trace_views = trace_views.push((accepted_before, accepted_after));
+                            inspected = inspected.push(_step_ins@.unwrap());
                             assert(trace_views[iter_total as int] == (accepted_before, accepted_after));
+                            assert(inspected[iter_total as int] == _step_ins@.unwrap());
                         }
                         TransferStep::Refused { refused_item, refused_before, refused_after } => {
                             trace_refused = Some((refused_item, refused_before, refused_after));
+                            inspected = inspected.push(_step_ins@.unwrap());
+                            assert(inspected[iter_total as int] == _step_ins@.unwrap());
                         }
                     }
                 }
@@ -1004,6 +1349,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         proof! {
             ThreadView::contains_trans(view@, before_finish, orig_view);
             sink.sink_ready_later(before_finish, view@);
+            assert forall |i: int| 0 <= i < total as int implies
+                view@.contains((#[trigger] trace_views[i]).1) by {
+                ThreadView::contains_trans(view@, before_finish, trace_views[i].1);
+            };
+            if let Some((_, _, rv1)) = trace_refused {
+                ThreadView::contains_trans(view@, before_finish, rv1);
+            }
+            if let Some(e) = &empty_obs {
+                ThreadView::contains_trans(view@, before_finish, e.observed_from());
+            }
             if !self.configuration().bounded_mode() {
                 let tracked (head_chunk, share, marker, entry_seen, instance, give, Ghost(c_seen)) =
                     cursor_rest.tracked_unwrap();
@@ -1027,7 +1382,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 active.held = Some(hf_val);
             }
         }
-        proof_with! { |= (Tracked(claims), Ghost(TransferTrace { states: trace_states, step_views: trace_views, refused: trace_refused })) }
+        proof_with! { |= (
+            Tracked(claims),
+            Ghost(TransferTrace { states: trace_states, step_views: trace_views, refused: trace_refused }),
+            Ghost(SpscInspectTrace { inspected }),
+            Tracked(empty_obs),
+        ) }
         total
     }
 }
@@ -1048,7 +1408,7 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
         _view: Tracked<&mut ViewSeen>,
         _claims: Tracked<&mut Map<int, SpscClaimed<S>>>,
         _orig_published: Ghost<int>,
-    ) -> bool {
+    ) -> DrainStepResult<T, F, G> {
         proof_decl! {
             let tracked head_cursor = _head_cursor.get();
             let tracked active = _active.get();
@@ -1059,15 +1419,26 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
             let ghost start_view = view@;
             let ghost cur_total = *total;
             let tracked (shared, registry) = core.borrow_spsc_invariant();
+            let tracked sel_empty;
         }
         let Some((chunk_ptr, idx)) = (unsafe {
             proof_with! {
                 Tracked(&mut *active), Tracked(&mut *reader), Tracked(&mut *view), Ghost(true)
+                => Tracked(sel_empty)
             }
             core.sc_slot_spsc(*head)
         }) else {
-            return false;
+            return (
+                false,
+                verus_exec_expr! { Ghost(DrainStep::Empty) },
+                verus_exec_expr! { Tracked(sel_empty) },
+            );
         };
+        proof_decl! {
+            let ghost stop_before = *stop;
+            let ghost peeked_item: T;
+            let ghost stop_witness: &T;
+        }
         let should_stop = {
             proof_decl! {
                 let ghost cur_slots = spsc_active_slots(core, active.cursor);
@@ -1095,14 +1466,34 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
                     Ghost(*shared), Ghost(registry.id()), Ghost(cur_slots), Ghost(*reader),
                 )
             } };
-            stop(item_ref)
+            proof! { peeked_item = *item_ref; }
+            let stopped = stop(item_ref);
+            proof! {
+                stop_witness = item_ref;
+                assert(*stop_witness == peeked_item);
+                assert(call_ensures(stop_before, (stop_witness,), stopped));
+            }
+            stopped
         };
-        proof! {
+        proof_decl! {
+            let ghost stop_after = *stop;
             let tracked restore_credit = create_open_invariant_credit();
             core.restore_active_word_loan(&mut *active, &mut *reader, view@, restore_credit);
         }
         if should_stop {
-            return false;
+            proof! {
+                let ghost cur_slots = spsc_active_slots(core, active.cursor);
+                S::spsc_parked_front_claim_facts(
+                    cur_slots, registry.id(), reader@.claim.unwrap(), view@,
+                    active.held.unwrap().front,
+                );
+                assert(*stop_witness == peeked_item && call_ensures(stop_before, (stop_witness,), true));
+            }
+            return (
+                false,
+                verus_exec_expr! { Ghost(DrainStep::Stopped { stop_s0: stop_before, stop_item: peeked_item, stop_s1: stop_after }) },
+                verus_exec_expr! { Tracked(None) },
+            );
         }
         proof_decl! {
             let ghost after_sel = view@;
@@ -1166,13 +1557,24 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
             proof_with! { Tracked(&mut *head_cursor) }
             QueueWord::sc_accept(*total)
         };
+        proof_decl! {
+            let ghost cons_before = *consume;
+            let ghost item_val = item;
+        }
         consume(item);
         proof! {
+            assert(item_val == peeked_item);
+            assert(*stop_witness == item_val && call_ensures(stop_before, (stop_witness,), false));
+            assert(call_ensures(cons_before, (item_val,), ()));
             assert(_claim@.registry() == core.spsc_registry_id());
             assert(_claim@.record().ticket == orig_pub + cur_total as int);
             claims.tracked_insert(cur_total as int, _claim.get());
         }
-        true
+        (
+            true,
+            verus_exec_expr! { Ghost(DrainStep::Consumed { cons_s0: stop_before, cons_item: item_val, cons_s1: stop_after, cons_c0: cons_before, cons_c1: *consume }) },
+            verus_exec_expr! { Tracked(None) },
+        )
     }
 }
 
@@ -1196,7 +1598,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
         _view: Tracked<&mut ViewSeen>,
         _claims: Tracked<&mut Map<int, SpscClaimed<S>>>,
         _orig_published: Ghost<int>,
-    ) -> (bool, Ghost<TransferStep<T>>) {
+    ) -> TransferStepResult<T, I> {
         proof_decl! {
             let tracked head_cursor = _head_cursor.get();
             let tracked active = _active.get();
@@ -1207,16 +1609,27 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
             let ghost start_view = view@;
             let ghost cur_total = *total;
             let tracked (shared, registry) = core.borrow_spsc_invariant();
+            let tracked sel_empty;
         }
         let Some((chunk_ptr, idx)) = (unsafe {
             proof_with! {
                 Tracked(&mut *active), Tracked(&mut *reader), Tracked(&mut *view), Ghost(true)
+                => Tracked(sel_empty)
             }
             core.sc_slot_spsc(*head)
         }) else {
             proof! { sink.sink_ready_later(start_view, view@); }
-            return (false, verus_exec_expr! { Ghost(TransferStep::Empty) });
+            return (
+                false,
+                verus_exec_expr! { Ghost(TransferStep::Empty) },
+                verus_exec_expr! { Ghost(None) },
+                verus_exec_expr! { Tracked(sel_empty) },
+            );
         };
+        proof_decl! {
+            let ghost ins_before = *inspect;
+            let ghost peeked_item: T;
+        }
         {
             proof_decl! {
                 let ghost cur_slots = spsc_active_slots(core, active.cursor);
@@ -1244,9 +1657,18 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
                     Ghost(*shared), Ghost(registry.id()), Ghost(cur_slots), Ghost(*reader),
                 )
             } };
+            proof! { peeked_item = *item_ref; }
             inspect(item_ref);
+            proof! {
+                assert(call_ensures(ins_before, (item_ref,), ()));
+                assert(exists |v: &T| *v == peeked_item && #[trigger] call_ensures(ins_before, (v,), ())) by {
+                    assert(*item_ref == peeked_item);
+                    assert(call_ensures(ins_before, (item_ref,), ()));
+                };
+            }
         }
-        proof! {
+        proof_decl! {
+            let ghost ins_entry = (ins_before, peeked_item, *inspect);
             let tracked restore_credit = create_open_invariant_credit();
             core.restore_active_word_loan(&mut *active, &mut *reader, view@, restore_credit);
         }
@@ -1291,6 +1713,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
             )
         } };
         proof! {
+            assert(item == peeked_item);
             let ghost after_take = view@;
             ThreadView::contains_trans(after_take, after_sel, start_view);
             sink.sink_ready_later(start_view, after_take);
@@ -1339,12 +1762,15 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
             (
                 true,
                 verus_exec_expr! { Ghost(TransferStep::Accepted { accepted_before: before_push, accepted_after: after_push }) },
+                verus_exec_expr! { Ghost(Some(ins_entry)) },
+                verus_exec_expr! { Tracked(None) },
             )
         } else {
             let item = pushed.unwrap_err();
             proof_decl! {
                 let ghost after_push = view@;
                 let ghost refused_item = item;
+                assert(refused_item == peeked_item);
                 ThreadView::contains_trans(after_push, before_push, _taken@.seen);
                 ThreadView::contains_trans(after_push, before_push, reader@.seen);
                 ThreadView::contains_trans(after_push, before_push, after_sel);
@@ -1384,6 +1810,8 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
             (
                 false,
                 verus_exec_expr! { Ghost(TransferStep::Refused { refused_item, refused_before: before_push, refused_after: after_push }) },
+                verus_exec_expr! { Ghost(Some(ins_entry)) },
+                verus_exec_expr! { Tracked(None) },
             )
         }
     }

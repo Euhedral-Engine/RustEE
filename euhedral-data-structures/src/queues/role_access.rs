@@ -57,10 +57,18 @@ impl RoleRight {
         &&& self.read matches Some(read) && {
             &&& read.instance_id() == flag.release_history()
             &&& read.element().0 + 1 == self.stamp()
-            &&& read.element().1@ matches Some(mark) ==> (reader matches Some(lease) && {
+            &&& read.element().1@.0 matches Some(mark) ==> (reader matches Some(lease) && {
                 &&& lease.matches(flag.id(), self.stamp())
                 &&& lease.parking_receipt() matches Some(kept) && kept.mark() == Some(mark)
                     && kept.matches_reader(lease.physical(), flag.id())
+            })
+            &&& read.element().1@.1 matches Some((ticket, held, ready)) ==> (reader matches Some(lease) && {
+                let h = lease.physical()@.front_parked
+                    || (lease.parking_receipt() matches Some(kept) && kept.mark().is_some());
+                &&& lease.matches(flag.id(), self.stamp())
+                &&& lease.physical()@.published == ticket
+                &&& h == held
+                &&& (h || lease.physical()@.republished) == ready
             })
         }
     }
@@ -80,6 +88,27 @@ impl RoleRight {
             &&& lease.physical()@.published == mark.ticket
             &&& lease.physical()@.claim == Some(mark.claim)
             &&& lease.physical()@.seen == mark.seen
+        },
+    {
+        release.agrees(self.read.tracked_borrow());
+    }
+
+    pub(super) proof fn received_spsc_release(
+        tracked &self, flag: &RoleFlag, reader: Option<ReaderLease>, tracked release: &FlagReleased,
+    )
+        requires
+            self.checked_out(flag, reader),
+            release.history() == flag.release_history(),
+            release.store().timestamp + 1 == self.stamp(),
+            release.spsc_progress().is_some(),
+        ensures reader matches Some(lease) && {
+            let (ticket, held, ready) = release.spsc_progress().unwrap();
+            let h = lease.physical()@.front_parked
+                || (lease.parking_receipt() matches Some(kept) && kept.mark().is_some());
+            &&& lease.matches(flag.id(), self.stamp())
+            &&& lease.physical()@.published == ticket
+            &&& h == held
+            &&& (h || lease.physical()@.republished) == ready
         },
     {
         release.agrees(self.read.tracked_borrow());
@@ -796,6 +825,13 @@ impl RoleFlag {
             released.1@.flag() == self.id(), released.1@.store() == released.0@,
             released.1@.history() == self.release_history(),
             released.1@.parked() == ReaderLease::returned_mark(reader),
+            released.1@.spsc_progress() == match reader {
+                Some(lease) => {
+                    let h = lease.physical()@.front_parked || ReaderLease::returned_mark(reader).is_some();
+                    Some((lease.physical()@.published, h, h || lease.physical()@.republished))
+                }
+                None => None,
+            },
             final(view)@.contains(old(view)@),
         opens_invariants [self.namespace()]
         no_unwind
