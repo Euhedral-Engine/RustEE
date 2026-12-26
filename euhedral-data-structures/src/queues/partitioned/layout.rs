@@ -921,6 +921,7 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedQueue<T, Multi, C, S> {
     #[verus_spec(producer =>
         with -> history: Tracked<DispatchHistory<Producer<T, Multi, S>, T>>
         ensures
+            producer.checked_out(),
             producer.producer_partitions().len() == self.configured().len(),
             self.configured().no_duplicates() ==> producer.producer_partitions().no_duplicates(),
             forall|i: int| #![trigger producer.producer_partitions()[i]] 0 <= i < self.configured().len() ==>
@@ -941,6 +942,7 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedQueue<T, P, Multi, S> {
     #[verus_spec(consumer =>
         with -> history: Tracked<DispatchHistory<Consumer<T, Multi, S>, T>>
         ensures
+            consumer.checked_out(),
             consumer.consumer_partitions().len() == self.configured().len(),
             self.configured().no_duplicates() ==> consumer.consumer_partitions().no_duplicates(),
             forall|i: int| #![trigger consumer.consumer_partitions()[i]] 0 <= i < self.configured().len() ==>

@@ -771,47 +771,86 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
     let methods: &[(&str, &str)] = match file {
         "queue_boundary.rs" => &[
             (
-                "bounded_native",
-                "let (_, producer, consumer) = Queue::<T, Multi, C>::bounded_with_handles(capacity); (consumer, producer)",
+                "bounded_pair",
+                "proof {
+                    assert(MAX_CAPACITY < MAX_SIZE) by (compute);
+                }
+                let (consumer, producer, shared, fresh) =
+                    Queue::<T, Multi, C>::bounded_mp_pair(capacity, Ghost(namespace));
+                (consumer, producer, QueueAccess { shared }, fresh)",
             ),
             (
-                "bounded_pair",
-                "let (consumer, producer) = bounded_native::<T, C>(capacity);
-                let tracked (authority, fresh) = QueueAuthority::new(producer_id(producer), capacity, namespace);
-                let tracked shared = Shared::new(authority);
-                (consumer, producer, QueueAccess { #[cfg(verus_keep_ghost)] shared: Tracked(shared), _item: PhantomData, }, Tracked(fresh))",
+                "offer",
+                "let (result, Ghost(transfer), Ghost(refused), remaining) = producer.offer_bounded_tagged(
+                    item, Tracked(_access.shared.borrow().borrow()), Tracked(shared), Tracked(owned),
+                );
+                let ghost observed = OfferObservation {
+                    producer: *producer,
+                    ledger: _access.ledger_id(),
+                    original: owned.occurrence(),
+                    result,
+                    transfer,
+                    refused,
+                };
+                (result, Ghost(observed), remaining)",
             ),
             (
                 "refill",
-                "consumer.drain(|item| vec_push_reserved(buffer, item), limit as u64); (Ghost::assume_new(), Tracked::assume_new())",
+                "let (removed, owned, Ghost(empty_read)) = consumer.drain_bounded_into(
+                    buffer, limit, Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                proof {
+                    if let Some(witness) = empty_read {
+                        assert(_access.witnesses_empty_front(witness, removed@.stopped));
+                    }
+                }
+                (removed, owned)",
             ),
             (
                 "poll",
-                "let item = consumer.poll(); (item, Ghost::assume_new(), Tracked::assume_new())",
+                "let (item, observed, owned, Ghost(empty_read)) = consumer.poll_bounded_tagged(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                proof {
+                    if let Some(witness) = empty_read {
+                        assert(_access.witnesses_empty_front(witness, observed@.unwrap().stopped));
+                    }
+                }
+                (item, observed, owned)",
             ),
             (
                 "clear_single",
-                "consumer.clear(); Ghost::assume_new()",
+                "let (observed, Ghost(empty_read)) = consumer.clear_bounded(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                proof {
+                    assert(_access.witnesses_empty_front(empty_read, observed@.stopped));
+                }
+                observed",
             ),
             (
                 "clear_shared_batch",
-                "let (cleared, observed, _receipt) = clear_shared(consumer); (cleared, observed, Ghost::assume_new())",
-            ),
-            (
-                "clear_shared",
-                "let (cleared, Ghost(claims), receipt) = consumer.clear_single_evidence();
-                (cleared, Ghost(SharedClear { queue: consumer_id(*consumer), attempts: claims.0,
-                    discarded: claims.1, released: claims.2, }), receipt)",
+                "let (cleared, batch, Ghost(empty_read)) = consumer.clear_bounded_single(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                let ghost observed = SharedClear {
+                    queue: consumer_id(*consumer),
+                    attempts: seq![(*consumer, cleared)],
+                    discarded: if cleared { seq![*consumer] } else { Seq::empty() },
+                    released: if cleared { seq![*consumer] } else { Seq::empty() },
+                };
+                proof {
+                    if let Some(witness) = empty_read {
+                        assert(_access.witnesses_empty_front(witness, batch@.unwrap().stopped));
+                    }
+                }
+                (cleared, Ghost(observed), batch)",
             ),
         ],
         "recycler/native.rs" => &[
             ("downgrade", "WeakReturn(Arc::downgrade(strong))"),
             ("clone_weak", "WeakReturn(Weak::clone(&weak.0))"),
             ("upgrade", "weak.0.upgrade()"),
-            (
-                "offer",
-                "let result = producer.offer(item); (result, Ghost::assume_new(), Tracked::assume_new())",
-            ),
         ],
         "return_drop/native.rs" => &[
             (
@@ -3642,6 +3681,17 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
             is_declared(&["fn"])
                 && matches!(name(1), Some("scan_after_miss" | "claim_from_word"))
                 && implementation_item(tokens, start, &["impl", "AvailableSlots", "{"])
+        }
+        "euhedral-data-structures/src/queues/core/mp_reserve.rs" => {
+            is_declared(&["pub", "(", "in", "crate", "::", "queues", ")", "fn"])
+                && name(8) == Some("mp_claim_bounded_loop")
+        }
+        "euhedral-data-structures/src/queues/queue/role_types/mpmc_ops.rs" => {
+            is_declared(&["pub", "(", "crate", ")", "fn"])
+                && name(5) == Some("clear_bounded_single")
+        }
+        "euhedral-data-structures/src/queues/queue/role_types/spsc_drain.rs" => {
+            is_declared(&["pub", "(", "crate", ")", "fn"]) && name(5) == Some("clear_bounded")
         }
         _ => false,
     }

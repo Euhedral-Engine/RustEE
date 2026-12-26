@@ -78,7 +78,7 @@ issuance and the internal clone helper.
 [Public contract checks](../../tests/unit/queue_checkout.rs) cover a bound
 of three on four slots, later handles and both unbounded pool choices.
 Capacity reporting alone does not establish admission, offer or size.
-The Rust `Clone` and `with_max_consume_batch` wrappers have
+The `with_max_consume_batch` wrapper has
 [native coverage](../../tests/multi_consumer_queues.rs) only.
 
 Bounded `offer` and `fill` use the existing slots. The

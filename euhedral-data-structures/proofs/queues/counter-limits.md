@@ -21,9 +21,13 @@ OS preemption is extremely unlikely to delay its CAS for centuries.
 A read can already be stale, so the proof counts advances from the
 observed write instead of timing the pause.
 
-The [reservation proof](multi-producer-resize.md) relies on these bounds.
-The queue does not enforce them at runtime. Safe operation outside the
-bounds remains unproved.
+The [reservation proof](multi-producer-resize.md) and the stationary bounded
+multi-producer protocol (`src/queues/verus/bounded_mp/`) rely on these
+per-observation bounds, stated as four trusted axioms in
+[counter_limits.rs](../../src/queues/sp_access/verus/counter_limits.rs)
+(`tail_cas_no_wrap`, `epoch_cas_no_wrap`, `renewal_head_no_wrap`, and
+`bounded_refusal_head_no_wrap`). The queue does not enforce them at runtime.
+Safe operation outside the bounds remains unproved.
 
 ## Observed head distance
 

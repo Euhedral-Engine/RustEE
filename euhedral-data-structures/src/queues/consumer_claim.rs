@@ -127,10 +127,70 @@ pub(super) struct QueueClaim {
     key: Ghost<ClaimKey>,
 }
 
-pub(crate) type ConsumerRight = (Claim, ViewSeen);
+pub(crate) type ConsumerRight = (Claim, ViewSeen, Option<ReaderLease>);
 
 pub(super) closed spec fn belongs_to(right: ConsumerRight, id: Loc) -> bool {
-    right.0.id() == id && right.0@.1 && right.0@.3.is_none() && right.1@.contains(right.0@.2)
+    &&& right.0.id() == id && right.0@.1
+    &&& right.1@.contains(right.0@.2)
+    &&& ReaderLease::reader_id(right.2) == right.0@.3
+    &&& right.2 matches Some(lease) ==> {
+        &&& lease.matches(id, right.0@.0)
+        &&& lease.ready_to_return()
+        &&& right.0@.4.is_none()
+        &&& lease.parking_id().is_none()
+        &&& lease.parking_receipt().is_none()
+        &&& right.1@.contains(lease.required_view())
+    }
+}
+
+pub(in crate::queues) proof fn open_mc_reader(tracked right: ConsumerRight, id: Loc)
+    -> (tracked out: (Claim, ViewSeen, PhysicalReader, Ghost<CellId>))
+    requires
+        belongs_to(right, id),
+        right.2.is_some(),
+    ensures
+        out.0 == right.0,
+        out.1 == right.1,
+        out.2 == right.2.unwrap().physical(),
+        out.3@ == right.2.unwrap().head(),
+        out.0.id() == id && out.0@.1,
+        out.0@.3 == Some(out.2.id()),
+        out.0@.4.is_none(),
+        out.1@.contains(out.0@.2),
+        !out.2@.parked,
+        out.2@.at_published_head(),
+        out.1@.contains(out.2@.seen),
+{
+    let tracked (claim, seen, lease_opt) = right;
+    let tracked lease = lease_opt.tracked_unwrap();
+    let ghost head = lease.head();
+    let tracked physical = lease.into_plain_physical(id, claim@.0);
+    (claim, seen, physical, Ghost(head))
+}
+
+pub(in crate::queues) proof fn close_mc_reader(
+    tracked claim: Claim,
+    tracked seen: ViewSeen,
+    tracked physical: PhysicalReader,
+    head: CellId,
+    id: Loc,
+) -> (tracked right: ConsumerRight)
+    requires
+        claim.id() == id && claim@.1,
+        claim@.3 == Some(physical.id()),
+        claim@.4.is_none(),
+        seen@.contains(claim@.2),
+        !physical@.parked,
+        physical@.at_published_head(),
+        seen@.contains(physical@.seen),
+    ensures
+        belongs_to(right, id),
+        right.0 == claim,
+        right.1 == seen,
+        right.2 matches Some(lease) && lease.physical() == physical && lease.head() == head,
+{
+    let tracked lease = ReaderLease::bind(head, id, claim@.0, None, physical);
+    (claim, seen, Some(lease))
 }
 
 pub(crate) struct ConsumerLock<'a> {
@@ -142,7 +202,8 @@ pub(crate) struct ConsumerLock<'a> {
 impl<'a> ConsumerLock<'a> {
     #[verifier::type_invariant]
     closed spec fn valid(&self) -> bool {
-        self.cell.wf() && self.cell.ready() && (self.right@ is Some ==> belongs_to(self.right@.unwrap(), self.cell.id()))
+        self.cell.wf() && self.cell.ready() && !self.cell.writer_role()
+            && (self.right@ is Some ==> belongs_to(self.right@.unwrap(), self.cell.id()))
     }
 
     pub(super) closed spec fn active(&self) -> bool {
@@ -159,10 +220,13 @@ impl<'a> ConsumerLock<'a> {
 
     pub(super) closed spec fn flag_cell(&self) -> CellId { self.cell.loc() }
 
+    pub(super) closed spec fn held_right(&self) -> Option<ConsumerRight> { self.right@ }
+
     #[inline(always)]
     pub(super) fn take_right(&mut self) -> (right: Tracked<ConsumerRight>)
         requires old(self).active(),
         ensures
+            Some(right@) == old(self).held_right(),
             belongs_to(right@, old(self).id()), final(self).flag_cell() == old(self).flag_cell(),
             final(self).id() == old(self).id(),
             final(self).namespace() == old(self).namespace(),
@@ -172,6 +236,24 @@ impl<'a> ConsumerLock<'a> {
     {
         proof { use_type_invariant(&*self); }
         Tracked(self.right.borrow_mut().tracked_take())
+    }
+
+    #[inline(always)]
+    pub(super) fn put_right(&mut self, Tracked(right): Tracked<ConsumerRight>)
+        requires !old(self).active(), belongs_to(right, old(self).id()),
+        ensures
+            final(self).active(),
+            final(self).held_right() == Some(right),
+            final(self).flag_cell() == old(self).flag_cell(),
+            final(self).id() == old(self).id(),
+            final(self).namespace() == old(self).namespace(),
+        opens_invariants none
+        no_unwind
+    {
+        proof {
+            use_type_invariant(&*self);
+            *self.right.borrow_mut() = Some(right);
+        }
     }
 
     #[inline(always)]
@@ -262,11 +344,74 @@ impl QueueClaim {
         self.initial_reader_view() matches Some(initial) ==> view.contains(initial)
     }
 
+    #[allow(dead_code, reason = "used by single-role and proof queue constructors")]
     pub(super) fn new() -> (claim: Self)
         ensures claim.namespace() == claim_namespace(), !claim.reader_role(), !claim.writer_role(), claim.ready(), claim.initial_reader_view().is_none(),
     {
         let (claim, _, _, _) = Self::initialize(false, Ghost(None), Ghost(None), Ghost(false));
         claim
+    }
+
+    #[inline(always)]
+    pub(super) fn new_for_mc(
+        Ghost(reader_head): Ghost<Option<CellId>>,
+        Tracked(init_seen): Tracked<ViewSeen>,
+        Tracked(initial_reader): Tracked<Option<PhysicalReader>>,
+    ) -> ((claim, access, receipt): (Self, Tracked<Option<Checkout>>, Tracked<Option<ReaderEnrollment>>))
+        requires
+            reader_head.is_some() == initial_reader.is_some(),
+            initial_reader matches Some(reader) ==> !reader@.parked && reader@.at_published_head()
+                && init_seen@.contains(reader@.seen),
+        ensures
+            claim.namespace() == claim_namespace(),
+            claim.reader_head() == reader_head,
+            claim.writer_head().is_none(),
+            claim.ready(),
+            claim.initial_reader_view().is_none(),
+            access@.is_some() == reader_head.is_some(),
+            access@ matches Some(pass) ==> pass.id() == claim.checkout_id() && pass@.is_none(),
+            receipt@.is_some() == initial_reader.is_some(),
+            initial_reader matches Some(reader) ==> {
+                &&& receipt@.unwrap().id() == claim.enrollment_id()
+                &&& receipt@.unwrap()@ == Some(reader.id())
+                &&& receipt@.unwrap().parking_id().is_none()
+            },
+    {
+        let (native, Tracked(points), Tracked(view), Ghost(at)) =
+            PAtomicWeakBool::new_incl(false, Tracked(init_seen));
+        let ghost enrolled_id = match &initial_reader {
+            Some(reader) => Some(reader.id()),
+            None => None,
+        };
+        let ghost latest = (at, false, view@, enrolled_id, None);
+        let tracked (authority, token) = GhostVarAuth::new(latest);
+        let tracked (enrolled, enroll_token) = GhostVarAuth::new((enrolled_id, None));
+        let tracked (Tracked(log), Tracked(tip), _) = ReleaseHistory::initialize(at);
+        let tracked (checkout, access_token) = GhostVarAuth::new(None);
+        let ghost key = (
+            native.loc(), authority.id(), reader_head, enrolled.id(),
+            None, None, log.id(), checkout.id(),
+        );
+        let tracked (parked, pending, access, receipt) = if initial_reader.is_some() {
+            let tracked reader = initial_reader.tracked_unwrap();
+            ThreadView::contains_trans(view@, init_seen@, reader@.seen);
+            let tracked witness = ReaderEnrollment { token: enroll_token };
+            witness.binding();
+            (Some(((Ghost(reader_head.unwrap()), None), (reader, None))), None, Some(access_token), Some(witness))
+        } else {
+            (None, Some(enroll_token), None, None)
+        };
+        proof {
+            assert(points.hist().get(at) == Some((false, view@)));
+            assert(closed_free_messages(points.hist(), at));
+        }
+        let tracked state = ((points, (log, (tip, checkout))), ((authority, Some(token)), (parked, ((enrolled, pending), None))));
+        let tracked invariant = Some(SharedClaim::new(key, state, claim_namespace()));
+        (
+            Self { native, invariant: Tracked(invariant), initial_free: Tracked(None), key: Ghost(key) },
+            Tracked(access),
+            Tracked(receipt),
+        )
     }
 
     #[inline(always)]
@@ -451,7 +596,38 @@ impl QueueClaim {
         requires !self.reader_role(), !self.writer_role(), self.ready(), self.initial_reader_view().is_none(),
         ensures
             acquired == right@.is_some(),
+            acquired ==> belongs_to(right@.unwrap(), self.id()) && right@.unwrap().2.is_none(),
+            !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        self.try_take_with(Tracked(None), Tracked(None))
+    }
+
+    #[inline(always)]
+    pub(super) fn try_take_with(
+        &self,
+        Tracked(shared): Tracked<Option<&Checkout>>,
+        Tracked(receipt): Tracked<Option<&ReaderEnrollment>>,
+    )
+        -> ((acquired, right, refused): (bool, Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>))
+        requires
+            !self.writer_role(), self.ready(), self.initial_reader_view().is_none(),
+            self.reader_role() ==> (shared matches Some(pass)
+                && pass.id() == self.checkout_id() && pass@.is_none()),
+            receipt matches Some(enrollment) ==> enrollment.id() == self.enrollment_id()
+                && enrollment.parking_id().is_none(),
+            self.reader_role() ==> receipt.is_some(),
+        ensures
+            acquired == right@.is_some(),
             acquired ==> belongs_to(right@.unwrap(), self.id()),
+            acquired && !self.reader_role() ==> right@.unwrap().2.is_none(),
+            acquired && receipt.is_some() ==> {
+                &&& right@.unwrap().0@.3 == receipt.unwrap()@
+                &&& right@.unwrap().0@.4.is_none()
+                &&& receipt.unwrap()@ matches Some(id) ==> (right@.unwrap().2 matches Some(lease)
+                    && lease.physical().id() == id && self.reader_head() == Some(lease.head()))
+            },
             !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()),
         opens_invariants [self.namespace()]
         no_unwind
@@ -459,9 +635,17 @@ impl QueueClaim {
         proof { use_type_invariant(self); }
         let tracked mut view = ViewSeen::new();
         let tracked mut exclusive = None;
-        let (acquired, Tracked(claim), _, Tracked(_reader), Tracked(_writer), Tracked(refused), _) = self.try_acquire(Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None), Tracked(&mut exclusive));
+        let (acquired, Tracked(claim), _, Tracked(reader), Tracked(_writer), Tracked(refused), _) =
+            self.try_acquire(Tracked(&mut view), Tracked(None), Tracked(receipt), Tracked(shared), Tracked(&mut exclusive));
+        proof {
+            if let Some(lease) = &reader {
+                assert(lease.parking_id().is_none());
+                assert(lease.valid_for_flag(self.id()));
+                assert(lease.parking_receipt().is_none());
+            }
+        }
         let tracked right = if acquired {
-            Some((claim.tracked_unwrap(), view))
+            Some((claim.tracked_unwrap(), view, reader))
         } else {
             None
         };
@@ -469,8 +653,23 @@ impl QueueClaim {
     }
 
     #[inline(always)]
+    pub(super) fn lock_guard(&self) -> (guard: ConsumerLock<'_>)
+        requires !self.writer_role(), self.ready(),
+        ensures
+            !guard.active(),
+            guard.id() == self.id(),
+            guard.flag_cell() == self.loc(),
+            guard.namespace() == self.namespace(),
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        ConsumerLock { cell: self, right: Tracked(None) }
+    }
+
+    #[inline(always)]
     pub(super) fn release_right(&self, Tracked(right): Tracked<ConsumerRight>) -> (released: Tracked<FlagReleased>)
-        requires belongs_to(right, self.id()), self.ready(),
+        requires belongs_to(right, self.id()), self.ready(), !self.writer_role(),
         ensures
             released@.flag() == self.id(), released@.cell() == self.loc(),
             released@.acquired() == right.0@.0,
@@ -481,9 +680,21 @@ impl QueueClaim {
         no_unwind
     {
         proof { use_type_invariant(self); }
-        let tracked (claim, mut view) = right;
+        let tracked (claim, mut view, reader) = right;
+        open_atomic_invariant!(self.invariant.borrow().tracked_borrow().inner() => state => {
+            proof {
+                state.1.0.0.agree(&claim);
+                assert(claim@.3.is_some() ==> self.reader_role());
+            }
+        });
+        assert(reader.is_some() ==> self.reader_role());
+        let tracked reader = if reader.is_some() {
+            Some(reader.tracked_unwrap().rebind_head(self.id(), claim@.0, self.reader_head().unwrap()))
+        } else {
+            None
+        };
         let tracked mut exclusive = None;
-        let (_, released) = self.release(Tracked(claim), Tracked(&mut view), Tracked(None), Tracked(None), Tracked(&mut exclusive));
+        let (_, released) = self.release(Tracked(claim), Tracked(&mut view), Tracked(reader), Tracked(None), Tracked(&mut exclusive));
         released
     }
 

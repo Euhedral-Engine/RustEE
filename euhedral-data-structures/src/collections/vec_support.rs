@@ -36,6 +36,7 @@ pub(crate) fn vec_push_reserved<T>(values: &mut Vec<T>, value: T)
     ensures
         final(values)@ == old(values)@.push(value),
         allocated_capacity(*final(values)) == allocated_capacity(*old(values)),
+    opens_invariants none
     no_unwind
 {
     values.push(value);

@@ -61,6 +61,122 @@ pub(in crate::queues) closed spec fn initialized_tagged<T>(
     }
 }
 
+proof fn unpack_tagged_prefix<T>(
+    slots: Seq<TaggedSlot<T>>,
+    tracked init: &mut Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>,
+    tracked view: ViewSeen,
+    k: usize,
+) -> (tracked out: (
+    Map<usize, ViewAt<PointsTo<T>>>,
+    Map<usize, AtomicPointsTo<u8>>,
+    Ghost<Map<usize, nat>>,
+    ViewSeen,
+))
+    requires
+        k <= slots.len() <= usize::MAX,
+        forall|i: usize| #[trigger] old(init).contains_key(i) <==> i < k,
+        forall|i: usize| i < k ==> {
+            let (permission, tag, ready) = #[trigger] old(init)[i];
+            let slot = slots[i as int];
+            &&& permission.id() == slot.value.id()
+            &&& permission.is_uninit()
+            &&& tag.loc() == slot.state.loc()
+            &&& tag.hist().is_singleton(ready@.0, (EMPTY, ready@.1))
+            &&& sees_latest(tag, ready@.1, ready@.0)
+            &&& view@.contains(ready@.1)
+        },
+    ensures
+        out.3@.contains(view@),
+        forall|i: usize| #[trigger] out.0.contains_key(i) <==> i < k,
+        forall|i: usize| #[trigger] out.1.contains_key(i) <==> i < k,
+        forall|i: usize| #[trigger] out.2@.contains_key(i) <==> i < k,
+        forall|i: usize| #![trigger out.0[i]] #![trigger out.1[i]] i < k ==> {
+            let slot = slots[i as int];
+            &&& out.0[i].value().id() == slot.value.id()
+            &&& out.0[i].value().is_uninit()
+            &&& out.3@.contains(out.0[i].thread_view())
+            &&& out.1[i].loc() == slot.state.loc()
+            &&& out.1[i].hist().is_singleton(out.2@[i], (EMPTY, out.1[i].hist().thread_view(out.2@[i])))
+            &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], EMPTY, None)
+            &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+        },
+    decreases k,
+{
+    if k == 0 {
+        ThreadView::contains_refl(view@);
+        (Map::tracked_empty(), Map::tracked_empty(), Ghost(Map::empty()), view)
+    } else {
+        let last = (k - 1) as usize;
+        let tracked (perm, tag, Ghost(ready)) = init.tracked_remove(last);
+        let tracked (mut cells, mut points, Ghost(mut empties), prefix_seen) =
+            unpack_tagged_prefix(slots, init, view, last);
+        let ghost prev_cells = cells;
+        let ghost prev_points = points;
+        let ghost prev_empties = empties;
+        let tracked (wrapped, joined) = ViewAt::new_incl(perm, prefix_seen);
+        ThreadView::contains_trans(joined@, prefix_seen@, view@);
+        ThreadView::contains_trans(joined@, view@, ready.1);
+        tag.get_timestamp_monotonic(joined@, ready.1);
+        assert(crate::queues::verus::front_history::front_history(tag, ready.0, EMPTY, None));
+        cells.tracked_insert(last, wrapped);
+        points.tracked_insert(last, tag);
+        empties = empties.insert(last, ready.0);
+        assert forall|i: usize| #![trigger cells[i]] #![trigger points[i]] i < k implies {
+            let slot = slots[i as int];
+            &&& cells[i].value().id() == slot.value.id()
+            &&& cells[i].value().is_uninit()
+            &&& joined@.contains(cells[i].thread_view())
+            &&& points[i].loc() == slot.state.loc()
+            &&& points[i].hist().is_singleton(empties[i], (EMPTY, points[i].hist().thread_view(empties[i])))
+            &&& crate::queues::verus::front_history::front_history(points[i], empties[i], EMPTY, None)
+            &&& crate::queues::verus::growing_physical::life::seen_at(points[i], joined@, empties[i])
+        } by {
+            if i < last {
+                assert(cells[i] == prev_cells[i]);
+                assert(points[i] == prev_points[i]);
+                assert(empties[i] == prev_empties[i]);
+                ThreadView::contains_trans(joined@, prefix_seen@, prev_cells[i].thread_view());
+                prev_points[i].get_timestamp_monotonic(joined@, prefix_seen@);
+            } else {
+                ThreadView::contains_refl(joined@);
+            }
+        };
+        (cells, points, Ghost(empties), joined)
+    }
+}
+
+pub(super) proof fn unpack_tagged_initial<T>(
+    slots: Seq<TaggedSlot<T>>,
+    tracked init: TaggedInitialization<T>,
+) -> (tracked out: (
+    Map<usize, ViewAt<PointsTo<T>>>,
+    Map<usize, AtomicPointsTo<u8>>,
+    Ghost<Map<usize, nat>>,
+    ViewSeen,
+))
+    requires
+        slots.len() <= usize::MAX,
+        initialized_tagged(slots, init.0, init.1@),
+    ensures
+        out.3@.contains(init.1@),
+        forall|i: usize| #[trigger] out.0.contains_key(i) <==> i < slots.len(),
+        forall|i: usize| #[trigger] out.1.contains_key(i) <==> i < slots.len(),
+        forall|i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots.len(),
+        forall|i: usize| #![trigger out.0[i]] #![trigger out.1[i]] i < slots.len() ==> {
+            let slot = slots[i as int];
+            &&& out.0[i].value().id() == slot.value.id()
+            &&& out.0[i].value().is_uninit()
+            &&& out.3@.contains(out.0[i].thread_view())
+            &&& out.1[i].loc() == slot.state.loc()
+            &&& out.1[i].hist().is_singleton(out.2@[i], (EMPTY, out.1[i].hist().thread_view(out.2@[i])))
+            &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], EMPTY, None)
+            &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
+        },
+{
+    let tracked (mut map, view) = init;
+    unpack_tagged_prefix(slots, &mut map, view, slots.len() as usize)
+}
+
 
 
 /// The payload permission of the slot whose link word is being cleared.

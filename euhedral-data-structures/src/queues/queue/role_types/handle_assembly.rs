@@ -115,6 +115,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             handles.2.carried() == consumer,
             handles.2.carried_reader() == reader,
             handles.2.held_front().is_none(),
+            handles.2.carried_view().is_none(),
             consumer.is_none() && reader.is_none() ==> handles.2.shared_handle(),
             consumer.is_some() ==> handles.2.release_bound(),
             consumer.is_some() ==> handles.2.can_use(consumer_seen@) && handles.2.can_release(consumer_seen@) && handles.2.droppable(consumer_seen@),
@@ -193,10 +194,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures
             handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
             handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader, handle.held_front().is_none(),
+            handle.carried_view().is_none(),
             custody.is_none() && reader.is_none() ==> handle.shared_handle(),
     )]
     fn consumer_handle(&self) -> Consumer<T, C, S> {
-        let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody), reader: Tracked(reader), front: Tracked(None) } };
+        let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody), reader: Tracked(reader), front: Tracked(None), single_view: Tracked(None) } };
         proof! {
             self.bind_arc();
             handle.bind_arc();
@@ -484,13 +486,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 #[verus_verify]
 impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
     /// Creates a producer handle.
-    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(), self.issued_producer(&handle))]
+    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(), self.issued_producer(&handle), handle.shared_handle())]
     pub fn producer(&self) -> Producer<T, Multi, S> {
         self.issue_producer()
     }
 
     #[inline(always)]
-    #[verus_spec(handle => ensures handle.arc() == self.arc(), self.issued_producer(&handle))]
+    #[verus_spec(handle => ensures handle.arc() == self.arc(), self.issued_producer(&handle), handle.shared_handle())]
     pub(in crate::queues) fn issue_producer(&self) -> Producer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
         proof_with! { Tracked(None), Tracked(None) }
@@ -501,13 +503,13 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
 #[verus_verify]
 impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     /// Creates a consumer handle.
-    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(), self.issued_consumer(&handle))]
+    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(), self.issued_consumer(&handle), handle.shared_handle())]
     pub fn consumer(&self) -> Consumer<T, Multi, S> {
         self.issue_consumer()
     }
 
     #[inline(always)]
-    #[verus_spec(handle => ensures handle.arc() == self.arc(), self.issued_consumer(&handle))]
+    #[verus_spec(handle => ensures handle.arc() == self.arc(), self.issued_consumer(&handle), handle.shared_handle())]
     pub(in crate::queues) fn issue_consumer(&self) -> Consumer<T, Multi, S> {
         proof! { multi_permits_shared_ownership(); }
         proof_with! { Tracked(None), Tracked(None) }
@@ -518,12 +520,13 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
     #[inline]
-    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
+    #[verus_spec(handle => ensures Multi::MULTI, handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
         handle.arc() == self.arc(), handle.carried().is_none(), handle.shared_handle(),
         self.shared_handle() ==> handle == *self)]
     pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
         let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), writer: Tracked(None) } };
         proof! {
+            multi_permits_shared_ownership();
             self.bind_arc();
             self.bind_custody();
             self.bind_shared_handle();
@@ -538,12 +541,13 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     #[inline]
-    #[verus_spec(handle => ensures handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
+    #[verus_spec(handle => ensures Multi::MULTI, handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
         handle.arc() == self.arc(), handle.carried().is_none(), handle.carried_reader().is_none(),
         handle.shared_handle(), self.shared_handle() ==> handle == *self)]
     pub(in crate::queues::queue) fn clone_handle(&self) -> Self {
-        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), reader: Tracked(None), front: Tracked(None) } };
+        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), reader: Tracked(None), front: Tracked(None), single_view: Tracked(None) } };
         proof! {
+            multi_permits_shared_ownership();
             self.bind_arc();
             self.bind_custody();
             self.bind_shared_handle();
@@ -676,7 +680,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
-    #[verus_spec(handle => ensures self.shares_producer(&handle),
+    #[verus_spec(handle => ensures Multi::MULTI, self.shares_producer(&handle),
         handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
         handle.shared_handle(), self.shared_handle() ==> handle == *self)]
     fn clone(&self) -> Self {
@@ -686,7 +690,7 @@ impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Clone for Consumer<T, Multi, S> {
-    #[verus_spec(handle => ensures self.shares_consumer(&handle),
+    #[verus_spec(handle => ensures Multi::MULTI, self.shares_consumer(&handle),
         handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
         handle.shared_handle(), self.shared_handle() ==> handle == *self)]
     fn clone(&self) -> Self {

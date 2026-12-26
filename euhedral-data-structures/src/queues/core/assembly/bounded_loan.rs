@@ -3,13 +3,11 @@
 
 #[cfg(verus_keep_ghost)]
 use super::producer_slot::view_selects_tail_chunk;
-use super::{Core, SlotStorage};
+use super::{Core, FirstChunkBinding, SlotStorage};
 use crate::atomics::padding::padded_get;
 use crate::queues::chunk::raw_owner::borrow_raw;
 use vstd::prelude::*;
 
-#[cfg(verus_keep_ghost)]
-use super::FirstChunkBinding;
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
@@ -25,11 +23,66 @@ use crate::queues::verus::sp_credit::represents;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{StoreData, group_view_history, store_release};
 use euhedral_weak_memory::thread_view::Objective;
+use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 
 verus! {
 broadcast use {group_thread_view_axioms, group_view_history};
+
+pub(in crate::queues) trait BoundedMpCoreLoanSpec<T, S: SlotStorage<T>>: Sized {
+    spec fn loan_core(val: Self) -> Core<T, S>;
+}
+
+impl<T, S: SlotStorage<T>> BoundedMpCoreLoanSpec<T, S> for Core<T, S> {
+    open spec fn loan_core(val: Self) -> Core<T, S> { val }
+}
+
+/// Stationary first-chunk slot borrows for bounded multi-producer cores.
+pub(in crate::queues) trait BoundedMpCoreLoan<T, S: SlotStorage<T>>: BoundedMpCoreLoanSpec<T, S> {
+
+    /// Borrows a slot from the stationary bounded head chunk without requiring an exclusive role flag.
+    ///
+    /// # Safety
+    /// The caller must hold exclusive consumer access to the head cursor and cover the chunk's
+    /// initialization view.
+    unsafe fn bounded_mp_head_slot(
+        &self,
+        position: i64,
+        Ghost(binding): Ghost<FirstChunkBinding<T, S>>,
+        Tracked(view): Tracked<&ViewSeen>,
+    ) -> (slot: &S)
+        requires
+            Self::loan_core(*self).retains_first_chunk(binding.pointer(), binding.slot_values()),
+            binding.slot_values().len() == Self::loan_core(*self).ring_layout().slots(),
+            Self::loan_core(*self).initial_allocation_view() matches Some(initial) && view@.contains(initial),
+        ensures
+            0 <= Self::loan_core(*self).slot_index(position) < binding.slot_values().len(),
+            *slot == binding.slot_values()[Self::loan_core(*self).slot_index(position)],
+        opens_invariants none
+        no_unwind;
+
+    /// Borrows a slot from the stationary bounded tail chunk for a multi-producer caller.
+    ///
+    /// # Safety
+    /// The caller must cover the chunk's initialization view on this stationary bounded Core.
+    unsafe fn bounded_mp_tail_slot(
+        &self,
+        position: i64,
+        Ghost(binding): Ghost<FirstChunkBinding<T, S>>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> (slot: &S)
+        requires
+            Self::loan_core(*self).retains_first_chunk(binding.pointer(), binding.slot_values()),
+            binding.slot_values().len() == Self::loan_core(*self).ring_layout().slots(),
+            Self::loan_core(*self).initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
+        ensures
+            final(view)@.contains(old(view)@),
+            0 <= Self::loan_core(*self).slot_index(position) < binding.slot_values().len(),
+            *slot == binding.slot_values()[Self::loan_core(*self).slot_index(position)],
+        opens_invariants none
+        no_unwind;
+}
 }
 
 #[verus_verify]
@@ -241,5 +294,60 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof_with! { |= Ghost(receipt) }
         ()
+    }
+}
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> BoundedMpCoreLoan<T, S> for Core<T, S> {
+    #[inline(always)]
+    unsafe fn bounded_mp_head_slot(
+        &self,
+        position: i64,
+        _binding: Ghost<FirstChunkBinding<T, S>>,
+        _view: Tracked<&ViewSeen>,
+    ) -> &S {
+        proof_decl! {
+            let ghost binding = _binding@;
+            let tracked view = _view.get();
+            let tracked initial = self.bounded_chunk.borrow().tracked_borrow();
+            let tracked (lease, pointer_right) = initial.head_loan(
+                self.head_chunk_id(), self.tail_chunk_loc(), binding.pointer(), binding.slot_values());
+        }
+        let pointer = unsafe {
+            proof_with! { Tracked(pointer_right) }
+            padded_get(&self.consumer).read_chunk()
+        };
+        // SAFETY: The original bounded Core allocation stays live for the returned loan.
+        let chunk =
+            verus_exec_expr! { unsafe { borrow_raw(pointer, Tracked(lease), Tracked(view)) } };
+        unsafe { self.slot_at(chunk, position) }
+    }
+
+    #[inline(always)]
+    unsafe fn bounded_mp_tail_slot(
+        &self,
+        position: i64,
+        _binding: Ghost<FirstChunkBinding<T, S>>,
+        _view: Tracked<&mut ViewSeen>,
+    ) -> &S {
+        proof_decl! {
+            let ghost binding = _binding@;
+            let tracked view = _view.get();
+            let tracked initial = self.bounded_chunk.borrow().tracked_borrow();
+            let tracked (lease, pointer_right, Ghost(stamp)) = initial.tail_loan(
+                self.head_chunk_id(), self.tail_chunk_loc(), binding.pointer(), binding.slot_values());
+            let ghost expected = binding.pointer();
+            assert forall |read: nat| #[trigger] pointer_right.hist().contains_timestamp(read) implies
+                pointer_right.hist().value(read) == expected by {
+                assert(read == stamp);
+            };
+            assert(view_selects_tail_chunk(*pointer_right, view@, expected));
+        }
+        proof_decl! { let ghost _observed; }
+        // SAFETY: The bounded queue never replaces its first chunk while live.
+        unsafe {
+            proof_with! { Ghost(expected), Tracked(lease), Tracked(pointer_right), Tracked(view) => Ghost(_observed) }
+            self.producer_tail_slot(position)
+        }
     }
 }

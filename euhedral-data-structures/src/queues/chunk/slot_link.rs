@@ -63,6 +63,15 @@ broadcast use {group_thread_view_axioms, group_view_history};
 pub(super) struct ByteTag { atomic: PAtomicWeakU8 }
 impl ByteTag {
     pub(super) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
+
+    #[inline(always)]
+    pub(super) fn raw_atomic(&self) -> (atomic: &PAtomicWeakU8)
+        ensures atomic.loc() == self.loc(),
+        opens_invariants none
+        no_unwind
+    {
+        &self.atomic
+    }
 }
 }
 
@@ -337,6 +346,15 @@ verus! {
 pub(super) struct PointerTag { atomic: PAtomicWeakPtr<u8> }
 impl PointerTag {
     pub(super) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
+
+    #[inline(always)]
+    pub(super) fn raw_atomic(&self) -> (atomic: &PAtomicWeakPtr<u8>)
+        ensures atomic.loc() == self.loc(),
+        opens_invariants none
+        no_unwind
+    {
+        &self.atomic
+    }
 }
 }
 

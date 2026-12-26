@@ -74,6 +74,27 @@ impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {
 unsafe impl<T: Send, S: SlotStorage<T>> Send for ChunkPool<T, S> {}
 unsafe impl<T: Send, S: SlotStorage<T>> Sync for ChunkPool<T, S> {}
 
+vstd::prelude::verus! {
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// Unchecked in-bounds slice indexing with `no_unwind`, matching `vstd::std_specs::slice::get_unchecked`.
+#[verifier::external_body]
+#[inline(always)]
+pub(super) unsafe fn slice_get_unchecked<T>(slice: &[T], index: usize) -> (slot: &T)
+    requires index < slice@.len(),
+    ensures *slot == slice@[index as int],
+    opens_invariants none
+    no_unwind
+{
+    debug_assert!(index < slice.len());
+    // SAFETY: The caller proved `index < slice.len()`.
+    unsafe { slice.get_unchecked(index) }
+}
+
+} // verus!
+
 #[cfg(all(loom, test))]
 #[path = "../../../tests/unit/queues/chunk_loom.rs"]
 mod loom_tests;

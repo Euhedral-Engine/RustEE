@@ -64,4 +64,23 @@ pub tracked struct BoundedHandleStart<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked detached: Option<BoundedStart<T, S>>,
 }
 
+impl<T, S: SlotStorage<T>> BoundedHandleStart<T, S> {
+    pub(in crate::queues) open spec fn detached_reader_id(&self) -> Option<vstd::resource::Loc> {
+        match self.detached {
+            Some(start) => match start.reader_authority() {
+                Some(auth) => Some(auth.id()),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    pub(in crate::queues) proof fn into_detached(tracked self) -> (tracked start: BoundedStart<T, S>)
+        requires self.detached.is_some(),
+        ensures Some(start) == self.detached,
+    {
+        self.detached.tracked_unwrap()
+    }
+}
+
 } // verus!

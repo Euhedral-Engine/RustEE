@@ -33,6 +33,7 @@ use super::sp_access::ChunkEntry;
 pub(in crate::queues) use assembly::vacancy;
 pub(crate) use assembly::{Chunk, ChunkPool};
 pub(super) use boxed_storage::ReceiverFront;
+pub(crate) use boxed_storage::bounded_mp_types;
 use boxed_storage::link_types::{LinkPublication, ReleasedSuccessor, StagedLink};
 pub use compact_payload::PointerSlot;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, StoreData};
@@ -72,6 +73,8 @@ use super::verus::front_history::{FrontMessage, front_history};
 use super::verus::sp_credit::sees_latest;
 
 pub(super) mod bounded_consume;
+pub(in crate::queues) mod bounded_mp_ops;
+pub(in crate::queues) mod bounded_mp_slot;
 pub(super) mod bounded_offer;
 mod bounded_read;
 

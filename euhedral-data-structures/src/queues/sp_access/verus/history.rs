@@ -29,6 +29,12 @@ pub(in crate::queues) ghost struct TicketEvidence {
 }
 
 impl TicketEvidence {
+    pub(in crate::queues) proof fn from_observation(observation: TicketObservation) -> (evidence: Self)
+        ensures evidence.observation() == observation,
+    {
+        Self { observation }
+    }
+
     pub(in crate::queues) closed spec fn observation(self) -> TicketObservation {
         self.observation
     }

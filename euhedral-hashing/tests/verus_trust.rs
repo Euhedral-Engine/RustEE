@@ -1182,6 +1182,41 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
     ));
     assert!(names(&check_retry(path, push), "unchecked code"));
 
+    let mp_reserve = "euhedral-data-structures/src/queues/core/mp_reserve.rs";
+    let mp_claim = "#[verifier::exec_allows_no_decreases_clause] pub(in crate::queues) fn mp_claim_bounded_loop() {}";
+    assert!(!names(&check_retry(mp_reserve, mp_claim), "unchecked code"));
+    assert!(names(
+        &check_retry(
+            mp_reserve,
+            &mp_claim.replace("mp_claim_bounded_loop", "other")
+        ),
+        "unchecked code",
+    ));
+    assert!(names(&check_retry(path, mp_claim), "unchecked code"));
+
+    let mpmc_ops = "euhedral-data-structures/src/queues/queue/role_types/mpmc_ops.rs";
+    let clear_mc =
+        "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn clear_bounded_single() {}";
+    assert!(!names(&check_retry(mpmc_ops, clear_mc), "unchecked code"));
+    assert!(names(
+        &check_retry(
+            mpmc_ops,
+            &clear_mc.replace("clear_bounded_single", "poll_bounded")
+        ),
+        "unchecked code",
+    ));
+
+    let spsc_drain = "euhedral-data-structures/src/queues/queue/role_types/spsc_drain.rs";
+    let clear_sc = "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn clear_bounded() {}";
+    assert!(!names(&check_retry(spsc_drain, clear_sc), "unchecked code"));
+    assert!(names(
+        &check_retry(
+            spsc_drain,
+            &clear_sc.replace("clear_bounded", "drain_bounded_into")
+        ),
+        "unchecked code",
+    ));
+
     for invalid in [
         retry.to_owned(),
         word.replace("AtomicLong", "Other"),

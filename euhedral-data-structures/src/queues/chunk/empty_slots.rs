@@ -21,7 +21,7 @@ pub(in crate::queues) mod sealed {
     #[cfg(verus_keep_ghost)]
     use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
     #[cfg(verus_keep_ghost)]
-    use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+    use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
     #[cfg(verus_keep_ghost)]
     use vstd::cell::CellId;
     #[cfg(verus_keep_ghost)]
@@ -213,6 +213,30 @@ pub(in crate::queues) mod sealed {
         proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization)
             requires Self::slots_initialized(slots, initial),
             ensures Self::slots_vacant(slots, initial);
+
+        proof fn unpack_initial_slots(
+            slots: Seq<Self>, tracked initial: Self::Initialization,
+        ) -> (tracked out: (
+            Map<usize, ViewAt<Self::LinkCell>>,
+            Map<usize, AtomicPointsTo<Self::MarkerWord>>,
+            Ghost<Map<usize, nat>>,
+            ViewSeen,
+        ))
+            requires
+                slots.len() <= usize::MAX,
+                Self::slots_initialized(slots, initial),
+            ensures
+                out.3@.contains(Self::vacancy_view(initial)),
+                forall|i: usize| #[trigger] out.0.contains_key(i) <==> i < slots.len(),
+                forall|i: usize| #[trigger] out.1.contains_key(i) <==> i < slots.len(),
+                forall|i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots.len(),
+                forall|i: usize| #![trigger out.0[i]] #![trigger out.1[i]] i < slots.len() ==> {
+                    &&& Self::link_cell_vacant(slots, i, out.0[i].value())
+                    &&& out.3@.contains(out.0[i].thread_view())
+                    &&& out.1[i].loc() == slots[i as int].link_location()
+                    &&& out.1[i].hist().is_singleton(out.2@[i], (Self::link_vacancy(), out.1[i].hist().thread_view(out.2@[i])))
+                    &&& out.1[i].get_timestamp(out.3@) matches Some(seen) && out.2@[i] <= seen
+                };
 
         /// The payload permission a slot keeps beside its link word.
         type LinkCell;
@@ -471,6 +495,8 @@ use super::compact_payload::HeldCompactFront;
 #[cfg(verus_keep_ghost)]
 use super::compact_payload::parked_front::ParkedCompactFront;
 #[cfg(verus_keep_ghost)]
+use super::link_clear::LinkWord;
+#[cfg(verus_keep_ghost)]
 use super::retirement::sealed::SlotRetirement;
 use super::{CompactPointer, PointerSlot, TaggedSlot, compact_allocation, tagged_allocation};
 #[cfg(verus_keep_ghost)]
@@ -693,6 +719,28 @@ impl<T> Sealed for TaggedSlot<T> {
 
     proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
         tagged_allocation::initial_tagged_vacancies(slots, initial);
+    }
+
+    proof fn unpack_initial_slots(
+        slots: Seq<Self>, tracked initial: Self::Initialization,
+    ) -> (tracked out: (
+        Map<usize, euhedral_weak_memory::thread_view::ViewAt<Self::LinkCell>>,
+        Map<usize, AtomicPointsTo<u8>>,
+        Ghost<Map<usize, nat>>,
+        ViewSeen,
+    )) {
+        let tracked out = tagged_allocation::unpack_tagged_initial(slots, initial);
+        assert forall|i: usize| #![trigger out.0[i]] #![trigger out.1[i]] i < slots.len() implies {
+            &&& Self::link_cell_vacant(slots, i, out.0[i].value())
+            &&& out.3@.contains(out.0[i].thread_view())
+            &&& out.1[i].loc() == slots[i as int].link_location()
+            &&& out.1[i].hist().is_singleton(out.2@[i], (Self::link_vacancy(), out.1[i].hist().thread_view(out.2@[i])))
+            &&& out.1[i].get_timestamp(out.3@) matches Some(seen) && out.2@[i] <= seen
+        } by {
+            assert(out.0.contains_key(i) && out.1.contains_key(i));
+            super::link_clear::expose_tagged_link_words(&slots[i as int], 0u8);
+        };
+        out
     }
 
     type VacantSlot = tagged_allocation::TaggedVacantSlot<T>;
@@ -948,6 +996,28 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
 
     proof fn initial_vacancies(slots: Seq<Self>, initial: Self::Initialization) {
         compact_allocation::initial_compact_vacancies(slots, initial);
+    }
+
+    proof fn unpack_initial_slots(
+        slots: Seq<Self>, tracked initial: Self::Initialization,
+    ) -> (tracked out: (
+        Map<usize, euhedral_weak_memory::thread_view::ViewAt<Self::LinkCell>>,
+        Map<usize, AtomicPointsTo<*mut u8>>,
+        Ghost<Map<usize, nat>>,
+        ViewSeen,
+    )) {
+        let tracked out = compact_allocation::unpack_compact_initial(slots, initial);
+        assert forall|i: usize| #![trigger out.0[i]] #![trigger out.1[i]] i < slots.len() implies {
+            &&& Self::link_cell_vacant(slots, i, out.0[i].value())
+            &&& out.3@.contains(out.0[i].thread_view())
+            &&& out.1[i].loc() == slots[i as int].link_location()
+            &&& out.1[i].hist().is_singleton(out.2@[i], (Self::link_vacancy(), out.1[i].hist().thread_view(out.2@[i])))
+            &&& out.1[i].get_timestamp(out.3@) matches Some(seen) && out.2@[i] <= seen
+        } by {
+            assert(out.0.contains_key(i) && out.1.contains_key(i));
+            super::link_clear::expose_compact_link_words(&slots[i as int], ptr::null_mut::<u8>());
+        };
+        out
     }
 
     type VacantSlot = compact_allocation::CompactVacantSlot;
