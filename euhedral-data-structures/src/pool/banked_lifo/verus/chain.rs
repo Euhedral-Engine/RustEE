@@ -2,7 +2,7 @@
 //! Ownership of a chain of published successor links.
 
 use euhedral_weak_memory::atomic_weak::group_view_history;
-use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::cell::CellId;
 use vstd::prelude::*;
@@ -18,7 +18,7 @@ euhedral_weak_memory::objective_tokens!(chain_storage { Instance, state });
 
 verus! {
 
-broadcast use group_view_history;
+broadcast use {group_view_history, group_thread_view_axioms};
 
 pub(in crate::pool) type LinkDirectory = Map<nat, (CellId, InstanceId)>;
 
@@ -116,11 +116,11 @@ pub(in crate::pool::banked_lifo) open spec fn publication_in(
     }
 }
 
-pub(in crate::pool::banked_lifo) open spec fn top(order: Seq<u32>) -> u32 {
+pub(in crate::pool) open spec fn top(order: Seq<u32>) -> u32 {
     if order.len() == 0 { END } else { order[0] }
 }
 
-pub(in crate::pool::banked_lifo) open spec fn successor(order: Seq<u32>, at: int) -> u32 {
+pub(in crate::pool) open spec fn successor(order: Seq<u32>, at: int) -> u32 {
     if at + 1 == order.len() { END } else { order[at + 1] }
 }
 
@@ -194,6 +194,83 @@ proof fn relate_head_and_tail(head: u32, tail: Seq<u32>, whole: Seq<u32>)
 }
 
 impl OwnedChain {
+    pub(in crate::pool) open spec fn attached(
+        self, attachment: Option<InstanceId>, ordinal: nat, view: ThreadView,
+    ) -> bool {
+        forall|at: int| 0 <= at < self.order.len() ==> {
+            let slot = (#[trigger] self.order[at]) as nat;
+            self.owners[slot].attached_to(attachment, slot, ordinal, view)
+        }
+    }
+
+    pub(in crate::pool) proof fn preserve_attached(
+        self, attachment: Option<InstanceId>, ordinal: nat, before: ThreadView, after: ThreadView,
+    )
+        requires self.attached(attachment, ordinal, before), after.contains(before),
+        ensures self.attached(attachment, ordinal, after),
+    {
+        assert forall|at: int| 0 <= at < self.order.len() implies {
+            let slot = (#[trigger] self.order[at]) as nat;
+            self.owners[slot].attached_to(attachment, slot, ordinal, after)
+        } by {
+            let slot = self.order[at] as nat;
+            assert(self.owners[slot].attached_to(attachment, slot, ordinal, before));
+            self.owners[slot].preserve_attachment(attachment, slot, ordinal, before, after);
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn attached_after_push(
+        prior: Self, updated: Self, owner: LinkOwner, slot: u32,
+        attachment: Option<InstanceId>, ordinal: nat, before: ThreadView, after: ThreadView,
+    )
+        requires
+            prior.attached(attachment, ordinal, after),
+            owner.attached_to(attachment, slot as nat, ordinal, before),
+            after.contains(before),
+            updated.order == seq![slot] + prior.order,
+            updated.owners == prior.owners.insert(slot as nat, owner),
+            updated.order.no_duplicates(),
+        ensures updated.attached(attachment, ordinal, after),
+    {
+        owner.preserve_attachment(attachment, slot as nat, ordinal, before, after);
+        assert forall|at: int| 0 <= at < updated.order.len() implies {
+            let node = (#[trigger] updated.order[at]) as nat;
+            updated.owners[node].attached_to(attachment, node, ordinal, after)
+        } by {
+            if at == 0 {
+                assert(updated.order[0] == slot);
+            } else {
+                assert(updated.order[at] == prior.order[at - 1]);
+                assert(updated.order[at] != updated.order[0]);
+            }
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn attached_after_pop(
+        prior: Self, updated: Self, taken: LinkOwner,
+        attachment: Option<InstanceId>, ordinal: nat, view: ThreadView,
+    )
+        requires
+            prior.attached(attachment, ordinal, view),
+            prior.order.len() > 0,
+            prior.order.no_duplicates(),
+            updated.order == prior.order.drop_first(),
+            updated.owners == prior.owners.remove(prior.order[0] as nat),
+            taken == prior.owners[prior.order[0] as nat],
+        ensures
+            updated.attached(attachment, ordinal, view),
+            taken.attached_to(attachment, prior.order[0] as nat, ordinal, view),
+    {
+        assert(prior.owners[prior.order[0] as nat].attached_to(attachment, prior.order[0] as nat, ordinal, view));
+        assert forall|at: int| 0 <= at < updated.order.len() implies {
+            let node = (#[trigger] updated.order[at]) as nat;
+            updated.owners[node].attached_to(attachment, node, ordinal, view)
+        } by {
+            assert(updated.order[at] == prior.order[at + 1]);
+            assert(prior.order[at + 1] != prior.order[0]);
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn top_publication(self) -> Option<LinkPublication> {
         if self.order.len() == 0 { None } else { Some(self.owners[self.order[0] as nat].publication()) }
     }
@@ -265,7 +342,7 @@ impl OwnedChain {
         (Self { owners, order }, Map::tracked_empty())
     }
 
-    pub(in crate::pool::banked_lifo) open spec fn valid(self, directory: LinkDirectory, view: ThreadView) -> bool {
+    pub(in crate::pool) open spec fn valid(self, directory: LinkDirectory, view: ThreadView) -> bool {
         let order = self.order;
         &&& order.no_duplicates()
         &&& forall|slot: nat| #[trigger] self.owners.dom().contains(slot) <==> slot < END
@@ -286,7 +363,7 @@ impl OwnedChain {
         Self { owners: Map::tracked_empty(), order: Seq::empty() }
     }
 
-    pub(in crate::pool::banked_lifo) proof fn preserve_view(
+    pub(in crate::pool) proof fn preserve_view(
         self,
         directory: LinkDirectory,
         before: ThreadView,
@@ -322,8 +399,11 @@ impl OwnedChain {
             result.1.describes(edit, true, top(self.order), directory, after),
             match edit {
                 ChainEdit::Push(owner) => result.0.top_publication() == Some(owner.publication())
-                    && result.0.order == seq![next] + self.order,
+                    && result.0.order == seq![next] + self.order
+                    && result.0.owners == self.owners.insert(next as nat, owner),
                 ChainEdit::Pop(_, _) => result.0.order == self.order.drop_first()
+                    && result.0.owners == self.owners.remove(self.order[0] as nat)
+                    && result.1.owner == Some(self.owners[self.order[0] as nat])
                     && self.top_publication() == Some(result.1.owner.unwrap().publication()),
                 ChainEdit::Preserve => result.0 == self,
                 ChainEdit::Detach => result.1.chain == Some(self) && result.0.order.len() == 0,
@@ -360,6 +440,7 @@ impl OwnedChain {
             owns_write(directory, slot as nat, owner, view),
             owner.write.value().successor == top(self.order),
         ensures updated.valid(directory, view), updated.order == seq![slot] + self.order,
+            updated.owners == self.owners.insert(slot as nat, owner),
             updated.top_publication() == Some(owner.publication()),
     {
         let tracked mut owners = self.owners;
@@ -404,6 +485,7 @@ impl OwnedChain {
         ensures
             result.0.valid(directory, view),
             result.0.order == self.order.drop_first(),
+            result.0.owners == self.owners.remove(self.order[0] as nat),
             owns_write(directory, self.order[0] as nat, result.1, view),
             result.1 == self.owners[self.order[0] as nat],
             result.1.write.value().successor == top(result.0.order),

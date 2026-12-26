@@ -5,7 +5,9 @@ mod bounded_consume;
 mod bounded_offer;
 mod bounded_peek;
 mod handle_assembly;
+mod mpmc_ops;
 mod role_drop;
+mod spsc_drain;
 
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::WriterLease;
@@ -19,11 +21,14 @@ use crate::queues::core::assembly::activation::GrowingStart;
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 use std::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
 
 pub(super) mod sealed {
     use vstd::prelude::*;
@@ -116,33 +121,51 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     reader: Tracked<Option<ReaderLease>>,
     #[allow(dead_code, reason = "compact front ownership is erased from the native handle")]
     front: Tracked<Option<ReceiverFront<S>>>,
+    #[allow(dead_code, reason = "single-consumer thread view is erased from the native handle")]
+    single_view: Tracked<Option<ViewSeen>>,
 }
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn queue_id(&self) -> Loc { self.arc().claim_flag() }
+
     pub closed spec fn issued_producer(&self, handle: &Producer<T, P, S>) -> bool {
         &&& handle.arc() == self.arc()
-        &&& if P::MULTI { handle.carried().is_none() } else { self.producer_here(handle) }
+        &&& if P::MULTI { handle.shared_handle() } else { self.producer_here(handle) }
     }
 
     pub(in crate::queues) proof fn producer_origin(&self, handle: &Producer<T, P, S>)
-        ensures self.issued_producer(handle) == (
-            handle.arc() == self.arc() &&
-            (if P::MULTI { handle.carried().is_none() } else { self.producer_here(handle) })
-        ),
+        ensures
+            self.issued_producer(handle) == (
+                handle.arc() == self.arc() &&
+                (if P::MULTI { handle.shared_handle() } else { self.producer_here(handle) })
+            ),
+            handle.arc() == self.arc() ==> handle.queue_id() == self.queue_id(),
+    {}
+
+    pub proof fn issued_producer_shared(&self, handle: &Producer<T, P, S>)
+        requires P::MULTI, self.issued_producer(handle),
+        ensures handle.shared_handle(),
     {}
 
     pub closed spec fn issued_consumer(&self, handle: &Consumer<T, C, S>) -> bool {
         &&& handle.arc() == self.arc()
-        &&& if C::MULTI { handle.carried().is_none() } else { self.consumer_here(handle) }
+        &&& if C::MULTI { handle.shared_handle() } else { self.consumer_here(handle) }
     }
 
     pub(in crate::queues) proof fn consumer_origin(&self, handle: &Consumer<T, C, S>)
-        ensures self.issued_consumer(handle) == (
-            handle.arc() == self.arc() &&
-            (if C::MULTI { handle.carried().is_none() } else { self.consumer_here(handle) })
-        ),
+        ensures
+            self.issued_consumer(handle) == (
+                handle.arc() == self.arc() &&
+                (if C::MULTI { handle.shared_handle() } else { self.consumer_here(handle) })
+            ),
+            handle.arc() == self.arc() ==> handle.queue_id() == self.queue_id(),
+    {}
+
+    pub proof fn issued_consumer_shared(&self, handle: &Consumer<T, C, S>)
+        requires C::MULTI, self.issued_consumer(handle),
+        ensures handle.shared_handle(),
     {}
 
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
@@ -305,6 +328,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn queue_id(&self) -> Loc { self.arc().claim_flag() }
+
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
         self.arc().bounded_capacity()
     }
@@ -332,6 +357,14 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
 
     pub(in crate::queues) closed spec fn carried_writer(&self) -> Option<WriterLease> { self.writer@ }
+
+    pub closed spec fn shared_handle(&self) -> bool {
+        self.carried().is_none() && self.carried_writer().is_none()
+    }
+
+    pub(in crate::queues) proof fn bind_shared_handle(&self)
+        ensures self.shared_handle() == (self.carried().is_none() && self.carried_writer().is_none()),
+    {}
 
     proof fn bind_custody(&self)
         ensures self.carried() == self.custody@, self.carried_writer() == self.writer@,
@@ -393,6 +426,8 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
 impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
+    pub closed spec fn queue_id(&self) -> Loc { self.arc().claim_flag() }
+
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
         self.arc().bounded_capacity()
     }
@@ -423,6 +458,11 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         ensures
             acquired == right@.is_some(),
             acquired ==> belongs_to(right@.unwrap(), self.arc().claim_flag()),
+            acquired ==> (forall|id: Loc| #[trigger] self.arc().mc_reader_enrolled(id) ==> {
+                &&& right@.unwrap().2 matches Some(lease)
+                &&& lease.physical().id() == id
+                &&& lease.head() == self.arc().head_counter().loc()
+            }),
             !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.arc().claim_flag()
                 && refusal.cell() == self.arc().claim_cell()),
         opens_invariants [claim_namespace()]
@@ -452,13 +492,159 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
 
     proof fn bind_custody(&self)
-        ensures self.carried() == self.custody@, self.carried_reader() == self.reader@, self.held_front() == self.front@,
+        ensures
+            self.carried() == self.custody@,
+            self.carried_reader() == self.reader@,
+            self.held_front() == self.front@,
+            self.carried_view() == self.single_view@,
     {}
 
 
     pub(in crate::queues) closed spec fn carried_reader(&self) -> Option<ReaderLease> { self.reader@ }
 
     pub(in crate::queues) closed spec fn held_front(&self) -> Option<ReceiverFront<S>> { self.front@ }
+
+    pub(in crate::queues) closed spec fn carried_view(&self) -> Option<ViewSeen> { self.single_view@ }
+
+    pub closed spec fn shared_handle(&self) -> bool {
+        self.carried().is_none() && self.carried_reader().is_none()
+            && self.held_front().is_none() && self.carried_view().is_none()
+    }
+
+    pub(in crate::queues) proof fn bind_shared_handle(&self)
+        ensures
+            self.shared_handle()
+                == (self.carried().is_none() && self.carried_reader().is_none()
+                    && self.held_front().is_none() && self.carried_view().is_none()),
+    {}
+
+    pub(in crate::queues) closed spec fn single_mp_ready(&self, reader_id: Loc) -> bool {
+        &&& self.carried() matches Some(right)
+        &&& self.carried_reader() matches Some(lease)
+        &&& self.carried_view() matches Some(seen)
+        &&& self.held_front().is_none()
+        &&& right.matches(&self.arc().role_fields().consumer_flag())
+        &&& right.reader_id() == Some(reader_id)
+        &&& right.parking_id().is_none()
+        &&& lease.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
+        &&& lease.head() == self.arc().head_counter().loc()
+        &&& lease.physical().id() == reader_id
+        &&& lease.at_published_head()
+        &&& lease.ready_to_return()
+        &&& lease.parking_id().is_none()
+        &&& lease.parking_receipt().is_none()
+        &&& seen@.contains(right.required_view())
+        &&& seen@.contains(lease.required_view())
+    }
+
+    pub(in crate::queues) closed spec fn shared_mp_ready(&self, reader_id: Loc) -> bool {
+        self.arc().mc_reader_enrolled(reader_id)
+    }
+
+    pub(in crate::queues) proof fn expose_mp_ready(&self, reader_id: Loc)
+        ensures
+            self.shared_mp_ready(reader_id) == self.arc().mc_reader_enrolled(reader_id),
+            self.single_mp_ready(reader_id) == (
+                self.carried() matches Some(right)
+                && self.carried_reader() matches Some(lease)
+                && self.carried_view() matches Some(seen)
+                && self.held_front().is_none()
+                && right.matches(&self.arc().role_fields().consumer_flag())
+                && right.reader_id() == Some(reader_id)
+                && right.parking_id().is_none()
+                && lease.matches(self.arc().role_fields().consumer_flag().id(), right.stamp())
+                && lease.head() == self.arc().head_counter().loc()
+                && lease.physical().id() == reader_id
+                && lease.at_published_head()
+                && lease.ready_to_return()
+                && lease.parking_id().is_none()
+                && lease.parking_receipt().is_none()
+                && seen@.contains(right.required_view())
+                && seen@.contains(lease.required_view())
+            ),
+    {}
+
+    pub(in crate::queues) proof fn attach_single_view(tracked &mut self, tracked seen: ViewSeen)
+        requires
+            old(self).carried_view().is_none(),
+            old(self).held_front().is_none(),
+            old(self).carried() matches Some(right) && seen@.contains(right.required_view()),
+            old(self).carried_reader() matches Some(lease) && seen@.contains(lease.required_view()),
+        ensures
+            final(self).arc() == old(self).arc(),
+            final(self).queue_id() == old(self).queue_id(),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).carried() == old(self).carried(),
+            final(self).carried_reader() == old(self).carried_reader(),
+            final(self).held_front() == old(self).held_front(),
+            final(self).carried_view() == Some(seen),
+            final(self).can_use(seen@),
+            final(self).can_release(seen@) == old(self).can_release(seen@),
+            final(self).droppable(seen@) == old(self).droppable(seen@),
+    {
+        *self.single_view.borrow_mut() = Some(seen);
+    }
+
+    pub(in crate::queues) proof fn take_single_mp_parts(tracked &mut self, reader_id: Loc)
+        -> (tracked out: (crate::queues::consumer_reader::PhysicalReader, ViewSeen))
+        requires old(self).single_mp_ready(reader_id),
+        ensures
+            final(self).arc() == old(self).arc(),
+            final(self).queue_id() == old(self).queue_id(),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).carried() == old(self).carried(),
+            final(self).held_front().is_none(),
+            final(self).carried_reader().is_none(),
+            final(self).carried_view().is_none(),
+            out.0.id() == reader_id,
+            !out.0@.parked,
+            out.0@.at_published_head(),
+            out.1@.contains(out.0@.seen),
+            old(self).carried() matches Some(right) && out.1@.contains(right.required_view()),
+    {
+        let ghost flag_id = self.arc().role_fields().consumer_flag().id();
+        let ghost stamp = self.carried().unwrap().stamp();
+        let tracked lease = self.reader.borrow_mut().tracked_take();
+        let tracked seen = self.single_view.borrow_mut().tracked_take();
+        let tracked physical = lease.into_plain_physical(flag_id, stamp);
+        (physical, seen)
+    }
+
+    pub(in crate::queues) proof fn restore_single_mp_parts(
+        tracked &mut self,
+        reader_id: Loc,
+        tracked physical: crate::queues::consumer_reader::PhysicalReader,
+        tracked seen: ViewSeen,
+    )
+        requires
+            old(self).carried() matches Some(right) && {
+                &&& right.matches(&old(self).arc().role_fields().consumer_flag())
+                &&& right.reader_id() == Some(reader_id)
+                &&& right.parking_id().is_none()
+                &&& seen@.contains(right.required_view())
+            },
+            old(self).held_front().is_none(),
+            old(self).carried_reader().is_none(),
+            old(self).carried_view().is_none(),
+            physical.id() == reader_id,
+            !physical@.parked,
+            physical@.at_published_head(),
+            seen@.contains(physical@.seen),
+        ensures
+            final(self).arc() == old(self).arc(),
+            final(self).queue_id() == old(self).queue_id(),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).carried() == old(self).carried(),
+            final(self).single_mp_ready(reader_id),
+            final(self).carried_view() == Some(seen),
+    {
+        let ghost flag_id = self.arc().role_fields().consumer_flag().id();
+        let ghost stamp = self.carried().unwrap().stamp();
+        let ghost head = self.arc().head_counter().loc();
+        let tracked lease = ReaderLease::bind(head, flag_id, stamp, None, physical);
+        *self.reader.borrow_mut() = Some(lease);
+        *self.single_view.borrow_mut() = Some(seen);
+    }
 
     pub closed spec fn carries_enrolled_reader(&self) -> bool {
         self.matches_reader_enrollment()

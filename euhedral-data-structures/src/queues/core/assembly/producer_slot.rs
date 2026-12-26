@@ -60,7 +60,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             load_relaxed(*points, old(view)@, final(view)@, expected, read@.timestamp, read@.message_view),
             0 <= self.slot_index(position) < lease.chunk_value().slot_values().len(),
             *slot == lease.chunk_value().slot_values()[self.slot_index(position)],
-        opens_invariants any
+        opens_invariants none
+        no_unwind
     )]
     pub(in crate::queues::core) unsafe fn producer_tail_slot<'a>(&'a self, position: i64) -> &'a S {
         proof_decl! { let ghost observed; let ghost before = view@; }

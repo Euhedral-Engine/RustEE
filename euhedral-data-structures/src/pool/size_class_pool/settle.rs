@@ -13,7 +13,7 @@ use super::construction::{class_link_namespace, startup_bitmap_namespace};
 #[cfg(verus_keep_ghost)]
 use super::proof::{
     PairChain, SlotPair, actors_after_pop, actors_ready, chain_values, receipts_after_return,
-    receipts_ready, record_call, skip_step, top as chain_top, values_step,
+    receipts_ready, skip_step, top as chain_top, values_step,
 };
 #[cfg(verus_keep_ghost)]
 use super::value_slots::{SlotActors, SlotReturn};
@@ -31,6 +31,54 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& self.head_at(class).links() == self.slots.link_directory()
         &&& self.slots.capacity() == self.lifo.capacity() as nat
     }
+}
+
+pub(super) open spec fn receipts_seen<const CLASSES: usize>(
+    pool: &SizeClassPool<CLASSES>,
+    first: nat,
+    done: int,
+    receipts: Map<nat, SlotReturn>,
+    view: ThreadView,
+) -> bool {
+    forall|k: int| 0 <= k < done && #[trigger] receipts.dom().contains((first + k) as nat)
+        ==> pool.credit_seen(view, receipts[(first + k) as nat].receipt.element().1)
+}
+
+proof fn receipts_seen_after_return<const CLASSES: usize>(
+    pool: &SizeClassPool<CLASSES>,
+    first: nat,
+    done: int,
+    before: Map<nat, SlotReturn>,
+    returned: SlotReturn,
+    after: Map<nat, SlotReturn>,
+    before_view: ThreadView,
+    after_view: ThreadView,
+)
+    requires
+        0 <= done,
+        receipts_seen(pool, first, done, before, before_view),
+        after_view.contains(before_view),
+        pool.credit_seen(after_view, returned.receipt.element().1),
+        after == before.insert((first + done) as nat, returned),
+    ensures
+        receipts_seen(pool, first, done + 1, after, after_view),
+{
+    assert forall|k: int| 0 <= k < done + 1
+        && #[trigger] after.dom().contains((first + k) as nat)
+        implies pool.credit_seen(after_view, after[(first + k) as nat].receipt.element().1) by {
+        if k < done {
+            assert(before.dom().contains((first + k) as nat));
+            assert(after[(first + k) as nat] == before[(first + k) as nat]);
+            pool.carry_credit_seen(
+                before_view,
+                after_view,
+                before[(first + k) as nat].receipt.element().1,
+            );
+        } else {
+            assert((first + k) as nat == (first + done) as nat);
+            assert(after[(first + k) as nat] == returned);
+        }
+    };
 }
 
 } // verus!
@@ -67,6 +115,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             out@.0.publication.element().0 == idx,
             out@.0.publication.element().1.1.contains(old(view)@),
             final(view)@.contains(old(view)@),
+            self.credit_seen(final(view)@, out@.0.receipt.element().1),
         no_unwind
     )]
     pub(super) fn finish_pop(&self, idx: u32) -> u64 {
@@ -128,6 +177,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             out@.3.publication.instance_id() == self.credit_id(),
             out@.3.publication.element().0 == chain.order[0],
             out@.3.publication.element().1.1.contains(old(view)@),
+            self.credit_seen(final(view)@, out@.3.receipt.element().1),
         no_unwind
     )]
     pub(super) fn walk_step(&self, next: &mut u32) -> u64 {
@@ -205,18 +255,17 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             actors_ready(chain.order, actors, self.slots.slot_actor_id()),
             rights.valid_for(self.credit_id()),
             rights.next_id() + chain.order.len() <= rights.end_id(),
-            forall|g: F, v: u64| call_requires(g, (v,)),
+            forall|v: u64| #[trigger] call_requires(f, (v,)),
         ensures
             *final(next) == EMPTY_INDEX,
             out@.1.valid_for(self.credit_id()),
             out@.1.next_id() == rights.next_id() + chain.order.len(),
+            out@.1.end_id() == rights.end_id(),
             receipts_ready(chain.order, rights.next_id(), chain.order.len() as int, out@.0, self.credit_id()),
+            receipts_seen(self, rights.next_id(), chain.order.len() as int, out@.0, final(view)@),
             final(view)@.contains(old(view)@),
-            exists|calls: Seq<F>| #![trigger calls.len()] {
-                &&& calls.len() == chain_values(chain).len()
-                &&& forall|k: int| 0 <= k < calls.len() ==>
-                    #[trigger] call_ensures(calls[k], (chain_values(chain)[k],), ())
-            },
+            forall|k: int| 0 <= k < chain_values(chain).len() ==>
+                #[trigger] call_ensures(f, (chain_values(chain)[k],), ()),
     )]
     pub(super) fn drain_walk<F: FnMut(u64)>(&self, next: &mut u32, mut f: F) {
         proof_decl! {
@@ -225,9 +274,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let tracked mut rights = rights;
             let ghost order0 = chain.order;
             let ghost first = rights.next_id();
+            let ghost end0 = rights.end_id();
             let ghost view0 = view@;
             let ghost values0 = chain_values(chain);
-            let ghost mut calls = Seq::<F>::empty();
+            let ghost f0 = f;
             assert(values0.skip(0) =~= values0);
             ThreadView::contains_refl(view0);
             let tracked mut receipts = Map::<nat, SlotReturn>::tracked_empty();
@@ -242,17 +292,19 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 view@.contains(chain.view),
                 actors_ready(chain.order, actors, self.slots.slot_actor_id()),
                 rights.valid_for(self.credit_id()),
+                rights.end_id() == end0,
                 first <= rights.next_id(),
                 rights.next_id() - first + chain.order.len() == order0.len(),
                 rights.next_id() + chain.order.len() <= rights.end_id(),
                 chain.order == order0.skip(rights.next_id() - first),
                 chain_values(chain) == values0.skip(rights.next_id() - first),
                 values0.len() == order0.len(),
-                calls.len() == rights.next_id() - first,
-                forall|k: int| 0 <= k < calls.len() ==>
-                    #[trigger] call_ensures(calls[k], (values0[k],), ()),
+                f == f0,
+                forall|k: int| 0 <= k < rights.next_id() - first ==>
+                    #[trigger] call_ensures(f0, (values0[k],), ()),
                 receipts_ready(order0, first, rights.next_id() - first, receipts, self.credit_id()),
-                forall|g: F, v: u64| call_requires(g, (v,)),
+                receipts_seen(self, first, rights.next_id() - first, receipts, view@),
+                forall|v: u64| #[trigger] call_requires(f, (v,)),
             decreases chain.order.len(),
         ))]
         while *next != EMPTY_INDEX {
@@ -261,7 +313,6 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 let ghost chain_before = chain;
                 let ghost receipts_before = receipts;
                 let ghost before = view@;
-                let ghost f_before = f;
                 let ghost values_before = chain_values(chain);
                 let tracked both;
             }
@@ -288,20 +339,21 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 );
                 ThreadView::contains_trans(view@, before, view0);
                 ThreadView::contains_trans(view@, before, chain_before.view);
+                receipts_seen_after_return(
+                    self, first, rights_before.next_id() - first, receipts_before, returned,
+                    receipts, before, view@,
+                );
             }
             proof_decl! { assert(*next == chain_top(chain.order)); }
             f(value);
             proof_decl! {
                 assert(value == values_before[0]);
-                assert(calls.len() == rights_before.next_id() - first);
-                assert(chain_before.order.len() > 0);
-                assert(call_ensures(f_before, (value,), ()));
-                calls = record_call(calls, f_before, values0, value);
+                assert(value == values0[rights_before.next_id() - first]);
+                assert(call_ensures(f0, (value,), ()));
             }
         }
         proof_decl! {
             assert(chain.order.len() == 0);
-            assert(calls.len() == values0.len());
         }
         proof_with! { |= Tracked((receipts, rights)) }
         ()
@@ -341,6 +393,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             out@.3.publication.instance_id() == self.credit_id(),
             out@.3.publication.element().0 == chain.order[0],
             out@.3.publication.element().1.1.contains(old(view)@),
+            self.credit_seen(final(view)@, out@.3.receipt.element().1),
         no_unwind
     )]
     pub(super) fn unwind_step(&self, next: &mut u32) {
@@ -410,6 +463,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             *final(next) == EMPTY_INDEX,
             out@.1.valid_for(self.credit_id()),
             out@.1.next_id() == rights.next_id() + chain.order.len(),
+            out@.1.end_id() == rights.end_id(),
             receipts_ready(chain.order, rights.next_id(), chain.order.len() as int, out@.0, self.credit_id()),
             final(view)@.contains(old(view)@),
     )]
@@ -420,6 +474,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let tracked mut rights = rights;
             let ghost order0 = chain.order;
             let ghost first = rights.next_id();
+            let ghost end0 = rights.end_id();
             let ghost view0 = view@;
             ThreadView::contains_refl(view0);
             let tracked mut receipts = Map::<nat, SlotReturn>::tracked_empty();
@@ -434,6 +489,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 view@.contains(chain.view),
                 actors_ready(chain.order, actors, self.slots.slot_actor_id()),
                 rights.valid_for(self.credit_id()),
+                rights.end_id() == end0,
                 first <= rights.next_id(),
                 rights.next_id() - first + chain.order.len() == order0.len(),
                 rights.next_id() + chain.order.len() <= rights.end_id(),

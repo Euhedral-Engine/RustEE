@@ -39,6 +39,7 @@ use lists::{COMMITTED, FILE_LIST, render};
 use rules::{
     atomic_effect_problems, callback_invocation_problems, cleanup_effect_problems, ghost_mounts,
     has_unrestricted_mask, plain_problems, pool_effect_problems, proven_problems,
+    sync_trust_problems,
 };
 use sha256::sha256;
 use tokens::{Token, tokens};
@@ -60,7 +61,14 @@ const CALLBACK_INVOCATIONS: &str =
 const EPOCH_RETRY_SHA256: &str = "bcc0b629e8bcd21f4806df2cdef9510a424074e944c6bcff5b6640a7a7669b6b";
 
 // Preserve the complete retry history and the exact successful attempt on return.
-const PUSH_RETRY_SHA256: &str = "f70f8b3e39ab6c385d3525a878683f38c7409a0e424a730825b0e96ea7a547b5";
+const PUSH_RETRY_SHA256: &str = "560fe68e05a5785f57d70281916291e516db27752ee04811d1f07334dd2bd03c";
+
+// Preserve admission, retry, and detached fallback custody across the cohort pop loops.
+const POP_RETRY_SHA256: &str = "0844a79c2f2602edc0fb83730d7a80fb608b46ba37093c5f3f0c47ab6ae2feee";
+
+// Preserve cohort detach retry custody and empty/chain return handling.
+const DETACH_RETRY_SHA256: &str =
+    "a5bd46c709d715a4d7cc1b4591f00f738fc7f01e3f117d33f1186dfe5564629f";
 
 const COMPACT_POINTER_SOURCE: &str = "euhedral-data-structures/src/queues/chunk.rs";
 const COMPACT_POINTER_CONTRACT_SHA256: &str =
@@ -92,13 +100,18 @@ const SIZE_CLASS_CONSTRUCTION: &str =
     "euhedral-data-structures/src/pool/size_class_pool/construction.rs";
 const SIZE_CLASS_ARRAY_ADAPTER: &str =
     "euhedral-data-structures/src/pool/size_class_pool/construction/native.rs";
+const SIZE_CLASS_DRAIN_GUARD: &str =
+    "euhedral-data-structures/src/pool/size_class_pool/drain_guard.rs";
+// Pin the unwind drop guard, default-capacity panic boundary, and erased proof aliases as a whole.
+const SIZE_CLASS_DRAIN_GUARD_SHA256: &str =
+    "31a20e86b1924cd3181bbcde406c49197ed1cc92cc7c48719a0882103b9a7fd3";
 // The native initializer uses the checked step's exact receiver, precondition, and transition.
 // Pin the model, the step, and the adapter together. Verus still verifies the construction file.
 const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
     (
         SIZE_CLASS_CONSTRUCTION,
         Label::Proven,
-        "b640d361fac17c96d7eeac59122042b4939773e1bab642ef1c99ced9e886819f",
+        "91b11f6640adc51cd682e6abbf055102a44e3a4532fc260a74348917e700d9d1",
     ),
     (
         SIZE_CLASS_ARRAY_ADAPTER,
@@ -134,6 +147,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             &source.text,
             tokens,
         ));
+        lines.extend(sync_trust_problems(&source.path, tokens));
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,
@@ -185,6 +199,49 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 1,
                 "push retry history: the method differs from the audited accumulator and return"
                     .to_owned(),
+            ));
+        }
+        if source.path == rules::COHORT_POP
+            && (found != Label::Proven
+                || rules::method_sha(
+                    &source.text.lines().collect::<Vec<_>>(),
+                    tokens,
+                    "pop_cohort",
+                    None,
+                )
+                .as_deref()
+                    != Some(POP_RETRY_SHA256))
+        {
+            lines.push((
+                1,
+                "pop retry loop: the method differs from the audited cohort pop loops and fallback"
+                    .to_owned(),
+            ));
+        }
+        if source.path == rules::COHORT_DETACH
+            && (found != Label::Proven
+                || rules::method_sha(
+                    &source.text.lines().collect::<Vec<_>>(),
+                    tokens,
+                    "detach_cohort",
+                    None,
+                )
+                .as_deref()
+                    != Some(DETACH_RETRY_SHA256))
+        {
+            lines.push((
+                1,
+                "detach retry loop: the method differs from the audited cohort detach loop"
+                    .to_owned(),
+            ));
+        }
+        if source.path == SIZE_CLASS_DRAIN_GUARD
+            && (found != Label::Trusted
+                || sha256(source.text.as_bytes()) != SIZE_CLASS_DRAIN_GUARD_SHA256)
+        {
+            lines.push((
+                1,
+                "size-class drain guard: audited source differs from its pin".to_owned(),
             ));
         }
         if source.path == COMPACT_POINTER_SOURCE
@@ -364,6 +421,8 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
                 "fire",
                 "register_call",
                 "fire_call",
+                "register_unshared",
+                "fire_first",
                 "finish_registration",
                 "finish_fire",
             ],
@@ -728,6 +787,84 @@ fn the_cohort_push_retries_with_its_reserved_slot_and_returns_all_attempts() {
 }
 
 #[test]
+fn the_cohort_pop_retries_only_through_its_checked_admission_and_detached_fallback() {
+    let path = rules::COHORT_POP;
+    let file = read_source(&workspace().join(path));
+    let retry = file.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, retry).is_empty());
+    for wrong in [
+        retry.replace("#[verus_verify]", ""),
+        retry.replace("impl BankedLifo", "impl Other"),
+        retry.replace("fn pop_cohort", "fn bogus"),
+        retry.replace(
+            "pub(in crate::pool::banked_lifo) fn pop_cohort",
+            "pub fn pop_cohort",
+        ),
+        retry.replace("loop {", "loop {} loop {"),
+        retry.replace("loop {", "loop { continue;"),
+        retry.replace("self.try_admit_pop(head)", "AdmitStep::Empty"),
+        retry.replace("self.try_retry_pop(head, epoch_id)", "RetryStep::Detached"),
+        retry.replace("self.finish_detached_pop(head, epoch_id)", "0"),
+        format!("mod other {{ {retry} }}"),
+    ] {
+        let problems = check_retry(path, &wrong);
+        assert!(names(&problems, "unchecked code"));
+        assert!(names(&problems, "build switch"));
+    }
+    for other in [
+        rules::COHORT_PUSH,
+        "euhedral-data-structures/src/pool/banked_lifo/cohort_remove/attempt.rs",
+    ] {
+        assert!(names(&check_retry(other, retry), "unchecked code"));
+    }
+    for wrong in [
+        retry.replace("Some(slot)", "Some(0)"),
+        retry.replace("Some(top)", "Some(0)"),
+        retry.replace("epoch_id = id;", "epoch_id = 0;"),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "pop retry loop"));
+    }
+}
+
+#[test]
+fn the_cohort_detach_retries_only_through_its_checked_attempt() {
+    let path = rules::COHORT_DETACH;
+    let file = read_source(&workspace().join(path));
+    let retry = file.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, retry).is_empty());
+    for wrong in [
+        retry.replace("#[verus_verify]", ""),
+        retry.replace("impl BankedLifo", "impl Other"),
+        retry.replace("fn detach_cohort", "fn bogus"),
+        retry.replace(
+            "pub(in crate::pool::banked_lifo) fn detach_cohort",
+            "pub fn detach_cohort",
+        ),
+        retry.replace("loop {", "loop {} loop {"),
+        retry.replace("loop {", "loop { continue;"),
+        retry.replace("self.try_detach_cohort(head)", "DetachStep::Empty"),
+        format!("mod other {{ {retry} }}"),
+    ] {
+        let problems = check_retry(path, &wrong);
+        assert!(names(&problems, "unchecked code"));
+        assert!(names(&problems, "build switch"));
+    }
+    for other in [
+        rules::COHORT_POP,
+        "euhedral-data-structures/src/pool/banked_lifo/cohort_detach/attempt.rs",
+    ] {
+        assert!(names(&check_retry(other, retry), "unchecked code"));
+    }
+    for wrong in [
+        retry.replace("END", "0"),
+        retry.replace("first\n", "0\n"),
+        retry.replace("empty: attempt.empty", "empty: None"),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "detach retry loop"));
+    }
+}
+
+#[test]
 fn only_the_charged_epoch_retry_can_omit_a_termination_bound() {
     let path = "euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs";
     let source = read_source(&workspace().join(path));
@@ -847,6 +984,36 @@ fn size_class_array_requires_the_recorded_callback_and_contract() {
         let changed = adapter.replacen(anchor, replacement, 1);
         assert!(problems(&step, &changed).contains(&format!(
             "{SIZE_CLASS_ARRAY_ADAPTER}:1: size-class array: audited source differs from its pin"
+        )));
+    }
+}
+
+#[test]
+fn size_class_drain_guard_keeps_its_pinned_unwind_boundary() {
+    let root = workspace();
+    let guard = read_source(&root.join(SIZE_CLASS_DRAIN_GUARD));
+    let check_guard = |text: &str| {
+        let member = "euhedral-data-structures";
+        let sources = [Source {
+            path: SIZE_CLASS_DRAIN_GUARD.to_owned(),
+            member: member.to_owned(),
+            text: text.to_owned(),
+        }];
+        check("", &[(member.to_owned(), MANIFEST.to_owned())], &sources).problems
+    };
+    assert!(check_guard(&guard).is_empty());
+    for (anchor, replacement) in [
+        ("self.pool.unwind_walk(&mut next);", ""),
+        ("let mut next = self.next;", "let mut next = 0;"),
+        (
+            "panic!(\"cannot construct the default size-class pool: {error}\")",
+            "loop {}",
+        ),
+    ] {
+        assert!(guard.contains(anchor));
+        let changed = guard.replacen(anchor, replacement, 1);
+        assert!(check_guard(&changed).contains(&format!(
+            "{SIZE_CLASS_DRAIN_GUARD}:1: size-class drain guard: audited source differs from its pin"
         )));
     }
 }
@@ -1182,6 +1349,41 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
     ));
     assert!(names(&check_retry(path, push), "unchecked code"));
 
+    let mp_reserve = "euhedral-data-structures/src/queues/core/mp_reserve.rs";
+    let mp_claim = "#[verifier::exec_allows_no_decreases_clause] pub(in crate::queues) fn mp_claim_bounded_loop() {}";
+    assert!(!names(&check_retry(mp_reserve, mp_claim), "unchecked code"));
+    assert!(names(
+        &check_retry(
+            mp_reserve,
+            &mp_claim.replace("mp_claim_bounded_loop", "other")
+        ),
+        "unchecked code",
+    ));
+    assert!(names(&check_retry(path, mp_claim), "unchecked code"));
+
+    let mpmc_ops = "euhedral-data-structures/src/queues/queue/role_types/mpmc_ops.rs";
+    let clear_mc =
+        "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn clear_bounded_single() {}";
+    assert!(!names(&check_retry(mpmc_ops, clear_mc), "unchecked code"));
+    assert!(names(
+        &check_retry(
+            mpmc_ops,
+            &clear_mc.replace("clear_bounded_single", "poll_bounded")
+        ),
+        "unchecked code",
+    ));
+
+    let spsc_drain = "euhedral-data-structures/src/queues/queue/role_types/spsc_drain.rs";
+    let clear_sc = "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn clear_bounded() {}";
+    assert!(!names(&check_retry(spsc_drain, clear_sc), "unchecked code"));
+    assert!(names(
+        &check_retry(
+            spsc_drain,
+            &clear_sc.replace("clear_bounded", "drain_bounded_into")
+        ),
+        "unchecked code",
+    ));
+
     for invalid in [
         retry.to_owned(),
         word.replace("AtomicLong", "Other"),
@@ -1409,7 +1611,7 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
 fn native_queue_cleanup_requires_unconditional_destructors() {
     for (file, heads) in [
         (
-            "chunk.rs",
+            "chunk/trusted_drop.rs",
             &[
                 "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S>",
                 "impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S>",
@@ -1518,9 +1720,9 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
     };
     for (file, original, replacement, diagnostic) in [
         (
-            "chunk.rs",
-            "mod access;",
-            "#[cfg(any())] mod access;",
+            "chunk/trusted_drop.rs",
+            "pub(super) mod access;",
+            "#[cfg(any())] pub(super) mod access;",
             "checked native access and Loom instrumentation",
         ),
         (
@@ -1579,7 +1781,7 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
             "observe must execute",
         ),
         (
-            "chunk.rs",
+            "chunk/trusted_drop.rs",
             "self.ring.destroy(self.ring_mask);",
             "",
             "Drop for ChunkPool",
@@ -1765,9 +1967,9 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "chunk.rs",
-            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);",
-            "const LINK_PTR: *mut u8 = ptr::without_provenance_mut(2);",
-            "compact LINK must retain its original sentinel",
+            "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);",
+            "let marker = ptr::null_mut::<u8>().with_addr(2);",
+            "chunk LINK handoff: link_slot",
         ),
         (
             "core/assembly/growing_handoff.rs",
@@ -2077,9 +2279,9 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "chunk.rs",
-            "self.state.publish_link::<Chunk<T, Self>>();",
+            "self.state.publish_link::<C>();",
             "self.state.store(LINK, Ordering::Relaxed)",
-            "chunk LINK handoff: link",
+            "chunk LINK handoff: link_slot",
         ),
         (
             "chunk/successor/native.rs",
@@ -2865,12 +3067,7 @@ fn the_public_slot_dispatch_preserves_its_single_acquire() {
         let source = sources.iter().find(|source| source.path == path).unwrap();
         assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
         let sites = source.text.match_indices(original).collect::<Vec<_>>();
-        let expected = if file == "chunk/slot_link/bounded_consumer.rs" {
-            1
-        } else {
-            2
-        };
-        assert_eq!(sites.len(), expected);
+        assert_eq!(sites.len(), 1);
         for (position, _) in sites {
             let mut mutant = source.text.clone();
             mutant.replace_range(position..position + original.len(), replacement);
@@ -2878,6 +3075,27 @@ fn the_public_slot_dispatch_preserves_its_single_acquire() {
             assert_eq!(problems.len(), 1, "{file}: {problems:?}");
             assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
         }
+    }
+    let chunk_path = "euhedral-data-structures/src/queues/chunk.rs";
+    let chunk = sources
+        .iter()
+        .find(|source| source.path == chunk_path)
+        .unwrap();
+    for empty_impl in [
+        "impl<T> SlotStorage<T> for TaggedSlot<T> {}",
+        "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {}",
+    ] {
+        assert_eq!(chunk.text.matches(empty_impl).count(), 1);
+        let override_state = empty_impl.replace("{}", "{ fn state(&self) -> u8 { EMPTY } }");
+        let mutant = chunk.text.replacen(empty_impl, &override_state, 1);
+        let problems = cleanup_effect_problems(chunk_path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{empty_impl}: {problems:?}");
+        assert!(
+            problems[0]
+                .1
+                .contains("must inherit the checked SlotStorage defaults"),
+            "{empty_impl}: {problems:?}"
+        );
     }
 }
 
@@ -3075,8 +3293,8 @@ fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
         let source = sources.iter().find(|source| source.path == path).unwrap();
         assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
         let mutant = if file == "chunk.rs" {
-            let tagged = "impl<T> SlotStorage<T> for TaggedSlot<T> {";
-            let compact = "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {";
+            let tagged = "impl<T> SlotOps<T> for TaggedSlot<T> {";
+            let compact = "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {";
             let (prefix, payloads) = source.text.split_once(tagged).unwrap();
             let (tagged_dispatch, compact_dispatch) = payloads.split_once(compact).unwrap();
             assert_eq!(tagged_dispatch.matches(before).count(), 1, "{file}");
@@ -3265,7 +3483,7 @@ fn queue_raw_chunk_ownership_uses_one_box_conversion_and_a_shared_borrow() {
 fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
     const HANDLE_ASSEMBLY: &str =
         "euhedral-data-structures/src/queues/queue/role_types/handle_assembly.rs";
-    const CHUNK: &str = "euhedral-data-structures/src/queues/chunk.rs";
+    const CHUNK: &str = "euhedral-data-structures/src/queues/chunk/trusted_drop.rs";
     const SCAN: &str = "euhedral-data-structures/src/queues/chunk/assembly/retirement.rs";
     const LEAF: &str = "euhedral-data-structures/src/queues/chunk/retirement/slots.rs";
     const CORE: &str = "euhedral-data-structures/src/queues/core.rs";
@@ -3428,6 +3646,118 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
                 .iter()
                 .any(|(_, issue)| issue.contains(diagnostic)),
             "{path}: {diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn completion_hook_adapter_is_pinned_to_direct_forwarding() {
+    let path = "euhedral-data-structures/src/sync/completion_hook.rs";
+    let source = read_source(&workspace().join(path));
+    let check_hook = |body: &str| {
+        sync_trust_problems(path, &tokens(body))
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect::<Vec<_>>()
+    };
+    assert!(check_hook(&source).is_empty());
+    for (from, to) in [
+        (
+            "registration::Hook::new(Ghost::assume_new())",
+            "registration::Hook::new(Ghost(0))",
+        ),
+        (
+            "self.protocol.register(callback, |callback| callback()).0",
+            "Err(callback)",
+        ),
+        (
+            "self.protocol\n                .fire(|callback| callback(), verus_exec_expr! { Tracked(None) })\n                .0",
+            "false",
+        ),
+        ("Self::new()", "CompletionHook::new()"),
+        (
+            "protocol: registration::Hook<Callback>,",
+            "protocol: registration::Hook<Callback>, extra: u8,",
+        ),
+        (
+            "impl CompletionHook {",
+            "impl CompletionHook { fn extra(&self) {} ",
+        ),
+        (
+            "impl Default for CompletionHook {",
+            "fn leaked_helper() { let _ = Tracked::<()>::assume_new(); }\nimpl Default for CompletionHook {",
+        ),
+    ] {
+        assert!(source.contains(from), "anchor missing: {from}");
+        let mutated = source.replacen(from, to, 1);
+        assert!(
+            names(&check_hook(&mutated), "completion hook forwarding"),
+            "mutation was not caught: {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn sync_unsafe_impl_counts_and_drop_delegations_are_pinned() {
+    let root = workspace();
+    for (relative, expected_count) in [
+        ("euhedral-data-structures/src/sync/claim_cell.rs", 3),
+        ("euhedral-data-structures/src/sync/mailbox.rs", 2),
+        ("euhedral-data-structures/src/sync/owned/trusted.rs", 1),
+        ("euhedral-data-structures/src/sync/take_all.rs", 2),
+        ("euhedral-data-structures/src/sync/waiters.rs", 0),
+    ] {
+        let source = read_source(&root.join(relative));
+        assert!(
+            sync_trust_problems(relative, &tokens(&source)).is_empty(),
+            "{relative}"
+        );
+        let extra = format!("{source}\nunsafe impl Send for Extra {{}}\n");
+        let problems: Vec<String> = sync_trust_problems(relative, &tokens(&extra))
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect();
+        assert!(
+            names(&problems, "sync unsafe impls"),
+            "extra unsafe impl not caught for {relative} (expected {expected_count})"
+        );
+    }
+    for (relative, anchor, replacement) in [
+        (
+            "euhedral-data-structures/src/sync/claim_cell.rs",
+            "guard::release_parts(",
+            "let _ = (",
+        ),
+        (
+            "euhedral-data-structures/src/sync/mailbox.rs",
+            "checked::destroy(&mut self.head, ready);",
+            "let _ = ready;",
+        ),
+        (
+            "euhedral-data-structures/src/sync/take_all/raw.rs",
+            "self.close();",
+            "",
+        ),
+        (
+            "euhedral-data-structures/src/sync/waiters.rs",
+            "self.release_registration();",
+            "",
+        ),
+    ] {
+        let source = read_source(&root.join(relative));
+        assert!(
+            cleanup_effect_problems(relative, &tokens(&source)).is_empty(),
+            "{relative}"
+        );
+        assert!(source.contains(anchor), "anchor missing in {relative}");
+        let mutated = source.replacen(anchor, replacement, 1);
+        let problems: Vec<String> = cleanup_effect_problems(relative, &tokens(&mutated))
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect();
+        assert!(
+            names(&problems, "cleanup effects"),
+            "mutated Drop not caught for {relative}"
         );
     }
 }

@@ -29,7 +29,7 @@ verus! {
 broadcast use {group_thread_view_axioms, group_view_history};
 
 pub trait LinkWord: Sized {
-    type MarkerWord;
+    type MarkerWord: Copy;
 
     spec fn link_location(&self) -> CellId;
     spec fn is_link(word: Self::MarkerWord) -> bool;
@@ -79,6 +79,18 @@ impl<T: CompactPointer> LinkWord for PointerSlot<T> {
     closed spec fn is_link(word: *mut u8) -> bool { word.addr() == LINK_ADDRESS }
     closed spec fn link_vacancy() -> *mut u8 { ptr::null_mut() }
 }
+
+pub(in crate::queues::chunk) proof fn expose_tagged_link_spec<T>(word: u8)
+    ensures
+        TaggedSlot::<T>::is_link(word) <==> word == LINK,
+        TaggedSlot::<T>::link_vacancy() == EMPTY,
+{}
+
+pub(in crate::queues::chunk) proof fn expose_compact_link_spec<T: CompactPointer>(word: *mut u8)
+    ensures
+        PointerSlot::<T>::is_link(word) <==> word.addr() == LINK_ADDRESS,
+        PointerSlot::<T>::link_vacancy() == ptr::null_mut::<u8>(),
+{}
 
 pub(in crate::queues::chunk) proof fn expose_tagged_link_words<T>(slot: &TaggedSlot<T>, word: u8)
     ensures

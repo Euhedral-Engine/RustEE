@@ -17,6 +17,8 @@ use super::super::trusted::inventory::bitmap_inventory;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::rejected_records::covers_handoff;
 #[cfg(verus_keep_ghost)]
+use super::super::trusted::slot_actors::RosterAccess;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::startup::BankedReady;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{ActorPhase, RosterInvariant, create_open_invariant_credit};
@@ -48,6 +50,7 @@ impl BankedLifo {
         &&& finished.contains(receipt.reserved) && receipt.reserved.contains(entered)
         &&& receipt.retry.is_some() == !pushed
         &&& !pushed ==> self.holds_slot(slot, receipt.retry.unwrap(), ActorPhase::Reserved(slot), finished)
+            && receipt.retry.unwrap().0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), finished)
             && receipt.retry.unwrap().1 == input.1
         &&& receipt.settlement.is_some() == receipt.allocation.claim.is_some()
         &&& receipt.link.is_some() == receipt.settlement.is_some()
@@ -139,12 +142,15 @@ impl BankedLifo {
     #[verus_spec(pushed =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(authority): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
-            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Ghost(link_ns): Ghost<int>
+            Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Ghost(link_ns): Ghost<int>,
+            Tracked(access): Tracked<&mut RosterAccess>
             -> receipt: Tracked<FirstPush>
         requires
             head.uses(self, link_ns), head.record_operations_ready(self, *ready),
             self.epoch_storage_started(*ready), self.owns_debt_registry(), self.quota_layout(self.capacity()),
+            old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.holds_slot(slot, input, ActorPhase::Reserved(slot), old(view)@),
+            input.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
             slot < self.links@.len(), *node == self.links@[slot as int],
             expected == self.encoding.word(0, self.encoding.empty_id()), expected != UNINITIALIZED,
             authority.constant() == (self.slot_actor_id(), self.capacity()),
@@ -153,8 +159,15 @@ impl BankedLifo {
                 && floor.unwrap().instance_id() == self.free_records.inventory_id(),
         ensures
             final(view)@.contains(old(view)@),
+            if pushed {
+                old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
+                    old(access).count(head.fast.tagged.actor_registration().1) + 1)
+            } else {
+                *final(access) == *old(access)
+            },
             receipt@.retry.is_some() == !pushed,
             !pushed ==> self.holds_slot(slot, receipt@.retry.unwrap(), ActorPhase::Reserved(slot), final(view)@)
+                && receipt@.retry.unwrap().0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                 && receipt@.retry.unwrap().1 == input.1,
             self.first_push_result(head, node, slot, expected, input, floor, old(view)@, final(view)@, pushed, receipt@),
     )]
@@ -194,6 +207,7 @@ impl BankedLifo {
             proof_decl! {
                 let tracked idle = self.resume_push(ready, charge, suspended, create_open_invariant_credit());
                 owner.point.get_timestamp_monotonic(view@, entered);
+                owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), entered, view@);
                 let tracked missed = FirstPush {
                     allocation, reserved, retries: Seq::empty(), last_scan: reserved, link: None, before_release: reserved, retired: None,
                     compared_from: reserved, settlement: None, handoff: None, revision: None,
@@ -247,9 +261,11 @@ impl BankedLifo {
             let tracked idle = self.resume_push(ready, returned, suspended, create_open_invariant_credit());
             let ghost compared_from = view@;
             owner.point.get_timestamp_monotonic(compared_from, linked);
+            owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), entered, compared_from);
             let tracked edit = RootEdit { owner: Some(owner), fresh: Some(started.0.pending),
                 ticket: None, observed: None, link: None, adopted: None, read_view: before_release };
-            let tracked actors = CohortActorEdit { actor: None, idle: Some(idle), authority: Some(authority) };
+            let tracked token = access.take_out();
+            let tracked actors = CohortActorEdit { actor: None, idle: Some(idle), authority: Some(authority), access: Some(token) };
             let tracked proposal = (published.2, published.0, published.3);
             let ghost previous = (0u32, self.encoding.empty_id());
             let tracked settled;
@@ -261,9 +277,11 @@ impl BankedLifo {
         };
         proof_decl! {
             let ghost settlement = Some(settled);
+            access.put_back(settled.access.tracked_unwrap());
             let tracked retry = if pushed { None } else {
                 let tracked owner = settled.retry.tracked_unwrap().owner.tracked_unwrap();
                 owner.point.get_timestamp_monotonic(view@, compared_from);
+                owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), compared_from, view@);
                 Some((owner, settled.actor.tracked_unwrap(), settled.idle.tracked_unwrap()))
             };
             let tracked receipt = FirstPush {

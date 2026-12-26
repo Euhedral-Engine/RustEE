@@ -52,7 +52,7 @@ verus! {
 broadcast use group_view_history;
 
 type BankIds = (InstanceId, InstanceId);
-type Key = (CellId, nat, u32, BankIds, InstanceId, LinkDirectory, InstanceId, CellId, nat, EpochRegistration, (InstanceId, Map<nat, MetadataKey>), InstanceId, InstanceId, InstanceId, InstanceId, Map<nat, MetadataKey>, (InstanceId, nat, InstanceId));
+type Key = (CellId, nat, u32, BankIds, InstanceId, LinkDirectory, InstanceId, CellId, nat, EpochRegistration, (InstanceId, Map<nat, MetadataKey>), InstanceId, InstanceId, InstanceId, InstanceId, Map<nat, MetadataKey>, (InstanceId, nat, InstanceId, Option<InstanceId>));
 type BankModels = (GateModel::Instance, GateModel::Instance);
 type BankHistory = (Option<Published>, Option<Published>);
 type Recent = (BankHistory, BankHistory);
@@ -162,11 +162,14 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& stored.value().is_some() ==> {
             let chain = stored.value().unwrap();
             &&& chain.valid(key.5, history.thread_view(last))
+            &&& chain.attached(key.16.3, key.16.1, history.thread_view(last))
             &&& top(chain.order) == history.value(last) as u32
             &&& chain.top_publication() == ledger.value().marks[last].successor
             &&& tag(history.value(last)) == COHORT ==> {
                 let frozen_view = ledger.value().marks[last].cohort_view;
-                frozen_view.is_some() && chain.valid(key.5, frozen_view.unwrap())
+                frozen_view.is_some()
+                    && chain.valid(key.5, frozen_view.unwrap())
+                    && chain.attached(key.16.3, key.16.1, frozen_view.unwrap())
             }
         }
         &&& known_bank(recent.0, key.3.0)
@@ -235,8 +238,13 @@ impl TaggedHead {
         &&& self.invariant@.constant().6 == self.chain_storage@.id()
         &&& self.invariant@.constant().7 == self.cohort.loc()
         &&& self.invariant@.constant().11 == self.record_roots@.id()
+        &&& self.record_roots@.head_tag() == (self.invariant@.constant().16.3, self.invariant@.constant().16.1)
         &&& self.invariant@.constant().12 == self.rooted_chain@.id()
         &&& cohort_encoding(self.capacity()).wf()
+    }
+
+    pub(super) closed spec fn attachment(&self) -> Option<InstanceId> {
+        self.invariant@.constant().16.3
     }
 
     pub(super) closed spec fn backing_id(&self) -> InstanceId {
@@ -341,6 +349,7 @@ impl TaggedHead {
         ensures
             init@.0.matches(atomic, capacity), init@.0.directory == directory,
             init@.0.chain == chain, init@.1@.contains(initial@),
+            init@.0.point.hist().thread_view(init@.0.time) == init@.1@,
     )]
     pub(super) fn start(slot: u32) -> (PAtomicWeakU64, PAtomicWeakU64) {
         proof_decl! { let tracked init; }
@@ -372,9 +381,11 @@ impl TaggedHead {
         with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(ns): Ghost<int>, Ghost(capacity): Ghost<u32>,
             Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Ghost(debt): Ghost<InstanceId>, Ghost(epochs): Ghost<Map<nat, MetadataKey>>, Tracked(pending): Tracked<PendingEpoch>, Tracked(init): Tracked<HeadInit>,
             Tracked(models): Tracked<BankModels>, Tracked(activation): Tracked<Activation>,
-            Ghost(actor_catalog): Ghost<InstanceId>, Ghost(ordinal): Ghost<nat>, Tracked(actors): Tracked<InitialHeadActors>
+            Ghost(actor_catalog): Ghost<InstanceId>, Ghost(ordinal): Ghost<nat>, Tracked(actors): Tracked<InitialHeadActors>,
+            Ghost(attachment): Ghost<Option<InstanceId>>
         requires
             init.matches(atomic, capacity),
+            init.chain.attached(attachment, ordinal, init.point.hist().thread_view(init.time)),
             actors.bound(actor_catalog, ordinal, init.identity(), init.chain.order.len()), actors.capacity() == capacity,
             forall|slot: nat| #[trigger] init.directory.dom().contains(slot) ==> slot < capacity,
             inline.registered(pending), pristine(pending), inline.identity.birth.is_none(), pending.covered(backing),
@@ -393,6 +404,7 @@ impl TaggedHead {
             head.directory() == init.directory,
             head.initial_chain() == init.chain, head.inline_registration() == inline,
             head.actor_registration() == (actor_catalog, ordinal),
+            head.attachment() == attachment,
     )]
     pub(super) fn finish(atomic: (PAtomicWeakU64, PAtomicWeakU64)) -> Self {
         verus_exec_expr! {{
@@ -423,7 +435,7 @@ impl TaggedHead {
             let tracked (Tracked(chain_storage), Tracked(stored)) = ChainStorage::Instance::initialize(chain, chain.owners);
             let tracked pending_root = RootChain { dormant: Some(pending), active: None, detached: None };
             let tracked (Tracked(rooted_chain), Tracked(cohort_held)) = RootChainStorage::Instance::initialize(pending_root, Some(pending_root));
-            let tracked (Tracked(record_roots), Tracked(mut records), _, _) = CohortRoots::Instance::start(backing, debt, cohort.loc(), Map::tracked_empty(), None, Map::tracked_empty(), Map::tracked_empty());
+            let tracked (Tracked(record_roots), Tracked(mut records), _, _) = CohortRoots::Instance::start(backing, debt, cohort.loc(), (attachment, ordinal), Map::tracked_empty(), None, Map::tracked_empty(), Map::tracked_empty());
             proof {
                 let view = cohort_point.hist().thread_view(cohort_first);
                 let tracked _first = record_roots.write_message(cohort_first, UNINITIALIZED, view, &mut records);
@@ -444,7 +456,7 @@ impl TaggedHead {
             let tracked roster = actors.into_state(actor_catalog, ordinal, stamp_log.id(), chain.order.len());
             let tracked (Tracked(actor_custody), Tracked(held_actors)) = head_actor_storage::Instance::initialize(roster, Some(roster));
             let tracked invariant = Inv::new(
-                (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, inline, registry, record_roots.id(), rooted_chain.id(), backing, debt, epochs, (actor_catalog, ordinal, actor_custody.id())),
+                (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, inline, registry, record_roots.id(), rooted_chain.id(), backing, debt, epochs, (actor_catalog, ordinal, actor_custody.id(), attachment)),
                 (((pt, (((Some(active), ((Some(published), None), (None, None))), ledger), stored)),
                     (cohort_point, ((cohort_held, cohort_started), records))), (actor_custody, held_actors)),
                 ns,

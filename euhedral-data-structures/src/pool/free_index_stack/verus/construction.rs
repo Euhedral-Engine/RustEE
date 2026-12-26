@@ -29,7 +29,9 @@ pub tracked struct FreeIndexStackInitial {
 }
 
 impl FreeIndexStackInitial {
-    pub closed spec fn access_id(&self) -> InstanceId { self.bitmap }
+    pub closed spec fn access_id(&self) -> (InstanceId, InstanceId, u32) {
+        (self.bitmap, self.actor_census.constant().0, self.actor_census.constant().1)
+    }
 
     /// The physical selector and history installed by this construction.
     pub closed spec fn identity(&self) -> (CellId, InstanceId) {
@@ -40,7 +42,10 @@ impl FreeIndexStackInitial {
     pub closed spec fn keeps_initial_slot_actors(&self) -> bool { self.full }
 
     pub(in crate::pool) proof fn project_receipt(&self)
-        ensures self.identity() == self.identity, self.access_id() == self.bitmap, self.keeps_initial_slot_actors() == self.full,
+        ensures
+            self.identity() == self.identity,
+            self.access_id() == (self.bitmap, self.actor_census.constant().0, self.actor_census.constant().1),
+            self.keeps_initial_slot_actors() == self.full,
     {}
 
 }

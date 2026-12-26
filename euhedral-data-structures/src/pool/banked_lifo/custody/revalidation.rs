@@ -19,7 +19,7 @@ use crate::pool::banked_lifo::trusted::startup::BankedReady;
 #[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::{RawActorRight, SlotActor};
+use crate::pool::banked_lifo::trusted::{CohortRoots, RawActorRight, SlotActor};
 #[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::word::UNINITIALIZED;
 #[cfg(verus_keep_ghost)]
@@ -41,11 +41,13 @@ impl BankedLifo {
     #[verus_spec(pinned =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(initial): Tracked<&CohortSample>,
+            Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(actor): Tracked<&SlotActor>,
             Tracked(raw): Tracked<RawActorRight>, Ghost(link_ns): Ghost<int>, Ghost(available): Ghost<u32>
             -> outcome: Tracked<CohortPin<'a>>
         requires
             head.uses(self, link_ns),
+            floor.is_some() ==> floor.unwrap().instance_id() == head.fast.tagged.record_log_id(),
             self.encoding.valid(available, id), self.encoding.word(available, id) == expected,
             id != self.encoding.empty_id(),
             cohort.instance_id() == head.fast.tagged.history_id(),
@@ -128,6 +130,12 @@ impl BankedLifo {
                 &&& sample.debt.is_some() ==> debt_on_head(sample.debt.unwrap().value(),
                     cohort_encoding(self.capacity()), self.free_records.keys(), self.backing_id(),
                     self.free_epochs.keys(), head.fast.tagged.inline_registration())
+                &&& sample.departed.is_some() == (floor.is_some()
+                    && floor.unwrap().value().rooted_epoch(head.fast.tagged.inline_registration()).is_some()
+                    && floor.unwrap().value().rooted_epoch(head.fast.tagged.inline_registration())
+                        != sample.message.value().rooted_epoch(head.fast.tagged.inline_registration()))
+                &&& sample.departed.is_some() ==> sample.departed.unwrap().witnessed(
+                    *floor.unwrap(), sample.message, head.fast.tagged.inline_registration(), sample.before, returned)
             },
             outcome@.idle.is_some() == !outcome@.pin.is_some(),
             outcome@.idle.is_some() ==> {
@@ -166,7 +174,7 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             proof_decl! { let tracked sample; let ghost entered = vs@; }
             let observed = {
-                proof_with! { Tracked(vs), Tracked(cohort), Tracked(None), Tracked(None), Ghost((available, id)), Tracked(None) => Tracked(sample) }
+                proof_with! { Tracked(vs), Tracked(cohort), Tracked(floor), Tracked(None), Ghost((available, id)), Tracked(None), Tracked(None) => Tracked(sample) }
                 head.fast.tagged.current()
             };
             proof_decl! {
@@ -220,8 +228,8 @@ impl BankedLifo {
         }
         let observed = {
             proof_with! {
-                Tracked(&mut *vs), Tracked(cohort), Tracked(None), Tracked(Some((self.backing.borrow(), dependency))),
-                Ghost((available, id)), Tracked(None) => Tracked(sample)
+                Tracked(&mut *vs), Tracked(cohort), Tracked(floor), Tracked(Some((self.backing.borrow(), dependency))),
+                Ghost((available, id)), Tracked(None), Tracked(None) => Tracked(sample)
             }
             head.fast.tagged.current()
         };

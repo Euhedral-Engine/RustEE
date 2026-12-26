@@ -83,6 +83,7 @@ impl InstalledSuffix {
             &&& chain.order.len() == drain.unwrap().0.cut()
             &&& chain.order.len() == cursor.binding.value().cut
             &&& chain.valid(cursor.binding.value().directory, returned)
+            &&& chain.attached(cursor.binding.value().attachment, cursor.binding.value().ordinal, returned)
             &&& released_for(self.released.unwrap(), drain.unwrap().1)
         }
     }

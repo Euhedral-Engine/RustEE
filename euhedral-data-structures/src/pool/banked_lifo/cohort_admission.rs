@@ -30,7 +30,9 @@ use super::trusted::ActorPhase;
 #[cfg(verus_keep_ghost)]
 use super::trusted::cohort_actors::CohortActorEdit;
 #[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::{DirectRight, HeadActors, RosterInvariant, actors_accounted};
+use super::trusted::slot_actors::{
+    DirectRight, HeadActors, RosterAccess, RosterInvariant, actors_accounted,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tagged_actors::SlotActors;
 
@@ -45,10 +47,12 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(claimed =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(prior): Ghost<(u32, usize)>,
-            Tracked(authority): Tracked<&RosterInvariant> -> receipt: Tracked<(CohortCas, Option<BackedPop>, Option<SlotActors>, Option<DirectRight>)>
+            Tracked(authority): Tracked<&RosterInvariant>, Tracked(access): Tracked<&mut RosterAccess>
+            -> receipt: Tracked<(CohortCas, Option<BackedPop>, Option<SlotActors>, Option<DirectRight>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
             head.fast.uses_roster(*authority), authority.namespace() != self.backing_namespace(),
+            old(access).valid(), old(access).id() == self.slot_actor_id(),
             prior.0 > 0, self.encoding.valid(prior.0, prior.1),
             expected == self.encoding.word(prior.0, prior.1), next == self.encoding.word((prior.0 - 1) as u32, prior.1),
             expected != UNINITIALIZED, next != UNINITIALIZED,
@@ -57,6 +61,13 @@ impl BankedLifo {
         ensures
             final(view)@.contains(old(view)@), claimed == receipt@.1.is_some(), claimed == receipt@.2.is_some(),
             claimed == receipt@.3.is_some(),
+            if claimed {
+                &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
+                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
+                    (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
+            } else {
+                *final(access) == *old(access)
+            },
             {
                 let cas = receipt@.0;
                 let after = ((prior.0 - 1) as u32, prior.1);
@@ -88,7 +99,10 @@ impl BankedLifo {
                     &&& following.value().closure_describes(self.encoding, head.fast.tagged.inline_registration(), after)
                     &&& following.value().closure.is_some() ==> following.value().closure.unwrap().cut == 0
                     &&& observed.value().describes_debt(head.fast.tagged.cohort_loc())
+                    &&& following.value().describes_debt(head.fast.tagged.cohort_loc())
+                    &&& following.value().debt == observed.value().debt
                     &&& exact_debt(cas.prior_debt, observed.value(), self.debt_id())
+                    &&& exact_debt(cas.prior_debt, following.value(), self.debt_id())
                     &&& cas.prior_debt.is_some() ==> debt_on_head(
                         cas.prior_debt.unwrap().value(), self.encoding, self.free_records.keys(),
                         self.backing_id(), self.free_epochs.keys(), head.fast.tagged.inline_registration())
@@ -142,7 +156,9 @@ impl BankedLifo {
                 observed: None, link: None, adopted: None, read_view: view@ };
             let tracked backing = self.allocator_backing();
             let tracked debts = self.allocator_debts();
-            let tracked actor_edit = CohortActorEdit { authority: Some(authority), actor: None, idle: None };
+            let tracked token = access.take_out();
+            let ghost prior_access = Some(token);
+            let tracked actor_edit = CohortActorEdit { authority: Some(authority), actor: None, idle: None, access: Some(token) };
             let tracked changed;
         }
         let result = {
@@ -154,9 +170,10 @@ impl BankedLifo {
         proof_decl! {
             if result.is_ok() {
                 changed.8.project_transition(CohortAction::Admit, self.slot_actor_id(), self.capacity(),
-                    changed.4.unwrap(), prior.0 as nat);
+                    head.fast.tagged.actor_registration().1, changed.4.unwrap(), prior.0 as nat, prior_access);
             }
             let tracked member = if changed.4.is_some() { changed.4.tracked_unwrap().pop } else { None };
+            access.put_back(changed.8.access.tracked_unwrap());
             let tracked observed = (changed.0, member, changed.8.member, changed.8.direct);
         }
         proof_with! { |= Tracked(observed) }
@@ -166,10 +183,12 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(closed =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(prior): Ghost<(u32, usize)>,
-            Tracked(authority): Tracked<&RosterInvariant> -> receipt: Tracked<(CohortCas, Option<BackedDrain>, Option<HeadActors>)>
+            Tracked(authority): Tracked<&RosterInvariant>, Tracked(access): Tracked<&mut RosterAccess>
+            -> receipt: Tracked<(CohortCas, Option<BackedDrain>, Option<HeadActors>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
             head.fast.uses_roster(*authority), authority.namespace() != self.backing_namespace(),
+            old(access).valid(), old(access).id() == self.slot_actor_id(),
             prior.0 > 0, self.encoding.valid(prior.0, prior.1),
             expected == self.encoding.word(prior.0, prior.1), next == self.encoding.word(0, prior.1),
             expected != UNINITIALIZED, next != UNINITIALIZED,
@@ -177,6 +196,12 @@ impl BankedLifo {
             self.debt_namespace() != self.backing_namespace(), self.debt_namespace() != head.fast.tagged.namespace(),
         ensures
             final(view)@.contains(old(view)@), closed == receipt@.1.is_some(), closed == receipt@.2.is_some(),
+            if closed {
+                &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == prior.0
+                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 0nat)
+            } else {
+                *final(access) == *old(access)
+            },
             ({
                 let cas = receipt@.0;
                 let tagged = &head.fast.tagged;
@@ -217,7 +242,10 @@ impl BankedLifo {
                     &&& actors_accounted(self.slot_actor_id(), self.capacity(),
                         ActorPhase::for_member(held.key()), receipt@.2.unwrap())
                     &&& previous.value().describes_debt(tagged.cohort_loc())
+                    &&& following.value().describes_debt(tagged.cohort_loc())
+                    &&& following.value().debt == previous.value().debt
                     &&& exact_debt(cas.prior_debt, previous.value(), self.debt_id())
+                    &&& exact_debt(cas.prior_debt, following.value(), self.debt_id())
                     &&& cas.prior_debt.is_some() ==> debt_on_head(
                         cas.prior_debt.unwrap().value(), self.encoding, self.free_records.keys(),
                         self.backing_id(), self.free_epochs.keys(), tagged.inline_registration())
@@ -249,7 +277,9 @@ impl BankedLifo {
                 observed: None, link: None, adopted: None, read_view: view@ };
             let tracked backing = self.allocator_backing();
             let tracked debts = self.allocator_debts();
-            let tracked actor_edit = CohortActorEdit { authority: Some(authority), actor: None, idle: None };
+            let tracked token = access.take_out();
+            let ghost prior_access = Some(token);
+            let tracked actor_edit = CohortActorEdit { authority: Some(authority), actor: None, idle: None, access: Some(token) };
             let tracked changed;
         }
         let result = {
@@ -261,9 +291,10 @@ impl BankedLifo {
         proof_decl! {
             if result.is_ok() {
                 changed.8.project_transition(CohortAction::Drain, self.slot_actor_id(), self.capacity(),
-                    changed.4.unwrap(), prior.0 as nat);
+                    head.fast.tagged.actor_registration().1, changed.4.unwrap(), prior.0 as nat, prior_access);
             }
             let tracked drain = if changed.4.is_some() { changed.4.tracked_unwrap().drain } else { None };
+            access.put_back(changed.8.access.tracked_unwrap());
             let tracked observed = (changed.0, drain, changed.8.drain);
         }
         proof_with! { |= Tracked(observed) }

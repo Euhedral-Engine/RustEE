@@ -228,3 +228,62 @@ fn a_refused_checkout_names_a_configured_partition<T>(queue: &PartitionedSpscQue
         }
     }
 }
+
+#[verus_verify]
+fn cloned_multi_handles_keep_origin_and_dispatch_history() {
+    let pq = crate::queues::PartitionedMpmcQueue::<u64>::with_partitions(2, 4);
+    proof_decl! {
+        let tracked mut prod_hist;
+        let tracked mut cons_hist;
+    }
+    let producer = {
+        proof_with! { => Tracked(prod_hist) }
+        pq.producer()
+    };
+    let consumer = {
+        proof_with! { => Tracked(cons_hist) }
+        pq.consumer()
+    };
+    let cloned_producer = producer.clone();
+    let cloned_consumer = consumer.clone();
+    proof! {
+        assert(cloned_producer.checked_out());
+        assert(cloned_consumer.checked_out());
+        assert(cloned_producer.producer_partitions() == producer.producer_partitions());
+        assert(cloned_consumer.consumer_partitions() == consumer.consumer_partitions());
+        assert(prod_hist.matches(cloned_producer.dispatch_identity(), cloned_producer.producer_partitions()));
+        assert(cons_hist.matches(cloned_consumer.dispatch_identity(), cloned_consumer.consumer_partitions()));
+    }
+    let _offered = {
+        proof_with! { Tracked(&mut prod_hist) }
+        cloned_producer.offer(7)
+    };
+    let _polled = {
+        proof_with! { Tracked(&mut cons_hist) }
+        cloned_consumer.poll()
+    };
+
+    proof! {
+        assert(1 <= 4usize < crate::queues::queue_utils::MAX_SIZE) by (compute);
+    }
+    let (queue, init_p, init_c) = {
+        proof_with! { => _ }
+        Queue::<u64, crate::queues::Multi, crate::queues::Multi>::bounded_with_handles(4)
+    };
+    let p_clone = init_p.clone();
+    let c_clone = init_c.clone();
+    let extra_p = queue.producer();
+    let extra_c = queue.consumer();
+    let extra_p_clone = extra_p.clone();
+    let extra_c_clone = extra_c.clone();
+    proof! {
+        assert(p_clone == init_p);
+        assert(c_clone == init_c);
+        assert(queue.issued_producer(&p_clone));
+        assert(queue.issued_consumer(&c_clone));
+        assert(extra_p_clone == extra_p);
+        assert(extra_c_clone == extra_c);
+        assert(queue.issued_producer(&extra_p_clone));
+        assert(queue.issued_consumer(&extra_c_clone));
+    }
+}

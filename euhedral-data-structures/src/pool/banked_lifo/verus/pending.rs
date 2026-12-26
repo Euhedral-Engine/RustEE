@@ -79,6 +79,8 @@ pub ghost struct PendingBindingData {
     pub origin: ThreadView,
     pub cut: u32,
     pub limit: u32,
+    pub attachment: Option<InstanceId>,
+    pub ordinal: nat,
 }
 
 } // verus!

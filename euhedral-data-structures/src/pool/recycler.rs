@@ -9,12 +9,12 @@ use crate::queues::{Multi, Producer};
 
 #[cfg(verus_keep_ghost)]
 use super::queue_boundary::QueueShared;
-use super::queue_boundary::{OwnsOccurrence, QueueAccess};
+use super::queue_boundary::{OwnsOccurrence, QueueAccess, offer};
 use super::return_gate::{self, ReturnGate};
-use native::{WeakReturn, clone_weak, downgrade, offer, upgrade};
+use native::{WeakReturn, clone_weak, downgrade, upgrade};
 
 #[cfg(verus_keep_ghost)]
-use super::queue_boundary::{producer_id, queue_capacity};
+use super::queue_boundary::producer_id;
 #[cfg(verus_keep_ghost)]
 use crate::queues::ownership::QueueAuthority;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
@@ -30,7 +30,7 @@ use vstd::tokens::InstanceId;
 
 mod native;
 
-pub(super) use native::OfferObservation;
+pub(super) use super::queue_boundary::OfferObservation;
 
 verus! {
 
@@ -48,8 +48,8 @@ impl<T> ReturnQueue<T> {
 
     #[verifier::type_invariant]
     closed spec fn bound(&self) -> bool {
+        &&& self.access.matches_producer(&self.producer)
         &&& self.access.id() == producer_id(self.producer)
-        &&& self.access.capacity() == queue_capacity(producer_id(self.producer))
         &&& self.access.namespace() == self.gate.namespace()
     }
 }
@@ -186,7 +186,7 @@ impl<T> PoolRecycler<T> {
     }
 
     pub closed spec fn return_capacity(&self) -> usize {
-        queue_capacity(self.return_queue())
+        weak_target(self.producer).access.capacity()
     }
 }
 
@@ -209,7 +209,7 @@ impl<T> Clone for PoolRecycler<T> {
 
 #[verus_spec(owner =>
     with Ghost(namespace): Ghost<int>
-    requires access.id() == producer_id(producer), access.capacity() == queue_capacity(access.id()), access.namespace() == namespace,
+    requires access.matches_producer(&producer), access.id() == producer_id(producer), access.namespace() == namespace,
     ensures
         owner.namespace() == namespace, !owner.is_closed(), owner.producer() == producer,
         owner.authority() == access.authority(),
@@ -256,7 +256,7 @@ impl<T> ReturnOwner<T> {
             recycler.gate_id() == self.gate_id(), recycler.namespace() == self.namespace(),
             recycler.return_producer() == self.producer(),
             recycler.return_queue() == producer_id(self.producer()),
-            recycler.return_capacity() == queue_capacity(producer_id(self.producer())),
+            recycler.return_capacity() == self.authority().capacity(),
             recycler.queue_credential() == self.queue_credential(),
             recycler.ledger_id() == self.ledger_id(),
         opens_invariants none
@@ -275,7 +275,7 @@ impl<T> ReturnOwner<T> {
         ensures
             receipt@.observed.producer == self.producer(),
             receipt@.observed.ledger == self.ledger_id(),
-            receipt@.accounts_for(producer_id(self.producer()), queue_capacity(producer_id(self.producer())), owned, result),
+            receipt@.accounts_for(producer_id(self.producer()), self.authority().capacity(), owned, result),
         opens_invariants [self.namespace()]
     )]
     #[inline]

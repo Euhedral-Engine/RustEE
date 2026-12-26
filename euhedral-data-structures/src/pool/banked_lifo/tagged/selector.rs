@@ -8,7 +8,7 @@ use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::gate_model::publish_bank;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::slot_actors::registered_roster;
+use super::super::trusted::slot_actors::{RosterAccess, registered_roster};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::tagged_actors::{
     TaggedActorEdit, TaggedActorEffect, apply_tagged_actors,
@@ -21,7 +21,7 @@ use super::super::trusted::tags::{
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{Activation, ChainStorage, CohortRoots, HeldActors, StampLog};
 #[cfg(verus_keep_ghost)]
-use super::super::word::{COHORT, FROZEN};
+use super::super::word::{COHORT, END, FROZEN};
 use super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::{
@@ -140,9 +140,14 @@ impl TaggedHead {
             published.contains(caller), published.contains(loaded),
             stored.instance_id() == self.chain_storage@.id(), stored.value().is_some(),
             stored.value().unwrap().valid(self.directory(), loaded),
+            stored.value().unwrap().attached(self.attachment(), self.actor_registration().1, loaded),
             top(stored.value().unwrap().order) == expected as u32,
             edit.valid(self.directory(), caller, expected as u32, new as u32,
                 stored.value().unwrap().top_publication()),
+            match edit {
+                ChainEdit::Push(owner) => owner.attached_to(self.attachment(), new as u32 as nat, self.actor_registration().1, caller),
+                _ => true,
+            },
             actor_edit.accepts(edit, self.actor_registration().0, self.capacity(), self.namespace(), new as u32),
             actors.1.instance_id() == actors.0.id(),
             actors.1.value().is_some(),
@@ -161,6 +166,7 @@ impl TaggedHead {
                 let roster = changed.1.1.value().unwrap();
                 let successor = chain.top_publication();
                 &&& chain.valid(self.directory(), published) && top(chain.order) == new as u32
+                &&& chain.attached(self.attachment(), self.actor_registration().1, published)
                 &&& publication_in(self.directory(), new as u32, successor)
                 &&& successor.is_some() ==> successor.unwrap().seen(published)
                 &&& matches!(edit, ChainEdit::Push(_)) ==> successor == match edit {
@@ -172,31 +178,54 @@ impl TaggedHead {
                 &&& roster.1.dom().len() == chain.order.len()
             },
             changed.2.describes(edit, true, expected as u32, self.directory(), published),
+            match edit {
+                ChainEdit::Pop(_, _) => changed.2.owner.unwrap().attached_to(
+                    self.attachment(), expected as u32 as nat, self.actor_registration().1, published),
+                ChainEdit::Detach => changed.2.chain.unwrap().attached(
+                    self.attachment(), self.actor_registration().1, published),
+                _ => true,
+            },
             changed.3.describes(edit, self.actor_registration().0, self.capacity(),
                 self.actor_registration().1, self.history_id(), revision, expected as u32,
-                if changed.2.chain.is_some() { changed.2.chain.unwrap().order.len() } else { 0nat }),
+                if changed.2.chain.is_some() { changed.2.chain.unwrap().order.len() } else { 0nat },
+                actor_edit.access),
         opens_invariants actor_edit.namespaces()
     {
         let tracked mut stored = stored;
         let tracked mut actors = actors;
         let shape = stored.value().unwrap();
         shape.preserve_view(self.directory(), loaded, published);
+        shape.preserve_attached(self.attachment(), self.actor_registration().1, loaded, published);
         let tracked owners = self.chain_storage.borrow().take(shape, &mut stored);
         let tracked chain = OwnedChain { order: shape.order, owners };
         let original_edit = edit;
         let tracked (applied, effect) = chain.apply(edit, self.directory(), caller, published, new as u32);
+        match original_edit {
+            ChainEdit::Push(owner) => {
+                OwnedChain::attached_after_push(
+                    shape, applied, owner, new as u32, self.attachment(), self.actor_registration().1, caller, published,
+                );
+            },
+            ChainEdit::Pop(_, _) => {
+                OwnedChain::attached_after_pop(
+                    shape, applied, effect.owner.unwrap(), self.attachment(), self.actor_registration().1, published,
+                );
+            },
+            _ => {},
+        }
         let tracked actor_effect;
         if matches!(original_edit, ChainEdit::Preserve) {
             actor_effect = TaggedActorEffect::lost(actor_edit);
         } else {
             let tracked authority = actor_edit.authority.tracked_unwrap();
+            let tracked access = actor_edit.access.tracked_unwrap();
             let tracked (storage, mut roster) = actors;
             let tracked held = storage.take(roster.value().unwrap(), &mut roster);
             let tracked applied_actors;
             open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
                 applied_actors = apply_tagged_actors(original_edit, self.actor_registration().1,
                     self.history_id(), revision, expected as u32, new as u32, held, &mut ledger,
-                    actor_edit.incoming);
+                    actor_edit.incoming, access);
             });
             let tracked (next_actors, changed) = applied_actors;
             storage.put(next_actors, &mut roster, next_actors);
@@ -334,15 +363,19 @@ impl TaggedHead {
 
     #[inline]
     #[verus_spec(word =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<Option<&RosterAccess>>
             -> observation: Tracked<LatestSample>
-        requires self.wf(),
+        requires
+            self.wf(),
+            access.is_some() ==> access.unwrap().valid() && access.unwrap().id() == self.actor_registration().0,
         ensures
             in_range(word, self.capacity()),
             final(vs)@.contains(old(vs)@),
             observation@.witnessed(self.loc(), self.history_id(), word, old(vs)@, final(vs)@),
             self.observes(word, observation@.stamp, final(vs)@),
             observation@.stamp.element().1.cohort_view.is_some() == (tag(word) == COHORT),
+            access.is_some() && access.unwrap().private() && tag(word) < FROZEN && word as u32 == END ==>
+                access.unwrap().count(self.actor_registration().1) == 0,
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -353,7 +386,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (((mut pt, ((design, mut ledger), stored)), cohort), actors) = contents;
+                let tracked (((mut pt, ((design, mut ledger), stored)), cohort), mut actors) = contents;
                 let ghost before = pt;
                 let (word, Ghost(step)) = self.atomic.fetch_or(
                     0, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
@@ -372,6 +405,20 @@ impl TaggedHead {
                     mark.preserve_links(step.load_message_view, step.store_message_view);
                     if stored.value().is_some() {
                         stored.value().unwrap().preserve_view(self.directory(), step.load_message_view, step.store_message_view);
+                        stored.value().unwrap().preserve_attached(self.attachment(), self.actor_registration().1, step.load_message_view, step.store_message_view);
+                    }
+                    if tag(word) < FROZEN && word as u32 == END {
+                        if let Some(acc) = access {
+                            if acc.private() {
+                                let tracked (storage, mut roster) = actors;
+                                let tracked held = storage.take(roster.value().unwrap(), &mut roster);
+                                assert(stored.value().unwrap().order.len() == 0);
+                                assert(held.1.dom().is_empty());
+                                acc.observe_empty(self.actor_registration().1, &held.2);
+                                storage.put(held, &mut roster, held);
+                                actors = (storage, roster);
+                            }
+                        }
                     }
                     tags::append_valid(previous, before.hist(), last, known, mark, step.store_message_view, known, false);
                     register_top(self.directory(), previous, last + 1, mark, false);
@@ -402,6 +449,11 @@ impl TaggedHead {
             dependency.is_some() ==> self.valid_dependency(expected, dependency.unwrap()),
             edit.valid(self.directory(), old(vs)@, expected as u32, new as u32,
                 if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
+            match edit {
+                ChainEdit::Push(owner) => owner.attached_to(
+                    self.attachment(), new as u32 as nat, self.actor_registration().1, old(vs)@),
+                _ => true,
+            },
         ensures ({
             let observation = receipt@.0;
             let returned = receipt@.1;
@@ -429,9 +481,17 @@ impl TaggedHead {
                         _ => true,
                     })
                     &&& edited.describes(edit, true, expected as u32, self.directory(), observation@.2.store_message_view)
+                    &&& (match edit {
+                        ChainEdit::Pop(_, _) => edited.owner.unwrap().attached_to(
+                            self.attachment(), expected as u32 as nat, self.actor_registration().1, observation@.2.store_message_view),
+                        ChainEdit::Detach => edited.chain.unwrap().attached(
+                            self.attachment(), self.actor_registration().1, observation@.2.store_message_view),
+                        _ => true,
+                    })
                     &&& receipt@.5.describes(edit, self.actor_registration().0, self.capacity(), self.actor_registration().1,
                         self.history_id(), observation@.2.load_timestamp + 1, expected as u32,
-                        if edited.chain.is_some() { edited.chain.unwrap().order.len() } else { 0nat })
+                        if edited.chain.is_some() { edited.chain.unwrap().order.len() } else { 0nat },
+                        actor_edit.access)
                     &&& loaded == expected
                     &&& observation@.3.word == expected
                     &&& dependency.is_some() ==> observation@.3 == dependency.unwrap().observation.element().1
@@ -453,6 +513,7 @@ impl TaggedHead {
                 Err(actual) => {
                     &&& edited.describes(edit, false, expected as u32, self.directory(), final(vs)@)
                     &&& receipt@.5.single == actor_edit.incoming && receipt@.5.batch.is_none()
+                    &&& receipt@.5.access == actor_edit.access
                     &&& actual != expected
                     &&& in_range(actual, self.capacity())
                     &&& update_fail(observation@.0, observation@.1, old(vs)@, final(vs)@, actual, Ordering::Acquire, observation@.2)

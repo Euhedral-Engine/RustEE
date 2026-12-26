@@ -40,15 +40,19 @@ broadcast use group_thread_view_axioms;
         },
 )]
 pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64> {
-    proof_decl! { let tracked reserved; }
+    proof_decl! {
+        access.project_valid();
+        start.project_receipt();
+        let tracked reserved;
+    }
     let accepted = {
-        proof_with! { Ghost(namespace), Tracked(&mut *view), Tracked(access) => Tracked(reserved) }
+        proof_with! { Ghost(namespace), Tracked(&mut *view), Tracked(&mut *access) => Tracked(reserved) }
         stack.try_return(idx)
     };
     proof_decl! { let ghost acquired = view@; }
     if !accepted {
         return {
-            proof_decl! { let tracked failed = (reserved.1, Ghost(acquired), None, None, None); }
+            proof_decl! { let tracked failed = (reserved.2, Ghost(acquired), None, None, None); }
             proof_with! { |= Tracked(failed) }
             Ok(false)
         };
@@ -56,16 +60,18 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
     let head = padded_get(&stack.head);
     proof_decl! {
         let tracked input = reserved.0.tracked_unwrap();
+        let tracked mut roster_access = access.take_roster();
         let tracked pushed;
     }
     let result = {
         proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links), Tracked(&start.actor_census),
-        Tracked(input) => Tracked(pushed) }
+        Tracked(input), Tracked(&mut roster_access) => Tracked(pushed) }
         stack.lifo.push_tagged(head, idx)
     };
+    proof! { access.put_roster(roster_access); }
     match result {
         Ok(()) => {
-            proof_decl! { let tracked receipt = (reserved.1, Ghost(acquired), Some(pushed.0), pushed.1, None); }
+            proof_decl! { let tracked receipt = (reserved.2, Ghost(acquired), Some(pushed.0), pushed.1, None); }
             proof_with! { |= Tracked(receipt) }
             Ok(true)
         }
@@ -74,7 +80,7 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
             proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links),
             Tracked(pushed), Ghost(Some(idx)) => Tracked(prepared) }
             stack.lifo.start_cohort(head, word);
-            proof_decl! { let tracked receipt = (reserved.1, Ghost(acquired), Some(prepared.0), prepared.1, Some(prepared.2)); }
+            proof_decl! { let tracked receipt = (reserved.2, Ghost(acquired), Some(prepared.0), prepared.1, Some(prepared.2)); }
             proof_with! { |= Tracked(receipt) }
             Err(word)
         }
@@ -105,21 +111,27 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
 )]
 pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64> {
     let head = padded_get(&stack.head);
-    proof_decl! { let tracked popped; }
+    proof_decl! {
+        access.project_valid();
+        start.project_receipt();
+        let tracked mut roster_access = access.take_roster();
+        let tracked popped;
+    }
     let result = {
         proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links),
-        Tracked(&start.actor_census) => Tracked(popped) }
+        Tracked(&start.actor_census), Tracked(&mut roster_access) => Tracked(popped) }
         stack.lifo.pop_tagged(head)
     };
+    proof! { access.put_roster(roster_access); }
     proof_decl! { let ghost removed = view@; }
     match result {
         Ok(index) => {
-            proof_decl! { let ghost event; }
+            proof_decl! { let tracked event; }
             let returned = {
-                proof_with! { Ghost(namespace), Tracked(view), Tracked(access), Tracked(popped.1) => Ghost(event) }
+                proof_with! { Ghost(namespace), Tracked(view), Tracked(access), Tracked(popped.1) => Tracked(event) }
                 stack.finish_checkout(index)
             };
-            proof_decl! { let tracked receipt = (popped.0, Ghost(removed), Ghost(event), None); }
+            proof_decl! { let tracked receipt = (popped.0, Ghost(removed), event.1, None); }
             proof_with! { |= Tracked(receipt) }
             Ok(returned)
         }
@@ -166,10 +178,10 @@ pub(super) fn constructed_return(capacity: u32, full: bool, idx: u32) -> Option<
         let tracked mut access = permission.tracked_unwrap();
         let tracked start = startup.tracked_unwrap();
         let ghost invoked = view@;
-        let ghost receipt;
+        let tracked receipt;
     }
     let accepted = {
-        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Ghost(receipt) }
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(receipt) }
         stack.push(idx)
     };
     proof! {
@@ -177,9 +189,9 @@ pub(super) fn constructed_return(capacity: u32, full: bool, idx: u32) -> Option<
         assert(stack.pushed(idx, accepted, invoked, view@, receipt));
         assert(receipt.checked_out() == if idx < capacity { Some(accepted) } else { None });
     }
-    proof_decl! { let ghost installed = receipt.installed(); let ghost duplicate; }
+    proof_decl! { let ghost installed = receipt.installed(); let tracked duplicate; }
     let repeated = {
-        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Ghost(duplicate) }
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(duplicate) }
         stack.push(idx)
     };
     proof! {
@@ -215,15 +227,15 @@ pub(super) fn shared_returns(capacity: u32, full: bool, idx: u32) -> Option<(boo
         let tracked start = startup.tracked_unwrap();
         let tracked (mut first, peer) = permission.tracked_unwrap().share();
         let tracked (mut second, spare) = peer.share();
-        let ghost one;
-        let ghost two;
+        let tracked one;
+        let tracked two;
     }
     let left = {
-        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut first), Tracked(&start) => Ghost(one) }
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut first), Tracked(&start) => Tracked(one) }
         stack.push(idx)
     };
     let right = {
-        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut second), Tracked(&start) => Ghost(two) }
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut second), Tracked(&start) => Tracked(two) }
         stack.push(idx)
     };
     proof! {

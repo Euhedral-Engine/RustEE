@@ -12,7 +12,7 @@ use super::progress_machine::{CompletionProgress, advances};
 pub(super) use super::{
     Call, FirstClaim, FirstFireReceipt, FirstGate, Invoked, MaybeRan, Offer, Pending, Placed,
     Publication, PublishPermit, RecordedCall, RegistrationDecision, RegistrationStart, Runs,
-    Submission,
+    SharedMode, Submission, UnsharedMode,
 };
 use super::{Phase, ProgressInstance, ProgressInvariant, ProgressSeed, ProtocolKey};
 #[cfg(verus_keep_ghost)]
@@ -56,6 +56,8 @@ pub(super) struct Progress {
     occupancy: Tracked<SlotRegistry>,
     #[allow(dead_code, reason = "the operation ledger is erased")]
     inv: Tracked<ProgressInvariant>,
+    #[allow(dead_code, reason = "the shared mode token is erased proof state")]
+    shared: Tracked<Option<SharedMode>>,
 }
 
 #[verifier::reject_recursive_types(T)]
@@ -123,10 +125,18 @@ pub(super) open spec fn valid_callback<T>(owner: InstanceId, item: Option<Entry<
 type Delivered<R, T> = (R, Ghost<Option<(T, nat)>>, Tracked<Pending>, Tracked<MaybeRan<T>>);
 
 impl Progress {
-    pub closed spec fn wf(&self) -> bool {
+    pub closed spec fn base_wf(&self) -> bool {
         &&& self.inv@.constant().0 == self.instance@.id()
         &&& self.inv@.constant().2 == self.sites@.id()
         &&& self.inv@.constant().3 == self.occupancy@.id()
+    }
+
+    pub closed spec fn is_shared(&self) -> bool {
+        self.shared@.is_some() && self.shared@.unwrap().instance_id() == self.instance@.id()
+    }
+
+    pub open spec fn wf(&self) -> bool {
+        self.base_wf() && self.is_shared()
     }
 
     pub closed spec fn registry(&self) -> InstanceId {
@@ -179,7 +189,7 @@ impl Progress {
 
     /// An operation's visit is one for this hook's slot, and any such visit may replace it.
     pub(super) proof fn visit_custody(&self, ticket: Pending, visit: Tracked<Option<SlotToken>>)
-        requires self.wf(), self.owns(ticket),
+        requires self.base_wf(), self.owns(ticket),
         ensures
             ticket.visit@.is_some() ==> ticket.visit@.unwrap().holds_visit(self.occupant_owner()),
             (visit@.is_some() ==> visit@.unwrap().holds_visit(self.occupant_owner())) ==> self.owns(Pending { visit, ..ticket }),
@@ -201,7 +211,7 @@ impl Progress {
         let tracked (
             Tracked(instance), Tracked(next), Tracked(active), Tracked(active_ids), Tracked(completed), _, _,
             _, Tracked(hands), Tracked(stored), _, Tracked(awaiting), Tracked(outcomes), _, _, _,
-            _, Tracked(gate), _, _, _, _, _, _, _,
+            _, Tracked(gate), _, _, _, _, _, _, _, Tracked(unshared), _,
         ) = CompletionProgress::Instance::empty();
         let tracked journal: TraceJournal = Map::tracked_empty();
         let tracked (Tracked(sites), Tracked(issued), _, _) = ReleaseSites::Instance::initialize();
@@ -211,24 +221,135 @@ impl Progress {
             ((((awaiting, outcomes), journal), issued), ((hands, stored), mirror)),
         );
         let tracked gate = gate.tracked_unwrap();
-        (Tracked(ProgressSeed { instance, sites, occupancy, state, gate }), Tracked((Some(slot), None)))
+        let tracked unshared = unshared.tracked_unwrap();
+        (Tracked(ProgressSeed { instance, sites, occupancy, state, gate, unshared }), Tracked((Some(slot), None)))
     }
 
     #[inline]
-    pub(super) const fn new(
+    pub(super) const fn new_unshared(
         Tracked(seed): Tracked<ProgressSeed>,
         Ghost(namespace): Ghost<int>,
         Ghost(key): Ghost<ProtocolKey>,
-    ) -> ((ledger, gate): (Self, Tracked<FirstGate>))
+    ) -> ((ledger, gate, unshared): (Self, Tracked<FirstGate>, Tracked<UnsharedMode>))
         requires seed.wf(key),
-        ensures ledger.wf(), gate@.instance_id() == ledger.id(), ledger.namespace() == namespace, ledger.key() == key, ledger.id() == seed.id(), ledger.registry() == seed.sites.id(),
+        ensures
+            ledger.base_wf(),
+            !ledger.is_shared(),
+            gate@.instance_id() == ledger.id(),
+            unshared@.instance_id() == ledger.id(),
+            ledger.namespace() == namespace,
+            ledger.key() == key,
+            ledger.id() == seed.id(),
+            ledger.registry() == seed.sites.id(),
             ledger.occupant_owner() == seed.occupancy.id(),
         opens_invariants none
         no_unwind
     {
-        let tracked ProgressSeed { instance, sites, occupancy, state, gate } = seed;
+        let tracked ProgressSeed { instance, sites, occupancy, state, gate, unshared } = seed;
         let tracked inv = ProgressInvariant::new((instance.id(), key, sites.id(), occupancy.id()), state, namespace);
-        (Self { instance: Tracked(instance), sites: Tracked(sites), occupancy: Tracked(occupancy), inv: Tracked(inv) }, Tracked(gate))
+        (
+            Self {
+                instance: Tracked(instance),
+                sites: Tracked(sites),
+                occupancy: Tracked(occupancy),
+                inv: Tracked(inv),
+                shared: Tracked(None),
+            },
+            Tracked(gate),
+            Tracked(unshared),
+        )
+    }
+
+    #[inline(always)]
+    pub(super) const fn share(self, Tracked(unshared): Tracked<UnsharedMode>) -> (ledger: Self)
+        requires self.base_wf(), unshared.instance_id() == self.id(),
+        ensures
+            ledger.wf(),
+            ledger.id() == self.id(),
+            ledger.namespace() == self.namespace(),
+            ledger.key() == self.key(),
+            ledger.registry() == self.registry(),
+            ledger.occupant_owner() == self.occupant_owner(),
+            forall|ticket: Pending| #[trigger] ledger.owns(ticket) == self.owns(ticket),
+            forall|submission: Submission| #[trigger] ledger.owns_submission(submission) == self.owns_submission(submission),
+            forall|call: Call, state: CallState| #[trigger] ledger.call_is(call, state) == self.call_is(call, state),
+        opens_invariants none
+        no_unwind
+    {
+        let tracked shared = self.instance.borrow().share_hook(unshared);
+        Self {
+            instance: self.instance,
+            sites: self.sites,
+            occupancy: self.occupancy,
+            inv: self.inv,
+            shared: Tracked(Some(shared)),
+        }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code, reason = "used by UnsharedHook in Verus builds")]
+    pub(super) fn install_shared(&mut self, Tracked(shared): Tracked<SharedMode>)
+        requires old(self).base_wf(), shared.instance_id() == old(self).id(),
+        ensures
+            final(self).wf(),
+            final(self).id() == old(self).id(),
+            final(self).namespace() == old(self).namespace(),
+            final(self).key() == old(self).key(),
+            final(self).registry() == old(self).registry(),
+            final(self).occupant_owner() == old(self).occupant_owner(),
+            forall|ticket: Pending| #[trigger] final(self).owns(ticket) == old(self).owns(ticket),
+            forall|submission: Submission| #[trigger] final(self).owns_submission(submission) == old(self).owns_submission(submission),
+            forall|call: Call, state: CallState| #[trigger] final(self).call_is(call, state) == old(self).call_is(call, state),
+        opens_invariants none
+        no_unwind
+    {
+        self.shared = Tracked(Some(shared));
+    }
+
+    pub(super) proof fn unshared_excludes_first_claim(
+        tracked &self,
+        tracked unshared: &UnsharedMode,
+        tracked claim: &FirstClaim,
+    )
+        requires
+            self.base_wf(),
+            unshared.instance_id() == self.id(),
+            claim.instance_id() == self.id(),
+        ensures false,
+    {
+        self.instance.borrow().unshared_excludes_first_claim(claim.value(), claim, unshared);
+    }
+
+    /// The exclusive unshared first publisher transitions the hook to shared mode and claims the first write.
+    pub(super) proof fn record_first_publication(
+        tracked &self,
+        tracked ticket: &Pending,
+        tracked permit: PublishPermit,
+        write: Event,
+        tracked gate: FirstGate,
+        tracked unshared: UnsharedMode,
+    ) -> (tracked recorded: (FirstClaim, Publication, SharedMode))
+        requires
+            self.base_wf(),
+            self.owns(*ticket),
+            ticket.element().1 == Phase::Publishing,
+            permit.instance_id() == self.id(),
+            permit.element() == ticket.element().0,
+            gate.instance_id() == self.id(),
+            unshared.instance_id() == self.id(),
+        ensures
+            recorded.0.instance_id() == self.id(),
+            recorded.0.value() == ticket.element().0,
+            recorded.1.instance_id() == self.id(),
+            recorded.1.key() == ticket.element().0,
+            recorded.1.value() == write,
+            recorded.2.instance_id() == self.id(),
+    {
+        let tracked (Tracked(claim), Tracked(publication), Tracked(shared)) =
+            self.instance.borrow().claim_first_unshared(
+                ticket.element().0, write, &ticket.phase, gate, permit, unshared,
+            );
+        (claim, publication, shared)
     }
 
     /// A firing operation spends its only permit on the write returned by its swap.
@@ -256,6 +377,7 @@ impl Progress {
         if gate.is_some() {
             let tracked (Tracked(claim), Tracked(publication)) = self.instance.borrow().claim_first(
                 ticket.element().0, write, &ticket.phase, gate.tracked_unwrap(), permit,
+                self.shared.borrow().tracked_borrow(),
             );
             (claim, publication)
         } else {
@@ -318,7 +440,7 @@ impl Progress {
         Tracked(slot): Tracked<&mut SlotToken>,
     ) -> (placed: Tracked<Placed>)
         requires
-            self.wf(), self.owns(*ticket),
+            self.base_wf(), self.owns(*ticket),
             old(slot).holds_slot(self.occupant_owner()), old(slot).value().is_some(),
         ensures
             final(slot).holds_slot(self.occupant_owner()),
@@ -345,7 +467,7 @@ impl Progress {
     /// finishing that operation releases it.
     #[inline]
     pub(super) fn open_call(&self) -> (call: Tracked<Call>)
-        requires self.wf(),
+        requires self.base_wf(),
         ensures self.call_is(call@, CallState::idle()),
         opens_invariants none
         no_unwind
@@ -371,7 +493,7 @@ impl Progress {
     ) -> (tracked visit: Option<SlotToken>)
         requires
             next.instance_id() == self.id(), active.instance_id() == self.id(), completed.instance_id() == self.id(),
-            old(mirror).instance_id() == self.occupant_owner(), self.wf(),
+            old(mirror).instance_id() == self.occupant_owner(), self.base_wf(),
             old(mirror).value().1 == active.value().len(),
         ensures
             visit.is_some(), visit.unwrap().holds_visit(self.occupant_owner()),
@@ -395,7 +517,7 @@ impl Progress {
         requires
             phase.instance_id() == self.id(), phase.element() == (id, Phase::Returning),
             active.instance_id() == self.id(), visit.holds_visit(self.occupant_owner()),
-            old(mirror).instance_id() == self.occupant_owner(), self.wf(),
+            old(mirror).instance_id() == self.occupant_owner(), self.base_wf(),
             old(mirror).value().1 == active.value().len(),
         ensures
             final(mirror).instance_id() == self.occupant_owner(),
@@ -408,7 +530,7 @@ impl Progress {
     #[inline]
     pub(super) fn begin_registration<T>(&self, Tracked(call): Tracked<&mut Call>, Ghost(offered): Ghost<T>)
         -> ((operation, submission, offer, site, started): StartedRegistration<T>)
-        requires self.wf(), self.call_is(*old(call), CallState::idle()),
+        requires self.base_wf(), self.call_is(*old(call), CallState::idle()),
         ensures
             self.call_is(*final(call), CallState::busy(operation@.element().0)),
             self.owns(operation@),
@@ -474,6 +596,49 @@ impl Progress {
                 let tracked visit = self.enter(&state.0.0.0, &state.0.1.0, &state.0.1.1, &mut state.1.1.1);
                 let tracked (Tracked(busy), Tracked(phase), Tracked(held), Tracked(ran), Tracked(right)) = self.instance.borrow().begin_fire(
                     &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0,
+                    self.shared.borrow().tracked_borrow(),
+                );
+                *call = busy;
+                operation = Pending { phase, held, ran, visit: Tracked(visit) };
+                permit = right;
+                let tracked site = self.sites.borrow().open(&mut state.1.0.1);
+                unused = self.sites.borrow().record(site.element(), None, site);
+            }
+        });
+        (Tracked(operation), Tracked(unused), Tracked(permit))
+    }
+
+    #[inline]
+    #[allow(dead_code, reason = "used by UnsharedHook in Verus builds")]
+    pub(super) fn begin_first_fire(
+        &self,
+        Tracked(call): Tracked<&mut Call>,
+        Tracked(unshared): Tracked<&UnsharedMode>,
+    ) -> ((operation, site, permit): (Tracked<Pending>, Tracked<RecordedSite>, Tracked<PublishPermit>))
+        requires
+            self.base_wf(),
+            self.call_is(*old(call), CallState::idle()),
+            unshared.instance_id() == self.id(),
+        ensures
+            self.call_is(*final(call), CallState::busy(operation@.element().0)),
+            self.owns(operation@), operation@.element().1 == Phase::Publishing, operation@.callbacks().is_empty(),
+            operation@.ran().is_empty(),
+            operation@.visit@.is_some(),
+            site@.instance_id() == self.registry(), site@.element() == (operation@.element().0, None),
+            permit@.instance_id() == self.id(), permit@.element() == operation@.element().0,
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let tracked operation;
+        let tracked unused;
+        let tracked permit;
+        open_atomic_invariant!(self.inv.borrow().inner() => state => {
+            proof {
+                let tracked idle = self.take_call(call);
+                let tracked visit = self.enter(&state.0.0.0, &state.0.1.0, &state.0.1.1, &mut state.1.1.1);
+                let tracked (Tracked(busy), Tracked(phase), Tracked(held), Tracked(ran), Tracked(right)) = self.instance.borrow().begin_first_fire(
+                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0,
+                    unshared,
                 );
                 *call = busy;
                 operation = Pending { phase, held, ran, visit: Tracked(visit) };
@@ -498,7 +663,7 @@ impl Progress {
             call_ensures(runner, (entry.value(),), ()),
             entry.permit() == submission,
             claim.instance_id() == self.id(),
-            self.wf(),
+            self.base_wf(),
             self.owns(ticket),
             ticket.element().1 == Phase::Invoking,
             self.owns_submission(submission),
@@ -536,7 +701,7 @@ impl Progress {
         Ghost(occupant): Ghost<Option<nat>>,
     ) -> (remaining: Tracked<Pending>)
         requires
-            self.wf(),
+            self.base_wf(),
             self.owns(ticket),
             old(slot).holds_slot(self.occupant_owner()),
             occupant.is_some() ==> old(slot).value().is_none() && ticket.callbacks().contains(occupant.unwrap()),
@@ -575,7 +740,7 @@ impl Progress {
         Tracked(ticket): Tracked<Pending>,
         Tracked(slot): Tracked<&mut SlotToken>,
     ) -> (remaining: Tracked<Pending>)
-        requires self.wf(), self.owns(ticket), old(slot).holds_slot(self.occupant_owner()),
+        requires self.base_wf(), self.owns(ticket), old(slot).holds_slot(self.occupant_owner()),
         ensures
             self.owns(remaining@), remaining@.element() == ticket.element(),
             final(slot).holds_slot(self.occupant_owner()), final(slot).value().is_none(),
@@ -613,7 +778,7 @@ impl Progress {
         Tracked(ticket): Tracked<Pending>,
         Ghost(phase): Ghost<Phase>,
     ) -> (advanced: Tracked<Pending>)
-        requires self.wf(), self.owns(ticket), advances(ticket.element().1, phase),
+        requires self.base_wf(), self.owns(ticket), advances(ticket.element().1, phase),
         ensures self.owns(advanced@), advanced@.element() == (ticket.element().0, phase), advanced@.callbacks() == ticket.callbacks(), advanced@.ran() == ticket.ran(), advanced@.visit == ticket.visit,
         opens_invariants [self.namespace()]
         no_unwind
@@ -777,7 +942,7 @@ impl Progress {
         Tracked(registration): Tracked<Option<ReturningRegistration>>,
         Tracked(claim): Tracked<Option<FirstClaim>>,
     ) -> ((decision, fire, runs): FinishedOperation)
-        requires self.wf(), self.owns(ticket), ticket.element().1 == Phase::Returning,
+        requires self.base_wf(), self.owns(ticket), ticket.element().1 == Phase::Returning,
             ticket.visit@.is_some(),
             self.call_is(*old(call), CallState::busy(ticket.element().0)),
             receipt.valid(self.key(), self.registry(), ticket.element().0),
@@ -907,7 +1072,7 @@ impl Progress {
         runner: C,
     ) -> ((returned, called, completed, receipt): Delivered<R, T>)
         requires
-            self.wf(),
+            self.base_wf(),
             self.owns(ticket@),
             pending.is_some() ==> (*claim).is_some() && (*claim).unwrap().instance_id() == self.id(),
             ticket@.element().1 == if pending.is_some() { Phase::Invoking } else { Phase::Returning },

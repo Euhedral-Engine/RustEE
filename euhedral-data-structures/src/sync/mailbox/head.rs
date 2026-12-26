@@ -37,19 +37,19 @@ use vstd::tokens::InstanceId;
 verus! {
 
 #[allow(dead_code, reason = "native builds erase the access receipt")]
-pub(super) ghost enum Action {
+pub ghost enum Action {
     EmptyRead(nat),
     Swap { source: (nat, Option<Loc>), written: (nat, Option<Loc>) },
 }
 
 #[allow(dead_code, reason = "the native build erases this proof state")]
-pub(super) tracked struct Ticket {
+pub tracked struct Ticket {
     owner: Ghost<InstanceId>,
     credit: (GhostVarAuth<()>, GhostVar<()>),
 }
 
 #[allow(dead_code, reason = "the native build erases this proof state")]
-pub(super) tracked struct Completed {
+pub tracked struct Completed {
     ticket: Ticket,
     action: Ghost<Action>,
 }

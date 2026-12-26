@@ -6,7 +6,11 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 use super::available_slots::AvailableSlots;
 #[cfg(verus_keep_ghost)]
@@ -60,6 +64,83 @@ impl ValueSlots {
         ensures self.capacity() + 1 < issuer.value(),
     {
         self.admission.unspent_refusal_bound(issuer, event, unspent);
+    }
+
+    pub(super) proof fn return_recorded(
+        tracked &self,
+        bitmap_ns: int,
+        tracked returned: &CreditReceipt,
+        tracked event: &CreditReceipt,
+    )
+        requires
+            self.well_formed(bitmap_ns),
+            returned.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            returned.element().2.returned_slot.is_some(),
+            returned.element().1 < event.element().1,
+        ensures
+            event.element().2.completed_returns.contains(returned.element().1),
+    {
+        self.admission.return_recorded(returned, event);
+    }
+
+    pub(super) proof fn distinct_return_timestamps(
+        tracked &self,
+        bitmap_ns: int,
+        tracked first: &CreditReceipt,
+        tracked second: &CreditReceipt,
+    )
+        requires
+            self.well_formed(bitmap_ns),
+            first.instance_id() == self.identity(),
+            second.instance_id() == self.identity(),
+            first.element().0 != second.element().0,
+        ensures
+            first.element().1 != second.element().1,
+    {
+        self.admission.distinct_return_timestamps(first, second);
+    }
+
+    pub(super) proof fn recycled_refusal_bound(
+        tracked &self,
+        bitmap_ns: int,
+        tracked issuer: &CreditIssuer,
+        tracked event: &CreditReceipt,
+        stamps: Set<nat>,
+    )
+        requires
+            self.well_formed(bitmap_ns),
+            issuer.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            event.element().2.full(),
+            stamps.subset_of(event.element().2.completed_returns),
+        ensures
+            self.capacity() + 2 * event.element().2.completed_returns.len() < issuer.value(),
+            self.capacity() + 2 * stamps.len() < issuer.value(),
+    {
+        self.admission.recycled_refusal_bound(issuer, event, stamps);
+    }
+
+    pub(super) proof fn unspent_recycled_refusal_bound(
+        tracked &self,
+        bitmap_ns: int,
+        tracked issuer: &CreditIssuer,
+        tracked event: &CreditReceipt,
+        tracked unspent: &CreditCall,
+        stamps: Set<nat>,
+    )
+        requires
+            self.well_formed(bitmap_ns),
+            issuer.instance_id() == self.identity(),
+            event.instance_id() == self.identity(),
+            unspent.instance_id() == self.identity(),
+            event.element().2.full(),
+            stamps.subset_of(event.element().2.completed_returns),
+        ensures
+            self.capacity() + 2 * event.element().2.completed_returns.len() + 1 < issuer.value(),
+            self.capacity() + 2 * stamps.len() + 1 < issuer.value(),
+    {
+        self.admission.unspent_recycled_refusal_bound(issuer, event, unspent, stamps);
     }
 
     pub(super) proof fn distinct_grants(
@@ -141,8 +222,39 @@ impl ValueSlots {
     }
 
     pub(super) open spec fn owns_link(&self, idx: u32, link: LinkOwner, view: ThreadView) -> bool {
-        owns_write(self.link_directory(), idx as nat, link, view)
+        owns_write(self.link_directory(), idx as nat, link, view) && link.payload.is_none()
     }
+
+    pub(super) closed spec fn value_locations(&self) -> Seq<CellId> {
+        self.admission.value_locations()
+    }
+
+    pub(super) open spec fn published_at(
+        slots_id: InstanceId, value_locs: Seq<CellId>, idx: u32, value: PublishedValue,
+    ) -> bool {
+        &&& (idx as nat) < value_locs.len()
+        &&& value.lease.instance_id() == slots_id
+        &&& value.lease.element() == idx
+        &&& value.lease.value_owner().valid(value_locs[idx as int])
+        &&& value.lease.valid_publication()
+        &&& value.lease.value_owner().seen(value.view)
+        &&& value.view.contains(value.lease.released_view())
+    }
+
+    pub(super) proof fn published_to_at(&self, bitmap_ns: int, idx: u32, value: PublishedValue)
+        requires self.well_formed(bitmap_ns), self.published(idx, value),
+        ensures Self::published_at(self.identity(), self.value_locations(), idx, value),
+    {}
+
+    pub(super) proof fn published_from_at(&self, bitmap_ns: int, idx: u32, value: PublishedValue)
+        requires self.well_formed(bitmap_ns), Self::published_at(self.identity(), self.value_locations(), idx, value),
+        ensures self.published(idx, value),
+    {}
+
+    pub(super) proof fn project_value_locations_len(&self, bitmap_ns: int)
+        requires self.well_formed(bitmap_ns),
+        ensures self.value_locations().len() == self.capacity(),
+    {}
 
     pub(super) open spec fn checked_out(&self, idx: u32, checkout: SlotCheckout, view: ThreadView) -> bool {
         &&& self.owns(idx, checkout.lease)
@@ -164,6 +276,20 @@ impl ValueSlots {
 
     pub(super) closed spec fn credit_ns(&self) -> int {
         self.admission.credit_ns()
+    }
+
+    pub(super) closed spec fn credit_seen(&self, view: ThreadView, at: nat) -> bool {
+        self.admission.credit_seen(view, at)
+    }
+
+    pub(super) proof fn carry_credit_seen(&self, earlier: ThreadView, later: ThreadView, at: nat)
+        requires
+            self.credit_seen(earlier, at),
+            later.contains(earlier),
+        ensures
+            self.credit_seen(later, at),
+    {
+        self.admission.carry_credit_seen(earlier, later, at);
     }
 
     /// An owned slot lease belongs to an index inside the storage.
@@ -247,6 +373,7 @@ impl ValueSlots {
                 let slots = result->Ok_0;
                 &&& slots.well_formed(bitmap_ns)
                 &&& slots.capacity() == capacity
+                &&& slots.value_locations().len() == capacity
                 &&& slots.link_directory() == directory
                 &&& slots.slot_actor_id() == catalog.id()
                 &&& slots.credit_ns() == credit_ns
@@ -388,6 +515,8 @@ impl ValueSlots {
                 &&& admission_witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& admission_witness@.receipt->Some_0.element().0 == call.key()
                 &&& admission_witness@.receipt->Some_0.element().2.full()
+                &&& forall|ts: nat| #[trigger] self.credit_seen(old(vs)@, ts)
+                    ==> ts < admission_witness@.receipt->Some_0.element().1
             },
             class < CLASSES && result is Ok ==> {
                 &&& admission_witness@.invalid is None
@@ -397,6 +526,8 @@ impl ValueSlots {
                 &&& admission_witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& admission_witness@.receipt->Some_0.element().0 == call.key()
                 &&& admission_witness@.receipt->Some_0.element().2.granted()
+                &&& forall|ts: nat| #[trigger] self.credit_seen(old(vs)@, ts)
+                    ==> ts < admission_witness@.receipt->Some_0.element().1
             },
     )]
     pub(super) fn acquire<const CLASSES: usize>(
@@ -498,6 +629,7 @@ impl ValueSlots {
             returned@.publication.element().0 == idx,
             returned@.publication.element().1.1.contains(old(vs)@),
             final(vs)@.contains(old(vs)@),
+            self.credit_seen(final(vs)@, returned@.receipt.element().1),
         no_unwind
     )]
     pub(super) fn release(&self, idx: u32) {

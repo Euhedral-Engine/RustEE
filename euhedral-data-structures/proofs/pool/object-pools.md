@@ -35,7 +35,7 @@ recycler cannot enter the offer path, the caller keeps the original
 occurrence. Checked
 `close` gives the caller a witness for the gate transition. A retained
 recycler with that witness refuses any new return with its original item.
-`SharedPool::new` states the capacity, namespace and queue credential of the new pool and returns the linear `QueueFresh` right tied to that credential. A poll with that right ensures `None`, and offers need `QueueShared`, which only consuming `QueueFresh` makes; `shared_fresh_factory_composition` proves the miss. So emptiness is carried by that right and rests on the trusted queue contract. Whether a producer exists is not evidenced: `upgrade` ensures only the `Some` case. Cloning a recycler preserves its producer identity, queue capacity, and gate.
+`SharedPool::new` states the capacity, namespace and queue credential of the new pool and returns the linear `QueueFresh` right tied to that credential. A poll with that right ensures `None`, and offers need `QueueShared`, which only consuming `QueueFresh` makes; `shared_fresh_factory_composition` proves the miss. So emptiness is carried by that right and discharged through the verified bounded multi-producer queue proof. Whether a producer exists is not evidenced: `upgrade` ensures only the `Some` case. Cloning a recycler preserves its producer identity, queue capacity, and gate.
 
 The [boxed guard](../../src/pool/pooled.rs) keeps the occurrence selected
 by checkout or factory creation, along with the originating queue,
@@ -60,34 +60,46 @@ buffered and queued items.
 
 ## Dependencies and runtime coverage
 
-The [bounded queue contracts](../../src/pool/queue_boundary.rs) and the
-[offer contract](../../src/pool/recycler/native.rs) are trusted pending
-the concurrent queue proofs. They connect the native producer and consumer
-to a shared [ownership model](../../src/queues/verus/ownership.rs). The
-model starts with an empty tracked window and a fresh right. A caller
-holding this right can prove a new pool uses its factory. Obtaining a weak
-recycler keeps the fresh right available. Sharing spends the fresh right
-and gives readers and recyclers a credential they can duplicate. Guard
-construction requires this credential because automatic return can offer
-an item to the queue. The
-objective queue ledger owns the occurrence permissions and issues
-certificates for reservation, publication, removal, and observation.
-A reservation appends the
-transferred occurrence at the tail, and publication marks that same
-reserved slot readable. A refusal keeps the original token and records
-the head, tail, and epoch comparison. The head observation can precede the
-current queue window. A read moves the token at the published head. A
-batch records those transitions in order and accounts for intervening
-producer reservations and publications.
+The [bounded queue boundary](../../src/pool/queue_boundary.rs) is verified
+(`// verus: proven`) against the real bounded multi-producer queue
+implementation (`src/queues/verus/bounded_mp/`,
+`src/queues/sp_access/native/bounded_mp.rs`,
+`src/queues/chunk/bounded_mp_ops.rs`, `src/queues/core/mp_reserve.rs`,
+`src/queues/core/sc_consume.rs`, and
+`src/queues/queue/role_types/{mpmc_ops,spsc_drain}.rs`) and the shared
+[ownership model](../../src/queues/verus/ownership.rs). The checked `offer`
+boundary lives directly in `queue_boundary.rs`; `src/pool/recycler/native.rs`
+retains only the standard `WeakReturn` handle wrappers (`downgrade`,
+`clone_weak`, `upgrade`). The protocol starts with an empty tracked window and
+a fresh right. A caller holding this right can prove a new pool uses its
+factory. Obtaining a weak recycler keeps the fresh right available. Sharing
+spends the fresh right and gives readers and recyclers a credential they can
+duplicate. Guard construction requires this credential because automatic return
+can offer an item to the queue. The objective queue ledger owns the occurrence
+permissions and issues certificates for reservation, publication, removal,
+observation, and empty-front observation (`LedgerEvent::ObservedEmpty`).
+A reservation appends the transferred occurrence at the tail, and publication
+marks that same reserved slot readable. A refusal keeps the original token and
+records the head, tail, and epoch comparison. The head observation can precede
+the current queue window. A read moves the token at the published head. A batch
+records those transitions in order and accounts for intervening producer
+reservations and publications. Every empty stop carries an `EmptyFrontRead`
+witness backed by an `Acquire` load of the front slot observing `EMPTY` (which
+implies `stopped.blocks_read()` whenever the consumer's view covers front
+publication, and unconditionally under `QueueRead::Fresh`).
 
-SharedPool clear attempts the actual consumer claim. If the claim
-succeeds, the receipt names the consumer whose published prefix was
-discarded and whose claim was released. A busy consumer produces neither
-effect in that call. SinglePool clear also accounts for the occurrences in
-its local buffer and preserves the queue, credential, and capacity for
-later checkouts. The queue proof still needs to connect these observations
-and token transfers to the native slots, cursors, and claims under the
-[counter-cycle limits](../queues/multi-producer-resize.md#counter-cycle-scope).
+SharedPool clear attempts the actual multi-consumer lock once without blocking.
+If the lock succeeds, the receipt names the consumer whose published prefix was
+discarded until an empty-front observation and whose lock was released. A busy
+consumer produces neither effect in that call. SinglePool clear also accounts
+for the occurrences in its local buffer and preserves the queue, credential,
+and capacity for later checkouts. The bounded multi-producer queue proof relies
+on the per-observation
+[counter-cycle limits](../queues/counter-limits.md) axiomatized in
+`src/queues/sp_access/verus/counter_limits.rs` (`// verus: trusted`) and the
+unwinding head-commit guard in `src/queues/core/trusted_drop.rs`
+(`// verus: trusted`). No starvation-freedom or global-fullness guarantee is
+claimed under concurrent mutation.
 
 Shared checkout can open the pool's ledger namespace and the queue's
 consumer claim namespace. During clear or close, releasing buffered items

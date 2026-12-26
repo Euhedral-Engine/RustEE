@@ -9,6 +9,8 @@
 
 mod banked_lifo;
 mod capacity;
+#[path = "../../tests/unit/pool/free_index_stack/public_clients.rs"]
+mod free_index_public_clients;
 pub mod free_index_stack;
 mod object;
 mod pooled;
@@ -17,6 +19,8 @@ mod recycler;
 mod return_drop;
 mod return_gate;
 pub mod size_class_pool;
+#[path = "../../tests/unit/pool/size_class_pool/public_clients.rs"]
+mod size_class_public_clients;
 mod trusted;
 mod verus;
 

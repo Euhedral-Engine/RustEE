@@ -309,7 +309,9 @@ impl EpochSegments {
         event: UpdateData, next: u64,
     ) -> (tracked result: Self)
         requires
-            binding.bounded(), chain.valid(binding.directory, binding.origin), binding.cut <= chain.order.len(),
+            binding.bounded(), chain.valid(binding.directory, binding.origin),
+            chain.attached(binding.attachment, binding.ordinal, binding.origin),
+            binding.cut <= chain.order.len(),
             Self::accounts_for(binding, EpochLinks::unsplit(chain), pending), reset.pending == Some(binding.pending),
             pending.binding().is_none(), pending.sealed().is_none(), pending.installed().is_none(),
             reset.domain == Some((binding.directory, binding.limit)),
@@ -373,6 +375,7 @@ impl EpochSegments {
             result.published <= event.load_timestamp + 1,
             event.store_message_view.contains(result.binding.origin),
             ((word | mask) as u32) < result.binding.limit,
+            mask != 0 ==> ((word | mask) >> 32) as u32 == (mask >> 32) as u32,
             self.progress.submap_of(result.progress),
     {
         self.facts(before, suffix, reset);
@@ -412,6 +415,8 @@ impl EpochSegments {
                 mask == 0 || mask == (cut as u64) << 32,
                 seal == (mask != 0 && !previously_sealed),
             ;
+        assert(mask != 0 ==> (mask >> 32) as u32 == cut) by (bit_vector)
+            requires mask == 0 || mask == (cut as u64) << 32,;
         assert(!seal ==> (word | mask) == word) by (bit_vector)
             requires
                 (word >> 32) as u32 == if previously_sealed { cut } else { 0 },
@@ -460,6 +465,8 @@ impl EpochSegments {
             result.1.write.value().successor == successor.receipt.element().1,
             result.1.write.value().successor == next as u32,
             owns_write(observed.binding.value().directory, observed.word as u32 as nat, result.1, view),
+            result.1.attached_to(observed.binding.value().attachment, observed.word as u32 as nat,
+                observed.binding.value().ordinal, view),
     {
         self.facts(before, suffix, reset);
         let prior = self;
@@ -512,6 +519,8 @@ impl EpochSegments {
             result.3.write.value().at == successor.load.timestamp,
             result.3.write.value().successor == successor.receipt.element().1,
             owns_write(observed.binding.value().directory, observed.word as u32 as nat, result.3, view),
+            result.3.attached_to(observed.binding.value().attachment, observed.word as u32 as nat,
+                observed.binding.value().ordinal, view),
     {
         let prior = self;
         let tracked EpochSegments { links, mut pending, notices, .. } = self;
@@ -768,6 +777,7 @@ impl EpochSegments {
             out.2.is_some() ==> {
                 let chain = out.2.unwrap();
                 &&& chain.valid(self.binding.directory, view)
+                &&& chain.attached(self.binding.attachment, self.binding.ordinal, view)
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == self.binding.cut
                 &&& top(chain.order) == out.1.unwrap().value().1
@@ -811,7 +821,9 @@ impl EpochSegments {
             result.0.installed() == links.installed(),
             result.1.binding() == pending.binding(), result.1.sealed() == pending.sealed(),
             result.1.installed() == pending.installed(),
-            result.2.valid(binding.directory, view), result.2.order.len() == ticket.cut(),
+            result.2.valid(binding.directory, view),
+            result.2.attached(binding.attachment, binding.ordinal, view),
+            result.2.order.len() == ticket.cut(),
             result.2.order.len() == binding.cut,
             top(result.2.order) == links.installed().unwrap().slot,
     {
@@ -826,6 +838,7 @@ impl EpochSegments {
         let tracked released = BackingPred::join_spent(backing, completed, spent, pending.share_model());
         let tracked (remaining, chain) = links.take_suffix(binding);
         chain.preserve_view(binding.directory, binding.origin, view);
+        chain.preserve_attached(binding.attachment, binding.ordinal, binding.origin, view);
         (remaining, pending, chain, released)
     }
 

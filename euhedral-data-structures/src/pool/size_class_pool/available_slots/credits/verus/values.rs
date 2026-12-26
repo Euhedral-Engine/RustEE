@@ -94,6 +94,7 @@ impl SlotCustody {
         &&& self.word.valid(location)
         &&& self.word.seen(view)
         &&& owns_write(directory, index, self.link, view)
+        &&& self.link.payload.is_none()
         &&& self.actors.matches(catalog, ActorPhase::Outside(index as u32))
     }
 
@@ -115,6 +116,7 @@ pub(in crate::pool::size_class_pool) open spec fn pending_links(
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> from <= idx < capacity
     &&& forall|idx: nat| #[trigger] owners.dom().contains(idx)
         ==> owns_write(directory, idx, owners[idx], view)
+            && owners[idx].payload.is_none()
 }
 
 pub(in crate::pool::size_class_pool) open spec fn pending_actors(

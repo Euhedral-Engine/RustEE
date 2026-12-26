@@ -7,6 +7,11 @@
 use super::LifecycleMutex;
 use registrations::{Registrations, RemovalAuthority};
 
+#[cfg(verus_keep_ghost)]
+pub use attempt::ConditionObservation;
+#[cfg(verus_keep_ghost)]
+pub use registrations::{DrainReceipt, WakeReceipt};
+
 mod attempt;
 mod registrations;
 #[cfg(verus_keep_ghost)]
@@ -217,25 +222,6 @@ impl Registrations {
     {
         self.entries.push(entry);
     }
-
-    #[verifier::external_body]
-    fn remove_storage(&mut self, index: usize)
-        requires
-            index < old(self).entries().len(),
-            Registrations::unique(old(self).entries().remove(index as int)),
-        ensures final(self).entries() == old(self).entries().remove(index as int),
-        no_unwind
-    {
-        self.entries.remove(index);
-    }
-
-    #[verifier::external_body]
-    fn drain_storage(&mut self) -> (entries: Vec<Arc<Registration>>)
-        ensures entries@ == old(self).entries(), final(self).entries().len() == 0,
-        no_unwind
-    {
-        std::mem::take(&mut self.entries)
-    }
 }
 } // verus!
 
@@ -258,21 +244,6 @@ pub struct Waiters {
     threads: LifecycleMutex<Registrations>,
 }
 } // verus!
-
-impl Waiters {
-    /// Creates an empty waiter list.
-    pub const fn new() -> Self {
-        Self {
-            threads: LifecycleMutex::new(Registrations::new()),
-        }
-    }
-}
-
-impl Default for Waiters {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 impl fmt::Debug for Waiters {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

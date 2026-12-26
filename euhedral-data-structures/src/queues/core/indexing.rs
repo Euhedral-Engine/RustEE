@@ -95,6 +95,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[verus_spec(index =>
         ensures index < self.ring_layout().slots(), index as int == self.slot_index(position),
         opens_invariants none
+        no_unwind
     )]
     pub(super) fn index(&self, position: i64) -> usize {
         self.ring_config().index(position)
@@ -108,7 +109,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             0 <= self.slot_index(position) < chunk.slot_values().len(),
             *slot == chunk.slot_values()[self.slot_index(position)],
-        opens_invariants any
+        opens_invariants none
+        no_unwind
     )]
     pub(in crate::queues) unsafe fn slot_at<'a>(
         &self,

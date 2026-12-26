@@ -31,20 +31,28 @@ impl<T> Deref for CachePadded<T> {
     type Target = T;
 
     #[inline]
-    fn deref(&self) -> &T {
+    fn deref(&self) -> (inner: &T)
+        ensures *inner == self.0,
+    {
         &self.0
     }
 }
 
 impl<T> DerefMut for CachePadded<T> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut T {
+    fn deref_mut(&mut self) -> (inner: &mut T)
+        ensures
+            *inner == old(self).0,
+            final(self).0 == *final(inner),
+    {
         &mut self.0
     }
 }
 
 impl<T: Default> Default for CachePadded<T> {
-    fn default() -> Self {
+    fn default() -> (padded: Self)
+        ensures call_ensures(T::default, (), padded.0),
+    {
         Self(T::default())
     }
 }

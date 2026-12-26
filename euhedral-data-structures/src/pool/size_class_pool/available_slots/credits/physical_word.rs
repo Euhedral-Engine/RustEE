@@ -540,6 +540,7 @@ impl PhysicalWord {
                     &&& result.1@->Ok_0.lease.value_owner().seen(final(vs)@)
                     &&& owns_write(self.link_directory(), result.1@->Ok_0.lease.element(),
                         result.1@->Ok_0.link, final(vs)@)
+                    &&& result.1@->Ok_0.link.payload.is_none()
                     &&& result.1@->Ok_0.actors.matches(self.slot_actor_id(),
                         ActorPhase::Reserved(result.1@->Ok_0.lease.element() as u32))
                     &&& result.2@ is None
@@ -719,6 +720,7 @@ impl PhysicalWord {
             returning.lease.value_owner().valid(self.value_locations()[idx as int]),
             returning.lease.value_owner().seen(vs@),
             owns_write(self.link_directory(), idx as nat, returning.link, vs@),
+            returning.link.payload.is_none(),
             returning.actors.matches(self.slot_actor_id(), ActorPhase::Returning(idx)),
         ensures
             final(vs)@.contains(old(vs)@),

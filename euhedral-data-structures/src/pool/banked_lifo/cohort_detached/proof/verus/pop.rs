@@ -50,7 +50,7 @@ pub(in crate::pool::banked_lifo) tracked struct DetachedPop {
     pub tracked suffix: Option<PendingSuffix>,
     pub ghost initial: CursorStep,
     pub ghost sample: CursorObservation,
-    pub ghost observed: CursorObservation,
+    pub tracked observed: CursorObservation,
     pub ghost successor: SeenLink,
     pub ghost read_view: ThreadView,
     pub ghost compare: CursorStep,
@@ -98,6 +98,8 @@ impl DetachedPop {
             read.load.timestamp, read.load.message_view)
         &&& (self.next >> 32) as u32 == (self.observed.word >> 32) as u32
         &&& owns_write(directory, slot as nat, self.owner, returned)
+        &&& self.owner.attached_to(self.observed.binding.value().attachment, slot as nat,
+            self.observed.binding.value().ordinal, returned)
         &&& self.owner.write.value().at == read.load.timestamp
         &&& self.owner.write.value().successor == self.next as u32
         &&& released_for(self.backing, pop.1)
@@ -107,7 +109,7 @@ impl DetachedPop {
             EpochAccess::Counted(lease) => self.backing.1.is_some()
                 && lease.matching_permit(self.backing.1.unwrap())
                 && self.backing.1.unwrap().value() == crate::pool::banked_lifo::trusted::backings::ChargeRole::Idle,
-            EpochAccess::Record(..) => false,
+            EpochAccess::Record(..) | EpochAccess::DrainRecord { .. } => false,
         }
     }
 
@@ -119,7 +121,7 @@ impl DetachedPop {
             EpochAccess::Counted(lease) => !permanent && lease.permit.is_none()
                 && lease.backing == pop.1.instance_id()
                 && pop.1.value() == MemberMode::Direct(Some(lease.charge_key())),
-            EpochAccess::Record(..) => false,
+            EpochAccess::Record(..) | EpochAccess::DrainRecord { .. } => false,
         }
     }
 }

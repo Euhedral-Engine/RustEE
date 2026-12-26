@@ -1,18 +1,79 @@
 // verus: proven
-//! Reads and changes the intrusive link under its actual cell permission.
+//! Reads, constructs, and changes the intrusive link under its actual cell permission.
 
 use super::{Link, LinkWord};
+use crate::sync::owned::Owned;
+use core::ptr;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::links::{next_pointer, owns_link};
+use super::links::{LinkBinding, next_pointer, owns_link};
 use super::types::LinkLease;
 #[cfg(verus_keep_ghost)]
 use crate::sync::owned::OwnedPermission;
 
+verus! {
+
+impl<N> Link<N> {
+    /// Converts exclusive `OwnedPermission` for this link into a `LinkLease` bound to `node`.
+    pub proof fn bind_lease(
+        &self,
+        node: *mut N,
+        tracked permission: OwnedPermission<LinkWord<N>>,
+    ) -> (tracked lease: LinkLease<N>)
+        requires
+            permission.id() == self.id(),
+            permission.fraction() == 1real,
+        ensures
+            owns_link(lease),
+            lease.0@.node == node,
+            lease.0@.cell == self.id(),
+            next_pointer(lease) == permission.value().0,
+            lease.1.thread_view() == permission.thread_view(),
+    {
+        (Ghost(LinkBinding { node, cell: self.id() }), permission.freeze())
+    }
+
+    /// Recovers exclusive `OwnedPermission` from a returned `LinkLease`.
+    pub proof fn unbind_lease(
+        tracked lease: LinkLease<N>,
+    ) -> (tracked permission: OwnedPermission<LinkWord<N>>)
+        requires owns_link(lease),
+        ensures
+            permission.id() == lease.0@.cell,
+            permission.fraction() == 1real,
+            permission.value().0 == next_pointer(lease),
+            permission.thread_view() == lease.1.thread_view(),
+    {
+        OwnedPermission::from_frozen(lease.1)
+    }
+}
+
+} // verus!
+
 #[verus_verify]
 impl<N> Link<N> {
+    #[verus_spec(link =>
+        with -> created: Tracked<(OwnedPermission<LinkWord<N>>, ViewSeen)>
+        ensures
+            created@.0.id() == link.id(),
+            created@.0.value().0 == ptr::null_mut::<N>(),
+            created@.0.fraction() == 1real,
+            created@.0.thread_view() == created@.1@,
+    )]
+    pub fn new() -> Self {
+        proof_decl! {
+            let tracked created: (OwnedPermission<LinkWord<N>>, ViewSeen);
+        }
+        let cell = {
+            proof_with! { => Tracked(created) }
+            Owned::new(LinkWord(ptr::null_mut()))
+        };
+        proof_with! { |= Tracked(created) }
+        Self(cell)
+    }
+
     #[inline]
     #[verus_spec((value, lease, view) =>
         requires
@@ -26,6 +87,7 @@ impl<N> Link<N> {
             next_pointer(lease@) == value,
             lease@.1.thread_view() == view@@,
             view@@.contains(_seen@@),
+        no_unwind
     )]
     pub(super) unsafe fn read_link(
         &self,
@@ -90,5 +152,19 @@ impl<N> Link<N> {
             verus_exec_expr! { Tracked(lease) },
             verus_exec_expr! { Tracked(view) },
         )
+    }
+}
+
+#[verus_verify]
+impl<N> Default for Link<N> {
+    #[verus_spec(link =>
+        ensures true,
+    )]
+    fn default() -> Self {
+        proof_decl! {
+            let tracked _created: (OwnedPermission<LinkWord<N>>, ViewSeen);
+        }
+        proof_with! { => Tracked(_created) }
+        Self::new()
     }
 }

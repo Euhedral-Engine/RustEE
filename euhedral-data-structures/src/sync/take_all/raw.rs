@@ -2,7 +2,7 @@
 //! Rust reference handoff and the caller's unsafe intrusive-node obligations.
 
 use super::head::Head;
-use super::types::{EpochUse, LinkLease, Offer, Reset};
+use super::types::{EpochUse, LinkLease, Offer};
 use super::{Link, Linked};
 use core::ptr::NonNull;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -22,10 +22,10 @@ pub trait ExLinked: Sized {
     type ExternalTraitSpecificationFor: Linked;
 }
 
-/// One push's right to reserve its link: `incoming_link` mints one per call and `reserve` consumes it,
-/// so no lease is offered twice by one push.
+/// One push's right to reserve its link: the caller supplies one per `push` and `reserve` consumes
+/// it, so no lease is offered twice by one push.
 #[verifier::reject_recursive_types(N)]
-pub(super) tracked struct FreshLink<N> {
+pub tracked struct FreshLink<N> {
     ghost binding: LinkBinding<N>,
 }
 
@@ -33,6 +33,50 @@ impl<N> FreshLink<N> {
     pub closed spec fn binding(self) -> LinkBinding<N> {
         self.binding
     }
+
+    /// Mints one push reservation right for an exclusively owned link lease.
+    pub proof fn new(tracked lease: &LinkLease<N>) -> (tracked fresh: Self)
+        requires
+            owns_link(*lease),
+            lease.0@.node.addr() >= 4,
+        ensures
+            fresh.binding() == lease.0@,
+    {
+        Self { binding: lease.0@ }
+    }
+}
+
+/// Discharges `TakeAllStack::reopen`'s `unsafe` exclusive-quiescence precondition at `view`.
+#[inline(always)]
+#[verifier::external_body]
+pub(super) unsafe fn freeze_for_reopen<N>(
+    head: &Head<N>,
+    Tracked(view): Tracked<&ViewSeen>,
+) -> (reset: Tracked<super::types::Reset>)
+    requires head.wf(),
+    ensures
+        reset@.instance_id() == head.epoch_id(),
+        reset@.value().1 == view@,
+    opens_invariants [head.namespace()]
+    no_unwind
+{
+    let Tracked(reset) = head.begin_reopen(Tracked(view));
+    Tracked(reset.tracked_unwrap())
+}
+
+/// Enforces the four-byte node alignment requirement at compile time.
+#[inline(always)]
+#[verifier::external_body]
+pub(super) fn assert_node_alignment<N>()
+    opens_invariants none
+    no_unwind
+{
+    const {
+        assert!(
+            core::mem::align_of::<N>() >= 4,
+            "TakeAllStack nodes need at least four-byte alignment"
+        )
+    };
 }
 
 #[verifier::reject_recursive_types(N)]
@@ -101,23 +145,6 @@ pub(super) fn begin<N>(head: &Head<N>) -> ((access, seen): (Access<'_, N>, Track
     (Access { head, epoch }, Tracked(seen))
 }
 
-/// The caller owns this node's stable link and has seen its last private write.
-#[inline(always)]
-#[verifier::external_body]
-pub(super) unsafe fn incoming_link<N: Linked>(node: NonNull<N>)
-    -> ((lease, seen, fresh): (Tracked<LinkLease<N>>, Tracked<ViewSeen>, Tracked<FreshLink<N>>))
-    ensures
-        owns_link(lease@),
-        lease@.0@.node == node.as_ptr(),
-        fresh@.binding() == lease@.0@,
-        seen@@.contains(lease@.1.thread_view()),
-    opens_invariants none
-    no_unwind
-{
-    let _ = node;
-    (Tracked::assume_new(), Tracked::assume_new(), Tracked::assume_new())
-}
-
 /// The lease keeps the node's link alive and identifies the same cell used by its push.
 /// The caller's `Linked` implementation can open invariants and unwind.
 #[inline(always)]
@@ -157,20 +184,6 @@ pub(super) unsafe fn reserve<N>(
 {
     let Tracked(offer) = head.reserve(Ghost(lease.0@), Tracked(epoch));
     Tracked(offer.tracked_unwrap())
-}
-
-/// The reopen caller has exclusive access to the empty head after earlier accesses.
-#[inline(always)]
-#[verifier::external_body]
-pub(super) unsafe fn ready_to_reopen<N>(head: &Head<N>) -> ((reset, seen): (Tracked<Reset>, Tracked<ViewSeen>))
-    requires head.wf(),
-    ensures reset@.instance_id() == head.epoch_id(), reset@.value().1 == seen@@,
-    opens_invariants [head.namespace()]
-    no_unwind
-{
-    let Tracked(seen) = Tracked::<ViewSeen>::assume_new();
-    let Tracked(reset) = head.begin_reopen(Tracked(&seen));
-    (Tracked(reset.tracked_unwrap()), Tracked(seen))
 }
 
 } // verus!

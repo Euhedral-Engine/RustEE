@@ -35,7 +35,7 @@ pub(crate) struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
     /// The chunk that continues this one; set before the `LINK` slot is published.
     pub(in crate::queues) next: ChunkNext<Chunk<T, S>>,
     /// False while a single-producer successor awaits consumer entry.
-    pub(crate) consumer_entered: ChunkEntry,
+    pub(in crate::queues) consumer_entered: ChunkEntry,
     #[allow(dead_code, reason = "the exclusive terminal packet is erased")]
     terminal: Tracked<Option<(S::Terminal, ViewSeen)>>,
     #[allow(dead_code, reason = "the recycler's vacancy packet is erased")]
@@ -302,6 +302,12 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
     pub(in crate::queues) closed spec fn ring_matches(&self, invariant: RingInvariant<Chunk<T, S>>) -> bool {
         self.ring.matches(invariant.constant(), self.max, self.ring_mask)
     }
+
+    pub(super) proof fn ring_matches_parts(&self, invariant: RingInvariant<Chunk<T, S>>)
+        ensures
+            self.ring_matches(invariant) == self.ring.matches(invariant.constant(), self.max, self.ring_mask),
+            self.max_spec() == self.max,
+    {}
 
     pub(in crate::queues) closed spec fn max_spec(&self) -> usize { self.max }
 

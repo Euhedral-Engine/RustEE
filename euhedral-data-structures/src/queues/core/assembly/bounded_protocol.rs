@@ -35,6 +35,8 @@ use crate::queues::{WriterLease, WriterState};
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::ghost_var::GhostVarAuth;
 
 use crate::queues::chunk::compact_payload::CompactBoundedState;
 #[cfg(verus_keep_ghost)]
@@ -262,7 +264,29 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& self.reader_enrolled(actors.reader.id())
             }
         } else {
-            lease.is_none() && self.without_reader_enrollment()
+            match startup.detached {
+                Some(start) => match start.reader_authority() {
+                    Some(auth) => if lease.is_some() {
+                        let lease = lease.unwrap();
+                        &&& lease.head() == self.head_counter().loc()
+                        &&& lease.physical().id() == auth.id()
+                        &&& lease.physical()@ == auth@
+                        &&& lease.at_published_head()
+                        &&& lease.ready_to_return()
+                        &&& lease.parking_id().is_none()
+                        &&& lease.parking_receipt().is_none()
+                        &&& lease.required_view() == startup.checkout_seen@
+                        &&& self.role_fields().consumer_flag().initial_reader_view().is_none()
+                        &&& self.reader_enrolled(auth.id())
+                        &&& self.reader_parking_id().is_none()
+                    } else {
+                        &&& self.without_reader_enrollment()
+                        &&& self.mc_reader_enrolled(auth.id())
+                    },
+                    None => lease.is_none() && self.without_reader_enrollment(),
+                },
+                None => lease.is_none() && self.without_reader_enrollment(),
+            }
         }
     }
 
@@ -277,8 +301,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             &&& startup.allocation_seen == startup.attached.unwrap().allocation_seen
         } else {
             &&& startup.attached.is_none() &&& startup.detached.is_some()
-            &&& self.without_bounded_protocol() &&& self.starts_bounded(capacity, startup.detached.unwrap())
-            &&& startup.checkout_seen@ == euhedral_weak_memory::thread_view::ThreadView::empty()
+            &&& self.without_bounded_protocol()
+            &&& if startup.detached.unwrap().has_unpacked_slots() {
+                self.starts_bounded_unpacked(capacity, startup.detached.unwrap())
+            } else {
+                self.starts_bounded(capacity, startup.detached.unwrap())
+            }
         }
     }
 }
@@ -458,18 +486,43 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             -> prepared: Tracked<(BoundedHandleStart<T, S>, Option<RoleRight>, Option<ReaderLease>, Option<RoleRight>, Option<WriterLease>)>
         requires
             old(self).without_bounded_protocol(), old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
-            old(self).accepts_adoption(*pending), old(self).starts_bounded(capacity, start), 0 < capacity <= usize::MAX,
+            old(self).accepts_adoption(*pending), 0 < capacity <= usize::MAX,
+            if producer.is_none() {
+                old(self).starts_bounded_unpacked(capacity, start)
+            } else {
+                old(self).starts_bounded(capacity, start)
+            },
             old(self).role_fields().consumer_flag().ready(), old(self).role_fields().producer_flag().ready(),
             attach ==> consumer.is_some() && producer.is_some()
                 && old(self).role_fields().consumer_flag().initial_reader_view().is_none()
                 && old(self).role_fields().producer_flag().writer_head() == Some(old(self).head_counter().loc()),
             consumer matches Some(right) ==> right.matches(&old(self).role_fields().consumer_flag()) && right.reader_id().is_none(),
             producer matches Some(right) ==> right.matches(&old(self).role_fields().producer_flag()) && right.writer_id().is_none(),
+            (!attach && consumer.is_some() && producer.is_none()) ==> {
+                &&& start.reader_authority().is_none()
+                &&& old(self).role_fields().consumer_flag().initial_reader_view().is_none()
+            },
+            (!attach && consumer.is_none() && producer.is_none()) ==> {
+                &&& start.reader_authority().is_some()
+                &&& old(self).mc_reader_enrolled(start.reader_authority().unwrap().id())
+            },
+            (!attach && producer.is_some()) ==> start.reader_authority().is_none(),
         ensures
             final(self).starts_with_handles(capacity, attach, prepared@.0),
+            !attach ==> prepared@.0.detached.unwrap().has_unpacked_slots() == producer.is_none(),
             attach && S::parking_id(final(self).bounded_state()).is_some()
                 ==> !S::parking_start_available(final(self).bounded_state()),
             final(self).reader_matches_start(prepared@.0, prepared@.2),
+            (!attach && consumer.is_some() && producer.is_none()) ==> {
+                &&& prepared@.0.detached.unwrap().reader_authority().is_some()
+                &&& prepared@.2.is_some()
+            },
+            (!attach && consumer.is_none() && producer.is_none()) ==> {
+                &&& prepared@.0.detached.unwrap().reader_authority() == start.reader_authority()
+                &&& prepared@.2.is_none()
+                &&& final(self).mc_reader_enrolled(start.reader_authority().unwrap().id())
+            },
+            (!attach && producer.is_some()) ==> prepared@.2.is_none(),
             prepared@.1.is_some() == consumer.is_some(),
             consumer matches Some(prior) ==> prepared@.1 matches Some(right) && {
                 &&& right.matches(&final(self).role_fields().consumer_flag())
@@ -498,6 +551,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(self).ring_layout() == old(self).ring_layout(),
             final(self).bounded_capacity() == old(self).bounded_capacity(),
             final(self).entry_cache_id() == old(self).entry_cache_id(),
+            final(self).claim_flag() == old(self).claim_flag(),
+            final(self).claim_cell() == old(self).claim_cell(),
             final(self).accepts_adoption(*pending), final(self).has_adoption_phase(),
         opens_invariants [old(self).role_fields().consumer_flag().namespace(), old(self).role_fields().producer_flag().namespace()]
         no_unwind
@@ -505,6 +560,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     pub(in crate::queues) fn prepare_bounded_handles(&mut self) {
         proof_decl! {
             let ghost prior = *self;
+            let ghost old_start = start;
+            prior.starts_bounded_slot_mode(capacity, old_start);
             use_type_invariant(&*self);
             let tracked protocol;
             let tracked startup;
@@ -512,6 +569,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked detached;
             let tracked writer_request;
             let tracked detached_producer;
+            let ghost mp_single = !attach && consumer.is_some() && producer.is_none();
             if attach {
                 let tracked (mut typed, actors, reader) = self.build_bounded_protocol(capacity, bounded_slot_namespace(), start);
                 let tracked right = consumer.tracked_unwrap();
@@ -536,6 +594,28 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 writer_request = Some((writing, writer));
                 detached = None;
                 detached_producer = None;
+            } else if mp_single {
+                let tracked mut start = start;
+                start.entry_is_original();
+                let tracked init_seen = start.words.seen;
+                let tracked (reader_auth, reader) = GhostVarAuth::new(ReaderProgress {
+                    ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: init_seen@,
+                });
+                start.reader_auth = Some(reader_auth);
+                start.entry_is_original();
+                let tracked right = consumer.tracked_unwrap();
+                let ghost flag = prior.role_fields().consumer_flag();
+                let tracked lease = ReaderLease::bind(prior.head_counter().loc(), flag.id(), right.stamp(), None, reader);
+                protocol = None;
+                startup = BoundedHandleStart {
+                    attached: None, checkout_seen: init_seen, words_seen: init_seen,
+                    allocation_seen: start.allocation_seen, producer_startup: ViewSeen::new(),
+                    detached: Some(start),
+                };
+                request = Some((right, lease));
+                writer_request = None;
+                detached = None;
+                detached_producer = producer;
             } else {
                 protocol = None;
                 startup = BoundedHandleStart {
@@ -583,6 +663,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let ghost actors = startup.attached.unwrap();
                 self.bind_reader_enrollment(actors.reader.id(), S::parking_id(self.bounded_state()));
                 self.bind_writer_enrollment(actors.writer.id());
+            } else {
+                self.preserve_starts_bounded(&prior, capacity, old_start, startup.detached.unwrap());
+                if mp_single {
+                    let ghost auth_id = startup.detached.unwrap().reader_authority().unwrap().id();
+                    self.bind_reader_enrollment(auth_id, None);
+                }
             }
             self.retain_pending_adoption(&prior, pending);
         }
