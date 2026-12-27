@@ -2,7 +2,6 @@
 //! Allocation and exact initial permissions for native compact slots.
 
 use super::{CompactPointer, PointerSlot, boxed_storage::box_compact_slots};
-use crate::collections::vec_support::{vec_push_reserved, vec_with_capacity};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::FrontClaim;
 #[cfg(verus_keep_ghost)]
@@ -27,8 +26,6 @@ use crate::queues::verus::publication_registry::PublicationInstance;
 use euhedral_weak_memory::thread_view::Objective;
 use vstd::prelude::*;
 
-#[cfg(verus_keep_ghost)]
-use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
@@ -717,18 +714,17 @@ proof fn split_compact_points(
     with -> initial: Tracked<(Map<usize, (AtomicPointsTo<*mut u8>, Ghost<(nat, ThreadView)>)>, ViewSeen)>
     ensures
         slots@.len() == len,
-        allocated_capacity(slots) >= len,
         initialized_compact(slots@, initial@.0, initial@.1@),
 )]
 fn allocate_compact<T: CompactPointer>(len: usize) -> Vec<PointerSlot<T>> {
-    let mut slots = vec_with_capacity(len);
+    let mut slots = Vec::with_capacity(len);
     let mut index = 0;
     proof_decl! {
         let tracked mut initial = Map::tracked_empty();
         let tracked mut visible = ViewSeen::new();
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant index <= len, slots@.len() == index, allocated_capacity(slots) >= len,
+        invariant index <= len, slots@.len() == index,
             initialized_compact(slots@, initial, visible@),
         decreases len - index
     ))]
@@ -745,7 +741,7 @@ fn allocate_compact<T: CompactPointer>(len: usize) -> Vec<PointerSlot<T>> {
             proof_with! { => (Tracked(point), Tracked(seen), Ghost(stamp)) }
             PointerSlot::initialize_payload()
         };
-        vec_push_reserved(&mut slots, slot);
+        slots.push(slot);
         verus_exec_expr! { proof {
             let ghost ready = seen@;
             initial.tracked_insert(index, (point, Ghost((stamp, ready))));

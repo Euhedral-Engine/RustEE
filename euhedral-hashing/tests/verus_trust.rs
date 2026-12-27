@@ -3723,20 +3723,26 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             SCAN,
-            "remaining = tail;",
-            "proof_decl! { break; } remaining = tail;",
+            "fn drop_slot_range<T, S: SlotStorage<T>>(remaining: &mut [S])",
+            "async fn drop_slot_range<T, S: SlotStorage<T>>(remaining: &mut [S])",
             "chunk slot scan: drop_slots",
         ),
         (
             SCAN,
-            "remaining = tail;",
-            "break;",
+            "drop_slot_range::<T, S>(split.1);",
+            "proof_decl! { return; } drop_slot_range::<T, S>(split.1);",
             "chunk slot scan: drop_slots",
         ),
         (
             SCAN,
-            "remaining = tail;",
-            "remaining = tail; drop_again();",
+            "drop_slot_range::<T, S>(split.1);",
+            "return;",
+            "chunk slot scan: drop_slots",
+        ),
+        (
+            SCAN,
+            "drop_slot_range::<T, S>(split.1);",
+            "drop_slot_range::<T, S>(split.1); drop_again();",
             "chunk slot scan: drop_slots",
         ),
         (
