@@ -217,7 +217,7 @@ impl<T> Mailbox<T> {
     }
 
     /// Publishes `value`, dropping any undrained value it supersedes, with `SeqCst` ordering for
-    /// Dekker pairing with a [`ClaimCell`](super::ClaimCell) release.
+    /// Dekker pairing with a [`ClaimCell`](crate::sync::ClaimCell) release.
     #[allow(
         clippy::unused_unit,
         reason = "Verus attaches the publication receipts to the unit return"
