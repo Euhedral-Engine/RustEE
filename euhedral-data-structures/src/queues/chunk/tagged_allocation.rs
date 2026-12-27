@@ -2,7 +2,6 @@
 //! Allocation and exact initial permissions for native tagged slots.
 
 use super::{TaggedSlot, boxed_storage::box_tagged_slots};
-use crate::collections::vec_support::{vec_push_reserved, vec_with_capacity};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::FrontClaim;
 #[cfg(verus_keep_ghost)]
@@ -27,8 +26,6 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::{EMPTY, FULL};
-#[cfg(verus_keep_ghost)]
-use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
@@ -932,18 +929,17 @@ proof fn split_tagged_points(
     with -> initial: Tracked<(Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>, ViewSeen)>
     ensures
         slots@.len() == len,
-        allocated_capacity(slots) >= len,
         initialized_tagged(slots@, initial@.0, initial@.1@),
 )]
 fn allocate_tagged<T>(len: usize) -> Vec<TaggedSlot<T>> {
-    let mut slots = vec_with_capacity(len);
+    let mut slots = Vec::with_capacity(len);
     let mut index = 0;
     proof_decl! {
         let tracked mut initial = Map::tracked_empty();
         let tracked mut visible = ViewSeen::new();
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant index <= len, slots@.len() == index, allocated_capacity(slots) >= len,
+        invariant index <= len, slots@.len() == index,
             initialized_tagged(slots@, initial, visible@),
         decreases len - index
     ))]
@@ -961,7 +957,7 @@ fn allocate_tagged<T>(len: usize) -> Vec<TaggedSlot<T>> {
             proof_with! { => (Tracked(permission), Tracked(tag), Tracked(seen), Ghost(stamp)) }
             TaggedSlot::initialize_payload()
         };
-        vec_push_reserved(&mut slots, slot);
+        slots.push(slot);
         verus_exec_expr! { proof {
             let ghost ready = seen@;
             initial.tracked_insert(index, (permission, tag, Ghost((stamp, ready))));
