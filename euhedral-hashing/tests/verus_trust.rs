@@ -3559,16 +3559,25 @@ fn queue_boxed_storage_transfers_owned_elements_in_order() {
     let source = sources.iter().find(|source| source.path == PATH).unwrap();
     let check = |source: &str| cleanup_effect_problems(PATH, &tokens(source));
     assert!(check(&source.text).is_empty());
+    let missing_guard = source
+        .text
+        .replacen("const _: () = assert!(EMPTY == 0);", "", 1);
+    assert_ne!(source.text, missing_guard);
+    assert!(
+        check(&missing_guard)
+            .iter()
+            .any(|(_, issue)| issue.contains("EMPTY == 0"))
+    );
     for (original, mutation, method) in [
         (
-            "slots.into_boxed_slice()",
-            "let mut slots = slots; slots.reverse(); slots.into_boxed_slice()",
-            "box_tagged_slots",
+            "Box::<[TaggedSlot<T>]>::new_zeroed_slice(len).assume_init()",
+            "Box::<[TaggedSlot<T>]>::new_uninit_slice(len).assume_init()",
+            "alloc_zeroed_tagged_slots",
         ),
         (
-            "slots.into_boxed_slice()",
-            "drop(slots); Box::new([])",
-            "box_compact_slots",
+            "Box::<[PointerSlot<T>]>::new_zeroed_slice(len).assume_init()",
+            "Box::<[PointerSlot<T>]>::new_uninit_slice(len).assume_init()",
+            "alloc_zeroed_compact_slots",
         ),
         (
             "cells.into_boxed_slice()",
@@ -3716,6 +3725,18 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
             "chunk slot scan belongs to Chunk::drop",
         ),
         (
+            CHUNK,
+            "slice.iter_mut()",
+            "slice[..0].iter_mut()",
+            "chunk slice iterator forwarding",
+        ),
+        (
+            CHUNK,
+            "iter.next()",
+            "None",
+            "chunk slice iterator forwarding",
+        ),
+        (
             SCAN,
             "fn drop_slots(&mut self)",
             "async fn drop_slots(&mut self)",
@@ -3723,27 +3744,27 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             SCAN,
-            "fn drop_slot_range<T, S: SlotStorage<T>>(remaining: &mut [S])",
-            "async fn drop_slot_range<T, S: SlotStorage<T>>(remaining: &mut [S])",
+            "S::drop_terminal_slice(remaining, sealed::key(), Tracked(state), Tracked(view))",
+            "Tracked(Map::tracked_empty())",
             "chunk slot scan: drop_slots",
         ),
         (
-            SCAN,
-            "drop_slot_range::<T, S>(split.1);",
-            "proof_decl! { return; } drop_slot_range::<T, S>(split.1);",
-            "chunk slot scan: drop_slots",
+            LEAF,
+            "drop_tagged_terminal(slot);",
+            "proof_decl! { break; } drop_tagged_terminal(slot);",
+            "chunk slot scan: typed slice drop",
         ),
         (
-            SCAN,
-            "drop_slot_range::<T, S>(split.1);",
-            "return;",
-            "chunk slot scan: drop_slots",
+            LEAF,
+            "drop_tagged_terminal(slot);",
+            "break;",
+            "chunk slot scan: typed slice drop",
         ),
         (
-            SCAN,
-            "drop_slot_range::<T, S>(split.1);",
-            "drop_slot_range::<T, S>(split.1); drop_again();",
-            "chunk slot scan: drop_slots",
+            LEAF,
+            "drop_compact_terminal(slot);",
+            "drop_compact_terminal(slot); drop_again();",
+            "chunk slot scan: typed slice drop",
         ),
         (
             LEAF,
@@ -3759,8 +3780,8 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             LEAF,
-            "slot.drop_payload_if_full();\n    verus_exec_expr! { (Tracked(CompactTerminal",
-            "verus_exec_expr! { (Tracked(CompactTerminal",
+            "slot.drop_payload_if_full();\n    proof_with! { |= (Tracked(CompactTerminal",
+            "proof_with! { |= (Tracked(CompactTerminal",
             "chunk slot scan must invoke the native leaf",
         ),
         (

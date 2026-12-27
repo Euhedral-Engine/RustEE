@@ -6,7 +6,7 @@ use super::packet::{
     CompactHeld, CompactKey, CompactParts, TaggedKey, TaggedParts, advance_held, advance_scan,
     compact_key, held_matches, held_ticket, remaining_from, tagged_key,
 };
-use super::sealed::{CleanupKey, SlotRetirement};
+use super::sealed::{CleanupKey, SlotDrop, SlotRetirement};
 use crate::cleanup::Dropped;
 use crate::queues::chunk::boxed_storage::{CompactTerminal, TaggedTerminal};
 #[cfg(verus_keep_ghost)]
@@ -17,6 +17,7 @@ use crate::queues::chunk::compact_payload::physical::packed_item;
 use crate::queues::chunk::tagged_allocation::take_tagged_vacancy;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::tagged_payload::PublishedValue;
+use crate::queues::chunk::trusted_drop::{slice_iter_mut, slice_iter_mut_next};
 use crate::queues::chunk::{CompactPointer, PointerSlot, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::{EMPTY, FULL, LINK_ADDRESS};
@@ -26,6 +27,8 @@ use crate::queues::verus::bounded_physical::terminal::{take_held, take_terminal,
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
 
@@ -71,49 +74,159 @@ impl<T> SlotRetirement for TaggedSlot<T> {
     proof fn finish(original: Seq<Self>, terminal: Self::Terminal, seen: ThreadView) {
         assert(Self::items(terminal).dom() =~= Set::<int>::empty());
     }
-
-    #[inline(always)]
-    fn drop_terminal(&mut self, _permit: CleanupKey, _slots: Ghost<Seq<Self>>, _index: Ghost<usize>,
-        _state: Tracked<Self::Terminal>, _view: Tracked<ViewSeen>,
-    ) -> (Tracked<Self::Terminal>, Tracked<Option<Dropped<Self::Item>>>) {
-        drop_tagged_terminal(self, _slots, _index, _state, _view)
-    }
 }
 
 } // verus!
 
 #[verus_verify]
+impl<T> SlotDrop for TaggedSlot<T> {
+    #[inline(always)]
+    fn drop_terminal_slice(
+        slots: &mut [Self],
+        _permit: CleanupKey,
+        _state: Tracked<Self::Terminal>,
+        _view: Tracked<ViewSeen>,
+    ) -> Tracked<Map<int, Dropped<Self::Item>>> {
+        proof_decl! {
+            let tracked state = _state.get();
+            let tracked view = _view.get();
+            let tracked dropped;
+        }
+        {
+            proof_with! { Tracked(state), Tracked(view) => Tracked(dropped) }
+            drop_tagged_slice(slots);
+        }
+        verus_exec_expr! { Tracked(dropped) }
+    }
+}
+
+#[verus_verify]
 #[inline(always)]
-#[verus_spec(out =>
+#[verus_spec(
+    with Tracked(state): Tracked<TaggedTerminal<T>>,
+        Tracked(view): Tracked<ViewSeen>
+        -> dropped: Tracked<Map<int, Dropped<T>>>
     requires
-        _index@ < _slots@.len(), *old(slot) == _slots@[_index@ as int],
-        TaggedSlot::<T>::suffix(_slots@, _state@, _index@ as int, _view@@),
+        old(slots)@.len() <= usize::MAX,
+        TaggedSlot::<T>::suffix(old(slots)@, state, 0, view@),
     ensures
-        TaggedSlot::<T>::suffix(_slots@, out.0@, _index@ + 1, _view@@),
-        match TaggedSlot::<T>::slot_ticket(_state@, _index@ as int) {
+        dropped@.dom() == TaggedSlot::<T>::items(state).dom(),
+        forall |ticket: int| #[trigger] dropped@.contains_key(ticket)
+            ==> dropped@[ticket].value() == TaggedSlot::<T>::items(state)[ticket],
+    opens_invariants any
+    no_unwind
+)]
+#[allow(
+    clippy::unused_unit,
+    reason = "Verus returns a proof receipt alongside this unit"
+)]
+#[allow(
+    clippy::while_let_loop,
+    reason = "Verus captures the pre-step iterator remainder before advancing"
+)]
+fn drop_tagged_slice<T>(slots: &mut [TaggedSlot<T>]) {
+    proof_decl! {
+        let ghost original = slots@;
+        let ghost all = TaggedSlot::<T>::items(state);
+        let tracked mut acc = Map::<int, Dropped<T>>::tracked_empty();
+        let tracked mut pending = state;
+        let ghost mut index = 0int;
+        assert(acc.dom().union(TaggedSlot::<T>::items(pending).dom()) =~= all.dom());
+    }
+    let mut iter = slice_iter_mut(slots);
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            IteratorSpec::obeys_prophetic_iter_laws(&iter),
+            0 <= index <= original.len() <= usize::MAX,
+            IteratorSpec::remaining(&iter).len() == original.len() - index,
+            forall |k: int| 0 <= k < IteratorSpec::remaining(&iter).len()
+                ==> *(#[trigger] IteratorSpec::remaining(&iter)[k]) == original[index + k],
+            TaggedSlot::<T>::suffix(original, pending, index, view@),
+            acc.dom().disjoint(TaggedSlot::<T>::items(pending).dom()),
+            acc.dom().union(TaggedSlot::<T>::items(pending).dom()) == all.dom(),
+            forall |t: int| #[trigger] acc.contains_key(t) ==> acc[t].value() == all[t],
+            forall |t: int| #[trigger] TaggedSlot::<T>::items(pending).contains_key(t)
+                ==> TaggedSlot::<T>::items(pending)[t] == all[t],
+        ensures
+            index == original.len(),
+        decreases original.len() - index
+    ))]
+    loop {
+        proof_decl! {
+            let ghost prior_rem = IteratorSpec::remaining(&iter);
+        }
+        let Some(slot) = slice_iter_mut_next(&mut iter) else {
+            break;
+        };
+        proof_decl! {
+            assert(0 <= index < original.len() <= usize::MAX);
+            assert((index as usize) as int == index);
+            assert(slot == prior_rem[0]);
+            assert(*slot == original[(index as usize) as int]);
+            let ghost before = pending;
+            let tracked next_pending;
+            let tracked item;
+        }
+        {
+            proof_with! {
+                Ghost(original), Ghost(index as usize), Tracked(pending), Tracked(view)
+                    => (Tracked(next_pending), Tracked(item))
+            }
+            drop_tagged_terminal(slot);
+        }
+        proof! {
+            pending = next_pending;
+            if let Some(ticket) = TaggedSlot::<T>::slot_ticket(before, index) {
+                acc.tracked_insert(ticket, item.tracked_unwrap());
+            }
+            assert(acc.dom().union(TaggedSlot::<T>::items(pending).dom()) =~= all.dom());
+            assert forall |k: int| 0 <= k < IteratorSpec::remaining(&iter).len()
+                implies *(#[trigger] IteratorSpec::remaining(&iter)[k]) == original[(index + 1) + k] by {
+                assert(IteratorSpec::remaining(&iter)[k] == prior_rem[k + 1]);
+            };
+            index = index + 1;
+        }
+    }
+    proof! {
+        TaggedSlot::<T>::finish(original, pending, view@);
+        assert(acc.dom() =~= all.dom());
+    }
+    proof_with! { |= Tracked(acc) }
+    ()
+}
+
+#[verus_verify]
+#[inline(always)]
+#[verus_spec(
+    with Ghost(slots): Ghost<Seq<TaggedSlot<T>>>,
+        Ghost(index): Ghost<usize>,
+        Tracked(terminal): Tracked<TaggedTerminal<T>>,
+        Tracked(view): Tracked<ViewSeen>
+        -> out: (Tracked<TaggedTerminal<T>>, Tracked<Option<Dropped<T>>>)
+    requires
+        index < slots.len(), *old(slot) == slots[index as int],
+        TaggedSlot::<T>::suffix(slots, terminal, index as int, view@),
+    ensures
+        TaggedSlot::<T>::suffix(slots, out.0@, index + 1, view@),
+        match TaggedSlot::<T>::slot_ticket(terminal, index as int) {
             Some(ticket) => {
-                &&& TaggedSlot::<T>::items(_state@).contains_key(ticket)
-                &&& out.1@ matches Some(item) && item.value() == TaggedSlot::<T>::items(_state@)[ticket]
-                &&& TaggedSlot::<T>::items(out.0@) == TaggedSlot::<T>::items(_state@).remove(ticket)
+                &&& TaggedSlot::<T>::items(terminal).contains_key(ticket)
+                &&& out.1@ matches Some(item) && item.value() == TaggedSlot::<T>::items(terminal)[ticket]
+                &&& TaggedSlot::<T>::items(out.0@) == TaggedSlot::<T>::items(terminal).remove(ticket)
             },
-            None => out.1@.is_none() && TaggedSlot::<T>::items(out.0@) == TaggedSlot::<T>::items(_state@),
+            None => out.1@.is_none() && TaggedSlot::<T>::items(out.0@) == TaggedSlot::<T>::items(terminal),
         },
     opens_invariants any
     no_unwind
 )]
-fn drop_tagged_terminal<T>(
-    slot: &mut TaggedSlot<T>,
-    _slots: Ghost<Seq<TaggedSlot<T>>>,
-    _index: Ghost<usize>,
-    _state: Tracked<TaggedTerminal<T>>,
-    _view: Tracked<ViewSeen>,
-) -> (Tracked<TaggedTerminal<T>>, Tracked<Option<Dropped<T>>>) {
+#[allow(
+    clippy::unused_unit,
+    reason = "Verus returns the updated terminal state and drop receipt alongside this unit"
+)]
+fn drop_tagged_terminal<T>(slot: &mut TaggedSlot<T>) {
     proof_decl! {
         broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
-        let ghost slots = _slots@;
-        let ghost index = _index@;
-        let tracked TaggedTerminal { key, state } = _state.get();
-        let tracked view = _view.get();
+        let tracked TaggedTerminal { key, state } = terminal;
         let tracked (rest, point, tip, result) = take_terminal(key, state, index, view@, None);
         advance_scan(key, state, rest, index, view@, None);
         let tracked readable = if result is Ok {
@@ -137,7 +250,8 @@ fn drop_tagged_terminal<T>(
     proof_decl! { let tracked dropped; }
     proof_with! { Tracked(point), Tracked(readable), Tracked(view), Ghost(tip@) => Tracked(dropped) }
     slot.drop_payload_if_full();
-    verus_exec_expr! { (Tracked(TaggedTerminal { key, state: rest }), Tracked(dropped)) }
+    proof_with! { |= (Tracked(TaggedTerminal { key, state: rest }), Tracked(dropped)) }
+    ()
 }
 
 verus! {
@@ -196,49 +310,159 @@ impl<T: CompactPointer> SlotRetirement for PointerSlot<T> {
     proof fn finish(original: Seq<Self>, terminal: Self::Terminal, seen: ThreadView) {
         assert(Self::items(terminal).dom() =~= Set::<int>::empty());
     }
-
-    #[inline(always)]
-    fn drop_terminal(&mut self, _permit: CleanupKey, _slots: Ghost<Seq<Self>>, _index: Ghost<usize>,
-        _state: Tracked<Self::Terminal>, _view: Tracked<ViewSeen>,
-    ) -> (Tracked<Self::Terminal>, Tracked<Option<Dropped<Self::Item>>>) {
-        drop_compact_terminal(self, _slots, _index, _state, _view)
-    }
 }
 
 } // verus!
 
 #[verus_verify]
+impl<T: CompactPointer> SlotDrop for PointerSlot<T> {
+    #[inline(always)]
+    fn drop_terminal_slice(
+        slots: &mut [Self],
+        _permit: CleanupKey,
+        _state: Tracked<Self::Terminal>,
+        _view: Tracked<ViewSeen>,
+    ) -> Tracked<Map<int, Dropped<Self::Item>>> {
+        proof_decl! {
+            let tracked state = _state.get();
+            let tracked view = _view.get();
+            let tracked dropped;
+        }
+        {
+            proof_with! { Tracked(state), Tracked(view) => Tracked(dropped) }
+            drop_compact_slice(slots);
+        }
+        verus_exec_expr! { Tracked(dropped) }
+    }
+}
+
+#[verus_verify]
 #[inline(always)]
-#[verus_spec(out =>
+#[verus_spec(
+    with Tracked(state): Tracked<CompactTerminal<T>>,
+        Tracked(view): Tracked<ViewSeen>
+        -> dropped: Tracked<Map<int, Dropped<T>>>
     requires
-        _index@ < _slots@.len(), *old(slot) == _slots@[_index@ as int],
-        PointerSlot::<T>::suffix(_slots@, _state@, _index@ as int, _view@@),
+        old(slots)@.len() <= usize::MAX,
+        PointerSlot::<T>::suffix(old(slots)@, state, 0, view@),
     ensures
-        PointerSlot::<T>::suffix(_slots@, out.0@, _index@ + 1, _view@@),
-        match PointerSlot::<T>::slot_ticket(_state@, _index@ as int) {
+        dropped@.dom() == PointerSlot::<T>::items(state).dom(),
+        forall |ticket: int| #[trigger] dropped@.contains_key(ticket)
+            ==> dropped@[ticket].value() == PointerSlot::<T>::items(state)[ticket],
+    opens_invariants any
+    no_unwind
+)]
+#[allow(
+    clippy::unused_unit,
+    reason = "Verus returns a proof receipt alongside this unit"
+)]
+#[allow(
+    clippy::while_let_loop,
+    reason = "Verus captures the pre-step iterator remainder before advancing"
+)]
+fn drop_compact_slice<T: CompactPointer>(slots: &mut [PointerSlot<T>]) {
+    proof_decl! {
+        let ghost original = slots@;
+        let ghost all = PointerSlot::<T>::items(state);
+        let tracked mut acc = Map::<int, Dropped<T>>::tracked_empty();
+        let tracked mut pending = state;
+        let ghost mut index = 0int;
+        assert(acc.dom().union(PointerSlot::<T>::items(pending).dom()) =~= all.dom());
+    }
+    let mut iter = slice_iter_mut(slots);
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            IteratorSpec::obeys_prophetic_iter_laws(&iter),
+            0 <= index <= original.len() <= usize::MAX,
+            IteratorSpec::remaining(&iter).len() == original.len() - index,
+            forall |k: int| 0 <= k < IteratorSpec::remaining(&iter).len()
+                ==> *(#[trigger] IteratorSpec::remaining(&iter)[k]) == original[index + k],
+            PointerSlot::<T>::suffix(original, pending, index, view@),
+            acc.dom().disjoint(PointerSlot::<T>::items(pending).dom()),
+            acc.dom().union(PointerSlot::<T>::items(pending).dom()) == all.dom(),
+            forall |t: int| #[trigger] acc.contains_key(t) ==> acc[t].value() == all[t],
+            forall |t: int| #[trigger] PointerSlot::<T>::items(pending).contains_key(t)
+                ==> PointerSlot::<T>::items(pending)[t] == all[t],
+        ensures
+            index == original.len(),
+        decreases original.len() - index
+    ))]
+    loop {
+        proof_decl! {
+            let ghost prior_rem = IteratorSpec::remaining(&iter);
+        }
+        let Some(slot) = slice_iter_mut_next(&mut iter) else {
+            break;
+        };
+        proof_decl! {
+            assert(0 <= index < original.len() <= usize::MAX);
+            assert((index as usize) as int == index);
+            assert(slot == prior_rem[0]);
+            assert(*slot == original[(index as usize) as int]);
+            let ghost before = pending;
+            let tracked next_pending;
+            let tracked item;
+        }
+        {
+            proof_with! {
+                Ghost(original), Ghost(index as usize), Tracked(pending), Tracked(view)
+                    => (Tracked(next_pending), Tracked(item))
+            }
+            drop_compact_terminal(slot);
+        }
+        proof! {
+            pending = next_pending;
+            if let Some(ticket) = PointerSlot::<T>::slot_ticket(before, index) {
+                acc.tracked_insert(ticket, item.tracked_unwrap());
+            }
+            assert(acc.dom().union(PointerSlot::<T>::items(pending).dom()) =~= all.dom());
+            assert forall |k: int| 0 <= k < IteratorSpec::remaining(&iter).len()
+                implies *(#[trigger] IteratorSpec::remaining(&iter)[k]) == original[(index + 1) + k] by {
+                assert(IteratorSpec::remaining(&iter)[k] == prior_rem[k + 1]);
+            };
+            index = index + 1;
+        }
+    }
+    proof! {
+        PointerSlot::<T>::finish(original, pending, view@);
+        assert(acc.dom() =~= all.dom());
+    }
+    proof_with! { |= Tracked(acc) }
+    ()
+}
+
+#[verus_verify]
+#[inline(always)]
+#[verus_spec(
+    with Ghost(slots): Ghost<Seq<PointerSlot<T>>>,
+        Ghost(index): Ghost<usize>,
+        Tracked(terminal): Tracked<CompactTerminal<T>>,
+        Tracked(view): Tracked<ViewSeen>
+        -> out: (Tracked<CompactTerminal<T>>, Tracked<Option<Dropped<T>>>)
+    requires
+        index < slots.len(), *old(slot) == slots[index as int],
+        PointerSlot::<T>::suffix(slots, terminal, index as int, view@),
+    ensures
+        PointerSlot::<T>::suffix(slots, out.0@, index + 1, view@),
+        match PointerSlot::<T>::slot_ticket(terminal, index as int) {
             Some(ticket) => {
-                &&& PointerSlot::<T>::items(_state@).contains_key(ticket)
-                &&& out.1@ matches Some(item) && item.value() == PointerSlot::<T>::items(_state@)[ticket]
-                &&& PointerSlot::<T>::items(out.0@) == PointerSlot::<T>::items(_state@).remove(ticket)
+                &&& PointerSlot::<T>::items(terminal).contains_key(ticket)
+                &&& out.1@ matches Some(item) && item.value() == PointerSlot::<T>::items(terminal)[ticket]
+                &&& PointerSlot::<T>::items(out.0@) == PointerSlot::<T>::items(terminal).remove(ticket)
             },
-            None => out.1@.is_none() && PointerSlot::<T>::items(out.0@) == PointerSlot::<T>::items(_state@),
+            None => out.1@.is_none() && PointerSlot::<T>::items(out.0@) == PointerSlot::<T>::items(terminal),
         },
     opens_invariants any
     no_unwind
 )]
-fn drop_compact_terminal<T: CompactPointer>(
-    slot: &mut PointerSlot<T>,
-    _slots: Ghost<Seq<PointerSlot<T>>>,
-    _index: Ghost<usize>,
-    _state: Tracked<CompactTerminal<T>>,
-    _view: Tracked<ViewSeen>,
-) -> (Tracked<CompactTerminal<T>>, Tracked<Option<Dropped<T>>>) {
+#[allow(
+    clippy::unused_unit,
+    reason = "Verus returns the updated terminal state and drop receipt alongside this unit"
+)]
+fn drop_compact_terminal<T: CompactPointer>(slot: &mut PointerSlot<T>) {
     proof_decl! {
         broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
-        let ghost slots = _slots@;
-        let ghost index = _index@;
-        let tracked CompactTerminal { key, state, held } = _state.get();
-        let tracked view = _view.get();
+        let tracked CompactTerminal { key, state, held } = terminal;
         let ghost publication = state.3@.0;
         let ghost held_at = publication.contains_key(index)
             && Some(publication[index].0) == held_ticket(held);
@@ -301,5 +525,6 @@ fn drop_compact_terminal<T: CompactPointer>(
     proof_decl! { let tracked dropped; }
     proof_with! { Tracked(point), Tracked(readable), Tracked(view), Ghost(tip_stamp) => Tracked(dropped) }
     slot.drop_payload_if_full();
-    verus_exec_expr! { (Tracked(CompactTerminal { key, state: rest, held: rest_held }), Tracked(dropped)) }
+    proof_with! { |= (Tracked(CompactTerminal { key, state: rest, held: rest_held }), Tracked(dropped)) }
+    ()
 }

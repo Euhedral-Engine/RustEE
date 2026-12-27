@@ -78,6 +78,8 @@ vstd::prelude::verus! {
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 /// Unchecked in-bounds slice indexing with `no_unwind`, matching `vstd::std_specs::slice::get_unchecked`.
 #[verifier::external_body]
@@ -91,6 +93,62 @@ pub(super) unsafe fn slice_get_unchecked<T>(slice: &[T], index: usize) -> (slot:
     debug_assert!(index < slice.len());
     // SAFETY: The caller proved `index < slice.len()`.
     unsafe { slice.get_unchecked(index) }
+}
+
+/// Mutable slice iterator constructor with `no_unwind`, matching `vstd::std_specs::slice::iter_mut`.
+#[verifier::external_body]
+#[inline(always)]
+pub(super) fn slice_iter_mut<'a, T>(slice: &'a mut [T]) -> (iter: core::slice::IterMut<'a, T>)
+    ensures
+        IteratorSpec::remaining(&iter).len() == old(slice)@.len() == final(slice)@.len(),
+        IteratorSpec::remaining(&iter).len() == old(slice).len(),
+        forall|i: int| #![trigger IteratorSpec::remaining(&iter)[i]]
+            0 <= i < old(slice)@.len() ==> *(IteratorSpec::remaining(&iter)[i]) == old(slice)@[i],
+        forall|i: int|
+            #![trigger IteratorSpec::remaining(&iter)[i]]
+            #![trigger final(slice)@[i]]
+            0 <= i < old(slice)@.len() ==> *final(IteratorSpec::remaining(&iter)[i]) == final(slice)@[i],
+        IteratorSpec::obeys_prophetic_iter_laws(&iter),
+        IteratorSpec::produces(&iter).all(|p: bool| p),
+        IteratorSpec::decrease(&iter) is Some,
+    opens_invariants none
+    no_unwind
+{
+    slice.iter_mut()
+}
+
+/// Mutable slice iterator step with `no_unwind`, matching `vstd::std_specs::iter::Iterator::next`.
+#[verifier::external_body]
+#[inline(always)]
+pub(super) fn slice_iter_mut_next<'a, T>(
+    iter: &mut core::slice::IterMut<'a, T>,
+) -> (ret: Option<&'a mut T>)
+    ensures
+        IteratorSpec::obeys_prophetic_iter_laws(&*final(iter))
+            == IteratorSpec::obeys_prophetic_iter_laws(&*old(iter)),
+        IteratorSpec::obeys_prophetic_iter_laws(&*old(iter)) ==>
+            IteratorSpec::produces(&*old(iter)).len() == IteratorSpec::remaining(&*old(iter)).len(),
+        IteratorSpec::obeys_prophetic_iter_laws(&*old(iter)) ==>
+            (IteratorSpec::decrease(&*final(iter)) is Some
+                <==> IteratorSpec::decrease(&*old(iter)) is Some),
+        IteratorSpec::obeys_prophetic_iter_laws(&*final(iter)) ==> ({
+            if IteratorSpec::remaining(&*old(iter)).len() > 0 {
+                &&& IteratorSpec::remaining(&*final(iter))
+                    == IteratorSpec::remaining(&*old(iter)).drop_first()
+                &&& IteratorSpec::produces(&*final(iter))
+                    == IteratorSpec::produces(&*old(iter)).drop_first()
+                &&& ret == Some(IteratorSpec::remaining(&*old(iter))[0])
+                &&& IteratorSpec::produces(&*old(iter))[0]
+            } else {
+                &&& IteratorSpec::remaining(&*final(iter)) == IteratorSpec::remaining(&*old(iter))
+                &&& IteratorSpec::produces(&*final(iter)) == IteratorSpec::produces(&*old(iter))
+                &&& ret == None
+            }
+        }),
+    opens_invariants none
+    no_unwind
+{
+    iter.next()
 }
 
 } // verus!

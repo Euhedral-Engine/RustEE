@@ -1724,6 +1724,26 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "chunk reuse must use checked native access and Loom instrumentation".to_owned(),
             ));
         }
+        for (name, expected) in [
+            ("slice_iter_mut", "slice.iter_mut()"),
+            ("slice_iter_mut_next", "iter.next()"),
+        ] {
+            let expected = super::tokens::tokens(expected);
+            let matched = method_bounds(tokens, name, Some("no_unwind"))
+                .and_then(|(_, open, end)| tokens.get(open + 1..end))
+                .is_some_and(|body| {
+                    executable_pool_tokens(body)
+                        .eq(expected.iter().map(|token| token.text.as_str()))
+                });
+            if !matched {
+                problems.push((
+                    1,
+                    format!(
+                        "chunk slice iterator forwarding: {name} must execute the recorded operations"
+                    ),
+                ));
+            }
+        }
     }
     if file == "queues/chunk.rs" {
         let dispatch = super::tokens::tokens(
@@ -1962,97 +1982,20 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     if file == "queues/chunk/assembly/retirement.rs"
-        && (!one_pool_item(
-            tokens,
-            "] fn drop_slot_range<T, S: SlotStorage<T>>(remaining: &mut [S]) {",
-            "let len = remaining.len();
-    proof_decl! {
-        let tracked mut current = pending;
-    }
-    if len == 1 {
-        verus_exec_expr! {{
-            let slot = &mut remaining[0];
-            proof {
-                assert(0 <= offset < original.len() <= usize::MAX);
-                assert((offset as usize) as int == offset);
-                assert(*slot == original[(offset as usize) as int]);
-            }
-            let ghost before = current;
-            let _out = S::drop_terminal(
-                slot,
-                sealed::key(),
-                Ghost(original),
-                Ghost(offset as usize),
-                Tracked(current),
-                Tracked(view),
-            );
-            proof {
-                current = _out.0.get();
-                let tracked item = _out.1.get();
-                if let Some(ticket) = S::slot_ticket(before, offset) {
-                    acc.tracked_insert(ticket, item.tracked_unwrap());
-                }
-                assert(acc.dom().union(S::items(current).dom()) =~= all.dom());
-            }
-        }}
-    } else if len > 1 {
-        let mid = len / 2;
-        let split = remaining.split_at_mut(mid);
-        proof_decl! {
-            assert(split.0@ =~= original.subrange(offset, offset + mid as int));
-            assert(split.1@ =~= original.subrange(offset + mid as int, offset + len as int));
-            let tracked mid_state;
-            let tracked end_state;
-        }
-        {
-            proof_with! {
-                Ghost(original), Ghost(offset), Tracked(current), Tracked(view),
-                Tracked(acc), Ghost(all) => Tracked(mid_state)
-            }
-            drop_slot_range::<T, S>(split.0);
-        }
-        {
-            proof_with! {
-                Ghost(original), Ghost(offset + mid as int), Tracked(mid_state), Tracked(view),
-                Tracked(acc), Ghost(all) => Tracked(end_state)
-            }
-            drop_slot_range::<T, S>(split.1);
-        }
-        proof! { current = end_state; }
-    }
-    proof_with! { |= Tracked(current) }
-    ()
-}",
-        ) || !one_pool_item(
+        && !one_pool_item(
             tokens,
             "pub(in crate::queues::chunk) fn drop_slots(&mut self) {",
             "proof_decl! {
             let tracked (state, view) = self.terminal.borrow_mut().tracked_take();
-            let ghost all = S::items(state);
-            let tracked mut acc = Map::<int, Dropped<S::Item>>::tracked_empty();
-            let tracked finished;
         }
         let remaining: &mut [S] = &mut self.slots;
-        proof_decl! {
-            let ghost original = remaining@;
-            assert(original =~= original.subrange(0, original.len() as int));
-            assert(acc.dom().union(S::items(state).dom()) =~= all.dom());
-        }
-        {
-            proof_with! {
-                Ghost(original), Ghost(0int), Tracked(state), Tracked(view),
-                Tracked(&mut acc), Ghost(all) => Tracked(finished)
-            }
-            drop_slot_range::<T, S>(remaining);
-        }
-        proof! {
-            S::finish(original, finished, view@);
-            assert(acc.dom() =~= all.dom());
-        }
-        proof_with! { |= Tracked(acc) }
+        let _dropped = verus_exec_expr! {
+            S::drop_terminal_slice(remaining, sealed::key(), Tracked(state), Tracked(view))
+        };
+        proof_with! { |= _dropped }
         ()
     }",
-        ))
+        )
     {
         problems.push((
             1,
@@ -2062,17 +2005,17 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     if file == "queues/chunk/retirement/slots.rs" {
         for (header, dispatch) in [
             (
-                "impl<T> SlotRetirement for TaggedSlot<T> {",
-                "drop_tagged_terminal(self, _slots, _index, _state, _view)",
+                "impl<T> SlotDrop for TaggedSlot<T> {",
+                "{ drop_tagged_slice(slots); } verus_exec_expr! { Tracked(dropped) }",
             ),
             (
-                "impl<T: CompactPointer> SlotRetirement for PointerSlot<T> {",
-                "drop_compact_terminal(self, _slots, _index, _state, _view)",
+                "impl<T: CompactPointer> SlotDrop for PointerSlot<T> {",
+                "{ drop_compact_slice(slots); } verus_exec_expr! { Tracked(dropped) }",
             ),
         ] {
             let expected = super::tokens::tokens(dispatch);
             if !unique_item_body(tokens, header)
-                .and_then(|body| method_body(body, "drop_terminal"))
+                .and_then(|body| method_body(body, "drop_terminal_slice"))
                 .is_some_and(|body| {
                     executable_pool_tokens(body)
                         .eq(expected.iter().map(|token| token.text.as_str()))
@@ -2084,10 +2027,105 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 ));
             }
         }
-        problems.extend(required_effects(tokens, &[
-            ("drop_tagged_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { (Tracked(TaggedTerminal { key, state: rest }), Tracked(dropped)) }"),
-            ("drop_compact_terminal", "slot.drop_payload_if_full(); verus_exec_expr! { (Tracked(CompactTerminal { key, state: rest, held: rest_held }), Tracked(dropped)) }"),
-        ], "chunk slot scan must invoke the native leaf"));
+        for (head, slot_type, leaf) in [
+            (
+                "] fn drop_tagged_slice<T>(slots: &mut [TaggedSlot<T>]) {",
+                "TaggedSlot",
+                "drop_tagged_terminal",
+            ),
+            (
+                "] fn drop_compact_slice<T: CompactPointer>(slots: &mut [PointerSlot<T>]) {",
+                "PointerSlot",
+                "drop_compact_terminal",
+            ),
+        ] {
+            let expected_body = format!(
+                "proof_decl! {{
+        let ghost original = slots@;
+        let ghost all = {slot_type}::<T>::items(state);
+        let tracked mut acc = Map::<int, Dropped<T>>::tracked_empty();
+        let tracked mut pending = state;
+        let ghost mut index = 0int;
+        assert(acc.dom().union({slot_type}::<T>::items(pending).dom()) =~= all.dom());
+    }}
+    let mut iter = slice_iter_mut(slots);
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            IteratorSpec::obeys_prophetic_iter_laws(&iter),
+            0 <= index <= original.len() <= usize::MAX,
+            IteratorSpec::remaining(&iter).len() == original.len() - index,
+            forall |k: int| 0 <= k < IteratorSpec::remaining(&iter).len()
+                ==> *(#[trigger] IteratorSpec::remaining(&iter)[k]) == original[index + k],
+            {slot_type}::<T>::suffix(original, pending, index, view@),
+            acc.dom().disjoint({slot_type}::<T>::items(pending).dom()),
+            acc.dom().union({slot_type}::<T>::items(pending).dom()) == all.dom(),
+            forall |t: int| #[trigger] acc.contains_key(t) ==> acc[t].value() == all[t],
+            forall |t: int| #[trigger] {slot_type}::<T>::items(pending).contains_key(t)
+                ==> {slot_type}::<T>::items(pending)[t] == all[t],
+        ensures
+            index == original.len(),
+        decreases original.len() - index
+    ))]
+    loop {{
+        proof_decl! {{
+            let ghost prior_rem = IteratorSpec::remaining(&iter);
+        }}
+        let Some(slot) = slice_iter_mut_next(&mut iter) else {{
+            break;
+        }};
+        proof_decl! {{
+            assert(0 <= index < original.len() <= usize::MAX);
+            assert((index as usize) as int == index);
+            assert(slot == prior_rem[0]);
+            assert(*slot == original[(index as usize) as int]);
+            let ghost before = pending;
+            let tracked next_pending;
+            let tracked item;
+        }}
+        {{
+            proof_with! {{
+                Ghost(original), Ghost(index as usize), Tracked(pending), Tracked(view)
+                    => (Tracked(next_pending), Tracked(item))
+            }}
+            {leaf}(slot);
+        }}
+        proof! {{
+            pending = next_pending;
+            if let Some(ticket) = {slot_type}::<T>::slot_ticket(before, index) {{
+                acc.tracked_insert(ticket, item.tracked_unwrap());
+            }}
+            assert(acc.dom().union({slot_type}::<T>::items(pending).dom()) =~= all.dom());
+            assert forall |k: int| 0 <= k < IteratorSpec::remaining(&iter).len()
+                implies *(#[trigger] IteratorSpec::remaining(&iter)[k]) == original[(index + 1) + k] by {{
+                assert(IteratorSpec::remaining(&iter)[k] == prior_rem[k + 1]);
+            }};
+            index = index + 1;
+        }}
+    }}
+    proof! {{
+        {slot_type}::<T>::finish(original, pending, view@);
+        assert(acc.dom() =~= all.dom());
+    }}
+    proof_with! {{ |= Tracked(acc) }}
+    ()
+}}"
+            );
+            if !one_pool_item(tokens, head, &expected_body) {
+                problems.push((
+                    1,
+                    "chunk slot scan: typed slice drop must run the recorded synchronous scan"
+                        .to_owned(),
+                ));
+            }
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("drop_tagged_terminal", "slot.drop_payload_if_full(); ()"),
+                ("drop_compact_terminal", "slot.drop_payload_if_full(); ()"),
+            ],
+            "chunk slot scan must invoke the native leaf",
+        ));
     }
     if file == "queues/chunk/tagged_payload.rs" {
         if !one_pool_item(
@@ -3213,36 +3251,46 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     if file == "queues/chunk/boxed_storage.rs" {
+        if unconditional_item_start(
+            tokens,
+            &super::tokens::tokens("const _: () = assert!(EMPTY == 0);"),
+        )
+        .is_none()
+        {
+            problems.push((
+                1,
+                "queue boxed ownership and order: must assert EMPTY == 0 before zeroed slice allocation".to_owned(),
+            ));
+        }
         problems.extend(required_effects(
             tokens,
             &[
-                ("box_tagged_slots", "slots.into_boxed_slice()"),
-                ("box_compact_slots", "slots.into_boxed_slice()"),
+                (
+                    "alloc_zeroed_tagged_slots",
+                    "let slots = unsafe { Box::<[TaggedSlot<T>]>::new_zeroed_slice(len).assume_init() }; (slots, Tracked::assume_new())",
+                ),
+                (
+                    "alloc_zeroed_compact_slots",
+                    "let slots = unsafe { Box::<[PointerSlot<T>]>::new_zeroed_slice(len).assume_init() }; (slots, Tracked::assume_new())",
+                ),
                 ("box_recycler_cells", "cells.into_boxed_slice()"),
             ],
             "queue boxed ownership and order",
         ));
     }
     let slot_allocator = match file {
-        "queues/chunk/tagged_allocation.rs" => Some(("allocate_tagged", "TaggedSlot")),
-        "queues/chunk/compact_allocation.rs" => Some(("allocate_compact", "PointerSlot")),
+        "queues/chunk/tagged_allocation.rs" => {
+            Some(("boxed_tagged", "alloc_zeroed_tagged_slots(len)"))
+        }
+        "queues/chunk/compact_allocation.rs" => {
+            Some(("boxed_compact", "alloc_zeroed_compact_slots(len)"))
+        }
         _ => None,
     };
-    if let Some((method, slot)) = slot_allocator {
-        let native = native_queue_ring_tokens(path, tokens);
-        let initialize = format!(
-            "let mut slots = Vec::with_capacity(len);
-             let mut index = 0;
-             while index < len {{
-                 let slot = {{ {slot}::initialize_payload() }};
-                 slots.push(slot);
-                 index += 1;
-             }}
-             slots"
-        );
+    if let Some((method, delegate)) = slot_allocator {
         problems.extend(required_effects(
-            &native,
-            &[(method, &initialize)],
+            tokens,
+            &[(method, delegate)],
             "queue slot initialization",
         ));
     }
@@ -4924,7 +4972,7 @@ fn native_queue_ring_tokens(path: &str, tokens: &[Token]) -> Vec<Token> {
     native
 }
 
-/// Only the three checked initialization loops may attach a ghost-only loop contract.
+/// Only the checked ring initialization loop may attach a ghost-only loop contract.
 fn queue_allocation_loop_start(path: &str, tokens: &[Token], start: usize) -> Option<usize> {
     const PREFIX: &[&str] = &[
         "#",
@@ -4937,16 +4985,10 @@ fn queue_allocation_loop_start(path: &str, tokens: &[Token], start: usize) -> Op
         "(",
         "invariant",
     ];
-    let (method, length) = match path {
-        "euhedral-data-structures/src/queues/chunk/ring.rs" => ("allocate_cells", "length"),
-        "euhedral-data-structures/src/queues/chunk/tagged_allocation.rs" => {
-            ("allocate_tagged", "len")
-        }
-        "euhedral-data-structures/src/queues/chunk/compact_allocation.rs" => {
-            ("allocate_compact", "len")
-        }
-        _ => return None,
-    };
+    if path != "euhedral-data-structures/src/queues/chunk/ring.rs" {
+        return None;
+    }
+    let (method, length) = ("allocate_cells", "length");
     let matches = |at, expected: &[&str]| {
         tokens.get(at..at + expected.len()).is_some_and(|part| {
             part.iter()
@@ -4985,8 +5027,19 @@ fn chunk_teardown_loop_start(path: &str, tokens: &[Token], start: usize) -> Opti
         "(",
         "invariant",
     ];
-    const MEASURE: &[&str] = &["decreases", "snapshot", ".", "end", "(", ")", "-", "ticket"];
-    const LOOP: &[&str] = &[")", ")", "]", "while", "at", "!", "=", "tail", "{"];
+    let (methods, measure, loop_head): (&[&str], &[&str], &[&str]) = match path {
+        "euhedral-data-structures/src/queues/chunk/ring.rs" => (
+            &["destroy"],
+            &["decreases", "snapshot", ".", "end", "(", ")", "-", "ticket"],
+            &[")", ")", "]", "while", "at", "!", "=", "tail", "{"],
+        ),
+        "euhedral-data-structures/src/queues/chunk/retirement/slots.rs" => (
+            &["drop_tagged_slice", "drop_compact_slice"],
+            &["decreases", "original", ".", "len", "(", ")", "-", "index"],
+            &[")", ")", "]", "loop", "{"],
+        ),
+        _ => return None,
+    };
     let matches = |at, expected: &[&str]| {
         tokens.get(at..at + expected.len()).is_some_and(|part| {
             part.iter()
@@ -4994,20 +5047,23 @@ fn chunk_teardown_loop_start(path: &str, tokens: &[Token], start: usize) -> Opti
                 .eq(expected.iter().copied())
         })
     };
-    if path != "euhedral-data-structures/src/queues/chunk/ring.rs" || !matches(start, PREFIX) {
+    if !matches(start, PREFIX) {
         return None;
     }
     let spec_end = close_of(tokens, start + PREFIX.len() - 2);
-    let measure_start = spec_end.checked_sub(MEASURE.len())?;
+    let measure_start = spec_end.checked_sub(measure.len())?;
     if measure_start < start + PREFIX.len()
-        || !matches(measure_start, MEASURE)
-        || !matches(spec_end, LOOP)
+        || !matches(measure_start, measure)
+        || !matches(spec_end, loop_head)
     {
         return None;
     }
-    method_body(tokens, "destroy")?
+    methods
         .iter()
-        .any(|token| std::ptr::eq(token, &tokens[start]))
+        .any(|method| {
+            method_body(tokens, method)
+                .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])))
+        })
         .then_some(spec_end + 3)
 }
 

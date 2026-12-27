@@ -44,25 +44,22 @@ pub(in crate::queues) mod sealed {
         proof fn finish(original: Seq<Self>, terminal: Self::Terminal, seen: ThreadView)
             requires Self::suffix(original, terminal, original.len() as int, seen),
             ensures Self::drained(terminal), Self::items(terminal).dom().is_empty();
+    }
 
-        #[allow(clippy::type_complexity, reason = "the pair is the terminal and its drop receipt")]
-        fn drop_terminal(
-            &mut self, key: CleanupKey, slots: Ghost<Seq<Self>>, index: Ghost<usize>,
-            state: Tracked<Self::Terminal>, view: Tracked<ViewSeen>,
-        ) -> (out: (Tracked<Self::Terminal>, Tracked<Option<Dropped<Self::Item>>>))
+    pub trait SlotDrop: SlotRetirement {
+        fn drop_terminal_slice(
+            slots: &mut [Self],
+            key: CleanupKey,
+            state: Tracked<Self::Terminal>,
+            view: Tracked<ViewSeen>,
+        ) -> (dropped: Tracked<Map<int, Dropped<Self::Item>>>)
             requires
-                index@ < slots@.len(), *old(self) == slots@[index@ as int],
-                Self::suffix(slots@, state@, index@ as int, view@@),
+                old(slots)@.len() <= usize::MAX,
+                Self::suffix(old(slots)@, state@, 0, view@@),
             ensures
-                Self::suffix(slots@, out.0@, index@ + 1, view@@),
-                match Self::slot_ticket(state@, index@ as int) {
-                    Some(ticket) => {
-                        &&& Self::items(state@).contains_key(ticket)
-                        &&& out.1@ matches Some(item) && item.value() == Self::items(state@)[ticket]
-                        &&& Self::items(out.0@) == Self::items(state@).remove(ticket)
-                    },
-                    None => out.1@.is_none() && Self::items(out.0@) == Self::items(state@),
-                },
+                dropped@.dom() == Self::items(state@).dom(),
+                forall |ticket: int| #[trigger] dropped@.contains_key(ticket)
+                    ==> dropped@[ticket].value() == Self::items(state@)[ticket],
             opens_invariants any
             no_unwind;
     }
