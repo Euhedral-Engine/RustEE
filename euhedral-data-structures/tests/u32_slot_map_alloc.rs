@@ -1,7 +1,5 @@
 //! Steady-state operations on `U32SlotMap` perform zero heap allocations. This binary counts every
 //! allocation of the process, so it holds one test and runs alone.
-#![cfg(not(loom))]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};

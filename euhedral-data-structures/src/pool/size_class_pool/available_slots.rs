@@ -43,7 +43,6 @@ use vstd::tokens::InstanceId;
 
 mod bits;
 mod credits;
-mod storage;
 
 verus! {
 
@@ -930,7 +929,3 @@ impl AvailableSlots {
 }
 
 } // verus!
-
-#[cfg(test)]
-#[path = "../../../tests/unit/pool/size_class_pool/available_slots.rs"]
-mod tests;

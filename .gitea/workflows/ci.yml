@@ -271,26 +271,18 @@ jobs:
           esac
 
       - name: Build the loom tests once
-        if: needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_data_structures == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')
+        if: needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')
         env:
-          DATA_STRUCTURES: ${{ needs.changes.outputs.euhedral_data_structures }}
           GRAPH: ${{ needs.changes.outputs.euhedral_graph }}
           GPU: ${{ needs.changes.outputs.euhedral_gpu }}
         run: |
-          for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+          for crate in euhedral-graph euhedral-gpu; do
             case "$crate" in
-              euhedral-data-structures) selected=$DATA_STRUCTURES ;;
               euhedral-graph) selected=$GRAPH ;;
               euhedral-gpu) selected=$GPU ;;
             esac
             if [ "$selected" = true ]; then RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run; fi
           done
-
-      - name: Loom models (euhedral-data-structures)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'
-        env:
-          RUSTFLAGS: --cfg loom
-        run: cargo test -p euhedral-data-structures --release --lib -- sync::claim_cell::loom sync::completion_hook::loom sync::take_all::loom queues::chunk::loom
 
       - name: Loom models (euhedral-graph)
         if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_graph == 'true'
@@ -309,7 +301,7 @@ jobs:
         env:
           LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
         run: |
-          for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+          for crate in euhedral-graph euhedral-gpu; do
             case " $LINT_CRATES " in
               *" $crate "*) RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run ;;
             esac
@@ -533,7 +525,7 @@ jobs:
       run:
         shell: bash
     env:
-      ARBITER_ARGS: "--threads 8 --mem 8G"
+      ARBITER_ARGS: "--threads 8 --mem 20G"
       ARBITER_EST: "600"
     steps:
       - uses: actions/checkout@v4

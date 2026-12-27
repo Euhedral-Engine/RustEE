@@ -27,23 +27,3 @@ fn acquire_yields_ascending_order_then_reuses_lifo_without_reallocating() {
     assert_eq!(pool.acquire(), None);
     assert_eq!(pool.free.capacity(), free_cap);
 }
-
-#[test]
-fn a_cloned_pool_releases_and_resets_without_reallocating() {
-    let mut pool = IndexPool::new(2);
-    assert_eq!(pool.acquire(), Some(0));
-    assert_eq!(pool.acquire(), Some(1));
-
-    let mut released = pool.clone();
-    let release_capacity = released.free.capacity();
-    assert!(released.release(0));
-    assert_eq!(released.free.capacity(), release_capacity);
-    assert_eq!(released.acquire(), Some(0));
-
-    let mut reset = pool.clone();
-    let reset_capacity = reset.free.capacity();
-    reset.reset();
-    assert_eq!(reset.free.capacity(), reset_capacity);
-    assert_eq!(reset.acquire(), Some(0));
-    assert_eq!(reset.acquire(), Some(1));
-}

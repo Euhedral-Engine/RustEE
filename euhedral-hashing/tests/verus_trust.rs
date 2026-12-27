@@ -1785,7 +1785,7 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
             "chunk/trusted_drop.rs",
             "pub(super) mod access;",
             "#[cfg(any())] pub(super) mod access;",
-            "checked native access and Loom instrumentation",
+            "checked native access",
         ),
         (
             "chunk/ring.rs",
@@ -1837,12 +1837,6 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
             "chunk reuse observation must acquire its cursor once",
         ),
         (
-            "chunk/loom_access.rs",
-            "self.0.load(Ordering::Acquire)",
-            "self.0.load(Ordering::Relaxed)",
-            "observe must execute",
-        ),
-        (
             "chunk/trusted_drop.rs",
             "self.ring.destroy(self.ring_mask);",
             "",
@@ -1879,39 +1873,9 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
             "chunk reuse ring: destroy_entry",
         ),
         (
-            "chunk/loom_access.rs",
-            "self.0.store(next, Ordering::Release)",
-            "self.0.store(next, Ordering::Relaxed)",
-            "publish must execute",
-        ),
-        (
             "chunk/access.rs",
             "box_lease::into_box(raw,",
             "box_lease::into_box(raw.wrapping_add(1),",
-            "recover must execute",
-        ),
-        (
-            "chunk/loom_access.rs",
-            "self.0.store(raw, Ordering::Relaxed)",
-            "self.0.store(raw, Ordering::Release)",
-            "stage must execute",
-        ),
-        (
-            "chunk/loom_access.rs",
-            "self.0.store(raw, Ordering::Relaxed)",
-            "self.0.store(raw.wrapping_add(1), Ordering::Relaxed)",
-            "stage must execute",
-        ),
-        (
-            "chunk/loom_access.rs",
-            "self.0.load(Ordering::Relaxed)",
-            "self.0.load(Ordering::Acquire)",
-            "read must execute",
-        ),
-        (
-            "chunk/loom_access.rs",
-            "Box::from_raw(raw)",
-            "Box::from_raw(raw.wrapping_add(1))",
             "recover must execute",
         ),
     ] {
@@ -3823,7 +3787,7 @@ fn completion_hook_adapter_is_pinned_to_direct_forwarding() {
             "Err(callback)",
         ),
         (
-            "self.protocol\n                .fire(|callback| callback(), verus_exec_expr! { Tracked(None) })\n                .0",
+            "self.protocol\n            .fire(|callback| callback(), verus_exec_expr! { Tracked(None) })\n            .0",
             "false",
         ),
         ("Self::new()", "CompletionHook::new()"),

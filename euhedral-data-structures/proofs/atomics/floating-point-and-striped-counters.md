@@ -62,8 +62,7 @@ The checked constructors select one stripe when the query reports
 failure. Fixed storage, element traversal, and atomics allocate no
 additional memory in steady state.
 
-The scalar, array, and striped-adder tests cover the plain Rust methods,
-including NaN payloads, signed zeros, order-sensitive arithmetic, padding
-writes across fills, the empty-array panic, and rejection before a
-callback. A deterministic TLS test checks both the recorded state change
-and the stream output. The same cases remain in CI's Miri coverage.
+The [padding smoke tests](../../tests/padding.rs) exercise the compiled scalar,
+array, and striped-adder entry points. A deterministic TLS test in
+`tests/unit/atomics/thread_random.rs` checks both the recorded state change and
+the stream output and remains in CI's Miri coverage.

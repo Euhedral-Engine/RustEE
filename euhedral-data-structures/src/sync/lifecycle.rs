@@ -337,7 +337,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for LifecycleRwLock<T> {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
 #[path = "../../tests/unit/sync/lifecycle.rs"]
 mod tests;
 

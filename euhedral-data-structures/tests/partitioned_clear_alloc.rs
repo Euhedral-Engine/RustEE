@@ -1,6 +1,4 @@
 //! Allocation behavior of partitioned queue construction and clear.
-#![cfg(not(loom))]
-
 use euhedral_data_structures::queues::{PartitionedMpmcQueue, PartitionedSpscQueue, TaggedSlot};
 use std::alloc::Layout;
 use std::hint::black_box;

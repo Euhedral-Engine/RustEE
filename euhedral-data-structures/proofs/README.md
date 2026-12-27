@@ -6,8 +6,7 @@ queues, and synchronization. Every operational source file is labeled
 `// verus: proven`; the [file manifest](../verus-files.toml) lists every proven
 source and proof-client test file and pins a SHA-256 digest for each minimal
 trusted boundary that needs manual review. The only plain files in `src/` are
-non-operational formatting, Loom shims, test-only helpers, erased non-Verus
-type aliases, and module roots. The workspace
+non-operational formatting, erased non-Verus type aliases, and module roots. The workspace
 [trust checks](../../docs/verus/trust-checks.md) enforce those labels and check
 which functions Verus verified.
 
@@ -62,17 +61,18 @@ which functions Verus verified.
 - [TakeAllStack](sync/take-all.md)
 - [Waiters](sync/waiters.md)
 
-## Collection and queue runtime coverage
+## Retained runtime and Miri coverage
 
-Regular Rust and Bazel CI exercise compiled collection and queue entry points.
-The checked arithmetic, collection invariants, and wrapper transitions replace
-duplicate behavior tests. Retained runtime cases exercise native allocation,
-representation, destructor and unwind behavior, and the collection proofs'
-store and selector contracts.
-The concurrent queue tests continue to exercise role admission, contention,
-delivery, and FIFO within partitions. Miri selects those native cases alongside
-its existing concurrent queue coverage. The ClosableCount runtime tests continue
-to exercise Rust destructor dispatch.
+Regular Rust and Bazel CI exercise compiled entry points across all five
+subsystems, public API and auto-trait compatibility, allocation bounds, and
+end-to-end smoke paths. The Verus proofs replace the crate's former Loom models
+and duplicate concurrency, arithmetic, invariant, and state-machine tests.
+Single-threaded Miri shards remain for the unproven trusted boundaries:
+raw-pointer custody (`box_lease`, `PointerSlot`, `TakeAllStack`, `Mailbox`,
+`ClaimCell`, `CompletionHook`, `Owned`), `Drop` and unwind safety across
+collections, queues, pools, and synchronization wrappers, and allocation
+boundaries. The `ClosableCount` runtime tests continue to exercise Rust
+destructor dispatch.
 
 ## Running the checks
 

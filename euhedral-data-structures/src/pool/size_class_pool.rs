@@ -168,7 +168,3 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 }
 
 } // verus!
-
-#[cfg(test)]
-#[path = "../../tests/unit/pool/size_class_pool.rs"]
-mod tests;

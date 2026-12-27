@@ -195,12 +195,12 @@ guarantee the caller also needs the following evidence.
 
 ## What is not derived
 
-- Trusted boundary in `completion_hook.rs` (`// verus: trusted`). Under
-  `#[cfg(not(loom))]`, `CompletionHook` holds only `protocol: registration::Hook<Callback>`
+- Trusted boundary in `completion_hook.rs` (`// verus: trusted`).
+  `CompletionHook` holds only `protocol: registration::Hook<Callback>`
   and forwards `new`, `register`, `fire`, and `Default::default` directly to
   `registration::Hook`. `Hook::new(Ghost::assume_new())` supplies an arbitrary
   ghost slot namespace; this is erased in native builds and `Hook::new` quantifies
-  universally over the namespace parameter. `verus_trust` pins the `not(loom)`
+  universally over the namespace parameter. `verus_trust` pins the
   struct field, the three forwarding methods, `Default::default`, and the single
   `assume_new` site. White-box interleaving helpers live in
   `tests/unit/sync/completion_hook.rs` rather than in production source.

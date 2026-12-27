@@ -2,46 +2,9 @@
     clippy::disallowed_types,
     reason = "test fixtures: the test thread locks its records"
 )]
-use euhedral_data_structures::queues::{PlainQueue, Sink};
+use euhedral_data_structures::queues::PlainQueue;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
-
-#[test]
-fn a_new_queue_is_empty_and_unbounded() {
-    let queue = PlainQueue::<i32>::new(4);
-
-    assert!(queue.is_empty());
-    assert_eq!(queue.size_long(), 0);
-    assert_eq!(queue.capacity(), u64::MAX);
-    assert_eq!(queue.peek(), None);
-}
-
-#[test]
-#[should_panic(expected = "capacity must be positive")]
-fn a_bounded_queue_needs_room_for_at_least_one_element() {
-    PlainQueue::<i32>::bounded(0);
-}
-
-#[test]
-fn fill_takes_what_fits_and_leaves_the_rest() {
-    let mut queue = PlainQueue::bounded(3);
-    let mut items = vec![1, 2, 3, 4, 5];
-
-    assert_eq!(queue.fill(&mut items), 3);
-    assert_eq!(items, [4, 5]);
-    assert_eq!(queue.fill(&mut items), 0);
-    assert_eq!(items, [4, 5]);
-    assert_eq!(queue.poll(), Some(1));
-    assert_eq!(queue.poll(), Some(2));
-    assert_eq!(queue.poll(), Some(3));
-    assert_eq!(queue.poll(), None);
-
-    let mut unbounded = PlainQueue::new(2);
-    let mut all: Vec<i32> = (0..40).collect();
-    assert_eq!(unbounded.fill(&mut all), 40);
-    assert!(all.is_empty());
-    assert_eq!(unbounded.fill(&mut all), 0);
-}
 
 #[test]
 fn a_panicking_consumer_still_counts_the_element_it_took() {
@@ -58,15 +21,6 @@ fn a_panicking_consumer_still_counts_the_element_it_took() {
 
     assert!(result.is_err());
     assert_eq!(queue.poll(), Some(3));
-}
-
-#[test]
-fn it_is_a_sink_so_other_queues_can_drain_into_it() {
-    let mut queue = PlainQueue::bounded(2);
-
-    assert_eq!(Sink::push(&mut queue, 1), Ok(()));
-    assert_eq!(Sink::push(&mut queue, 2), Ok(()));
-    assert_eq!(Sink::push(&mut queue, 3), Err(3));
 }
 
 #[test]
@@ -92,41 +46,6 @@ fn dropping_the_queue_drops_each_remaining_element_once() {
     let mut ids = dropped.lock().unwrap().clone();
     ids.sort_unstable();
     assert_eq!(ids, (0..20).collect::<Vec<_>>());
-}
-
-#[test]
-fn stop_retains_the_first_matching_item_across_chunk_rollover() {
-    let mut queue = PlainQueue::new(4);
-    let mut input = Vec::with_capacity(100);
-    let mut delivered = Vec::with_capacity(100);
-
-    for _ in 0..3 {
-        input.extend(0..100);
-        assert_eq!(queue.fill(&mut input), 100);
-        assert!(input.is_empty());
-
-        let mut tested = 0;
-        assert_eq!(
-            queue.drain_while(
-                |value| delivered.push(value),
-                |value| {
-                    assert_eq!(*value, tested);
-                    tested += 1;
-                    *value == 25
-                },
-                100,
-            ),
-            25
-        );
-        assert_eq!(tested, 26);
-        assert_eq!(queue.peek(), Some(&25));
-        assert_eq!(queue.drain(|value| delivered.push(value), 10), 10);
-        assert_eq!(queue.drain_all(|value| delivered.push(value)), 65);
-
-        assert!(delivered.iter().copied().eq(0..100));
-        assert_eq!(queue.poll(), None);
-        delivered.clear();
-    }
 }
 
 #[test]

@@ -13,5 +13,5 @@ on the same thread. The [raw cell boundary](../../src/sync/owned/trusted.rs) tra
 permissions into Rust references. It relies on native `UnsafeCell` access,
 Rust destruction and borrow lifetimes, and the [thread-view contracts](../../../euhedral-weak-memory/PROOFS.md).
 The [runtime tests](../../tests/public_api.rs) exercise ordered handoff in both
-directions, copy access, and destruction when a callback unwinds. Miri runs
-these cases against the native cell.
+directions, copy access, and destruction when a callback unwinds. Single-threaded
+Miri runs the callback-unwind destruction case against the native cell.
