@@ -16,6 +16,8 @@ use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
 
@@ -668,29 +670,48 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         let ghost initial = history.events();
         let ghost mut lookups = Seq::<Lookup<Consumer<T, Multi, S>>>::empty();
         let mut callback = Some(look);
-        let mut index = 0;
-        let len = self.consumers.len();
-        while index < len
+        let mut iter = self.consumers.as_slice().iter();
+        loop
             invariant
-                configured.len() == len,
                 initial == old(history).events(),
                 history.matches(self.dispatch_identity(), configured),
                 history.events().take(initial.len() as int) == initial,
                 initial.len() <= history.events().len(),
                 lookup_effects(lookups, history.events().skip(initial.len() as int)),
-                index == lookups.len() <= len,
+                lookups.len() <= configured.len(),
+                configured.len() <= usize::MAX,
+                IteratorSpec::obeys_prophetic_iter_laws(&iter),
+                IteratorSpec::remaining(&iter) == configured.skip(lookups.len() as int).as_ref(),
                 self.consumer_partitions() == configured,
                 self.consumers@ == configured,
                 callback == Some(look),
                 forall|value: &T| #[trigger] call_requires(look, (value,)),
                 forall|i: int| 0 <= i < lookups.len() ==>
                     (#[trigger] lookups[i]) == (i as usize, configured[i], false),
-            decreases len - index,
+            ensures
+                lookups.len() == configured.len(),
+            decreases configured.len() - lookups.len(),
         {
-            proof { assert(configured.contains(self.consumers@[index as int])); }
+            let ghost rem_seq = configured.skip(lookups.len() as int);
+            let Some(consumer) = iter.next() else {
+                proof {
+                    assert(rem_seq.len() == 0);
+                    assert(lookups.len() == configured.len());
+                }
+                break;
+            };
+            let ghost index = lookups.len() as usize;
+            proof {
+                assert(rem_seq.len() > 0);
+                rem_seq.lemma_as_ref_index(0);
+                assert(*consumer == configured[index as int]);
+                assert(configured.contains(*consumer));
+                assert(rem_seq.as_ref().drop_first()
+                    =~= configured.skip(lookups.len() as int + 1).as_ref());
+            }
             let ghost before = history.events();
             let (value, Ghost(observed)) = peek_multi_once(
-                &self.consumers[index],
+                consumer,
                 &mut callback,
                 Tracked(&mut *history),
             );
@@ -723,7 +744,6 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             if value.is_some() {
                 return (value, Ghost((lookups, observed.1)));
             }
-            index += 1;
         }
         (None, Ghost((lookups, look)))
     }

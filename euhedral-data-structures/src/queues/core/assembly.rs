@@ -2505,7 +2505,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn ring_config(&self) -> &RingLayout {
+    pub(in crate::queues) fn ring_config(&self) -> &RingLayout {
         crate::atomics::padding::padded_get(&self.config).ring()
     }
 

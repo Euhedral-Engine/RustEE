@@ -163,6 +163,9 @@ pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 #[verifier::reject_recursive_types(S)]
 pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) core: Arc<Core<T, S>>,
+    /// Cached front slot index (`0..slots`) for single-consumer handles, or `usize::MAX` while
+    /// unprimed or across an unwinding batch. Unused on multi-consumer handles.
+    pub(super) head_idx: usize,
     pub(super) role: PhantomData<C>,
     #[allow(dead_code, reason = "linear role ownership is erased from the native handle")]
     pub(super) custody: Tracked<Option<RoleRight>>,
@@ -964,9 +967,12 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 
     pub(in crate::queues) closed spec fn carried(&self) -> Option<RoleRight> { self.custody@ }
 
+    pub(in crate::queues) closed spec fn cached_head_idx(&self) -> usize { self.head_idx }
+
     pub(super) proof fn bind_custody(&self)
         ensures
             self.carried() == self.custody@,
+            self.cached_head_idx() == self.head_idx,
             self.carried_reader() == self.reader@,
             self.held_front() == self.front@,
             self.carried_view() == self.single_view@,
@@ -1194,6 +1200,8 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             && right.checked_out(&self.arc().role_fields().consumer_flag(), self.carried_reader())
         &&& self.carried_reader() matches Some(lease) ==> {
             &&& lease.ready_to_return()
+            &&& (self.cached_head_idx() <= isize::MAX as usize ==> (self.cached_head_idx() as int)
+                == lease.physical()@.published % (self.arc().ring_layout().slots() as int))
             &&& lease.parking_receipt() matches Some(receipt) ==> receipt.mark().is_some()
                 ==> receipt.matches_reader(lease.physical(), self.arc().role_fields().consumer_flag().id())
         }
@@ -1301,6 +1309,8 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         &&& self.release_bound()
         &&& self.accessible_at(view)
         &&& self.carried_reader() matches Some(lease)
+        &&& (self.cached_head_idx() <= isize::MAX as usize ==> (self.cached_head_idx() as int)
+            == lease.physical()@.published % (self.arc().ring_layout().slots() as int))
         &&& match lease.parking_receipt() {
             Some(r) => r.mark().is_some() ==> (
                 self.arc().configuration().bounded_mode()
@@ -1330,12 +1340,16 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         )
         &&& lease.physical()@.published
             == crate::queues::chunk::spsc_consumer::proof::spsc_front_ticket(lease.physical())
+        &&& (self.cached_head_idx() <= isize::MAX as usize ==> (self.cached_head_idx() as int)
+            == lease.physical()@.published % (self.arc().ring_layout().slots() as int))
     }
 
     pub(in crate::queues) open spec fn mp_idle_facts(&self, view: ThreadView) -> bool {
         &&& self.release_bound()
         &&& self.accessible_at(view)
         &&& self.carried_reader() matches Some(lease)
+        &&& (self.cached_head_idx() <= isize::MAX as usize ==> (self.cached_head_idx() as int)
+            == lease.physical()@.published % (self.arc().ring_layout().slots() as int))
         &&& lease.parking_id().is_none()
         &&& lease.parking_receipt().is_none()
     }
@@ -1362,6 +1376,8 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             view,
             active.held matches Some(h) && h.word_loan.is_some(),
         )
+        &&& (self.cached_head_idx() <= isize::MAX as usize ==> (self.cached_head_idx() as int)
+            == active.cursor.head_tok@.gen_consumed % (self.arc().ring_layout().slots() as int))
     }
 
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {

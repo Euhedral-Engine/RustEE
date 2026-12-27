@@ -122,7 +122,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 } // verus!
 
 impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(result =>
         with Tracked(shared): Tracked<&LiveShared<T, S>>,
@@ -235,6 +236,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
 }
 
 impl<T, S: SlotStorage<T>> Core<T, S> {
+    #[cold]
     #[inline(always)]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(outcome =>

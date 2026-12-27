@@ -477,14 +477,44 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
         opens_invariants any
     )]
     fn offer_seed(&self, seed: u64, item: T) -> OfferResult<T, Multi, S> {
-        proof! { self.producer_view(); }
+        proof! {
+            Multi::permits_shared_ownership();
+            self.producer_view();
+        }
         let partition = unsigned_multiply_high(seed, self.producers.len() as u64) as usize;
-        proof_decl! { let tracked receipt; }
-        let out = {
-            proof_with! { Tracked(&mut *history), Tracked(&mut *mp), Tracked(&mut *view) => Tracked(receipt) }
-            self.offer_selected(partition, item)
+        proof_decl! {
+            let ghost prior_mp = *mp;
+            let ghost before_view = view@;
+            let ghost part = partition as int;
+            assert(0 <= part < self.producers@.len()) by (nonlinear_arith)
+                requires
+                    0 <= seed < 0x1_0000_0000_0000_0000,
+                    0 < self.producers@.len(),
+                    part == seed as int * self.producers@.len() / 0x1_0000_0000_0000_0000;
+            assert(self.producers@[part] == self.producer_partitions()[part]);
+            assert(self.producer_partitions().contains(self.producers@[part]));
+            assert(mp.sessions.contains_key(part));
+            let tracked session_ref = mp.sessions.tracked_borrow(part);
+            let tracked observer_ref = mp.observers.tracked_borrow(part);
+            let tracked mut budget = mp.budgets.tracked_remove(part);
+            let tracked receipt;
+        }
+        let (result, _offered) = {
+            proof_with! {
+                Tracked(session_ref), Tracked(observer_ref), Tracked(&mut budget), Tracked(&mut *view), Tracked(&mut *history)
+                => Tracked(receipt)
+            }
+            super::trusted::offer_multi(&self.producers[partition], item)
         };
-        proof_with! { |= Tracked(receipt) }
+        proof! {
+            mp.budgets.tracked_insert(part, budget);
+            mp.preserve_after_partition_offer(&prior_mp, self.producer_partitions(), part, before_view, view@);
+        }
+        let out = (
+            result,
+            verus_exec_expr! { Ghost(Some((partition, _offered@.0, _offered@.1, _offered@.2))) },
+        );
+        proof_with! { |= Tracked(Some(receipt)) }
         out
     }
 

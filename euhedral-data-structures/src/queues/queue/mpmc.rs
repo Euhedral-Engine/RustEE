@@ -403,10 +403,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Runs `look` on the first item if it has been published, returning `Err(look)` untouched if
     /// the front item is unavailable or another consumer is active.
     #[inline(always)]
-    #[allow(
-        clippy::unnecessary_unwrap,
-        reason = "moving the lock guard out with `if let` leaves a resolved-value assumption in the proof log"
-    )]
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>
             -> observed: Ghost<Option<T>>
@@ -430,11 +426,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             self.expose_mc_protocol();
             (&*self.core).expose_consumer_mode();
             let ghost orig_view = view@;
-            let ghost orig_look = look;
             let tracked right_opt;
             let tracked _refused;
             let ghost mut obs: Option<T> = None;
-            let ghost mut look_witness: Option<&T> = None;
         }
         let acquired = {
             proof_with! { Tracked(&mut *view), Tracked(None) => (Tracked(right_opt), Tracked(_refused)) }
@@ -452,45 +446,19 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     (&*self.core).unpark_mc_active(right, c1, c2, c3, c4);
                 let ghost after_lock = op_view@;
             }
-            let outcome = {
-                proof_decl! {
-                    let tracked _pk_claim;
-                    let tracked _pk_empty;
+            // SAFETY: `lock` keeps this caller the sole active consumer until released below.
+            let outcome = unsafe {
+                proof_with! {
+                    Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view)
+                    => Ghost(obs)
                 }
-                // SAFETY: The shared borrow ends before the lock is released below.
-                let peeked = unsafe {
-                    proof_with! {
-                        Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view)
-                        => (Tracked(_pk_claim), Tracked(_pk_empty))
-                    }
-                    self.core.sc_peek()
-                };
-                if peeked.is_some() {
-                    let item = peeked.unwrap();
-                    proof_decl! {
-                        obs = Some(*item);
-                        look_witness = Some(item);
-                    }
-                    let r = look(item);
-                    proof_decl! {
-                        assert(*look_witness.unwrap() == obs.unwrap() && call_ensures(orig_look, (look_witness.unwrap(),), r));
-                    }
-                    Ok(r)
-                } else {
-                    Err(look)
-                }
+                self.core.sc_peek_with(look)
             };
             proof_decl! {
                 let ghost after_peek = op_view@;
-                let tracked rel_credit = create_open_invariant_credit();
-                (&*self.core).release_unified_peek_loan(
-                    &mut active, &mut reader, &mut op_view, rel_credit, true,
-                );
-                let ghost after_rel = op_view@;
-                ThreadView::contains_trans(after_rel, after_peek, after_lock);
-                ThreadView::contains_trans(after_rel, after_lock, claim@.2);
+                ThreadView::contains_trans(after_peek, after_lock, claim@.2);
                 if (&*self.core).consumer_mode() is LiveMp {
-                    ThreadView::contains_trans(after_rel, after_lock, reader.unwrap()@.seen);
+                    ThreadView::contains_trans(after_peek, after_lock, reader.unwrap()@.seen);
                 }
                 let tracked p1 = create_open_invariant_credit();
                 let tracked p2 = create_open_invariant_credit();
@@ -506,15 +474,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 consumer_lock::finish_consumer_lock_with_right(lock);
             }
             proof_decl! {
-                ThreadView::contains_trans(view@, op_view@, after_lock);
+                ThreadView::contains_trans(view@, op_view@, after_peek);
+                ThreadView::contains_trans(view@, after_peek, after_lock);
                 ThreadView::contains_trans(view@, after_lock, orig_view);
-                if outcome is Ok {
-                    let ghost r = outcome->Ok_0;
-                    assert(exists |v: &T| *v == obs.unwrap() && #[trigger] call_ensures(orig_look, (v,), r)) by {
-                        let ghost w = look_witness.unwrap();
-                        assert(*w == obs.unwrap() && call_ensures(orig_look, (w,), r));
-                    };
-                }
             }
             outcome
         } else {

@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::verus::queue_utils::{
-    max_size_power, ring_slot, rounding_exponent, rounding_value, signed_slot,
+    advance_ring_slot, max_size_power, ring_slot, rounding_exponent, rounding_value, signed_slot,
 };
 #[cfg(verus_keep_ghost)]
 pub use super::verus::queue_utils::{rounded_power_of_two, rounded_slots};
@@ -242,6 +242,7 @@ impl RingLayout {
     pub(crate) fn index(&self, position: i64) -> (index: usize)
         ensures
             index < self.slots(),
+            index <= isize::MAX as usize,
             index as int == (position as int / 2) % self.slots() as int,
         opens_invariants none
         no_unwind
@@ -252,8 +253,39 @@ impl RingLayout {
         proof {
             let shift = choose|shift: nat| shift <= 30 && self.len == #[trigger] pow2(shift);
             signed_slot(position, bits, shift);
+            max_size_power();
+            if shift < 30 {
+                vstd::arithmetic::power2::lemma_pow2_strictly_increases(shift, 30);
+            }
+            assert(index <= isize::MAX as usize);
         }
         index
+    }
+
+    #[inline(always)]
+    pub(in crate::queues) fn advance_index(
+        &self,
+        idx: usize,
+        count: u64,
+        Ghost(ticket): Ghost<int>,
+    ) -> (next: usize)
+        requires
+            0 <= ticket,
+            idx as int == ticket % self.slots() as int,
+        ensures
+            next < self.slots(),
+            next <= isize::MAX as usize,
+            next as int == (ticket + count as int) % self.slots() as int,
+        opens_invariants none
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let next = ((idx as u64).wrapping_add(count) & (self.mask >> SHIFT)) as usize;
+        proof {
+            let shift = choose|shift: nat| shift <= 30 && self.len == #[trigger] pow2(shift);
+            advance_ring_slot(idx, count, self.mask, shift, ticket);
+        }
+        next
     }
 }
 
