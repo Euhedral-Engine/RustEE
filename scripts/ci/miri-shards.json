@@ -126,8 +126,24 @@
   "commands": [
    "cargo miri test -p euhedral-data-structures --lib -- pool::size_class_pool::",
    "cargo miri test -p euhedral-data-structures --lib -- pool::banked_lifo::tests::",
-   "cargo miri test -p euhedral-data-structures --test size_class_pool -- --exact size_class_pool_is_send_sync_default_and_debug with_max_entries_validates_bounds out_of_range_class_and_zero_classes_refuse_without_side_effects lifo_per_class_isolation_and_full_u64_domain capacity_limit_refuses_untouched_and_recycling_frees_capacity drain_class_empty_full_reentrant_and_panic_recycles_all_nodes",
+   "cargo miri test -p euhedral-data-structures --test size_class_pool -- --exact with_max_entries_validates_bounds lifo_per_class_isolation_and_full_u64_domain capacity_limit_refuses_untouched_and_recycling_frees_capacity drain_class_empty_full_reentrant_and_panic_recycles_all_nodes",
    "cargo miri test -p euhedral-data-structures --test size_class_pool_alloc -- --exact size_class_pool_fills_drains_and_reuses_preallocated_storage"
+  ]
+ },
+ {
+  "name": "data-structures: size-class default construction",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test size_class_pool -- --exact size_class_pool_is_send_sync_default_and_debug"
+  ]
+ },
+ {
+  "name": "data-structures: size-class zero-class construction",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test size_class_pool -- --exact out_of_range_class_and_zero_classes_refuse_without_side_effects"
   ]
  },
  {
