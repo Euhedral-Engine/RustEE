@@ -1,54 +1,27 @@
-//! Steady-state operations on `U32SlotMap` perform zero heap allocations. This binary counts every
-//! allocation of the process, so it holds one test and runs alone.
-use std::alloc::{GlobalAlloc, Layout, System};
+//! Steady-state operations on `U32SlotMap` perform zero heap allocations on the calling thread.
+
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euhedral_data_structures::collections::{SlotMapFull, U32SlotMap};
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+#[path = "common/count_allocations.rs"]
+mod count_allocations;
 
-struct Counting;
-
-// SAFETY: every call is forwarded unchanged to the system allocator; the counter is an atomic.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the caller's contract, forwarded.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: the caller's contract, forwarded.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the caller's contract, forwarded.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static COUNTING: Counting = Counting;
+use count_allocations::allocations;
 
 #[test]
 fn u32_slot_map_steady_state_churn_allocates_nothing() {
     // Prove the counting allocator observes heap allocations.
-    let probe = ALLOCATIONS.load(Ordering::Relaxed);
+    let probe = allocations();
     drop(black_box(Box::new(7u64)));
-    assert!(
-        ALLOCATIONS.load(Ordering::Relaxed) > probe,
-        "the counting allocator is live"
-    );
+    assert!(allocations() > probe, "the counting allocator is live");
 
     const MAX_ENTRIES: usize = 256;
     const CHURN_ROUNDS: u32 = 200_000;
 
     let mut map = U32SlotMap::with_max_entries(MAX_ENTRIES).unwrap();
 
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = allocations();
 
     // Fill to capacity with sequential odd stream-like keys.
     for i in 0..MAX_ENTRIES as u32 {
@@ -110,7 +83,7 @@ fn u32_slot_map_steady_state_churn_allocates_nothing() {
     }
 
     assert_eq!(
-        ALLOCATIONS.load(Ordering::Relaxed) - before,
+        allocations() - before,
         0,
         "steady-state U32SlotMap operations must not allocate"
     );

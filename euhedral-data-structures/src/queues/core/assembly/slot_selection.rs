@@ -1295,14 +1295,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         result
     }
 
-    /// Selects the current front slot's chunk pointer for single-consumer `peek` directly from a
-    /// cached slot index `idx`, handling growing `LINK` transitions in a single out-of-line cold
-    /// call so the `FULL` fast path stays branch-straight and free of head-word arithmetic.
+    /// Selects the current front slot's chunk pointer and index for single-consumer `peek`,
+    /// handling growing `LINK` transitions in a single out-of-line cold call so the `FULL` fast
+    /// path stays branch-straight.
     ///
     /// # Safety
     ///
-    /// The caller owns the sole active single-consumer cursor whose front slot index is `idx`.
-    #[inline(always)]
+    /// The caller owns the sole active single-consumer cursor.
+    #[inline]
+    #[allow(
+        clippy::manual_map,
+        reason = "Verus exec code matches Option without Option::map closures"
+    )]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(found =>
         with Tracked(active): Tracked<&mut UnifiedActiveFront<T, S>>,
@@ -1318,10 +1322,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.consumer_mode() is LiveMp ==>
                 old(active).mp.unwrap().cursor.head_tok@.head_pos
                     == 2 * old(active).mp.unwrap().cursor.head_tok@.gen_consumed,
-            (idx as int)
-                == unified_front_ticket(self, *old(active), *old(reader))
-                    % (self.ring_layout().slots() as int),
-            0 <= (idx as int) < (self.ring_layout().slots() as int),
         ensures
             final(view)@.contains(old(view)@),
             unified_consumer_active(
@@ -1341,7 +1341,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             found.is_some() == unified_held_some(self, *final(active)),
             (self.consumer_mode() is Spsc) ==> (found.is_none() == empty@.is_some()),
             !(self.consumer_mode() is Spsc) ==> empty@.is_none(),
-            found matches Some(chunk_ptr) ==> {
+            found matches Some((chunk_ptr, idx)) ==> {
                 &&& chunk_ptr == unified_active_chunk_ptr(self, *final(active))
                 &&& (idx as int) < unified_active_slots(self, *final(active)).len()
                 &&& (self.consumer_mode() is Spsc ==> {
@@ -1389,14 +1389,43 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     )]
     pub(in crate::queues) unsafe fn sc_slot_select_peek(
         &self,
-        idx: usize,
-    ) -> Option<*mut Chunk<T, S>> {
+    ) -> Option<(*mut Chunk<T, S>, usize)> {
         proof_decl! {
             self.expose_consumer_mode();
             let ghost mode = self.consumer_mode();
             let tracked (spsc_inv, mp_inv, bmp_inv, _, spsc_shared_opt, spsc_reg_opt) =
                 self.borrow_unified_invs();
+            let ghost start_view = view@;
             let ghost orig_ticket = unified_front_ticket(self, *active, *reader);
+            let tracked head_reader_ref: Option<&PhysicalReader> = match &*reader {
+                Some(r) => Some(r),
+                None => None,
+            };
+            let tracked head_mp_tok_ref = if mode is LiveMp {
+                Some(&active.mp.tracked_borrow().cursor.head_tok)
+            } else {
+                None
+            };
+            let tracked _head_cursor;
+            let ghost _head_sample;
+            let tracked _head_bound;
+        }
+        let head = {
+            proof_with! {
+                Ghost(mode), Tracked(spsc_inv), Tracked(mp_inv), Tracked(bmp_inv),
+                Tracked(None), Tracked(head_reader_ref), Tracked(head_mp_tok_ref),
+                Tracked(&mut *view), Ghost(1u64)
+                => (Tracked(_head_cursor), Ghost(_head_sample), Tracked(_head_bound))
+            }
+            self.head_word().sc_load_head_unified::<T, S>()
+        };
+        self.ring_config().slots_are_power_of_two();
+        let idx = self.index(head);
+        proof_decl! {
+            self.index_in_ring(head, orig_ticket);
+            crate::queues::core::assembly::unified_consumer_active_later(
+                self, *active, *reader, start_view, view@, false,
+            );
             let ghost slot_idx = idx as int;
             let ghost iter_view = view@;
             let ghost iter_slots = unified_active_slots(self, *active);
@@ -1560,7 +1589,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     active.mp = Some(MpActiveFront { cursor: cur, held: Some(h) });
                 }
             }
-            Some(chunk_ptr)
+            Some((chunk_ptr, idx))
         } else if state == LINK {
             proof_decl! {
                 let tracked obs = _obs.get();
@@ -1605,10 +1634,22 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 }
                 self.sc_advance_and_select_after_link(chunk_ptr)
             };
-            proof! { out_empty = link_empty; }
-            next
+            proof! {
+                ThreadView::contains_trans(view@, iter_view, start_view);
+                if link_empty.is_some() {
+                    let tracked mut le = link_empty.tracked_unwrap();
+                    ThreadView::contains_trans(le.observed_from(), iter_view, start_view);
+                    out_empty = Some(le);
+                }
+            }
+            if let Some(next_ptr) = next {
+                Some((next_ptr, idx))
+            } else {
+                None
+            }
         } else {
             proof! {
+                ThreadView::contains_trans(view@, iter_view, start_view);
                 let tracked obs = _obs.get();
                 if mode is Spsc {
                     let tracked empty_obs = obs.spsc.tracked_unwrap().empty.tracked_unwrap();
@@ -1622,7 +1663,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         None
                     };
                     active.spsc = Some(SpscActiveFront { cursor: cursor_out, held: None });
-                    ThreadView::contains_refl(iter_view);
+                    ThreadView::contains_trans(empty_obs.observed_from(), iter_view, start_view);
                     out_empty = Some(empty_obs);
                 } else {
                     let tracked mut cur = mp_cursor_opt.tracked_unwrap();
@@ -1632,6 +1673,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
             None
         };
+        proof! { ThreadView::contains_trans(view@, iter_view, start_view); }
         proof_with! { |= Tracked(out_empty) }
         result
     }

@@ -95,7 +95,7 @@ const METHODS: &[(&str, &str, &str)] = &[
     (
         HANDLES,
         "consumer_handle",
-        "32a89d7651da106f07911beb6173996ec73e3d87b819db383b68d2baa0a94a92",
+        "9ab49eb2768dd81726cc74f87a1e3c71e1ecd75227577edf934c64b4716b8c8e",
     ),
     (
         HANDLES,
