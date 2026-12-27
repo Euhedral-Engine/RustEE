@@ -1947,64 +1947,102 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         ));
     }
     if file == "queues/chunk/assembly/retirement.rs"
-        && !one_pool_item(
+        && (!one_pool_item(
+            tokens,
+            "] fn drop_slot_range<T, S: SlotStorage<T>>(remaining: &mut [S]) {",
+            "let len = remaining.len();
+    proof_decl! {
+        let tracked mut current = pending;
+    }
+    if len == 1 {
+        verus_exec_expr! {{
+            let slot = &mut remaining[0];
+            proof {
+                assert(0 <= offset < original.len() <= usize::MAX);
+                assert((offset as usize) as int == offset);
+                assert(*slot == original[(offset as usize) as int]);
+            }
+            let ghost before = current;
+            let _out = S::drop_terminal(
+                slot,
+                sealed::key(),
+                Ghost(original),
+                Ghost(offset as usize),
+                Tracked(current),
+                Tracked(view),
+            );
+            proof {
+                current = _out.0.get();
+                let tracked item = _out.1.get();
+                if let Some(ticket) = S::slot_ticket(before, offset) {
+                    acc.tracked_insert(ticket, item.tracked_unwrap());
+                }
+                assert(acc.dom().union(S::items(current).dom()) =~= all.dom());
+            }
+        }}
+    } else if len > 1 {
+        let mid = len / 2;
+        let split = remaining.split_at_mut(mid);
+        proof_decl! {
+            assert(split.0@ =~= original.subrange(offset, offset + mid as int));
+            assert(split.1@ =~= original.subrange(offset + mid as int, offset + len as int));
+            let tracked mid_state;
+            let tracked end_state;
+        }
+        {
+            proof_with! {
+                Ghost(original), Ghost(offset), Tracked(current), Tracked(view),
+                Tracked(acc), Ghost(all) => Tracked(mid_state)
+            }
+            drop_slot_range::<T, S>(split.0);
+        }
+        {
+            proof_with! {
+                Ghost(original), Ghost(offset + mid as int), Tracked(mid_state), Tracked(view),
+                Tracked(acc), Ghost(all) => Tracked(end_state)
+            }
+            drop_slot_range::<T, S>(split.1);
+        }
+        proof! { current = end_state; }
+    }
+    proof_with! { |= Tracked(current) }
+    ()
+}",
+        ) || !one_pool_item(
             tokens,
             "pub(in crate::queues::chunk) fn drop_slots(&mut self) {",
             "proof_decl! {
             let tracked (state, view) = self.terminal.borrow_mut().tracked_take();
             let ghost all = S::items(state);
             let tracked mut acc = Map::<int, Dropped<S::Item>>::tracked_empty();
+            let tracked finished;
         }
-        verus_exec_expr! {{
-            let mut remaining: &mut [S] = &mut self.slots;
+        let remaining: &mut [S] = &mut self.slots;
+        proof_decl! {
             let ghost original = remaining@;
-            let ghost mut index = 0int;
-            let tracked mut pending = state;
-            loop
-                invariant
-                    remaining@ == original.subrange(index, original.len() as int),
-                    0 <= index <= original.len() <= usize::MAX, remaining@.len() + index == original.len(),
-                    S::suffix(original, pending, index, view@),
-                    acc.dom().disjoint(S::items(pending).dom()),
-                    acc.dom().union(S::items(pending).dom()) == all.dom(),
-                    forall |t: int| #[trigger] acc.contains_key(t) ==> acc[t].value() == all[t],
-                    forall |t: int| #[trigger] S::items(pending).contains_key(t) ==> S::items(pending)[t] == all[t],
-                ensures S::suffix(original, pending, original.len() as int, view@),
-                decreases remaining@.len(),
-            {
-                if remaining.is_empty() {
-                    break;
-                }
-                let split = remaining.split_at_mut(1);
-                let slot = &mut split.0[0];
-                let tail = split.1;
-                proof {
-                    assert(0 <= index < original.len() <= usize::MAX);
-                    assert((index as usize) as int == index);
-                    assert(*slot == original[(index as usize) as int]);
-                    assert(tail@ =~= original.subrange(index + 1, original.len() as int));
-                }
-                let ghost before = pending;
-                let _out = S::drop_terminal(slot, sealed::key(), Ghost(original), Ghost(index as usize),
-                    Tracked(pending), Tracked(view));
-                remaining = tail;
-                proof {
-                    pending = _out.0.get();
-                    let tracked item = _out.1.get();
-                    if let Some(ticket) = S::slot_ticket(before, index) {
-                        acc.tracked_insert(ticket, item.tracked_unwrap());
-                    }
-                    index = index + 1;
-                }
+            assert(original =~= original.subrange(0, original.len() as int));
+            assert(acc.dom().union(S::items(state).dom()) =~= all.dom());
+        }
+        {
+            proof_with! {
+                Ghost(original), Ghost(0int), Tracked(state), Tracked(view),
+                Tracked(&mut acc), Ghost(all) => Tracked(finished)
             }
-            proof { S::finish(original, pending, view@); }
-        }}
+            drop_slot_range::<T, S>(remaining);
+        }
+        proof! {
+            S::finish(original, finished, view@);
+            assert(acc.dom() =~= all.dom());
+        }
         proof_with! { |= Tracked(acc) }
         ()
     }",
-        )
+        ))
     {
-        problems.push((1, "chunk slot scan: drop_slots must run the recorded synchronous scan".to_owned()));
+        problems.push((
+            1,
+            "chunk slot scan: drop_slots must run the recorded synchronous scan".to_owned(),
+        ));
     }
     if file == "queues/chunk/retirement/slots.rs" {
         for (header, dispatch) in [
@@ -3178,11 +3216,11 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     if let Some((method, slot)) = slot_allocator {
         let native = native_queue_ring_tokens(path, tokens);
         let initialize = format!(
-            "let mut slots = vec_with_capacity(len);
+            "let mut slots = Vec::with_capacity(len);
              let mut index = 0;
              while index < len {{
                  let slot = {{ {slot}::initialize_payload() }};
-                 vec_push_reserved(&mut slots, slot);
+                 slots.push(slot);
                  index += 1;
              }}
              slots"
