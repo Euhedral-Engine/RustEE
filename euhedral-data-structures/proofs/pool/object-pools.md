@@ -120,13 +120,13 @@ custody and the source checks preserve the native box allocation. The
 function pointer call and the unwind state. The shared cleanup boundary
 supplies the native destructor panic operations.
 
-The [object pool tests](../../tests/object_pool.rs) cover smoke draining and
-nested unwinding during reset and drop.
-The [owner-drop regression](../../tests/unit/pool/recycler.rs) verifies that
-the last producer refuses with the original item after owner drop for both pool
-kinds. The [composition proofs](../../src/pool/verus/composition.rs)
+The [object pool tests](../../tests/object_pool.rs) cover live handle
+handoff, contention, exact refusal, partial reset, and nested unwinding.
+The [owner-drop regression](../../tests/unit/pool/recycler.rs) keeps one
+admitted producer live while dropping the pool and verifies a subsequent
+refusal for both pool kinds. The [composition proofs](../../src/pool/verus/composition.rs)
 check the release contracts for factory and buffered checkout, clear
 followed by checkout, close and intact refusal, and the boxed guard's
 return receipt. The [allocator test](../../tests/object_pool_alloc.rs)
-checks steady-state reuse. Single-threaded Miri retains the owner-drop
-regression, `automatic_cleanup`, and nested-unwind cases.
+checks steady-state reuse. Miri retains the owner-drop regression and
+the existing native cases.

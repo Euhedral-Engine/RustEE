@@ -6,7 +6,8 @@ queues, and synchronization. Every operational source file is labeled
 `// verus: proven`; the [file manifest](../verus-files.toml) lists every proven
 source and proof-client test file and pins a SHA-256 digest for each minimal
 trusted boundary that needs manual review. The only plain files in `src/` are
-non-operational formatting, erased non-Verus type aliases, and module roots. The workspace
+non-operational formatting, test-only helpers, erased non-Verus type aliases,
+and module roots. The workspace
 [trust checks](../../docs/verus/trust-checks.md) enforce those labels and check
 which functions Verus verified.
 

@@ -43,6 +43,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/atomics/padded_slots.rs",
             "tests/unit/atomics/thread_random.rs",
             "tests/unit/box_lease.rs",
             "tests/unit/collections/index_pool.rs",
@@ -60,7 +61,9 @@ rust_library(
             "tests/unit/pool/free_index_stack/dispatch.rs",
             "tests/unit/pool/free_index_stack/public_clients.rs",
             "tests/unit/pool/recycler.rs",
+            "tests/unit/pool/size_class_pool.rs",
             "tests/unit/pool/size_class_pool/admission.rs",
+            "tests/unit/pool/size_class_pool/available_slots.rs",
             "tests/unit/pool/size_class_pool/public_clients.rs",
             "tests/unit/queue_checkout.rs",
             "tests/unit/queues/actual_role_ordered_view.rs",
@@ -77,6 +80,7 @@ rust_library(
             "tests/unit/queues/core/raw_chunk_retirement.rs",
             "tests/unit/queues/core/storage.rs",
             "tests/unit/queues/plain_queue.rs",
+            "tests/unit/queues/queue.rs",
             "tests/unit/queues/spsc_producer.rs",
             "tests/unit/spsc_consumer_client.rs",
             "tests/unit/sync/claim_cell.rs",
@@ -139,6 +143,39 @@ rust_test(
 rust_doc_test(
     name = "doc_test",
     crate = ":euhedral_data_structures",
+)
+
+rust_test(
+    name = "atomic_double_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "atomic_double",
+    crate_root = "tests/atomic_double.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/atomic_double.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
 )
 
 rust_test(
@@ -439,6 +476,204 @@ rust_test(
 )
 
 rust_test(
+    name = "padded_atomic_double_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "padded_atomic_double",
+    crate_root = "tests/padded_atomic_double.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/padded_atomic_double.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "padded_atomic_double_array_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "padded_atomic_double_array",
+    crate_root = "tests/padded_atomic_double_array.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/padded_atomic_double_array.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "padded_atomic_long_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "padded_atomic_long",
+    crate_root = "tests/padded_atomic_long.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/padded_atomic_long.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "padded_atomic_long_array_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "padded_atomic_long_array",
+    crate_root = "tests/padded_atomic_long_array.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/padded_atomic_long_array.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "padded_double_adder_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "padded_double_adder",
+    crate_root = "tests/padded_double_adder.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/padded_double_adder.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "padded_long_adder_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "padded_long_adder",
+    crate_root = "tests/padded_long_adder.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/padded_long_adder.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "padding_test",
     compile_data = glob(
         [
@@ -637,6 +872,39 @@ rust_test(
 )
 
 rust_test(
+    name = "queue_model_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "queue_model",
+    crate_root = "tests/queue_model.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/queue_model.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "queue_transfer_test",
     compile_data = glob(
         [
@@ -662,6 +930,72 @@ rust_test(
     srcs = glob(
         [
             "tests/queue_transfer.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "queue_utils_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "queue_utils",
+    crate_root = "tests/queue_utils.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/queue_utils.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "queued_batch_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "queued_batch",
+    crate_root = "tests/queued_batch.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_data_structures",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/queued_batch.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

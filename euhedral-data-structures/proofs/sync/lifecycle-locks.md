@@ -17,7 +17,8 @@ All public lock receipts and guard-value specifications are re-exported from
 The [native lock boundary](../../src/sync/lifecycle/verus/specifications.rs) supplies
 standard-library construction, acquisition, exclusion, guard identity, access, poison
 ownership, and hot-scope entry/exit stubs. A value observed within one guard or borrow has no proof of continuity
-across released acquisitions. The [runtime tests](../../tests/unit/sync/lifecycle.rs) exercise debug
-hot-scope checks (including hook restoration on panic and abort on default
-violation) and exclusive poison recovery. Single-threaded Miri selects the
-poison-recovery case.
+across released acquisitions. The [runtime tests](../../tests/unit/sync/lifecycle.rs)
+exercise native mutex acquisition and read-write guard access through the
+write and re-lock case. Other cases cover poison recovery, contention, and
+debug hot-scope checks, including inactive scopes. Miri selects native
+contention, poison recovery, and re-locking.

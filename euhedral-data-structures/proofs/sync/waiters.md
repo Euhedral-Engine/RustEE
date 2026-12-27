@@ -31,6 +31,6 @@ The proof relies on native clock and parking operations, live `Arc` allocation
 identity, the vector storage operations, and Rust destructor dispatch during
 unwind. The pinned verifier handles by-value predicate calls. Verified closures
 with mutable-reference captures are outside that support. The
-[registration tests](../../tests/unit/sync/waiters/registrations.rs) exercise
-nested and peer registration cleanup during unwind; single-threaded Miri runs
-the nested-unwind cleanup case.
+[registration tests](../../tests/unit/sync/waiters/registrations.rs) exercise nested
+cleanup, allocation identity, unwinding, and re-registration after a wake.
+Miri runs these cases alongside the public wake and deadline tests.

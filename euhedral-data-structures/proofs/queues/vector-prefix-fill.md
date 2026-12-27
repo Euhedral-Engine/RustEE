@@ -40,6 +40,11 @@ and returns the original length. For single-producer queues this is proven
 directly by Verus; for multi-producer queues it follows from the audited loop
 exits and checked cursor contracts (without proving retry termination).
 
+[Public tests](../../tests/queue_model.rs) call both producer operations
+inside a drain callback before the consumer publishes its head. They
+check the identity of a refused item, the order of the retained suffix
+and unbounded acceptance across all four role combinations.
+
 [The raw vector boundary](../../src/queues/vec_prefix/storage.rs) supplies
 three reviewed transitions. Opening clears the logical length while the
 guard exclusively holds the initialized buffer. Reading moves exactly

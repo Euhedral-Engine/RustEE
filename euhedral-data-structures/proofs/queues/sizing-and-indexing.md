@@ -13,7 +13,8 @@ equivalences for release builds.
   number of partitions, the result is a valid partition index.
 
 The proof relies on Verus's standard leading-zero specification and arithmetic
-lemmas.
+lemmas. The [plain tests](../../tests/queue_utils.rs) also check that the Rust entry
+point rejects zero by panicking.
 
 Concurrent queues accept signed positions. The masking operation uses the
 same slot as Euclidean division of the signed position by two, followed by

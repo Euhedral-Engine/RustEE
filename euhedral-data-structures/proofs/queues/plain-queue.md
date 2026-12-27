@@ -22,10 +22,10 @@ the prefix yielded by `Vec::drain`. Finishing an exhausted iterator restores
 the source suffix in order. The verified queue chooses the prefix length,
 every ring transition, and every item handed to each callback. The cleanup
 routine also runs from a Rust destructor if a payload destructor unwinds.
-Runtime tests in [plain_queue.rs](../../tests/plain_queue.rs) and
-[plain_queue_alloc.rs](../../tests/plain_queue_alloc.rs) exercise destructor
-dispatch, unwind recovery, and steady-state allocation bounds; single-threaded
-Miri retains the `plain_queue` destructor and unwind cases.
+Runtime tests exercise the destructor and allocator, including reuse of the
+last ring, allocation only on growth, and release of retired rings. A Miri
+case exercises suffix preservation across a partial fill and a full queue's
+zero-prefix fill.
 
 Verified PlainQueue callers can import `prepare_callbacks` with
 `broadcast use`. Its lemmas establish the

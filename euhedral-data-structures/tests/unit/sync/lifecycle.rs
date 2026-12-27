@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 /// Violations a test provoked, and the places they were reported at.
 #[cfg(debug_assertions)]
@@ -45,6 +46,33 @@ fn a_lifecycle_lock_inside_a_hot_scope_reaches_the_hook_and_then_locks() {
     assert_eq!(places.len(), 1, "{places:?}");
     // The place is the lock call, in this file.
     assert!(places[0].contains("lifecycle.rs"), "{}", places[0]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn every_lock_call_reports_inside_a_hot_scope() {
+    let mutex = LifecycleMutex::new(());
+    let rw = LifecycleRwLock::new(());
+    let places = violations::recorded(|| {
+        let _hot = HotScope::enter();
+        drop(rw.read());
+        drop(rw.write());
+        drop(mutex.try_lock());
+    });
+    assert_eq!(places.len(), 3, "{places:?}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn no_report_outside_a_hot_scope_or_while_left() {
+    let mutex = LifecycleMutex::new(());
+    let places = violations::recorded(|| {
+        drop(mutex.lock());
+        let _hot = HotScope::enter();
+        let _cold = HotScope::leave();
+        drop(mutex.lock());
+    });
+    assert!(places.is_empty(), "{places:?}");
 }
 
 #[cfg(debug_assertions)]
@@ -120,6 +148,38 @@ fn leaving_the_hot_scope_allows_the_lock_and_restores_the_depth() {
 }
 
 #[test]
+fn a_scope_belongs_to_its_thread() {
+    let _hot = HotScope::enter();
+    let other = std::thread::spawn(HotScope::active);
+    assert!(!other.join().unwrap());
+}
+
+#[test]
+fn a_poisoned_lifecycle_lock_still_locks() {
+    let mutex = Arc::new(LifecycleMutex::new(7));
+    let rw = Arc::new(LifecycleRwLock::new(8));
+    let (m, r) = (Arc::clone(&mutex), Arc::clone(&rw));
+    let _ = std::thread::spawn(move || {
+        let _m = m.lock();
+        let _r = r.write();
+        panic!("poison both");
+    })
+    .join();
+    assert_eq!(*mutex.lock(), 7);
+    assert_eq!(*rw.read(), 8);
+    assert!(mutex.try_lock().is_some());
+}
+
+#[test]
+fn try_lock_reports_a_held_mutex() {
+    let mutex = LifecycleMutex::new(());
+    let held = mutex.lock();
+    assert!(mutex.try_lock().is_none());
+    drop(held);
+    assert!(mutex.try_lock().is_some());
+}
+
+#[test]
 fn a_poisoned_lock_gives_its_exclusive_owner_the_value() {
     let mut mutex = LifecycleMutex::new(7);
     let mut rw = LifecycleRwLock::new(8);
@@ -135,4 +195,20 @@ fn a_poisoned_lock_gives_its_exclusive_owner_the_value() {
 
     assert_eq!(mutex.into_inner(), 17);
     assert_eq!(rw.into_inner(), 28);
+}
+
+#[test]
+fn reacquiring_a_lifecycle_lock_observes_the_last_write() {
+    let mut mutex = LifecycleMutex::new(0);
+    let mut rw = LifecycleRwLock::new(0);
+    *mutex.get_mut() = 73;
+    *rw.get_mut() = 73;
+
+    *mutex.lock() = 42;
+    *rw.write() = 42;
+
+    assert_eq!(*mutex.lock(), 42);
+    assert_eq!(*rw.read(), 42);
+    assert_eq!(mutex.into_inner(), 42);
+    assert_eq!(rw.into_inner(), 42);
 }

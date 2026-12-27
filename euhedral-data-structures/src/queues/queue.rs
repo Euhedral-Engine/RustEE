@@ -84,3 +84,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         self.core.chunks_allocated()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/queues/queue.rs"]
+mod tests;
