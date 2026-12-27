@@ -37,7 +37,7 @@ The [slot storage trait](../../src/queues/chunk.rs) carries the verified
 slot-level contracts directly on `SlotStorage<T>`, backed by the sealed
 `SlotSpec<T>` and `SlotOps<T>` implementations for `TaggedSlot<T>` and
 `PointerSlot<T>`. Destructor dispatch (`Drop` for `Chunk` and `ChunkPool`),
-`ChunkPool` `Send`/`Sync` declarations, Loom switching, and layout assertions
+`ChunkPool` `Send`/`Sync` declarations, and layout assertions
 live in the minimal [trusted drop boundary](../../src/queues/chunk/trusted_drop.rs).
 
 Queue initialization, role handoff, chunk linking and cursor

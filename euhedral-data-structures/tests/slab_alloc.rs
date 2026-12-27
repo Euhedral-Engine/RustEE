@@ -1,6 +1,4 @@
 //! Reserved slab storage is reused by inserts, removals, and clones.
-#![cfg(not(loom))]
-
 use std::hint::black_box;
 
 use euhedral_data_structures::collections::Slab;

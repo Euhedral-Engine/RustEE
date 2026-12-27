@@ -1,6 +1,4 @@
 //! The queue allocates on chunk growth and reuses slots in its current ring.
-#![cfg(not(loom))]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;

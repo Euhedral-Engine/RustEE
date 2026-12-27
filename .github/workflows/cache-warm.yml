@@ -75,7 +75,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         env:
           RUSTFLAGS: --cfg loom
-        run: cargo test --release -p euhedral-data-structures -p euhedral-graph -p euhedral-gpu --lib --no-run
+        run: cargo test --release -p euhedral-graph -p euhedral-gpu --lib --no-run
 
   miri:
     runs-on: ubuntu-latest

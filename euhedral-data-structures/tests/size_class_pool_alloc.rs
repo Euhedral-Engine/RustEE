@@ -2,8 +2,6 @@
 //!
 //! This integration binary installs a counting `#[global_allocator]` that counts per thread, so
 //! only the allocations made by the measuring thread are counted, not those of other test threads.
-#![cfg(not(loom))]
-
 use std::hint::{black_box, spin_loop};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;

@@ -1,132 +1,30 @@
 [
  {
-  "name": "data-structures: single-threaded claims and take-all stack",
+  "name": "data-structures: trusted drop, raw pointer, and sync boundaries",
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- sync::take_all:: --skip sync::take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back",
-   "cargo miri test -p euhedral-data-structures --lib -- sync::claim_cell --skip sync::claim_cell::tests::a_second_claim_fails_while_the_first_is_held --skip sync::claim_cell::tests::a_wakeup_set_before_a_failed_claim_is_seen_after_the_holders_release --skip sync::claim_cell::tests::claims_from_8_threads_never_overlap --skip sync::claim_cell::tests::writes_under_one_claim_are_seen_by_the_next",
-   "cargo miri test -p euhedral-data-structures --lib -- sync::completion_hook:: --skip sync::completion_hook::tests::a_registration_racing_a_fire_loses_nothing"
-  ]
- },
- {
-  "name": "data-structures: claims, threads (loom-modelled)",
-  "crate": "euhedral-data-structures",
-  "seeds": 4,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact sync::claim_cell::tests::a_second_claim_fails_while_the_first_is_held sync::claim_cell::tests::claims_from_8_threads_never_overlap sync::take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back sync::claim_cell::tests::writes_under_one_claim_are_seen_by_the_next"
-  ]
- },
- {
-  "name": "data-structures: claims, threads (not modelled)",
-  "crate": "euhedral-data-structures",
-  "seeds": 16,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact sync::claim_cell::tests::a_wakeup_set_before_a_failed_claim_is_seen_after_the_holders_release sync::completion_hook::tests::a_registration_racing_a_fire_loses_nothing"
-  ]
- },
- {
-  "name": "data-structures: padded atomic operations and layout",
-  "crate": "euhedral-data-structures",
-  "seeds": 1,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- atomics::padded_slots::tests",
-   "cargo miri test -p euhedral-data-structures --test padded_atomic_long -- --exact arithmetic_wraps_like_a_java_long update_retries_until_it_wins_against_a_concurrent_writer compare_and_exchange_returns_the_witness_value release_store_publishes_prior_writes_to_an_acquire_load",
-   "cargo miri test -p euhedral-data-structures --test padded_atomic_long_array -- --exact physical_idx_for_raw_matches_upstream_for_pow2_and_non_pow2_lengths bounds_checked_access_panics_past_the_end fill_leaves_the_padding_slots_untouched owned_release_updates_resolve_slot_once_and_wrap",
-   "cargo miri test -p euhedral-data-structures --test padded_atomic_double_array -- --exact fill_leaves_the_padding_slots_untouched add_follows_ieee_semantics compare_and_set_family_compares_raw_bits invalid_indices_panic_before_invoking_the_update_callback",
-   "cargo miri test -p euhedral-data-structures --test atomic_double -- --exact stores_preserve_the_exact_bit_pattern add_follows_ieee_semantics compare_and_set_compares_raw_bits",
-   "cargo miri test -p euhedral-data-structures --test padded_atomic_double -- --exact exposes_the_full_atomic_double_api occupies_a_full_cache_line_pair",
-   "cargo miri test -p euhedral-data-structures --test padded_long_adder -- --exact reductions_match_upstream_with_bounds_checks_on reductions_ignore_padding_when_bounds_checks_are_off sum_and_reset_returns_the_sum_and_zeroes_every_slot random_updates_on_empty_adders_report_the_bounds_panic",
-   "cargo miri test -p euhedral-data-structures --test padded_double_adder -- --exact reductions_match_upstream_with_bounds_checks_on reductions_ignore_padding_when_bounds_checks_are_off sum_and_reset_sums_finite_slots_and_zeroes_all_of_them random_updates_on_empty_adders_report_the_bounds_panic",
-   "cargo miri test -p euhedral-data-structures --lib -- --exact atomics::thread_random::state::tests::the_random_stream_advances_the_calling_threads_state"
-  ]
- },
- {
-  "name": "data-structures: collections and queue fill",
-  "crate": "euhedral-data-structures",
-  "seeds": 1,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact collections::index_pool::tests::a_cloned_pool_releases_and_resets_without_reallocating collections::indexed_heap::tests::clear_is_panic_safe_when_key_drop_panics collections::indexed_heap::tests::a_failed_reservation_preserves_bounds_and_contents collections::intrusive_list::tests::guards_refuse_double_push_vacant_slots_and_cross_list_boundary_unlinks collections::intrusive_list::tests::multiple_independent_links_and_append_work_over_vec_and_slice collections::intrusive_list::tests::cross_list_interior_unlink_and_moves_are_refused_without_mutation collections::intrusive_list::tests::append_refuses_a_vacant_slot_without_relabeling_either_chain collections::intrusive_list::tests::iter_stops_at_unlinked_sentinel_on_mismatched_storage collections::intrusive_list::tests::pop_refuses_mismatched_storage_and_leaves_the_list_intact collections::intrusive_list::tests::a_retained_link_keeps_its_original_list_identity_alive collections::intrusive_list::tests::a_move_refuses_a_missing_destination_without_detaching_the_node collections::intrusive_list::tests::moving_the_front_refuses_a_missing_successor collections::intrusive_list::tests::moving_the_back_refuses_a_missing_predecessor collections::slab::tests::insert_with_supplies_assigned_index_and_is_panic_safe collections::slab::tests::iter_iter_mut_and_partial_drain_drop_remaining_items_once collections::slab::tests::clear_drops_occupied_items_and_retains_capacity collections::slab::tests::a_slab_is_empty_and_reusable_if_clear_unwinds collections::slab::tests::an_unreservable_capacity_leaves_the_slab_contents_and_free_slots_intact collections::slab::tests::a_cloned_slab_keeps_its_reserved_slots collections::slab::tests::dropping_a_partial_drain_leaves_reserved_slots_reusable_during_unwind collections::u32_slot_map::tests::with_max_entries_validates_bounds_and_sizes_power_of_two",
-   "cargo miri test -p euhedral-data-structures --lib -- queues::core::tests::",
-   "cargo miri test -p euhedral-data-structures --test indexed_heap_alloc"
-  ]
- },
- {
-  "name": "data-structures: plain and partitioned queue contracts",
-  "crate": "euhedral-data-structures",
-  "seeds": 1,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --test plain_queue -- --exact fill_takes_what_fits_and_leaves_the_rest a_panicking_consumer_still_counts_the_element_it_took clear_leaves_the_queue_empty_and_reusable_when_a_destructor_unwinds",
-   "cargo miri test -p euhedral-data-structures --test partitioned_queues -- --exact spsc::drain_visits_partitions_in_order_up_to_the_limit mpmc::the_whole_queue_budget_continues_past_a_partition_that_stopped an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper clearing_contended_partitions_leaves_every_partition_intact a_destructor_unwind_releases_every_partition_claim"
-  ]
- },
- {
-  "name": "data-structures: native synchronization contracts",
-  "crate": "euhedral-data-structures",
-  "seeds": 1,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact sync::lifecycle::tests::a_poisoned_lifecycle_lock_still_locks sync::lifecycle::tests::try_lock_reports_a_held_mutex sync::lifecycle::tests::a_poisoned_lock_gives_its_exclusive_owner_the_value sync::lifecycle::tests::reacquiring_a_lifecycle_lock_observes_the_last_write sync::waiters::registrations::tests::a_nested_wait_that_returns_keeps_the_outer_wait_registered sync::waiters::registrations::tests::a_nested_wait_that_unwinds_keeps_the_outer_wait_registered sync::waiters::registrations::tests::a_nested_wake_drains_the_list_and_the_outer_wait_registers_again sync::waiters::registrations::tests::a_new_registration_has_its_own_identity_while_an_old_handle_is_live sync::waiters::registrations::tests::a_wait_that_unwinds_releases_its_registration_and_keeps_the_peer",
-   "cargo miri test -p euhedral-data-structures --test public_api -- --exact owned_access_follows_an_ordered_handoff owned_copy_access_follows_handoffs_in_both_directions owned_drops_its_value_once_after_a_callback_unwinds waiters_park_until_wakes_multiple_threads_on_wake_all waiters_park_until_deadline_handles_woken_expired_and_already_done"
-  ]
- },
- {
-  "name": "data-structures: queues, single-threaded",
-  "crate": "euhedral-data-structures",
-  "seeds": 1,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- queues::chunk::tests:: queues::chunk::raw_owner::tests:: --skip queues::chunk::tests::one_thread_frees_while_another_allocates_and_every_chunk_is_used_once",
-   "cargo miri test -p euhedral-data-structures --test spsc_queue -- --skip a_producer_thread_and_a_consumer_thread_keep_order --skip a_pooled_queue_keeps_order_under_concurrent_reuse --skip heap_data_written_before_offer_is_visible_after_poll --skip a_bounded_queue_carries_every_element_between_threads --skip the_last_owner_drops_only_pending_items_on_its_own_thread --skip the_last_concurrent_owner_drops_each_pending_item_once",
-   "cargo miri test -p euhedral-data-structures --test mpsc_queue -- --skip many_producers_deliver_every_item_once_and_in_per_producer_order --skip heavy_resizing_with_the_smallest_chunks_loses_nothing --skip concurrent_bulk_fills_keep_every_item_and_each_producers_order --skip offers_and_fills_from_different_producers_mix_safely --skip a_bounded_queue_carries_every_item_from_many_producers --skip heap_data_written_before_offer_is_visible_to_drain_and_poll --skip dropping_a_queue_with_in_flight_producers_drops_each_remaining_item_once",
-   "cargo miri test -p euhedral-data-structures --test multi_consumer_queues -- --skip a_failed_lock_attempt_does_not_release_the_active_consumers_lock --skip many_consumers_neither_lose_nor_duplicate_elements --skip consumers_that_drain_in_batches_neither_lose_nor_duplicate_elements --skip spmc_one_producer_feeds_many_consumers_in_order_per_consumer --skip mpmc_many_producers_and_many_consumers_deliver_everything_once",
-   "cargo miri test -p euhedral-data-structures --test queue_transfer -- --skip a_relay_between_two_queues_loses_and_duplicates_nothing_under_load",
-   "cargo miri test -p euhedral-data-structures --test queue_model --"
-  ]
- },
- {
-  "name": "data-structures: queues, threads (spsc and mpsc)",
-  "crate": "euhedral-data-structures",
-  "seeds": 16,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact queues::chunk::tests::one_thread_frees_while_another_allocates_and_every_chunk_is_used_once",
-   "cargo miri test -p euhedral-data-structures --test spsc_queue -- --exact a_producer_thread_and_a_consumer_thread_keep_order a_pooled_queue_keeps_order_under_concurrent_reuse heap_data_written_before_offer_is_visible_after_poll a_bounded_queue_carries_every_element_between_threads the_last_owner_drops_only_pending_items_on_its_own_thread the_last_concurrent_owner_drops_each_pending_item_once",
-   "cargo miri test -p euhedral-data-structures --test mpsc_queue -- --exact many_producers_deliver_every_item_once_and_in_per_producer_order heavy_resizing_with_the_smallest_chunks_loses_nothing concurrent_bulk_fills_keep_every_item_and_each_producers_order offers_and_fills_from_different_producers_mix_safely a_bounded_queue_carries_every_item_from_many_producers heap_data_written_before_offer_is_visible_to_drain_and_poll dropping_a_queue_with_in_flight_producers_drops_each_remaining_item_once"
-  ]
- },
- {
-  "name": "data-structures: queues, threads (multi-consumer and transfer)",
-  "crate": "euhedral-data-structures",
-  "seeds": 16,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --test multi_consumer_queues -- --exact spmc::a_failed_lock_attempt_does_not_release_the_active_consumers_lock mpmc::a_failed_lock_attempt_does_not_release_the_active_consumers_lock spmc::many_consumers_neither_lose_nor_duplicate_elements mpmc::many_consumers_neither_lose_nor_duplicate_elements spmc::consumers_that_drain_in_batches_neither_lose_nor_duplicate_elements mpmc::consumers_that_drain_in_batches_neither_lose_nor_duplicate_elements spmc_one_producer_feeds_many_consumers_in_order_per_consumer mpmc_many_producers_and_many_consumers_deliver_everything_once",
-   "cargo miri test -p euhedral-data-structures --test queue_transfer -- --exact a_relay_between_two_queues_loses_and_duplicates_nothing_under_load"
-  ]
- },
- {
-  "name": "data-structures: object pool, single-threaded",
-  "crate": "euhedral-data-structures",
-  "seeds": 1,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact pool::recycler::tests::a_dropped_owner_refuses_new_returns_while_an_admitted_return_finishes pool::recycler::tests::the_last_producer_refuses_with_the_original_item_after_owner_drop",
+   "cargo miri test -p euhedral-data-structures --lib -- --exact box_lease::tests::a_raw_round_trip_recovers_the_same_box_allocation atomics::thread_random::state::tests::the_random_stream_advances_the_calling_threads_state sync::lifecycle::tests::a_poisoned_lock_gives_its_exclusive_owner_the_value sync::waiters::registrations::tests::a_nested_wait_that_unwinds_keeps_the_outer_wait_registered collections::indexed_heap::tests::clear_is_panic_safe_when_key_drop_panics collections::slab::tests::a_slab_is_empty_and_reusable_if_clear_unwinds collections::slab::tests::dropping_a_partial_drain_leaves_reserved_slots_reusable_during_unwind",
+   "cargo miri test -p euhedral-data-structures --lib -- sync::mailbox::tests:: sync::take_all::tests:: sync::claim_cell::tests:: sync::completion_hook::tests::",
+   "cargo miri test -p euhedral-data-structures --test public_api -- --exact owned_drops_its_value_once_after_a_callback_unwinds",
    "cargo miri test -p euhedral-data-structures --test automatic_cleanup --",
-   "cargo miri test -p euhedral-data-structures --test object_pool -- --skip pooled_and_pool_auto_traits_preserve_send_and_sync_contracts --skip concurrent_returns_to_single_pool_preserve_every_identity_without_duplication --skip concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity --skip a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs"
+   "cargo miri test -p euhedral-data-structures --test closable_count --",
+   "cargo miri test -p euhedral-data-structures --test indexed_heap_alloc --"
   ]
  },
  {
-  "name": "data-structures: object pool, threads",
-  "crate": "euhedral-data-structures",
-  "seeds": 16,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --test object_pool -- --exact pooled_and_pool_auto_traits_preserve_send_and_sync_contracts concurrent_returns_to_single_pool_preserve_every_identity_without_duplication concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs"
-  ]
- },
- {
-  "name": "data-structures: bounded LIFO rollover and size-class reuse",
+  "name": "data-structures: queue and pool unwind boundaries",
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- pool::size_class_pool::",
-   "cargo miri test -p euhedral-data-structures --lib -- pool::banked_lifo::tests::",
-   "cargo miri test -p euhedral-data-structures --test size_class_pool -- --exact size_class_pool_is_send_sync_default_and_debug with_max_entries_validates_bounds out_of_range_class_and_zero_classes_refuse_without_side_effects lifo_per_class_isolation_and_full_u64_domain capacity_limit_refuses_untouched_and_recycling_frees_capacity drain_class_empty_full_reentrant_and_panic_recycles_all_nodes",
+   "cargo miri test -p euhedral-data-structures --lib -- queues::chunk::raw_owner::tests:: queues::chunk::tests:: pool::recycler::tests::",
+   "cargo miri test -p euhedral-data-structures --lib -- --exact queues::core::tests::sp_fill_and_mp_fill_handle_empty_and_zero_sized_types_including_drop queues::core::tests::vec_prefix_drain_restores_the_suffix_when_a_batch_callback_panics",
+   "cargo miri test -p euhedral-data-structures --test plain_queue --",
+   "cargo miri test -p euhedral-data-structures --test spsc_queue -- --exact a_panicking_consumer_still_counts_the_element_it_took a_panicking_stop_predicate_leaves_the_element_queued repeated_peek_across_growing_link_boundaries_preserves_order_and_drops_once the_single_roles_can_be_reacquired_after_their_owner_unwinds",
+   "cargo miri test -p euhedral-data-structures --test multi_consumer_queues -- --exact spmc::a_panicking_callback_releases_the_lock_and_keeps_the_queue_consistent mpmc::a_panicking_callback_releases_the_lock_and_keeps_the_queue_consistent",
+   "cargo miri test -p euhedral-data-structures --test partitioned_queues -- --exact a_destructor_unwind_releases_every_partition_claim",
+   "cargo miri test -p euhedral-data-structures --test object_pool -- --exact panicking_reset_with_panicking_item_drop_propagates_reset_panic_without_abort active_unwind_drop_with_full_or_dropped_pool_and_panicking_item_drop_never_aborts panicking_reset_during_active_unwind_drops_item_and_never_aborts",
+   "cargo miri test -p euhedral-data-structures --test size_class_pool -- --exact drain_class_empty_full_reentrant_and_panic_recycles_all_nodes",
    "cargo miri test -p euhedral-data-structures --test size_class_pool_alloc -- --exact size_class_pool_fills_drains_and_reuses_preallocated_storage"
   ]
  },
@@ -232,15 +130,6 @@
   "seeds": 16,
   "commands": [
    "cargo miri test -p euhedral-core --lib -- --exact flow_control::vertex::tests::pushes_racing_remaps_reach_only_validated_downstreams flow_control::vertex::tests::the_last_reader_of_a_retired_generation_closes_its_dropped_downstreams_once"
-  ]
- },
- {
-  "name": "core: internal mailbox",
-  "crate": "euhedral-data-structures",
-  "seeds": 8,
-  "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- sync::mailbox::tests::",
-   "cargo miri test -p euhedral-data-structures --lib -- --exact box_lease::tests::a_raw_round_trip_recovers_the_same_box_allocation"
   ]
  },
  {

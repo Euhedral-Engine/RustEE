@@ -58,10 +58,9 @@ A return also covers any view required by that payload. The ring retains that
 floor at its exact cell write. An allocator that acquires the published tail
 imports the floor before taking the matching box.
 
-Verus checks these operations on the native atomic path. The native path
-uses the same relaxed cell accesses and release/acquire cursor accesses as
-the Loom path. The shared Rust ring body uses instrumented atomics under
-Loom. Both native wrapper sizes and alignments match the original atomics.
+Verus checks these operations directly on the native atomic path, using
+relaxed cell accesses and release/acquire cursor accesses. Both native
+wrapper sizes and alignments match the underlying atomics.
 
 ## Construction, handoff, and teardown
 
@@ -181,10 +180,8 @@ active cell's lease and recovers the original pointer. These steps require
 a view covering the last operations of both sides. The checked native
 traversal walks the interval in wrapping order and exhausts the detached
 lease map. The source-audited destructor dispatches to that traversal.
-Its caller must supply both idle rights and their covering view. Existing
-native tests exercise the zero limit, rounded capacity, FIFO order, and
-cleanup. The Loom model exercises concurrent custody transfer and
-publication visibility.
+Its caller must supply both idle rights and their covering view. Native
+boundary tests exercise raw chunk recovery and drop cleanup.
 
 A recycler hit gives the allocator exclusive ownership of the popped
 chunk and the view needed to recover that chunk's own vacancy. A miss

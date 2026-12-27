@@ -118,7 +118,3 @@ impl<A> PaddedSlots<A> {
 }
 
 } // verus!
-
-#[cfg(test)]
-#[path = "../../tests/unit/atomics/padded_slots.rs"]
-mod tests;

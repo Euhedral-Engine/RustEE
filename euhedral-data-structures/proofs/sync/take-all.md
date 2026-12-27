@@ -1,7 +1,7 @@
 # TakeAllStack
 
 An intrusive push owns its node's link until its release compare-and-exchange
-publishes that node. Under `not(loom)`, all public [`Link`](../../src/sync/take_all/link_access.rs),
+publishes that node. All public [`Link`](../../src/sync/take_all/link_access.rs),
 [`TakeAllStack`](../../src/sync/take_all/operations.rs), and [`Taken`](../../src/sync/take_all/checked.rs)
 operational methods (`Link::{new, default}`, `TakeAllStack::{new, default, reopen, sealed, push, seal}`,
 `Taken::{next_owned, Iterator::next}`) are verified directly in `proven` code. Verified callers of
@@ -49,5 +49,4 @@ identity, and cleanup of an access scope during unwind. The checked paths
 use the actual pointer operations and link cells. Each link stores a
 transparent pointer word. The word can cross threads while access to its cell
 and its pointee remains under their separate permissions. The taken list
-stays with its sealing thread. The Loom configuration uses modeled atomics
-and cell accesses.
+stays with its sealing thread.
