@@ -444,29 +444,18 @@ impl ListHead {
         self.writes_own_links_on(before, after, projection, changed);
     }
 
-    #[verifier::rlimit(85)]
-    proof fn append_preserves<T>(&self, source: &Self, previous: &Self, old_source: &Self,
-        before: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>, appended: bool)
+    #[verifier::spinoff_prover]
+    proof fn append_preserves_ordered<T>(&self, source: &Self, previous: &Self, old_source: &Self,
+        before: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>)
         requires projection.field(), previous.id != old_source.id,
-            self.append_state(source, previous, old_source, before, after, projection, appended),
+            previous.order().len() > 0, old_source.order().len() > 0,
+            old_source.selected_chain(before, projection) == Some(old_source.order()),
+            self.append_state(source, previous, old_source, before, after, projection, true),
             previous.consistent(before, projection), old_source.consistent(before, projection),
-        ensures self.consistent(after, projection), source.consistent(after, projection),
-            appended ==> self.order() == previous.order() + old_source.order() && source.order().len() == 0,
-            previous.spec_len() + old_source.spec_len() <= usize::MAX ==> appended,
+        ensures self.ordered(after, projection),
     {
         let left = previous.order();
         let right = old_source.order();
-        if right.len() == 0 || left.len() == 0 {
-            if right.len() > 0 {
-                assert(projection.at(before, right.first()) == Some(Self::expected_link(right, 0, old_source.id)));
-                assert(projection.at(before, right.last()) == Some(Self::expected_link(right, right.len() - 1, old_source.id)));
-            }
-            assert(self.order() =~= left + right);
-            return;
-        }
-        assert(projection.at(before, left.last()) == Some(Self::expected_link(left, left.len() - 1, previous.id)));
-        old_source.ordered_chain(before, projection);
-        if !appended { return; }
         let order = self.order();
         let relay = Self::transformation(previous.id, false);
         let relabeled = projection.rewrite(before, right, relay);
@@ -475,16 +464,17 @@ impl ListHead {
         let end = ListLink { next: head, ..projection.at(relabeled, tail)->0 };
         let joined = projection.set(relabeled, tail, end);
         let start = ListLink { prev: tail, ..projection.at(joined, head)->0 };
-        assert forall|i: int, j: int| 0 <= i < j < order.len() implies #[trigger] order[i] != #[trigger] order[j] by {
-            if i < left.len() && j >= left.len() && order[i] == order[j] {
-                previous.consistent_member(before, projection, order[i]);
-                old_source.consistent_member(before, projection, order[j]);
-            }
-        }
+        assert(tail == left[left.len() - 1]);
+        assert(head == right[0]);
         previous.consistent_member(before, projection, tail);
         old_source.consistent_member(before, projection, tail);
+        previous.consistent_member(before, projection, head);
+        old_source.consistent_member(before, projection, head);
+        assert(!right.contains(tail) && !left.contains(head) && tail != head);
         projection.rewritten_at(before, right, relay, tail);
         projection.rewritten_at(before, right, relay, head);
+        assert(projection.at(before, tail) == Some(Self::expected_link(left, left.len() - 1, previous.id)));
+        assert(projection.at(before, head) == Some(Self::expected_link(right, 0, old_source.id)));
         projection.at_set(relabeled, tail, end, head);
         assert forall|i: int| 0 <= i < order.len() implies {
             let s = #[trigger] order[i];
@@ -493,17 +483,62 @@ impl ListHead {
             let s = order[i];
             previous.consistent_member(before, projection, s);
             old_source.consistent_member(before, projection, s);
-            if i < left.len() {
-                assert(projection.at(before, s) == Some(Self::expected_link(left, i, previous.id)));
-            } else {
-                assert(projection.at(before, s) == Some(Self::expected_link(right, i - left.len(), old_source.id)));
-            }
             projection.rewritten_at(before, right, relay, s);
             projection.at_set(relabeled, tail, end, s);
             projection.at_set(joined, head, start, s);
+            if i < left.len() {
+                assert(s == left[i] && left.contains(s) && !right.contains(s) && s != head);
+                assert(projection.at(before, s) == Some(Self::expected_link(left, i, previous.id)));
+                assert((s == tail) == (i == left.len() - 1));
+            } else {
+                let k = i - left.len();
+                assert(s == right[k] && right.contains(s) && !left.contains(s) && s != tail);
+                assert(projection.at(before, s) == Some(Self::expected_link(right, k, old_source.id)));
+                assert((s == head) == (k == 0));
+            }
         }
+        assert(order.no_duplicates()) by {
+            assert forall|i: int, j: int| 0 <= i < j < order.len()
+                implies #[trigger] order[i] != #[trigger] order[j] by {
+                if i < left.len() && j >= left.len() && order[i] == order[j] {
+                    previous.consistent_member(before, projection, order[i]);
+                    old_source.consistent_member(before, projection, order[j]);
+                }
+            }
+        }
+        assert(projection.path(after, order));
         assert(self.ordered(after, projection));
-        source.empty_ordered(after, projection);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn append_preserves_ownership<T>(&self, source: &Self, previous: &Self, old_source: &Self,
+        before: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>)
+        requires projection.field(), previous.id != old_source.id,
+            previous.order().len() > 0, old_source.order().len() > 0,
+            old_source.selected_chain(before, projection) == Some(old_source.order()),
+            self.append_state(source, previous, old_source, before, after, projection, true),
+            previous.consistent(before, projection), old_source.consistent(before, projection),
+        ensures
+            forall|slot: usize| #[trigger] self.owns_slot(after, projection, slot)
+                ==> self.order().contains(slot),
+            forall|slot: usize| #[trigger] source.owns_slot(after, projection, slot)
+                ==> source.order().contains(slot),
+    {
+        let left = previous.order();
+        let right = old_source.order();
+        let order = self.order();
+        let relay = Self::transformation(previous.id, false);
+        let relabeled = projection.rewrite(before, right, relay);
+        let tail = previous.tail;
+        let head = old_source.head;
+        let end = ListLink { next: head, ..projection.at(relabeled, tail)->0 };
+        let joined = projection.set(relabeled, tail, end);
+        let start = ListLink { prev: tail, ..projection.at(joined, head)->0 };
+        previous.consistent_member(before, projection, tail);
+        old_source.consistent_member(before, projection, tail);
+        projection.rewritten_at(before, right, relay, tail);
+        projection.rewritten_at(before, right, relay, head);
+        projection.at_set(relabeled, tail, end, head);
         assert forall|slot: usize| #[trigger] self.owns_slot(after, projection, slot)
             implies order.contains(slot) by {
             projection.at_set(relabeled, tail, end, slot);
@@ -532,6 +567,35 @@ impl ListHead {
                 assert(false);
             }
         }
+    }
+
+    #[verifier::rlimit(85)]
+    #[verifier::spinoff_prover]
+    proof fn append_preserves<T>(&self, source: &Self, previous: &Self, old_source: &Self,
+        before: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>, appended: bool)
+        requires projection.field(), previous.id != old_source.id,
+            self.append_state(source, previous, old_source, before, after, projection, appended),
+            previous.consistent(before, projection), old_source.consistent(before, projection),
+        ensures self.consistent(after, projection), source.consistent(after, projection),
+            appended ==> self.order() == previous.order() + old_source.order() && source.order().len() == 0,
+            previous.spec_len() + old_source.spec_len() <= usize::MAX ==> appended,
+    {
+        let left = previous.order();
+        let right = old_source.order();
+        if right.len() == 0 || left.len() == 0 {
+            if right.len() > 0 {
+                assert(projection.at(before, right.first()) == Some(Self::expected_link(right, 0, old_source.id)));
+                assert(projection.at(before, right.last()) == Some(Self::expected_link(right, right.len() - 1, old_source.id)));
+            }
+            assert(self.order() =~= left + right);
+            return;
+        }
+        assert(projection.at(before, left.last()) == Some(Self::expected_link(left, left.len() - 1, previous.id)));
+        old_source.ordered_chain(before, projection);
+        if !appended { return; }
+        self.append_preserves_ordered(source, previous, old_source, before, after, projection);
+        source.empty_ordered(after, projection);
+        self.append_preserves_ownership(source, previous, old_source, before, after, projection);
     }
 }
 
