@@ -557,7 +557,7 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             },
         opens_invariants any
     )]
-    #[inline]
+    #[inline(never)]
     pub fn offer_to(&self, partition: usize, item: T) -> Result<(), T> {
         proof_decl! { let tracked receipt; }
         let (result, _observation) = {

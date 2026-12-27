@@ -120,7 +120,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             producer.is_some() ==> handles.0.producer_here(&handles.1),
             handles.2.carried() == consumer,
             handles.2.carried_reader() == reader,
-            handles.2.cached_head_idx() == usize::MAX,
             handles.2.held_front().is_none(),
             handles.2.carried_view().is_none(),
             consumer.is_none() && reader.is_none() ==> handles.2.shared_handle(),
@@ -208,7 +207,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures
             handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
             handle.arc() == self.arc(), handle.carried() == custody, handle.carried_reader() == reader,
-            handle.cached_head_idx() == usize::MAX,
             handle.held_front().is_none(), handle.carried_view().is_none(),
             handle.carried_spsc_active().is_none(),
             handle.carried_mp_active().is_none(),
@@ -222,7 +220,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 self.expose_single_protocol();
             }
         }
-        let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), head_idx: usize::MAX, role: PhantomData, custody: Tracked(custody), reader: Tracked(reader), front: Tracked(None), single_view: Tracked(None), spsc_active: Tracked(None), mp_active: Tracked(None) } };
+        let handle = verus_exec_expr! { Consumer { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(custody), reader: Tracked(reader), front: Tracked(None), single_view: Tracked(None), spsc_active: Tracked(None), mp_active: Tracked(None) } };
         proof! {
             self.bind_arc();
             handle.bind_arc();
@@ -632,7 +630,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             multi_permits_shared_ownership();
             self.expose_mc_protocol();
         }
-        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), head_idx: self.head_idx, role: PhantomData, custody: Tracked(None), reader: Tracked(None), front: Tracked(None), single_view: Tracked(None), spsc_active: Tracked(None), mp_active: Tracked(None) } };
+        let handle = verus_exec_expr! { Self { core: Arc::clone(&self.core), role: PhantomData, custody: Tracked(None), reader: Tracked(None), front: Tracked(None), single_view: Tracked(None), spsc_active: Tracked(None), mp_active: Tracked(None) } };
         proof! {
             multi_permits_shared_ownership();
             self.bind_arc();

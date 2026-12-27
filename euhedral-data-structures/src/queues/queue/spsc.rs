@@ -321,8 +321,6 @@ proof fn restore_consumer_single<T, S: SlotStorage<T>>(
                     active.held matches Some(hf) && hf.word_loan.is_some(),
                 )
                 &&& lease.physical()@.published == spsc_front_ticket(lease.physical())
-                &&& (consumer.cached_head_idx() <= isize::MAX as usize ==> (consumer.cached_head_idx() as int)
-                    == lease.physical()@.published % (consumer.arc().ring_layout().slots() as int))
             }
         },
         prior.mp_attached_at(before) ==> {
@@ -342,8 +340,6 @@ proof fn restore_consumer_single<T, S: SlotStorage<T>>(
                     view,
                     active.held matches Some(h) && h.word_loan.is_some(),
                 )
-                &&& (consumer.cached_head_idx() <= isize::MAX as usize ==> (consumer.cached_head_idx() as int)
-                    == active.cursor.head_tok@.gen_consumed % (consumer.arc().ring_layout().slots() as int))
             }
         },
     ensures
@@ -553,11 +549,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             }
             self.core.sc_poll()
         };
-        if result.is_some() && self.head_idx <= isize::MAX as usize {
-            self.head_idx = verus_exec_expr! {
-                self.core.ring_config().advance_index(self.head_idx, 1u64, Ghost(base_pos))
-            };
-        }
         proof_decl! {
             let tracked out_phys = reader_opt.tracked_unwrap();
             if !is_spsc {
@@ -699,23 +690,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &*self.core, role_val, lease, spsc_opt, mp_opt, *view, c1, c2, c3, c4,
             );
             let tracked mut reader_opt = Some(physical);
-        }
-        let idx = if self.head_idx <= isize::MAX as usize {
-            self.head_idx
-        } else {
-            // SAFETY: this handle owns exclusive single-consumer access to `self.core`.
-            let primed = unsafe {
-                proof_with! { Tracked(&active), Tracked(&reader_opt), Tracked(&mut *view) }
-                self.core.sc_prime_head_idx_cold()
-            };
-            proof! {
-                unified_consumer_active_later(&*self.core, active, reader_opt, before, view@, false);
-            }
-            self.head_idx = primed;
-            primed
-        };
-        proof_decl! {
-            let ghost after_prime = view@;
             let tracked raw_empty;
         }
         // SAFETY: as for `poll`; the returned borrow keeps `&'a mut self` alive, so nothing can consume it.
@@ -724,7 +698,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 Tracked(&mut active), Tracked(&mut reader_opt), Tracked(&mut *view)
                 => Tracked(raw_empty)
             }
-            self.core.sc_slot_select_peek(idx)
+            self.core.sc_slot_select_peek()
         };
         proof! {
             let tracked out_phys = reader_opt.tracked_unwrap();
@@ -740,20 +714,17 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             *self.mp_active.borrow_mut() = ma_out;
             self.bind_arc();
             self.bind_custody();
-            ThreadView::contains_trans(view@, after_prime, before);
             restore_consumer_single(self, old(self), view@, before);
         }
         proof_decl! {
             let tracked mut out_receipt: Option<SpscPeek<'a, T, S>> = None;
             let tracked wrapped_empty = if raw_empty.is_some() {
-                let tracked e = raw_empty.tracked_unwrap();
-                ThreadView::contains_trans(e.observed_from(), after_prime, before);
-                Some(SpscEmptyFront::wrap(e))
+                Some(SpscEmptyFront::wrap(raw_empty.tracked_unwrap()))
             } else {
                 None
             };
         }
-        let result = if let Some(chunk_ptr) = selected {
+        let result = if let Some((chunk_ptr, idx)) = selected {
             proof_decl! {
                 let ghost mode = (&*self.core).consumer_mode();
                 let tracked view_ref: &'a ViewSeen = &*view;
@@ -1368,9 +1339,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let tracked raw_mp_rcpts;
             let tracked raw_mp_head;
         }
-        // Invalidate cached slot index across the callback loop so an unwind reloads the committed head.
-        let prior_idx = self.head_idx;
-        self.head_idx = usize::MAX;
         // SAFETY: as for `poll`.
         let count = unsafe {
             proof_with! {
@@ -1385,11 +1353,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             }
             self.core.sc_drain(consume, stop, limit)
         };
-        if prior_idx <= isize::MAX as usize {
-            self.head_idx = verus_exec_expr! {
-                self.core.ring_config().advance_index(prior_idx, count, Ghost(base_pos))
-            };
-        }
         proof_decl! {
             let tracked out_phys = reader_opt.tracked_unwrap();
             if !is_spsc {
@@ -1950,9 +1913,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let tracked raw_mp_rcpts;
             let tracked raw_mp_head;
         }
-        // Invalidate cached slot index across sink/inspect callbacks so an unwind reloads the committed head.
-        let prior_idx = self.head_idx;
-        self.head_idx = usize::MAX;
         // SAFETY: as for `poll`.
         let count = unsafe {
             proof_with! {
@@ -1968,11 +1928,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             }
             self.core.sc_transfer(sink, &mut inspect, limit)
         };
-        if prior_idx <= isize::MAX as usize {
-            self.head_idx = verus_exec_expr! {
-                self.core.ring_config().advance_index(prior_idx, count, Ghost(base_pos))
-            };
-        }
         proof_decl! {
             let tracked out_phys = reader_opt.tracked_unwrap();
             if !is_spsc {
