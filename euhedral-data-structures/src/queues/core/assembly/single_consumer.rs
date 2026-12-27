@@ -1857,7 +1857,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked mut out_mp_head: Option<(HeadRead, StartBound)> = None;
         }
         let mut _took = false;
-        let mut _result: Option<T> = None;
+        let _result: Option<T>;
         verus_exec_expr! {
             loop
                 invariant_except_break
@@ -2099,69 +2099,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof_with! { |= (Tracked(out_claim), Tracked(out_empty), Tracked(out_mp_rcpt), Tracked(out_mp_head)) }
         _result
-    }
-
-    /// Cold first-call head load to prime a single consumer's cached slot index.
-    ///
-    /// # Safety
-    ///
-    /// The caller must own exclusive single-consumer access to this `Core` with an active
-    /// SPSC or live-MP front.
-    #[cold]
-    #[inline(never)]
-    #[verus_spec(idx =>
-        with Tracked(active): Tracked<&UnifiedActiveFront<T, S>>,
-            Tracked(reader): Tracked<&Option<PhysicalReader>>,
-            Tracked(view): Tracked<&mut ViewSeen>
-        requires
-            unified_consumer_active(self, *active, *reader, old(view)@, false),
-            !(self.consumer_mode() is BoundedMp),
-            self.consumer_mode() is Spsc ==>
-                reader.unwrap()@.published == spsc_front_ticket(reader.unwrap()),
-            self.consumer_mode() is LiveMp ==>
-                active.mp.unwrap().cursor.head_tok@.head_pos
-                    == 2 * active.mp.unwrap().cursor.head_tok@.gen_consumed,
-        ensures
-            final(view)@.contains(old(view)@),
-            idx < self.ring_layout().slots(),
-            idx <= isize::MAX as usize,
-            (idx as int)
-                == unified_front_ticket(self, *active, *reader) % (self.ring_layout().slots() as int),
-        opens_invariants any
-    )]
-    pub(in crate::queues) unsafe fn sc_prime_head_idx_cold(&self) -> usize {
-        proof_decl! {
-            self.expose_consumer_mode();
-            let ghost mode = self.consumer_mode();
-            let tracked (spsc_inv, mp_inv, bmp_inv, _, _, _) = self.borrow_unified_invs();
-            let tracked reader_ref = match reader {
-                Some(r) => Some(r),
-                None => None,
-            };
-            let tracked mp_tok_ref = if mode is LiveMp {
-                Some(&active.mp.tracked_borrow().cursor.head_tok)
-            } else {
-                None
-            };
-            let tracked _head_cursor;
-            let ghost _head_sample;
-            let tracked _head_bound;
-        }
-        let head = {
-            proof_with! {
-                Ghost(mode), Tracked(spsc_inv), Tracked(mp_inv), Tracked(bmp_inv),
-                Tracked(None), Tracked(reader_ref), Tracked(mp_tok_ref),
-                Tracked(&mut *view), Ghost(1u64)
-                => (Tracked(_head_cursor), Ghost(_head_sample), Tracked(_head_bound))
-            }
-            self.head_word().sc_load_head_unified::<T, S>()
-        };
-        self.ring_config().slots_are_power_of_two();
-        let idx = self.ring_config().index(head);
-        proof! {
-            self.index_in_ring(head, unified_front_ticket(self, *active, *reader));
-        }
-        idx
     }
 
     /// Borrows the first item if its slot is published.
@@ -3654,7 +3591,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
-    #[inline(always)]
+    #[inline]
     #[verus_verify(spinoff_prover)]
     unsafe fn sc_drain_step<F: FnMut(T), G: FnMut(&T) -> bool>(
         core: &Core<T, S>,
@@ -3899,7 +3836,7 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
-    #[inline(always)]
+    #[inline]
     #[verus_verify(spinoff_prover)]
     unsafe fn sc_transfer_step<K: Sink<T>, I: FnMut(&T)>(
         core: &Core<T, S>,
@@ -4134,7 +4071,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> ScPollSlotAttempt<T, S> for Core<T, S> {
-    #[inline(always)]
+    #[inline]
     #[allow(
         clippy::too_many_arguments,
         reason = "ghost witnesses erase from native Rust"
@@ -4563,7 +4500,7 @@ impl<T, S: SlotStorage<T>> ScPollSlotAttempt<T, S> for Core<T, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
-    #[inline(always)]
+    #[inline]
     #[allow(
         clippy::too_many_arguments,
         reason = "ghost witnesses erase from native Rust"
@@ -5013,7 +4950,7 @@ impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
-    #[inline(always)]
+    #[inline]
     #[allow(
         clippy::too_many_arguments,
         reason = "ghost witnesses erase from native Rust"
@@ -5632,7 +5569,7 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
-    #[inline(always)]
+    #[inline]
     #[allow(
         clippy::too_many_arguments,
         clippy::unnecessary_unwrap,
