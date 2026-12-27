@@ -10,6 +10,8 @@ use crate::atomics::thread_random;
 use crate::atomics::thread_random::RandomStep;
 pub use drains::PartitionedConsumer;
 pub use layout::{PartitionRefusal, PartitionedQueue};
+#[cfg(verus_keep_ghost)]
+pub use mp_access::{PartitionedMpAccess, PartitionedMpHeads};
 pub use producers::PartitionedProducer;
 pub(super) use trusted::CallbackHistory;
 pub use trusted::DispatchHistory;
@@ -21,6 +23,8 @@ use vstd::std_specs::iter::IteratorSpec;
 mod accessors;
 mod drains;
 mod layout;
+#[cfg(verus_keep_ghost)]
+mod mp_access;
 mod producers;
 mod targeted;
 mod trusted;
@@ -53,7 +57,7 @@ pub type PartitionedPointerMpmcQueue<T> = PartitionedQueue<T, Multi, Multi, Poin
     with Tracked(history): Tracked<&mut DispatchHistory<H, T>> -> step: Ghost<RandomStep>
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Seed(seed)),
+        final(history).events() == old(history).events().push(Dispatch::Seed { seed }),
         step@.after == step@.before.wrapping_add(0x9e37_79b9_7f4a_7c15u64),
         seed == thread_random::mix(step@.after),
     opens_invariants none
@@ -110,6 +114,7 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             producers,
             _identity: self._identity,
             _views: self._views,
+            _initial: Ghost(producers@),
         };
         proof {
             self.producer_view();
@@ -131,6 +136,15 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
                     assert(self.producer_partitions()[i] == self.producers@[i]);
                 };
                 assert(cloned_handle.producer_partitions() =~= self.producer_partitions());
+                assert forall|i: int| 0 <= i < cloned_handle.producers@.len() implies {
+                    &&& (#[trigger] cloned_handle.producers@[i]).same_handle_as(&cloned_handle._initial@[i])
+                    &&& cloned_handle.producers@[i].requested_bounded_capacity().is_none()
+                    &&& cloned_handle._initial@[i].requested_bounded_capacity().is_none()
+                    &&& (Multi::MULTI ==> cloned_handle.producers@[i] == cloned_handle._initial@[i])
+                } by {
+                    cloned_handle.producers@[i].same_handle_refl();
+                    assert(self.producers@[i].requested_bounded_capacity().is_none());
+                };
             }
         }
         cloned_handle
@@ -176,6 +190,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             consumers,
             _identity: self._identity,
             _views: self._views,
+            _initial: Ghost(consumers@),
         };
         proof {
             self.consumer_view();
@@ -197,6 +212,15 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                     assert(self.consumer_partitions()[i] == self.consumers@[i]);
                 };
                 assert(cloned_handle.consumer_partitions() =~= self.consumer_partitions());
+                assert forall|i: int| 0 <= i < cloned_handle.consumers@.len() implies {
+                    &&& (#[trigger] cloned_handle.consumers@[i]).same_handle_as(&cloned_handle._initial@[i])
+                    &&& cloned_handle.consumers@[i].requested_bounded_capacity().is_none()
+                    &&& cloned_handle._initial@[i].requested_bounded_capacity().is_none()
+                    &&& (Multi::MULTI ==> cloned_handle.consumers@[i] == cloned_handle._initial@[i])
+                } by {
+                    cloned_handle.consumers@[i].same_handle_refl();
+                    assert(self.consumers@[i].requested_bounded_capacity().is_none());
+                };
             }
         }
         cloned_handle

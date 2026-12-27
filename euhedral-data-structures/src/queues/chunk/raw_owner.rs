@@ -22,7 +22,7 @@ use vstd::raw_ptr::ptr_ref;
 verus! {
 
 #[allow(dead_code, reason = "the allocation permissions exist only in proofs")]
-pub(in crate::queues) tracked struct ChunkLease<T, S: SlotStorage<T> = TaggedSlot<T>> {
+pub tracked struct ChunkLease<T, S: SlotStorage<T> = TaggedSlot<T>> {
     tracked lease: BoxLease<Chunk<T, S>>,
     tracked points: PointsTo<Chunk<T, S>>,
 }
@@ -53,7 +53,7 @@ impl<T, S: SlotStorage<T>> ChunkLease<T, S> {
         ensures pointer == self.pointer(), pointer.addr() != 0,
     {}
 
-    pub(in crate::queues::chunk) proof fn expose_allocation_identity(&self)
+    pub(in crate::queues) proof fn expose_allocation_identity(&self)
         ensures
             self.allocation_identity().pointer() == self.pointer(),
             self.allocation_identity().initialized_at() == self.initialized_at(),

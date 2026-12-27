@@ -29,7 +29,7 @@ pub(in crate::queues) struct SharedLife;
 impl<R, E, V, A> InvariantPredicate<LifeContext<R, E, V, A>, (LifeParts<R, E, V>, A)> for SharedLife {
     closed spec fn inv(context: LifeContext<R, E, V, A>, state: (LifeParts<R, E, V>, A)) -> bool {
         let life = Life::from_parts(state.0);
-        &&& life.valid() && life.key == context.0 && life.instance == context.1
+        &&& life.valid() && life.loaned_word.is_none() && life.key == context.0 && life.instance == context.1
         &&& (context.2)(life, state.1)
     }
 }
@@ -39,7 +39,7 @@ impl<R, E, V> Life<R, E, V> {
         tracked self, context: LifeContext<R, E, V, A>, tracked protocol: A,
     ) -> (tracked state: (LifeParts<R, E, V>, A))
         requires
-            self.valid(), self.key == context.0, self.instance == context.1,
+            self.valid(), self.loaned_word.is_none(), self.key == context.0, self.instance == context.1,
             (context.2)(self, protocol),
         ensures SharedLife::inv(context, state), Self::from_parts(state.0) == self, state.1 == protocol,
     {
@@ -51,10 +51,15 @@ impl<R, E, V> Life<R, E, V> {
     ) -> (tracked out: (Self, A))
         requires SharedLife::inv(context, state), context.1 == instance,
         ensures
-            out.0.valid(), out.0.key == context.0, out.0.instance == instance,
+            out.0.valid(), out.0.loaned_word.is_none(), out.0.key == context.0, out.0.instance == instance,
             (context.2)(out.0, out.1), out.0 == Self::from_parts(state.0), out.1 == state.1,
     {
         (Self::unpack(state.0, instance), state.1)
+    }
+
+    pub(in crate::queues) closed spec fn spec_pack(self) -> LifeParts<R, E, V> {
+        ((Ghost(self), (self.next, self.tickets)),
+            ((self.reader, (self.marks, self.shelved)), ((self.records, self.links), (self.vacant, self.points))))
     }
 
     pub(in crate::queues) closed spec fn from_parts(parts: LifeParts<R, E, V>) -> Self {
@@ -62,8 +67,27 @@ impl<R, E, V> Life<R, E, V> {
         Self { next, tickets, reader, marks, shelved, records, links, vacant, points, ..snapshot@ }
     }
 
+    pub(in crate::queues) proof fn borrow_reader_parts(tracked parts: &LifeParts<R, E, V>)
+        -> (tracked reader: &GhostVarAuth<Reader<R, E>>)
+        ensures *reader == Self::from_parts(*parts).reader,
+    {
+        &parts.1.0.0
+    }
+
+    pub(in crate::queues) proof fn borrow_point_parts(tracked parts: &LifeParts<R, E, V>, slot: usize)
+        -> (tracked pt: &AtomicPointsTo<V>)
+        requires Self::from_parts(*parts).points.contains_key(slot),
+        ensures *pt == Self::from_parts(*parts).points[slot],
+    {
+        parts.1.1.1.1.tracked_borrow(slot)
+    }
+
+    pub(in crate::queues) proof fn from_parts_spec_pack(self)
+        ensures Self::from_parts(self.spec_pack()) == self,
+    {}
+
     pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: LifeParts<R, E, V>)
-        ensures Self::from_parts(parts) == self,
+        ensures parts == self.spec_pack(), Self::from_parts(parts) == self,
     {
         ((Ghost(self), (self.next, self.tickets)),
             ((self.reader, (self.marks, self.shelved)), ((self.records, self.links), (self.vacant, self.points))))
@@ -80,6 +104,7 @@ impl<R, E, V> Life<R, E, V> {
             key: snapshot.key, consumed: snapshot.consumed, end: snapshot.end, frozen: snapshot.frozen,
             link_view: snapshot.link_view, floor: snapshot.floor, vacated: snapshot.vacated,
             empties: snapshot.empties, messages: snapshot.messages,
+            loaned_word: snapshot.loaned_word,
         }
     }
 }

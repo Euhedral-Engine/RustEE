@@ -103,6 +103,11 @@ impl FreeRoles {
         self.reader matches Some(r) ==> r.1.1.is_none()
     }
 
+    /// The reader the flag holds, if any, has no unified SPSC front parked outside the flag.
+    pub(in crate::queues) closed spec fn reader_front_unparked(&self) -> bool {
+        self.reader matches Some(r) ==> !r.1.0@.front_parked
+    }
+
     /// The end of the idle writer's window.
     pub(in crate::queues) closed spec fn writer_end(&self) -> int { self.writer.unwrap().value().writer()@.end as int }
 
@@ -144,7 +149,8 @@ impl FreeRoles {
         -> (tracked out: (PhysicalReader, Option<ParkingReceipt>))
         requires self.visible_in(view@), !self.locked(), self.holds_reader_role(),
         ensures
-            out.0.id() == self.reader_id(), !out.0@.parked, !out.0@.loaned(),
+            out.0.id() == self.reader_id(), !out.0@.parked, !out.0@.loaned(), !out.0@.taken,
+            !out.0@.front_parked == self.reader_front_unparked(),
             view@.contains(out.0@.seen), out.0@.published == self.first(),
             out.1.is_none() == self.reader_unparked(),
             out.1.is_none() ==> out.0@.at_published_head(),
@@ -174,7 +180,9 @@ impl FreeRoles {
         requires self.visible_in(view@), !self.locked(), self.holds_reader_role(), self.reader_unparked(),
         ensures
             self.has_idle_reader(),
-            out.id() == self.reader_id(), !out@.claimed(), !out@.parked, view@.contains(out@.seen), out@.ticket == self.first(),
+            out.id() == self.reader_id(), !out@.claimed(), !out@.parked, !out@.taken,
+            !out@.front_parked == self.reader_front_unparked(),
+            view@.contains(out@.seen), out@.ticket == self.first(),
     {
         use_type_invariant(&self);
         self.into_reader_and_receipt(view).0
@@ -239,7 +247,7 @@ impl QueueClaim {
             let tracked shared = self.invariant.borrow_mut().tracked_take();
             let tracked state = shared.into_inner();
             let tracked (points, ((authority, available), (reader, ((enrolled, pending), writer)))) = state;
-            let ghost (latest, locked, view, enrolled_id, parking_id) = authority@;
+            let ghost (latest, locked, view, enrolled_id, parking_id, _) = authority@;
             if enrollment.is_some() {
                 let tracked witness = enrollment.tracked_unwrap();
                 witness.binding();

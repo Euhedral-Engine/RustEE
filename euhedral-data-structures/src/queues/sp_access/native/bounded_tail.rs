@@ -46,6 +46,7 @@ impl QueueWord {
             Tracked(writer): Tracked<&PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>
             -> observed: Ghost<LoadData>
         requires
+            shared.is_bounded(),
             self.loc() == if TAIL { shared.constant().window.tail } else { shared.constant().window.epoch },
             writer.id() == shared.constant().writer, old(view)@.contains(writer@.seen),
         ensures
@@ -71,11 +72,12 @@ impl QueueWord {
         proof_decl! { let ghost received; }
         let value;
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => state => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked state = crate::queues::verus::growing_spsc::spsc_borrow_bounded(&spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 let ghost prior = view@;
                 proof {
-                    live_parts_valid(key, state);
+                    live_parts_valid(key, *state);
                     physical_parts_valid(key, state.0);
                     state.1.0.agree(writer);
                 }
@@ -126,6 +128,7 @@ impl QueueWord {
             Tracked(writer): Tracked<&mut PhysicalWriter>, Tracked(view): Tracked<&mut ViewSeen>
             -> receipt: Ghost<StoreData>
         requires
+            shared.is_bounded(),
             self.loc() == shared.constant().window.tail,
             old(writer).id() == shared.constant().writer, !old(writer)@.reserved,
             old(view)@.contains(old(writer)@.seen),
@@ -135,6 +138,8 @@ impl QueueWord {
         ensures
             final(writer).id() == old(writer).id(),
             final(writer)@.end == old(writer)@.end, !final(writer)@.reserved,
+            final(writer)@.initial == old(writer)@.initial,
+            final(writer)@.park_token == old(writer)@.park_token,
             final(writer)@.floor == old(writer)@.floor,
             final(writer)@.pending_refresh.is_none(),
             final(writer)@.seen.contains(final(writer)@.floor.seen),
@@ -143,6 +148,7 @@ impl QueueWord {
             final(writer)@.tickets.tail_word().loc() == self.loc(),
             old(writer)@.tickets.tail_word().loc() == self.loc(),
             final(writer)@.tickets.valid(),
+            final(writer)@.tickets.owns_tail(),
             final(writer)@.tickets.visible(final(view)@),
             final(writer)@.tickets.positions() == (ProducerPositions {
                 tail: old(writer)@.tickets.positions().tail + 2,
@@ -163,7 +169,8 @@ impl QueueWord {
     ) {
         proof_decl! { let ghost published; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => state => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked state = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
                 let ghost key = shared.constant();
                 proof {
                     live_parts_valid(key, state);
@@ -177,13 +184,14 @@ impl QueueWord {
                 let ghost progress = writer@;
                 let ghost seen = view@;
                 proof {
-                    window.tickets.tail.get_timestamp_monotonic(seen, progress.seen);
+                    window.tickets.tail_word().get_timestamp_monotonic(seen, progress.seen);
                     window.tickets.epoch.get_timestamp_monotonic(seen, progress.seen);
                     assert(prior.tickets.visible(seen));
-                    assert(self.0.loc() == window.tickets.tail.loc());
+                    assert(window.tickets.owns_tail());
+                    assert(self.0.loc() == window.tickets.tail.unwrap().loc());
                     assert(window.released == 1);
                 }
-                let Ghost(write) = (self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.tickets.tail));
+                let Ghost(write) = (self.0).store(value, Ordering::Release, Tracked(view), Tracked(window.tickets.tail.tracked_borrow_mut()));
                 proof {
                     window.tickets.record_tail(prior.tickets, seen, view@, value, 1, write);
                     window.commit_tail(key.window, prior.tickets, write, value, 1);
@@ -191,7 +199,9 @@ impl QueueWord {
                     authority.update(writer, WriterProgress {
                         tickets: window.tickets, seen: view@, ..progress
                     });
-                    state = assemble(key, parts, authority, parked, journal);
+                    spsc = crate::queues::verus::growing_spsc::spsc_bounded(
+                        key, assemble(key, parts, authority, parked, journal),
+                    );
                     published = write;
                 }
             });

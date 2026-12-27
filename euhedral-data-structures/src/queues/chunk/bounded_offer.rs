@@ -80,6 +80,8 @@ pub(in crate::queues) open spec fn bounded_offer_finished<T, S: BoundedPublicati
         &&& after.writer@.floor == credit.writer.floor
         &&& after.writer@.end == prior.writer@.end + 1
         &&& after.writer@.seen == seen
+        &&& after.writer@.initial == prior.writer@.initial
+        &&& after.writer@.park_token == prior.writer@.park_token
         &&& after.writer@.tickets.epoch_word() == credit.writer.tickets.epoch_word()
         &&& after.writer@.tickets.positions() == (ProducerPositions {
             tail: credit.writer.tickets.positions().tail + 2,

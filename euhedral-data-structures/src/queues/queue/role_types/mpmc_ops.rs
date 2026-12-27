@@ -306,6 +306,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
                 !physical@.parked,
                 !physical@.loaned(),
                 physical@.at_published_head(),
+                claim@.5 matches Some(prev) ==> prev <= physical@.published,
                 view@.contains(physical@.seen),
                 view@.contains(claim@.2),
                 combined.ledger == access.ledger_id(),

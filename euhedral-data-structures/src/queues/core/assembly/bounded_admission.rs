@@ -49,6 +49,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(actors): Tracked<&mut BoundedActors<T, S>>, Tracked(role): Tracked<&RoleRight>,
             Tracked(view): Tracked<&mut ViewSeen> -> checked: Ghost<BoundedAdmission>
         requires
+            shared.is_bounded(),
             bounded_writer_ready(self, *old(actors), *role, old(view)@),
             shared.constant().window == old(actors).key@,
             shared.constant().writer == old(actors).writer.id(),

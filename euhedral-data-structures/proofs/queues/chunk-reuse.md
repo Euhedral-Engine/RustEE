@@ -89,8 +89,9 @@ publishes LINK while the first item is unread, takes and clears that item,
 then follows LINK at the same logical head. One branch holds the first
 slot of the successor across return of the predecessor and borrows the
 successor through that slot afterward. This claim starts after following
-LINK. The schedule owns both roles and does not establish concurrent MP
-admission. The growing slot loop still needs to supply these rights.
+LINK. On growing SPSC queues, `Core::sc_slot_spsc` and
+`Core::sc_advance_chunk_spsc` now supply these rights end-to-end; concurrent
+MP admission remains separate.
 
 The [cold consumer handoff](../../src/queues/core/assembly/growing_handoff.rs)
 borrows the original predecessor while following its acquired LINK.
@@ -114,9 +115,10 @@ operation rights and preserve each side's view across a handoff. The
 consumer role or multi-consumer claim must carry the return right. The
 producer role or resize claim must carry the allocation right. The
 [Core constructor](../../src/queues/core/assembly.rs) returns the original ring,
-its two distinct idle rights, and their initialization view to checked callers.
-Public growing queue construction still needs to assign those rights to their
-roles. The recycler's predicate is the live one: the ring accepts a chunk only
+its two distinct idle rights, and their initialization view to checked callers,
+and SPSC growing construction assigns the allocation right to the single
+producer (`ProducerCursor`) and the return right to the single consumer
+(`ConsumerCursor`). The recycler's predicate is the live one: the ring accepts a chunk only
 if it has the queue's slot count and carries a sealed vacancy packet. The
 packet holds the latest EMPTY history and uninitialized payload of every slot
 of the chunk, the null successor history and the chunk's original entry marker,
@@ -136,11 +138,10 @@ because the equation has to hold for the pool it already holds. If the consumer
 path later needs the kind itself, it must be carried in the recycler custody,
 not read from that existential. The consumer builds the packet when it retires the predecessor, and the pop hands the
 chunk out with the view it was sealed at, so the allocator can recover the
-packet for that exact chunk. Allocation itself is proven (see below); the
-resize caller is not composed yet, and the growing slot loop that calls the
-allocator and `Growing::link` in production is not built. The return and
-allocation roles must retain their side rights through handoff and final
-cleanup.
+packet for that exact chunk. Single-producer growth (`Growing::sp_grow`) and
+single-consumer `LINK` retirement (`Core::sc_advance_chunk_spsc`) are composed
+and verified end-to-end; multi-producer resize composition and exclusive
+`Core::drop` cleanup remain separate obligations.
 
 The linked handoff fixture (`core/linked_handoff.rs`) uses the unbounded
 receiver returned by `Core::growing`. For a drained predecessor it runs one
@@ -168,11 +169,10 @@ intact. Reading LINK transfers the tag and claim once. The consumer uses
 its own entry token and the acquired view to retire the marker. Only
 then does the fixture compare both witnesses to the physical write.
 
-The store proof covers both tag representations. The shared read covers
-the byte tag. The fixture still provides the predecessor lease, payload
-cell, remaining vacancies, successor word and staged successor separately.
-The public growing loop still needs to obtain those rights while earlier
-payloads may be live and retry the same head after following LINK.
+The store proof covers both tag representations, and `Core::sc_slot_spsc` with
+`Core::sc_advance_chunk_spsc` composes both byte-tag and compact-pointer `LINK`
+handoffs while earlier payloads may be live, retrying the same head at most once
+after advancing to the successor chunk.
 
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is

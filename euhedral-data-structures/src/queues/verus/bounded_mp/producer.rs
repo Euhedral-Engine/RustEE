@@ -11,6 +11,7 @@ use super::state::{
     EpochSample, HeadObs, MpLife, TailSample, counter_words_inv, expose_pred, full_window,
     ledger_inv, life_inv,
 };
+use crate::queues::chunk::SlotStorage;
 use crate::queues::chunk::bounded_mp_slot::{BoundedMpSlotSpec, LinkWord};
 use crate::queues::chunk::empty_slots::sealed::Sealed;
 use crate::queues::queue_utils::{INCREMENT, RESIZING};
@@ -95,7 +96,7 @@ pub(in crate::queues) type TailCasRest<T, S> = (
 );
 
 #[allow(private_bounds, reason = "bounded multi-producer slot spec stays inside crate::queues")]
-impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
+impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
     pub(in crate::queues) proof fn borrow_tail_pt<'a>(
         tracked &self,
         tracked state: &'a BoundedMpState<T, S>,
@@ -106,7 +107,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             *pt == state.1.0.0.0.0,
     {
         self.expose_fields();
-        expose_pred(self.inv.constant(), *state);
+        expose_pred(self.key(), *state);
         reveal(counter_words_inv);
         &state.1.0.0.0.0
     }
@@ -137,7 +138,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             new_view.contains(self.base_view()),
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         expose_pred(key, state);
         reveal(counter_words_inv);
         let tracked (ledger_state, ((words, (logs, meta)), life_state)) = state;
@@ -184,7 +185,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             *pt == state.1.0.0.1.0.0,
     {
         self.expose_fields();
-        expose_pred(self.inv.constant(), *state);
+        expose_pred(self.key(), *state);
         reveal(counter_words_inv);
         &state.1.0.0.1.0.0
     }
@@ -219,7 +220,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             tail_sample.snap.1@.pos <= out.1.snap.1@.pos,
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         expose_pred(key, state);
         reveal(counter_words_inv);
         let tracked (ledger_state, ((words, (logs, meta)), life_state)) = state;
@@ -281,7 +282,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             *pt == state.1.0.0.1.1.0,
     {
         self.expose_fields();
-        expose_pred(self.inv.constant(), *state);
+        expose_pred(self.key(), *state);
         reveal(counter_words_inv);
         HeadRight::original_word(state.1.0.0.1.1);
         &state.1.0.0.1.1.0
@@ -313,7 +314,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             new_view.contains(self.base_view()),
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         expose_pred(key, state);
         reveal(counter_words_inv);
         HeadRight::original_word(state.1.0.0.1.1);
@@ -399,7 +400,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             }),
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         expose_pred(key, state);
         reveal(counter_words_inv);
         let tracked (ledger_state, ((words, (logs, meta)), life_state)) = state;
@@ -475,7 +476,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             out.1@.observes(self.ledger_id(), self.queue_id(), self.capacity()),
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         expose_pred(key, state);
         reveal(counter_words_inv);
         reveal(ledger_inv);
@@ -634,23 +635,36 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
         epoch_value_fixes_position_from(old_epochs, old_epoch_pt, current, es, read_stamp);
         assert(old_epochs.positions()[read_stamp] == epoch_pos);
 
-        let ghost covering = covering_in_view(tails, tail_pt, head, old_view, head_ev);
-        tails.positions_cover(tail_pt);
-        assert(tail_pt.hist().contains_timestamp(covering));
-        let ghost credit = tail_write_credit(tails, tail_pt, old_epochs, old_epoch_pt, key.window_width(), covering);
-        old_epoch_pt.get_timestamp_monotonic(old_view, tail_pt.hist().thread_view(covering));
-        assert(seen_by(old_epoch_pt, old_view, credit));
-        assert(credit <= read_stamp);
-        if credit < read_stamp {
-            assert(old_epochs.positions()[credit] <= old_epochs.positions()[read_stamp]);
-        }
-        assert(head_pos <= tails.positions()[covering]);
-        assert(head_pos <= epoch_pos);
-
-        assert(epoch_pos - head_pos < TICKET_PERIOD);
-        exact_observed_head_distance(current, head_val, epoch_pos, head_pos);
-        assert(0 <= epoch_pos - head_pos < key.window_width());
-        assert(epoch_pos < new_pos);
+        assert(
+            head_pos <= epoch_pos
+            && 0 <= epoch_pos - head_pos < key.window_width()
+            && epoch_pos < new_pos
+            && new_pos <= tails.positions()[tails.tip()] + key.window_width()
+            && new_pos % 2 == 0
+        ) by {
+            let ghost covering = covering_in_view(tails, tail_pt, head, old_view, head_ev);
+            tails.positions_cover(tail_pt);
+            assert(tail_pt.hist().contains_timestamp(covering));
+            let ghost credit = tail_write_credit(tails, tail_pt, old_epochs, old_epoch_pt, key.window_width(), covering);
+            old_epoch_pt.get_timestamp_monotonic(old_view, tail_pt.hist().thread_view(covering));
+            assert(seen_by(old_epoch_pt, old_view, credit));
+            assert(credit <= read_stamp);
+            if credit < read_stamp {
+                assert(old_epochs.positions()[credit] <= old_epochs.positions()[read_stamp]);
+            }
+            assert(head_pos <= tails.positions()[covering]);
+            assert(head_pos <= epoch_pos);
+            assert(epoch_pos - head_pos < TICKET_PERIOD);
+            exact_observed_head_distance(current, head_val, epoch_pos, head_pos);
+            assert(0 <= epoch_pos - head_pos < key.window_width());
+            assert(epoch_pos < new_pos);
+            assert(covering <= tails.tip());
+            if covering < tails.tip() {
+                assert(tails.positions()[covering] < tails.positions()[tails.tip()]);
+            }
+            assert(new_pos <= tails.positions()[tails.tip()] + key.window_width());
+            assert(new_pos % 2 == 0);
+        };
 
         renewal_fits_from_head(
             tails, tail_pt, old_epochs, old_epoch_pt, head, key.window_width(),
@@ -667,12 +681,6 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             old_epoch_pt, epoch_pt, old_view, epoch_ev,
             next_epoch, event, new_pos,
         );
-        assert(covering <= tails.tip());
-        if covering < tails.tip() {
-            assert(tails.positions()[covering] < tails.positions()[tails.tip()]);
-        }
-        assert(new_pos <= tails.positions()[tails.tip()] + key.window_width());
-        assert(new_pos % 2 == 0);
         epoch_append_keeps(
             tails, tail_pt, old_epochs, old_epoch_pt, key.window_width(),
             *epochs, epoch_pt, next_epoch, write_stamp, event.store_message_view, new_pos,
@@ -880,7 +888,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             ),
     {
         self.expose_fields();
-        expose_pred(self.inv.constant(), state);
+        expose_pred(self.key(), state);
         reveal(counter_words_inv);
         let tracked (ledger_state, ((words, logs_meta), life_state)) = state;
         let tracked (tail_pair, ((epoch_pt, old_epochs), head_parts)) = words;
@@ -951,7 +959,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             }),
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         let tracked (ledger_state, ((tail_pair, (epochs, head_parts)), (logs, meta), life_state)) = rest;
         let ghost old_epochs = epochs;
         let tracked (tail_pt, Ghost(tails)) = tail_pair;
@@ -1074,7 +1082,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             },
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         let tracked (ledger_state, ((tail_pair, (mut epochs, head_parts)), (logs, meta), life_state)) = rest;
         let ghost old_epochs = epochs;
         let tracked (tail_pt, Ghost(tails)) = tail_pair;
@@ -1138,7 +1146,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             ),
     {
         self.expose_fields();
-        expose_pred(self.inv.constant(), state);
+        expose_pred(self.key(), state);
         reveal(counter_words_inv);
         let tracked (ledger_state, ((words, logs_meta), life_state)) = state;
         let tracked ((tail_pt, old_tails), ep_head) = words;
@@ -1186,7 +1194,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             out.1@.positions().contains_key(tail_ev.observation().stamp),
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         let tracked (ledger_state, ((tails, ep_head), (logs, meta), life_state)) = rest;
         let ghost old_tails = tails;
         let tracked (mut tail_log, rest_logs) = logs;
@@ -1282,7 +1290,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
     {
         self.expose_fields();
         shared_cred.id_is_instance();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         let tracked (
             (((mut ledger_window, mut right_specs), (mut activated, (mut win_log, Ghost(mut items))))),
             ((mut tails, ((epoch_pt, Ghost(epochs)), head_parts)),
@@ -1638,6 +1646,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             out.2@.1 == state.1.1.0,
             out.2@.0 == Life::from_parts(out.2@.1),
             out.2@.0.valid(),
+            out.2@.0.loaned_word.is_none(),
             out.2@.0.key == self.key().life_key,
             out.2@.0.instance == self.key().life_instance,
             out.1.without_word(out.2@.0, self.key().life_key.index(position)),
@@ -1645,7 +1654,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             out.0.loc() == self.key().slots[self.key().life_key.index(position) as int].link_location(),
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         expose_pred(key, state);
         reveal(life_inv);
         let tracked (ledger_state, (counters, (life_parts, readers))) = state;
@@ -1697,12 +1706,13 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
                 self.key().slots, self.key().life_key.index(claim.position), parts, point,
                 FrontMessage { stamp: store.timestamp, word, message: store.message_view },
             ),
+            store.message_view.contains(S::parts_thread_view(parts)),
         ensures
             BoundedMpPred::inv(self.key(), out.0),
             out.1@.transfers(self.ledger_id(), self.queue_id(), self.capacity(), claim.occ),
     {
         self.expose_fields();
-        let ghost key = self.inv.constant();
+        let ghost key = self.key();
         expose_pred(key, (rest.0, (rest.1.0, (before_parts, rest.1.1))));
         reveal(life_inv);
         reveal(ledger_inv);
@@ -1781,7 +1791,24 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
             (counters, (life.pack(), readers)),
         );
-        assert(life_inv(key, new_state.1.1));
+        assert(life_inv(key, new_state.1.1)) by {
+            assert forall|p: int| #[trigger] life.records.contains_key(p) implies {
+                &&& life.message(p) matches Some(msg)
+                &&& (msg.message.contains(S::parts_thread_view(life.records[p]))
+                    || (p == life.consumed && life.floor.contains(S::parts_thread_view(life.records[p]))))
+            } by {
+                if p == position {
+                    assert(life.message(p) == Some(FrontMessage { stamp: store.timestamp, word, message: store.message_view }));
+                    assert(life.records[p] == parts);
+                } else {
+                    assert(before.records.contains_key(p));
+                    assert(life.records[p] == before.records[p]);
+                    assert(life.message(p) == before.message(p));
+                    assert(life.consumed == before.consumed);
+                    assert(life.floor == before.floor);
+                }
+            };
+        };
         assert(ledger_inv(key, new_state.0, life)) by {
             reveal(ledger_inv);
             assert(ledger_window.instance_id() == key.ledger.id());

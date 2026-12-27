@@ -37,11 +37,11 @@ pub(in crate::queues) trait BoundedConsume<T>: BoundedRead<T> {
         requires
             Self::matches_reader(core, *old(reader)),
             role.matches(&core.role_fields().consumer_flag()),
-            !old(reader)@.parked, held.is_some() == credit.is_some(),
+            !old(reader)@.parked, !old(reader)@.taken, held.is_some() == credit.is_some(),
             if let Some(front) = held {
                 Self::held_ready(core, front, *old(reader), old(view)@)
             } else {
-                old(reader)@.at_published_head()
+                old(reader)@.at_published_head() && !old(reader)@.republished && !old(reader)@.front_parked
             },
             old(view)@.contains(role.required_view()), old(view)@.contains(old(reader)@.seen),
             core.initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
@@ -84,6 +84,7 @@ pub(in crate::queues) trait BoundedConsume<T>: BoundedRead<T> {
                 &&& next.physical()@.published == lease.physical()@.published
                 &&& next.physical()@.ticket == lease.physical()@.ticket
                 &&& next.physical()@.claim == lease.physical()@.claim
+                &&& next.physical()@.front_parked == lease.physical()@.front_parked
                 &&& next.physical()@.seen == lease.physical()@.seen
                 &&& next.required_view() == lease.required_view()
                 &&& if lease.parking_receipt() matches Some(receipt) && receipt.mark().is_some() {

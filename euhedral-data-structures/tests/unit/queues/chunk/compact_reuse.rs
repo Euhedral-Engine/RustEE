@@ -34,7 +34,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
     requires
         protocol.matches_core(core), protocol.window_key().cells.len() == 2,
         writer.id() == protocol.writer_id(), old(reader).id() == protocol.reader_id(),
-        old(reader)@.at_published_head(), !old(reader)@.parked,
+        old(reader)@.at_published_head(), !old(reader)@.republished, !old(reader)@.front_parked, !old(reader)@.parked,
         producer.matches(&core.role_fields().producer_flag()),
         consumer.matches(&core.role_fields().consumer_flag()),
         old(seen)@.contains(producer.required_view()), old(seen)@.contains(consumer.required_view()),
@@ -61,7 +61,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
         events.1@@.tickets.valid(), events.1@@.tickets.visible(events.1@@.seen),
         !events.1@@.reserved, events.1@@.pending_refresh.is_none(),
         final(reader)@.ticket == events.1@@.end,
-        final(reader)@.at_published_head(), !final(reader)@.parked,
+        final(reader)@.at_published_head(), !final(reader)@.republished, !final(reader)@.front_parked, !final(reader)@.parked,
         final(reader)@.seen == final(seen)@,
         final(seen)@.contains(old(seen)@), final(seen)@.contains(events.1@@.seen),
         ({

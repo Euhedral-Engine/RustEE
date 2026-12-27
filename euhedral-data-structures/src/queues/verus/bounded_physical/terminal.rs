@@ -73,7 +73,7 @@ proof fn prepare_cells<R: Objective, E: Objective, V>(
     requires
         PhysicalInterval::inv(key, parts),
         Window::from_parts(parts.0).reservation().is_none(),
-        reader.id() == key.reader, reader@.claimed() ==> !reader@.loaned(),
+        reader.id() == key.reader, !reader@.taken, !reader@.front_parked, reader@.claimed() ==> !reader@.loaned(),
         seen.contains(key.initial), seen.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
             ==> seen.contains(parts.1.1.0@[i].1.message),
@@ -147,7 +147,7 @@ pub(in crate::queues) proof fn prepare_terminal<R: Objective, E: Objective, V>(
     requires
         PhysicalInterval::inv(key, parts),
         Window::from_parts(parts.0).reservation().is_none(),
-        reader.id() == key.reader, !reader@.claimed(),
+        reader.id() == key.reader, !reader@.claimed(), !reader@.taken, !reader@.front_parked,
         seen.contains(key.initial), seen.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
             ==> seen.contains(parts.1.1.0@[i].1.message),
@@ -170,7 +170,7 @@ pub(in crate::queues) proof fn prepare_terminal_claimed<R: Objective, E: Objecti
     requires
         PhysicalInterval::inv(key, parts),
         Window::from_parts(parts.0).reservation().is_none(),
-        reader.id() == key.reader, reader@.claimed(), !reader@.loaned(),
+        reader.id() == key.reader, reader@.claimed(), !reader@.taken, !reader@.front_parked, !reader@.loaned(),
         seen.contains(key.initial), seen.contains(reader@.seen),
         forall |i: usize| #[trigger] parts.1.1.0@.contains_key(i)
             ==> seen.contains(parts.1.1.0@[i].1.message),

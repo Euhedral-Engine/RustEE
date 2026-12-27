@@ -128,14 +128,38 @@ const _: fn() = || {
             candidate = "mod existing {\n}\n" + self.check.replace(marker, probes)
             check.write_text(candidate)
             found = {
+                ("euhedral-data-structures/src/queues/chunk/unified_consumer/proof_types.rs", "UnifiedBmpHeld"),
+                ("euhedral-data-structures/src/queues/chunk/unified_consumer/proof_types.rs", "UnifiedMpHeld"),
+                ("euhedral-data-structures/src/queues/chunk/unified_consumer/proof_types.rs", "UnifiedObserveOut"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "BoundedStart"),
+                ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "GrowingDetached"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "GrowingStart"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "InitialQueueWords"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation/handles.rs", "BoundedActors"),
                 ("euhedral-data-structures/src/queues/core/assembly/activation/handles.rs", "BoundedHandleStart"),
                 ("euhedral-data-structures/src/queues/core/assembly/chunk_link.rs", "SlotRight"),
+                (
+                    "euhedral-data-structures/src/queues/core/assembly/growing_protocol/consumer_cursor.rs",
+                    "ConsumerCursor",
+                ),
+                (
+                    "euhedral-data-structures/src/queues/core/assembly/growing_protocol/consumer_cursor.rs",
+                    "SpscActiveFront",
+                ),
+                (
+                    "euhedral-data-structures/src/queues/core/assembly/growing_protocol/cursor.rs",
+                    "ProducerCursor",
+                ),
+                ("euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs", "MpActiveFront"),
+                ("euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs", "MpStartBundle"),
+                ("euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs", "UnifiedActiveFront"),
+                ("euhedral-data-structures/src/queues/core/assembly/single_producer/state.rs", "CursorBody"),
                 ("euhedral-data-structures/src/queues/core/initial_chunk.rs", "InitialChunk"),
                 ("euhedral-data-structures/src/queues/sp_access/verus/multi_producer/custody.rs", "ChunkGenerations"),
+                (
+                    "euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live_consumer_transitions.rs",
+                    "MpCrossLinkRetirement",
+                ),
             }
             for file, _ in found:
                 declared = root / file

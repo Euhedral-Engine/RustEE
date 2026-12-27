@@ -5,6 +5,9 @@ use euhedral_weak_memory::atomic_weak::{PAtomicWeakPtr, PAtomicWeakU8};
 use vstd::prelude::*;
 
 mod bounded_consumer;
+pub(in crate::queues) mod mp_consume;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod mp_consumer_window;
 pub(in crate::queues) mod returned;
 mod tagged_release;
 
@@ -60,9 +63,9 @@ verus! {
 broadcast use {group_thread_view_axioms, group_view_history};
 
 #[repr(transparent)]
-pub(super) struct ByteTag { atomic: PAtomicWeakU8 }
+pub(super) struct ByteTag { pub(super) atomic: PAtomicWeakU8 }
 impl ByteTag {
-    pub(super) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
+    pub(super) open spec fn loc(&self) -> CellId { self.atomic.loc() }
 
     #[inline(always)]
     pub(super) fn raw_atomic(&self) -> (atomic: &PAtomicWeakU8)
@@ -195,7 +198,7 @@ impl ByteTag {
     pub(super) fn publish_link<T>(&self) {
         #[allow(unused_variables, reason = "the receipts erase from native Rust")]
         let receipts = verus_exec_expr! { native::publish_byte_link::<T>(
-            &self.atomic, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
+            &self.atomic, Tracked(point), Tracked(view), Tracked(staged), Ghost(*successor), Ghost(vacant),
         ) };
         proof_with! { |= receipts }
         ()
@@ -287,6 +290,7 @@ impl ByteTag {
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
             -> receipt: Ghost<FrontRead<u8>>
         requires
+            shared.is_bounded(),
             reader.id() == shared.constant().reader, !reader@.claimed(), !reader@.parked,
             old(view)@.contains(reader@.seen),
             shared.constant().index(reader@.ticket) < shared.constant().window.cells.len(),
@@ -304,13 +308,14 @@ impl ByteTag {
         proof_decl! { let ghost receipt; }
         let result = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = crate::queues::verus::growing_spsc::spsc_borrow_bounded(&spsc, shared.spsc_key());
                 let tracked state = &live.0;
                 let ghost key = shared.constant();
                 let ghost index = key.index(reader@.ticket);
                 let ghost before = view@;
                 proof {
-                    live_parts_valid(key, live);
+                    live_parts_valid(key, *live);
                     physical_parts_valid(key, *state);
                     state.1.1.1.0.0.agree(reader);
                     assert(index < key.window.cells.len());
@@ -343,9 +348,9 @@ impl ByteTag {
 
 verus! {
 #[repr(transparent)]
-pub(super) struct PointerTag { atomic: PAtomicWeakPtr<u8> }
+pub(super) struct PointerTag { pub(super) atomic: PAtomicWeakPtr<u8> }
 impl PointerTag {
-    pub(super) closed spec fn loc(&self) -> CellId { self.atomic.loc() }
+    pub(super) open spec fn loc(&self) -> CellId { self.atomic.loc() }
 
     #[inline(always)]
     pub(super) fn raw_atomic(&self) -> (atomic: &PAtomicWeakPtr<u8>)
@@ -511,7 +516,7 @@ impl PointerTag {
     pub(super) fn publish_link<T>(&self, marker: *mut u8) {
         #[allow(unused_variables, reason = "the receipts erase from native Rust")]
         let receipts = verus_exec_expr! { native::publish_pointer_link::<T>(
-            &self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant),
+            &self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged), Ghost(*successor), Ghost(vacant),
         ) };
         proof_with! { |= receipts }
         ()
@@ -570,6 +575,7 @@ impl PointerTag {
             Tracked(reader): Tracked<&PhysicalReader>, Tracked(view): Tracked<&mut ViewSeen>
             -> receipt: Ghost<FrontRead<*mut u8>>
         requires
+            shared.is_bounded(),
             reader.id() == shared.constant().reader, !reader@.claimed(), !reader@.parked,
             old(view)@.contains(reader@.seen),
             shared.constant().index(reader@.ticket) < shared.constant().window.cells.len(),
@@ -587,13 +593,14 @@ impl PointerTag {
         proof_decl! { let ghost receipt; }
         let result = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(shared.inner() => live => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
+                let tracked live = crate::queues::verus::growing_spsc::spsc_borrow_bounded(&spsc, shared.spsc_key());
                 let tracked state = &live.0;
                 let ghost key = shared.constant();
                 let ghost index = key.index(reader@.ticket);
                 let ghost before = view@;
                 proof {
-                    live_parts_valid(key, live);
+                    live_parts_valid(key, *live);
                     physical_parts_valid(key, *state);
                     state.1.1.1.0.0.agree(reader);
                     assert(index < key.window.cells.len());
@@ -683,7 +690,7 @@ impl<T> LinkPublisher for TaggedSlot<T> {
                 let tracked (owners, mut point) = take_vacant(shared.constant(), state, writer);
                 let (Tracked(publication), Tracked(producer)) = native::publish_byte_link::<C>(
                     &self.state.atomic, Tracked(&mut point), Tracked(view),
-                    Tracked(staged), Tracked(successor), Ghost(vacant),
+                    Tracked(staged), Ghost(*successor), Ghost(vacant),
                 );
                 proof {
                     made = publication;
@@ -738,7 +745,7 @@ impl<T: CompactPointer> LinkPublisher for PointerSlot<T> {
                 let tracked (owners, mut point) = take_vacant(shared.constant(), state, writer);
                 let (Tracked(publication), Tracked(producer)) = native::publish_pointer_link::<C>(
                     &self.ptr.atomic, marker, Tracked(&mut point), Tracked(view),
-                    Tracked(staged), Tracked(successor), Ghost(vacant),
+                    Tracked(staged), Ghost(*successor), Ghost(vacant),
                 );
                 proof {
                     made = publication;

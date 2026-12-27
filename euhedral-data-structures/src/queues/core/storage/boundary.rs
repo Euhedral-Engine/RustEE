@@ -66,8 +66,13 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
             publication.1@.order == Ordering::Release,
             store_release(old(right).word(), final(right).word(), old(view)@, final(view)@,
                 head, publication.1@.timestamp, publication.1@.message_view),
+            publication.1@.message_view.contains(followed.after()),
         opens_invariants none
         no_unwind
+    )]
+    #[allow(
+        dead_code,
+        reason = "legacy boundary step retained for unit proof clients"
     )]
     pub(in crate::queues) unsafe fn advance_chunk_boundary(
         &self,
@@ -83,6 +88,11 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
             proof_with! { Tracked(right), Tracked(view), Tracked(cursor), Tracked(entry) =>
             (Tracked(boundary), Ghost(write)) }
             self.head.publish_boundary(head);
+        }
+        proof_decl! {
+            broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+            ThreadView::contains_strict_contains(write.message_view, old(view)@);
+            ThreadView::contains_trans(write.message_view, old(view)@, followed.after());
         }
         proof_with! { |= (Tracked(boundary), Ghost(write)) }
         ()
@@ -140,6 +150,10 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
             },
         opens_invariants none
         no_unwind
+    )]
+    #[allow(
+        dead_code,
+        reason = "legacy entry publication retained for unit proof clients"
     )]
     pub(in crate::queues) unsafe fn publish_successor_entry(&self, next: *mut Chunk<T, S>) {
         // SAFETY: The installed head cursor keeps the matched successor allocation live.

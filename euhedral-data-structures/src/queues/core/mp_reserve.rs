@@ -2,9 +2,8 @@
 //! Verified bounded multi-producer reservation and offer operations on `Core`.
 
 use super::assembly::BoundedMpCoreLoan;
-use super::{Core, QueueWord, TaggedSlot};
+use super::{Core, QueueWord, SlotStorage, TaggedSlot};
 use crate::queues::chunk::bounded_mp_ops::BoundedMpSlot;
-use crate::queues::chunk::bounded_mp_slot::BoundedMpSlotSpec;
 use crate::queues::chunk::bounded_mp_types::{
     BoundedMpAccess, ClaimReceipt, OwnsOccurrence, QueueShared, Refusal, Reservation,
 };
@@ -26,7 +25,7 @@ pub(in crate::queues) type BoundedMpOfferOutcome<T> = (
     Tracked<Option<OwnsOccurrence<T>>>,
 );
 
-impl<T, S: BoundedMpSlotSpec<T>> Core<T, S> {
+impl<T, S: SlotStorage<T>> Core<T, S> {
     /// Retries bounded multi-producer tail reservation until it claims a slot or witnesses full.
     #[inline(always)]
     #[allow(

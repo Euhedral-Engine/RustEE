@@ -51,7 +51,7 @@ pub(in crate::queues) closed spec fn producer_state(
 
 /// The creation order and singleton writes required to start the multi-producer histories.
 pub(in crate::queues) open spec fn ready_for_mp(tickets: ProducerTickets, head: HeadRight, view: ThreadView) -> bool {
-    &&& tickets.valid() && tickets.positions().pending.is_none() && tickets.positions().current.is_none()
+    &&& tickets.valid() && tickets.owns_tail() && tickets.positions().pending.is_none() && tickets.positions().current.is_none()
     &&& tickets.tail_word().hist().is_singleton(tickets.positions().tail_stamp,
         (tickets.tail_word().hist().value(tickets.positions().tail_stamp),
          tickets.tail_word().hist().thread_view(tickets.positions().tail_stamp)))
@@ -129,13 +129,18 @@ pub(in crate::queues) proof fn producer_state_start(
     words
 }
 
-/// The validity of the three histories, for the native calls that take it.
+/// The validity and coherence of the three histories, for the native calls that take it.
 pub(in crate::queues) proof fn producer_state_valid(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
     epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, view: ThreadView,
 )
     requires producer_state(tails, tail, epochs, epoch, head, window, view),
-    ensures tails.valid(tail), epochs.valid(epoch), head.valid(),
+    ensures
+        tails.valid(tail),
+        epochs.valid(epoch),
+        head.valid(),
+        coherent(tails, tail, epochs, epoch, window),
+        head_covered(tails, tail, head),
 {
 }
 

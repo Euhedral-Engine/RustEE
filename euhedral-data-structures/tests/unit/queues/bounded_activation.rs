@@ -183,10 +183,10 @@ fn the_bounded_compact_handles_share_the_installed_original_slots<T: CompactPoin
 }
 
 #[verus_verify]
-fn the_multi_producer_constructor_keeps_its_detached_start() {
+fn the_multi_producer_constructor_attaches_its_live_protocol() {
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked _producer_seen; let tracked consumer_seen; let tracked start; }
-    let (queue, producer, consumer) = {
+    let (queue, _producer, consumer) = {
         proof_with! { => (Tracked(_producer_seen), Tracked(consumer_seen), Tracked(start)) }
         Queue::<u64, Multi, Single>::bounded_with_handles(3)
     };
@@ -194,14 +194,15 @@ fn the_multi_producer_constructor_keeps_its_detached_start() {
         single_requires_exclusive_ownership();
         multi_permits_shared_ownership();
         assert(queue.consumer_here(&consumer) && consumer.can_use(consumer_seen@));
-        queue.bound_handle_start_at_core(3, &start, &producer, &consumer);
-        assert(queue.arc() == consumer.arc());
-        assert(start.detached.is_some() && start.attached.is_none());
-        let tracked detached = start.detached.tracked_unwrap();
-        assert(queue.arc().without_bounded_protocol());
-        let tracked (_, _, producer, head, _, _, _, _) = queue.arc().into_bounded_mp_start(3, detached);
-        assert(producer.positions().head == head.word().loc());
-        assert(producer.positions().window == 6);
+        assert(queue.mp_ready());
+        assert(consumer.mp_attached_at(consumer_seen@));
+        assert(consumer.mp_consumed() == 0 && !consumer.mp_held_peek());
+        queue.open_bounded_with_handles(3, &start, &consumer);
+        assert(start.attached.is_none() && start.detached.is_none());
+        let tracked (session, _budget, _obs, _head, _view) =
+            queue.start_live_mp_bounded_with_handles(3, start, &consumer);
+        assert(session.is_bounded());
+        assert(session.window() == 6);
     }
 }
 
@@ -424,6 +425,9 @@ fn the_initially_free_producer_offers_with_its_original_bounded_writer<
             let ghost role = producer.carried().unwrap();
             let ghost flag = queue.arc().role_fields().producer_flag();
             lease.valid_progress(flag.id(), role.stamp());
+            let tracked auth_credit = vstd::invariant::create_open_invariant_credit();
+            queue.bind_spsc_ready();
+            producer.authenticate_spsc(auth_credit);
             assert(lease.progress().head() == original.key@.head);
             assert(view@.contains(lease.progress().required_view()));
             let ghost prior = BoundedActors {

@@ -148,4 +148,33 @@ pub(in crate::queues) proof fn recover<R, E, V, A>(
         link, rest, points: handoff.points, empties: handoff.empties, message: handoff.message,
     })
 }
+
+/// Reunites the consumer's `remaining(total)` share, the LINK slot's released share, and every
+/// other slot's vacant share into the exclusive allocation resource `A` and unwrapped vacancies.
+pub(in crate::queues) proof fn recover_mp<E, A>(
+    link_slot: usize,
+    total: nat,
+    tracked mut reader: Frac<A>,
+    tracked link_share: Released<Frac<A>>,
+    tracked vacancies: Map<usize, Guarded<E, A>>,
+    tracked seen: ViewSeen,
+) -> (tracked out: (A, Map<usize, E>))
+    requires
+        link_slot < total <= usize::MAX,
+        reader.frac() == remaining(total),
+        lends(reader.resource(), reader.id(), link_slot, link_share, seen@),
+        forall |i: usize| #[trigger] vacancies.contains_key(i) <==> i < total && i != link_slot,
+        forall |i: usize| #[trigger] vacancies.contains_key(i) ==>
+            lends(reader.resource(), reader.id(), i, vacancies[i].1, seen@),
+    ensures
+        out.0 == reader.resource(),
+        forall |i: usize| #[trigger] out.1.contains_key(i) <==> i < total && i != link_slot,
+        forall |i: usize| #[trigger] out.1.contains_key(i) ==> out.1[i] == vacancies[i].0,
+{
+    let tracked combined = loan::receive(link_share, seen);
+    let tracked (rest_share, unwrapped) = reunite(link_slot, total, combined, vacancies, total, seen);
+    reader.combine(rest_share);
+    let tracked (resource, _) = reader.take_resource();
+    (resource, unwrapped)
+}
 }

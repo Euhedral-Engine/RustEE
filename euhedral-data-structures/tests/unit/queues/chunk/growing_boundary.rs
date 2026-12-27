@@ -102,7 +102,7 @@ fn publish_before_link(slot: &TaggedSlot<u64>) {
         Tracked(seen): Tracked<&mut ViewSeen> -> prior_slot_seen: Ghost<ThreadView>
     requires
         slots_seq.len() == 2, slots_seq[0] == *slot,
-        old(life).valid(), old(life).consumed == 0, old(life).state(0) == PosState::Published,
+        old(life).valid(), old(life).loaned_word.is_none(), old(life).consumed == 0, old(life).state(0) == PosState::Published,
         old(life).key == guarded_key(
             tagged_key(slots_seq, 0, old(life).key.initial, old(life).key.registry, old(reader).id()), owner.resource(), owner.id()),
         old(reader)@.hold == Hold::Free, old(reader)@.consumed == 0, old(seen)@.contains(old(reader)@.floor),
@@ -110,7 +110,7 @@ fn publish_before_link(slot: &TaggedSlot<u64>) {
         old(life).points[0].hist().get_value(stamp) == Some(FULL),
         sees_latest(old(life).points[0], old(seen)@, stamp),
     ensures
-        final(life).valid(), final(life).key == old(life).key, final(life).consumed == 1,
+        final(life).valid(), final(life).loaned_word.is_none(), final(life).key == old(life).key, final(life).consumed == 1,
         final(life).points[1] == old(life).points[1],
         final(reader).id() == old(reader).id(), final(reader)@.hold == Hold::Free,
         final(reader)@.consumed == 1, final(seen)@.contains(final(reader)@.floor),

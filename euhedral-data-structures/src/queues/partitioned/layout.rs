@@ -6,9 +6,12 @@ use super::{Consumer, PartitionedConsumer, PartitionedProducer, Producer};
 use super::{Queue, Role, SlotStorage, TaggedSlot};
 use crate::queues::consumer_claim::FlagRefused;
 #[cfg(verus_keep_ghost)]
-use crate::queues::core::initial_chunk::InitialChunk;
+use crate::queues::core::assembly::activation::GrowingStart;
+use crate::queues::erased_queue_types::ErasedGrowingStart;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_slots;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use std::slice::Iter;
 use vstd::prelude::*;
@@ -16,6 +19,8 @@ use vstd::prelude::*;
 use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
+
+broadcast use group_thread_view_axioms;
 
 /// Permission to issue dispatch histories while constructing a partition wrapper.
 #[allow(dead_code, reason = "the issuance permission exists only in proofs")]
@@ -76,7 +81,16 @@ type InitialHistories<T, P, C, S> = (
     DispatchHistory<Producer<T, P, S>, T>, DispatchHistory<Consumer<T, C, S>, T>,
 );
 
-type InitialQueue<T, P, C, S> = (InitialHandles<T, P, C, S>, Tracked<InitialHistories<T, P, C, S>>);
+type InitialQueue<T, P, C, S> = (
+    InitialHandles<T, P, C, S>,
+    Tracked<InitialHistories<T, P, C, S>>,
+    Tracked<Map<int, ErasedGrowingStart<T, S>>>,
+);
+
+type BornPartitionedQueue<T, P, C, S> = (
+    PartitionedQueue<T, P, C, S>,
+    Tracked<Map<int, ErasedGrowingStart<T, S>>>,
+);
 
 struct SingleCheckout;
 struct MultiCheckout;
@@ -88,11 +102,17 @@ trait ProducerCheckout<T, P: Role, C: Role, S: SlotStorage<T>> {
     spec fn infallible() -> bool;
 
     fn checkout(queue: &Queue<T, P, C, S>) -> (checked: CheckedProducer<T, P, S>)
-        requires queue.producer_checkout_ready(ThreadView::empty()),
+        requires
+            queue.producer_checkout_ready(ThreadView::empty()),
+            queue.requested_bounded_capacity().is_none(),
+            !P::MULTI ==> queue.spsc_ready(),
+            P::MULTI ==> queue.mp_ready(),
         ensures
             Self::infallible() ==> checked.0.is_some(),
-            checked.0.is_some() ==> queue.issued_producer(&checked.0.unwrap()),
-            checked.0.is_some() && !P::MULTI ==> checked.0.unwrap().droppable(checked.2@@),
+            checked.0.is_some() ==> queue.issued_producer(&checked.0.unwrap())
+                && checked.0.unwrap().requested_bounded_capacity().is_none(),
+            checked.0.is_some() && !P::MULTI ==> checked.0.unwrap().droppable(checked.2@@)
+                && checked.0.unwrap().spsc_attached_at(checked.2@@),
             checked.0.is_none() ==> (checked.1@ matches Some(refusal)
                 && refusal.attempted(ThreadView::empty(), checked.2@@)
                 && refusal.flag() == queue.arc().role_fields().producer_flag().id()
@@ -104,7 +124,15 @@ impl<T, C: Role, S: SlotStorage<T>> ProducerCheckout<T, Single, C, S> for Single
 
     #[inline]
     fn checkout(queue: &Queue<T, Single, C, S>) -> CheckedProducer<T, Single, S> {
-        queue.first_producer_checkout()
+        let checked = queue.first_producer_checkout();
+        proof {
+            Single::requires_exclusive_ownership();
+            if let Some(handle) = &checked.0 {
+                queue.producer_origin(handle);
+                handle.attach_spsc_from_queue(queue, checked.2@@);
+            }
+        }
+        checked
     }
 }
 
@@ -114,7 +142,7 @@ impl<T, C: Role, S: SlotStorage<T>> ProducerCheckout<T, Multi, C, S> for MultiCh
     #[inline]
     fn checkout(queue: &Queue<T, Multi, C, S>) -> CheckedProducer<T, Multi, S> {
         proof { Multi::permits_shared_ownership(); }
-        let producer = queue.issue_producer();
+        let producer = queue.producer();
         (Some(producer), Tracked(None), Tracked(ViewSeen::new()))
     }
 }
@@ -123,11 +151,18 @@ trait ConsumerCheckout<T, P: Role, C: Role, S: SlotStorage<T>> {
     spec fn infallible() -> bool;
 
     fn checkout(queue: &Queue<T, P, C, S>) -> (checked: CheckedConsumer<T, C, S>)
-        requires queue.consumer_checkout_ready(ThreadView::empty()),
+        requires
+            queue.consumer_checkout_ready(ThreadView::empty()),
+            queue.requested_bounded_capacity().is_none(),
+            !P::MULTI ==> queue.spsc_ready(),
+            P::MULTI ==> queue.mp_ready(),
         ensures
             Self::infallible() ==> checked.0.is_some(),
-            checked.0.is_some() ==> queue.issued_consumer(&checked.0.unwrap()),
-            checked.0.is_some() && !C::MULTI ==> checked.0.unwrap().droppable(checked.2@@),
+            checked.0.is_some() ==> queue.issued_consumer(&checked.0.unwrap())
+                && checked.0.unwrap().requested_bounded_capacity().is_none(),
+            checked.0.is_some() && !C::MULTI ==> checked.0.unwrap().droppable(checked.2@@)
+                && (checked.0.unwrap().spsc_attached_at(checked.2@@)
+                    || checked.0.unwrap().mp_attached_at(checked.2@@)),
             checked.0.is_none() ==> (checked.1@ matches Some(refusal)
                 && refusal.attempted(ThreadView::empty(), checked.2@@)
                 && refusal.flag() == queue.arc().role_fields().consumer_flag().id()
@@ -139,7 +174,18 @@ impl<T, P: Role, S: SlotStorage<T>> ConsumerCheckout<T, P, Single, S> for Single
 
     #[inline]
     fn checkout(queue: &Queue<T, P, Single, S>) -> CheckedConsumer<T, Single, S> {
-        queue.first_consumer_checkout()
+        let checked = queue.first_consumer_checkout();
+        proof {
+            Single::requires_exclusive_ownership();
+            if let Some(handle) = &checked.0 {
+                if !P::MULTI {
+                    handle.attach_spsc_from_queue(queue, checked.2@@);
+                } else {
+                    handle.attach_mp_from_queue(queue, checked.2@@);
+                }
+            }
+        }
+        checked
     }
 }
 
@@ -149,7 +195,7 @@ impl<T, P: Role, S: SlotStorage<T>> ConsumerCheckout<T, P, Multi, S> for MultiCh
     #[inline]
     fn checkout(queue: &Queue<T, P, Multi, S>) -> CheckedConsumer<T, Multi, S> {
         proof { Multi::permits_shared_ownership(); }
-        let consumer = queue.issue_consumer();
+        let consumer = queue.consumer();
         (Some(consumer), Tracked(None), Tracked(ViewSeen::new()))
     }
 }
@@ -192,7 +238,8 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedProducer<T, P, S> {
     pub open spec fn checked_out(&self) -> bool {
         let handles = self.producer_partitions();
         let views = self.acquired_views();
-        forall|i: int| #![trigger handles[i]] #![trigger views.dom().contains(i)] 0 <= i < handles.len() ==>
+        &&& self.live_producers_ready()
+        &&& forall|i: int| #![trigger handles[i]] #![trigger views.dom().contains(i)] 0 <= i < handles.len() ==>
             views.dom().contains(i) && self.checkout_view().contains(views[i]@)
                 && (P::MULTI ==> handles[i].shared_handle())
                 && (!P::MULTI ==> handles[i].droppable(views[i]@))
@@ -210,10 +257,19 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
             self.checkout_view() == self._views.1@@,
     {}
 
+    pub(super) broadcast proof fn acquired_views_spec(&self)
+        ensures #[trigger] self.acquired_views() == self._views.0@,
+    {}
+
+    pub(super) broadcast proof fn checkout_view_spec(&self)
+        ensures #[trigger] self.checkout_view() == self._views.1@@,
+    {}
+
     pub open spec fn checked_out(&self) -> bool {
         let handles = self.consumer_partitions();
         let views = self.acquired_views();
-        forall|i: int| #![trigger handles[i]] #![trigger views.dom().contains(i)] 0 <= i < handles.len() ==>
+        &&& self.live_consumers_ready()
+        &&& forall|i: int| #![trigger handles[i]] #![trigger views.dom().contains(i)] 0 <= i < handles.len() ==>
             views.dom().contains(i) && self.checkout_view().contains(views[i]@)
                 && (C::MULTI ==> handles[i].shared_handle())
                 && (!C::MULTI ==> handles[i].droppable(views[i]@))
@@ -235,20 +291,29 @@ pub closed spec fn stored_slots(chunk_size: usize) -> usize {
 /// Two queues never hold the first-chunk custody of the same chunk, so a new queue's custody
 /// differs from every earlier partition's.
 proof fn births_differ<T, S: SlotStorage<T>>(
-    tracked births: &mut Map<int, InitialChunk<T, S>>, tracked fresh: &InitialChunk<T, S>, count: int,
+    tracked births: &mut Map<int, GrowingStart<T, S>>,
+    tracked fresh: &GrowingStart<T, S>,
+    count: int,
 )
     requires
         0 <= count,
-        forall|k: int| 0 <= k < count ==> #[trigger] old(births).dom().contains(k),
+        fresh.identity.valid(),
+        forall|k: int| 0 <= k < count ==> #[trigger] old(births).dom().contains(k)
+            && old(births)[k].identity.valid(),
     ensures
         *final(births) == *old(births),
-        forall|k: int| 0 <= k < count ==> (#[trigger] final(births)[k]).head_cell() != fresh.head_cell(),
+        forall|k: int| 0 <= k < count ==> (#[trigger] final(births)[k]).identity.id() != fresh.identity.id(),
     decreases count,
 {
     if 0 < count {
+        assert(old(births).dom().contains(count - 1));
+        assert forall|k: int| 0 <= k < count - 1 implies
+            #[trigger] births.dom().contains(k) && births[k].identity.valid() by {
+            assert(old(births).dom().contains(k));
+        };
         births_differ(births, fresh, count - 1);
         let tracked mut held = births.tracked_remove(count - 1);
-        held.distinct_head(fresh);
+        held.identity.distinct(&fresh.identity);
         births.tracked_insert(count - 1, held);
         assert(*births =~= *old(births));
     }
@@ -282,62 +347,60 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             (#[trigger] queues[i]).arc() != (#[trigger] queues[j]).arc()
     }
 
-    /// Every partition's role flags accept a first checkout from a thread that has seen nothing.
+    /// Every partition's role flags accept a first checkout from a thread that has seen nothing,
+    /// and every partition is an active unbounded SPSC or live-MP queue.
     #[verifier::type_invariant]
     spec fn partitions_ready(&self) -> bool {
         &&& Self::distinct_cores(self.queues@)
         &&& forall|i: int| 0 <= i < self.queues@.len() ==> {
             &&& (#[trigger] self.queues@[i]).producer_checkout_ready(ThreadView::empty())
             &&& self.queues@[i].consumer_checkout_ready(ThreadView::empty())
+            &&& self.queues@[i].requested_bounded_capacity().is_none()
+            &&& (!P::MULTI ==> self.queues@[i].spsc_ready())
+            &&& (P::MULTI ==> self.queues@[i].mp_ready())
         }
     }
 
-    /// One partition whose chunks hold `chunk_size` slots rounded up to a power of two (at least
-    /// two, at most `2^30`), with no chunk pooling.
-    pub fn new(chunk_size: usize) -> (queue: Self)
-        ensures queue.configured().len() == 1, queue.has_parameters(chunk_size, 0), queue.configured().no_duplicates(),
-    {
-        proof { Queue::<T, P, C, S>::no_pooling_supported(); }
-        Self::with_pool(1, chunk_size, 0)
-    }
-
-    /// `partitions` partitions, without chunk pooling. Chunk sizes are rounded as in [`Self::new`].
-    pub fn with_partitions(partitions: usize, chunk_size: usize) -> (queue: Self)
-        requires partitions > 0,
-        ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, 0), queue.configured().no_duplicates(),
-    {
-        proof { Queue::<T, P, C, S>::no_pooling_supported(); }
-        Self::with_pool(partitions, chunk_size, 0)
-    }
-
-    /// `partitions` partitions, each keeping up to `max_pooled_chunks` retired chunks for reuse.
-    /// Chunk sizes are rounded as in [`Self::new`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `partitions` is zero or rounding `max_pooled_chunks` up to a power of two
-    /// would overflow, such as with `usize::MAX`.
-    pub fn with_pool(partitions: usize, chunk_size: usize, max_pooled_chunks: usize) -> (queue: Self)
-        requires partitions > 0, Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
-        ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, max_pooled_chunks), queue.configured().no_duplicates(),
+    fn with_pool_born(
+        partitions: usize,
+        chunk_size: usize,
+        max_pooled_chunks: usize,
+    ) -> ((queue, births): BornPartitionedQueue<T, P, C, S>)
+        requires
+            partitions > 0,
+            Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
+        ensures
+            queue.configured().len() == partitions,
+            queue.has_parameters(chunk_size, max_pooled_chunks),
+            queue.configured().no_duplicates(),
+            forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < partitions,
+            forall|i: int| 0 <= i < partitions ==>
+                (#[trigger] queue.configured()[i]).starts_growing(max_pooled_chunks, births@[i]),
     {
         assert!(partitions > 0, "partitions must be positive");
         let mut queues = Vec::with_capacity(partitions);
-        let tracked mut births = Map::<int, InitialChunk<T, S>>::tracked_empty();
+        let tracked mut births = Map::<int, ErasedGrowingStart<T, S>>::tracked_empty();
         while queues.len() < partitions
             invariant
                 queues@.len() <= partitions,
-                queues@.no_duplicates(), Self::distinct_cores(queues@),
+                queues@.no_duplicates(),
+                Self::distinct_cores(queues@),
                 Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
                 forall|i: int| 0 <= i < queues@.len() ==>
                     queue_parameters(#[trigger] queues@[i]) == (stored_slots(chunk_size), max_pooled_chunks),
                 forall|i: int| 0 <= i < queues@.len() ==> {
                     &&& (#[trigger] queues@[i]).producer_checkout_ready(ThreadView::empty())
                     &&& queues@[i].consumer_checkout_ready(ThreadView::empty())
+                    &&& queues@[i].requested_bounded_capacity().is_none()
+                    &&& (!P::MULTI ==> queues@[i].spsc_ready())
+                    &&& (P::MULTI ==> queues@[i].mp_ready())
                 },
                 forall|k: int| 0 <= k < queues@.len() <==> #[trigger] births.dom().contains(k),
-                forall|k: int| 0 <= k < queues@.len() ==>
-                    (#[trigger] births[k]).head_cell() == queues@[k].arc().head_chunk_id(),
+                forall|k: int| 0 <= k < queues@.len() ==> {
+                    &&& (#[trigger] births[k]).identity.valid()
+                    &&& births[k].identity.id() == queues@[k].arc().identity()
+                    &&& queues@[k].starts_growing(max_pooled_chunks, births[k])
+                },
             decreases partitions - queues@.len(),
         {
             let ghost prior = queues@;
@@ -345,8 +408,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             proof {
                 births_differ(&mut births, &birth, prior.len() as int);
                 assert forall|k: int| 0 <= k < prior.len() implies (#[trigger] prior[k]).arc() != queue.arc() by {
-                    assert(births[k].head_cell() == prior[k].arc().head_chunk_id());
-                    assert(births[k].head_cell() != birth.head_cell());
+                    assert(births[k].identity.id() == prior[k].arc().identity());
+                    assert(births[k].identity.id() != birth.identity.id());
                 }
                 assert(!prior.contains(queue));
                 assert(Self::distinct_cores(prior.push(queue)));
@@ -355,7 +418,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             queues.push(queue);
             proof { assert(prior.push(queue).no_duplicates()); }
         }
-        Self { queues }
+        (Self { queues }, Tracked(births))
     }
 
     pub open spec fn initial_handles_match(
@@ -384,14 +447,21 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     }
 
     fn initial_handles(
-        partitions: usize, chunk_size: usize, max_pooled_chunks: usize,
-    ) -> ((roles, histories): InitialQueue<T, P, C, S>)
-        requires partitions > 0, Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
+        partitions: usize,
+        chunk_size: usize,
+        max_pooled_chunks: usize,
+    ) -> ((roles, histories, births): InitialQueue<T, P, C, S>)
+        requires
+            partitions > 0,
+            Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
         ensures
             roles.0.configured().len() == partitions,
             roles.0.has_parameters(chunk_size, max_pooled_chunks),
             roles.0.configured().no_duplicates(),
             roles.0.initial_handles_match(roles.1, roles.2, histories@),
+            forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < partitions,
+            forall|i: int| 0 <= i < partitions ==>
+                (#[trigger] roles.0.configured()[i]).starts_growing(max_pooled_chunks, births@[i]),
     {
         assert!(partitions > 0, "partitions must be positive");
         let mut queues = Vec::with_capacity(partitions);
@@ -399,11 +469,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         let mut consumers = Vec::with_capacity(partitions);
         let tracked mut producer_views = Map::<int, ViewSeen>::tracked_empty();
         let tracked mut consumer_views = Map::<int, ViewSeen>::tracked_empty();
-        let tracked mut births = Map::<int, InitialChunk<T, S>>::tracked_empty();
+        let tracked mut births = Map::<int, ErasedGrowingStart<T, S>>::tracked_empty();
         while queues.len() < partitions
             invariant
                 queues@.len() <= partitions,
-                queues@.no_duplicates(), Self::distinct_cores(queues@),
+                queues@.no_duplicates(),
+                Self::distinct_cores(queues@),
                 queues@.len() == producers@.len() == consumers@.len(),
                 Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
                 forall|i: int| 0 <= i < queues@.len() ==>
@@ -411,18 +482,33 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 forall|i: int| 0 <= i < queues@.len() ==> {
                     &&& (#[trigger] queues@[i]).producer_checkout_ready(ThreadView::empty())
                     &&& queues@[i].consumer_checkout_ready(ThreadView::empty())
+                    &&& queues@[i].requested_bounded_capacity().is_none()
+                    &&& (!P::MULTI ==> queues@[i].spsc_ready())
+                    &&& (P::MULTI ==> queues@[i].mp_ready())
                 },
-                forall|i: int| #![trigger producers@[i]] #![trigger producer_views.dom().contains(i)] 0 <= i < producers@.len() ==>
-                    producer_views.dom().contains(i) && (!P::MULTI ==> producers@[i].droppable(producer_views[i]@)),
+                forall|i: int| #![trigger producers@[i]] #![trigger producer_views.dom().contains(i)]
+                    0 <= i < producers@.len() ==>
+                        producer_views.dom().contains(i)
+                        && producers@[i].requested_bounded_capacity().is_none()
+                        && (!P::MULTI ==> producers@[i].droppable(producer_views[i]@)
+                            && producers@[i].spsc_attached_at(producer_views[i]@)),
                 forall|i: int| #![trigger producers@[i]] 0 <= i < queues@.len() ==>
                     queues@[i].issued_producer(&producers@[i]),
-                forall|i: int| #![trigger consumers@[i]] #![trigger consumer_views.dom().contains(i)] 0 <= i < consumers@.len() ==>
-                    consumer_views.dom().contains(i) && (!C::MULTI ==> consumers@[i].droppable(consumer_views[i]@)),
+                forall|i: int| #![trigger consumers@[i]] #![trigger consumer_views.dom().contains(i)]
+                    0 <= i < consumers@.len() ==>
+                        consumer_views.dom().contains(i)
+                        && consumers@[i].requested_bounded_capacity().is_none()
+                        && (!C::MULTI ==> consumers@[i].droppable(consumer_views[i]@)
+                            && (consumers@[i].spsc_attached_at(consumer_views[i]@)
+                                || consumers@[i].mp_attached_at(consumer_views[i]@))),
                 forall|i: int| #![trigger consumers@[i]] 0 <= i < queues@.len() ==>
                     queues@[i].issued_consumer(&consumers@[i]),
                 forall|k: int| 0 <= k < queues@.len() <==> #[trigger] births.dom().contains(k),
-                forall|k: int| 0 <= k < queues@.len() ==>
-                    (#[trigger] births[k]).head_cell() == queues@[k].arc().head_chunk_id(),
+                forall|k: int| 0 <= k < queues@.len() ==> {
+                    &&& (#[trigger] births[k]).identity.valid()
+                    &&& births[k].identity.id() == queues@[k].arc().identity()
+                    &&& queues@[k].starts_growing(max_pooled_chunks, births[k])
+                },
             decreases partitions - queues@.len(),
         {
             let ghost prior = queues@;
@@ -431,8 +517,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             proof {
                 births_differ(&mut births, &birth, prior.len() as int);
                 assert forall|k: int| 0 <= k < prior.len() implies (#[trigger] prior[k]).arc() != queue.arc() by {
-                    assert(births[k].head_cell() == prior[k].arc().head_chunk_id());
-                    assert(births[k].head_cell() != birth.head_cell());
+                    assert(births[k].identity.id() == prior[k].arc().identity());
+                    assert(births[k].identity.id() != birth.identity.id());
                 }
                 assert(!prior.contains(queue));
                 assert(Self::distinct_cores(prior.push(queue)));
@@ -450,11 +536,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         let queue = Self { queues };
         let (_, producer, Tracked(produced)) = queue.pack_producer(producers, Tracked(producer_views));
         let (_, consumer, Tracked(consumed)) = queue.pack_consumer(consumers, Tracked(consumer_views));
-        ((queue, producer, consumer), Tracked((produced, consumed)))
+        ((queue, producer, consumer), Tracked((produced, consumed)), Tracked(births))
     }
 
     /// A producer for every partition. For a single producer, this takes every partition's role.
-    fn create_producer<A: ProducerCheckout<T, P, C, S>>(&self) -> ((complete, producer, history, refusal): IssuedProducer<T, P, S>)
+    fn create_producer<A: ProducerCheckout<T, P, C, S>>(
+        &self,
+    ) -> ((complete, producer, history, refusal): IssuedProducer<T, P, S>)
         ensures
             complete == (producer.producer_partitions().len() == self.configured().len()),
             producer.checked_out(),
@@ -463,8 +551,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             history@.matches(producer.dispatch_identity(), producer.producer_partitions()),
             history@.events().len() == 0,
             self.configured().no_duplicates() ==> producer.producer_partitions().no_duplicates(),
-            forall|i: int| #![trigger producer.producer_partitions()[i]] 0 <= i < producer.producer_partitions().len() ==>
-                self.configured()[i].issued_producer(&producer.producer_partitions()[i]),
+            forall|i: int| #![trigger producer.producer_partitions()[i]]
+                0 <= i < producer.producer_partitions().len() ==>
+                    self.configured()[i].issued_producer(&producer.producer_partitions()[i]),
             !complete ==> (refusal@ matches Some(refused)
                 && refused.partition() == producer.producer_partitions().len()
                 && refused.partition() < self.configured().len()
@@ -480,11 +569,18 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 len == configured.len(),
                 configured == self.configured(),
                 producers@.len() <= len,
-                forall|i: int| #![trigger producers@[i]] #![trigger views.dom().contains(i)] 0 <= i < producers@.len() ==>
-                    views.dom().contains(i) && (!P::MULTI ==> producers@[i].droppable(views[i]@)),
+                forall|i: int| #![trigger producers@[i]] #![trigger views.dom().contains(i)]
+                    0 <= i < producers@.len() ==>
+                        views.dom().contains(i)
+                        && producers@[i].requested_bounded_capacity().is_none()
+                        && (!P::MULTI ==> producers@[i].droppable(views[i]@)
+                            && producers@[i].spsc_attached_at(views[i]@)),
                 forall|i: int| 0 <= i < configured.len() ==> {
                     &&& (#[trigger] configured[i]).producer_checkout_ready(ThreadView::empty())
                     &&& configured[i].consumer_checkout_ready(ThreadView::empty())
+                    &&& configured[i].requested_bounded_capacity().is_none()
+                    &&& (!P::MULTI ==> configured[i].spsc_ready())
+                    &&& (P::MULTI ==> configured[i].mp_ready())
                 },
                 forall|i: int| #![trigger producers@[i]] 0 <= i < producers@.len() ==>
                     configured[i].issued_producer(&producers@[i]),
@@ -508,12 +604,19 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         (complete, packed, history, Tracked(None))
     }
 
-    fn pack_producer(&self, producers: Vec<Producer<T, P, S>>, Tracked(views): Tracked<Map<int, ViewSeen>>)
-        -> ((complete, producer, history): PackedProducer<T, P, S>)
+    fn pack_producer(
+        &self,
+        producers: Vec<Producer<T, P, S>>,
+        Tracked(views): Tracked<Map<int, ViewSeen>>,
+    ) -> ((complete, producer, history): PackedProducer<T, P, S>)
         requires
             producers@.len() <= self.configured().len(),
-            forall|i: int| #![trigger producers@[i]] #![trigger views.dom().contains(i)] 0 <= i < producers@.len() ==>
-                views.dom().contains(i) && (!P::MULTI ==> producers@[i].droppable(views[i]@)),
+            forall|i: int| #![trigger producers@[i]] #![trigger views.dom().contains(i)]
+                0 <= i < producers@.len() ==>
+                    views.dom().contains(i)
+                    && producers@[i].requested_bounded_capacity().is_none()
+                    && (!P::MULTI ==> producers@[i].droppable(views[i]@)
+                        && producers@[i].spsc_attached_at(views[i]@)),
             forall|i: int| #![trigger producers@[i]] 0 <= i < producers@.len() ==>
                 self.configured()[i].issued_producer(&producers@[i]),
         ensures
@@ -529,11 +632,28 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         let complete = producers.len() == self.queues.len();
         let tracked history = DispatchHistory::issue(DispatchIssuer { _private: () }, producers@);
         let tracked joined = join_views(&views, producers@.len() as int);
+        let ghost initial = producers@;
         let result = PartitionedProducer {
-            producers, _identity: Ghost(history.owner()), _views: (Ghost(views), Tracked(joined)),
+            producers,
+            _identity: Ghost(history.owner()),
+            _views: (Ghost(views), Tracked(joined)),
+            _initial: Ghost(initial),
         };
         proof {
             result.producer_view();
+            result.expose_views();
+            assert forall|i: int| 0 <= i < result.producers@.len() implies {
+                &&& (#[trigger] result.producers@[i]).same_handle_as(&result._initial@[i])
+                &&& result.producers@[i].requested_bounded_capacity().is_none()
+                &&& result._initial@[i].requested_bounded_capacity().is_none()
+                &&& (P::MULTI ==> result.producers@[i] == result._initial@[i])
+                &&& (!P::MULTI ==> result.producers@[i].spsc_attached_at(result._views.1@@))
+            } by {
+                result.producers@[i].same_handle_refl();
+                if !P::MULTI {
+                    result.producers@[i].spsc_attached_later(views[i]@, joined@);
+                }
+            };
             assert forall|i: int| 0 <= i < result.producer_partitions().len() && P::MULTI implies
                 (#[trigger] result.producer_partitions()[i]).shared_handle() by {
                 configured[i].producer_origin(&result.producer_partitions()[i]);
@@ -551,7 +671,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     }
 
     /// A consumer for every partition. For a single consumer, this takes every partition's role.
-    fn create_consumer<A: ConsumerCheckout<T, P, C, S>>(&self) -> ((complete, consumer, history, refusal): IssuedConsumer<T, C, S>)
+    fn create_consumer<A: ConsumerCheckout<T, P, C, S>>(
+        &self,
+    ) -> ((complete, consumer, history, refusal): IssuedConsumer<T, C, S>)
         ensures
             complete == (consumer.consumer_partitions().len() == self.configured().len()),
             consumer.checked_out(),
@@ -560,8 +682,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             history@.matches(consumer.dispatch_identity(), consumer.consumer_partitions()),
             history@.events().len() == 0,
             self.configured().no_duplicates() ==> consumer.consumer_partitions().no_duplicates(),
-            forall|i: int| #![trigger consumer.consumer_partitions()[i]] 0 <= i < consumer.consumer_partitions().len() ==>
-                self.configured()[i].issued_consumer(&consumer.consumer_partitions()[i]),
+            forall|i: int| #![trigger consumer.consumer_partitions()[i]]
+                0 <= i < consumer.consumer_partitions().len() ==>
+                    self.configured()[i].issued_consumer(&consumer.consumer_partitions()[i]),
             !complete ==> (refusal@ matches Some(refused)
                 && refused.partition() == consumer.consumer_partitions().len()
                 && refused.partition() < self.configured().len()
@@ -577,11 +700,19 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 len == configured.len(),
                 configured == self.configured(),
                 consumers@.len() <= len,
-                forall|i: int| #![trigger consumers@[i]] #![trigger views.dom().contains(i)] 0 <= i < consumers@.len() ==>
-                    views.dom().contains(i) && (!C::MULTI ==> consumers@[i].droppable(views[i]@)),
+                forall|i: int| #![trigger consumers@[i]] #![trigger views.dom().contains(i)]
+                    0 <= i < consumers@.len() ==>
+                        views.dom().contains(i)
+                        && consumers@[i].requested_bounded_capacity().is_none()
+                        && (!C::MULTI ==> consumers@[i].droppable(views[i]@)
+                            && (consumers@[i].spsc_attached_at(views[i]@)
+                                || consumers@[i].mp_attached_at(views[i]@))),
                 forall|i: int| 0 <= i < configured.len() ==> {
                     &&& (#[trigger] configured[i]).producer_checkout_ready(ThreadView::empty())
                     &&& configured[i].consumer_checkout_ready(ThreadView::empty())
+                    &&& configured[i].requested_bounded_capacity().is_none()
+                    &&& (!P::MULTI ==> configured[i].spsc_ready())
+                    &&& (P::MULTI ==> configured[i].mp_ready())
                 },
                 forall|i: int| #![trigger consumers@[i]] 0 <= i < consumers@.len() ==>
                     configured[i].issued_consumer(&consumers@[i]),
@@ -605,12 +736,20 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         (complete, packed, history, Tracked(None))
     }
 
-    fn pack_consumer(&self, consumers: Vec<Consumer<T, C, S>>, Tracked(views): Tracked<Map<int, ViewSeen>>)
-        -> ((complete, consumer, history): PackedConsumer<T, C, S>)
+    fn pack_consumer(
+        &self,
+        consumers: Vec<Consumer<T, C, S>>,
+        Tracked(views): Tracked<Map<int, ViewSeen>>,
+    ) -> ((complete, consumer, history): PackedConsumer<T, C, S>)
         requires
             consumers@.len() <= self.configured().len(),
-            forall|i: int| #![trigger consumers@[i]] #![trigger views.dom().contains(i)] 0 <= i < consumers@.len() ==>
-                views.dom().contains(i) && (!C::MULTI ==> consumers@[i].droppable(views[i]@)),
+            forall|i: int| #![trigger consumers@[i]] #![trigger views.dom().contains(i)]
+                0 <= i < consumers@.len() ==>
+                    views.dom().contains(i)
+                    && consumers@[i].requested_bounded_capacity().is_none()
+                    && (!C::MULTI ==> consumers@[i].droppable(views[i]@)
+                        && (consumers@[i].spsc_attached_at(views[i]@)
+                            || consumers@[i].mp_attached_at(views[i]@))),
             forall|i: int| #![trigger consumers@[i]] 0 <= i < consumers@.len() ==>
                 self.configured()[i].issued_consumer(&consumers@[i]),
         ensures
@@ -626,11 +765,33 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         let complete = consumers.len() == self.queues.len();
         let tracked history = DispatchHistory::issue(DispatchIssuer { _private: () }, consumers@);
         let tracked joined = join_views(&views, consumers@.len() as int);
+        let ghost initial = consumers@;
         let result = PartitionedConsumer {
-            consumers, _identity: Ghost(history.owner()), _views: (Ghost(views), Tracked(joined)),
+            consumers,
+            _identity: Ghost(history.owner()),
+            _views: (Ghost(views), Tracked(joined)),
+            _initial: Ghost(initial),
         };
         proof {
             result.consumer_view();
+            result.expose_views();
+            assert forall|i: int| 0 <= i < result.consumers@.len() implies {
+                &&& (#[trigger] result.consumers@[i]).same_handle_as(&result._initial@[i])
+                &&& result.consumers@[i].requested_bounded_capacity().is_none()
+                &&& result._initial@[i].requested_bounded_capacity().is_none()
+                &&& (C::MULTI ==> result.consumers@[i] == result._initial@[i])
+                &&& (!C::MULTI ==> (result.consumers@[i].spsc_attached_at(result._views.1@@)
+                    || result.consumers@[i].mp_attached_at(result._views.1@@)))
+            } by {
+                result.consumers@[i].same_handle_refl();
+                if !C::MULTI {
+                    if result.consumers@[i].spsc_attached_at(views[i]@) {
+                        result.consumers@[i].spsc_attached_later(views[i]@, joined@);
+                    } else {
+                        result.consumers@[i].mp_attached_later(views[i]@, joined@);
+                    }
+                }
+            };
             assert forall|i: int| 0 <= i < result.consumer_partitions().len() && C::MULTI implies
                 (#[trigger] result.consumer_partitions()[i]).shared_handle() by {
                 configured[i].consumer_origin(&result.consumer_partitions()[i]);
@@ -680,6 +841,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     fn total_size(&self) -> ((total, observations): PartitionSamples<Queue<T, P, C, S>, u64>)
         ensures sampled_total(self.configured(), observations@, total),
     {
+        proof { use_type_invariant(self); }
         let len = self.queues.len();
         let ghost configured = self.configured();
         let ghost mut observations = Seq::<(Queue<T, P, C, S>, u64)>::empty();
@@ -692,6 +854,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 index == observations.len() <= len,
                 sample_prefix(configured, observations),
                 total as nat == min_sample_sum(observations),
+                forall|i: int| 0 <= i < configured.len() ==>
+                    (#[trigger] configured[i]).spsc_ready() || configured[i].mp_ready(),
             decreases len - index,
         {
             let (size, Ghost(observation)) = queue_size(&self.queues[index]);
@@ -710,6 +874,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     fn all_empty(&self) -> ((empty, observations): PartitionSamples<Queue<T, P, C, S>, bool>)
         ensures sampled_empty(self.configured(), observations@, empty),
     {
+        proof { use_type_invariant(self); }
         let len = self.queues.len();
         let ghost configured = self.configured();
         let ghost mut observations = Seq::<(Queue<T, P, C, S>, bool)>::empty();
@@ -721,6 +886,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 index == observations.len() <= len,
                 sample_prefix(configured, observations),
                 forall|i: int| 0 <= i < observations.len() ==> (#[trigger] observations[i]).1,
+                forall|i: int| 0 <= i < configured.len() ==>
+                    (#[trigger] configured[i]).spsc_ready() || configured[i].mp_ready(),
             decreases len - index,
         {
             let (empty, Ghost(observation)) = queue_is_empty(&self.queues[index]);
@@ -799,6 +966,7 @@ macro_rules! partition_sample {
                 -> ((value, observation): (Option<$output>, Ghost<PartitionSample<Queue<T, P, C, S>, $output>>))
                 ensures sampled_partition(self.configured(), index, value, observation@),
             {
+                proof { use_type_invariant(self); }
                 let Some(queue) = self.partition(index) else {
                     return (None, Ghost(None));
                 };
@@ -814,6 +982,7 @@ macro_rules! partition_sample {
             #[verus_spec(value =>
                 with -> observation: Ghost<PartitionSample<Queue<T, P, C, S>, $output>>
                 ensures sampled_partition(self.configured(), index, value, observation@),
+                opens_invariants any
             )]
             #[inline]
             pub fn $public(&self, index: usize) -> Option<$output> {
@@ -842,6 +1011,70 @@ partition_sample!(
 
 #[verus_verify]
 impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
+    /// One partition whose chunks hold `chunk_size` slots rounded up to a power of two (at least
+    /// two, at most `2^30`), with no chunk pooling.
+    #[verus_spec(queue =>
+        with -> births: Tracked<Map<int, GrowingStart<T, S>>>
+        ensures
+            queue.configured().len() == 1,
+            queue.has_parameters(chunk_size, 0),
+            queue.configured().no_duplicates(),
+            forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < 1,
+            forall|i: int| 0 <= i < 1 ==>
+                (#[trigger] queue.configured()[i]).starts_growing(0, births@[i]),
+    )]
+    pub fn new(chunk_size: usize) -> Self {
+        proof! { Queue::<T, P, C, S>::no_pooling_supported(); }
+        let (queue, _births) = Self::with_pool_born(1, chunk_size, 0);
+        proof_with! { |= _births }
+        queue
+    }
+
+    /// `partitions` partitions, without chunk pooling. Chunk sizes are rounded as in [`Self::new`].
+    #[verus_spec(queue =>
+        with -> births: Tracked<Map<int, GrowingStart<T, S>>>
+        requires partitions > 0,
+        ensures
+            queue.configured().len() == partitions,
+            queue.has_parameters(chunk_size, 0),
+            queue.configured().no_duplicates(),
+            forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < partitions,
+            forall|i: int| 0 <= i < partitions ==>
+                (#[trigger] queue.configured()[i]).starts_growing(0, births@[i]),
+    )]
+    pub fn with_partitions(partitions: usize, chunk_size: usize) -> Self {
+        proof! { Queue::<T, P, C, S>::no_pooling_supported(); }
+        let (queue, _births) = Self::with_pool_born(partitions, chunk_size, 0);
+        proof_with! { |= _births }
+        queue
+    }
+
+    /// `partitions` partitions, each keeping up to `max_pooled_chunks` retired chunks for reuse.
+    /// Chunk sizes are rounded as in [`Self::new`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `partitions` is zero or rounding `max_pooled_chunks` up to a power of two
+    /// would overflow, such as with `usize::MAX`.
+    #[verus_spec(queue =>
+        with -> births: Tracked<Map<int, GrowingStart<T, S>>>
+        requires
+            partitions > 0,
+            Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
+        ensures
+            queue.configured().len() == partitions,
+            queue.has_parameters(chunk_size, max_pooled_chunks),
+            queue.configured().no_duplicates(),
+            forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < partitions,
+            forall|i: int| 0 <= i < partitions ==>
+                (#[trigger] queue.configured()[i]).starts_growing(max_pooled_chunks, births@[i]),
+    )]
+    pub fn with_pool(partitions: usize, chunk_size: usize, max_pooled_chunks: usize) -> Self {
+        let (queue, _births) = Self::with_pool_born(partitions, chunk_size, max_pooled_chunks);
+        proof_with! { |= _births }
+        queue
+    }
+
     /// Creates partitions with chunk pooling and issues their initial handles. Chunk sizes are
     /// rounded as in [`Self::new`].
     ///
@@ -851,21 +1084,25 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// would overflow, such as with `usize::MAX`. The partition, handle, chunk, and pool storage
     /// allocations must each fit within `isize::MAX` bytes.
     #[verus_spec(roles =>
-        with -> histories: Tracked<InitialHistories<T, P, C, S>>
+        with -> histories: (Tracked<InitialHistories<T, P, C, S>>, Tracked<Map<int, GrowingStart<T, S>>>)
         requires partitions > 0, Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
         ensures
             roles.0.configured().len() == partitions,
             roles.0.has_parameters(chunk_size, max_pooled_chunks),
             roles.0.configured().no_duplicates(),
-            roles.0.initial_handles_match(roles.1, roles.2, histories@),
+            roles.0.initial_handles_match(roles.1, roles.2, histories.0@),
+            forall|i: int| #[trigger] histories.1@.contains_key(i) <==> 0 <= i < partitions,
+            forall|i: int| 0 <= i < partitions ==>
+                (#[trigger] roles.0.configured()[i]).starts_growing(max_pooled_chunks, histories.1@[i]),
     )]
     pub fn with_pool_and_handles(
         partitions: usize,
         chunk_size: usize,
         max_pooled_chunks: usize,
     ) -> InitialHandles<T, P, C, S> {
-        let (roles, _histories) = Self::initial_handles(partitions, chunk_size, max_pooled_chunks);
-        proof_with! { |= _histories }
+        let (roles, _histories, _births) =
+            Self::initial_handles(partitions, chunk_size, max_pooled_chunks);
+        proof_with! { |= (_histories, _births) }
         roles
     }
 
@@ -876,21 +1113,24 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// Panics if `partitions` is zero or a partition, handle, or chunk storage allocation
     /// exceeds `isize::MAX` bytes.
     #[verus_spec(roles =>
-        with -> histories: Tracked<InitialHistories<T, P, C, S>>
+        with -> histories: (Tracked<InitialHistories<T, P, C, S>>, Tracked<Map<int, GrowingStart<T, S>>>)
         requires partitions > 0,
         ensures
             roles.0.configured().len() == partitions,
             roles.0.has_parameters(chunk_size, 0),
             roles.0.configured().no_duplicates(),
-            roles.0.initial_handles_match(roles.1, roles.2, histories@),
+            roles.0.initial_handles_match(roles.1, roles.2, histories.0@),
+            forall|i: int| #[trigger] histories.1@.contains_key(i) <==> 0 <= i < partitions,
+            forall|i: int| 0 <= i < partitions ==>
+                (#[trigger] roles.0.configured()[i]).starts_growing(0, histories.1@[i]),
     )]
     pub fn with_partitions_and_handles(
         partitions: usize,
         chunk_size: usize,
     ) -> InitialHandles<T, P, C, S> {
         proof! { Queue::<T, P, C, S>::no_pooling_supported(); }
-        let (roles, _histories) = Self::initial_handles(partitions, chunk_size, 0);
-        proof_with! { |= _histories }
+        let (roles, _histories, _births) = Self::initial_handles(partitions, chunk_size, 0);
+        proof_with! { |= (_histories, _births) }
         roles
     }
 
@@ -900,17 +1140,20 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     ///
     /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     #[verus_spec(roles =>
-        with -> histories: Tracked<InitialHistories<T, P, C, S>>
+        with -> histories: (Tracked<InitialHistories<T, P, C, S>>, Tracked<Map<int, GrowingStart<T, S>>>)
         ensures
             roles.0.configured().len() == 1,
             roles.0.has_parameters(chunk_size, 0),
             roles.0.configured().no_duplicates(),
-            roles.0.initial_handles_match(roles.1, roles.2, histories@),
+            roles.0.initial_handles_match(roles.1, roles.2, histories.0@),
+            forall|i: int| #[trigger] histories.1@.contains_key(i) <==> 0 <= i < 1,
+            forall|i: int| 0 <= i < 1 ==>
+                (#[trigger] roles.0.configured()[i]).starts_growing(0, histories.1@[i]),
     )]
     pub fn new_with_handles(chunk_size: usize) -> InitialHandles<T, P, C, S> {
         proof! { Queue::<T, P, C, S>::no_pooling_supported(); }
-        let (roles, _histories) = Self::initial_handles(1, chunk_size, 0);
-        proof_with! { |= _histories }
+        let (roles, _histories, _births) = Self::initial_handles(1, chunk_size, 0);
+        proof_with! { |= (_histories, _births) }
         roles
     }
 }
@@ -1044,6 +1287,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     #[verus_spec(total =>
         with -> observations: Ghost<Seq<(Queue<T, P, C, S>, u64)>>
         ensures sampled_total(self.configured(), observations@, total),
+        opens_invariants any
     )]
     pub fn size_long(&self) -> u64 {
         let (total, _observations) = self.total_size();
@@ -1056,6 +1300,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     #[verus_spec(empty =>
         with -> observations: Ghost<Seq<(Queue<T, P, C, S>, bool)>>
         ensures sampled_empty(self.configured(), observations@, empty),
+        opens_invariants any
     )]
     pub fn is_empty(&self) -> bool {
         let (empty, _observations) = self.all_empty();

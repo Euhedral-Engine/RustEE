@@ -2,6 +2,8 @@
 //! Attachment of the original actors to initially free bounded role flags.
 
 use super::Core;
+#[cfg(verus_keep_ghost)]
+use super::growing_protocol::BoundedSpscMeta;
 use crate::queues::chunk::SlotStorage;
 use vstd::prelude::*;
 
@@ -30,6 +32,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             &&& self.reader_parking_id() == S::parking_id(self.bounded_state())
             &&& S::parking_start_available(self.bounded_state())
             &&& self.writer_enrolled(actors.writer.id())
+            &&& self.bounded_spsc_attached()
+            &&& self.spsc_attached()
+            &&& self.spsc_writer_id() == actors.writer.id()
             &&& self.role_fields().producer_flag().writer_head() == Some(actors.key@.head)
             &&& self.role_fields().consumer_flag().initial_reader_view() == Some(actors.slots_seen@)
             &&& self.role_fields().producer_flag().initial_reader_view() == Some(startup.producer_startup@)
@@ -58,7 +63,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(start): Tracked<BoundedStart<T, S>>, Tracked(pending): Tracked<&Unpublished>
             -> prepared: Tracked<BoundedHandleStart<T, S>>
         requires
-            old(self).without_bounded_protocol(), old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
+            old(self).without_bounded_protocol(), old(self).without_mp_protocols(),
+            old(self).default_sentinel_namespaces(),
+            old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
             old(self).accepts_adoption(*pending), old(self).starts_bounded(capacity, start),
             0 < capacity <= usize::MAX,
             old(self).role_fields().consumer_flag().needs_initial_reader() == attach,
@@ -67,13 +74,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             !attach ==> old(self).role_fields().consumer_flag().ready()
                 && old(self).role_fields().consumer_flag().initial_reader_view().is_none()
                 && old(self).role_fields().producer_flag().ready()
-                && old(self).role_fields().producer_flag().initial_reader_view().is_none(),
+                && old(self).role_fields().producer_flag().initial_reader_view().is_none()
+                && old(self).role_fields().producer_flag().initial_writer_start().is_none(),
         ensures
             final(self).starts_with_free_reader(capacity, attach, prepared@),
 
             final(self).ring_layout() == old(self).ring_layout(),
             final(self).bounded_capacity() == old(self).bounded_capacity(),
             final(self).role_fields().consumer_flag().checkout_id() == old(self).role_fields().consumer_flag().checkout_id(),
+            final(self).without_mc_reader_enrollment() == old(self).without_mc_reader_enrollment(),
             final(self).accepts_adoption(*pending), final(self).has_adoption_phase(),
         opens_invariants none
         no_unwind
@@ -97,12 +106,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let tracked prepared = BoundedHandleStart {
                     attached: Some(initial), checkout_seen: actors.slots_seen, words_seen: actors.words_seen,
                     allocation_seen: actors.allocation_seen, producer_startup, detached: None,
+                    mp_bundle: None,
                 };
                 (Some(protocol), prepared, Some(reader), Some(parked))
             } else {
                 let tracked prepared = BoundedHandleStart {
                     attached: None, checkout_seen: ViewSeen::new(), words_seen: ViewSeen::new(), allocation_seen: ViewSeen::new(),
-                    producer_startup: ViewSeen::new(), detached: Some(start),
+                    producer_startup: ViewSeen::new(), detached: Some(start), mp_bundle: None,
                 };
                 (None, prepared, None, None)
             };
@@ -120,20 +130,30 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             use_type_invariant(&*self);
             *self.bounded_protocol.borrow_mut() = protocol;
             *self.bounded_reader_enrollment.borrow_mut() = _receipt.get();
-            self.retain_pending_adoption(&prior, pending);
-            self.expose_bounded_state();
-            if !attach {
-                prior.starts_bounded_slot_mode(capacity, old_start);
-                self.preserve_starts_bounded(&prior, capacity, old_start, prepared.detached.unwrap());
-            }
-            assert(self.starts_with_handles(capacity, attach, prepared));
-            assert(self.role_fields().consumer_flag().ready());
             if attach {
                 let ghost actors = prepared.attached.unwrap();
+                self.bounded_meta = Ghost(Some(BoundedSpscMeta {
+                    binding: actors.binding@,
+                    key: actors.key@,
+                    reader: actors.reader.id(),
+                    writer: actors.writer.id(),
+                    initial: actors.slots_seen@,
+                }));
+                self.expose_bounded_meta();
+                self.retain_pending_adoption(&prior, pending);
+                self.expose_bounded_state();
                 self.bind_reader_enrollment(actors.reader.id(), parking_id);
                 self.bind_writer_enrollment(actors.writer.id());
+                assert(self.starts_with_handles(capacity, attach, prepared));
+                assert(self.role_fields().consumer_flag().ready());
                 assert(self.role_fields().consumer_flag().initial_reader_view() == Some(actors.slots_seen@));
             } else {
+                self.retain_pending_adoption(&prior, pending);
+                self.expose_bounded_state();
+                prior.starts_bounded_slot_mode(capacity, old_start);
+                self.preserve_starts_bounded(&prior, capacity, old_start, prepared.detached.unwrap());
+                assert(self.starts_with_handles(capacity, attach, prepared));
+                assert(self.role_fields().consumer_flag().ready());
                 assert(self.without_reader_enrollment());
                 assert(self.role_fields().consumer_flag().initial_reader_view().is_none());
             }

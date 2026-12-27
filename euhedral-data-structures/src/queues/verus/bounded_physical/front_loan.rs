@@ -146,6 +146,7 @@ pub(in crate::queues) proof fn withdraw_current<R: Objective, E: Objective, V>(
     tracked reader: &mut PhysicalReader,
 ) -> (tracked loan: FrontWordLoan<V>)
     requires
+        shared.is_bounded(),
         old(reader).id() == shared.constant().reader, old(reader)@.claimed(), !old(reader)@.loaned(),
     ensures
         final(reader).id() == old(reader).id(),
@@ -158,10 +159,12 @@ pub(in crate::queues) proof fn withdraw_current<R: Objective, E: Objective, V>(
     opens_invariants [shared.namespace()]
 {
     let key = shared.constant();
+    let ghost skey = shared.spsc_key();
     let tracked loan;
-    open_atomic_invariant_in_proof!(credit => shared.inner() => live => {
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => state => {
+        let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(state, skey);
         let tracked (rest, front) = withdraw(key, live, reader);
-        live = rest;
+        state = crate::queues::verus::growing_spsc::spsc_bounded(key, rest);
         loan = front;
     });
     loan
@@ -174,6 +177,7 @@ pub(in crate::queues) proof fn restore_current<R: Objective, E: Objective, V>(
     tracked reader: &mut PhysicalReader, tracked loan: FrontWordLoan<V>,
 )
     requires
+        shared.is_bounded(),
         old(reader).id() == shared.constant().reader, old(reader)@.claimed(), loan.matches(*old(reader)),
         old(reader)@.loan_floor == Some(loan.cell().1@),
         forall |word: AtomicPointsTo<V>| #[trigger] (shared.constant().claim_history)(word)
@@ -184,7 +188,9 @@ pub(in crate::queues) proof fn restore_current<R: Objective, E: Objective, V>(
     opens_invariants [shared.namespace()]
 {
     let key = shared.constant();
-    open_atomic_invariant_in_proof!(credit => shared.inner() => live => {
+    let ghost skey = shared.spsc_key();
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => state => {
+        let tracked live = crate::queues::verus::growing_spsc::spsc_into_bounded(state, skey);
         live_parts_valid(key, live);
         physical_parts_valid(key, live.0);
         live.0.1.1.1.0.0.agree(reader);
@@ -196,7 +202,7 @@ pub(in crate::queues) proof fn restore_current<R: Objective, E: Objective, V>(
         assert(entry.0 == loan.cell().0);
         assert(entry.1@ == loan.cell().1@);
         assert(entry.1 == loan.cell().1);
-        live = restore(key, live, reader, loan);
+        state = crate::queues::verus::growing_spsc::spsc_bounded(key, restore(key, live, reader, loan));
     });
 }
 

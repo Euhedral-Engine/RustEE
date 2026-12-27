@@ -61,6 +61,8 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             pointer.addr() != 0,
             allocated.0@.binds(pointer),
             allocated.0@.chunk_value().slot_values().len() == self.target().ring_layout().slots(),
+            allocated.0@.chunk_value().terminal_empty(),
+            allocated.0@.chunk_value().recycle_view().is_none(),
             final(view)@.contains(allocated.0@.initialized_at()),
             final(view)@.contains(old(view)@),
             final(view)@.contains(final(take)@.view),
@@ -70,7 +72,9 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             allocated.1@.3.entry().is_none(),
             allocated.1@.3.start() == start,
             if CONSUMER_ENTERED {
-                *final(tickets) == *old(tickets)
+                &&& *final(tickets) == *old(tickets)
+                &&& (allocated.1@.3.owner() is None
+                    || allocated.1@.3.owner() == Some(self.target().head_counter().loc()))
             } else {
                 &&& allocated.1@.3.word().loc() != old(tickets).unwrap().active().0
                 &&& final(tickets).is_some()

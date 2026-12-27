@@ -243,6 +243,7 @@ impl<C> ProducerState<C> {
                 epoch, writes.1@.timestamp, writes.1@.message_view),
             old(tickets).positions().epoch_stamp < writes.1@.timestamp,
             final(tickets).valid(), final(tickets).visible(final(view)@),
+            final(tickets).owns_tail() == old(tickets).owns_tail(),
             final(tickets).tail_word() == old(tickets).tail_word(),
             final(tickets).positions() == (ProducerPositions {
                 epoch: old(tickets).positions().tail + config.credit_window(),

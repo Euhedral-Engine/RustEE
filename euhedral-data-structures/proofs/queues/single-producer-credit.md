@@ -5,15 +5,18 @@ exhausting that window, the producer can renew its credit once it has
 seen the consumer enter the chunk.
 
 An unbounded producer can grow when its observations give it no usable
-slot. The [native offer and fill paths](../../src/queues/core.rs) make
-this decision at credit exhaustion. If the consumer's entry into the
+slot. The [verified single-producer paths](../../src/queues/core/assembly/single_producer.rs)
+make this decision at credit exhaustion. If the consumer's entry into the
 current chunk is still unobserved after checking the marker, the producer
 links a successor without sampling the head. Otherwise it samples the
 head and grows only if that sample grants no credit. Space can already
 exist or open before linking. Neither path requires a second check.
 The [source audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
-checks these branches. The [stalled consumer test](../../tests/spsc_queue.rs)
-exercises repeated growth before entry and credit reuse afterward.
+forbids plain duplicates in `core.rs` and `queue/spsc.rs`, enforces the
+`Growing` receiver on `sp_grow`, and audits the single-producer word effects in
+[spsc_words.rs](../../src/queues/sp_access/native/spsc_words.rs). The
+[stalled consumer test](../../tests/spsc_queue.rs) exercises repeated growth
+before entry and credit reuse afterward.
 
 ## Verified guarantees
 
@@ -59,17 +62,44 @@ exercises repeated growth before entry and credit reuse afterward.
   preserves the logical position across wrap. The batch's final
   position stays within the granted epoch.
 
+- The [unified SPSC protocol](../../src/queues/verus/growing_spsc.rs) and
+  [physical invariant](../../src/queues/verus/bounded_physical.rs) cover both
+  bounded (`SpscKey::Bounded`) and growing (`SpscKey::Growing`) single-producer
+  queues under one invariant type without adding a runtime mode branch to the
+  fast path. Both `TaggedSlot<T>` and `PointerSlot<T>` dispatch through
+  [spsc_ops.rs](../../src/queues/chunk/spsc_ops.rs) for slot publication and
+  `LINK` release stores.
+- The [growing single-producer enrollment](../../src/queues/core/assembly/growing_protocol/mod.rs)
+  and [cursor parking protocol](../../src/queues/core/assembly/growing_protocol/cursor.rs)
+  carry the producer's tail chunk share, successor word, entry marker claim,
+  writer metadata, and recycler right through `Producer` construction,
+  `try_producer`, `offer`, `fill`, and `release_claim`.
+- [Public single-producer methods](../../src/queues/queue/role_types/single_producer.rs)
+  verify `Producer<T, Single, S>::offer` and `Producer<T, Single, S>::fill`
+  directly from public queue constructors (`new`, `with_pool`,
+  `new_with_handles`, `with_pool_and_handles`, `bounded`,
+  `bounded_with_handles`) in
+  [spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs), emitting
+  per-item `SpscEnqueue` publication receipts carrying `published_view()`,
+  recording each published receipt in `Producer::enqueued_ticket` (borrowable
+  via `Producer::borrow_enqueue` for queue-to-queue `Sink<T>` transfers), and
+  preserving `droppable` and exact remaining suffix order on bounded partial
+  fills.
+
 ## Caller obligations
 
-The access contracts require the [queue core](../../src/queues/core.rs)
-to supply the active chunk reference, the sole producer's cache, the
-consumer's boundary position, and custody of the marker and head
-histories. The caller ties each marker right to its live chunk and
-delivers the successor's initialization or reset to the consumer
-through link publication. Reset requires a retired marker of this
-queue that differs from the current producer marker. The producer must hold the
-view from its reset or previous renewal, including across producer
-handoffs. The [consumer's checked head steps](concurrent-consumers.md#single-consumer-head)
+Single-producer (`offer`, `fill`), multi-producer (`offer`, `fill`, `Sink::push`),
+single-consumer (`poll`, `peek`, `drain`, `drain_all`, `drain_while`, `clear`,
+`drain_to`, `drain_to_inspect`, `QueuedBatch`, `size_long`, `is_empty`), and
+multi-consumer (`with_max_consume_batch`, `max_consume_batch`, `poll`, `peek_with`,
+`drain`, `drain_all`, `drain_while`) operations discharge their Core, slot, cursor,
+entry-marker, growth-link, and chunk-retirement obligations inside Verus across
+both `TaggedSlot<T>` and `PointerSlot<T>` and both bounded and growing SPSC,
+MPSC, SPMC, and MPMC queues in [core.rs](../../src/queues/core.rs),
+[queue.rs](../../src/queues/queue.rs), [spsc.rs](../../src/queues/queue/spsc.rs),
+and [mpmc.rs](../../src/queues/queue/mpmc.rs). Partitioned queue wrappers and
+exclusive `Core::drop` teardown remain outside this proof.
+The [consumer's checked head steps](concurrent-consumers.md#single-consumer-head)
 preserve a nondecreasing logical head when the consumer supplies the
 head right and the view of its latest write.
 
@@ -77,57 +107,54 @@ The [successor pointer](../../src/queues/chunk/successor/native.rs) seals the
 original Box lease after a Relaxed store. Checked LINK operations issue
 handoff evidence from an Acquire of the exact same-slot Release. They
 model the byte tag `2` and the pointer sentinel at address `1`. Following
-the successor transfers the original lease and activation and a view
-covering the staged successor. It also yields the right to reset the
-predecessor's pointer to null with Relaxed.
+the successor transfers the lease (or shared lease in `follow_share`) and
+activation and a view covering the staged successor. It also yields the right
+to reset the predecessor's pointer to null with Relaxed.
 
 For single-producer growth, the [cursor transition](../../src/queues/core/storage.rs)
 requires the Release for the same prior cursor, boundary slot, successor
 pointer, and entry activation. The LINK Release consumes the staged right
 and issues separate producer and consumer receipts. The producer writes
 the successor cursor with Relaxed before granting the new epoch with
-Relaxed. The [growing boundary client](../../tests/unit/queues/chunk/growing_boundary.rs)
-recycles the old chunk after LINK and before either producer store. Live
-Core composition still needs to carry the producer's successor loan and
-supply the LINK receipt.
+Relaxed. On growing SPSC queues, `Growing::sp_grow` in
+[single_producer.rs](../../src/queues/core/assembly/single_producer.rs) and
+`Core::sc_advance_chunk_spsc` in
+[growing_handoff.rs](../../src/queues/core/assembly/growing_handoff.rs) carry
+the successor loan, `LINK` receipt, entry marker handoff, and predecessor
+recycling end-to-end inside Verus.
 
 Both native slot layouts dispatch through the checked
-[tag operations](../../src/queues/chunk/slot_link.rs). Compact peek requires
-the publication at the tip of the pointer history and a view that covers
-its Release message. It keeps the history borrowed while the pointer word
-is shared. Core orders writes before and after the borrow through the
-slot and role handoffs. The compact pointer contract permits shared access
-in place while preserving the word, provenance, and ownership for removal.
-Exclusive slot cleanup consumes the tag history
-before borrowing the same word mutably. The native rotation is
-source-audited. Core still has to supply
-the slot authority, the actual chunk-to-marker association, and the
-authority to recycle the predecessor with empty slots. Destruction walks
-the native pointer chain.
+[tag operations](../../src/queues/chunk/slot_link.rs) and unified SPSC slot
+operations in [spsc_ops.rs](../../src/queues/chunk/spsc_ops.rs) and
+[spsc_consumer.rs](../../src/queues/chunk/spsc_consumer.rs). Compact peek keeps
+the word history borrowed while the pointer word is shared; Core orders writes
+before and after the borrow through the slot and role handoffs. The compact
+pointer contract permits shared access in place while preserving the word,
+provenance, and ownership for removal. Exclusive slot cleanup consumes the tag
+history before borrowing the same word mutably. The native rotation is
+source-audited alongside the Verus proof. Exclusive `Core::drop` destruction
+still walks the native pointer chain outside Verus.
 
 At renewal, the caller establishes that the latest logical head is
 at or below the producer's exhausted tail. That bound applies at
 renewal. A consumer may advance beyond the committed tail while a
 producer publishes a batch. The access proof checks
 the lower bound and the resulting credit against the actual head
-sample. The initial chunk starts at the initial head. Bounded queues
-stay in that chunk. The caller continues to own chunk lifetime, slot
-publication, and the link boundary. The caller owns the producer
-authority for the queue and transfers it only on successful role
-acquisition. It passes the read or renewal stamps for the batch and
-commits the number of slots already published.
+sample. The initial chunk starts at the initial head, and bounded queues
+stay in that chunk.
 
-The [bounded interval](../../src/queues/verus/bounded_spsc.rs) tracks
-slot custody separately from the advertised cursors. A producer
-reservation carries the producer role until the selected slot is
-published. A consumer claim removes the right to the exact acquired
-item and retains the other cells' retirement records. Each head Release
-that advances beyond a retired ticket carries the view of that slot's
-EMPTY store. The corresponding producer Acquire covers that clear when
-bounded credit reaches the next turn of the same cell. The [head visibility proof](../../src/queues/verus/bounded_reuse_view.rs)
-uses the exact native Acquire receipt for its sampled head message.
-The shared-dispatch caller still supplies the original allocation and
-each slot's initial history.
+The [bounded interval](../../src/queues/verus/bounded_spsc.rs) and unified
+[growing/bounded SPSC invariant](../../src/queues/verus/growing_spsc.rs) track
+slot custody separately from the advertised cursors. A producer reservation
+carries the producer role until the selected slot is published. A consumer
+claim removes the right to the exact acquired item and retains the other cells'
+retirement records. Each head Release that advances beyond a retired ticket
+carries the view of that slot's EMPTY store. The corresponding producer Acquire
+covers that clear when credit reaches the next turn of the same cell. The
+[head visibility proof](../../src/queues/verus/bounded_reuse_view.rs) uses the
+exact native Acquire receipt for its sampled head message, and SPSC
+constructors supply the initial allocation and slot histories into the shared
+invariant automatically.
 
 The [FIFO tests](../../tests/spsc_queue.rs) exercise stalled consumers,
 fill and offer, producer handoff, and chunk reuse.

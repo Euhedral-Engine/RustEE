@@ -66,8 +66,8 @@ pub(in crate::queues) mod sealed {
         reader: PhysicalReader, initial: ThreadView, writer: PhysicalWriter,
         window: Window<()>, floor: HeadFloor, seen: ThreadView,
     ) -> bool {
-        &&& reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial })
-        &&& writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None })
+        &&& reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial, taken: false, republished: false, front_parked: false })
+        &&& writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None, initial, park_token: None })
     }
 
     pub(in crate::queues) proof fn project_slot_progress(
@@ -76,8 +76,8 @@ pub(in crate::queues) mod sealed {
     )
         requires initial_slot_progress(reader, initial, writer, window, floor, seen),
         ensures
-            reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial }),
-            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None }),
+            reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial, taken: false, republished: false, front_parked: false }),
+            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None, initial, park_token: None }),
     {}
 
     pub(in super::super) proof fn slot_start_parts(
@@ -92,8 +92,8 @@ pub(in crate::queues) mod sealed {
         window: Window<()>, floor: HeadFloor, seen: ThreadView,
     )
         requires
-            reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial }),
-            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None }),
+            reader@ == (ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen: initial, taken: false, republished: false, front_parked: false }),
+            writer@ == (WriterProgress { tickets: window.tickets, end: 0, reserved: false, seen, floor, pending_refresh: None, initial, park_token: None }),
         ensures initial_slot_progress(reader, initial, writer, window, floor, seen),
     {}
 
@@ -109,7 +109,7 @@ pub(in crate::queues) mod sealed {
 
     #[allow(private_interfaces, reason = "the sealed contract names queue-local permissions")]
     pub closed spec fn reader_unclaimed(reader: Option<PhysicalReader>, reader_id: Loc) -> bool {
-        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked
+        reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.taken && !r@.parked && !r@.front_parked
     }
 
     /// The parking receipt, when given, takes back the reader of this protocol as it was parked, unclaimed, and the
@@ -121,7 +121,7 @@ pub(in crate::queues) mod sealed {
         &&& receipt matches Some(c) ==> {
             &&& reader.is_none()
             &&& c.id() == parking_id
-            &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+            &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed() && !m.progress.taken && !m.progress.front_parked
         }
         &&& receipt.is_none() ==> reader.is_some()
     }
@@ -165,12 +165,12 @@ pub(in crate::queues) mod sealed {
         ensures
             writer_idle(writer) <==> !writer@.reserved,
             reader_unclaimed(reader, reader_id)
-                <==> (reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.parked),
+                <==> (reader matches Some(r) ==> r.id() == reader_id && !r@.claimed() && !r@.taken && !r@.parked && !r@.front_parked),
             receipt_parked(receipt, reader, parking_id, reader_id) <==> ({
                 &&& receipt matches Some(c) ==> {
                     &&& reader.is_none()
                     &&& c.id() == parking_id
-                    &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed()
+                    &&& c.mark() matches Some(m) && m.reader == reader_id && !m.progress.claimed() && !m.progress.taken && !m.progress.front_parked
                 }
                 &&& receipt.is_none() ==> reader.is_some()
             }),
@@ -214,6 +214,14 @@ pub(in crate::queues) mod sealed {
             requires Self::slots_initialized(slots, initial),
             ensures Self::slots_vacant(slots, initial);
 
+        spec fn slots_unpacked(
+            slots: Seq<Self>,
+            cells: Map<usize, ViewAt<Self::LinkCell>>,
+            points: Map<usize, AtomicPointsTo<Self::MarkerWord>>,
+            empties: Map<usize, nat>,
+            seen: ThreadView,
+        ) -> bool;
+
         proof fn unpack_initial_slots(
             slots: Seq<Self>, tracked initial: Self::Initialization,
         ) -> (tracked out: (
@@ -227,6 +235,7 @@ pub(in crate::queues) mod sealed {
                 Self::slots_initialized(slots, initial),
             ensures
                 out.3@.contains(Self::vacancy_view(initial)),
+                Self::slots_unpacked(slots, out.0, out.1, out.2@, out.3@),
                 forall|i: usize| #[trigger] out.0.contains_key(i) <==> i < slots.len(),
                 forall|i: usize| #[trigger] out.1.contains_key(i) <==> i < slots.len(),
                 forall|i: usize| #[trigger] out.2@.contains_key(i) <==> i < slots.len(),
@@ -236,7 +245,24 @@ pub(in crate::queues) mod sealed {
                     &&& out.1[i].loc() == slots[i as int].link_location()
                     &&& out.1[i].hist().is_singleton(out.2@[i], (Self::link_vacancy(), out.1[i].hist().thread_view(out.2@[i])))
                     &&& out.1[i].get_timestamp(out.3@) matches Some(seen) && out.2@[i] <= seen
+                    &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+                    &&& out.1[i].hist().is_max_timestamp(out.2@[i])
+                    &&& out.1[i].get_timestamp(out.1[i].hist().thread_view(out.2@[i])) matches Some(ts) && out.2@[i] <= ts
                 };
+
+        proof fn repack_initial_slots(
+            slots: Seq<Self>,
+            tracked cells: Map<usize, ViewAt<Self::LinkCell>>,
+            tracked points: Map<usize, AtomicPointsTo<Self::MarkerWord>>,
+            empties: Map<usize, nat>,
+            tracked seen: ViewSeen,
+        ) -> (tracked init: Self::Initialization)
+            requires
+                slots.len() <= usize::MAX,
+                Self::slots_unpacked(slots, cells, points, empties, seen@),
+            ensures
+                Self::slots_initialized(slots, init),
+                Self::vacancy_view(init) == seen@;
 
         /// The payload permission a slot keeps beside its link word.
         type LinkCell;
@@ -721,6 +747,16 @@ impl<T> Sealed for TaggedSlot<T> {
         tagged_allocation::initial_tagged_vacancies(slots, initial);
     }
 
+    closed spec fn slots_unpacked(
+        slots: Seq<Self>,
+        cells: Map<usize, euhedral_weak_memory::thread_view::ViewAt<Self::LinkCell>>,
+        points: Map<usize, AtomicPointsTo<u8>>,
+        empties: Map<usize, nat>,
+        seen: ThreadView,
+    ) -> bool {
+        tagged_allocation::unpacked_tagged(slots, cells, points, empties, seen)
+    }
+
     proof fn unpack_initial_slots(
         slots: Seq<Self>, tracked initial: Self::Initialization,
     ) -> (tracked out: (
@@ -734,13 +770,27 @@ impl<T> Sealed for TaggedSlot<T> {
             &&& Self::link_cell_vacant(slots, i, out.0[i].value())
             &&& out.3@.contains(out.0[i].thread_view())
             &&& out.1[i].loc() == slots[i as int].link_location()
+            &&& out.1[i].hist().contains_timestamp(out.2@[i])
             &&& out.1[i].hist().is_singleton(out.2@[i], (Self::link_vacancy(), out.1[i].hist().thread_view(out.2@[i])))
             &&& out.1[i].get_timestamp(out.3@) matches Some(seen) && out.2@[i] <= seen
+            &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+            &&& out.1[i].hist().is_max_timestamp(out.2@[i])
+            &&& out.1[i].get_timestamp(out.1[i].hist().thread_view(out.2@[i])) matches Some(ts) && out.2@[i] <= ts
         } by {
             assert(out.0.contains_key(i) && out.1.contains_key(i));
             super::link_clear::expose_tagged_link_words(&slots[i as int], 0u8);
         };
         out
+    }
+
+    proof fn repack_initial_slots(
+        slots: Seq<Self>,
+        tracked cells: Map<usize, euhedral_weak_memory::thread_view::ViewAt<Self::LinkCell>>,
+        tracked points: Map<usize, AtomicPointsTo<u8>>,
+        empties: Map<usize, nat>,
+        tracked seen: ViewSeen,
+    ) -> (tracked init: Self::Initialization) {
+        tagged_allocation::repack_tagged_initial(slots, (cells, points, Ghost(empties), seen))
     }
 
     type VacantSlot = tagged_allocation::TaggedVacantSlot<T>;
@@ -998,6 +1048,16 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
         compact_allocation::initial_compact_vacancies(slots, initial);
     }
 
+    closed spec fn slots_unpacked(
+        slots: Seq<Self>,
+        cells: Map<usize, euhedral_weak_memory::thread_view::ViewAt<Self::LinkCell>>,
+        points: Map<usize, AtomicPointsTo<*mut u8>>,
+        empties: Map<usize, nat>,
+        seen: ThreadView,
+    ) -> bool {
+        compact_allocation::unpacked_compact(slots, cells, points, empties, seen)
+    }
+
     proof fn unpack_initial_slots(
         slots: Seq<Self>, tracked initial: Self::Initialization,
     ) -> (tracked out: (
@@ -1011,13 +1071,27 @@ impl<T: CompactPointer> Sealed for PointerSlot<T> {
             &&& Self::link_cell_vacant(slots, i, out.0[i].value())
             &&& out.3@.contains(out.0[i].thread_view())
             &&& out.1[i].loc() == slots[i as int].link_location()
+            &&& out.1[i].hist().contains_timestamp(out.2@[i])
             &&& out.1[i].hist().is_singleton(out.2@[i], (Self::link_vacancy(), out.1[i].hist().thread_view(out.2@[i])))
             &&& out.1[i].get_timestamp(out.3@) matches Some(seen) && out.2@[i] <= seen
+            &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+            &&& out.1[i].hist().is_max_timestamp(out.2@[i])
+            &&& out.1[i].get_timestamp(out.1[i].hist().thread_view(out.2@[i])) matches Some(ts) && out.2@[i] <= ts
         } by {
             assert(out.0.contains_key(i) && out.1.contains_key(i));
             super::link_clear::expose_compact_link_words(&slots[i as int], ptr::null_mut::<u8>());
         };
         out
+    }
+
+    proof fn repack_initial_slots(
+        slots: Seq<Self>,
+        tracked cells: Map<usize, euhedral_weak_memory::thread_view::ViewAt<Self::LinkCell>>,
+        tracked points: Map<usize, AtomicPointsTo<*mut u8>>,
+        empties: Map<usize, nat>,
+        tracked seen: ViewSeen,
+    ) -> (tracked init: Self::Initialization) {
+        compact_allocation::repack_compact_initial(slots, (cells, points, Ghost(empties), seen))
     }
 
     type VacantSlot = compact_allocation::CompactVacantSlot;
@@ -1103,6 +1177,18 @@ pub(in crate::queues) proof fn tagged_reader_parking<T>(protocol: <TaggedSlot<T>
     ensures TaggedSlot::<T>::reader_parking(protocol) == protocol.reader_parking_id(),
 {}
 
+/// Tagged bounded queues never use legacy compact front parking.
+pub(in crate::queues::chunk) proof fn tagged_parking_none<T>(protocol: <TaggedSlot<T> as Sealed>::BoundedProtocol)
+    ensures TaggedSlot::<T>::parking_id(protocol).is_none(),
+{}
+
+/// Compact bounded queues expose their parking identity through `Sealed::parking_id`.
+pub(in crate::queues::chunk) proof fn compact_parking_matches<T: CompactPointer>(
+    protocol: <PointerSlot<T> as Sealed>::BoundedProtocol,
+)
+    ensures PointerSlot::<T>::parking_id(protocol) == Some(protocol.parking_identity()),
+{}
+
 /// The parking identity the quiescent contract names is the one the compact protocol carries.
 pub(in crate::queues) proof fn compact_reader_parking<T: CompactPointer>(protocol: <PointerSlot<T> as Sealed>::BoundedProtocol)
     ensures PointerSlot::<T>::reader_parking(protocol) == protocol.reader_parking_id(),
@@ -1182,7 +1268,43 @@ pub(in crate::queues::chunk) proof fn tagged_vacancy_but_matches<T>(
     super::link_clear::expose_tagged_link_words(&slots[index as int], 0u8);
 }
 
-proof fn compact_physical_cell_matches<T: CompactPointer>(slot: PointerSlot<T>)
+pub(in crate::queues::chunk) proof fn tagged_vacant_matches<T>(
+    slots: Seq<TaggedSlot<T>>, vacancy: tagged_allocation::TaggedInitialization<T>,
+)
+    ensures
+        TaggedSlot::<T>::slots_vacant(slots, vacancy) == tagged_allocation::vacant_tagged(slots, vacancy),
+        TaggedSlot::<T>::vacancy_view(vacancy) == vacancy.1@,
+{}
+
+pub(in crate::queues::chunk) proof fn compact_vacant_matches<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, vacancy: compact_allocation::CompactInitialization, index: usize,
+)
+    requires index < slots.len(),
+    ensures
+        PointerSlot::<T>::slots_vacant(slots, vacancy) == compact_allocation::vacant_compact(slots, vacancy),
+        PointerSlot::<T>::vacancy_view(vacancy) == vacancy.1@,
+        PointerSlot::<T>::link_cell_vacant(slots, index, ()),
+        <PointerSlot<T> as super::link_clear::LinkWord>::link_vacancy() == core::ptr::null_mut::<u8>(),
+{
+    super::link_clear::expose_compact_link_words(&slots[index as int], core::ptr::null_mut::<u8>());
+}
+
+pub(in crate::queues::chunk) proof fn compact_vacancy_but_matches<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, rest: compact_allocation::CompactInitialization, index: usize,
+)
+    requires index < slots.len(),
+    ensures
+        <PointerSlot<T> as super::link_clear::LinkWord>::link_vacancy() == ptr::null_mut::<u8>(),
+        <PointerSlot<T> as super::link_clear::LinkWord>::link_location(&slots[index as int]) == slots[index as int].ptr.loc(),
+        PointerSlot::<T>::vacancy_view(rest) == rest.1@,
+        PointerSlot::<T>::slots_vacant_but(slots, rest, index)
+            == compact_allocation::vacant_compact_but(slots, rest, index),
+        PointerSlot::<T>::link_cell_vacant(slots, index, ()),
+{
+    super::link_clear::expose_compact_link_words(&slots[index as int], ptr::null_mut::<u8>());
+}
+
+pub(in crate::queues::chunk) proof fn compact_physical_cell_matches<T: CompactPointer>(slot: PointerSlot<T>)
     ensures PointerSlot::<T>::physical_cell(slot) == slot.bounded_word(),
 {}
 
@@ -1199,12 +1321,66 @@ pub(in crate::queues) proof fn compact_held_ready<T: CompactPointer>(
     front.held_ready_from_core(core, reader, view);
 }
 
+pub(in crate::queues) proof fn tagged_initialized_is_vacant<T>(
+    slots: Seq<TaggedSlot<T>>, init: tagged_allocation::TaggedInitialization<T>,
+)
+    requires TaggedSlot::<T>::slots_initialized(slots, init),
+    ensures
+        TaggedSlot::<T>::slots_vacant(slots, init),
+        TaggedSlot::<T>::vacancy_view(init) == init.1@,
+{
+    tagged_initialization_matches(slots, init);
+    tagged_allocation::initialized_tagged_is_vacant(slots, init);
+    tagged_vacant_matches(slots, init);
+}
+
+pub(in crate::queues) proof fn compact_initialized_is_vacant<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, init: compact_allocation::CompactInitialization,
+)
+    requires PointerSlot::<T>::slots_initialized(slots, init), slots.len() > 0,
+    ensures
+        PointerSlot::<T>::slots_vacant(slots, init),
+        PointerSlot::<T>::vacancy_view(init) == init.1@,
+{
+    compact_initialization_matches(slots, init);
+    compact_allocation::initialized_compact_is_vacant(slots, init);
+    compact_vacant_matches(slots, init, 0);
+}
+
 pub(in crate::queues) proof fn compact_initialization_matches<T: CompactPointer>(
     slots: Seq<PointerSlot<T>>, initialization: compact_allocation::CompactInitialization,
 )
     ensures
         PointerSlot::<T>::slots_initialized(slots, initialization)
             == compact_allocation::initialized_compact(slots, initialization.0, initialization.1@),
+{}
+
+pub(in crate::queues::chunk) proof fn expose_tagged_vacancy_spec<T>(
+    slots: Seq<TaggedSlot<T>>, vacancy: tagged_allocation::TaggedInitialization<T>,
+)
+    ensures
+        TaggedSlot::<T>::slots_vacant(slots, vacancy) == tagged_allocation::vacant_tagged(slots, vacancy),
+        TaggedSlot::<T>::vacancy_view(vacancy) == vacancy.1@,
+{}
+
+pub(in crate::queues::chunk) proof fn expose_compact_vacancy_spec<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, vacancy: compact_allocation::CompactInitialization,
+)
+    ensures
+        PointerSlot::<T>::slots_vacant(slots, vacancy) == compact_allocation::vacant_compact(slots, vacancy),
+        PointerSlot::<T>::vacancy_view(vacancy) == vacancy.1@,
+{}
+
+pub(in crate::queues::chunk) proof fn expose_tagged_protocol_registry<T>(
+    protocol: super::tagged_payload::TaggedBoundedState<T>,
+)
+    ensures TaggedSlot::<T>::protocol_registry(protocol) == protocol.registry_id(),
+{}
+
+pub(in crate::queues::chunk) proof fn expose_compact_protocol_registry<T: CompactPointer>(
+    protocol: super::compact_payload::CompactBoundedState<T>,
+)
+    ensures PointerSlot::<T>::protocol_registry(protocol) == protocol.registry_id(),
 {}
 
 } // verus!

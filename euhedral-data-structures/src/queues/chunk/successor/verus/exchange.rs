@@ -238,4 +238,24 @@ pub(in crate::queues) proof fn agree<C, A>(
     receiver.agree(reader);
 }
 
+/// Reclaim the published word under sole ownership of the exchange before any receiver withdrawal.
+pub(in crate::queues) proof fn reclaim_published<C, A>(
+    tracked shared: Exchange<C, A>, tracked writer: &Progress<C, A>, tracked reader: &Progress<C, A>,
+) -> (tracked point: AtomicPointsTo<A>)
+    requires
+        writer.id() == shared.constant().sender,
+        writer@.is_some(),
+        reader.id() == shared.constant().receiver,
+        reader@.is_none(),
+    ensures
+        point == writer@.unwrap().1,
+        published(shared.constant(), point, writer@.unwrap().0),
+    opens_invariants [shared.namespace()]
+{
+    let tracked ((mut sender, mut receiver), slot) = shared.into_inner();
+    sender.agree(writer);
+    receiver.agree(reader);
+    slot.tracked_unwrap().0
+}
+
 } // verus!

@@ -13,7 +13,10 @@ verus! {
 
 pub(in crate::queues) type WindowParts<R> = (
     (HeadParts, ProducerParts),
-    ((Ghost<(Option<ReservedTicket>, nat, nat, Option<Claim>)>, Map<int, (R, Ghost<nat>)>), Map<int, Ghost<SlotRetirement>>),
+    (
+        (Ghost<(Option<ReservedTicket>, nat, nat, Option<Claim>, bool, Option<SlotRetirement>, Option<int>)>, Map<int, (R, Ghost<nat>)>),
+        Map<int, Ghost<SlotRetirement>>,
+    ),
 );
 
 pub(in crate::queues) struct BoundedInterval;
@@ -27,10 +30,10 @@ impl<R: Objective> InvariantPredicate<BoundedKey, WindowParts<R>> for BoundedInt
 impl<R: Objective> Window<R> {
     pub(in crate::queues) closed spec fn from_parts(parts: WindowParts<R>) -> Self {
         let ((head, tickets), ((phase, rights), retired)) = parts;
-        let (reserved, released, cleared, claim) = phase@;
+        let (reserved, released, cleared, claim, parked_claim, taken, republished) = phase@;
         Self {
             head: HeadRight::from_parts(head), tickets: ProducerTickets::from_parts(tickets),
-            reserved, released, cleared, claim, rights, retired,
+            reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
         }
     }
 
@@ -52,10 +55,10 @@ impl<R: Objective> Window<R> {
         ensures window.valid(key), window == Self::from_parts(parts),
     {
         let tracked ((head, tickets), ((Ghost(phase), rights), retired)) = parts;
-        let (reserved, released, cleared, claim) = phase;
+        let (reserved, released, cleared, claim, parked_claim, taken, republished) = phase;
         Self {
             head: HeadRight::unpack(head), tickets: ProducerTickets::unpack(tickets),
-            reserved, released, cleared, claim, rights, retired,
+            reserved, released, cleared, claim, parked_claim, taken, republished, rights, retired,
         }
     }
 
@@ -74,7 +77,7 @@ impl<R: Objective> Window<R> {
         ensures BoundedInterval::inv(key, parts), Self::from_parts(parts) == self,
     {
         ((self.head.pack(), self.tickets.pack()),
-            ((Ghost((self.reserved, self.released, self.cleared, self.claim)), self.rights), self.retired))
+            ((Ghost((self.reserved, self.released, self.cleared, self.claim, self.parked_claim, self.taken, self.republished)), self.rights), self.retired))
     }
 
     pub(in crate::queues) proof fn into_invariant(tracked self, key: BoundedKey, namespace: int)

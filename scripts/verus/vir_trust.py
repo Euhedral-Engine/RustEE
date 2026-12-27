@@ -598,14 +598,19 @@ def check_clients(files, records):
     mounted = {}
     with_bodies = set()
     for source, path, owner_name, mode, has_body in records:
-        module, _, name = path.rpartition("::")
+        module, _, _ = path.rpartition("::")
         # An unknown descendant must still answer to its nearest mounted client.
         file = sources.get(source) or clients.get(nearest_module(module, clients))
         if file is None and owner_name:
             file = clients.get(nearest_module(owner_name, clients))
         if file is None:
             continue
-        if source != file.path or owner_name != file.module or module != file.module or not name:
+        local_name = within(path, file.module) if path.startswith(file.module + "::") else ""
+        if (
+            source != file.path
+            or owner_name != file.module
+            or not re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", local_name)
+        ):
             problems.append(
                 f"{file.path}: VIR function `{path}` has source `{source}` and owner {owner_name!r}, "
                 f"expected a function in `{file.module}` from this file"
@@ -616,7 +621,7 @@ def check_clients(files, records):
             continue
         mounted[path] = (mode, has_body)
         if has_body:
-            with_bodies.add(module)
+            with_bodies.add(file.module)
     for file in clients.values():
         if file.module not in with_bodies:
             problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")

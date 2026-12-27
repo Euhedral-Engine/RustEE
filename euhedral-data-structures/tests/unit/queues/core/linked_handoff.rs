@@ -165,7 +165,7 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
             let tracked released_claim = acquire_claim(
                 linked_claim.tracked_unwrap(), &marker, &publication, &link, *cview,
             );
-            let tracked own_entry = retire(&marker, released_claim, &entered, cview@, credits.2);
+            let tracked own_entry = retire(&marker, released_claim, entered, cview@, credits.2);
             agree(shared, &writer, &reader);
             assert(publication == published && tag == written);
         }

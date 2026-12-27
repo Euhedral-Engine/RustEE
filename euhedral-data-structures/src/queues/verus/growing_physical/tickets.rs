@@ -56,6 +56,13 @@ tokenized_state_machine! { slot_tickets {
         }
     }
 
+    property! {
+        in_range(entry: (int, Ghost<Loc>)) {
+            have issued >= set { entry };
+            assert pre.first <= entry.0 < pre.next;
+        }
+    }
+
     #[invariant]
     pub fn issued_in_range(&self) -> bool {
         &&& self.first <= self.next
@@ -80,7 +87,7 @@ tokenized_state_machine! { slot_tickets {
     fn observe_inductive(pre: Self, post: Self, entry: (int, Ghost<Loc>)) {}
 }}
 
-objective_tokens!(slot_tickets { next, issued });
+objective_tokens!(slot_tickets { Instance, next, issued });
 
 pub(in crate::queues) type TicketInstance = slot_tickets::Instance;
 pub(in crate::queues) type TicketNext = slot_tickets::next;

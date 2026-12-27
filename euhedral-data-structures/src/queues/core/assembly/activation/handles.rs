@@ -2,6 +2,7 @@
 //! Erased startup permissions for the public bounded handles.
 
 use super::super::FirstChunkBinding;
+use super::super::mp_protocol::MpStartBundle;
 use super::BoundedStart;
 use crate::queues::chunk::SlotStorage;
 use crate::queues::sp_access::verus::{EntryCache, HeadRight, ProducerTickets};
@@ -62,6 +63,7 @@ pub tracked struct BoundedHandleStart<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked allocation_seen: ViewSeen,
     pub(in crate::queues) tracked producer_startup: ViewSeen,
     pub(in crate::queues) tracked detached: Option<BoundedStart<T, S>>,
+    pub(in crate::queues) tracked mp_bundle: Option<MpStartBundle<T, S>>,
 }
 
 impl<T, S: SlotStorage<T>> BoundedHandleStart<T, S> {

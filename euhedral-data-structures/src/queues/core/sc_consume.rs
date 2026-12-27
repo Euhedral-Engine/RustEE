@@ -81,6 +81,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             final(reader).id() == old(reader).id(),
             !final(reader)@.parked,
             final(reader)@.at_published_head(),
+            old(reader)@.published <= final(reader)@.published,
             final(view)@.contains(final(reader)@.seen),
             *read_cred is Fresh ==> out.0.is_none(),
             out.1@.ledger == access.ledger_id(),
@@ -465,6 +466,7 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
             final(reader).id() == old(reader).id(),
             !final(reader)@.parked,
             final(reader)@.at_published_head(),
+            old(reader)@.published <= final(reader)@.published,
             final(view)@.contains(final(reader)@.seen),
             *read_cred is Fresh ==> out.0.is_none(),
             out.1@.ledger == access.ledger_id(),
@@ -573,6 +575,7 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
     /// # Safety
     /// The caller must hold exclusive consumer access matching `reader` for this bounded core.
     #[inline(always)]
+    #[verifier::spinoff_prover]
     #[allow(clippy::too_many_arguments, reason = "ghost receipts erase from native Rust")]
     pub(in crate::queues) unsafe fn sc_drain_bounded_drop(
         &self,
@@ -600,6 +603,7 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
             final(reader).id() == old(reader).id(),
             !final(reader)@.parked,
             final(reader)@.at_published_head(),
+            old(reader)@.published <= final(reader)@.published,
             final(view)@.contains(final(reader)@.seen),
             out.0 as nat == out.1@.steps.len(),
             out.1@.ledger == access.ledger_id(),
@@ -666,6 +670,7 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
                 !reader@.loaned(),
                 !reader@.claimed(),
                 0 <= reader@.ticket,
+                old(reader)@.published <= reader@.ticket,
                 represents(commit.head, 2 * reader@.ticket),
                 view@.contains(old(view)@),
                 view@.contains(reader@.seen),

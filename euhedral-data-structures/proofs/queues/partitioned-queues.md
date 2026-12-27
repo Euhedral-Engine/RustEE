@@ -43,8 +43,24 @@ the budget it received, and the count it returned. The callback trace
 starts with the supplied callbacks and passes the resulting callback
 state to the next partition. The wrappers require the supplied callback
 preconditions before invoking a concurrent drain. Calls without a predicate
-select the underlying drain operation with no stop. They use the
-[concurrent queue dependency](../../src/queues/partitioned/trusted.rs).
+select the underlying drain operation with no stop. All twelve per-partition
+dispatch bridges in
+[the verified dispatch bridge](../../src/queues/partitioned/trusted.rs)
+(`queue_size`, `queue_is_empty`, `offer_single`, `offer_multi`, `poll_single`,
+`poll_multi`, `peek_single`, `peek_multi`, `peek_multi_once`, `drain_single`,
+`drain_multi`, and `clear_single`) are proven directly over the verified
+single-partition `Queue`, `Producer`, and `Consumer` operations with no
+`external_body` assumptions. Single- and multi-consumer drains call
+`Consumer::drain_while_mut` to preserve callback state and preconditions across
+partitions. Multi-producer wrappers carry per-partition live sessions,
+observers, and cycle budgets in `PartitionedMpAccess` (paired with
+`PartitionedMpHeads` from `PartitionedQueue::start_live_mp` in
+[mp_access.rs](../../src/queues/partitioned/mp_access.rs)), accounting for
+two counter units per in-range offer and leaving all budgets untouched on
+out-of-bounds offers. Multi-consumer peeks forward the caller's `FnOnce`
+callback directly via `Consumer::peek_with` and `Consumer::peek_with_inner`,
+preserving non-`Copy` callbacks unchanged across empty partitions and proving
+`call_ensures` on any returned result.
 
 Each drain visit consumes only the available FIFO prefix of that partition.
 An unpublished front item, a matching stop item, or a busy multi-consumer
@@ -99,14 +115,21 @@ Before dispatch, a clear names the destination history, its next event index
 and whether it covers one or all partitions. Recording that event consumes
 the receipt's append permission. The caller retains the drain or refusal
 evidence. An individual clear also requires membership in the history.
-The underlying discard and unwind dispatch remain trusted. Single consumers
-hold no claim and use the trusted `clear_single` without a receipt.
+The underlying multi-consumer discard and unwind dispatch remain trusted in
+[the consumer-claim boundary](../../src/queues/queue/consumer_claims/trusted.rs).
+Single consumers hold no claim and prove `clear_single` directly through
+`Consumer::clear`.
 
-Each concurrent offer must return a refused item intact. Each concurrent
-drain must return a count at most its budget and leave consumers in the
-same slots. The concurrent queue still owns FIFO within
+Each concurrent offer proves it returns a refused item intact and succeeds on
+every in-range unbounded partition (yielding an `SpscEnqueue` or
+`MpOfferReceipt` witness). Each concurrent drain proves its count is at most
+its budget and preserves live handle identity across mutations via immutable
+canonical handle snapshots. The underlying verified `Queue` owns FIFO within
 each partition, each delivery's identity, the callback's observed result and
-state, and role release.
+state, and role release. The crate-root
+[external client proof](../../tests/unit/partitioned_queue_client.rs) exercises
+all four role combinations (`Spsc`, `Spmc`, `Mpsc`, `Mpmc`) across both
+`TaggedSlot` and `PointerSlot` storage using only `crate::queues::*` exports.
 
 Each partition starts with an exclusive head cell. The constructor holds
 all earlier cells while creating the next partition, proving that the cores

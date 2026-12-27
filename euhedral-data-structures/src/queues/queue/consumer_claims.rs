@@ -29,13 +29,6 @@ type ClaimAttempts<T, S> = (
 struct Prefix<'a, T, S: SlotStorage<T>> {
     consumers: &'a [Consumer<T, Multi, S>],
     claimed: usize,
-    _tokens: Tracked<ClaimMap<T, S>>,
-}
-
-impl<'a, T, S: SlotStorage<T>> Prefix<'a, T, S> {
-    spec fn valid(&self) -> bool {
-        prefix_matches(self.consumers@, self.claimed, self._tokens@)
-    }
 }
 
 spec fn prefix_matches<T, S: SlotStorage<T>>(
@@ -160,12 +153,16 @@ pub open spec fn attempted_claims<P>(consumers: Seq<P>, count: usize, attempts: 
 #[verifier::reject_recursive_types(S)]
 struct ConsumerClaims<'a, T, S: SlotStorage<T>> {
     prefix: Option<Prefix<'a, T, S>>,
+    _tokens: Tracked<Option<ClaimMap<T, S>>>,
 }
 
 impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
-    #[verifier::type_invariant]
     closed spec fn valid(&self) -> bool {
-        self.prefix is Some ==> self.prefix.unwrap().valid()
+        match (self.prefix, self._tokens@) {
+            (Some(prefix), Some(tokens)) => prefix_matches(prefix.consumers@, prefix.claimed, tokens),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     closed spec fn count(&self) -> Option<usize> {
@@ -191,22 +188,25 @@ impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
 
     spec fn released_by(&self, stores: Stores) -> bool {
         &&& stores_for(stores, self.acquired_prefix())
-        &&& forall|i: usize| i < self.acquired_prefix().len() ==>
-            self.prefix.unwrap()._tokens@[i].released_by(#[trigger] stores[i])
+        &&& match self._tokens@ {
+            Some(tokens) => forall|i: usize| i < self.acquired_prefix().len() ==>
+                tokens[i].released_by(#[trigger] stores[i]),
+            None => true,
+        }
     }
 
     fn new(consumers: &'a [Consumer<T, Multi, S>]) -> (guard: Self)
-        ensures guard.count() == Some(0), guard.consumers() == consumers@,
+        ensures guard.valid(), guard.count() == Some(0), guard.consumers() == consumers@,
     {
-        let tracked tokens = Map::tracked_empty();
-        Self { prefix: Some(Prefix { consumers, claimed: 0, _tokens: Tracked(tokens) }) }
+        let tracked tokens = Some(Map::tracked_empty());
+        Self { prefix: Some(Prefix { consumers, claimed: 0 }), _tokens: Tracked(tokens) }
     }
 
     #[inline]
-    #[allow(clippy::mem_replace_option_with_none, reason = "Verus specifies that replacement opens no invariants")]
     fn acquire(&mut self) -> ((attempts, refused): ClaimAttempts<T, S>)
-        requires old(self).count() == Some(0),
+        requires old(self).valid(), old(self).count() == Some(0),
         ensures
+            final(self).valid(),
             final(self).count().is_some(),
             final(self).consumers() == old(self).consumers(),
             attempted_claims(final(self).consumers(), final(self).count().unwrap(), attempts@),
@@ -215,7 +215,6 @@ impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
         opens_invariants [claim_namespace()]
         no_unwind
     {
-        proof { use_type_invariant(&*self); }
         let consumers = match &self.prefix {
             Some(prefix) => prefix.consumers,
             _empty => unreachable!("the claims guard is active"),
@@ -239,17 +238,12 @@ impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
             if !acquired {
                 return (Ghost(attempts), Tracked(refused));
             }
-            let _prefix = match replace(&mut self.prefix, None) {
-                Some(prefix) => prefix,
-                _empty => unreachable!("the claims guard is active"),
-            };
-            let tracked mut tokens = _prefix._tokens.get();
             proof {
                 let tracked claim = token.tracked_unwrap();
-                tokens.tracked_insert(claimed, claim);
+                self._tokens.borrow_mut().tracked_borrow_mut().tracked_insert(claimed, claim);
             }
             claimed += 1;
-            self.prefix = Some(Prefix { consumers, claimed, _tokens: Tracked(tokens) });
+            self.prefix = Some(Prefix { consumers, claimed });
         }
         (Ghost(attempts), Tracked(None))
     }
@@ -259,7 +253,9 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
     #[inline]
     #[allow(clippy::mem_replace_option_with_none, reason = "Verus specifies that replacement opens no invariants")]
     fn release(&mut self) -> ((released, done, stores): ReleasedClaims<T, S>)
+        requires old(self).valid(),
         ensures
+            final(self).valid(),
             final(self).count().is_none(),
             released@ == old(self).acquired_prefix(),
             old(self).released_by(stores@),
@@ -268,7 +264,6 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
         opens_invariants [claim_namespace()]
         no_unwind
     {
-        proof { use_type_invariant(&*self); }
         let tracked mut stores = Stores::tracked_empty();
         let prefix = match replace(&mut self.prefix, None) {
             Some(prefix) => prefix,
@@ -279,7 +274,7 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
             },
         };
         let mut index = 0;
-        let tracked mut tokens = prefix._tokens.get();
+        let tracked mut tokens = self._tokens.borrow_mut().tracked_take();
         let ghost claims = tokens;
         let ghost expected = prefix.consumers@.take(prefix.claimed as int);
         let tracked mut released = Progress::start_release(expected);
@@ -296,6 +291,8 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
                 forall|i: usize| tokens.dom().contains(i) == (index <= i < prefix.claimed),
                 forall|i: usize| index <= i < prefix.claimed ==>
                     owner(#[trigger] tokens[i]) == prefix.consumers@[i as int],
+                self.prefix.is_none(),
+                self._tokens@.is_none(),
             decreases prefix.claimed - index,
         {
             let tracked token = tokens.tracked_remove(index);
@@ -309,7 +306,72 @@ impl<T, S: SlotStorage<T>> ConsumerClaims<'_, T, S> {
     }
 
     #[inline]
+    fn clear_claimed(&mut self) -> (cleared: Tracked<Progress<Consumer<T, Multi, S>>>)
+        requires
+            old(self).valid(),
+            old(self).count() == Some(old(self).consumers().len() as usize),
+        ensures
+            final(self).valid(),
+            final(self).count() == old(self).count(),
+            final(self).consumers() == old(self).consumers(),
+            forall |stores: Stores| #[trigger] final(self).released_by(stores)
+                ==> old(self).released_by(stores),
+            cleared@.is_clearing(),
+            cleared@.expected() == old(self).consumers(),
+            cleared@.completed() == old(self).consumers(),
+        opens_invariants any
+    {
+        let consumers = match &self.prefix {
+            Some(prefix) => prefix.consumers,
+            _empty => unreachable!("the claims guard is active"),
+        };
+        let len = consumers.len();
+        let ghost orig_tokens = self._tokens@.unwrap();
+        let tracked mut cleared = start_clear(consumers@, self._tokens.borrow().tracked_borrow());
+        let mut index = 0;
+        while index < len
+            invariant
+                self.valid(),
+                self.prefix matches Some(p) && p.consumers == consumers && p.claimed == len,
+                self._tokens@.is_some(),
+                len == consumers@.len(),
+                index <= len,
+                cleared.expected() == consumers@,
+                cleared.is_clearing(),
+                cleared.completed() == consumers@.take(index as int),
+                forall |i: usize| i < len ==> orig_tokens.dom().contains(i),
+                forall |i: usize, r: FlagReleased| i < len
+                    && #[trigger] self._tokens@.unwrap()[i].released_by(r)
+                    ==> orig_tokens[i].released_by(r),
+            decreases len - index,
+        {
+            let tracked token = self._tokens.borrow_mut().tracked_borrow_mut().tracked_remove(index);
+            let Tracked(next_token) = discard_claimed(
+                &consumers[index], Tracked(token), Tracked(&mut cleared),
+            );
+            proof {
+                self._tokens.borrow_mut().tracked_borrow_mut().tracked_insert(index, next_token);
+                assert(cleared.completed() =~= consumers@.take(index as int + 1));
+            }
+            index += 1;
+        }
+        proof {
+            assert(cleared.completed() =~= consumers@);
+            assert forall |stores: Stores| #[trigger] self.released_by(stores)
+                implies old(self).released_by(stores) by {
+                assert(self.acquired_prefix() == old(self).acquired_prefix());
+                assert forall |i: usize| i < old(self).acquired_prefix().len() implies
+                    old(self)._tokens@.unwrap()[i].released_by(#[trigger] stores[i]) by {
+                    assert(self._tokens@.unwrap()[i].released_by(stores[i]));
+                };
+            };
+        }
+        Tracked(cleared)
+    }
+
+    #[inline]
     fn finish(mut self) -> ((released, done, stores): ReleasedClaims<T, S>)
+        requires self.valid(),
         ensures
             released@ == self.acquired_prefix(),
             self.released_by(stores@),
@@ -346,39 +408,21 @@ pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
 {
     let mut claims = ConsumerClaims::new(consumers);
     let (Ghost(attempts), Tracked(refused)) = claims.acquire();
-    proof { use_type_invariant(&claims); }
-    let _prefix = claims.prefix.as_ref().expect("the claims guard is active");
-    proof { assert(_prefix.valid()); }
-    let ghost acquired = _prefix._tokens@;
-    let count = _prefix.claimed;
+    let ghost acquired = claims._tokens@.unwrap();
+    let count = match &claims.prefix {
+        Some(prefix) => prefix.claimed,
+        _empty => unreachable!("the claims guard is active"),
+    };
     let len = consumers.len();
     if count != len {
         let (Ghost(released), Tracked(done), Tracked(stores)) = claims.finish();
         let tracked receipt = ClearReceipt { destination, stores, claims: acquired, drained: None, released: Some(done), refused };
         return (false, Ghost((attempts, Seq::empty(), released)), Tracked(receipt));
     }
-    let tracked mut cleared = start_clear(consumers@, _prefix._tokens.borrow());
-    let mut index = 0;
-    while index < len
-        invariant
-            len == consumers@.len(),
-            index <= len,
-            cleared.expected() == consumers@,
-            cleared.is_clearing(),
-            cleared.completed() == consumers@.take(index as int),
-            _prefix.valid(),
-            _prefix.consumers == consumers,
-            _prefix.claimed == len,
-        decreases len - index,
-    {
-        let tracked token = _prefix._tokens.borrow().tracked_borrow(index);
-        discard_claimed(&consumers[index], Tracked(token), Tracked(&mut cleared));
-        proof { assert(cleared.completed() =~= consumers@.take(index as int + 1)); }
-        index += 1;
-    }
-    proof { assert(cleared.completed() =~= consumers@); }
+    let Tracked(cleared) = claims.clear_claimed();
     let (Ghost(released), Tracked(_done), Tracked(stores)) = claims.finish();
     let ghost completed = cleared.completed();
+    proof { assert(released =~= consumers@); }
     let tracked receipt = ClearReceipt { destination, stores, claims: acquired, drained: Some(cleared), released: None, refused: None };
     (true, Ghost((attempts, completed, released)), Tracked(receipt))
 }

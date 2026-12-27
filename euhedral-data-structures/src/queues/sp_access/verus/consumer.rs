@@ -56,6 +56,10 @@ impl HeadRight {
         &self.point
     }
 
+    pub(in crate::queues::sp_access) proof fn expose_word(&self)
+        ensures self.word() == self.point,
+    {}
+
     pub(in crate::queues) proof fn record_head_release(
         tracked &mut self, prior: Self, value: i64, position: int,
         before: ThreadView, after: ThreadView, write: StoreData,
@@ -216,7 +220,7 @@ impl HeadCursor {
 }
 
 /// Evidence that a thread has seen a particular head publication or sample.
-pub(in crate::queues) ghost struct HeadFloor {
+pub ghost struct HeadFloor {
     pub head: CellId,
     pub stamp: nat,
     pub position: int,

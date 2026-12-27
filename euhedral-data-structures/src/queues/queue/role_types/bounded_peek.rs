@@ -58,11 +58,14 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
             old(self).arc().compact_bounded_protocol().matches_core(&*old(self).arc()),
             old(self).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
             old(self).carried_reader() matches Some(lease) && lease.at_published_head()
+                && !lease.physical()@.republished && !lease.physical()@.front_parked
                 && lease.physical().id() == old(self).arc().compact_bounded_protocol().reader_id()
                 && lease.parking_receipt().is_some()
                 && lease.parking_id() == PointerSlot::<T>::parking_id(old(self).arc().bounded_state()),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
+            final(self).carried_spsc_active().is_none(),
+            final(self).carried_mp_active().is_none(),
             final(view)@.contains(old(view)@), final(self).accessible_at(final(view)@), final(self).role_bound(),
             ({
                 let prior = old(self).carried_reader().unwrap().physical();
@@ -81,6 +84,9 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 &&& next.physical().id() == prior.physical().id()
                 &&& next.physical()@.published == prior.physical()@.published
                 &&& next.physical()@.seen == prior.physical()@.seen
+                &&& !next.physical()@.taken
+                &&& next.physical()@.republished == prior.physical()@.republished
+                &&& next.physical()@.front_parked == prior.physical()@.front_parked
                 &&& item.is_none() ==> next.physical()@ == prior.physical()@
                     && final(self).release_bound() && final(self).held_front().is_none()
                     && final(self).droppable(final(view)@)
@@ -101,6 +107,7 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
     )]
     pub(in crate::queues) unsafe fn peek_first_bounded<'a>(&'a mut self) -> Option<&'a T> {
         proof! {
+            self.expose_single_protocol();
             self.bind_arc();
             self.bind_custody();
         }
@@ -191,6 +198,8 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
             },
             old(self).accessible_at(old(view)@),
             old(self).role_bound(),
+            old(self).carried_spsc_active().is_none(),
+            old(self).carried_mp_active().is_none(),
             !old(self).arc().without_bounded_protocol(),
             old(self).arc().compact_bounded_protocol().matches_core(&*old(self).arc()),
             old(self).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
@@ -200,6 +209,8 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 && lease.parking_id() == PointerSlot::<T>::parking_id(old(self).arc().bounded_state()),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
+            final(self).carried_spsc_active().is_none(),
+            final(self).carried_mp_active().is_none(),
             final(view)@.contains(old(view)@), final(self).accessible_at(final(view)@),
             final(self).held_front() == old(self).held_front(), final(self).role_bound(),
             ({
@@ -231,6 +242,7 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
     )]
     pub(in crate::queues) unsafe fn peek_again_bounded<'a>(&'a mut self) -> &'a T {
         proof! {
+            self.expose_single_protocol();
             self.bind_arc();
             self.bind_custody();
         }

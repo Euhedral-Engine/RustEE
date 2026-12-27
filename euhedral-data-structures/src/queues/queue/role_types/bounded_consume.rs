@@ -30,7 +30,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(credit): Tracked<Option<OpenInvariantCredit>>
             -> events: Tracked<S::Evidence>
         requires
-            old(self).role_bound(), old(self).accessible_at(old(view)@),
+            old(self).role_bound(), old(self).carried_spsc_active().is_none(),
+            old(self).carried_mp_active().is_none(), old(self).accessible_at(old(view)@),
             credit.is_some() == old(self).held_front().is_some(),
             old(self).carried_reader() matches Some(lease) && S::matches_reader(&*old(self).arc(), lease.physical())
                 && if let Some(front) = old(self).held_front() {
@@ -38,11 +39,13 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                         old(self).arc().role_fields().consumer_flag().id(), old(self).carried().unwrap().stamp())
                     &&& S::held_ready(&*old(self).arc(), front, lease.physical(), old(view)@)
                 } else {
-                    lease.ready_to_return() && lease.at_published_head()
+                    lease.ready_to_return() && lease.at_published_head() && !lease.physical()@.republished && !lease.physical()@.front_parked
                 },
             old(self).arc().initial_allocation_view() matches Some(initial) && old(view)@.contains(initial),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
+            final(self).carried_spsc_active().is_none(),
+            final(self).carried_mp_active().is_none(),
             final(self).release_bound(), final(self).accessible_at(final(view)@),
             final(self).droppable(final(view)@),
             final(view)@.contains(old(view)@),
@@ -63,6 +66,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         S: BoundedConsume<T>,
     {
         proof! {
+            self.expose_single_protocol();
             self.bind_arc();
             self.bind_custody();
         }
@@ -116,12 +120,16 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         with Tracked(view): Tracked<&ViewSeen>, Tracked(credit): Tracked<OpenInvariantCredit>,
             Tracked(reissue_credit): Tracked<OpenInvariantCredit>
         requires
-            old(self).role_bound(), old(self).accessible_at(view@), old(self).held_front().is_none(),
+            old(self).role_bound(), old(self).carried_spsc_active().is_none(),
+            old(self).carried_mp_active().is_none(), old(self).accessible_at(view@), old(self).held_front().is_none(),
             !old(self).arc().without_bounded_protocol(),
             old(self).carried_reader() matches Some(lease) && S::matches_reader(&*old(self).arc(), lease.physical())
-                && lease.ready_to_return() && lease.parking_id() == S::parking_id(old(self).arc().bounded_state()),
+                && lease.ready_to_return()
+                && lease.parking_id() == S::parking_id(old(self).arc().bounded_state()),
         ensures
             final(self).arc() == old(self).arc(), final(self).carried() == old(self).carried(),
+            final(self).carried_spsc_active().is_none(),
+            final(self).carried_mp_active().is_none(),
             final(self).role_bound(), final(self).accessible_at(view@), final(self).droppable(view@),
             final(self).carried_reader() matches Some(next) && {
                 let prior = old(self).carried_reader().unwrap();
@@ -149,6 +157,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         S: BoundedConsume<T>,
     {
         proof! {
+            self.expose_single_protocol();
             self.bind_arc();
             self.bind_custody();
         }

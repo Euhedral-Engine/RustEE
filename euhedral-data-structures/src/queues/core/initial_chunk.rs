@@ -13,6 +13,10 @@ use std::ptr;
 use vstd::cell::CellId;
 use vstd::cell::pcell::PointsTo;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
+use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
 
@@ -40,6 +44,7 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         &&& self.next.get_timestamp(self.next_view@) == Some(self.next_stamp)
         &&& self.allocation.chunk_value().slot_values() == slots
         &&& self.allocation.chunk_value().terminal_empty()
+        &&& self.allocation.chunk_value().recycle_view().is_none()
         &&& self.head.id() == head
         &&& *self.head.value() == pointer
         &&& self.tail.loc() == tail
@@ -80,11 +85,65 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
 
     pub(super) closed spec fn seen(&self) -> ThreadView { self.visible@ }
 
+    pub(super) closed spec fn lease(&self) -> ChunkLease<T, S> { self.allocation }
+
+    pub(super) closed spec fn tail_word(&self) -> AtomicPointsTo<*mut Chunk<T, S>> { self.tail }
+
+    pub(super) closed spec fn tail_stamp(&self) -> nat { self.tail_stamp }
+
+    pub(super) closed spec fn tail_view(&self) -> ThreadView { self.tail_view@ }
+
+    pub(super) proof fn tail_view_copy(tracked &self) -> (tracked view: ViewSeen)
+        ensures view@ == self.tail_view(),
+    {
+        self.tail_view
+    }
+
+    pub(super) proof fn expose_binds(
+        &self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    )
+        requires self.binds(head, tail, pointer, slots),
+        ensures
+            self.lease().binds(pointer),
+            self.lease().chunk_value().slot_values() == slots,
+            self.seen().contains(self.lease().initialized_at()),
+            self.tail_word().loc() == tail,
+            self.tail_word().hist().is_singleton(self.tail_stamp(), (pointer, self.tail_view())),
+            self.tail_word().get_timestamp(self.tail_view()) == Some(self.tail_stamp()),
+    {}
+
+    pub(super) proof fn lease_ref<'a>(tracked &'a self) -> (tracked out: &'a ChunkLease<T, S>)
+        ensures *out == self.lease(),
+    {
+        &self.allocation
+    }
+
+    pub(super) proof fn tail_word_ref<'a>(tracked &'a self) -> (tracked out: &'a AtomicPointsTo<*mut Chunk<T, S>>)
+        ensures *out == self.tail_word(),
+    {
+        &self.tail
+    }
+
+    pub(super) proof fn tail_loan_full<'a>(
+        tracked &'a self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
+    ) -> (tracked out: (&'a ChunkLease<T, S>, &'a AtomicPointsTo<*mut Chunk<T, S>>, &'a ViewSeen, Ghost<nat>))
+        requires self.binds(head, tail, pointer, slots),
+        ensures
+            *out.0 == self.lease(), *out.1 == self.tail_word(), out.2@ == self.tail_view(), out.3@ == self.tail_stamp(),
+            out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
+            self.seen().contains(out.0.initialized_at()), out.1.loc() == tail,
+            out.1.hist().is_singleton(out.3@, (pointer, out.2@)),
+            out.1.get_timestamp(out.2@) == Some(out.3@),
+    {
+        (&self.allocation, &self.tail, &self.tail_view, Ghost(self.tail_stamp))
+    }
+
     pub(super) proof fn head_loan<'a>(
         tracked &'a self, head: CellId, tail: CellId, pointer: *mut Chunk<T, S>, slots: Seq<S>,
     ) -> (tracked out: (&'a ChunkLease<T, S>, &'a PointsTo<*mut Chunk<T, S>>))
         requires self.binds(head, tail, pointer, slots),
         ensures
+            *out.0 == self.lease(),
             out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
             self.seen().contains(out.0.initialized_at()),
             out.1.id() == head, *out.1.value() == pointer,
@@ -118,7 +177,9 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         requires self.binds(head, tail, pointer, slots),
         ensures
             out.0.binds(pointer), out.0.chunk_value().slot_values() == slots,
-            out.0.chunk_value().entry_location() == self.entry_location(), out.0.chunk_value().terminal_empty(),
+            out.0.chunk_value().entry_location() == self.entry_location(),
+            out.0.chunk_value().terminal_empty(),
+            out.0.chunk_value().recycle_view().is_none(),
             out.1@.contains(out.0.initialized_at()),
             out.2.id() == head, *out.2.value() == pointer,
             out.3.loc() == tail, out.3.hist().is_singleton(out.5@, (pointer, out.4@)),
@@ -164,6 +225,7 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
         requires
             allocation.binds(allocation.pointer()),
             allocation.chunk_value().terminal_empty(),
+            allocation.chunk_value().recycle_view().is_none(),
             visible@.contains(allocation.initialized_at()),
             next.loc() == allocation.chunk_value().successor_location(),
             next.hist().is_singleton(next_stamp, (ptr::null_mut::<Chunk<T, S>>(), next_view@)),
@@ -178,6 +240,44 @@ impl<T, S: SlotStorage<T>> InitialChunk<T, S> {
             initial.entry_location() == allocation.chunk_value().entry_location(),
     {
         Self { allocation, visible, next, next_stamp, next_view, head, tail, tail_stamp, tail_view }
+    }
+}
+
+/// Exclusive ghost identity minted once per Core allocation to distinguish queue instances.
+#[allow(dead_code, reason = "only partition uniqueness proofs inspect this identity")]
+pub(in crate::queues) tracked struct CoreIdentity {
+    tracked auth: GhostVarAuth<bool>,
+    tracked var: GhostVar<bool>,
+}
+
+impl CoreIdentity {
+    pub(in crate::queues) closed spec fn valid(&self) -> bool {
+        self.auth.id() == self.var.id() && !self.auth@ && !self.var@
+    }
+
+    pub(in crate::queues) closed spec fn id(&self) -> Loc {
+        self.auth.id()
+    }
+
+    pub(in crate::queues) proof fn new() -> (tracked identity: Self)
+        ensures identity.valid(),
+    {
+        let tracked (auth, var) = GhostVarAuth::new(false);
+        Self { auth, var }
+    }
+
+    /// Two valid core identities held simultaneously belong to distinct queues.
+    pub(in crate::queues) proof fn distinct(tracked &mut self, tracked other: &Self)
+        requires old(self).valid(), other.valid(),
+        ensures
+            *final(self) == *old(self),
+            final(self).id() != other.id(),
+    {
+        if self.auth.id() == other.auth.id() {
+            self.auth.update(&mut self.var, true);
+            self.auth.agree(&other.var);
+            assert(false);
+        }
     }
 }
 

@@ -1,10 +1,14 @@
 // verus: proven
 //! Multi-producer initialization, reservations, and resize custody.
 
-mod coherence;
+pub(in crate::queues) mod coherence;
 pub(in crate::queues) mod custody;
+pub(in crate::queues) mod cycle_budget;
 mod head_boundary;
-mod head_cover;
+pub(in crate::queues) mod head_cover;
+pub(in crate::queues) mod live;
+pub(in crate::queues) mod live_consumer_transitions;
+pub(in crate::queues) mod live_transitions;
 pub(in crate::queues) mod observations;
 mod pre_crossing;
 mod producer_state;
@@ -80,7 +84,7 @@ impl ProducerTickets {
     pub(in crate::queues) proof fn into_mp(tracked self)
         -> (tracked words: (AtomicPointsTo<i64>, AtomicPointsTo<i64>, Ghost<MpQueueWords>, MpTailHistory, MpEpochHistory))
         requires
-            self.valid(), self.positions().pending.is_none(), self.positions().current.is_none(),
+            self.valid(), self.owns_tail(), self.positions().pending.is_none(), self.positions().current.is_none(),
             self.tail_word().hist().is_singleton(self.positions().tail_stamp,
                 (self.tail_word().hist().value(self.positions().tail_stamp),
                  self.tail_word().hist().thread_view(self.positions().tail_stamp))),
@@ -100,13 +104,14 @@ impl ProducerTickets {
             words.4.positions() == Map::empty().insert(self.positions().epoch_stamp, self.positions().epoch),
     {
         broadcast use ticket_fields;
+        let tracked tail_word = self.tail.tracked_unwrap();
         let words = MpQueueWords {
-            tail: self.tail.loc(), epoch: self.epoch.loc(), head: self.positions.head, window: self.positions.window,
+            tail: tail_word.loc(), epoch: self.epoch.loc(), head: self.positions.head, window: self.positions.window,
             bounded: self.positions.bounded,
         };
-        let tracked tail = MpTailHistory::singleton(self.tail, self.positions.tail_stamp, self.positions.tail);
+        let tracked tail = MpTailHistory::singleton(tail_word, self.positions.tail_stamp, self.positions.tail);
         let tracked epoch = MpEpochHistory::singleton(self.epoch, self.positions.epoch_stamp, self.positions.epoch);
-        (self.tail, self.epoch, Ghost(words), tail, epoch)
+        (tail_word, self.epoch, Ghost(words), tail, epoch)
     }
 }
 

@@ -5,6 +5,7 @@ use super::logs::{
     CounterEntry, CounterLog, CounterSnap, WindowLog, WindowSnap, counter_log_empty,
     counter_log_valid, identities_only_facts, window_log_empty, window_log_valid,
 };
+use crate::queues::chunk::SlotStorage;
 use crate::queues::chunk::bounded_mp_slot::{BoundedMpSlotSpec, LinkWord};
 use crate::queues::chunk::empty_slots::sealed::Sealed;
 use crate::queues::consumer_reader::ReaderProgress;
@@ -103,7 +104,7 @@ pub(in crate::queues) type BoundedMpState<T, S> = (
 
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
-pub(in crate::queues) ghost struct BoundedMpKey<T, S: BoundedMpSlotSpec<T>> {
+pub(in crate::queues) ghost struct BoundedMpKey<T, S: SlotStorage<T>> {
     pub queue_id: Loc,
     pub capacity: usize,
     pub slots: Seq<S>,
@@ -125,7 +126,7 @@ pub(in crate::queues) ghost struct BoundedMpKey<T, S: BoundedMpSlotSpec<T>> {
     pub consumer_id: Loc,
 }
 
-impl<T, S: BoundedMpSlotSpec<T>> BoundedMpKey<T, S> {
+impl<T, S: SlotStorage<T>> BoundedMpKey<T, S> {
     pub(in crate::queues) open spec fn window_width(self) -> int {
         2 * self.capacity as int
     }
@@ -160,7 +161,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpKey<T, S> {
     }
 }
 
-pub(in crate::queues) open spec fn full_window<T, S: BoundedMpSlotSpec<T>>(
+pub(in crate::queues) open spec fn full_window<T, S: SlotStorage<T>>(
     key: BoundedMpKey<T, S>, life: MpLife<T, S>, items: Map<int, Occurrence<T>>,
 ) -> Window<T> {
     Window {
@@ -175,7 +176,7 @@ pub(in crate::queues) open spec fn full_window<T, S: BoundedMpSlotSpec<T>>(
 }
 
 #[verifier::opaque]
-pub(in crate::queues) open spec fn ledger_inv<T, S: BoundedMpSlotSpec<T>>(
+pub(in crate::queues) open spec fn ledger_inv<T, S: SlotStorage<T>>(
     key: BoundedMpKey<T, S>, ledger_state: LedgerState<T>, life: MpLife<T, S>,
 ) -> bool {
     let ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))) = ledger_state;
@@ -199,7 +200,7 @@ pub(in crate::queues) open spec fn ledger_inv<T, S: BoundedMpSlotSpec<T>>(
 }
 
 #[verifier::opaque]
-pub(in crate::queues) open spec fn counter_words_inv<T, S: BoundedMpSlotSpec<T>>(
+pub(in crate::queues) open spec fn counter_words_inv<T, S: SlotStorage<T>>(
     key: BoundedMpKey<T, S>,
     words: CounterWords,
     meta: CounterMeta,
@@ -266,7 +267,7 @@ pub(in crate::queues) open spec fn counter_words_inv<T, S: BoundedMpSlotSpec<T>>
         })
 }
 
-pub(in crate::queues) open spec fn counter_logs_inv<T, S: BoundedMpSlotSpec<T>>(
+pub(in crate::queues) open spec fn counter_logs_inv<T, S: SlotStorage<T>>(
     key: BoundedMpKey<T, S>,
     words: CounterWords,
     logs: CounterLogs,
@@ -282,13 +283,14 @@ pub(in crate::queues) open spec fn counter_logs_inv<T, S: BoundedMpSlotSpec<T>>(
 }
 
 #[verifier::opaque]
-pub(in crate::queues) open spec fn life_inv<T, S: BoundedMpSlotSpec<T>>(
+pub(in crate::queues) open spec fn life_inv<T, S: SlotStorage<T>>(
     key: BoundedMpKey<T, S>, life_state: LifeState<T, S>,
 ) -> bool {
     let (life_parts, (life_reader, consumer_auth)) = life_state;
     let life = Life::from_parts(life_parts);
     let rp = consumer_auth@;
     &&& life.valid()
+    &&& life.loaned_word.is_none()
     &&& life.key == key.life_key
     &&& life.instance == key.life_instance
     &&& life.frozen.is_none()
@@ -298,6 +300,7 @@ pub(in crate::queues) open spec fn life_inv<T, S: BoundedMpSlotSpec<T>>(
     &&& consumer_auth.id() == key.consumer_id
     &&& !rp.parked
     &&& !rp.claimed()
+    &&& !rp.taken
     &&& rp.ticket == life.consumed
     &&& 0 <= rp.published <= rp.ticket
     &&& rp.seen.contains(life.floor)
@@ -305,9 +308,14 @@ pub(in crate::queues) open spec fn life_inv<T, S: BoundedMpSlotSpec<T>>(
     &&& (rp.loan_floor.is_some() <==> life.hold() is Loaned)
     &&& (rp.loan_floor matches Some((stamp, fl)) ==> (fl == life.floor
         && (life.message(life.consumed) matches Some(msg) && stamp == msg.stamp)))
+    &&& forall|p: int| #[trigger] life.records.contains_key(p) ==> {
+        &&& life.message(p) matches Some(msg)
+        &&& (msg.message.contains(S::parts_thread_view(life.records[p]))
+            || (p == life.consumed && life.floor.contains(S::parts_thread_view(life.records[p]))))
+    }
 }
 
-pub(in crate::queues) open spec fn state_inv<T, S: BoundedMpSlotSpec<T>>(
+pub(in crate::queues) open spec fn state_inv<T, S: SlotStorage<T>>(
     key: BoundedMpKey<T, S>, state: BoundedMpState<T, S>,
 ) -> bool {
     let (ledger_state, ((words, (logs, meta)), life_state)) = state;
@@ -320,7 +328,7 @@ pub(in crate::queues) open spec fn state_inv<T, S: BoundedMpSlotSpec<T>>(
     &&& counter_logs_inv(key, words, logs, meta)
 }
 
-pub(in crate::queues) proof fn expose_pred<T, S: BoundedMpSlotSpec<T>>(
+pub(in crate::queues) proof fn expose_pred<T, S: SlotStorage<T>>(
     key: BoundedMpKey<T, S>, state: BoundedMpState<T, S>,
 )
     ensures BoundedMpPred::inv(key, state) == state_inv(key, state),
@@ -328,7 +336,7 @@ pub(in crate::queues) proof fn expose_pred<T, S: BoundedMpSlotSpec<T>>(
 
 pub(in crate::queues) struct BoundedMpPred;
 
-impl<T, S: BoundedMpSlotSpec<T>> InvariantPredicate<BoundedMpKey<T, S>, BoundedMpState<T, S>>
+impl<T, S: SlotStorage<T>> InvariantPredicate<BoundedMpKey<T, S>, BoundedMpState<T, S>>
     for BoundedMpPred
 {
     closed spec fn inv(key: BoundedMpKey<T, S>, state: BoundedMpState<T, S>) -> bool {
@@ -336,14 +344,42 @@ impl<T, S: BoundedMpSlotSpec<T>> InvariantPredicate<BoundedMpKey<T, S>, BoundedM
     }
 }
 
-pub(in crate::queues) type BoundedMpInvariant<T, S> =
-    ObjectiveInvariant<BoundedMpKey<T, S>, BoundedMpState<T, S>, BoundedMpPred>;
+pub(in crate::queues) struct BoundedMpOptPred;
+
+impl<T, S: SlotStorage<T>>
+    InvariantPredicate<Option<BoundedMpKey<T, S>>, Option<BoundedMpState<T, S>>>
+    for BoundedMpOptPred
+{
+    open spec fn inv(
+        key: Option<BoundedMpKey<T, S>>,
+        state: Option<BoundedMpState<T, S>>,
+    ) -> bool {
+        match (key, state) {
+            (Some(k), Some(s)) => BoundedMpPred::inv(k, s),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+pub(in crate::queues) type BoundedMpOptInv<T, S> =
+    ObjectiveInvariant<Option<BoundedMpKey<T, S>>, Option<BoundedMpState<T, S>>, BoundedMpOptPred>;
+
+pub(in crate::queues) proof fn inactive_bounded_mp_inv<T, S: SlotStorage<T>>(
+    namespace: int,
+) -> (tracked inv: BoundedMpOptInv<T, S>)
+    ensures
+        inv.constant().is_none(),
+        inv.namespace() == namespace,
+{
+    ObjectiveInvariant::new(None, None, namespace)
+}
 
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
 #[allow(private_bounds, reason = "bounded multi-producer slot spec stays inside crate::queues")]
-pub(crate) tracked struct BoundedMpAccess<T, S: BoundedMpSlotSpec<T>> {
-    pub(super) inv: BoundedMpInvariant<T, S>,
+pub(crate) tracked struct BoundedMpAccess<T, S: SlotStorage<T>> {
+    pub(super) inv: BoundedMpOptInv<T, S>,
     pub(super) ledger: queue_ledger::Instance,
     pub(super) life_instance: TicketInstance,
     pub(super) win_log: TicketInstance,
@@ -353,21 +389,22 @@ pub(crate) tracked struct BoundedMpAccess<T, S: BoundedMpSlotSpec<T>> {
 }
 
 #[allow(private_bounds, reason = "bounded multi-producer slot spec stays inside crate::queues")]
-impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
+impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
     #[verifier::type_invariant]
     pub(super) closed spec fn wf(&self) -> bool {
-        let k = self.inv.constant();
-        &&& k.key_valid()
-        &&& self.ledger == k.ledger
-        &&& self.life_instance == k.life_instance
-        &&& self.win_log == k.win_log
-        &&& self.tail_log == k.tail_log
-        &&& self.epoch_log == k.epoch_log
-        &&& self.head_log == k.head_log
+        self.inv.constant() matches Some(k) && {
+            &&& k.key_valid()
+            &&& self.ledger == k.ledger
+            &&& self.life_instance == k.life_instance
+            &&& self.win_log == k.win_log
+            &&& self.tail_log == k.tail_log
+            &&& self.epoch_log == k.epoch_log
+            &&& self.head_log == k.head_log
+        }
     }
 
     pub(in crate::queues) closed spec fn key(&self) -> BoundedMpKey<T, S> {
-        self.inv.constant()
+        self.inv.constant().unwrap()
     }
 
     pub(crate) closed spec fn namespace(&self) -> int {
@@ -540,7 +577,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
 
     pub(super) proof fn expose_fields(tracked &self)
         ensures
-            self.key() == self.inv.constant(),
+            self.inv.constant() == Some(self.key()),
             self.namespace() == self.inv.namespace(),
             self.queue_id() == self.key().queue_id,
             self.capacity() == self.key().capacity,
@@ -579,8 +616,8 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
     }
 
     pub(in crate::queues) proof fn inner_invariant(tracked &self)
-        -> (tracked inv: &BoundedMpInvariant<T, S>)
-        ensures inv.constant() == self.key(), inv.namespace() == self.namespace(),
+        -> (tracked inv: &BoundedMpOptInv<T, S>)
+        ensures inv.constant() == Some(self.key()), inv.namespace() == self.namespace(),
     {
         use_type_invariant(self);
         &self.inv
@@ -732,6 +769,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
                 &&& life.points[i].loc() == life.key.cells[i as int]
                 &&& crate::queues::verus::front_history::front_history(life.points[i], life.empties[i], life.key.empty, life.messages[i])
                 &&& seen_at(life.points[i], life.floor, life.empties[i])
+                &&& life.floor.contains(life.points[i].hist().thread_view(life.empties[i]))
                 &&& life.vacated.contains_key(i) ==> life.floor.contains(life.vacated[i].seen)
             } by {
                 orig_life.slot_words(i);
@@ -739,6 +777,11 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
                 assert(life.empties[i] == orig_life.empties[i]);
                 assert(life.messages[i] == orig_life.messages[i]);
                 assert(life.vacated[i] == orig_life.vacated[i]);
+                ThreadView::contains_trans(
+                    life.floor,
+                    orig_life.floor,
+                    orig_life.points[i].hist().thread_view(orig_life.empties[i]),
+                );
             };
             assert forall|p: int| #[trigger] life.marks.contains_key(p) && (life.state(p) is Loaned || life.state(p) is Taken) implies
                 life.floor.contains(life.marks[p]@.granted)
@@ -838,7 +881,7 @@ impl<T, S: BoundedMpSlotSpec<T>> BoundedMpAccess<T, S> {
             reveal(counter_words_inv);
         };
         assert(BoundedMpPred::inv(key, state));
-        let tracked inv = ObjectiveInvariant::new(key, state, namespace);
+        let tracked inv = ObjectiveInvariant::new(Some(key), Some(state), namespace);
         let tracked access = Self {
             inv,
             ledger,
@@ -873,7 +916,7 @@ impl TailSample {
         (self.snap, self.live, Ghost(self.evidence), Ghost(self.at_load))
     }
 
-    pub(in crate::queues) open spec fn valid_parts<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) open spec fn valid_parts<T, S: SlotStorage<T>>(
         snap: CounterSnap,
         evidence: TicketEvidence,
         at_load: AtomicPointsTo<i64>,
@@ -900,7 +943,7 @@ impl TailSample {
         &&& represents(ticket, entry.pos)
     }
 
-    pub(in crate::queues) open spec fn valid<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) open spec fn valid<T, S: SlotStorage<T>>(
         self, access: &BoundedMpAccess<T, S>, ticket: i64, view: ThreadView,
     ) -> bool {
         &&& self.live.observation() == self.evidence.observation()
@@ -929,7 +972,7 @@ impl EpochSample {
         (self.snap, self.live, Ghost(self.evidence), Ghost(self.at_load))
     }
 
-    pub(in crate::queues) open spec fn valid_parts<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) open spec fn valid_parts<T, S: SlotStorage<T>>(
         snap: CounterSnap,
         evidence: TicketEvidence,
         at_load: AtomicPointsTo<i64>,
@@ -954,7 +997,7 @@ impl EpochSample {
         &&& represents(ticket, entry.pos)
     }
 
-    pub(in crate::queues) open spec fn valid<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) open spec fn valid<T, S: SlotStorage<T>>(
         self, access: &BoundedMpAccess<T, S>, ticket: i64, view: ThreadView,
     ) -> bool {
         &&& self.live.observation() == self.evidence.observation()
@@ -983,7 +1026,7 @@ impl HeadObs {
         (self.snap, self.live, Ghost(self.evidence), Ghost(self.at_load))
     }
 
-    pub(in crate::queues) open spec fn valid_parts<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) open spec fn valid_parts<T, S: SlotStorage<T>>(
         snap: CounterSnap,
         evidence: TicketEvidence,
         at_load: AtomicPointsTo<i64>,
@@ -1009,7 +1052,7 @@ impl HeadObs {
         &&& represents(ticket, entry.pos)
     }
 
-    pub(in crate::queues) open spec fn valid<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) open spec fn valid<T, S: SlotStorage<T>>(
         self, access: &BoundedMpAccess<T, S>, ticket: i64, view: ThreadView,
     ) -> bool {
         &&& self.live.observation() == self.evidence.observation()
@@ -1020,7 +1063,7 @@ impl HeadObs {
 /// Receipt handed from a successful tail CAS claim to the subsequent slot publish.
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
-pub(in crate::queues) tracked struct ClaimReceipt<T, S: BoundedMpSlotSpec<T>> {
+pub(in crate::queues) tracked struct ClaimReceipt<T, S: SlotStorage<T>> {
     pub ghost position: int,
     pub ghost tail_word: i64,
     pub slot_right: crate::queues::verus::growing_physical::life::SlotRight,
@@ -1046,7 +1089,7 @@ pub(in crate::queues) tracked struct ClaimProof<T> {
 }
 
 impl<T> ClaimProof<T> {
-    pub(in crate::queues) open spec fn valid<S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) open spec fn valid<S: SlotStorage<T>>(
         self, access: &BoundedMpAccess<T, S>, item: T, view: ThreadView,
     ) -> bool {
         let key = access.key();
@@ -1081,7 +1124,7 @@ impl<T> ClaimProof<T> {
     }
 }
 
-impl<T, S: BoundedMpSlotSpec<T>> ClaimReceipt<T, S> {
+impl<T, S: SlotStorage<T>> ClaimReceipt<T, S> {
     pub(in crate::queues) proof fn split_vacancy(tracked self)
         -> (tracked out: (ClaimProof<T>, ViewAt<S::LinkCell>))
         ensures

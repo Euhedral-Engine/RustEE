@@ -3,7 +3,7 @@
 
 use super::QueueWord;
 use super::counter_limits;
-use crate::queues::chunk::bounded_mp_slot::BoundedMpSlotSpec;
+use crate::queues::chunk::SlotStorage;
 use crate::queues::chunk::bounded_mp_types::{
     BoundedMpAccess, ClaimReceipt, EpochSample, HeadObs, OwnsOccurrence, QueueEvent, QueueRead,
     QueueShared, Refusal, TailSample, Window, WindowSnap,
@@ -41,7 +41,7 @@ pub(in crate::queues) type MpClaimOutcome<T, S> = (
 
 impl QueueWord {
     #[inline(always)]
-    pub(in crate::queues) fn mp_sample_tail_bounded<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) fn mp_sample_tail_bounded<T, S: SlotStorage<T>>(
         &self,
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
         Tracked(view): Tracked<&mut ViewSeen>,
@@ -57,7 +57,8 @@ impl QueueWord {
         let tracked inv = access.inner_invariant();
         let ticket: i64;
         let tracked sample: TailSample;
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
             let ghost old_view = view@;
             let (val, Ghost(load), Tracked(live)) = counter_limits::load_tail_obs(
                 self, Tracked(view), Tracked(access.borrow_tail_pt(&state)),
@@ -67,7 +68,7 @@ impl QueueWord {
                 let tracked (new_state, s) = access.finish_sample_tail(
                     state, val, load, live, old_view, view@,
                 );
-                state = new_state;
+                opt_state = Some(new_state);
                 sample = s;
             }
         });
@@ -75,7 +76,7 @@ impl QueueWord {
     }
 
     #[inline(always)]
-    pub(in crate::queues) fn mp_sample_epoch_bounded<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) fn mp_sample_epoch_bounded<T, S: SlotStorage<T>>(
         &self,
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
         Tracked(tail_sample): Tracked<&TailSample>,
@@ -96,7 +97,8 @@ impl QueueWord {
         let tracked inv = access.inner_invariant();
         let ticket: i64;
         let tracked sample: EpochSample;
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
             let ghost mid = view@;
             let (val, Ghost(load), Tracked(live)) = counter_limits::load_epoch_obs(
                 self, Tracked(view), Tracked(access.borrow_epoch_pt(&state)),
@@ -106,7 +108,7 @@ impl QueueWord {
                 let tracked (new_state, s) = access.finish_sample_epoch(
                     state, tail_sample, tail_val, val, load, live, mid, view@,
                 );
-                state = new_state;
+                opt_state = Some(new_state);
                 sample = s;
             }
         });
@@ -114,7 +116,7 @@ impl QueueWord {
     }
 
     #[inline(always)]
-    pub(in crate::queues) fn mp_observe_head_bounded<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) fn mp_observe_head_bounded<T, S: SlotStorage<T>>(
         &self,
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
         Tracked(view): Tracked<&mut ViewSeen>,
@@ -130,7 +132,8 @@ impl QueueWord {
         let tracked inv = access.inner_invariant();
         let ticket: i64;
         let tracked sample: HeadObs;
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
             let ghost old_view = view@;
             let (val, Ghost(load), Tracked(live)) = counter_limits::load_head_obs(
                 self, Tracked(view), Tracked(access.borrow_head_pt(&state)),
@@ -140,7 +143,7 @@ impl QueueWord {
                 let tracked (new_state, s) = access.finish_observe_head(
                     state, val, load, live, old_view, view@,
                 );
-                state = new_state;
+                opt_state = Some(new_state);
                 sample = s;
             }
         });
@@ -148,7 +151,7 @@ impl QueueWord {
     }
 
     #[inline(always)]
-    pub(in crate::queues) fn mp_bounded_full_refusal<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) fn mp_bounded_full_refusal<T, S: SlotStorage<T>>(
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
         Tracked(tail_sample): Tracked<TailSample>,
         Tracked(epoch_sample): Tracked<EpochSample>,
@@ -170,7 +173,8 @@ impl QueueWord {
     {
         let tracked inv = access.inner_invariant();
         let ghost refusal_val: Refusal<T>;
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked mut state = opt_state.tracked_unwrap();
             let tracked (tail_snap, live_tail, Ghost(tail_ev), Ghost(tail_at_load)) =
                 tail_sample.into_parts();
             let tracked (epoch_snap, live_epoch, Ghost(epoch_ev), Ghost(epoch_at_load)) =
@@ -200,7 +204,7 @@ impl QueueWord {
                     tail_at_load, epoch_at_load, head_at_load,
                     tail_val, head_val, view@,
                 );
-                state = new_state;
+                opt_state = Some(new_state);
                 refusal_val = r@;
             }
         });
@@ -209,7 +213,7 @@ impl QueueWord {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments, reason = "ghost receipts erase from native Rust")]
-    pub(in crate::queues) fn mp_renew_epoch_bounded<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) fn mp_renew_epoch_bounded<T, S: SlotStorage<T>>(
         &self,
         current: i64,
         next_epoch: i64,
@@ -243,7 +247,8 @@ impl QueueWord {
         let tracked inv = access.inner_invariant();
         let res: Result<i64, i64>;
         let tracked mut out_sample: Option<EpochSample> = None;
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
             let tracked (mut epoch_pt, rest) = access.extract_epoch_pt(state);
             let ghost old_epoch_pt = epoch_pt;
             let ghost old_view = view@;
@@ -281,7 +286,7 @@ impl QueueWord {
                     tail_sample, &epoch_snap, epoch_ev, epoch_at_load,
                     &head_snap, head_ev, head_at_load, new_live_ep,
                 );
-                state = new_state;
+                opt_state = Some(new_state);
                 out_sample = sample;
             }
         });
@@ -290,7 +295,7 @@ impl QueueWord {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments, reason = "ghost receipts erase from native Rust")]
-    pub(in crate::queues) fn mp_claim_bounded<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) fn mp_claim_bounded<T, S: SlotStorage<T>>(
         &self,
         tail_val: i64,
         next_tail: i64,
@@ -327,7 +332,8 @@ impl QueueWord {
         let res: Result<i64, i64>;
         let tracked mut claim_out: Option<ClaimReceipt<T, S>> = None;
         let tracked mut owned_out: Option<OwnsOccurrence<T>> = None;
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
             let tracked (mut tail_pt, rest) = access.extract_tail_pt(state);
             let ghost old_tail_pt = tail_pt;
             let ghost old_view = view@;
@@ -358,7 +364,7 @@ impl QueueWord {
                     old_view, view@, cas_res.is_ok(), event,
                     &tail_snap, tail_ev, tail_at_load, epoch_sample, shared_cred, owned,
                 );
-                state = new_state;
+                opt_state = Some(new_state);
                 claim_out = claim;
                 owned_out = returned;
             }
@@ -367,7 +373,7 @@ impl QueueWord {
     }
 
     #[inline(always)]
-    pub(in crate::queues) fn sc_enter_bounded<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) fn sc_enter_bounded<T, S: SlotStorage<T>>(
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
         Tracked(reader): Tracked<&PhysicalReader>,
         Tracked(read_cred): Tracked<&QueueRead<'_>>,
@@ -405,12 +411,13 @@ impl QueueWord {
         let ghost win_out: Window<T>;
         let tracked cert_out: QueueEvent;
         let tracked snap_out: WindowSnap<T>;
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
             proof {
+                let tracked state = opt_state.tracked_unwrap();
                 let tracked (new_state, win, cert, snap) = access.finish_sc_enter(
-                    state, reader, read_cred, prev_snap, view@,
+                    state, reader, Some(read_cred), prev_snap, view@,
                 );
-                state = new_state;
+                opt_state = Some(new_state);
                 win_out = win@;
                 cert_out = cert;
                 snap_out = snap;
@@ -420,7 +427,7 @@ impl QueueWord {
     }
 
     #[inline(always)]
-    pub(in crate::queues) fn sc_load_head_bounded<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) fn sc_load_head_bounded<T, S: SlotStorage<T>>(
         &self,
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
         Tracked(reader): Tracked<&PhysicalReader>,
@@ -440,7 +447,8 @@ impl QueueWord {
     {
         let tracked inv = access.inner_invariant();
         let head_val: i64;
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
             let ghost old_view = view@;
             let (val, Ghost(load)) = self.0.load(
                 Ordering::Relaxed, Tracked(view), Tracked(access.borrow_head_pt(&state)),
@@ -448,13 +456,14 @@ impl QueueWord {
             head_val = val;
             proof {
                 access.finish_sc_load_head(&state, reader, val, load, old_view, view@);
+                opt_state = Some(state);
             }
         });
         head_val
     }
 
     #[inline(always)]
-    pub(in crate::queues) fn sc_publish_head_bounded<T, S: BoundedMpSlotSpec<T>>(
+    pub(in crate::queues) fn sc_publish_head_bounded<T, S: SlotStorage<T>>(
         &self,
         head_val: i64,
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
@@ -481,7 +490,8 @@ impl QueueWord {
         no_unwind
     {
         let tracked inv = access.inner_invariant();
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
             let tracked (mut head_pt, rest) = access.extract_head_pt(state);
             let ghost old_head_pt = head_pt;
             let ghost old_view = view@;
@@ -490,9 +500,9 @@ impl QueueWord {
             );
             proof {
                 ThreadView::contains_strict_contains(view@, old_view);
-                state = access.finish_sc_publish_head(
+                opt_state = Some(access.finish_sc_publish_head(
                     rest, old_head_pt, head_pt, head_val, old_view, view@, store, reader,
-                );
+                ));
             }
         });
     }

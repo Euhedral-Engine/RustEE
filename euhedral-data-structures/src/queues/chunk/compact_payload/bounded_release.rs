@@ -95,9 +95,10 @@ impl<T: CompactPointer> PointerSlot<T> {
         };
         proof_decl! {
             let ghost slots = protocol.slot_values();
-            let ghost key = shared.constant();
-            let ghost i = key.index(writer@.end);
-            assert(self.bounded_word() == key.window.cells[i as int]);
+            let ghost key = Some(shared.spsc_key());
+            let ghost pkey = shared.constant();
+            let ghost i = pkey.index(writer@.end);
+            assert(self.bounded_word() == pkey.window.cells[i as int]);
             self.bounded_word_is_tag();
             let tracked registry = protocol.publication_instance();
             let tracked request = transition::CompactWrite { core: _core, slots, writer, role, owner, registry };
@@ -108,7 +109,7 @@ impl<T: CompactPointer> PointerSlot<T> {
         let (_completed, _write) = verus_exec_expr! {
             self.ptr.release_for_peek_in::<
                 Key<T>, Live<T>, Predicate, Request<'_, T>,
-            >(raw, Tracked(view), Tracked(shared), Tracked(request))
+            >(raw, Tracked(view), Tracked(shared.objective()), Tracked(request))
         };
         proof_decl! {
             pending.project_completion(key, staged, _write@, _completed@, view@);
@@ -134,7 +135,7 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             !self.without_bounded_protocol(),
             self.compact_bounded_protocol().matches_core(self),
             reader.id() == self.compact_bounded_protocol().reader_id(),
-            !reader@.claimed(), !reader@.parked,
+            !reader@.claimed(), !reader@.taken, !reader@.parked, !reader@.front_parked,
         ensures
             receipt@.records(
                 self.compact_bounded_protocol().reader_parking_id(), reader.id(),
@@ -150,10 +151,11 @@ impl<T: CompactPointer> Core<T, PointerSlot<T>> {
             let tracked receipt;
         }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => state => {
+            open_atomic_invariant!(shared.objective().inner() => spsc => {
                 proof {
+                    let tracked state = crate::queues::verus::growing_spsc::spsc_into_bounded(spsc, shared.spsc_key());
                     let tracked (next, parked) = park_reader(shared.constant(), state, reader);
-                    state = next;
+                    spsc = crate::queues::verus::growing_spsc::spsc_bounded(shared.constant(), next);
                     receipt = parked;
                 }
             });

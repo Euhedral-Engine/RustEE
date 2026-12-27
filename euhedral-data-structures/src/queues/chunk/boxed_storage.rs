@@ -63,20 +63,61 @@ pub(in crate::queues) type PriorFront<S> = core::marker::PhantomData<fn() -> S>;
 // The producer keeps its grant and the historical result only in Verus.
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use super::slot_link::returned::proof::{
-    BatchProgress, ClaimWindow, Pending, Published,
+    BatchProgress, ClaimWindow, MpLinkRequest, Pending, Published,
 };
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type BatchProgress<'a, T, S> = core::marker::PhantomData<fn(&'a (), T, S)>;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type Pending<S, C> = core::marker::PhantomData<fn(S, C)>;
 #[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type MpLinkRequest<S, C> = core::marker::PhantomData<fn(S, C)>;
+#[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type ClaimWindow<S, C> = core::marker::PhantomData<fn(S, C)>;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type Published<S, C> = core::marker::PhantomData<fn(S, C)>;
+
 #[cfg(verus_keep_ghost)]
-pub(super) use crate::queues::sp_access::verus::multi_producer::shared::Protocol;
+pub(in crate::queues) mod live_window_types {
+    pub(in crate::queues) use crate::queues::sp_access::verus::multi_producer::live::{
+        ConsumerCursor, LiveGenReceipt as GenReceipt, LiveKey as RawWindowKey, LiveLease as Lease,
+        LiveMpOpt as WindowPred, LivePubAuth as PubAuth, LiveRest as WindowRest, LiveShared,
+        LiveStateParts as WindowState, MpLinkOut, MpLinkPayload, MpLinkRest,
+    };
+    pub(in crate::queues) type WindowKey<T, S> = Option<RawWindowKey<T, S>>;
+    pub(in crate::queues) use crate::queues::sp_access::verus::multi_producer::observations::{
+        PubReceipt, TailRead,
+    };
+    pub(in crate::queues) type ConsumerShare<T, S> = vstd::resource::frac_opt::Frac<Lease<T, S>>;
+    pub(in crate::queues) type NextSucc<T, S> = (
+        euhedral_weak_memory::atomic_weak::AtomicPointsTo<*mut super::super::Chunk<T, S>>,
+        vstd::prelude::Ghost<vstd::prelude::nat>,
+    );
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(super) type Protocol<T, S> = core::marker::PhantomData<fn(T, S)>;
+pub(in crate::queues) mod live_window_types {
+    use core::marker::PhantomData;
+    use vstd::invariant::InvariantPredicate;
+
+    pub type WindowKey<T, S> = PhantomData<fn(T, S)>;
+    pub type WindowState<T, S> = PhantomData<fn(T, S)>;
+    pub struct WindowPred;
+    pub type WindowRest<T, S> = PhantomData<fn(T, S)>;
+    pub type GenReceipt<T, S> = PhantomData<fn(T, S)>;
+    pub type Lease<T, S> = PhantomData<fn(T, S)>;
+    pub type PubAuth<T> = PhantomData<T>;
+    pub type LiveShared<T, S> = PhantomData<fn(T, S)>;
+    pub type ConsumerCursor<T, S> = PhantomData<fn(T, S)>;
+    pub type TailRead = PhantomData<fn()>;
+    pub type PubReceipt<T> = PhantomData<fn() -> T>;
+    pub type ConsumerShare<T, S> = PhantomData<fn(T, S)>;
+    pub type NextSucc<T, S> = PhantomData<fn(T, S)>;
+    pub type MpLinkPayload<T, S> = PhantomData<fn(T, S)>;
+    pub type MpLinkRest<T, S> = PhantomData<fn(T, S)>;
+    pub type MpLinkOut<T, S> = PhantomData<fn(T, S)>;
+
+    impl<T, S> InvariantPredicate<WindowKey<T, S>, WindowState<T, S>> for WindowPred {}
+}
 
 // The compact receiver's front loan exists only in the proof.
 #[cfg(verus_keep_ghost)]
@@ -196,7 +237,8 @@ pub(super) mod link_types {
         Exchange, LinkOffer, Progress,
     };
     pub(in crate::queues::chunk) use super::super::successor::verus::{
-        LinkHandoff, LinkPublication, ReleasedSuccessor, StagedLink,
+        LinkHandoff, LinkPublication, LinkPublicationParts, ReleasedSuccessor, StagedLink,
+        StagedShare,
     };
 }
 
@@ -204,13 +246,203 @@ pub(super) mod link_types {
 pub(super) mod link_types {
     use core::marker::PhantomData;
 
+    #[allow(dead_code, reason = "erased ghost alias vanishes from native code")]
     pub(in crate::queues::chunk) type Exchange<C, A> = PhantomData<fn() -> (C, A)>;
+    #[allow(dead_code, reason = "erased ghost alias vanishes from native code")]
     pub(in crate::queues::chunk) type Progress<C, A> = PhantomData<fn() -> (C, A)>;
+    #[allow(dead_code, reason = "erased ghost alias vanishes from native code")]
     pub(in crate::queues::chunk) type LinkOffer = PhantomData<fn()>;
     pub(in crate::queues::chunk) type StagedLink<C> = PhantomData<fn() -> C>;
     pub(in crate::queues::chunk) type LinkHandoff<C> = PhantomData<fn() -> C>;
     pub(in crate::queues::chunk) type LinkPublication<C, M> = PhantomData<fn() -> (C, M)>;
+    pub(in crate::queues::chunk) type LinkPublicationParts<C, M> = PhantomData<fn() -> (C, M)>;
     pub(in crate::queues::chunk) type ReleasedSuccessor<C> = PhantomData<fn() -> C>;
+}
+
+// Unified SPSC slot publication and growth-link proof witnesses have no native payload.
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod spsc_ops_types {
+    use super::super::front_selection::FrontWord;
+    use crate::queues::sp_access::verus::HeadFloor;
+    use crate::queues::verus::bounded_physical::PhysicalInvariant;
+    use crate::queues::verus::growing_physical::life::Life;
+    use crate::queues::verus::growing_spsc::{GrowingReaderToken, GrowingWriterToken};
+    use crate::queues::verus::publication_registry::EnqueuedPublication;
+    use vstd::resource::ghost_var::GhostVarAuth;
+
+    pub(in crate::queues) type SpscShared<S> = PhysicalInvariant<
+        <S as FrontWord>::Record,
+        <S as FrontWord>::Vacancy,
+        <S as super::super::link_clear::LinkWord>::MarkerWord,
+    >;
+    pub(in crate::queues) type SpscWriterToken<S> = GrowingWriterToken<
+        <S as FrontWord>::Record,
+        <S as FrontWord>::Vacancy,
+        <S as super::super::link_clear::LinkWord>::MarkerWord,
+    >;
+    pub(in crate::queues) type SpscReaderToken<S> = GrowingReaderToken<
+        <S as FrontWord>::Record,
+        <S as FrontWord>::Vacancy,
+        <S as super::super::link_clear::LinkWord>::MarkerWord,
+    >;
+    pub(in crate::queues) type SpscEnqueued<S> = EnqueuedPublication<
+        <S as FrontWord>::Record,
+        <S as super::super::link_clear::LinkWord>::MarkerWord,
+    >;
+    pub(in crate::queues) type SpscLife<S> = Life<
+        Option<<S as FrontWord>::Record>,
+        <S as FrontWord>::Vacancy,
+        <S as super::super::link_clear::LinkWord>::MarkerWord,
+    >;
+    pub(in crate::queues) type SpscEntryBound = GhostVarAuth<Option<HeadFloor>>;
+    pub(in crate::queues) use crate::queues::chunk::spsc_consumer::proof::{
+        SpscHeldFront, SpscLinkObserved, SpscObserveOut, SpscTakenSlot,
+    };
+    pub(in crate::queues) use crate::queues::core::assembly::SpscActiveFront;
+    pub(in crate::queues) use crate::queues::core::assembly::growing_protocol::consumer_cursor::ConsumerCursor as SpscConsumerCursor;
+    pub(in crate::queues) use crate::queues::sp_access::verus::HeadCursor as SpscHeadCursor;
+    pub(in crate::queues) type SpscClaimed<S> =
+        crate::queues::verus::publication_registry::ClaimedPublication<
+            <S as FrontWord>::Record,
+            <S as super::super::link_clear::LinkWord>::MarkerWord,
+        >;
+    pub(in crate::queues) use crate::queues::core::assembly::growing_protocol::{
+        BoundedSpscMeta, GrowingHandoffExtra, GrowingSpscProtocol,
+    };
+    pub(in crate::queues) type SpscHandoffLoan<L> =
+        crate::queues::verus::growing_physical::loan::Loan<vstd::resource::frac_opt::Frac<L>>;
+    pub(in crate::queues) type SpscHandoffTable<L, P, X, S> =
+        crate::queues::verus::growing_spsc::HandoffTableInvariant<
+            L,
+            P,
+            X,
+            <S as FrontWord>::Record,
+            <S as FrontWord>::Vacancy,
+            <S as super::super::link_clear::LinkWord>::MarkerWord,
+        >;
+    pub(in crate::queues) type SpscLifeReader<S> = vstd::resource::ghost_var::GhostVar<
+        crate::queues::verus::growing_physical::life::Reader<
+            Option<<S as FrontWord>::Record>,
+            <S as FrontWord>::Vacancy,
+        >,
+    >;
+    pub(in crate::queues) use crate::queues::core::assembly::single_producer::state::{
+        SpBatchProgress, SpFillState,
+    };
+    pub(in crate::queues) use crate::queues::role_access::{
+        RoleFlag as SpscRoleFlag, RoleRight as SpscRoleRight,
+    };
+    pub(in crate::queues) use crate::queues::verus::bounded_physical::live::PhysicalWriter as SpscWriter;
+    pub(in crate::queues) use crate::queues::verus::growing_physical::life::LinkRight as SpscLinkRight;
+    pub(in crate::queues) use crate::queues::verus::growing_physical::tickets::TicketInstance as SpscTicketInstance;
+    pub(in crate::queues) use crate::queues::verus::publication_registry::PublicationInstance as SpscRegistry;
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) mod spsc_ops_types {
+    use core::marker::PhantomData;
+
+    pub(in crate::queues) type SpscShared<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type SpscWriterToken<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type SpscReaderToken<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type SpscEnqueued<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type SpscLife<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type SpscEntryBound = PhantomData<fn()>;
+    pub(in crate::queues) type SpscHeldFront<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type SpscTakenSlot<T, S> = PhantomData<fn() -> (T, S)>;
+    #[allow(dead_code, reason = "erased ghost alias vanishes from native code")]
+    pub(in crate::queues) type SpscLinkObserved<S> = PhantomData<fn() -> S>;
+    #[allow(dead_code, reason = "erased ghost alias vanishes from native code")]
+    pub(in crate::queues) type SpscObserveOut<T, S> = PhantomData<fn() -> (T, S)>;
+    #[allow(dead_code, reason = "erased ghost alias vanishes from native code")]
+    pub(in crate::queues) type SpscConsumerCursor<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type SpscActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type SpscHeadCursor = PhantomData<fn()>;
+    pub(in crate::queues) type SpscClaimed<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type GrowingSpscProtocol<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type GrowingHandoffExtra<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type SpscHandoffLoan<L> = PhantomData<fn() -> L>;
+    pub(in crate::queues) type SpscHandoffTable<L, P, X, S> = PhantomData<fn() -> (L, P, X, S)>;
+    pub(in crate::queues) type SpscLifeReader<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type BoundedSpscMeta<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type SpBatchProgress<'a, T, S> = PhantomData<&'a (T, S)>;
+    pub(in crate::queues) type SpFillState<'a, T, S> = PhantomData<&'a (T, S)>;
+    pub(in crate::queues) type SpscRoleFlag = PhantomData<fn()>;
+    pub(in crate::queues) type SpscRoleRight = PhantomData<fn()>;
+    pub(in crate::queues) type SpscWriter = PhantomData<fn()>;
+    pub(in crate::queues) type SpscLinkRight = PhantomData<fn()>;
+    pub(in crate::queues) type SpscTicketInstance = PhantomData<fn()>;
+    pub(in crate::queues) type SpscRegistry = PhantomData<fn()>;
+}
+
+// Unified consumer slot proof witnesses and native window impl vanish from native code.
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod unified_consumer_types {
+    pub(in crate::queues) use super::super::unified_consumer::proof_types::{
+        UnifiedBmpHeld, UnifiedMpHeld, UnifiedMpTaken, UnifiedObserveOut, UnifiedTakePollOut,
+        UnifiedTakeTransferOut,
+    };
+    pub(in crate::queues) use crate::queues::verus::growing_spsc::ConsumerMode as UnifiedConsumerMode;
+    pub(in crate::queues) type UnifiedSpscOptInv<S> =
+        crate::queues::verus::growing_spsc::SpscOptInv<
+            <S as super::super::front_selection::FrontWord>::Record,
+            <S as super::super::front_selection::FrontWord>::Vacancy,
+            <S as super::super::link_clear::LinkWord>::MarkerWord,
+        >;
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) mod unified_consumer_types {
+    use super::super::unified_consumer::UnifiedConsumerWindow;
+    use super::super::{Chunk, SlotStorage};
+    use super::{bounded_mp_types, live_window_types};
+    use core::marker::PhantomData;
+    use vstd::invariant::InvariantPredicate;
+
+    pub(in crate::queues) type UnifiedConsumerMode = PhantomData<fn()>;
+    pub(in crate::queues) type UnifiedSpscOptInv<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type UnifiedMpHeld<T, S, W> = PhantomData<fn() -> (T, S, W)>;
+    pub(in crate::queues) type UnifiedBmpHeld<T, S, W> = PhantomData<fn() -> (T, S, W)>;
+    pub(in crate::queues) type UnifiedMpTaken<T, S, W> = PhantomData<fn() -> (T, S, W)>;
+    pub(in crate::queues) type UnifiedObserveOut<T, S, W> = PhantomData<fn() -> (T, S, W)>;
+    pub(in crate::queues) type UnifiedTakePollOut<T, S, W> = PhantomData<fn() -> (T, S, W)>;
+    pub(in crate::queues) type UnifiedTakeTransferOut<T, S, W> = PhantomData<fn() -> (T, S, W)>;
+
+    pub(in crate::queues) type MpHeldMeta<T, S> = PhantomData<fn(T, S)>;
+    pub(in crate::queues) type MpTakenMeta<T, S> = PhantomData<fn(T, S)>;
+    pub(in crate::queues) type BmpLoanMeta<T, S> = PhantomData<fn(T, S)>;
+    pub(in crate::queues) type MpObsCtx<T, S> = PhantomData<fn(T, S)>;
+    pub(in crate::queues) type MpWriteCtx<T, S> = PhantomData<fn(T, S)>;
+    pub(in crate::queues) type BmpObsCtx<T, S> = PhantomData<fn(T, S)>;
+    pub(in crate::queues) type BmpWriteCtx<T, S> = PhantomData<fn(T, S)>;
+    pub(in crate::queues) type BmpOptKey<T, S> = PhantomData<fn(T, S)>;
+    pub(in crate::queues) type BmpOptState<T, S> = PhantomData<fn(T, S)>;
+    pub(in crate::queues) struct BmpOptPred;
+    pub(in crate::queues) type MpLinkRet<T, S> = PhantomData<fn(T, S)>;
+
+    impl<T, S> InvariantPredicate<BmpOptKey<T, S>, BmpOptState<T, S>> for BmpOptPred {}
+
+    impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
+        type MpKey = live_window_types::WindowKey<T, S>;
+        type MpState = live_window_types::WindowState<T, S>;
+        type MpPred = live_window_types::WindowPred;
+        type MpCursor = live_window_types::ConsumerCursor<T, S>;
+        type MpShare = live_window_types::ConsumerShare<T, S>;
+        type MpHeldMeta = MpHeldMeta<T, S>;
+        type MpTakenMeta = MpTakenMeta<T, S>;
+        type MpLinkRet = MpLinkRet<T, S>;
+        type MpConsumeReceipt = live_window_types::PubReceipt<T>;
+        type MpObsCtx = MpObsCtx<T, S>;
+        type MpWriteCtx = MpWriteCtx<T, S>;
+
+        type BmpKey = BmpOptKey<T, S>;
+        type BmpState = BmpOptState<T, S>;
+        type BmpPred = BmpOptPred;
+        type BmpAccess = bounded_mp_types::BoundedMpAccess<T, S>;
+        type BmpLoanMeta = BmpLoanMeta<T, S>;
+        type BmpObsCtx = BmpObsCtx<T, S>;
+        type BmpWriteCtx = BmpWriteCtx<T, S>;
+    }
 }
 
 verus! {
@@ -250,7 +482,7 @@ pub(in crate::queues::chunk) mod compact_release_types {
     pub(in crate::queues::chunk) use super::super::compact_payload::bounded_release::transition::{
         CompactWrite as Request, Key, Live,
     };
-    pub(in crate::queues::chunk) use crate::queues::verus::bounded_physical::live::LiveInterval as Predicate;
+    pub(in crate::queues::chunk) use crate::queues::verus::growing_spsc::SpscOptInterval as Predicate;
 }
 
 // Type-only parameters of the verified one-store wrapper have no native payload.

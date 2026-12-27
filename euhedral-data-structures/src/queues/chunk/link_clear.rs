@@ -99,6 +99,12 @@ pub(in crate::queues::chunk) proof fn expose_tagged_link_words<T>(slot: &TaggedS
         TaggedSlot::<T>::link_vacancy() == EMPTY,
 {}
 
+pub(in crate::queues::chunk) proof fn expose_tagged_link_constants<T>(word: u8)
+    ensures
+        TaggedSlot::<T>::is_link(word) <==> word == LINK,
+        TaggedSlot::<T>::link_vacancy() == EMPTY,
+{}
+
 pub(in crate::queues::chunk) proof fn expose_compact_link_words<T: CompactPointer>(
     slot: &PointerSlot<T>, word: *mut u8,
 )
@@ -108,9 +114,15 @@ pub(in crate::queues::chunk) proof fn expose_compact_link_words<T: CompactPointe
         PointerSlot::<T>::link_vacancy() == ptr::null_mut::<u8>(),
 {}
 
+pub(in crate::queues::chunk) proof fn expose_compact_link_constants<T: CompactPointer>(word: *mut u8)
+    ensures
+        PointerSlot::<T>::is_link(word) <==> word.addr() == LINK_ADDRESS,
+        PointerSlot::<T>::link_vacancy() == ptr::null_mut::<u8>(),
+{}
+
 /// Publishes the LINK marker of one vacant slot.
 pub(in crate::queues) trait LinkPublisher: LinkWord {
-    #[allow(clippy::too_many_arguments, clippy::type_complexity, reason = "the ghost receipts erase from the plain build")]
+    #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity, reason = "the ghost receipts erase from the plain build; exercised by linked_handoff proof")]
     unsafe fn publish_linked<C>(
         &self,
         Tracked(shared): Tracked<&Exchange<C, Self::MarkerWord>>,

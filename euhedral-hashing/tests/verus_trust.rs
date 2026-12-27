@@ -549,6 +549,43 @@ fn check_retry(path: &str, body: &str) -> Vec<String> {
 }
 
 #[test]
+fn only_mp_reserve_may_omit_its_decreases_clause() {
+    let path = rules::MP_RESERVE;
+    let reserve = "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) { #[cfg_attr(verus_keep_ghost, verus_spec(invariant true))] loop {} } }";
+    let reserve_issues = check_retry(path, reserve);
+    assert!(
+        !names(&reserve_issues, "unchecked code") && !names(&reserve_issues, "build switch"),
+        "{reserve_issues:?}"
+    );
+    let fill = "impl<T, S: SlotStorage<T>> Core<T, S> { pub(in crate::queues) unsafe fn mp_fill(&self, items: &mut Vec<T>) -> usize { #[cfg_attr(verus_keep_ghost, verus_spec(invariant true, decreases incoming.len() - drain.cursor()))] while drain.remaining() > 0 {} 0 } }";
+    let fill_issues = check_retry(path, fill);
+    assert!(
+        !names(&fill_issues, "unchecked code") && !names(&fill_issues, "build switch"),
+        "{fill_issues:?}"
+    );
+    for forbidden in [
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues) unsafe fn mp_fill(&self, items: &mut Vec<T>) -> usize { 0 } }",
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues) unsafe fn mp_offer(&self, item: T) -> Result<(), T> { Ok(()) } }",
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn mp_try_claim_branch<const SINGLE: bool>(&self) {} }",
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn mp_try_renew_or_refuse(&self) {} }",
+    ] {
+        assert!(
+            names(&check_retry(path, forbidden), "unchecked code"),
+            "expected rejection for: {forbidden}"
+        );
+    }
+    assert!(names(
+        &check_retry("euhedral-data-structures/src/queues/core.rs", reserve),
+        "unchecked code"
+    ));
+    let missing_decreases = fill.replace(", decreases incoming.len() - drain.cursor()", "");
+    assert!(names(
+        &check_retry(path, &missing_decreases),
+        "build switch"
+    ));
+}
+
+#[test]
 fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
     let path = "euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs";
     let retry =
@@ -1072,7 +1109,7 @@ fn a_proven_file_takes_nothing_unchecked() {
 }
 
 #[test]
-fn only_the_bounded_link_follower_may_require_false() {
+fn no_proven_file_may_require_false() {
     assert!(names(
         &proven_file("#[verus_spec(requires false)]\nfn f() {}\n"),
         "unreachable scope"
@@ -1125,9 +1162,30 @@ fn only_the_bounded_link_follower_may_require_false() {
         .problems
     };
     let follower = "#[verus_spec(requires false, opens_invariants any)]\nunsafe fn follow_selected_link() {}\n";
-    assert!(!names(&check_scope(follower), "unreachable scope"));
+    assert!(names(&check_scope(follower), "unreachable scope"));
     let other = follower.replace("follow_selected_link", "sc_slot");
     assert!(names(&check_scope(&other), "unreachable scope"));
+}
+
+#[test]
+fn only_single_consumer_clear_can_omit_a_decreases_clause_in_spsc() {
+    let path = "euhedral-data-structures/src/queues/queue/spsc.rs";
+    let check_spsc = |body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let valid = "#[verus_verify]\nimpl<T, S: SlotStorage<T>> Consumer<T, Single, S> {\n#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]\n#[verus_spec(opens_invariants any)]\npub fn clear(&mut self) {}\n}\n";
+    assert_eq!(check_spsc(valid), Vec::<String>::new());
+    let wrong_method = valid.replace("pub fn clear", "pub fn poll");
+    assert!(names(&check_spsc(&wrong_method), "unchecked code"));
 }
 
 #[test]
@@ -1618,8 +1676,12 @@ fn native_queue_cleanup_requires_unconditional_destructors() {
             ][..],
         ),
         (
-            "core.rs",
-            &["impl<T, S: SlotStorage<T>> Drop for Core<T, S>"][..],
+            "core/trusted_drop.rs",
+            &[
+                "impl<T, S: SlotStorage<T>> Drop for Core<T, S>",
+                "impl Drop for BoundedHeadCommit<'_>",
+                "impl Drop for HeadCommit<'_>",
+            ][..],
         ),
         (
             "plain_queue/std_glue.rs",
@@ -1873,12 +1935,12 @@ fn multi_consumer_operations_keep_the_lock_through_the_callback() {
     for (file, original, replacement, diagnostic) in [
         (
             "core.rs",
-            "};\n        use_lock()",
-            "};\n        drop(_lock);\n        use_lock()",
+            "let value = use_lock();\n            let _released = consumer_lock::finish_consumer_lock(lock);",
+            "let _released = consumer_lock::finish_consumer_lock(lock);\n            let value = use_lock();",
             "queue consumer lock scope: with_consumer_lock",
         ),
         (
-            "core.rs",
+            "core/trusted_drop.rs",
             "self.release();",
             "let _ = self;",
             "queue consumer lock scope: Drop must release",
@@ -1903,8 +1965,8 @@ fn multi_consumer_operations_keep_the_lock_through_the_callback() {
         ),
         (
             "queue/mpmc.rs",
-            "self.drain_while(consume, |_| false, limit)",
-            "self.drain_while(consume, |_| false, 0)",
+            "self.drain_while(consume, never_stop, limit)",
+            "self.drain_while(consume, never_stop, 0)",
             "queue consumer lock scope: drain must execute",
         ),
         (
@@ -1915,9 +1977,9 @@ fn multi_consumer_operations_keep_the_lock_through_the_callback() {
         ),
         (
             "queue/mpmc.rs",
-            "self.core.with_consumer_lock(false, || {",
-            "self.core.with_consumer_lock(true, || {",
-            "queue consumer lock scope: drain_while",
+            "let done = drained >= batch;",
+            "let done = true;",
+            "queue consumer lock scope: drain_while_batch",
         ),
     ] {
         let path = format!("euhedral-data-structures/src/queues/{file}");
@@ -2039,9 +2101,21 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core/assembly/growing_handoff.rs",
-            "padded_get(&self.shared).pool.return_retired(chunk_ptr);",
-            "self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
+            "Ghost(self.head_counter().loc()) => (Ghost(transfer), Tracked(dropped)) }\n            padded_get(&self.shared).pool.return_retired(chunk_ptr);",
+            "Ghost(self.head_counter().loc()) => (Ghost(transfer), Tracked(dropped)) }\n            self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
             "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "Ghost(false), Ghost(slots_len), Ghost(head_loc)\n                => (Ghost(transfer), Tracked(dropped))\n            }\n            padded_get(&self.shared).pool.return_retired(chunk_ptr);",
+            "Ghost(false), Ghost(slots_len), Ghost(head_loc)\n                => (Ghost(transfer), Tracked(dropped))\n            }\n            self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
+            "chunk successor dispatch: sc_advance_chunk_spsc",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "Ghost(is_mp), Ghost(slots_len), Ghost(head_loc)\n                => (Ghost(transfer), Tracked(dropped))\n            }\n            padded_get(&self.shared).pool.return_retired(chunk_ptr);",
+            "Ghost(is_mp), Ghost(slots_len), Ghost(head_loc)\n                => (Ghost(transfer), Tracked(dropped))\n            }\n            self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
+            "chunk successor dispatch: sc_advance_chunk_unified",
         ),
         (
             "chunk/assembly.rs",
@@ -2074,28 +2148,34 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "chunk reuse return: pop",
         ),
         (
-            "core.rs",
-            "Some(unsafe { growing.sp_grow(tail, waiting_for_entry) })",
-            "None",
-            "chunk successor dispatch: sp_make_room",
-        ),
-        (
-            "core.rs",
-            "let (tail, exhausted) = self.sp_sample_offer_credit();",
-            "let _ = self.shared.pool.pop(); let (tail, exhausted) = self.sp_sample_offer_credit();",
-            "chunk successor dispatch: sp_offer",
-        ),
-        (
-            "core.rs",
-            "match unsafe { self.mp_reserve::<true>(INCREMENT) }",
-            "let _ = self.shared.pool.pop(); match unsafe { self.mp_reserve::<true>(INCREMENT) }",
+            "core/assembly/mp_reserve.rs",
+            "self.mp_reserve::<true>(INCREMENT)",
+            "self.mp_reserve::<false>(INCREMENT)",
             "chunk successor dispatch: mp_offer",
         ),
         (
             "core.rs",
-            "\n        let Some(growing) = self.growing() else {",
-            "\n        let growing = self.growing().unwrap(); if false {",
-            "chunk successor dispatch: sp_make_room",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn mp_offer() {} pub(in crate::queues) fn pooled_chunks(",
+            "bounded offer dispatch: duplicate mp_offer",
+        ),
+        (
+            "core.rs",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn sp_offer() {} pub(in crate::queues) fn pooled_chunks(",
+            "bounded offer dispatch: duplicate sp_offer",
+        ),
+        (
+            "core.rs",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn sp_fill() {} pub(in crate::queues) fn pooled_chunks(",
+            "bounded offer dispatch: duplicate sp_fill",
+        ),
+        (
+            "core.rs",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn sp_grow() {} pub(in crate::queues) fn pooled_chunks(",
+            "bounded offer dispatch: duplicate sp_grow",
         ),
         (
             "core/assembly/growth.rs",
@@ -2104,22 +2184,64 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "bounded offer dispatch: the growth receiver must keep its core private",
         ),
         (
-            "queue/spsc.rs",
-            "pub fn offer(",
-            "#[cfg(any())] pub fn offer(",
+            "core/assembly/single_producer.rs",
+            "Growing<'a, T, S> {",
+            "Core<T, S> {",
+            "bounded offer dispatch: sp_grow requires the growth receiver",
+        ),
+        (
+            "queue/role_types.rs",
+            "mod single_producer;",
+            "#[cfg(any())] mod single_producer;",
+            "bounded offer dispatch: role_types must mount its audited single_producer module",
+        ),
+        (
+            "queue/role_types/single_producer.rs",
+            "#[verus_verify]\nimpl<T, S: SlotStorage<T>> Producer<T, Single, S> {",
+            "#[cfg(any())]\n#[verus_verify]\nimpl<T, S: SlotStorage<T>> Producer<T, Single, S> {",
             "bounded offer dispatch: expected an unconditional producer method",
         ),
         (
-            "queue/spsc.rs",
-            "unsafe { self.core.sp_offer(item) }",
-            "unsafe { self.core.mp_offer(item) }",
+            "queue/role_types/single_producer.rs",
+            "self.core.sp_offer(item)",
+            "self.core.mp_offer(item)",
             "bounded offer dispatch: offer",
         ),
         (
-            "queue/mpmc.rs",
-            "unsafe { self.core.mp_offer(item) }",
-            "unsafe { self.core.sp_offer(item) }",
+            "queue/role_types/multi_producer.rs",
+            "self.core.mp_offer(item)",
+            "self.core.sp_offer(item)",
             "bounded offer dispatch: offer",
+        ),
+        (
+            "queue/role_types/single_producer.rs",
+            "self.core.sp_fill(items)",
+            "self.core.mp_fill(items)",
+            "bounded offer dispatch: fill",
+        ),
+        (
+            "queue/spsc.rs",
+            "pub fn poll(",
+            "pub fn offer() {} pub fn poll(",
+            "bounded offer dispatch: duplicate offer",
+        ),
+        (
+            "queue/spsc.rs",
+            "pub fn poll(",
+            "pub fn fill() {} pub fn poll(",
+            "bounded offer dispatch: duplicate fill",
+        ),
+        (
+            "queue/mpmc.rs",
+            "pub fn poll(",
+            "pub fn offer() {} pub fn poll(",
+            "bounded offer dispatch: duplicate offer",
+        ),
+        (
+            "queue/mpmc.rs",
+            "pub fn poll(",
+            "pub fn fill() {} pub fn poll(",
+            "bounded offer dispatch: duplicate fill",
         ),
         (
             "core/assembly/chunk_allocation.rs",
@@ -2146,10 +2268,34 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "chunk successor dispatch: expected unconditional",
         ),
         (
+            "core/assembly.rs",
+            "pub(in crate::queues) mod single_producer;",
+            "#[cfg(any())] pub(in crate::queues) mod single_producer;",
+            "chunk successor dispatch: expected unconditional",
+        ),
+        (
             "core.rs",
-            "unsafe fn sp_grow(",
-            "fn allocate_chunk() {} unsafe fn sp_grow(",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn allocate_chunk() {} pub(in crate::queues) fn pooled_chunks(",
             "bounded offer dispatch: duplicate allocate_chunk",
+        ),
+        (
+            "sp_access/native/spsc_words.rs",
+            "read_credit_head!(self, view, head_point)",
+            "read_credit_head!(self, view, &head_point)",
+            "queue credit: acquire_spsc_credit_head",
+        ),
+        (
+            "sp_access/native/spsc_words.rs",
+            "write_credit_epoch!(self, value, view, &mut epoch)",
+            "write_credit_epoch!(self, 0, view, &mut epoch)",
+            "queue credit: install_spsc_credit",
+        ),
+        (
+            "sp_access/native/spsc_words.rs",
+            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut tail))",
+            "(self.0).store(value, Ordering::Relaxed, Tracked(view), Tracked(&mut tail))",
+            "queue reservation: sp_publish_spsc_tail",
         ),
         (
             "chunk/assembly.rs",
@@ -2188,12 +2334,6 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "chunk successor dispatch: link",
         ),
         (
-            "core.rs",
-            "unsafe { self.producer.observe_tail_entry(waiting_for_entry) };",
-            "",
-            "chunk successor dispatch: sp_make_room",
-        ),
-        (
             "core/storage/entry.rs",
             "unsafe fn observe_tail_entry(",
             "fn observe_tail_entry(",
@@ -2206,18 +2346,6 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "producer entry: observe_tail_entry",
         ),
         (
-            "core.rs",
-            "ChunkEntry::wait_for_entry(waiting_for_entry);",
-            "",
-            "chunk successor dispatch: sp_grow",
-        ),
-        (
-            "core.rs",
-            "unsafe { core.producer.advance_linked_chunk(next, tail, &core.config) }",
-            "unsafe { core.producer.advance_linked_chunk(old, tail, &core.config) }",
-            "chunk successor dispatch: sp_grow",
-        ),
-        (
             "core/storage.rs",
             "self.epoch.grant_window(tail, config.window())",
             "config.window()",
@@ -2225,8 +2353,8 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core/assembly/growing_handoff.rs",
-            "chunk.successor().clear();",
-            "",
+            "chunk.successor().follow()",
+            "core::ptr::null_mut()",
             "chunk successor dispatch: sc_advance_chunk",
         ),
         (
@@ -2234,6 +2362,12 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
             "padded_get(&self.consumer).advance_chunk_boundary(next, head);",
             "",
             "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "sc_commit_spsc_head::<S::Record, S::Vacancy, S::MarkerWord>(head)",
+            "sc_publish_head(head)",
+            "chunk successor dispatch: sc_advance_chunk_spsc",
         ),
         (
             "core/storage/boundary.rs",
@@ -2261,8 +2395,8 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core/assembly/mp_resize.rs",
-            "self.link(prev, next, tail);",
-            "core.tail_word().mp_finish_won(); self.link(prev, next, tail);",
+            "prev_chunk.successor().stage(next);",
+            "core.tail_word().mp_finish_shared::<T, S>(); prev_chunk.successor().stage(next);",
             "chunk successor dispatch: mp_resize",
         ),
         (
@@ -2285,9 +2419,15 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "chunk/successor/native.rs",
-            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
-            "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point))",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                lease = staged.into_owned(*point, *view);",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                lease = staged.into_owned(*point, *view);",
             "chunk successor follow",
+        ),
+        (
+            "chunk/successor/native.rs",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                share = staged.into_share(*point, *view);",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                share = staged.into_share(*point, *view);",
+            "chunk successor follow_share",
         ),
         (
             "core/assembly/slot_selection.rs",
@@ -2297,9 +2437,9 @@ fn chunk_rotation_uses_the_published_successor_before_recycling() {
         ),
         (
             "core/assembly/slot_selection.rs",
-            "self.sc_advance_chunk(chunk_ptr, head);",
-            "return None;",
-            "chunk successor dispatch: follow_selected_link",
+            "core.sc_advance_chunk_unified(chunk_ptr, head);",
+            "return Some(None);",
+            "chunk successor dispatch: sc_slot_select_step",
         ),
         (
             "chunk/front_selection.rs",
@@ -2687,7 +2827,7 @@ fn the_bounded_tail_is_published_once_with_release() {
         .find(|source| source.path == path)
         .unwrap()
         .text;
-    let release = "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut window.tickets.tail))";
+    let release = "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(window.tickets.tail.tracked_borrow_mut()))";
     assert!(cleanup_effect_problems(path, &tokens(source)).is_empty());
     assert_eq!(source.matches(release).count(), 1);
     for mutant in [
@@ -3486,7 +3626,7 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
     const CHUNK: &str = "euhedral-data-structures/src/queues/chunk/trusted_drop.rs";
     const SCAN: &str = "euhedral-data-structures/src/queues/chunk/assembly/retirement.rs";
     const LEAF: &str = "euhedral-data-structures/src/queues/chunk/retirement/slots.rs";
-    const CORE: &str = "euhedral-data-structures/src/queues/core.rs";
+    const CORE_DROP: &str = "euhedral-data-structures/src/queues/core/trusted_drop.rs";
     const RECOVERY: &str = "euhedral-data-structures/src/queues/chunk/raw_owner.rs";
     let (_, _, sources) = read_workspace();
     for (path, before, after, diagnostic) in [
@@ -3515,15 +3655,27 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
             "queue owning Arc adoption",
         ),
         (
-            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            CORE_DROP,
             ".set_max_consume_batch(batch);",
             ".replace_core(batch);",
             "queue owning Arc configuration",
         ),
         (
             "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "set_unique_core_max_consume_batch(&mut core, batch);",
+            "replace_core(&mut core, batch);",
+            "queue owning Arc configuration",
+        ),
+        (
+            CORE_DROP,
             "use std::sync::Arc;",
             "use std::sync::Arc; fn extra(owner: &mut Arc<Core>) { Arc::get_mut(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "use vstd::prelude::*;",
+            "use vstd::prelude::*; fn extra(owner: &mut std::sync::Arc<Core>) { std::sync::Arc::get_mut(owner); }",
             "queue owning Arc must retain its Core",
         ),
         (
@@ -3534,21 +3686,21 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             "euhedral-data-structures/src/queues/queue/mpmc.rs",
-            "use std::sync::Arc;",
-            "use std::sync::Arc; fn retire(owner: Arc<Core>) { Arc::<_>::try_unwrap(owner); }",
+            "use vstd::prelude::*;",
+            "use vstd::prelude::*; fn retire(owner: std::sync::Arc<Core>) { std::sync::Arc::<_>::try_unwrap(owner); }",
             "queue owning Arc must retain its Core",
         ),
         (
             "euhedral-data-structures/src/queues/queue/mpmc.rs",
-            "use std::sync::Arc;",
-            "use std::sync::Arc; use std::sync::Arc as Owner;
+            "use vstd::prelude::*;",
+            "use vstd::prelude::*; use std::sync::Arc as Owner;
              fn retire(owner: Owner<Core>) { Owner::into_inner(owner); }",
             "queue owning Arc must retain its Core",
         ),
         (
             "euhedral-data-structures/src/queues/queue/mpmc.rs",
-            "use std::sync::Arc;",
-            "use std::sync::Arc; fn retire(owner: Arc<Core>) { <Arc<_>>::into_inner(owner); }",
+            "use vstd::prelude::*;",
+            "use vstd::prelude::*; fn retire(owner: std::sync::Arc<Core>) { <std::sync::Arc<_>>::into_inner(owner); }",
             "queue owning Arc must retain its Core",
         ),
         (
@@ -3606,25 +3758,25 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
             "chunk slot scan must invoke the native leaf",
         ),
         (
-            CORE,
+            CORE_DROP,
             "Self::retire_arc_adoption(self);",
             "self.install_terminal(); Self::retire_arc_adoption(self);",
             "chunk terminal packet installation is exclusive to checked cleanup",
         ),
         (
-            CORE,
+            CORE_DROP,
             "Self::retire_arc_adoption(self);",
             "",
             "queue Arc adoption retirement belongs to Core::drop",
         ),
         (
-            CORE,
+            CORE_DROP,
             "Self::retire_arc_adoption(self);",
             "Self::retire_arc_adoption(self); Self::retire_arc_adoption(self);",
             "queue Arc adoption retirement belongs to Core::drop",
         ),
         (
-            CORE,
+            CORE_DROP,
             "chunk = next;",
             "std::mem::forget(_boxed); chunk = next;",
             "cleanup effects",
