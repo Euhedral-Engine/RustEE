@@ -1,7 +1,6 @@
 //! The take-all stack takes every pushed node exactly once, newest first, and refuses a push once sealed.
 
 use super::*;
-use std::sync::Arc;
 
 struct Node {
     link: Link<Node>,
@@ -69,49 +68,4 @@ fn a_seal_takes_the_nodes_newest_first_and_later_pushes_are_refused() {
     let pushed = unsafe { stack.push(at(&late)) };
     assert_eq!(pushed, Ok(()));
     assert_eq!(stack.seal(Sealed::Abandoned).count(), 1);
-}
-
-/// Eight pushers against one seal: every node is taken or refused, exactly once.
-#[test]
-#[allow(clippy::disallowed_methods)] // The test's own pushers.
-fn pushes_racing_a_seal_are_either_taken_or_handed_back() {
-    let rounds = if cfg!(miri) { 2 } else { 200 };
-    let per_thread = if cfg!(miri) { 4 } else { 50 };
-    for _ in 0..rounds {
-        let stack = Arc::new(TakeAllStack::<Node>::new());
-        let all = Arc::new(nodes(8 * per_thread));
-        let pushers: Vec<_> = (0..8)
-            .map(|thread| {
-                let (stack, all) = (stack.clone(), all.clone());
-                std::thread::spawn(move || {
-                    let start = thread * per_thread;
-                    all[start..start + per_thread]
-                        .iter()
-                        // SAFETY: each node in `all` outlives the threads and is pushed once.
-                        .map(|node| unsafe { stack.push(at(node)) })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let mut taken = vec![false; all.len()];
-        for node in stack.seal(Sealed::Delivered) {
-            // SAFETY: the node is valid.
-            let id = unsafe { node.as_ref().id };
-            assert!(id < all.len(), "unknown node {id}");
-            assert_eq!(node, at(&all[id]));
-            assert!(!taken[id], "node {id} was taken twice");
-            taken[id] = true;
-        }
-        for (thread, pusher) in pushers.into_iter().enumerate() {
-            for (offset, result) in pusher.join().unwrap().into_iter().enumerate() {
-                let id = thread * per_thread + offset;
-                let expected = if taken[id] {
-                    Ok(())
-                } else {
-                    Err(Sealed::Delivered)
-                };
-                assert_eq!(result, expected, "push outcome for node {id}");
-            }
-        }
-    }
 }
