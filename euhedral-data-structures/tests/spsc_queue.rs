@@ -3,7 +3,7 @@
     clippy::disallowed_types,
     reason = "test fixtures: the test thread runs peer threads and waits on them and locks its records"
 )]
-use euhedral_data_structures::queues::{Consumer, Producer, Single, SpscQueue};
+use euhedral_data_structures::queues::{Consumer, Producer, Single, SpmcQueue, SpscQueue};
 use std::hint;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -787,6 +787,132 @@ fn a_role_can_be_taken_again_after_its_handle_is_dropped() {
     assert_eq!(consumer.poll(), Some(3));
     assert_eq!(consumer.poll(), Some(4));
     assert_eq!(consumer.poll(), None);
+}
+
+#[test]
+fn repeated_peek_across_growing_link_boundaries_preserves_order_and_drops_once() {
+    // Exercise single-consumer cached slot index and immediate LINK crossing on growing SPSC
+    // across repeated peek(), poll(), drain() with limit 0 and > 0, drain_while(), drain_to()
+    // with sink refusal + acceptance, consumer drop + try_consumer() re-checkout, callback
+    // unwind recovery, clear(), and queue drop after crossing LINK.
+    let (_cap_sink_q, mut full_sink, _cap_sink_c) = SpscQueue::<usize>::bounded_with_handles(1);
+    full_sink.offer(999).unwrap();
+
+    // 1. Tagged growing SPSC: poll / drain / drain_while / drain_to / re-checkout / clear
+    {
+        let (queue, mut producer, mut consumer) = SpscQueue::<usize>::with_pool_and_handles(4, 2);
+        for v in 0..20 {
+            producer.offer(v).unwrap();
+        }
+        // Advance to slot 3 (first LINK boundary) and peek repeatedly.
+        for expected in 0..3 {
+            assert_eq!(consumer.poll(), Some(expected));
+        }
+        assert_eq!(consumer.peek(), Some(&3));
+        assert_eq!(consumer.peek(), Some(&3));
+        assert_eq!(consumer.peek(), Some(&3));
+        // limit == 0 drain must keep the front intact.
+        assert_eq!(consumer.drain(|_| panic!("limit 0 must not consume"), 0), 0);
+        assert_eq!(consumer.peek(), Some(&3));
+        // poll() consumes item 3 and advances the cached slot index to item 4.
+        assert_eq!(consumer.poll(), Some(3));
+        assert_eq!(consumer.peek(), Some(&4));
+
+        // Advance to second LINK boundary (slot 6), peek repeatedly, then drain_while stopping early.
+        assert_eq!(consumer.poll(), Some(4));
+        assert_eq!(consumer.poll(), Some(5));
+        assert_eq!(consumer.peek(), Some(&6));
+        assert_eq!(consumer.peek(), Some(&6));
+        let mut seen_stop = Vec::new();
+        assert_eq!(
+            consumer.drain_while(
+                |_| panic!("stop predicate stops on 6"),
+                |x| {
+                    seen_stop.push(*x);
+                    *x == 6
+                },
+                4,
+            ),
+            0
+        );
+        assert_eq!(seen_stop, [6]);
+        assert_eq!(consumer.peek(), Some(&6));
+        let mut drained = Vec::new();
+        assert_eq!(consumer.drain(|x| drained.push(x), 3), 3);
+        assert_eq!(drained, [6, 7, 8]);
+
+        // Third LINK boundary (slot 9): repeated peek, drain_to into full sink (refusal), then Vec sink.
+        assert_eq!(consumer.peek(), Some(&9));
+        assert_eq!(consumer.peek(), Some(&9));
+        assert_eq!(consumer.drain_to(&mut full_sink, 4), 0);
+        assert_eq!(consumer.peek(), Some(&9));
+        let mut transferred = Vec::new();
+        assert_eq!(consumer.drain_to(&mut transferred, 3), 3);
+        assert_eq!(transferred, [9, 10, 11]);
+
+        // Fourth LINK boundary (slot 12): repeated peek, drop handle, re-checkout.
+        assert_eq!(consumer.peek(), Some(&12));
+        assert_eq!(consumer.peek(), Some(&12));
+        drop(consumer);
+        let mut consumer = queue.try_consumer().expect("consumer role re-acquired");
+        assert_eq!(consumer.peek(), Some(&12));
+        assert_eq!(consumer.peek(), Some(&12));
+        // Callback panic mid-drain invalidates cached index so the next peek reloads head.
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            consumer.drain(
+                |x| {
+                    if x == 13 {
+                        panic!("unwind mid-drain");
+                    }
+                },
+                3,
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(consumer.peek(), Some(&14));
+        assert_eq!(consumer.poll(), Some(14));
+
+        // Fifth LINK boundary (slot 15): repeated peek then clear().
+        assert_eq!(consumer.peek(), Some(&15));
+        assert_eq!(consumer.peek(), Some(&15));
+        consumer.clear();
+        assert_eq!(consumer.peek(), None);
+        assert_eq!(consumer.poll(), None);
+    }
+
+    // 2. Tagged growing SPSC: drop after crossing LINK drops every remaining item once.
+    {
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (_queue, mut producer, mut consumer) =
+                SpscQueue::<Tracked>::with_pool_and_handles(4, 2);
+            for id in 0..8 {
+                assert!(producer.offer(Tracked::new(id, &dropped)).is_ok());
+            }
+            for expected in 0..3 {
+                assert_eq!(consumer.poll().unwrap().id, expected);
+            }
+            assert_eq!(consumer.peek().unwrap().id, 3);
+            assert_eq!(consumer.peek().unwrap().id, 3);
+        }
+        let mut ids = dropped.lock().unwrap().clone();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..8).collect::<Vec<_>>());
+    }
+
+    // 3. Growing SpmcQueue peek_with across LINK boundaries.
+    {
+        let (_queue, mut producer, consumer) = SpmcQueue::<usize>::with_pool_and_handles(4, 2);
+        for v in 0..10 {
+            producer.offer(v).unwrap();
+        }
+        for expected in 0..10 {
+            assert_eq!(consumer.peek_with::<usize>(|x| *x), Some(expected));
+            assert_eq!(consumer.peek_with::<usize>(|x| *x), Some(expected));
+            assert_eq!(consumer.poll(), Some(expected));
+        }
+        assert_eq!(consumer.peek_with::<usize>(|x| *x), None);
+    }
 }
 
 #[test]

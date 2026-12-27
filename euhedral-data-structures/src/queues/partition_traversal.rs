@@ -222,4 +222,98 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
     (total, Ghost(visits))
 }
 
+#[inline]
+pub(crate) fn drain_partitions_from_zero<D: PartitionDrain>(
+    drain: &mut D,
+    partitions: usize,
+    limit: u64,
+    Tracked(history): Tracked<&mut DispatchHistory<D::Partition, D::Item>>,
+    Tracked(callbacks): Tracked<&mut CallbackHistory<D::Callbacks>>,
+) -> ((total, visits): TraversalResult<D::Partition>)
+    requires partitions > 0, partitions == old(drain).partitions().len(), limit == 0 || old(drain).ready(), old(history).handles() == old(drain).partitions(),
+        old(callbacks).initial() == old(drain).callbacks(), old(callbacks).handoffs().len() == 0,
+    ensures
+        drain_visits(visits@, partitions, 0, limit, total),
+        visits_select(visits@, old(drain).partitions()),
+        final(drain).partitions() == old(drain).partitions(),
+        final(drain).future_partitions() == old(drain).future_partitions(),
+        final(drain).anchor() == old(drain).anchor(),
+        limit == 0 ==> *final(drain) == *old(drain),
+        limit > 0 ==> final(drain).ready(),
+        final(history).matches(old(history).identity(), old(history).handles()),
+        final(history).events() == old(history).events() + drain_effects(visits@),
+        visits@.len() == partitions || total == limit,
+        final(callbacks).handoffs().len() == visits@.len(),
+        final(callbacks).identity() == old(callbacks).identity(),
+        final(callbacks).initial() == old(callbacks).initial(),
+        callback_handoffs(final(callbacks).handoffs(), old(drain).callbacks(), final(drain).callbacks()),
+        forall|i: int| 0 <= i < final(callbacks).handoffs().len() ==> {
+            let states = #[trigger] final(callbacks).handoffs()[i];
+            D::uses_predicate(states.0) == D::uses_predicate(old(drain).callbacks())
+                && D::uses_predicate(states.1) == D::uses_predicate(old(drain).callbacks())
+        },
+{
+    let mut index = 0;
+    let mut total = 0;
+    let ghost configured = drain.partitions();
+    let ghost forecast = drain.future_partitions();
+    let ghost fixed = drain.anchor();
+    let ghost mut visits = Seq::<(usize, PartitionEvent<D::Partition>)>::empty();
+    let ghost initial = drain.callbacks();
+    let ghost before = history.events();
+    let ghost owner = history.identity();
+    while index < partitions && total < limit
+        invariant
+            partitions > 0,
+            visits.len() == index <= partitions,
+            drain_visits(visits, partitions, 0, limit, total),
+            drain.partitions() == configured,
+            drain.future_partitions() == forecast,
+            drain.anchor() == fixed,
+            fixed == old(drain).anchor(),
+            forecast == old(drain).future_partitions(),
+            configured == old(drain).partitions(),
+            configured.len() == partitions,
+            before == old(history).events(),
+            owner == old(history).identity(),
+            history.matches(owner, configured),
+            history.events() == before + drain_effects(visits),
+            visits_select(visits, configured),
+            initial == old(drain).callbacks(),
+            callbacks.initial() == initial,
+            callbacks.identity() == old(callbacks).identity(),
+            limit == 0 || drain.ready(),
+            limit == 0 ==> *drain == *old(drain),
+            callbacks.handoffs().len() == visits.len(),
+            callback_handoffs(callbacks.handoffs(), initial, drain.callbacks()),
+            D::uses_predicate(drain.callbacks()) == D::uses_predicate(initial),
+            forall|i: int| 0 <= i < callbacks.handoffs().len() ==> {
+                let states = #[trigger] callbacks.handoffs()[i];
+                D::uses_predicate(states.0) == D::uses_predicate(initial)
+                    && D::uses_predicate(states.1) == D::uses_predicate(initial)
+            },
+        decreases partitions - index,
+    {
+        let remaining = limit - total;
+        let (count, Ghost(observation)) = drain.take_partition(
+            index, remaining, Tracked(&mut *history), Tracked(&mut *callbacks),
+        );
+        proof {
+            let prior_visits = visits;
+            lemma_small_mod(index as nat, partitions as nat);
+            visits = visits.push((index, observation));
+            assert(drain_effects::<D::Partition, D::Item>(visits) =~= drain_effects(prior_visits).push(
+                Dispatch::Drain {
+                    drain_handle: observation.0,
+                    drain_limit: observation.1,
+                    drain_count: observation.2,
+                }));
+            assert(history.events() =~= before + drain_effects(visits));
+        }
+        total += count;
+        index += 1;
+    }
+    (total, Ghost(visits))
+}
+
 } // verus!

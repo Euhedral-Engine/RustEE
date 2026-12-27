@@ -3047,16 +3047,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     "let acquired = { self.core.try_acquire_consumer_lock_at() };
                      let outcome = if acquired {
                          let lock = self.core.consumer_lock_guard();
-                         let outcome = {
-                             let peeked = unsafe { self.core.sc_peek() };
-                             if peeked.is_some() {
-                                 let item = peeked.unwrap();
-                                 let r = look(item);
-                                 Ok(r)
-                             } else {
-                                 Err(look)
-                             }
-                         };
+                         let outcome = unsafe { self.core.sc_peek_with(look) };
                          { consumer_lock::finish_consumer_lock_with_right(lock); }
                          outcome
                      } else {

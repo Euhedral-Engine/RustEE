@@ -3,7 +3,7 @@
     clippy::disallowed_types,
     reason = "test fixtures: the test thread runs peer threads and waits on them and locks its records"
 )]
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
 use std::collections::HashMap;
 use std::hint;
 #[cfg(not(miri))]
@@ -550,4 +550,111 @@ fn dropping_a_queue_with_in_flight_producers_drops_each_remaining_item_once() {
         .collect();
     expected.sort_unstable();
     assert_eq!(ids, expected);
+}
+
+#[test]
+fn repeated_peek_across_growing_link_boundaries_preserves_order_and_drops_once() {
+    struct Tracked(usize, Arc<Mutex<Vec<usize>>>);
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+
+    let (_full_q, full_sink_prod, _full_c) = MpscQueue::<usize>::bounded_with_handles(1);
+    full_sink_prod.offer(999).unwrap();
+    let mut full_sink = full_sink_prod.clone();
+
+    // 1. Tagged growing MPSC: repeated peek across LINK boundaries followed by every consumer op.
+    {
+        let (queue, producer, mut consumer) = MpscQueue::<usize>::with_pool_and_handles(4, 2);
+        for v in 0..20 {
+            producer.offer(v).unwrap();
+        }
+        for expected in 0..3 {
+            assert_eq!(consumer.poll(), Some(expected));
+        }
+        assert_eq!(consumer.peek(), Some(&3));
+        assert_eq!(consumer.peek(), Some(&3));
+        assert_eq!(consumer.peek(), Some(&3));
+        // limit == 0 drain keeps the front intact.
+        assert_eq!(consumer.drain(|_| panic!("limit 0 must not consume"), 0), 0);
+        assert_eq!(consumer.peek(), Some(&3));
+        assert_eq!(consumer.poll(), Some(3));
+        assert_eq!(consumer.poll(), Some(4));
+        assert_eq!(consumer.poll(), Some(5));
+
+        // Second LINK boundary (6): repeated peek, drain_while stopping early, then drain.
+        assert_eq!(consumer.peek(), Some(&6));
+        assert_eq!(consumer.peek(), Some(&6));
+        assert_eq!(
+            consumer.drain_while(|_| panic!("stop on 6"), |x| *x == 6, 4),
+            0
+        );
+        assert_eq!(consumer.peek(), Some(&6));
+        let mut drained = Vec::new();
+        assert_eq!(consumer.drain(|x| drained.push(x), 3), 3);
+        assert_eq!(drained, [6, 7, 8]);
+
+        // Third LINK boundary (9): repeated peek, drain_to refusal + republish, then Vec sink.
+        assert_eq!(consumer.peek(), Some(&9));
+        assert_eq!(consumer.peek(), Some(&9));
+        assert_eq!(consumer.drain_to(&mut full_sink, 4), 0);
+        assert_eq!(consumer.peek(), Some(&9));
+        let mut transferred = Vec::new();
+        assert_eq!(consumer.drain_to(&mut transferred, 3), 3);
+        assert_eq!(transferred, [9, 10, 11]);
+
+        // Fourth LINK boundary (12): repeated peek, drop handle, re-checkout.
+        assert_eq!(consumer.peek(), Some(&12));
+        assert_eq!(consumer.peek(), Some(&12));
+        drop(consumer);
+        let mut consumer = queue.try_consumer().expect("mpsc consumer re-acquired");
+        assert_eq!(consumer.peek(), Some(&12));
+        assert_eq!(consumer.peek(), Some(&12));
+        assert_eq!(consumer.poll(), Some(12));
+        assert_eq!(consumer.poll(), Some(13));
+        assert_eq!(consumer.poll(), Some(14));
+
+        // Fifth LINK boundary (15): repeated peek then clear().
+        assert_eq!(consumer.peek(), Some(&15));
+        assert_eq!(consumer.peek(), Some(&15));
+        consumer.clear();
+        assert_eq!(consumer.peek(), None);
+        assert_eq!(consumer.poll(), None);
+    }
+
+    // 2. Tagged growing MPSC: drop after crossing LINK drops every remaining item once.
+    {
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (_queue, producer, mut consumer) =
+                MpscQueue::<Tracked>::with_pool_and_handles(4, 2);
+            for id in 0..8 {
+                assert!(producer.offer(Tracked(id, Arc::clone(&dropped))).is_ok());
+            }
+            for expected in 0..3 {
+                assert_eq!(consumer.poll().unwrap().0, expected);
+            }
+            assert_eq!(consumer.peek().unwrap().0, 3);
+            assert_eq!(consumer.peek().unwrap().0, 3);
+        }
+        let mut ids = dropped.lock().unwrap().clone();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..8).collect::<Vec<_>>());
+    }
+
+    // 3. Growing MpmcQueue peek_with across LINK boundaries.
+    {
+        let (_q, prod, cons) = MpmcQueue::<usize>::with_pool_and_handles(4, 2);
+        for v in 0..10 {
+            prod.offer(v).unwrap();
+        }
+        for expected in 0..10 {
+            assert_eq!(cons.peek_with::<usize>(|x| *x), Some(expected));
+            assert_eq!(cons.peek_with::<usize>(|x| *x), Some(expected));
+            assert_eq!(cons.poll(), Some(expected));
+        }
+        assert_eq!(cons.peek_with::<usize>(|x| *x), None);
+    }
 }

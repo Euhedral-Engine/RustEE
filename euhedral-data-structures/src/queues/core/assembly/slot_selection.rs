@@ -63,12 +63,18 @@ use crate::queues::core::assembly::growing_protocol::consumer_cursor::ConsumerCu
 pub(in crate::queues) use crate::queues::core::assembly::growing_protocol::consumer_cursor::SpscActiveFront;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
-    ConsumerCursor as MpConsumerCursor, ConsumerHeadState,
+    ConsumerCursor as MpConsumerCursor, ConsumerHeadState, mp_entry_right_valid,
 };
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::multi_producer::live_consumer_transitions::MpCrossLinkRetirement;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::observations;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::{HeadCursor, HeadSample};
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_physical::life::Hold;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::growing_physical::shares::remaining;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_spsc::ConsumerMode;
 #[cfg(verus_keep_ghost)]
@@ -997,13 +1003,646 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Core<T, S> {
+    /// Cold growing-queue `LINK` handoff and successor observation for single-consumer `peek`:
+    /// loads the committed head word, advances and retires the predecessor chunk immediately, and
+    /// observes the front slot on the successor chunk.
+    ///
+    /// # Safety
+    ///
+    /// The sole growing consumer just observed `LINK` at `idx` on `chunk_ptr`.
+    #[cold]
+    #[inline(never)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "erased proof witnesses vanish from native code"
+    )]
+    #[verus_verify(spinoff_prover)]
+    #[verus_spec(found =>
+        with Ghost(orig_ticket): Ghost<int>,
+            Ghost(iter_view): Ghost<ThreadView>,
+            Ghost(slot_idx): Ghost<usize>,
+            Tracked(active): Tracked<&mut UnifiedActiveFront<T, S>>,
+            Tracked(reader): Tracked<&mut Option<PhysicalReader>>,
+            Tracked(spsc_cursor): Tracked<Option<ConsumerCursor<T, S>>>,
+            Tracked(spsc_obs): Tracked<Option<crate::queues::chunk::spsc_consumer::proof::SpscLinkObserved<S>>>,
+            Tracked(mp_cursor): Tracked<Option<MpConsumerCursor<T, S>>>,
+            Tracked(mp_share): Tracked<Option<ConsumerShare<T, S>>>,
+            Tracked(mp_ret): Tracked<Option<MpCrossLinkRetirement<T, S>>>,
+            Tracked(view): Tracked<&mut ViewSeen>
+            -> empty: Tracked<Option<EmptyObservation>>
+        requires
+            self.has_consumer_protocol(),
+            old(active).spsc.is_none(),
+            old(active).mp.is_none(),
+            old(active).bmp_held.is_none(),
+            !self.configuration().bounded_mode(),
+            !(self.consumer_mode() is BoundedMp),
+            0 <= orig_ticket,
+            (slot_idx as int) == orig_ticket % (self.ring_layout().slots() as int),
+            0 <= (slot_idx as int) < (self.ring_layout().slots() as int),
+            old(view)@.contains(iter_view),
+            self.consumer_mode() is Spsc ==> {
+                &&& *old(reader) matches Some(r)
+                &&& spsc_cursor matches Some(c)
+                &&& spsc_obs matches Some(obs)
+                &&& r.id() == self.spsc_reader_id()
+                &&& !r@.parked && !r@.front_parked && !r@.taken && !r@.claimed() && !r@.republished
+                &&& r@.published == orig_ticket && r@.ticket == orig_ticket
+                &&& old(view)@.contains(r@.seen)
+                &&& {
+                    let proto = self.growing_protocol_opt().unwrap();
+                    &&& c.head_chunk.id() == self.head_chunk_id()
+                    &&& *c.head_chunk.value() == chunk_ptr
+                    &&& c.share.frac() == (1 as real) / (2 as real)
+                    &&& c.share.id() == obs.meta.old_share_id
+                    &&& c.share.resource().binds(chunk_ptr)
+                    &&& c.share.resource().chunk_value().terminal_empty()
+                    &&& c.share.resource().chunk_value().recycle_view().is_none()
+                    &&& c.share.resource().chunk_value().slot_values().len() == self.ring_layout().slots()
+                    &&& c.marker@.namespace() == proto.consumer_park.constant().entry_ns
+                    &&& c.marker@.constant().head == self.head_counter().loc()
+                    &&& c.marker@.constant().claim == obs.meta.old_marker_claim
+                    &&& c.marker@.constant().activation.0 == c.share.resource().chunk_value().entry_location()
+                    &&& c.entry_seen.of(c.marker@)
+                    &&& c.give.id() == proto.ring@.constant().tail_owner
+                    &&& !c.give@.pending
+                    &&& c.rmeta.id() == proto.reader_meta_id
+                    &&& old(view)@.contains(c.seen)
+                    &&& c.seen.contains(c.share.resource().initialized_at())
+                    &&& c.seen.contains(c.give@.view)
+                    &&& c.seen.contains(c.entry_seen@)
+                    &&& obs.valid_for::<T>(
+                        &proto.shared,
+                        c.share.resource().chunk_value().slot_values(),
+                        r@.ticket,
+                        obs.old_gen,
+                        obs.meta.old_share_id,
+                        obs.meta.old_marker_claim,
+                        r,
+                        c.rmeta,
+                        old(view)@,
+                    )
+                }
+            },
+            self.consumer_mode() is LiveMp ==> {
+                let key = self.mp_live_shared().constant();
+                let ring = self.mp_protocol_opt().unwrap().ring.unwrap()@;
+                &&& mp_cursor matches Some(cur)
+                &&& mp_share matches Some(old_sh)
+                &&& mp_ret matches Some(ret)
+                &&& cur.head_tok.id() == key.consumer_id
+                &&& cur.head_tok@.gen_consumed == orig_ticket
+                &&& cur.head_tok@.head_pos == 2 * orig_ticket
+                &&& !cur.head_tok@.word_loaned
+                &&& cur.head_tok@.word_loan_hist.is_none()
+                &&& cur.head_chunk matches Some(hc) && hc.id() == self.head_chunk_id() && *hc.value() == chunk_ptr
+                &&& cur.give matches Some(gv) && gv.id() == ring.constant().tail_owner
+                    && !gv@.pending && old(view)@.contains(gv@.view)
+                &&& observations::gen_issued(cur.gen_receipt, key.gen_log)
+                &&& cur.gen_receipt.1@.0 == cur.head_tok@.gen_stamp
+                &&& cur.gen_receipt.1@.1.key.first == cur.head_tok@.gen_consumed
+                &&& cur.gen_receipt.1@.1.owner.0 == Some(cur.gen_receipt.1@.1.owner.1@)
+                &&& cur.gen_receipt.1@.1.owner.1@.binds(cur.gen_receipt.1@.1.pointer)
+                &&& cur.gen_receipt.1@.1.owner.1@.chunk_value().slot_values().len() == key.slots
+                &&& cur.gen_receipt.1@.1.key.slots() == key.slots
+                &&& cur.share matches Some(sh)
+                    && sh.valid(cur.gen_receipt.1@.1.share_id, remaining(key.slots))
+                    && sh.resource() == cur.gen_receipt.1@.1.owner
+                &&& cur.entry matches Some(er)
+                    && mp_entry_right_valid(er, cur.gen_receipt.1@.1, key.words.head(), old(view)@)
+                &&& cur.reader.id() == cur.gen_receipt.1@.1.key.reader
+                &&& cur.reader@.consumed == cur.head_tok@.gen_consumed
+                &&& cur.reader@.hold == Hold::Free
+                &&& old(view)@.contains(key.base)
+                &&& old(view)@.contains(cur.head_tok@.head_view)
+                &&& old(view)@.contains(cur.head_tok@.gen_cover_view)
+                &&& old(view)@.contains(cur.reader@.floor)
+                &&& old(view)@.contains(cur.gen_receipt.1@.1.owner.1@.initialized_at())
+                &&& forall |i: usize| i < key.slots
+                    && #[trigger] cur.head_tok@.gen_vacated.contains_key(i)
+                    ==> old(view)@.contains(cur.head_tok@.gen_vacated[i].seen)
+                &&& old_sh.valid(ret.old_meta.share_id, remaining(key.slots))
+                &&& old_sh.resource() == ret.old_meta.owner
+                &&& ret.old_meta.pointer == chunk_ptr
+                &&& old(view)@.contains(ret.old_meta.owner.1@.initialized_at())
+                &&& ret.valid_for(key, ret.old_meta, cur.gen_receipt.1@.1, old(view)@)
+                &&& ret.link_slot as int == slot_idx as int
+            },
+        ensures
+            final(view)@.contains(old(view)@),
+            unified_consumer_active(
+                self, *final(active), *final(reader), final(view)@,
+                found.is_some() && S::spsc_needs_word_loan(),
+            ),
+            unified_front_ticket(self, *final(active), *final(reader)) == orig_ticket,
+            self.consumer_mode() is Spsc ==>
+                old(reader).unwrap()@.published <= final(reader).unwrap()@.published,
+            self.consumer_mode() is LiveMp ==> {
+                &&& *final(reader) == *old(reader)
+                &&& final(active).mp.unwrap().cursor.head_tok@.head_pos == 2 * orig_ticket
+            },
+            found.is_some() == unified_held_some(self, *final(active)),
+            (self.consumer_mode() is Spsc) ==> (found.is_none() == empty@.is_some()),
+            !(self.consumer_mode() is Spsc) ==> empty@.is_none(),
+            found matches Some(out_ptr) ==> {
+                &&& out_ptr == unified_active_chunk_ptr(self, *final(active))
+                &&& (slot_idx as int) < unified_active_slots(self, *final(active)).len()
+                &&& (self.consumer_mode() is Spsc ==> {
+                    let hf = final(active).spsc.unwrap().held.unwrap();
+                    &&& hf.front.ticket == orig_ticket
+                    &&& hf.front.index == slot_idx
+                })
+                &&& (self.consumer_mode() is LiveMp ==> {
+                    let h = final(active).mp.unwrap().held.unwrap();
+                    &&& h.meta.pos == orig_ticket
+                    &&& h.meta.index == slot_idx
+                })
+            },
+            found.is_none() ==> {
+                &&& !unified_held_some(self, *final(active))
+                &&& !unified_front_ready(self, *final(active), *final(reader))
+                &&& (self.consumer_mode() is Spsc ==> {
+                    &&& final(reader).unwrap()@.ticket == orig_ticket
+                    &&& !final(reader).unwrap()@.claimed()
+                    &&& !final(reader).unwrap()@.republished
+                    &&& empty@ matches Some(e)
+                        && e.registry() == self.spsc_registry_id()
+                        && e.ticket() == orig_ticket
+                        && e.observed_from().contains(old(view)@)
+                        && final(view)@.contains(e.observed_from())
+                })
+            },
+        opens_invariants any
+    )]
+    unsafe fn sc_advance_and_select_after_link(
+        &self,
+        chunk_ptr: *mut Chunk<T, S>,
+    ) -> Option<*mut Chunk<T, S>> {
+        proof_decl! {
+            self.expose_consumer_mode();
+            let ghost mode = self.consumer_mode();
+            let ghost is_mp = mode is LiveMp;
+            let ghost link_view = view@;
+            let tracked (spsc_inv, mp_inv, bmp_inv, inactive_marker, _, _) =
+                self.borrow_unified_invs();
+            let tracked reader_ref: Option<&PhysicalReader> = match &*reader {
+                Some(r) => Some(r),
+                None => None,
+            };
+            let tracked mp_tok_ref = if is_mp {
+                Some(&mp_cursor.tracked_borrow().head_tok)
+            } else {
+                None
+            };
+            let tracked _head_cursor;
+            let ghost _head_sample;
+            let tracked _head_bound;
+            let tracked mut head_view = *view;
+        }
+        let head = {
+            proof_with! {
+                Ghost(mode), Tracked(spsc_inv), Tracked(mp_inv), Tracked(bmp_inv),
+                Tracked(None), Tracked(reader_ref), Tracked(mp_tok_ref),
+                Tracked(&mut head_view), Ghost(1u64)
+                => (Tracked(_head_cursor), Ghost(_head_sample), Tracked(_head_bound))
+            }
+            self.head_word().sc_load_head_unified::<T, S>()
+        };
+        self.ring_config().slots_are_power_of_two();
+        let idx = self.index(head);
+        proof_decl! {
+            self.index_in_ring(head, orig_ticket);
+            assert(idx == slot_idx);
+            let tracked mut spsc_proto_opt = None;
+            let tracked mut mp_ring_opt = None;
+            if !is_mp {
+                let tracked proto = self.borrow_growing_protocol();
+                spsc_proto_opt = Some(proto);
+            } else {
+                let tracked proto = self.borrow_mp_protocol();
+                self.expose_growing_recycler();
+                mp_ring_opt = Some(proto.ring.tracked_borrow().borrow());
+            }
+            let tracked out_spsc_cursor;
+            let tracked out_mp_cursor;
+            let tracked _out_head_read;
+        }
+        // SAFETY: The growing consumer acquired LINK at `head` on its owned current chunk.
+        unsafe {
+            proof_with! {
+                Ghost(is_mp),
+                Tracked(spsc_inv),
+                Tracked(mp_inv),
+                Tracked(bmp_inv),
+                Tracked(inactive_marker),
+                Tracked(spsc_proto_opt),
+                Tracked(&mut *reader),
+                Tracked(spsc_cursor),
+                Tracked(spsc_obs),
+                Tracked(mp_ring_opt),
+                Tracked(mp_cursor),
+                Tracked(mp_share),
+                Tracked(mp_ret),
+                Tracked(&mut *view)
+                => (Tracked(out_spsc_cursor), Tracked(out_mp_cursor), Tracked(_out_head_read))
+            }
+            self.sc_advance_chunk_unified(chunk_ptr, head);
+        }
+        proof_decl! {
+            let ghost after_advance = view@;
+            ThreadView::contains_trans(after_advance, link_view, iter_view);
+            if !is_mp {
+                active.spsc = Some(SpscActiveFront {
+                    cursor: Some(out_spsc_cursor.tracked_unwrap()),
+                    held: None,
+                });
+            } else {
+                let tracked fcur = out_mp_cursor.tracked_unwrap();
+                active.mp = Some(MpActiveFront { cursor: fcur, held: None });
+            }
+            let tracked mut out_empty: Option<EmptyObservation> = None;
+            let tracked mut empty_map = Map::<int, EmptyObservation>::tracked_empty();
+        }
+        // SAFETY: The sole consumer owns its active cursor on the successor chunk at `head`.
+        let step = verus_exec_expr! { unsafe {
+            Self::sc_slot_select_step(
+                self,
+                head,
+                idx,
+                Tracked(&mut *active),
+                Tracked(&mut *reader),
+                Tracked(&mut *view),
+                Tracked(&mut empty_map),
+                Ghost(true),
+                Ghost(true),
+            )
+        } };
+        let result = match step {
+            Some(Some(next_ptr)) => Some(next_ptr),
+            _ => {
+                proof! {
+                    assert(step matches Some(None));
+                    if !is_mp {
+                        let tracked e = empty_map.tracked_remove(0);
+                        ThreadView::contains_trans(e.observed_from(), after_advance, link_view);
+                        out_empty = Some(e);
+                    }
+                }
+                None
+            }
+        };
+        proof_with! { |= Tracked(out_empty) }
+        result
+    }
+
+    /// Selects the current front slot's chunk pointer for single-consumer `peek` directly from a
+    /// cached slot index `idx`, handling growing `LINK` transitions in a single out-of-line cold
+    /// call so the `FULL` fast path stays branch-straight and free of head-word arithmetic.
+    ///
+    /// # Safety
+    ///
+    /// The caller owns the sole active single-consumer cursor whose front slot index is `idx`.
+    #[inline(always)]
+    #[verus_verify(spinoff_prover)]
+    #[verus_spec(found =>
+        with Tracked(active): Tracked<&mut UnifiedActiveFront<T, S>>,
+            Tracked(reader): Tracked<&mut Option<PhysicalReader>>,
+            Tracked(view): Tracked<&mut ViewSeen>
+            -> empty: Tracked<Option<EmptyObservation>>
+        requires
+            unified_consumer_active(self, *old(active), *old(reader), old(view)@, false),
+            !(self.consumer_mode() is BoundedMp),
+            0 <= unified_front_ticket(self, *old(active), *old(reader)),
+            self.consumer_mode() is Spsc ==>
+                old(reader).unwrap()@.published == spsc_front_ticket(old(reader).unwrap()),
+            self.consumer_mode() is LiveMp ==>
+                old(active).mp.unwrap().cursor.head_tok@.head_pos
+                    == 2 * old(active).mp.unwrap().cursor.head_tok@.gen_consumed,
+            (idx as int)
+                == unified_front_ticket(self, *old(active), *old(reader))
+                    % (self.ring_layout().slots() as int),
+            0 <= (idx as int) < (self.ring_layout().slots() as int),
+        ensures
+            final(view)@.contains(old(view)@),
+            unified_consumer_active(
+                self, *final(active), *final(reader), final(view)@,
+                found.is_some() && S::spsc_needs_word_loan(),
+            ),
+            unified_front_ticket(self, *final(active), *final(reader))
+                == unified_front_ticket(self, *old(active), *old(reader)),
+            self.consumer_mode() is Spsc ==>
+                old(reader).unwrap()@.published <= final(reader).unwrap()@.published,
+            self.consumer_mode() is LiveMp ==> {
+                &&& *final(reader) == *old(reader)
+                &&& final(active).mp.unwrap().cursor.head_tok@.head_pos
+                    == 2 * unified_front_ticket(self, *old(active), *old(reader))
+            },
+            unified_front_ready(self, *old(active), *old(reader)) ==> found.is_some(),
+            found.is_some() == unified_held_some(self, *final(active)),
+            (self.consumer_mode() is Spsc) ==> (found.is_none() == empty@.is_some()),
+            !(self.consumer_mode() is Spsc) ==> empty@.is_none(),
+            found matches Some(chunk_ptr) ==> {
+                &&& chunk_ptr == unified_active_chunk_ptr(self, *final(active))
+                &&& (idx as int) < unified_active_slots(self, *final(active)).len()
+                &&& (self.consumer_mode() is Spsc ==> {
+                    let hf = final(active).spsc.unwrap().held.unwrap();
+                    &&& hf.front.ticket == unified_front_ticket(self, *old(active), *old(reader))
+                    &&& hf.front.index == idx
+                    &&& match old(active).spsc.unwrap().held {
+                        Some(prev) => {
+                            &&& hf.front.claim == prev.front.claim
+                            &&& S::spsc_readable_item(hf.front.readable)
+                                == S::spsc_readable_item(prev.front.readable)
+                        }
+                        None => true,
+                    }
+                })
+                &&& (self.consumer_mode() is LiveMp ==> {
+                    let h = final(active).mp.unwrap().held.unwrap();
+                    &&& h.meta.pos == unified_front_ticket(self, *old(active), *old(reader))
+                    &&& h.meta.index == idx
+                    &&& match old(active).mp.unwrap().held {
+                        Some(prev) => {
+                            &&& h.meta.item == prev.meta.item
+                            &&& h.meta.receipt == prev.meta.receipt
+                        }
+                        None => true,
+                    }
+                })
+            },
+            found.is_none() ==> {
+                &&& !unified_front_ready(self, *old(active), *old(reader))
+                &&& !unified_held_some(self, *final(active))
+                &&& !unified_front_ready(self, *final(active), *final(reader))
+                &&& (self.consumer_mode() is Spsc ==> {
+                    &&& final(reader).unwrap()@.ticket == old(reader).unwrap()@.ticket
+                    &&& !final(reader).unwrap()@.claimed()
+                    &&& !final(reader).unwrap()@.republished
+                    &&& empty@ matches Some(e)
+                        && e.registry() == self.spsc_registry_id()
+                        && e.ticket() == unified_front_ticket(self, *old(active), *old(reader))
+                        && e.observed_from().contains(old(view)@)
+                        && final(view)@.contains(e.observed_from())
+                })
+            },
+        opens_invariants any
+    )]
+    pub(in crate::queues) unsafe fn sc_slot_select_peek(
+        &self,
+        idx: usize,
+    ) -> Option<*mut Chunk<T, S>> {
+        proof_decl! {
+            self.expose_consumer_mode();
+            let ghost mode = self.consumer_mode();
+            let tracked (spsc_inv, mp_inv, bmp_inv, _, spsc_shared_opt, spsc_reg_opt) =
+                self.borrow_unified_invs();
+            let ghost orig_ticket = unified_front_ticket(self, *active, *reader);
+            let ghost slot_idx = idx as int;
+            let ghost iter_view = view@;
+            let ghost iter_slots = unified_active_slots(self, *active);
+
+            let tracked mut spsc_cursor_rest: Option<(
+                crate::queues::core::storage::PointsTo<*mut Chunk<T, S>>,
+                Frac<ChunkLease<T, S>>,
+                vstd::shared::Shared<crate::queues::verus::entry_markers::MarkerInvariant>,
+                crate::queues::verus::entry_markers::EntrySeen,
+                SpscTicketInstance,
+                crate::queues::verus::chunk_window::SideRight,
+                Ghost<ThreadView>,
+            )> = None;
+            let tracked mut rmeta_opt: Option<SpscReaderToken<S>> = None;
+            let tracked mut inst_opt: Option<SpscTicketInstance> = None;
+            let tracked mut spsc_held_in: Option<SpscHeldFront<T, S>> = None;
+            let tracked mut mp_cursor_opt: Option<MpConsumerCursor<T, S>> = None;
+            let tracked mut mp_share_holder: Option<ConsumerShare<T, S>> = None;
+            let tracked mut mp_held_in: Option<crate::queues::chunk::unified_consumer::UnifiedMpHeld<T, S, Chunk<T, S>>> = None;
+            let tracked mut bounded_pair: Option<(&ChunkLease<T, S>, &crate::queues::core::storage::PointsTo<*mut Chunk<T, S>>)> = None;
+
+            if mode is Spsc {
+                let tracked mut sa = active.spsc.tracked_take();
+                spsc_held_in = if sa.held.is_some() { Some(sa.held.tracked_take()) } else { None };
+                if self.configuration().bounded_mode() {
+                    let ghost meta = self.bounded_meta_opt().unwrap();
+                    let tracked initial = self.bounded_chunk.borrow().tracked_borrow();
+                    let tracked pair = initial.head_loan(
+                        self.head_chunk_id(), self.tail_chunk_loc(),
+                        meta.binding.pointer(), meta.binding.slot_values(),
+                    );
+                    ThreadView::contains_trans(view@, initial.seen(), pair.0.initialized_at());
+                    bounded_pair = Some(pair);
+                } else {
+                    let tracked ConsumerCursor {
+                        head_chunk, share, marker, entry_seen, rmeta, instance, give, seen: c_seen,
+                    } = sa.cursor.tracked_take();
+                    ThreadView::contains_trans(iter_view, c_seen, share.resource().initialized_at());
+                    inst_opt = Some(instance.clone());
+                    rmeta_opt = Some(rmeta);
+                    spsc_cursor_rest = Some((head_chunk, share, marker, entry_seen, instance, give, Ghost(c_seen)));
+                }
+            } else {
+                let tracked MpActiveFront { mut cursor, held } = active.mp.tracked_take();
+                let tracked sh = cursor.share.tracked_take();
+                let ghost meta = cursor.gen_receipt.1@.1;
+                meta.key.index_is_mod(orig_ticket);
+                assert(meta.key.index(orig_ticket) as int == slot_idx);
+                if self.configuration().bounded_mode() {
+                    let ghost key = self.mp_live_shared().constant();
+                    let tracked initial = self.bounded_chunk.borrow().tracked_borrow();
+                    let tracked pair = initial.head_loan(
+                        self.head_chunk_id(), self.tail_chunk_loc(),
+                        key.first_pointer, key.first_slots,
+                    );
+                    bounded_pair = Some(pair);
+                }
+                mp_share_holder = Some(sh);
+                mp_cursor_opt = Some(cursor);
+                mp_held_in = held;
+            }
+        }
+        let chunk_ptr = {
+            proof_decl! {
+                let tracked head_chunk_ref: &crate::queues::core::storage::PointsTo<*mut Chunk<T, S>> =
+                    if self.configuration().bounded_mode() {
+                        bounded_pair.tracked_borrow().1
+                    } else if mode is Spsc {
+                        &spsc_cursor_rest.tracked_borrow().0
+                    } else {
+                        mp_cursor_opt.tracked_borrow().head_chunk.tracked_borrow()
+                    };
+            }
+            // SAFETY: The sole consumer owns its head cursor and the matched chunk allocation stays live.
+            unsafe {
+                proof_with! { Tracked(head_chunk_ref) }
+                padded_get(&self.consumer).read_chunk()
+            }
+        };
+        proof_decl! {
+            let tracked lease_ref: &ChunkLease<T, S> = if self.configuration().bounded_mode() {
+                bounded_pair.tracked_borrow().0
+            } else if mode is Spsc {
+                spsc_cursor_rest.tracked_borrow().1.borrow()
+            } else {
+                mp_share_holder.tracked_borrow().borrow().0.tracked_borrow()
+            };
+            let ghost mp_share_ghost: Option<ConsumerShare<T, S>> = match &mp_share_holder {
+                Some(sh) => Some(*sh),
+                None => None,
+            };
+        }
+        let chunk = verus_exec_expr! { unsafe {
+            borrow_raw(chunk_ptr, Tracked(lease_ref), Tracked(&*view))
+        } };
+        // SAFETY: `idx` comes from the current chunk's power-of-two ring.
+        let slot = unsafe { chunk.slot_by_index(idx) };
+        proof_decl! {
+            assert(*slot == iter_slots[slot_idx]);
+            if mode is Spsc && self.configuration().bounded_mode() {
+                if let Some(hf) = &spsc_held_in {
+                    assert(hf.word_loan_matches(spsc_shared_opt.unwrap(), reader.unwrap()));
+                    assert(hf.valid_for(spsc_shared_opt.unwrap(), spsc_reg_opt.unwrap().id(), iter_slots, reader.unwrap(), view@, false));
+                }
+            }
+        }
+        // SAFETY: The sole consumer borrows the current head slot.
+        let (state, _obs) = verus_exec_expr! { unsafe {
+            slot.observe_unified::<Chunk<T, S>>(
+                Ghost(mode),
+                Tracked(spsc_inv),
+                Tracked(mp_inv),
+                Tracked(bmp_inv),
+                Tracked(spsc_shared_opt),
+                Tracked(spsc_reg_opt),
+                Tracked(None),
+                Tracked(&mut *reader),
+                Tracked(&mut rmeta_opt),
+                Tracked(inst_opt),
+                Tracked(spsc_held_in),
+                Tracked(&mut mp_cursor_opt),
+                Ghost(mp_share_ghost),
+                Tracked(mp_held_in),
+                Tracked(&mut *view),
+                Ghost(iter_slots),
+                Ghost(true),
+            )
+        } };
+        proof_decl! {
+            let tracked mut rebuilt_spsc_cursor: Option<ConsumerCursor<T, S>> = None;
+            if mode is Spsc && !self.configuration().bounded_mode() {
+                let tracked (head_chunk, share, marker, entry_seen, instance, give, Ghost(c_seen)) =
+                    spsc_cursor_rest.tracked_unwrap();
+                let tracked rmeta_out = rmeta_opt.tracked_unwrap();
+                rebuilt_spsc_cursor = Some(ConsumerCursor {
+                    head_chunk, share, marker, entry_seen, rmeta: rmeta_out, instance, give, seen: c_seen,
+                });
+            }
+            let tracked mut out_empty: Option<EmptyObservation> = None;
+        }
+        let result = if state == FULL {
+            proof! {
+                let tracked obs = _obs.get();
+                if mode is Spsc {
+                    let tracked hf = obs.spsc.tracked_unwrap().full.tracked_unwrap();
+                    let tracked cursor_out = if !self.configuration().bounded_mode() {
+                        let tracked c = rebuilt_spsc_cursor.tracked_unwrap();
+                        let tracked proto = self.borrow_growing_protocol();
+                        c.valid_later(proto.consumer_park.constant(), iter_view, view@);
+                        Some(c)
+                    } else {
+                        ThreadView::contains_trans(view@, iter_view, self.initial_allocation_view().unwrap());
+                        assert(hf.word_loan_matches(spsc_shared_opt.unwrap(), reader.unwrap()));
+                        None
+                    };
+                    active.spsc = Some(SpscActiveFront { cursor: cursor_out, held: Some(hf) });
+                } else {
+                    let tracked h = obs.mp_held.tracked_unwrap();
+                    let tracked mut cur = mp_cursor_opt.tracked_unwrap();
+                    cur.share = mp_share_holder;
+                    active.mp = Some(MpActiveFront { cursor: cur, held: Some(h) });
+                }
+            }
+            Some(chunk_ptr)
+        } else if state == LINK {
+            proof_decl! {
+                let tracked obs = _obs.get();
+                assert(!self.configuration().bounded_mode());
+                let tracked mut spsc_obs_opt = None;
+                let tracked mut mp_ret_opt = None;
+                if mode is Spsc {
+                    let tracked link_obs = obs.spsc.tracked_unwrap().link.tracked_unwrap();
+                    let tracked c = rebuilt_spsc_cursor.tracked_borrow();
+                    ThreadView::contains_trans(view@, iter_view, c.seen);
+                    spsc_obs_opt = Some(link_obs);
+                } else {
+                    let tracked ret = obs.mp_link.tracked_unwrap();
+                    let tracked proto = self.borrow_mp_protocol();
+                    let ghost key = proto.shared@.constant();
+                    let tracked cur_ref = mp_cursor_opt.tracked_borrow();
+                    ThreadView::contains_trans(view@, iter_view, key.base);
+                    ThreadView::contains_trans(view@, iter_view, cur_ref.head_tok@.head_view);
+                    ThreadView::contains_trans(view@, iter_view, cur_ref.give.unwrap()@.view);
+                    ThreadView::contains_trans(view@, iter_view, ret.old_meta.owner.1@.initialized_at());
+                    ret.old_meta.key.index_is_mod(orig_ticket);
+                    assert(ret.link_slot as int == slot_idx);
+                    mp_ret_opt = Some(ret);
+                }
+                let tracked link_empty;
+            }
+            // SAFETY: The growing consumer acquired LINK at `idx` on its owned current chunk.
+            let next = unsafe {
+                proof_with! {
+                    Ghost(orig_ticket),
+                    Ghost(iter_view),
+                    Ghost(idx),
+                    Tracked(&mut *active),
+                    Tracked(&mut *reader),
+                    Tracked(rebuilt_spsc_cursor),
+                    Tracked(spsc_obs_opt),
+                    Tracked(mp_cursor_opt),
+                    Tracked(mp_share_holder),
+                    Tracked(mp_ret_opt),
+                    Tracked(&mut *view)
+                    => Tracked(link_empty)
+                }
+                self.sc_advance_and_select_after_link(chunk_ptr)
+            };
+            proof! { out_empty = link_empty; }
+            next
+        } else {
+            proof! {
+                let tracked obs = _obs.get();
+                if mode is Spsc {
+                    let tracked empty_obs = obs.spsc.tracked_unwrap().empty.tracked_unwrap();
+                    let tracked cursor_out = if !self.configuration().bounded_mode() {
+                        let tracked c = rebuilt_spsc_cursor.tracked_unwrap();
+                        let tracked proto = self.borrow_growing_protocol();
+                        c.valid_later(proto.consumer_park.constant(), iter_view, view@);
+                        Some(c)
+                    } else {
+                        ThreadView::contains_trans(view@, iter_view, self.initial_allocation_view().unwrap());
+                        None
+                    };
+                    active.spsc = Some(SpscActiveFront { cursor: cursor_out, held: None });
+                    ThreadView::contains_refl(iter_view);
+                    out_empty = Some(empty_obs);
+                } else {
+                    let tracked mut cur = mp_cursor_opt.tracked_unwrap();
+                    cur.share = mp_share_holder;
+                    active.mp = Some(MpActiveFront { cursor: cur, held: None });
+                }
+            }
+            None
+        };
+        proof_with! { |= Tracked(out_empty) }
+        result
+    }
+
     /// Selects the current front slot's chunk pointer across SPSC, live MP, and stationary
     /// bounded-MP queues (bounded and growing), following at most one `LINK` transition.
     ///
     /// # Safety
     ///
     /// The caller owns the sole active consumer cursor and identifies the current absolute head.
-    #[inline]
+    #[inline(always)]
     #[allow(
         clippy::single_match,
         clippy::manual_map,
@@ -1111,172 +1750,71 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost mode = self.consumer_mode();
             let ghost orig_ticket = unified_front_ticket(self, *active, *reader);
             let ghost orig_view = view@;
-            let ghost orig_front_ready = unified_front_ready(self, *active, *reader);
-            let ghost orig_spsc_pub = if mode is Spsc { reader.unwrap()@.published } else { 0 };
-            let ghost orig_spsc_ticket = if mode is Spsc { reader.unwrap()@.ticket } else { 0 };
-            let ghost orig_spsc_held = if mode is Spsc { active.spsc.unwrap().held } else { None };
-            let ghost orig_mp_head_pos = if mode is LiveMp { active.mp.unwrap().cursor.head_tok@.head_pos } else { 0 };
-            let ghost orig_mp_held = if mode is LiveMp { active.mp.unwrap().held } else { None };
-            let ghost orig_bmp_pub = if mode is BoundedMp { reader.unwrap()@.published } else { 0 };
-            let ghost orig_bmp_ticket = if mode is BoundedMp { reader.unwrap()@.ticket } else { 0 };
-            let ghost orig_reader = *reader;
-            let ghost mut crossed = false;
             self.index_in_ring(head, orig_ticket);
-            let ghost slot_idx = self.slot_index(head);
             let tracked mut out_empty: Option<EmptyObservation> = None;
             let tracked mut empty_map = Map::<int, EmptyObservation>::tracked_empty();
         }
-        let mut _result: Option<(*mut Chunk<T, S>, usize)> = None;
-        verus_exec_expr! {
-            loop
-                invariant_except_break
-                    unified_consumer_active(self, *active, *reader, view@, false),
-                    mode is Spsc ==> active.spsc.unwrap().held == orig_spsc_held,
-                    mode is Spsc ==> reader.unwrap()@.ticket == orig_spsc_ticket,
-                    mode is LiveMp ==> active.mp.unwrap().held == orig_mp_held,
-                    mode is BoundedMp ==> {
-                        &&& *reader == orig_reader
-                        &&& active.bmp_held.is_none()
-                        &&& 0 <= reader.unwrap()@.published
-                        &&& self.initial_allocation_view() matches Some(a) && view@.contains(a)
-                    },
-                    !crossed ==> unified_front_ready(self, *active, *reader) == orig_front_ready,
-                    crossed ==> !orig_front_ready,
-                    out_empty.is_none(),
-                    !empty_map.contains_key(0),
-                    crossed ==> {
-                        &&& !self.configuration().bounded_mode()
-                        &&& !(mode is BoundedMp)
-                        &&& !unified_held_some(self, *active)
-                        &&& (mode is Spsc ==> (
-                            active.spsc.unwrap().cursor matches Some(c)
-                            && c.rmeta@.life_key.first == orig_ticket
-                        ))
-                        &&& (mode is LiveMp ==> (
-                            active.mp.unwrap().cursor.gen_receipt.1@.1.key.first == orig_ticket
-                        ))
-                    },
-                invariant
-                    mode == self.consumer_mode(),
-                    idx as int == slot_idx,
-                    self.slot_index(head) == slot_idx,
-                    0 <= slot_idx < self.ring_layout().slots(),
-                    0 <= orig_ticket,
-                    slot_idx == orig_ticket % (self.ring_layout().slots() as int),
-                    represents(head, 2 * orig_ticket),
-                    view@.contains(orig_view),
-                    unified_front_ticket(self, *active, *reader) == orig_ticket,
-                    mode is Spsc ==> orig_spsc_pub <= reader.unwrap()@.published <= orig_ticket,
-                    mode is LiveMp ==> {
-                        &&& *reader == orig_reader
-                        &&& orig_mp_head_pos <= active.mp.unwrap().cursor.head_tok@.head_pos <= 2 * orig_ticket
-                    },
-                    mode is BoundedMp ==> {
-                        &&& reader.unwrap()@.published == orig_bmp_pub
-                        &&& reader.unwrap()@.ticket == orig_bmp_ticket
-                    },
-                ensures
-                    view@.contains(orig_view),
-                    unified_consumer_active(
-                        self, *active, *reader, view@,
-                        _result.is_some() && for_peek && S::spsc_needs_word_loan(),
-                    ),
-                    unified_front_ticket(self, *active, *reader) == orig_ticket,
-                    mode is Spsc ==> orig_spsc_pub <= reader.unwrap()@.published <= orig_ticket,
-                    mode is LiveMp ==> {
-                        &&& *reader == orig_reader
-                        &&& orig_mp_head_pos <= active.mp.unwrap().cursor.head_tok@.head_pos <= 2 * orig_ticket
-                    },
-                    mode is BoundedMp ==> {
-                        &&& reader.unwrap()@.published == orig_bmp_pub
-                        &&& reader.unwrap()@.ticket == orig_bmp_ticket
-                        &&& (_result.is_none() ==> *reader == orig_reader)
-                    },
-                    orig_front_ready ==> _result.is_some(),
-                    _result.is_some() == unified_held_some(self, *active),
-                    (mode is Spsc) ==> (_result.is_none() == out_empty.is_some()),
-                    !(mode is Spsc) ==> out_empty.is_none(),
-                    _result matches Some((chunk_ptr, out_idx)) ==> {
-                        &&& chunk_ptr == unified_active_chunk_ptr(self, *active)
-                        &&& out_idx as int == self.slot_index(head)
-                        &&& (out_idx as int) < unified_active_slots(self, *active).len()
-                        &&& (mode is Spsc ==> {
-                            let hf = active.spsc.unwrap().held.unwrap();
-                            &&& hf.front.ticket == orig_ticket
-                            &&& hf.front.index == out_idx
-                            &&& match orig_spsc_held {
-                                Some(prev) => {
-                                    &&& hf.front.claim == prev.front.claim
-                                    &&& S::spsc_readable_item(hf.front.readable)
-                                        == S::spsc_readable_item(prev.front.readable)
-                                }
-                                None => true,
-                            }
-                        })
-                        &&& (mode is LiveMp ==> {
-                            let h = active.mp.unwrap().held.unwrap();
-                            &&& h.meta.pos == orig_ticket
-                            &&& h.meta.index == out_idx
-                            &&& match orig_mp_held {
-                                Some(prev) => {
-                                    &&& h.meta.item == prev.meta.item
-                                    &&& h.meta.receipt == prev.meta.receipt
-                                }
-                                None => true,
-                            }
-                        })
-                        &&& (mode is BoundedMp ==> {
-                            let bh = active.bmp_held.unwrap();
-                            &&& bh.meta.position == orig_ticket
-                            &&& bh.meta.index == out_idx
-                        })
-                    },
-                    _result.is_none() ==> {
-                        &&& !unified_held_some(self, *active)
-                        &&& !unified_front_ready(self, *active, *reader)
-                        &&& (mode is Spsc ==> {
-                            &&& reader.unwrap()@.ticket == orig_spsc_ticket
-                            &&& !reader.unwrap()@.claimed()
-                            &&& !reader.unwrap()@.republished
-                            &&& out_empty matches Some(e)
-                                && e.registry() == self.spsc_registry_id()
-                                && e.ticket() == orig_ticket
-                                && e.observed_from().contains(orig_view)
-                                && view@.contains(e.observed_from())
-                        })
-                    },
-                decreases if crossed { 0nat } else { 1nat },
-            {
-                let ghost iter_view = view@;
-                // SAFETY: The sole consumer owns its active cursor at `head`.
-                let step = unsafe {
-                    Self::sc_slot_select_step(
-                        self, head, idx, Tracked(&mut *active), Tracked(&mut *reader),
-                        Tracked(&mut *view), Tracked(&mut empty_map), Ghost(for_peek), Ghost(crossed),
-                    )
-                };
-                proof { ThreadView::contains_trans(view@, iter_view, orig_view); }
-                match step {
-                    Some(found) => {
-                        _result = match found {
-                            Some(chunk_ptr) => Some((chunk_ptr, idx)),
-                            None => {
-                                proof {
-                                    if mode is Spsc {
-                                        out_empty = Some(empty_map.tracked_remove(0));
-                                    }
-                                }
-                                None
-                            }
-                        };
-                        break;
+        // SAFETY: The sole consumer owns its active cursor at `head`.
+        let step = verus_exec_expr! { unsafe {
+            Self::sc_slot_select_step(
+                self,
+                head,
+                idx,
+                Tracked(&mut *active),
+                Tracked(&mut *reader),
+                Tracked(&mut *view),
+                Tracked(&mut empty_map),
+                Ghost(for_peek),
+                Ghost(false),
+            )
+        } };
+        let _result = match step {
+            Some(Some(chunk_ptr)) => Some((chunk_ptr, idx)),
+            Some(None) => {
+                proof! {
+                    if mode is Spsc {
+                        out_empty = Some(empty_map.tracked_remove(0));
                     }
-                    None => {
-                        proof { crossed = true; }
+                }
+                None
+            }
+            None => {
+                proof_decl! {
+                    let ghost after_link = view@;
+                }
+                // SAFETY: `sc_slot_select_step` advanced to the successor chunk; observe it once.
+                let next_step = verus_exec_expr! { unsafe {
+                    Self::sc_slot_select_step(
+                        self,
+                        head,
+                        idx,
+                        Tracked(&mut *active),
+                        Tracked(&mut *reader),
+                        Tracked(&mut *view),
+                        Tracked(&mut empty_map),
+                        Ghost(for_peek),
+                        Ghost(true),
+                    )
+                } };
+                proof! {
+                    ThreadView::contains_trans(view@, after_link, orig_view);
+                }
+                match next_step {
+                    Some(Some(chunk_ptr)) => Some((chunk_ptr, idx)),
+                    _ => {
+                        proof! {
+                            assert(next_step matches Some(None));
+                            if mode is Spsc {
+                                let tracked e = empty_map.tracked_remove(0);
+                                ThreadView::contains_trans(e.observed_from(), after_link, orig_view);
+                                out_empty = Some(e);
+                            }
+                        }
+                        None
                     }
                 }
             }
-        }
+        };
         proof_with! { |= Tracked(out_empty) }
         _result
     }

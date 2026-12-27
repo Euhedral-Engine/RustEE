@@ -1,6 +1,8 @@
 // verus: proven
 use super::super::partition_traversal::PartitionEvent;
-use super::super::partition_traversal::{PartitionDrain, PartitionResult, drain_partitions};
+use super::super::partition_traversal::{
+    PartitionDrain, PartitionResult, drain_partitions, drain_partitions_from_zero,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::partition_traversal::{
     callbacks_follow, drain_effects, drain_visits, visits_select,
@@ -51,7 +53,7 @@ struct SingleDrainContext<'a, T, S: SlotStorage<T>, C, F> {
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
 struct MultiDrainContext<'a, T, S: SlotStorage<T>, C, F> {
-    consumers: &'a Vec<Consumer<T, Multi, S>>,
+    consumers: &'a [Consumer<T, Multi, S>],
     consume: C,
     stop: Option<F>,
 }
@@ -337,6 +339,87 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         }
         (total, Tracked(receipt))
     }
+
+    #[inline]
+    fn drain_selected_from_zero<C, F>(
+        &mut self,
+        consume: C,
+        stop: Option<F>,
+        limit: u64,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> (result: DrainOutcome<Consumer<T, Single, S>, C, F>)
+        where C: FnMut(T), F: FnMut(&T) -> bool,
+        requires
+            old(self).checked_out(),
+            old(self).consumer_partitions().len() > 0,
+            old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
+            limit == 0 || callbacks_ready::<T, C, F>(consume, stop),
+        ensures
+            final(self).checked_out(),
+            final(self).consumer_partitions() == old(self).consumer_partitions(),
+            final(self).dispatch_identity() == old(self).dispatch_identity(),
+            final(self).checkout_view().contains(old(self).checkout_view()),
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events() + drain_effects(result.1@.visits()),
+            drain_visits(
+                result.1@.visits(),
+                old(self).consumer_partitions().len() as usize,
+                0,
+                limit,
+                result.0,
+            ),
+            visits_select(result.1@.visits(), old(self).consumer_partitions()),
+            result.1@.visits().len() == old(self).consumer_partitions().len() || result.0 == limit,
+            result.1@.handoffs().len() == result.1@.visits().len(),
+            result.1@.initial() == (consume, stop),
+            callbacks_follow(result.1@.handoffs(), (consume, stop)),
+            predicate_mode(result.1@.handoffs(), stop.is_some()),
+    {
+        proof {
+            Single::requires_exclusive_ownership();
+            self.consumer_view();
+            self.expose_views();
+        }
+        let ghost orig_view = self._views.1@@;
+        let ghost initial = self._initial@;
+        proof { ThreadView::contains_refl(orig_view); }
+        let partitions = self.consumers.len();
+        let tracked init_view = *self._views.1.borrow();
+        let mut drain = SingleDrainContext {
+            consumers: &mut self.consumers,
+            view: Tracked(init_view),
+            initial: Ghost(initial),
+            orig_view: Ghost(orig_view),
+            consume,
+            stop,
+        };
+        let tracked mut callbacks = CallbackHistory::start((consume, stop));
+        let (total, Ghost(visits)) = drain_partitions_from_zero(
+            &mut drain, partitions, limit, Tracked(history), Tracked(&mut callbacks),
+        );
+        let tracked receipt = callbacks.finish(visits);
+        let SingleDrainContext { consumers: _consumers, view: returned_view, .. } = drain;
+        finish_borrow(_consumers);
+        self._views.1 = returned_view;
+        proof {
+            self.consumer_view();
+            self.expose_views();
+            let after_view = self._views.1@@;
+            assert(after_view.contains(orig_view));
+            assert forall|i: int|
+                #![trigger self.consumer_partitions()[i]]
+                #![trigger self.acquired_views().dom().contains(i)]
+                0 <= i < self.consumer_partitions().len() implies
+                self.acquired_views().dom().contains(i)
+                    && self.checkout_view().contains(self.acquired_views()[i]@)
+                    && (Single::MULTI ==> self.consumer_partitions()[i].shared_handle())
+                    && (!Single::MULTI ==> self.consumer_partitions()[i].droppable(self.acquired_views()[i]@)) by {
+                assert(old(self).consumer_partitions()[i] == self.consumer_partitions()[i]);
+                ThreadView::contains_trans(after_view, orig_view, self.acquired_views()[i]@);
+            };
+        }
+        (total, Tracked(receipt))
+    }
 }
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
@@ -377,15 +460,67 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             self.consumer_view();
             assert(self.consumers@ =~= self.consumer_partitions());
         }
-        let partitions = self.consumers.len();
+        let consumers = self.consumers.as_slice();
+        let partitions = consumers.len();
         let mut drain = MultiDrainContext {
-            consumers: &self.consumers,
+            consumers,
             consume,
             stop,
         };
         let tracked mut callbacks = CallbackHistory::start((consume, stop));
         let (total, Ghost(visits)) = drain_partitions(
             &mut drain, partitions, start_partition, limit, Tracked(history), Tracked(&mut callbacks),
+        );
+        let tracked receipt = callbacks.finish(visits);
+        (total, Tracked(receipt))
+    }
+
+    #[inline]
+    fn drain_selected_from_zero<C, F>(
+        &self,
+        consume: C,
+        stop: Option<F>,
+        limit: u64,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+    ) -> (result: DrainOutcome<Consumer<T, Multi, S>, C, F>)
+        where C: FnMut(T), F: FnMut(&T) -> bool,
+        requires
+            self.checked_out(),
+            self.consumer_partitions().len() > 0,
+            old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
+            limit == 0 || callbacks_ready::<T, C, F>(consume, stop),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events() + drain_effects(result.1@.visits()),
+            drain_visits(
+                result.1@.visits(),
+                self.consumer_partitions().len() as usize,
+                0,
+                limit,
+                result.0,
+            ),
+            visits_select(result.1@.visits(), self.consumer_partitions()),
+            result.1@.visits().len() == self.consumer_partitions().len() || result.0 == limit,
+            result.1@.handoffs().len() == result.1@.visits().len(),
+            result.1@.initial() == (consume, stop),
+            callbacks_follow(result.1@.handoffs(), (consume, stop)),
+            predicate_mode(result.1@.handoffs(), stop.is_some()),
+    {
+        proof {
+            Multi::permits_shared_ownership();
+            self.consumer_view();
+            assert(self.consumers@ =~= self.consumer_partitions());
+        }
+        let consumers = self.consumers.as_slice();
+        let partitions = consumers.len();
+        let mut drain = MultiDrainContext {
+            consumers,
+            consume,
+            stop,
+        };
+        let tracked mut callbacks = CallbackHistory::start((consume, stop));
+        let (total, Ghost(visits)) = drain_partitions_from_zero(
+            &mut drain, partitions, limit, Tracked(history), Tracked(&mut callbacks),
         );
         let tracked receipt = callbacks.finish(visits);
         (total, Tracked(receipt))
@@ -426,7 +561,7 @@ macro_rules! partition_drains {
             pub fn drain_while<C, F>(self: $recv, consume: C, stop: F, limit: u64) -> u64
             where C: FnMut(T), F: FnMut(&T) -> bool,
             {
-                let (count, _trace) = verus_exec_expr!(self.drain_selected(consume, Some(stop), limit, 0, Tracked(history)));
+                let (count, _trace) = verus_exec_expr!(self.drain_selected_from_zero(consume, Some(stop), limit, Tracked(history)));
                 proof_with! { |= _trace }
                 count
             }
@@ -458,7 +593,7 @@ macro_rules! partition_drains {
             )]
             #[inline]
             pub fn drain<C: FnMut(T)>(self: $recv, consume: C, limit: u64) -> u64 {
-                let (count, _trace) = verus_exec_expr!(self.drain_selected(consume, no_stop(|_: &T| false), limit, 0, Tracked(history)));
+                let (count, _trace) = verus_exec_expr!(self.drain_selected_from_zero(consume, no_stop(|_: &T| false), limit, Tracked(history)));
                 proof! {
                     assert(predicate_mode(_trace@.handoffs(), false));
                     project_consumer(_trace@.handoffs(), consume, None);
@@ -493,7 +628,7 @@ macro_rules! partition_drains {
             )]
             #[inline]
             pub fn drain_all<C: FnMut(T)>(self: $recv, consume: C) -> u64 {
-                let (count, _trace) = verus_exec_expr!(self.drain_selected(consume, no_stop(|_: &T| false), u64::MAX, 0, Tracked(history)));
+                let (count, _trace) = verus_exec_expr!(self.drain_selected_from_zero(consume, no_stop(|_: &T| false), u64::MAX, Tracked(history)));
                 proof! {
                     assert(predicate_mode(_trace@.handoffs(), false));
                     project_consumer(_trace@.handoffs(), consume, None);
