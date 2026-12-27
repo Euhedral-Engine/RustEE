@@ -1,14 +1,22 @@
-// verus: trusted
-//! Concurrent queue operations used by the verified partition wrappers.
+// verus: proven
+//! Verified dispatch histories, callback traces, multi-producer partition sessions,
+//! and concurrent queue adapters used by the partitioned queue wrappers.
 
 use super::super::partition_traversal::PartitionEvent;
 #[cfg(verus_keep_ghost)]
 use super::super::queue::consumer_claims::{ClearObservation, ClearReceipt, clear_observed};
 #[cfg(verus_keep_ghost)]
+use super::super::queue::role_types::{
+    MpCycleBudget, MpCycleObserver, MpLiveSession, MpOfferReceipt, SpscEnqueue,
+};
+#[cfg(verus_keep_ghost)]
 use super::drains::callbacks_ready;
 #[cfg(verus_keep_ghost)]
 use super::layout::DispatchIssuer;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
+use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
@@ -16,17 +24,24 @@ use vstd::resource::frac::FracGhost;
 
 verus! {
 
+broadcast use group_thread_view_axioms;
+
 #[verifier::reject_recursive_types(H)]
 #[verifier::reject_recursive_types(T)]
 #[allow(dead_code, reason = "dispatch events exist only in proofs")]
 pub ghost enum Dispatch<H, T> {
-    Seed(u64),
-    Offer(H, T, Result<(), T>),
-    Poll(H, Option<T>),
-    Clear(H, bool),
-    ClearAll(Seq<(H, bool)>, Seq<H>, Seq<H>, bool),
-    Drain(H, u64, u64),
-    Peek(H, Option<T>),
+    Seed { seed: u64 },
+    Offer { offer_handle: H, offer_item: T, offer_result: Result<(), T> },
+    Poll { poll_handle: H, poll_result: Option<T> },
+    Clear { clear_handle: H, clear_done: bool },
+    ClearAll {
+        clear_attempts: Seq<(H, bool)>,
+        clear_drained: Seq<H>,
+        clear_released: Seq<H>,
+        clear_all_done: bool,
+    },
+    Drain { drain_handle: H, drain_limit: u64, drain_count: u64 },
+    Peek { peek_handle: H, peek_result: Option<T> },
 }
 
 #[verifier::reject_recursive_types(H)]
@@ -75,9 +90,9 @@ impl<H, T> DispatchHistory<H, T> {
     pub(super) proof fn append_seed(tracked &mut self, seed: u64)
         ensures
             final(self).matches(old(self).identity(), old(self).handles()),
-            final(self).events() == old(self).events().push(Dispatch::Seed(seed)),
+            final(self).events() == old(self).events().push(Dispatch::Seed { seed }),
     {
-        self.append(Dispatch::Seed(seed));
+        self.append(Dispatch::Seed { seed });
     }
 }
 
@@ -92,12 +107,15 @@ impl<T, S: SlotStorage<T>> DispatchHistory<Consumer<T, Multi, S>, T> {
             old(receipt).backs(consumer, cleared),
         ensures
             final(self).matches(old(self).identity(), old(self).handles()),
-            final(self).events() == old(self).events().push(Dispatch::Clear(consumer, cleared)),
+            final(self).events() == old(self).events().push(Dispatch::Clear {
+                clear_handle: consumer,
+                clear_done: cleared,
+            }),
             final(receipt).backs(consumer, cleared),
             forall|target| !(#[trigger] final(receipt).pending(target)),
     {
         receipt.record((self.identity(), self.events().len(), false));
-        self.append(Dispatch::Clear(consumer, cleared));
+        self.append(Dispatch::Clear { clear_handle: consumer, clear_done: cleared });
     }
 
     /// Records a clear of every handle, which the receipt of its claims backs.
@@ -111,13 +129,22 @@ impl<T, S: SlotStorage<T>> DispatchHistory<Consumer<T, Multi, S>, T> {
             old(receipt).backs_all(old(self).handles(), cleared, observed),
         ensures
             final(self).matches(old(self).identity(), old(self).handles()),
-            final(self).events() == old(self).events().push(
-                Dispatch::ClearAll(observed.0, observed.1, observed.2, cleared)),
+            final(self).events() == old(self).events().push(Dispatch::ClearAll {
+                clear_attempts: observed.0,
+                clear_drained: observed.1,
+                clear_released: observed.2,
+                clear_all_done: cleared,
+            }),
             final(receipt).backs_all(old(self).handles(), cleared, observed),
             forall|target| !(#[trigger] final(receipt).pending(target)),
     {
         receipt.record((self.identity(), self.events().len(), true));
-        self.append(Dispatch::ClearAll(observed.0, observed.1, observed.2, cleared));
+        self.append(Dispatch::ClearAll {
+            clear_attempts: observed.0,
+            clear_drained: observed.1,
+            clear_released: observed.2,
+            clear_all_done: cleared,
+        });
     }
 }
 
@@ -214,47 +241,306 @@ impl<C> CallbackHistory<C> {
 
 type ObservedDrain<P> = (u64, Ghost<PartitionEvent<P>>);
 type ObservedPoll<T, P> = (Option<T>, Ghost<(P, Option<T>)>);
+pub(super) type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T, Result<(), T>)>);
+type QueueSample<R, Q> = (R, Ghost<(Q, R)>);
+type ObservedPeek<T, P> = (Option<T>, Ghost<P>);
+type BorrowedPeek<'a, T, P> = ObservedPeek<&'a T, (P, Option<T>)>;
+type CallbackPeek<R, F, P> = ObservedPeek<R, (P, F, Option<R>)>;
+type ObservedClear<P> = (bool, Ghost<P>);
 
-#[verifier::external_body]
+struct PartitionBridge;
+
+trait PartitionOps {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "erased proof parameters accompany the consumer drain arguments"
+    )]
+    fn drain_single_op<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
+        consumer: &mut Consumer<T, Single, S>,
+        canonical: Ghost<Consumer<T, Single, S>>,
+        consume: &mut C,
+        stop: &mut Option<F>,
+        limit: u64,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+        Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
+    ) -> ((count, observation): ObservedDrain<Consumer<T, Single, S>>)
+        requires
+            old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+            old(consumer).same_handle_as(&canonical@),
+            limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
+            old(callbacks).current() == (*old(consume), *old(stop)),
+            old(history).handles().contains(canonical@),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events().push(Dispatch::Drain {
+                drain_handle: canonical@,
+                drain_limit: limit,
+                drain_count: count,
+            }),
+            observation@ == (canonical@, limit, count),
+            final(callbacks).identity() == old(callbacks).identity(),
+            final(callbacks).initial() == old(callbacks).initial(),
+            final(callbacks).handoffs() == old(callbacks).handoffs().push(
+                ((*old(consume), *old(stop)), (*final(consume), *final(stop)))),
+            final(consumer).same_handle_as(old(consumer)),
+            final(consumer).same_handle_as(&canonical@),
+            final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
+            final(consumer).droppable(final(view)@),
+            final(view)@.contains(old(view)@),
+            old(consumer).spsc_attached_at(old(view)@) ==> final(consumer).spsc_attached_at(final(view)@),
+            old(consumer).mp_attached_at(old(view)@) ==> final(consumer).mp_attached_at(final(view)@),
+            *final(consume) == *old(consume),
+            *final(stop) == *old(stop),
+            count <= limit,
+            final(stop).is_some() == old(stop).is_some(),
+            limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
+        opens_invariants any;
+
+    fn drain_multi_op<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
+        consumer: &Consumer<T, Multi, S>,
+        consume: &mut C,
+        stop: &mut Option<F>,
+        limit: u64,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+        Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
+    ) -> ((count, observation): ObservedDrain<Consumer<T, Multi, S>>)
+        requires
+            limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
+            old(callbacks).current() == (*old(consume), *old(stop)),
+            old(history).handles().contains(*consumer),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events().push(Dispatch::Drain {
+                drain_handle: *consumer,
+                drain_limit: limit,
+                drain_count: count,
+            }),
+            observation@ == (*consumer, limit, count),
+            final(callbacks).identity() == old(callbacks).identity(),
+            final(callbacks).initial() == old(callbacks).initial(),
+            final(callbacks).handoffs() == old(callbacks).handoffs().push(
+                ((*old(consume), *old(stop)), (*final(consume), *final(stop)))),
+            *final(consume) == *old(consume),
+            *final(stop) == *old(stop),
+            count <= limit,
+            final(stop).is_some() == old(stop).is_some(),
+            limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
+        opens_invariants any;
+
+    fn poll_single_op<T, S: SlotStorage<T>>(
+        consumer: &mut Consumer<T, Single, S>,
+        canonical: Ghost<Consumer<T, Single, S>>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> ((result, observation): ObservedPoll<T, Consumer<T, Single, S>>)
+        requires
+            old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+            old(consumer).same_handle_as(&canonical@),
+            old(history).handles().contains(canonical@),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events().push(Dispatch::Poll {
+                poll_handle: canonical@,
+                poll_result: result,
+            }),
+            observation@ == (canonical@, result),
+            final(consumer).same_handle_as(old(consumer)),
+            final(consumer).same_handle_as(&canonical@),
+            final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
+            final(consumer).droppable(final(view)@),
+            final(view)@.contains(old(view)@),
+            old(consumer).spsc_attached_at(old(view)@) ==> final(consumer).spsc_attached_at(final(view)@),
+            old(consumer).mp_attached_at(old(view)@) ==> final(consumer).mp_attached_at(final(view)@),
+        opens_invariants any;
+
+    fn poll_multi_op<T, S: SlotStorage<T>>(
+        consumer: &Consumer<T, Multi, S>,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+    ) -> ((result, observation): ObservedPoll<T, Consumer<T, Multi, S>>)
+        requires old(history).handles().contains(*consumer),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events().push(Dispatch::Poll {
+                poll_handle: *consumer,
+                poll_result: result,
+            }),
+            observation@ == (*consumer, result),
+        opens_invariants any;
+
+    fn queue_size_op<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
+        -> ((size, observation): QueueSample<u64, Queue<T, P, C, S>>)
+        requires queue.spsc_ready() || queue.mp_ready(),
+        ensures
+            observation@ == (*queue, size),
+            size < (1u64 << 63),
+        opens_invariants any
+        no_unwind;
+
+    fn queue_is_empty_op<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
+        -> ((empty, observation): QueueSample<bool, Queue<T, P, C, S>>)
+        requires queue.spsc_ready() || queue.mp_ready(),
+        ensures observation@ == (*queue, empty),
+        opens_invariants any
+        no_unwind;
+
+    fn peek_single_op<'a, T, S: SlotStorage<T>>(
+        consumer: &'a mut Consumer<T, Single, S>,
+        canonical: Ghost<Consumer<T, Single, S>>,
+        Tracked(view): Tracked<&'a mut ViewSeen>,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> ((value, observation): BorrowedPeek<'a, T, Consumer<T, Single, S>>)
+        requires
+            old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+            old(consumer).same_handle_as(&canonical@),
+            old(history).handles().contains(canonical@),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events().push(Dispatch::Peek {
+                peek_handle: canonical@,
+                peek_result: observation@.1,
+            }),
+            observation@.0 == canonical@,
+            observation@.1.is_some() == value.is_some(),
+            value is Some ==> observation@.1.unwrap() == *value.unwrap(),
+            final(consumer).same_handle_as(old(consumer)),
+            final(consumer).same_handle_as(&canonical@),
+            final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
+            final(consumer).droppable(final(view)@),
+            final(view)@.contains(old(view)@),
+            old(consumer).spsc_attached_at(old(view)@) ==> {
+                &&& final(consumer).spsc_attached_at(final(view)@)
+                &&& (old(consumer).spsc_held_peek() ==> value.is_some())
+                &&& final(consumer).spsc_held_peek() == value.is_some()
+            },
+            old(consumer).mp_attached_at(old(view)@) ==> {
+                &&& final(consumer).mp_attached_at(final(view)@)
+                &&& (old(consumer).mp_held_peek() ==> value.is_some())
+                &&& final(consumer).mp_held_peek() == value.is_some()
+            },
+        opens_invariants any;
+
+    fn peek_multi_op<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
+        consumer: &Consumer<T, Multi, S>,
+        look: F,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+    ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
+        requires
+            old(history).handles().contains(*consumer),
+            forall|value: &T| #[trigger] call_requires(look, (value,)),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            exists|read: Option<T>|
+                final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek {
+                    peek_handle: *consumer,
+                    peek_result: read,
+                })
+                && read.is_some() == value.is_some()
+                && (value matches Some(r) ==> read matches Some(item)
+                    && (exists|v: &T| *v == item && #[trigger] call_ensures(look, (v,), r))),
+            observation@ == (*consumer, look, value),
+        opens_invariants any;
+
+    fn peek_multi_once_op<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
+        consumer: &Consumer<T, Multi, S>,
+        look: &mut Option<F>,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+    ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
+        requires
+            old(look).is_some(),
+            old(history).handles().contains(*consumer),
+            forall|value: &T| #[trigger] call_requires(old(look).unwrap(), (value,)),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            exists|read: Option<T>|
+                final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek {
+                    peek_handle: *consumer,
+                    peek_result: read,
+                })
+                && read.is_some() == value.is_some()
+                && (value matches Some(r) ==> read matches Some(item)
+                    && (exists|v: &T| *v == item && #[trigger] call_ensures(old(look).unwrap(), (v,), r))),
+            observation@ == (*consumer, old(look).unwrap(), value),
+            value.is_some() ==> final(look).is_none(),
+            value.is_none() ==> *final(look) == *old(look),
+        opens_invariants any;
+
+    fn clear_single_op<T, S: SlotStorage<T>>(
+        consumer: &mut Consumer<T, Single, S>,
+        canonical: Ghost<Consumer<T, Single, S>>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> ((cleared, observation): ObservedClear<Consumer<T, Single, S>>)
+        requires
+            old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+            old(consumer).same_handle_as(&canonical@),
+            old(history).handles().contains(canonical@),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events().push(Dispatch::Clear {
+                clear_handle: canonical@,
+                clear_done: cleared,
+            }),
+            cleared,
+            observation@ == canonical@,
+            final(consumer).same_handle_as(old(consumer)),
+            final(consumer).same_handle_as(&canonical@),
+            final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
+            final(consumer).droppable(final(view)@),
+            final(view)@.contains(old(view)@),
+            old(consumer).spsc_attached_at(old(view)@) ==> final(consumer).spsc_attached_at(final(view)@),
+            old(consumer).mp_attached_at(old(view)@) ==> final(consumer).mp_attached_at(final(view)@),
+        opens_invariants any;
+}
+
 #[inline]
+#[allow(clippy::too_many_arguments, reason = "erased proof parameters vanish in native code")]
 pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
     consumer: &mut Consumer<T, Single, S>,
+    canonical: Ghost<Consumer<T, Single, S>>,
     consume: &mut C,
     stop: &mut Option<F>,
     limit: u64,
+    Tracked(view): Tracked<&mut ViewSeen>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
     Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
 ) -> ((count, observation): ObservedDrain<Consumer<T, Single, S>>)
     requires
+        old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+        old(consumer).same_handle_as(&canonical@),
         limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
         old(callbacks).current() == (*old(consume), *old(stop)),
-        old(history).handles().contains(*old(consumer)),
+        old(history).handles().contains(canonical@),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Drain(*old(consumer), limit, count)),
-        observation@ == (*old(consumer), limit, count),
+        final(history).events() == old(history).events().push(Dispatch::Drain {
+            drain_handle: canonical@,
+            drain_limit: limit,
+            drain_count: count,
+        }),
+        observation@ == (canonical@, limit, count),
         final(callbacks).identity() == old(callbacks).identity(),
         final(callbacks).initial() == old(callbacks).initial(),
         final(callbacks).handoffs() == old(callbacks).handoffs().push(
             ((*old(consume), *old(stop)), (*final(consume), *final(stop)))),
-        *final(consumer) == *old(consumer),
+        final(consumer).same_handle_as(old(consumer)),
+        final(consumer).same_handle_as(&canonical@),
+        final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
+        final(consumer).droppable(final(view)@),
+        final(view)@.contains(old(view)@),
+        old(consumer).spsc_attached_at(old(view)@) ==> final(consumer).spsc_attached_at(final(view)@),
+        old(consumer).mp_attached_at(old(view)@) ==> final(consumer).mp_attached_at(final(view)@),
+        *final(consume) == *old(consume),
+        *final(stop) == *old(stop),
         count <= limit,
         final(stop).is_some() == old(stop).is_some(),
         limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
 {
-    let ghost selected = *consumer;
-    let count = match stop.as_mut() {
-        Some(predicate) => consumer.drain_while(consume, predicate, limit),
-        None => consumer.drain(consume, limit),
-    };
-    proof {
-        history.append(Dispatch::Drain(selected, limit, count));
-        callbacks.append((*consume, *stop));
-    }
-    (count, Ghost((selected, limit, count)))
+    PartitionBridge::drain_single_op(
+        consumer, canonical, consume, stop, limit, Tracked(view), Tracked(history), Tracked(callbacks),
+    )
 }
 
-#[verifier::external_body]
 #[inline]
 pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
     consumer: &Consumer<T, Multi, S>,
@@ -270,48 +556,56 @@ pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> boo
         old(history).handles().contains(*consumer),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Drain(*consumer, limit, count)),
+        final(history).events() == old(history).events().push(Dispatch::Drain {
+            drain_handle: *consumer,
+            drain_limit: limit,
+            drain_count: count,
+        }),
         observation@ == (*consumer, limit, count),
         final(callbacks).identity() == old(callbacks).identity(),
         final(callbacks).initial() == old(callbacks).initial(),
         final(callbacks).handoffs() == old(callbacks).handoffs().push(
             ((*old(consume), *old(stop)), (*final(consume), *final(stop)))),
+        *final(consume) == *old(consume),
+        *final(stop) == *old(stop),
         count <= limit,
         final(stop).is_some() == old(stop).is_some(),
         limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
 {
-    let ghost selected = *consumer;
-    let count = match stop.as_mut() {
-        Some(predicate) => consumer.drain_while(consume, predicate, limit),
-        None => consumer.drain(consume, limit),
-    };
-    proof {
-        history.append(Dispatch::Drain(selected, limit, count));
-        callbacks.append((*consume, *stop));
-    }
-    (count, Ghost((selected, limit, count)))
+    PartitionBridge::drain_multi_op(
+        consumer, consume, stop, limit, Tracked(history), Tracked(callbacks),
+    )
 }
 
-#[verifier::external_body]
 #[inline]
 pub(super) fn poll_single<T, S: SlotStorage<T>>(
     consumer: &mut Consumer<T, Single, S>,
+    canonical: Ghost<Consumer<T, Single, S>>,
+    Tracked(view): Tracked<&mut ViewSeen>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
 ) -> ((result, observation): ObservedPoll<T, Consumer<T, Single, S>>)
-    requires old(history).handles().contains(*old(consumer)),
+    requires
+        old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+        old(consumer).same_handle_as(&canonical@),
+        old(history).handles().contains(canonical@),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Poll(*old(consumer), result)),
-        observation@ == (*old(consumer), result),
-        *final(consumer) == *old(consumer),
+        final(history).events() == old(history).events().push(Dispatch::Poll {
+            poll_handle: canonical@,
+            poll_result: result,
+        }),
+        observation@ == (canonical@, result),
+        final(consumer).same_handle_as(old(consumer)),
+        final(consumer).same_handle_as(&canonical@),
+        final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
+        final(consumer).droppable(final(view)@),
+        final(view)@.contains(old(view)@),
+        old(consumer).spsc_attached_at(old(view)@) ==> final(consumer).spsc_attached_at(final(view)@),
+        old(consumer).mp_attached_at(old(view)@) ==> final(consumer).mp_attached_at(final(view)@),
 {
-    let ghost selected = *consumer;
-    let result = consumer.poll();
-    proof { history.append(Dispatch::Poll(selected, result)); }
-    (result, Ghost((selected, result)))
+    PartitionBridge::poll_single_op(consumer, canonical, Tracked(view), Tracked(history))
 }
 
-#[verifier::external_body]
 #[inline]
 pub(super) fn poll_multi<T, S: SlotStorage<T>>(
     consumer: &Consumer<T, Multi, S>,
@@ -320,113 +614,78 @@ pub(super) fn poll_multi<T, S: SlotStorage<T>>(
     requires old(history).handles().contains(*consumer),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Poll(*consumer, result)), observation@ == (*consumer, result),
+        final(history).events() == old(history).events().push(Dispatch::Poll {
+            poll_handle: *consumer,
+            poll_result: result,
+        }),
+        observation@ == (*consumer, result),
 {
-    let result = consumer.poll();
-    proof { history.append(Dispatch::Poll(*consumer, result)); }
-    (result, Ghost((*consumer, result)))
+    PartitionBridge::poll_multi_op(consumer, Tracked(history))
 }
 
-type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T, Result<(), T>)>);
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn offer_single<T, S: SlotStorage<T>>(
-    producer: &mut Producer<T, Single, S>,
-    item: T,
-    Tracked(history): Tracked<&mut DispatchHistory<Producer<T, Single, S>, T>>,
-)
-    -> ((result, observation): ObservedOffer<T, Producer<T, Single, S>>)
-    requires old(history).handles().contains(*old(producer)),
-    ensures
-        final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Offer(*old(producer), item, result)),
-        observation@ == (*old(producer), item, result),
-        *final(producer) == *old(producer),
-        result matches Err(refused) ==> refused == item,
-{
-    let ghost selected = *producer;
-    let ghost supplied = item;
-    let result = producer.offer(item);
-    proof { history.append(Dispatch::Offer(selected, supplied, result)); }
-    (result, Ghost((selected, supplied, result)))
-}
-
-#[verifier::external_body]
-#[inline]
-pub(super) fn offer_multi<T, S: SlotStorage<T>>(
-    producer: &Producer<T, Multi, S>,
-    item: T,
-    Tracked(history): Tracked<&mut DispatchHistory<Producer<T, Multi, S>, T>>,
-)
-    -> ((result, observation): ObservedOffer<T, Producer<T, Multi, S>>)
-    requires old(history).handles().contains(*producer),
-    ensures
-        final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Offer(*producer, item, result)),
-        observation@ == (*producer, item, result),
-        result matches Err(refused) ==> refused == item,
-{
-    let ghost selected = *producer;
-    let ghost supplied = item;
-    let result = producer.offer(item);
-    proof { history.append(Dispatch::Offer(selected, supplied, result)); }
-    (result, Ghost((selected, supplied, result)))
-}
-
-type QueueSample<R, Q> = (R, Ghost<(Q, R)>);
-
-#[verifier::external_body]
 #[inline]
 pub(super) fn queue_size<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
     -> ((size, observation): QueueSample<u64, Queue<T, P, C, S>>)
-    ensures observation@ == (*queue, size),
+    requires queue.spsc_ready() || queue.mp_ready(),
+    ensures
+        observation@ == (*queue, size),
+        size < (1u64 << 63),
 {
-    let size = queue.size_long();
-    (size, Ghost((*queue, size)))
+    PartitionBridge::queue_size_op(queue)
 }
 
-#[verifier::external_body]
 #[inline]
 pub(super) fn queue_is_empty<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
     -> ((empty, observation): QueueSample<bool, Queue<T, P, C, S>>)
+    requires queue.spsc_ready() || queue.mp_ready(),
     ensures observation@ == (*queue, empty),
 {
-    let empty = queue.is_empty();
-    (empty, Ghost((*queue, empty)))
+    PartitionBridge::queue_is_empty_op(queue)
 }
 
-type ObservedPeek<T, P> = (Option<T>, Ghost<P>);
-type BorrowedPeek<'a, T, P> = ObservedPeek<&'a T, (P, Option<T>)>;
-type CallbackPeek<R, F, P> = ObservedPeek<R, (P, F, Option<R>)>;
-
-#[verifier::external_body]
 #[inline]
 pub(super) fn peek_single<'a, T, S: SlotStorage<T>>(
     consumer: &'a mut Consumer<T, Single, S>,
+    canonical: Ghost<Consumer<T, Single, S>>,
+    Tracked(view): Tracked<&'a mut ViewSeen>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-)
-    -> ((value, observation): BorrowedPeek<'a, T, Consumer<T, Single, S>>)
-    requires old(history).handles().contains(*old(consumer)),
+) -> ((value, observation): BorrowedPeek<'a, T, Consumer<T, Single, S>>)
+    requires
+        old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+        old(consumer).same_handle_as(&canonical@),
+        old(history).handles().contains(canonical@),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Peek(*old(consumer), observation@.1)),
-        observation@.0 == *old(consumer),
+        final(history).events() == old(history).events().push(Dispatch::Peek {
+            peek_handle: canonical@,
+            peek_result: observation@.1,
+        }),
+        observation@.0 == canonical@,
         observation@.1.is_some() == value.is_some(),
         value is Some ==> observation@.1.unwrap() == *value.unwrap(),
-        *final(consumer) == *old(consumer),
+        final(consumer).same_handle_as(old(consumer)),
+        final(consumer).same_handle_as(&canonical@),
+        final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
+        final(consumer).droppable(final(view)@),
+        final(view)@.contains(old(view)@),
+        old(consumer).spsc_attached_at(old(view)@) ==> {
+            &&& final(consumer).spsc_attached_at(final(view)@)
+            &&& (old(consumer).spsc_held_peek() ==> value.is_some())
+            &&& final(consumer).spsc_held_peek() == value.is_some()
+        },
+        old(consumer).mp_attached_at(old(view)@) ==> {
+            &&& final(consumer).mp_attached_at(final(view)@)
+            &&& (old(consumer).mp_held_peek() ==> value.is_some())
+            &&& final(consumer).mp_held_peek() == value.is_some()
+        },
 {
-    let ghost selected = *consumer;
-    let value = consumer.peek();
-    let ghost observed = match value { Some(item) => Some(*item), None => None };
-    proof { history.append(Dispatch::Peek(selected, observed)); }
-    (value, Ghost((selected, observed)))
+    PartitionBridge::peek_single_op(consumer, canonical, Tracked(view), Tracked(history))
 }
 
-#[verifier::external_body]
 #[inline]
 pub(super) fn peek_multi<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
-    consumer: &Consumer<T, Multi, S>, look: F,
+    consumer: &Consumer<T, Multi, S>,
+    look: F,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
 ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
     requires
@@ -435,72 +694,550 @@ pub(super) fn peek_multi<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         exists|read: Option<T>|
-            final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek(*consumer, read))
-            && read.is_some() == value.is_some(),
+            final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek {
+                peek_handle: *consumer,
+                peek_result: read,
+            })
+            && read.is_some() == value.is_some()
+            && (value matches Some(r) ==> read matches Some(item)
+                && (exists|v: &T| *v == item && #[trigger] call_ensures(look, (v,), r))),
         observation@ == (*consumer, look, value),
 {
-    let ghost supplied = look;
-    let ghost mut read = None;
-    let value = consumer.peek_with(|item| {
-        proof { read = Some(*item); }
-        look(item)
-    });
-    proof { history.append(Dispatch::Peek(*consumer, read)); }
-    (value, Ghost((*consumer, supplied, value)))
+    PartitionBridge::peek_multi_op(consumer, look, Tracked(history))
 }
 
-#[verifier::external_body]
 #[inline]
 pub(super) fn peek_multi_once<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
-    consumer: &Consumer<T, Multi, S>, look: &mut Option<F>,
+    consumer: &Consumer<T, Multi, S>,
+    look: &mut Option<F>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
 ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
     requires
         old(look).is_some(),
         old(history).handles().contains(*consumer),
         forall|value: &T| #[trigger] call_requires(old(look).unwrap(), (value,)),
-
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         exists|read: Option<T>|
-            final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek(*consumer, read))
-            && read.is_some() == value.is_some(),
+            final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek {
+                peek_handle: *consumer,
+                peek_result: read,
+            })
+            && read.is_some() == value.is_some()
+            && (value matches Some(r) ==> read matches Some(item)
+                && (exists|v: &T| *v == item && #[trigger] call_ensures(old(look).unwrap(), (v,), r))),
         observation@ == (*consumer, old(look).unwrap(), value),
         value.is_some() ==> final(look).is_none(),
         value.is_none() ==> *final(look) == *old(look),
 {
-    let ghost supplied = look.unwrap();
-    let ghost mut read = None;
-    let value = consumer.peek_with(|item| {
-        proof { read = Some(*item); }
-        look.take().expect("peek invokes its callback once")(item)
-    });
-    proof { history.append(Dispatch::Peek(*consumer, read)); }
-    (value, Ghost((*consumer, supplied, value)))
+    PartitionBridge::peek_multi_once_op(consumer, look, Tracked(history))
 }
 
-type ObservedClear<P> = (bool, Ghost<P>);
-
-#[verifier::external_body]
 #[inline]
 pub(super) fn clear_single<T, S: SlotStorage<T>>(
     consumer: &mut Consumer<T, Single, S>,
+    canonical: Ghost<Consumer<T, Single, S>>,
+    Tracked(view): Tracked<&mut ViewSeen>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-)
-    -> ((cleared, observation): ObservedClear<Consumer<T, Single, S>>)
-    requires old(history).handles().contains(*old(consumer)),
+) -> ((cleared, observation): ObservedClear<Consumer<T, Single, S>>)
+    requires
+        old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+        old(consumer).same_handle_as(&canonical@),
+        old(history).handles().contains(canonical@),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
-        final(history).events() == old(history).events().push(Dispatch::Clear(*old(consumer), cleared)),
-
+        final(history).events() == old(history).events().push(Dispatch::Clear {
+            clear_handle: canonical@,
+            clear_done: cleared,
+        }),
         cleared,
-        observation@ == *old(consumer),
-        *final(consumer) == *old(consumer),
+        observation@ == canonical@,
+        final(consumer).same_handle_as(old(consumer)),
+        final(consumer).same_handle_as(&canonical@),
+        final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
+        final(consumer).droppable(final(view)@),
+        final(view)@.contains(old(view)@),
+        old(consumer).spsc_attached_at(old(view)@) ==> final(consumer).spsc_attached_at(final(view)@),
+        old(consumer).mp_attached_at(old(view)@) ==> final(consumer).mp_attached_at(final(view)@),
 {
-    let ghost selected = *consumer;
-    consumer.clear();
-    proof { history.append(Dispatch::Clear(selected, true)); }
-    (true, Ghost(selected))
+    PartitionBridge::clear_single_op(consumer, canonical, Tracked(view), Tracked(history))
+}
+
+broadcast proof fn consumer_same_handle_trans<T, S: SlotStorage<T>>(
+    a: Consumer<T, Single, S>,
+    b: Consumer<T, Single, S>,
+    c: Consumer<T, Single, S>,
+)
+    requires
+        #[trigger] a.same_handle_as(&b),
+        #[trigger] b.same_handle_as(&c),
+    ensures
+        a.same_handle_as(&c),
+{
+    a.same_handle_trans(&b, &c);
 }
 
 } // verus!
+
+#[verus_verify]
+impl PartitionOps for PartitionBridge {
+    #[inline(always)]
+    fn drain_single_op<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
+        consumer: &mut Consumer<T, Single, S>,
+        _canonical: Ghost<Consumer<T, Single, S>>,
+        consume: &mut C,
+        stop: &mut Option<F>,
+        limit: u64,
+        _view: Tracked<&mut ViewSeen>,
+        _history: Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+        _callbacks: Tracked<&mut CallbackHistory<(C, Option<F>)>>,
+    ) -> ObservedDrain<Consumer<T, Single, S>> {
+        proof_decl! {
+            let tracked view = _view.get();
+            let tracked history = _history.get();
+            let tracked callbacks = _callbacks.get();
+            let tracked _spsc_deqs;
+            let tracked _empty;
+            let tracked _mp_deqs;
+            let tracked _mp_head;
+        }
+        let count = match stop.as_mut() {
+            Some(predicate) => {
+                proof_decl! { let ghost _trace; }
+                proof_with! {
+                    Tracked(view) => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head))
+                }
+                consumer.drain_while_mut(consume, predicate, limit)
+            }
+            None => {
+                proof_decl! { let ghost _trace; }
+                let mut never_stop =
+                    verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
+                proof_with! {
+                    Tracked(view) => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head))
+                }
+                consumer.drain_while_mut(consume, &mut never_stop, limit)
+            }
+        };
+        proof! {
+            consumer.same_handle_trans(old(consumer), &_canonical@);
+            history.append(Dispatch::Drain {
+                drain_handle: _canonical@,
+                drain_limit: limit,
+                drain_count: count,
+            });
+            callbacks.append((*consume, *stop));
+        }
+        (
+            count,
+            verus_exec_expr! { Ghost((_canonical@, limit, count)) },
+        )
+    }
+
+    #[inline(always)]
+    fn drain_multi_op<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
+        consumer: &Consumer<T, Multi, S>,
+        consume: &mut C,
+        stop: &mut Option<F>,
+        limit: u64,
+        _history: Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+        _callbacks: Tracked<&mut CallbackHistory<(C, Option<F>)>>,
+    ) -> ObservedDrain<Consumer<T, Multi, S>> {
+        proof_decl! {
+            let tracked mut view = ViewSeen::new();
+            let tracked history = _history.get();
+            let tracked callbacks = _callbacks.get();
+            let tracked _spsc_deqs;
+            let tracked _mp_deqs;
+            let tracked _mp_head;
+            let ghost _items;
+            let ghost _stopped;
+        }
+        let count = match stop.as_mut() {
+            Some(predicate) => {
+                proof_with! {
+                    Tracked(&mut view) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped))
+                }
+                consumer.drain_while_mut(consume, predicate, limit)
+            }
+            None => {
+                let mut never_stop =
+                    verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
+                proof_with! {
+                    Tracked(&mut view) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped))
+                }
+                consumer.drain_while_mut(consume, &mut never_stop, limit)
+            }
+        };
+        proof! {
+            history.append(Dispatch::Drain {
+                drain_handle: *consumer,
+                drain_limit: limit,
+                drain_count: count,
+            });
+            callbacks.append((*consume, *stop));
+        }
+        (count, verus_exec_expr! { Ghost((*consumer, limit, count)) })
+    }
+
+    #[inline(always)]
+    fn poll_single_op<T, S: SlotStorage<T>>(
+        consumer: &mut Consumer<T, Single, S>,
+        _canonical: Ghost<Consumer<T, Single, S>>,
+        _view: Tracked<&mut ViewSeen>,
+        _history: Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> ObservedPoll<T, Consumer<T, Single, S>> {
+        proof_decl! {
+            let tracked view = _view.get();
+            let tracked history = _history.get();
+            let tracked _spsc_deq;
+            let tracked _spsc_empty;
+            let tracked _mp_deq;
+            let tracked _mp_head;
+        }
+        let result = {
+            proof_with! { Tracked(view) => (Tracked(_spsc_deq), Tracked(_spsc_empty), Tracked(_mp_deq), Tracked(_mp_head)) }
+            consumer.poll()
+        };
+        proof! {
+            consumer.same_handle_trans(old(consumer), &_canonical@);
+            history.append(Dispatch::Poll {
+                poll_handle: _canonical@,
+                poll_result: result,
+            });
+        }
+        (result, verus_exec_expr! { Ghost((_canonical@, result)) })
+    }
+
+    #[inline(always)]
+    fn poll_multi_op<T, S: SlotStorage<T>>(
+        consumer: &Consumer<T, Multi, S>,
+        _history: Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+    ) -> ObservedPoll<T, Consumer<T, Multi, S>> {
+        proof_decl! {
+            let tracked mut view = ViewSeen::new();
+            let tracked history = _history.get();
+            let tracked _spsc_deq;
+            let tracked _mp_deq;
+            let tracked _mp_head;
+        }
+        let result = {
+            proof_with! { Tracked(&mut view) => (Tracked(_spsc_deq), Tracked(_mp_deq), Tracked(_mp_head)) }
+            consumer.poll()
+        };
+        proof! {
+            history.append(Dispatch::Poll {
+                poll_handle: *consumer,
+                poll_result: result,
+            });
+        }
+        (result, verus_exec_expr! { Ghost((*consumer, result)) })
+    }
+
+    #[inline(always)]
+    fn queue_size_op<T, P: Role, C: Role, S: SlotStorage<T>>(
+        queue: &Queue<T, P, C, S>,
+    ) -> QueueSample<u64, Queue<T, P, C, S>> {
+        proof_decl! { let tracked mut view = ViewSeen::new(); }
+        let size = {
+            proof_with! { Tracked(&mut view) }
+            queue.size_long()
+        };
+        (size, verus_exec_expr! { Ghost((*queue, size)) })
+    }
+
+    #[inline(always)]
+    fn queue_is_empty_op<T, P: Role, C: Role, S: SlotStorage<T>>(
+        queue: &Queue<T, P, C, S>,
+    ) -> QueueSample<bool, Queue<T, P, C, S>> {
+        proof_decl! { let tracked mut view = ViewSeen::new(); }
+        let empty = {
+            proof_with! { Tracked(&mut view) }
+            queue.is_empty()
+        };
+        (empty, verus_exec_expr! { Ghost((*queue, empty)) })
+    }
+
+    #[inline(always)]
+    fn peek_single_op<'a, T, S: SlotStorage<T>>(
+        consumer: &'a mut Consumer<T, Single, S>,
+        _canonical: Ghost<Consumer<T, Single, S>>,
+        _view: Tracked<&'a mut ViewSeen>,
+        _history: Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> BorrowedPeek<'a, T, Consumer<T, Single, S>> {
+        proof_decl! {
+            broadcast use consumer_same_handle_trans;
+            let tracked view: &'a mut ViewSeen = _view.get();
+            let tracked history = _history.get();
+            let tracked _pk;
+            let tracked _empty;
+        }
+        let value = {
+            proof_with! { Tracked(view) => (Tracked(_pk), Tracked(_empty)) }
+            consumer.peek()
+        };
+        proof_decl! {
+            let ghost observed = match value {
+                Some(item) => Some(*item),
+                None => None,
+            };
+            history.append(Dispatch::Peek {
+                peek_handle: _canonical@,
+                peek_result: observed,
+            });
+        }
+        (value, verus_exec_expr! { Ghost((_canonical@, observed)) })
+    }
+
+    #[inline(always)]
+    fn peek_multi_op<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
+        consumer: &Consumer<T, Multi, S>,
+        look: F,
+        _history: Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+    ) -> CallbackPeek<R, F, Consumer<T, Multi, S>> {
+        proof_decl! {
+            let ghost supplied = look;
+            let tracked mut view = ViewSeen::new();
+            let tracked history = _history.get();
+            let ghost read;
+        }
+        let value = {
+            proof_with! { Tracked(&mut view) => Ghost(read) }
+            consumer.peek_with(look)
+        };
+        proof! {
+            history.append(Dispatch::Peek {
+                peek_handle: *consumer,
+                peek_result: read,
+            });
+            if value is Some {
+                let ghost r = value->Some_0;
+                let ghost item = read.unwrap();
+                let ghost w = choose|v: &T| *v == item && #[trigger] call_ensures(supplied, (v,), r);
+                assert(*w == item && call_ensures(supplied, (w,), r));
+            }
+        }
+        (
+            value,
+            verus_exec_expr! { Ghost((*consumer, supplied, value)) },
+        )
+    }
+
+    #[inline(always)]
+    fn peek_multi_once_op<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
+        consumer: &Consumer<T, Multi, S>,
+        look: &mut Option<F>,
+        _history: Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+    ) -> CallbackPeek<R, F, Consumer<T, Multi, S>> {
+        proof_decl! {
+            let ghost supplied = look.unwrap();
+            let tracked mut view = ViewSeen::new();
+            let tracked history = _history.get();
+            let ghost read;
+        }
+        let callback = look.take().unwrap();
+        let outcome = {
+            proof_with! { Tracked(&mut view) => Ghost(read) }
+            consumer.peek_with_inner(callback)
+        };
+        let value = if outcome.is_ok() {
+            outcome.ok()
+        } else {
+            *look = outcome.err();
+            None
+        };
+        proof! {
+            history.append(Dispatch::Peek {
+                peek_handle: *consumer,
+                peek_result: read,
+            });
+            if value is Some {
+                let ghost r = value->Some_0;
+                let ghost item = read.unwrap();
+                let ghost w = choose|v: &T| *v == item && #[trigger] call_ensures(supplied, (v,), r);
+                assert(*w == item && call_ensures(supplied, (w,), r));
+            }
+        }
+        (
+            value,
+            verus_exec_expr! { Ghost((*consumer, supplied, value)) },
+        )
+    }
+
+    #[inline(always)]
+    fn clear_single_op<T, S: SlotStorage<T>>(
+        consumer: &mut Consumer<T, Single, S>,
+        _canonical: Ghost<Consumer<T, Single, S>>,
+        _view: Tracked<&mut ViewSeen>,
+        _history: Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> ObservedClear<Consumer<T, Single, S>> {
+        proof_decl! {
+            let tracked view = _view.get();
+            let tracked history = _history.get();
+            let ghost _cleared_count;
+            let tracked _spsc_deqs;
+            let tracked _empty;
+            let tracked _mp_deqs;
+            let tracked _mp_head;
+        }
+        {
+            proof_with! {
+                Tracked(view) => (
+                    Ghost(_cleared_count),
+                    Tracked(_spsc_deqs),
+                    Tracked(_empty),
+                    Tracked(_mp_deqs),
+                    Tracked(_mp_head),
+                )
+            }
+            consumer.clear();
+        }
+        proof! {
+            consumer.same_handle_trans(old(consumer), &_canonical@);
+            history.append(Dispatch::Clear {
+                clear_handle: _canonical@,
+                clear_done: true,
+            });
+        }
+        (true, verus_exec_expr! { Ghost(_canonical@) })
+    }
+}
+
+#[verus_verify]
+#[inline]
+#[verus_spec(out =>
+    with Ghost(canonical): Ghost<Producer<T, Single, S>>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(history): Tracked<&mut DispatchHistory<Producer<T, Single, S>, T>>
+        -> receipt: Tracked<Option<SpscEnqueue<T, S>>>
+    requires
+        old(producer).spsc_attached_at(old(view)@),
+        old(producer).same_handle_as(&canonical),
+        old(history).handles().contains(canonical),
+    ensures
+        final(history).matches(old(history).identity(), old(history).handles()),
+        final(history).events() == old(history).events().push(Dispatch::Offer {
+            offer_handle: canonical,
+            offer_item: item,
+            offer_result: out.0,
+        }),
+        out.1@ == (canonical, item, out.0),
+        final(producer).same_handle_as(old(producer)),
+        final(producer).same_handle_as(&canonical),
+        final(producer).requested_bounded_capacity() == old(producer).requested_bounded_capacity(),
+        final(producer).spsc_registry() == old(producer).spsc_registry(),
+        final(producer).spsc_attached_at(final(view)@),
+        final(producer).droppable(final(view)@),
+        final(view)@.contains(old(view)@),
+        old(producer).requested_bounded_capacity().is_none() ==> out.0 == Ok(()),
+        out.0.is_ok() == receipt@.is_some(),
+        out.0 matches Ok(()) ==> {
+            &&& final(producer).spsc_ticket() == old(producer).spsc_ticket() + 1
+            &&& receipt@ matches Some(enq)
+                && enq.registry() == old(producer).spsc_registry()
+                && enq.ticket() == old(producer).spsc_ticket()
+                && enq.item() == item
+                && final(view)@.contains(enq.published_view())
+        },
+        out.0 matches Err(refused) ==> refused == item,
+    opens_invariants any
+)]
+pub(super) fn offer_single<T, S: SlotStorage<T>>(
+    producer: &mut Producer<T, Single, S>,
+    item: T,
+) -> ObservedOffer<T, Producer<T, Single, S>> {
+    proof_decl! {
+        let ghost supplied = item;
+        let tracked receipt;
+    }
+    let result = {
+        proof_with! { Tracked(view) => Tracked(receipt) }
+        producer.offer(item)
+    };
+    proof! {
+        producer.same_handle_trans(old(producer), &canonical);
+        history.append(Dispatch::Offer {
+            offer_handle: canonical,
+            offer_item: supplied,
+            offer_result: result,
+        });
+    }
+    proof_with! { |= Tracked(receipt) }
+    (
+        result,
+        verus_exec_expr! { Ghost((canonical, supplied, result)) },
+    )
+}
+
+#[verus_verify]
+#[inline]
+#[verus_spec(out =>
+    with Tracked(session): Tracked<&MpLiveSession<T, S>>,
+        Tracked(observer): Tracked<&MpCycleObserver>,
+        Tracked(budget): Tracked<&mut MpCycleBudget>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(history): Tracked<&mut DispatchHistory<Producer<T, Multi, S>, T>>
+        -> receipt: Tracked<MpOfferReceipt<T, S>>
+    requires
+        old(history).handles().contains(*producer),
+        session.matches_producer(producer),
+        session.owns_budget(old(budget)),
+        session.observer_ready(observer, old(view)@),
+        old(budget).remaining() >= 2,
+    ensures
+        final(history).matches(old(history).identity(), old(history).handles()),
+        final(history).events() == old(history).events().push(Dispatch::Offer {
+            offer_handle: *producer,
+            offer_item: item,
+            offer_result: out.0,
+        }),
+        out.1@ == (*producer, item, out.0),
+        final(view)@.contains(old(view)@),
+        session.observer_ready(observer, final(view)@),
+        session.owns_budget(final(budget)),
+        !session.is_bounded() ==> out.0 == Ok::<(), T>(()),
+        receipt@.accepted() == out.0.is_ok(),
+        receipt@.started_at() == old(view)@,
+        receipt@.completed_at() == final(view)@,
+        match out.0 {
+            Ok(()) => {
+                &&& final(budget).remaining() == old(budget).remaining() - 2
+                &&& session.published_offer(&receipt@, item)
+                &&& 0 <= receipt@.slot_position()
+                &&& receipt@.item() == Some(item)
+            }
+            Err(refused) => {
+                &&& session.is_bounded()
+                &&& refused == item
+                &&& final(budget).remaining() == old(budget).remaining()
+                &&& receipt@.item().is_none()
+            }
+        },
+    opens_invariants any
+)]
+pub(super) fn offer_multi<T, S: SlotStorage<T>>(
+    producer: &Producer<T, Multi, S>,
+    item: T,
+) -> ObservedOffer<T, Producer<T, Multi, S>> {
+    proof_decl! {
+        let ghost selected = *producer;
+        let ghost supplied = item;
+        let tracked receipt;
+    }
+    let result = {
+        proof_with! { Tracked(session), Tracked(observer), Tracked(budget), Tracked(view) => Tracked(receipt) }
+        producer.offer(item)
+    };
+    proof! {
+        history.append(Dispatch::Offer {
+            offer_handle: selected,
+            offer_item: supplied,
+            offer_result: result,
+        });
+    }
+    proof_with! { |= Tracked(receipt) }
+    (
+        result,
+        verus_exec_expr! { Ghost((selected, supplied, result)) },
+    )
+}

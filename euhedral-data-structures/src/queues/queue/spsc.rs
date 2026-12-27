@@ -1033,7 +1033,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true,
     /// leaving it queued.
     #[inline]
-    #[verus_verify(spinoff_prover)]
     #[verus_spec(count =>
         with Tracked(view): Tracked<&mut ViewSeen>
             -> out: (
@@ -1147,8 +1146,150 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         limit: u64,
     ) -> u64 {
         proof_decl! {
+            let tracked out_receipts;
+            let ghost drain_trace;
+            let tracked out_empty;
+            let tracked out_mp_deqs;
+            let tracked out_mp_head;
+        }
+        let count = {
+            proof_with! {
+                Tracked(view) => (
+                    Tracked(out_receipts),
+                    Ghost(drain_trace),
+                    Tracked(out_empty),
+                    Tracked(out_mp_deqs),
+                    Tracked(out_mp_head),
+                )
+            }
+            self.drain_while_mut(&mut consume, &mut stop, limit)
+        };
+        proof_with! {
+            |= (Tracked(out_receipts), Ghost(drain_trace), Tracked(out_empty), Tracked(out_mp_deqs), Tracked(out_mp_head))
+        }
+        count
+    }
+
+    /// Borrowed-callback implementation shared by [`Self::drain_while`] and partitioned drains.
+    #[inline(always)]
+    #[verus_verify(spinoff_prover)]
+    #[verus_spec(count =>
+        with Tracked(view): Tracked<&mut ViewSeen>
+            -> out: (
+                Tracked<Map<int, SpscDequeue<T, S>>>,
+                Ghost<SpscDrainTrace<T, F, G>>,
+                Tracked<Option<SpscEmptyFront>>,
+                Tracked<Map<int, MpDequeue<T, S>>>,
+                Tracked<Option<MpHeadObservation>>,
+            )
+        requires
+            old(self).spsc_attached_at(old(view)@) || old(self).mp_attached_at(old(view)@),
+            limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
+            limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
+        ensures
+            final(self).same_handle_as(old(self)),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).droppable(final(view)@),
+            final(self).can_use(final(view)@),
+            final(self).carries_enrolled_reader(),
+            final(view)@.contains(old(view)@),
+            *final(consume) == *old(consume),
+            *final(stop) == *old(stop),
+            count <= limit,
+            out.1@.deliveries.len() == count as int,
+            forall |i: int| 0 <= i < count as int ==> {
+                let d = #[trigger] out.1@.deliveries[i];
+                &&& d.0 == if i == 0 { *old(consume) } else { out.1@.deliveries[i - 1].2 }
+                &&& d.0 == *old(consume)
+                &&& d.2 == *old(consume)
+                &&& call_ensures(d.0, (d.1,), ())
+            },
+            count as int <= out.1@.checked.len() <= count as int + 1,
+            limit == 0 ==> out.1@.checked.len() == 0,
+            count == limit ==> out.1@.checked.len() == count as int,
+            forall |i: int| 0 <= i < out.1@.checked.len() ==> {
+                let c = #[trigger] out.1@.checked[i];
+                &&& c.0 == if i == 0 { *old(stop) } else { out.1@.checked[i - 1].3 }
+                &&& c.0 == *old(stop)
+                &&& c.3 == *old(stop)
+                &&& c.2 == (i == count as int)
+                &&& (exists |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), c.2))
+                &&& (i < count as int ==> c.1 == out.1@.deliveries[i].1)
+            },
+            old(self).spsc_attached_at(old(view)@) ==> {
+                &&& final(self).spsc_registry() == old(self).spsc_registry()
+                &&& final(self).spsc_attached_at(final(view)@)
+                &&& final(self).spsc_ticket() == old(self).spsc_ticket() + count as int
+                &&& (forall |i: int| #[trigger] out.0@.contains_key(i) <==> 0 <= i < count as int)
+                &&& (forall |i: int| 0 <= i < count as int ==> {
+                    let d = #[trigger] out.0@[i];
+                    &&& d.registry() == old(self).spsc_registry()
+                    &&& d.ticket() == old(self).spsc_ticket() + i
+                    &&& out.1@.deliveries[i].1 == d.item()
+                })
+                &&& out.3@.dom().is_empty()
+                &&& out.4@.is_none()
+                &&& (out.1@.checked.len() == count as int + 1 ==> {
+                    &&& count < limit
+                    &&& out.1@.checked[count as int].2
+                    &&& final(self).spsc_held_peek()
+                    &&& final(self).spsc_front_ready()
+                    &&& final(self).spsc_held_item() == Some(out.1@.checked[count as int].1)
+                })
+                &&& (out.2@.is_some() <==> (count < limit && out.1@.checked.len() == count as int))
+                &&& (out.2@ matches Some(e) ==> {
+                    &&& e.registry() == old(self).spsc_registry()
+                    &&& e.ticket() == old(self).spsc_ticket() + count as int
+                    &&& e.observed_from().contains(old(view)@)
+                    &&& final(view)@.contains(e.observed_from())
+                    &&& !final(self).spsc_held_peek()
+                    &&& !final(self).spsc_front_ready()
+                })
+                &&& ((limit > 0 && old(self).spsc_front_ready())
+                    ==> (count > 0 || out.1@.checked.len() == 1))
+            },
+            old(self).mp_attached_at(old(view)@) ==> {
+                &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_consumed() == old(self).mp_consumed() + count as int
+                &&& out.0@.dom().is_empty()
+                &&& out.2@.is_none()
+                &&& (forall |i: int| #[trigger] out.3@.contains_key(i) <==> 0 <= i < count as int)
+                &&& (forall |i: int| 0 <= i < count as int ==> {
+                    let d = #[trigger] out.3@[i];
+                    &&& d.matches_consumer(final(self))
+                    &&& d.position() == old(self).mp_consumed() + i
+                    &&& out.1@.deliveries[i].1 == d.item()
+                })
+                &&& out.4@ matches Some(ho)
+                    && ho.matches_consumer(final(self))
+                    && ho.position() == 2 * (old(self).mp_consumed() + count as int)
+                    && ho.seen_at() == final(view)@
+                    && ho.release_before() == Some(old(view)@)
+                    && ho.prior_position() == Some(2 * old(self).mp_consumed())
+                &&& (out.1@.checked.len() == count as int + 1 ==> {
+                    &&& count < limit
+                    &&& out.1@.checked[count as int].2
+                    &&& final(self).mp_held_peek()
+                    &&& final(self).mp_held_item() == Some(out.1@.checked[count as int].1)
+                })
+                &&& ((limit > 0 && out.1@.checked.len() == count as int) ==> {
+                    &&& !final(self).mp_held_peek()
+                    &&& final(self).mp_held_item().is_none()
+                })
+                &&& ((limit > 0 && old(self).mp_held_peek())
+                    ==> (count > 0 || out.1@.checked.len() == 1))
+            },
+        opens_invariants any
+    )]
+    pub(in crate::queues) fn drain_while_mut<F: FnMut(T), G: FnMut(&T) -> bool>(
+        &mut self,
+        consume: &mut F,
+        stop: &mut G,
+        limit: u64,
+    ) -> u64 {
+        proof_decl! {
             use_type_invariant(&*self);
-            let ghost orig_stop = stop;
+            let ghost orig_stop = *stop;
             self.bind_arc();
             self.bind_custody();
             self.bind_reader_enrollment();
@@ -1208,7 +1349,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     Tracked(raw_mp_head),
                 )
             }
-            self.core.sc_drain(&mut consume, &mut stop, limit)
+            self.core.sc_drain(consume, stop, limit)
         };
         proof_decl! {
             let tracked out_phys = reader_opt.tracked_unwrap();

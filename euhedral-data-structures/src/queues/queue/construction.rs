@@ -6,7 +6,7 @@ use crate::queues::BoundedMpQueueAccess;
 use crate::queues::chunk::bounded_mp_types::QueueFresh;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::{BoundedHandleStart, BoundedStart, GrowingStart};
-use crate::queues::core::initial_chunk::CoreIdentity;
+use crate::queues::erased_queue_types::ErasedGrowingStart;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::{MAX_SIZE, rounded_slots};
 #[cfg(verus_keep_ghost)]
@@ -29,7 +29,7 @@ type BornHandles<T, P, C, S> = (
     Queue<T, P, C, S>,
     Producer<T, P, S>,
     Consumer<T, C, S>,
-    Tracked<CoreIdentity>,
+    Tracked<ErasedGrowingStart<T, S>>,
     Tracked<ViewSeen>,
     Tracked<ViewSeen>,
 );
@@ -505,7 +505,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         queue
     }
 
-    /// Keep the original core identity while comparing partition identities.
+    /// Keep the growing startup evidence while comparing partition identities.
     #[inline(always)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
@@ -514,23 +514,27 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == max_pooled_chunks,
-            out.1@.valid(),
-            out.1@.id() == out.0.arc().identity(),
+            out.0.requested_bounded_capacity().is_none(),
+            out.0.starts_growing(max_pooled_chunks, out.1@),
+            !P::MULTI ==> out.0.spsc_ready(),
+            P::MULTI ==> out.0.mp_ready(),
+            out.1@.identity.valid(),
+            out.1@.identity.id() == out.0.arc().identity(),
     )]
     pub(in crate::queues) fn born_checked(
         chunk_size: usize,
         max_pooled_chunks: usize,
-    ) -> (Self, Tracked<CoreIdentity>) {
+    ) -> (Self, Tracked<ErasedGrowingStart<T, S>>) {
         proof_decl! { let tracked birth; }
         let queue = {
             proof_with! { => Tracked(birth) }
             Self::with_pool(chunk_size, max_pooled_chunks)
         };
         proof! { queue.bind_growing(max_pooled_chunks, birth); }
-        (queue, verus_exec_expr! { Tracked(birth.identity) })
+        (queue, verus_exec_expr! { Tracked(birth) })
     }
 
-    /// Keep the original core identity alongside the initial handles.
+    /// Keep the growing startup evidence alongside the initial handles.
     #[inline(always)]
     #[verus_spec(out =>
         requires Self::supported_pool_limit(max_pooled_chunks),
@@ -539,10 +543,30 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
             out.0.configured_ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
             out.0.pool_limit() == max_pooled_chunks,
-            out.3@.valid(),
-            out.3@.id() == out.0.arc().identity(),
-            !P::MULTI ==> out.1.droppable(out.4@@),
-            !C::MULTI ==> out.2.droppable(out.5@@),
+            out.0.requested_bounded_capacity().is_none(),
+            out.1.requested_bounded_capacity().is_none(),
+            out.2.requested_bounded_capacity().is_none(),
+            out.0.starts_growing(max_pooled_chunks, out.3@),
+            out.3@.identity.valid(),
+            out.3@.identity.id() == out.0.arc().identity(),
+            !P::MULTI ==> out.0.spsc_ready()
+                && out.1.spsc_attached_at(out.4@@)
+                && out.1.spsc_registry() == out.0.spsc_registry()
+                && out.1.spsc_ticket() == 0
+                && out.1.droppable(out.4@@),
+            !P::MULTI && !C::MULTI ==> out.2.spsc_attached_at(out.5@@)
+                && out.2.spsc_registry() == out.0.spsc_registry()
+                && out.2.spsc_ticket() == 0
+                && !out.2.spsc_held_peek()
+                && out.2.droppable(out.5@@),
+            !P::MULTI && C::MULTI ==> out.2.spsc_ready()
+                && out.2.spsc_registry() == out.0.spsc_registry(),
+            P::MULTI ==> out.0.mp_ready(),
+            P::MULTI && C::MULTI ==> out.2.mp_ready(),
+            P::MULTI && !C::MULTI ==> out.2.mp_attached_at(out.5@@)
+                && out.2.mp_consumed() == 0
+                && !out.2.mp_held_peek()
+                && out.2.droppable(out.5@@),
             out.0.issued_producer(&out.1),
             out.0.issued_consumer(&out.2),
     )]
@@ -564,7 +588,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             queue,
             producer,
             consumer,
-            verus_exec_expr! { Tracked(birth.identity) },
+            verus_exec_expr! { Tracked(birth) },
             verus_exec_expr! { Tracked(produced) },
             verus_exec_expr! { Tracked(consumed) },
         )

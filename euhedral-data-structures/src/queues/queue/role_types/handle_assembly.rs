@@ -447,7 +447,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures
             P::MULTI ==> out.0.is_some(),
             out.0 matches Some(handle) ==> self.issued_producer(&handle)
-                && (!P::MULTI ==> handle.droppable(out.2@@)),
+                && handle.requested_bounded_capacity() == self.requested_bounded_capacity()
+                && (!P::MULTI ==> handle.droppable(out.2@@)
+                    && handle.can_use(out.2@@)
+                    && handle.can_release(out.2@@)
+                    && handle.carries_enrolled_writer()),
             out.0.is_none() ==> (out.1@ matches Some(refusal)
                 && refusal.attempted(ThreadView::empty(), out.2@@)
                 && refusal.flag() == self.arc().role_fields().producer_flag().id()
@@ -483,7 +487,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures
             C::MULTI ==> out.0.is_some(),
             out.0 matches Some(handle) ==> self.issued_consumer(&handle)
-                && (!C::MULTI ==> handle.droppable(out.2@@)),
+                && handle.requested_bounded_capacity() == self.requested_bounded_capacity()
+                && (!C::MULTI ==> self.consumer_here(&handle)
+                    && handle.droppable(out.2@@)
+                    && handle.can_use(out.2@@)
+                    && handle.can_release(out.2@@)
+                    && handle.carries_enrolled_reader()
+                    && handle.carries_ready_reader()),
             out.0.is_none() ==> (out.1@ matches Some(refusal)
                 && refusal.attempted(ThreadView::empty(), out.2@@)
                 && refusal.flag() == self.arc().role_fields().consumer_flag().id()
@@ -494,10 +504,22 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked mut view = ViewSeen::new();
             let tracked refused: Option<FlagRefused>;
         }
-        let taken = {
+        let taken = if C::MULTI {
             proof_with! { Tracked(&mut view) => Tracked(refused) }
             self.try_issue_consumer()
+        } else {
+            proof_decl! { let tracked mut exclusive = None; }
+            proof_with! { Tracked(&mut view), Tracked(None), Tracked(&mut exclusive) => Tracked(refused) }
+            Queue::acquire_consumer(self)
         };
+        proof! {
+            if let Some(handle) = &taken {
+                if !C::MULTI {
+                    handle.can_use_at(view@);
+                    handle.can_release_at(view@);
+                }
+            }
+        }
         (
             taken,
             verus_exec_expr! { Tracked(refused) },

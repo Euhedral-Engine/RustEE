@@ -232,11 +232,15 @@ fn a_refused_checkout_names_a_configured_partition<T>(queue: &PartitionedSpscQue
 
 #[verus_verify]
 fn cloned_multi_handles_keep_origin_and_dispatch_history() {
-    let pq = crate::queues::PartitionedMpmcQueue::<u64>::with_partitions(2, 4);
     proof_decl! {
+        let tracked births;
         let tracked mut prod_hist;
         let tracked mut cons_hist;
     }
+    let pq = {
+        proof_with! { => Tracked(births) }
+        crate::queues::PartitionedMpmcQueue::<u64>::with_partitions(2, 4)
+    };
     let producer = {
         proof_with! { => Tracked(prod_hist) }
         pq.producer()
@@ -247,20 +251,27 @@ fn cloned_multi_handles_keep_origin_and_dispatch_history() {
     };
     let cloned_producer = producer.clone();
     let cloned_consumer = consumer.clone();
-    proof! {
+    proof_decl! {
         assert(cloned_producer.checked_out());
         assert(cloned_consumer.checked_out());
         assert(cloned_producer.producer_partitions() == producer.producer_partitions());
         assert(cloned_consumer.consumer_partitions() == consumer.consumer_partitions());
         assert(prod_hist.matches(cloned_producer.dispatch_identity(), cloned_producer.producer_partitions()));
         assert(cons_hist.matches(cloned_consumer.dispatch_identity(), cloned_consumer.consumer_partitions()));
+        let tracked (mut mp_access, _mp_heads, mut mp_view) = pq.start_live_mp(0, births);
+        mp_access.bind_producers(pq.configured(), producer.producer_partitions(), mp_view@);
+        mp_access.bind_cloned_producers(
+            producer.producer_partitions(),
+            cloned_producer.producer_partitions(),
+            mp_view@,
+        );
     }
     let _offered = {
-        proof_with! { Tracked(&mut prod_hist) }
+        proof_with! { Tracked(&mut prod_hist), Tracked(&mut mp_access), Tracked(&mut mp_view) => (_, _) }
         cloned_producer.offer(7)
     };
     let _polled = {
-        proof_with! { Tracked(&mut cons_hist) }
+        proof_with! { Tracked(&mut cons_hist) => _ }
         cloned_consumer.poll()
     };
 

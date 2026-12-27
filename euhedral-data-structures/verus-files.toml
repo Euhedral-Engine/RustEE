@@ -353,8 +353,10 @@ proven = [
     "src/queues/partitioned/accessors.rs",
     "src/queues/partitioned/drains.rs",
     "src/queues/partitioned/layout.rs",
+    "src/queues/partitioned/mp_access.rs",
     "src/queues/partitioned/producers.rs",
     "src/queues/partitioned/targeted.rs",
+    "src/queues/partitioned/trusted.rs",
     "src/queues/plain_queue.rs",
     "src/queues/plain_queue/callbacks.rs",
     "src/queues/plain_queue/callbacks/invocation.rs",
@@ -510,6 +512,7 @@ proven = [
     "src/sync/waiters/registrations.rs",
     "src/sync/waiters/wait.rs",
     "tests/unit/mpmc_consumer_client.rs",
+    "tests/unit/partitioned_queue_client.rs",
     "tests/unit/pool/banked_lifo/cohort_detached/checkout.rs",
     "tests/unit/pool/banked_lifo/cohort_remove/attempt.rs",
     "tests/unit/pool/banked_lifo/custody/raw_release.rs",
@@ -579,7 +582,7 @@ proven = [
 "src/collections/verus/indexed_heap_std.rs" = "21142fb5fedb75bc61cb44dbb5752672a75a6bc4630c7902b66f00176393bb0c"
 "src/collections/verus/std_specs.rs" = "5c49bcb7ea9115ed7e9e74716548f2d80ff4be9971e23911a360ce82cf33e404"
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
-"src/lib.rs" = "dbbdde45ca0ea4ba856720944e6bd0396bd46d71a5891cf37471b55d70ccd299"
+"src/lib.rs" = "59aa87dde97133529b0ed211a3b1dd8d5843221c8bde9e93fd8d7f1dc6c27a90"
 "src/pool/banked_lifo/gate/guard_drop.rs" = "d8d3819b3c1685f52a40e8417ad10b24236c037f2f666d509714d46975de31cc"
 "src/pool/banked_lifo/trusted.rs" = "194cf7fff1afe4db78f23d21fa681e278e1aa60cced0af7de4d5c669e9415198"
 "src/pool/recycler/native.rs" = "531878b843776f5c79edddc605f4d53b1798ccb0c937dbe6acd2fb20c604da59"
@@ -594,8 +597,7 @@ proven = [
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
 "src/queues/chunk/trusted_drop.rs" = "093b6d5f91a1b847e3eab1f5ebf78cb82878cbe3abef5a94d62eba5f6a87eaa6"
 "src/queues/core/trusted_drop.rs" = "82089b67b38f42306c58877ea4b429609f89a05dfd9f6176e62aa8fa7240c749"
-"src/queues/mod.rs" = "7753f8342038cf8f6f82d170d8d0eeb42860cb02d992ccbf539b45ca1521b230"
-"src/queues/partitioned/trusted.rs" = "3d8829b3ef396d731d3a814116e71db3671483a368a783a89eff153b8413066b"
+"src/queues/mod.rs" = "404245d4b1feed3fb9d3cea0a0848d22c9a2f6828d5a0b0428d9f05f7b0fa286"
 "src/queues/plain_queue/std_glue.rs" = "17e98610711e5e87b4b746da200035f83bc7d79491417ee67655c3b5de3afea4"
 "src/queues/queue/consumer_claims/trusted.rs" = "af123df184a512ebde0d4776e74336985310c77c2fc0f53b9be5e8b82a081018"
 "src/queues/queue/role_types/role_drop.rs" = "1f9ab47ccf1328584dab6e17b2a6256a5917f260dce4e7589b74eafc11d7cb72"

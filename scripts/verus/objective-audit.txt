@@ -287,6 +287,8 @@ euhedral-data-structures/src/queues/core/assembly/chunk_link.rs SlotRight contai
 euhedral-data-structures/src/queues/core/initial_chunk.rs InitialChunk contains-negative
 euhedral-data-structures/src/queues/partitioned/layout.rs DispatchIssuer objective
 euhedral-data-structures/src/queues/partitioned/layout.rs PartitionRefusal objective
+euhedral-data-structures/src/queues/partitioned/mp_access.rs PartitionedMpAccess objective
+euhedral-data-structures/src/queues/partitioned/mp_access.rs PartitionedMpHeads objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackHistory objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs CallbackReceipt objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs Dispatch objective

@@ -712,7 +712,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true,
     /// leaving it queued.
     #[inline]
-    #[verus_verify(spinoff_prover)]
     #[verus_spec(total =>
         with Tracked(view): Tracked<&mut ViewSeen>
             -> out: (
@@ -781,9 +780,98 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         limit: u64,
     ) -> u64 {
         proof_decl! {
+            let tracked spsc_deqs;
+            let tracked mp_deqs;
+            let tracked out_head;
+            let ghost items;
+            let ghost stopped_item;
+        }
+        let total = {
+            proof_with! {
+                Tracked(view) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item))
+            }
+            self.drain_while_mut(&mut consume, &mut stop, limit)
+        };
+        proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item)) }
+        total
+    }
+
+    /// Borrowed-callback implementation shared by [`Self::drain_while`] and partitioned drains.
+    #[inline(always)]
+    #[verus_verify(spinoff_prover)]
+    #[verus_spec(total =>
+        with Tracked(view): Tracked<&mut ViewSeen>
+            -> out: (
+                Tracked<Map<int, SpscDequeue<T, S>>>,
+                Tracked<Map<int, MpDequeue<T, S>>>,
+                Tracked<Option<MpHeadObservation>>,
+                Ghost<Seq<T>>,
+                Ghost<Option<T>>,
+            )
+        requires
+            limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
+            limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
+        ensures
+            final(view)@.contains(old(view)@),
+            *final(consume) == *old(consume),
+            *final(stop) == *old(stop),
+            total <= limit,
+            out.3@.len() == total as int,
+            forall |i: int| 0 <= i < total as int ==> {
+                let item = #[trigger] out.3@[i];
+                &&& call_ensures(*old(consume), (item,), ())
+                &&& call_ensures(*old(stop), (&item,), false)
+            },
+            out.4@ matches Some(stopped_item) ==> {
+                &&& total < limit
+                &&& (exists |v: &T| *v == stopped_item && #[trigger] call_ensures(*old(stop), (v,), true))
+            },
+            self.spsc_ready() ==> {
+                &&& (forall |i: int| #[trigger] out.0@.contains_key(i) <==> 0 <= i < total as int)
+                &&& (forall |i: int| 0 <= i < total as int ==> {
+                    let d = #[trigger] out.0@[i];
+                    &&& d.registry() == self.spsc_registry()
+                    &&& 0 <= d.ticket()
+                    &&& d.item() == out.3@[i]
+                })
+                &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
+                    (#[trigger] out.0@[i]).ticket() < (#[trigger] out.0@[j]).ticket())
+            },
+            !self.spsc_ready() ==> out.0@.dom().is_empty(),
+            self.mp_ready() ==> {
+                &&& (forall |i: int| #[trigger] out.1@.contains_key(i) <==> 0 <= i < total as int)
+                &&& (forall |i: int| 0 <= i < total as int ==> {
+                    let d = #[trigger] out.1@[i];
+                    &&& d.matches_consumer(self)
+                    &&& d.item() == out.3@[i]
+                })
+                &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
+                    (#[trigger] out.1@[i]).position() < (#[trigger] out.1@[j]).position())
+                &&& (total > 0 ==> out.2@.is_some())
+                &&& (out.2@ matches Some(obs) ==> {
+                    &&& obs.matches_consumer(self)
+                    &&& obs.release_before() matches Some(b) && b.contains(old(view)@)
+                    &&& final(view)@.contains(obs.seen_at())
+                    &&& obs.prior_position() matches Some(p0) && 0 <= p0 && p0 + 2 * total as int <= obs.position()
+                    &&& (total > 0 ==> {
+                        &&& obs.prior_position().unwrap() <= 2 * out.1@[0].position()
+                        &&& 2 * (out.1@[total as int - 1].position() + 1) <= obs.position()
+                    })
+                })
+            },
+            !self.mp_ready() ==> out.1@.dom().is_empty() && out.2@.is_none(),
+        opens_invariants any
+    )]
+    pub(in crate::queues) fn drain_while_mut<F: FnMut(T), G: FnMut(&T) -> bool>(
+        &self,
+        consume: &mut F,
+        stop: &mut G,
+        limit: u64,
+    ) -> u64 {
+        proof_decl! {
             let ghost orig_view = view@;
-            let ghost orig_consume = consume;
-            let ghost orig_stop = stop;
+            let ghost orig_consume = *consume;
+            let ghost orig_stop = *stop;
             let tracked mut spsc_deqs = Map::<int, SpscDequeue<T, S>>::tracked_empty();
             let tracked mut mp_deqs = Map::<int, MpDequeue<T, S>>::tracked_empty();
             let tracked mut batch_state = McBatchState {
@@ -803,10 +891,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 invariant
                     total <= limit,
                     view@.contains(orig_view),
-                    consume == orig_consume,
-                    stop == orig_stop,
-                    limit == 0 || (forall |x: T| #[trigger] call_requires(consume, (x,))),
-                    limit == 0 || (forall |x: &T| #[trigger] call_requires(stop, (x,))),
+                    *consume == orig_consume,
+                    *stop == orig_stop,
+                    limit == 0 || (forall |x: T| #[trigger] call_requires(*consume, (x,))),
+                    limit == 0 || (forall |x: &T| #[trigger] call_requires(*stop, (x,))),
                     items.len() == total as int,
                     forall |i: int| 0 <= i < total as int ==> {
                         let item = #[trigger] items[i];
@@ -863,10 +951,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let ghost prev_view = view@;
                 let ghost prev_total = total;
                 let ghost prev_items = items;
-                let ghost prev_consume = consume;
-                let ghost prev_stop = stop;
+                let ghost prev_consume = *consume;
+                let ghost prev_stop = *stop;
                 let (completed, _batch_items, _batch_stopped) = Self::drain_while_batch(
-                    self, &mut consume, &mut stop, &mut total, limit,
+                    self, consume, stop, &mut total, limit,
                     Tracked(&mut *view),
                     Tracked(&mut spsc_deqs),
                     Tracked(&mut mp_deqs),
