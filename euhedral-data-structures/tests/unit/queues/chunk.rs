@@ -656,3 +656,124 @@ fn bounded_pointer_queue_drops_the_last_slot_and_each_wrapped_item_once() {
         }
     }
 }
+
+#[test]
+fn growing_pointer_queues_handle_repeated_peek_across_link_boundaries() {
+    use crate::queues::{PointerMpmcQueue, PointerMpscQueue, PointerSpscQueue};
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. Growing PointerSpscQueue: repeated peek across LINK boundaries, poll, re-checkout, drain_to, drop.
+    {
+        let counts: Vec<_> = (0..16).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let (queue, mut producer, mut consumer) =
+            PointerSpscQueue::<AlignedItem>::with_pool_and_handles(4, 2);
+        for (id, drops) in counts.iter().enumerate() {
+            assert!(
+                producer
+                    .offer(AlignedItem::new(id as u64, drops.clone()))
+                    .is_ok()
+            );
+        }
+        for expected in 0..3u64 {
+            assert_eq!(consumer.poll().expect("item").id(), expected);
+        }
+        assert_eq!(consumer.peek().expect("after link").id(), 3);
+        assert_eq!(consumer.peek().expect("repeated peek").id(), 3);
+        assert_eq!(consumer.drain(|_| panic!("limit 0"), 0), 0);
+        assert_eq!(consumer.peek().expect("still 3").id(), 3);
+        assert_eq!(consumer.poll().expect("item 3").id(), 3);
+        assert_eq!(consumer.poll().expect("item 4").id(), 4);
+        assert_eq!(consumer.poll().expect("item 5").id(), 5);
+
+        assert_eq!(consumer.peek().expect("second link").id(), 6);
+        assert_eq!(consumer.peek().expect("repeated 6").id(), 6);
+        drop(consumer);
+        let mut consumer = queue.try_consumer().expect("re-acquired");
+        assert_eq!(consumer.peek().expect("after re-checkout").id(), 6);
+        let mut sink = Vec::new();
+        assert_eq!(consumer.drain_to(&mut sink, 3), 3);
+        assert_eq!(
+            sink.iter().map(AlignedItem::id).collect::<Vec<_>>(),
+            [6, 7, 8]
+        );
+        drop(sink);
+
+        assert_eq!(consumer.peek().expect("third link").id(), 9);
+        assert_eq!(consumer.peek().expect("repeated 9").id(), 9);
+        drop(consumer);
+        drop(producer);
+        drop(queue);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Acquire), 1);
+        }
+    }
+
+    // 2. Growing PointerMpscQueue: repeated peek across LINK boundaries, poll, re-checkout, drain_to, drop.
+    {
+        let counts: Vec<_> = (0..16).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let (queue, producer, mut consumer) =
+            PointerMpscQueue::<AlignedItem>::with_pool_and_handles(4, 2);
+        for (id, drops) in counts.iter().enumerate() {
+            assert!(
+                producer
+                    .offer(AlignedItem::new(id as u64, drops.clone()))
+                    .is_ok()
+            );
+        }
+        for expected in 0..3u64 {
+            assert_eq!(consumer.poll().expect("item").id(), expected);
+        }
+        assert_eq!(consumer.peek().expect("after link").id(), 3);
+        assert_eq!(consumer.peek().expect("repeated peek").id(), 3);
+        assert_eq!(consumer.drain(|_| panic!("limit 0"), 0), 0);
+        assert_eq!(consumer.peek().expect("still 3").id(), 3);
+        assert_eq!(consumer.poll().expect("item 3").id(), 3);
+        assert_eq!(consumer.poll().expect("item 4").id(), 4);
+        assert_eq!(consumer.poll().expect("item 5").id(), 5);
+
+        assert_eq!(consumer.peek().expect("second link").id(), 6);
+        assert_eq!(consumer.peek().expect("repeated 6").id(), 6);
+        drop(consumer);
+        let mut consumer = queue.try_consumer().expect("re-acquired");
+        assert_eq!(consumer.peek().expect("after re-checkout").id(), 6);
+        let mut sink = Vec::new();
+        assert_eq!(consumer.drain_to(&mut sink, 3), 3);
+        assert_eq!(
+            sink.iter().map(AlignedItem::id).collect::<Vec<_>>(),
+            [6, 7, 8]
+        );
+        drop(sink);
+
+        assert_eq!(consumer.peek().expect("third link").id(), 9);
+        assert_eq!(consumer.peek().expect("repeated 9").id(), 9);
+        drop(consumer);
+        drop(producer);
+        drop(queue);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Acquire), 1);
+        }
+    }
+
+    // 3. Growing PointerMpmcQueue: repeated peek_with across LINK boundaries + poll + drop count.
+    {
+        let counts: Vec<_> = (0..10).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let (_queue, producer, consumer) =
+            PointerMpmcQueue::<AlignedItem>::with_pool_and_handles(4, 2);
+        for (id, drops) in counts.iter().enumerate() {
+            assert!(
+                producer
+                    .offer(AlignedItem::new(id as u64, drops.clone()))
+                    .is_ok()
+            );
+        }
+        for expected in 0..10u64 {
+            assert_eq!(consumer.peek_with::<u64>(AlignedItem::id), Some(expected));
+            assert_eq!(consumer.peek_with::<u64>(AlignedItem::id), Some(expected));
+            assert_eq!(consumer.poll().expect("item").id(), expected);
+        }
+        assert_eq!(consumer.peek_with::<u64>(AlignedItem::id), None);
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Acquire), 1);
+        }
+    }
+}

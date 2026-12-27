@@ -207,4 +207,66 @@ pub(in crate::queues) proof fn signed_slot(position: i64, bits: u64, shift: nat)
     }
 }
 
+/// Advancing a cached ring slot index by `count` wraps modulo the power-of-two ring length.
+pub(in crate::queues) proof fn advance_ring_slot(
+    idx: usize,
+    count: u64,
+    mask: u64,
+    shift: nat,
+    ticket: int,
+)
+    requires
+        shift <= 30,
+        mask as int == 2 * (pow2(shift) - 1),
+        0 <= ticket,
+        idx as int == ticket % pow2(shift) as int,
+    ensures ({
+        let next = ((idx as u64).wrapping_add(count) & (mask >> 1)) as usize;
+        &&& next < pow2(shift)
+        &&& next <= isize::MAX as usize
+        &&& next as int == (ticket + count as int) % pow2(shift) as int
+    }),
+{
+    max_size_power();
+    lemma_pow2_pos(shift);
+    if shift < 30 {
+        lemma_pow2_strictly_increases(shift, 30);
+    }
+    let slots = pow2(shift) as int;
+    let mask_slots = mask >> 1;
+    assert(mask_slots == mask / 2) by (bit_vector)
+        requires mask_slots == mask >> 1;
+    assert(mask_slots == low_bits_mask(shift));
+    let sum = (idx as u64).wrapping_add(count);
+    let masked = sum & mask_slots;
+    lemma_u64_pow2_no_overflow(shift);
+    lemma_u64_low_bits_mask_is_mod(sum, shift);
+    let divisor = pow2(shift) as u64;
+    assert(masked == sum % divisor);
+    assert(masked < pow2(shift));
+    assert(masked < 1073741824);
+    assert(masked <= usize::MAX);
+    let next = masked as usize;
+    assert(next <= isize::MAX as usize);
+    let period = pow2(64) as int;
+    assert(pow2(64) == 0x1_0000_0000_0000_0000) by (compute);
+    let wrap: int = if idx as int + count as int >= period { 1int } else { 0int };
+    assert(sum as int == idx as int + count as int - wrap * period);
+    let cycles = pow2((64 - shift) as nat) as int;
+    lemma_pow2_adds(shift, (64 - shift) as nat);
+    lemma_fundamental_div_mod(ticket, slots);
+    let q_ticket = ticket / slots;
+    let q_sum = sum as int / slots;
+    lemma_fundamental_div_mod(sum as int, slots);
+    assert(ticket + count as int == (q_ticket + wrap * cycles + q_sum) * slots + masked as int) by (nonlinear_arith)
+        requires
+            ticket == slots * q_ticket + idx as int,
+            sum as int == idx as int + count as int - wrap * period,
+            period == slots * cycles,
+            sum as int == slots * q_sum + masked as int;
+    lemma_fundamental_div_mod_converse_mod(
+        ticket + count as int, slots, q_ticket + wrap * cycles + q_sum, masked as int,
+    );
+}
+
 } // verus!
