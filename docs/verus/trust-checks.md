@@ -157,9 +157,10 @@ claimed. The per-observation counter-cycle bounds used by
 dependent executable step rather than proof-callable axioms.
 
 The source check refuses `requires false` in every proven file with no
-exceptions. Growing SPSC slot selection (`sc_slot_spsc`, `sc_slot_spsc_step`,
-and `sc_advance_chunk_spsc` in `slot_selection.rs` and `growing_handoff.rs`)
-now proves the bounded two-iteration `LINK` traversal directly. The check
+exceptions. Growing slot selection (`sc_slot_select`, `sc_slot_select_step`,
+`sc_advance_chunk_spsc`, and `sc_advance_chunk_unified` in `slot_selection.rs`
+and `growing_handoff.rs`) proves the bounded two-iteration `LINK` traversal
+directly across both single-producer and multi-producer queues. The check
 is textual: it refuses a clause that is `false`, `!true` or a parenthesized
 `false`, as well as the last expression of a block that is one of the clauses
 (`({ let k = ..; &&& a &&& false })`). It does not look inside a call, a
@@ -173,10 +174,18 @@ carries a scoped `exec_allows_no_decreases_clause` exception. Each inner
 can continuously replenish an unbounded queue while `clear` repeats full
 `u64::MAX` passes. The source check matches the exact file, `impl`, and `clear`
 method signature; Verus verifies the full body, loop invariant, and
-partial-correctness contract. Two minimal trusted leaves support single-consumer
-drains and transfers: `queues/core/trusted_drop.rs` (unwind-only `Drop` for
-`HeadCommit`) and `queues/queue/sink/trait_def.rs` (the `Sink<T>` to `SinkSpec<T>`
-trait erasure bridge).
+partial-correctness contract. All operational queue modules, including
+`queues/core.rs`, `queues/queue.rs`, `queues/queue/mpmc.rs` (`Consumer<T, Multi, S>`
+over `with_consumer_lock` and `sc_*`), `queues/partitioned/trusted.rs` (all
+twelve partitioned queue bridges), `SinkPush<T>` for `Producer<T, Multi, S>`,
+and `discard_claimed` in `queues/queue/consumer_claims/trusted.rs`, are verified
+directly by Verus. Three minimal trusted leaves remain at the queue handle and
+unwind boundaries: `queues/core/trusted_drop.rs` (`Send`/`Sync` for `Core`,
+`Drop` for `ConsumerLock`, `Core`, `BoundedHeadCommit`, and `HeadCommit`, and
+`set_unique_core_max_consume_batch`), `queues/queue/consumer_claims/trusted.rs`
+(`singleton`, `forget_empty_claims`, and unwind-only `Drop` for
+`ConsumerClaims`), and `queues/queue/sink/trait_def.rs` (the blanket `Sink<T>`
+to `SinkPush<T>` trait erasure bridge).
 
 The [single-role checkout audit](../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
 checks the queue module mounts, implementation headers, receipt factory
@@ -213,8 +222,8 @@ The queue fill source pins bind the multi-producer reservation, native `mp_fill`
 `offer`, `fill`, `sp_offer`, `sp_fill`, `sp_make_room`, `sp_refresh_credit`,
 and `sp_grow` are verified directly by Verus in
 `queues/queue/role_types/single_producer.rs` and
-`queues/core/assembly/single_producer.rs`; the source check forbids plain
-duplicates in `queues/core.rs`, `queues/queue/spsc.rs`, and `queues/queue/mpmc.rs`,
+`queues/core/assembly/single_producer.rs`; the source check forbids duplicate
+definitions in `queues/core.rs`, `queues/queue/spsc.rs`, and `queues/queue/mpmc.rs`,
 enforces the `Growing` receiver on `sp_grow`, and audits the single-producer atomic word
 effects in `queues/sp_access/native/spsc_words.rs`.
 The batch loop pin binds one callback invocation to each moved index and
