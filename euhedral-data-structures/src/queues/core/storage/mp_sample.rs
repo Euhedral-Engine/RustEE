@@ -73,7 +73,7 @@ impl<T, S: SlotStorage<T>> ProducerState<Chunk<T, S>> {
         let pointer;
         proof_decl! { let tracked receipt; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);
@@ -147,7 +147,7 @@ impl<T, S: SlotStorage<T>> ProducerState<Chunk<T, S>> {
     pub(in crate::queues) fn mp_write_chunk(&self, next: *mut Chunk<T, S>) {
         proof_decl! { let ghost wrote; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);

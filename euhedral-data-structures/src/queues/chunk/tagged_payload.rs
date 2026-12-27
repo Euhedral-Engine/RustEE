@@ -216,6 +216,27 @@ impl<T> ReadableValue<T> {
     {
         self.value
     }
+
+    pub(super) proof fn from_value(
+        slot: &TaggedSlot<T>,
+        tag: AtomicPointsTo<u8>,
+        release: StoreData,
+        tracked perm: PointsTo<T>,
+    ) -> (tracked readable: Self)
+        requires
+            slot.value.id() == perm.id(),
+            perm.is_init(),
+            slot.state.loc() == tag.loc(),
+            release.order == Ordering::Release,
+            tag.hist().get(release.timestamp) == Some((FULL, release.message_view)),
+        ensures
+            readable.matches(slot, tag),
+            readable.matches_slot(slot),
+            readable.item() == perm.value(),
+            readable.receipt() == release,
+    {
+        ReadableValue { value: perm, release, tag: tag.loc() }
+    }
 }
 
 } // verus!

@@ -229,8 +229,8 @@ fn the_growing_core_samples_the_original_tail_and_epoch() {
     };
     proof_decl! {
         assert(core.starts_recycler(false, 0, recycler));
-        assert(recycler.0.constant().head_owner == recycler.1.id());
-        assert(recycler.0.constant().tail_owner == recycler.2.id());
+        assert(recycler.0@.constant().head_owner == recycler.1.id());
+        assert(recycler.0@.constant().tail_owner == recycler.2.id());
         assert(recycler.1.id() != recycler.2.id());
         let tracked (tickets, head, entry, words_seen) = core.into_growing_start_words(words);
         let tracked mut seen = words_seen;
@@ -286,11 +286,11 @@ fn a_nonzero_recycler_has_the_original_policy_and_both_directions() {
     proof! {
         assert(core.starts_recycler(true, 1, recycler));
         let tracked (ring, take, give, _) = recycler;
-        let ghost key = ring.constant();
+        let ghost key = ring@.constant();
         assert(key.accepts == live_accepts::<u64, TaggedSlot<u64>>(
             true, core.ring_layout().slots(), core.head_counter().loc()));
         assert(key.required_view == live_required_view::<u64, TaggedSlot<u64>>());
-        assert(ring.namespace() == 1);
+        assert(ring@.namespace() == 1);
         assert(take@.allocating && !give@.allocating);
         assert(take.id() == key.head_owner && give.id() == key.tail_owner);
     }

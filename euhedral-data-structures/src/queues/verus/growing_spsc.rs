@@ -716,6 +716,42 @@ impl<R: Objective, E: Objective, V> InvariantPredicate<SpscKey<R, E, V>, SpscPar
     }
 }
 
+pub struct SpscOptInterval;
+
+impl<R: Objective, E: Objective, V> InvariantPredicate<Option<SpscKey<R, E, V>>, SpscParts<R, E, V>>
+    for SpscOptInterval
+{
+    open spec fn inv(key: Option<SpscKey<R, E, V>>, state: SpscParts<R, E, V>) -> bool {
+        match key {
+            Some(k) => SpscInterval::inv(k, state),
+            None => state.0.is_none() && state.1.is_none(),
+        }
+    }
+}
+
+pub(in crate::queues) type SpscOptInv<R, E, V> = euhedral_weak_memory::invariant::ObjectiveInvariant<
+    Option<SpscKey<R, E, V>>,
+    SpscParts<R, E, V>,
+    SpscOptInterval,
+>;
+
+/// Ghost selector for zero-branch unified consumer protocol dispatch.
+#[allow(dead_code, reason = "proof-only protocol selector erased from native builds")]
+pub(in crate::queues) ghost enum ConsumerMode {
+    Spsc,
+    LiveMp,
+    BoundedMp,
+}
+
+pub(in crate::queues) proof fn inactive_spsc_inv<R: Objective, E: Objective, V>(ns: int)
+    -> (tracked inv: SpscOptInv<R, E, V>)
+    ensures
+        inv.constant().is_none(),
+        inv.namespace() == ns,
+{
+    euhedral_weak_memory::invariant::ObjectiveInvariant::new(None, (None, None), ns)
+}
+
 pub(in crate::queues) proof fn spsc_bounded<R: Objective, E: Objective, V>(
     key: PhysicalKey<R, E, V>, tracked live: LiveParts<R, E, V>,
 ) -> (tracked state: SpscParts<R, E, V>)

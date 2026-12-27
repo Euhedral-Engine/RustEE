@@ -16,7 +16,7 @@ use super::boxed_storage::bounded_mp_types::{
     BoundedMpAccess, ClaimReceipt, EmptyFrontRead, LoanReceipt, OwnsOccurrence, QueueEvent,
     QueueRead, Removal, Reservation, Window, WindowSnap,
 };
-use super::{CompactPointer, EMPTY, FULL, PointerSlot, TaggedSlot};
+use super::{CompactPointer, EMPTY, FULL, PointerSlot, SlotStorage, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 use super::{SlotSpec, link_clear};
 use crate::queues::consumer_reader::PhysicalReader;
@@ -54,7 +54,7 @@ pub(in crate::queues) type ClearMpOutcome<T> = (
     private_interfaces,
     reason = "bounded multi-producer slot operations stay inside crate::queues"
 )]
-pub(in crate::queues) trait BoundedMpSlot<T>: BoundedMpSlotExec<T> {
+pub(in crate::queues) trait BoundedMpSlot<T>: SlotStorage<T> {
     /// Stages `item` into this claimed vacant slot and publishes it with Release ordering.
     ///
     /// # Safety
@@ -237,7 +237,8 @@ impl<T> TaggedSlot<T> {
         let ghost res_out: Reservation<T>;
         let tracked inv = access.inner_invariant();
         let atomic = self.state.raw_atomic();
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
             let tracked (mut point, life, before_pair, rest) =
                 access.open_publish_word(state, claim_proof.position);
             let ghost (before, before_parts) = before_pair@;
@@ -256,7 +257,7 @@ impl<T> TaggedSlot<T> {
                     FULL, store, start, view@,
                 );
                 res_out = res@;
-                state = new_state;
+                opt_state = Some(new_state);
             }
         });
         proof { ThreadView::contains_trans(view@, after_stage, orig_view); }
@@ -318,6 +319,7 @@ impl<T> TaggedSlot<T> {
         let ghost occ = loan.occ;
         proof {
             ThreadView::contains_trans(view@, reader@.seen, msg.message);
+            ThreadView::contains_trans(view@, reader@.seen, TaggedSlot::<T>::parts_thread_view(loan.parts));
             link_clear::expose_tagged_link_words(self, EMPTY);
         }
         let tracked (parts, loan_snap) = loan.take_parts();
@@ -338,7 +340,8 @@ impl<T> TaggedSlot<T> {
         let tracked snap_out: WindowSnap<T>;
         let tracked occ_out: OwnsOccurrence<T>;
         let atomic = self.state.raw_atomic();
-        open_atomic_invariant!(inv.inner() => state => {
+        open_atomic_invariant!(inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
             let tracked (mut point, life, before_pair, rest) =
                 access.open_clear_word(state, reader);
             let ghost (before, before_parts) = before_pair@;
@@ -350,13 +353,13 @@ impl<T> TaggedSlot<T> {
                 ThreadView::contains_trans(view@, start, vac_cell.thread_view());
                 let tracked (new_state, removal, next_snap, owned_occ) =
                     access.finish_clear_proof(
-                        rest, life, before, before_parts, reader, prev_snap, &loan_snap,
+                        rest, life, before, before_parts, reader, Some(prev_snap), &loan_snap,
                         occ, vac_cell, point, clear_store, start, view@,
                     );
                 rem_out = removal@;
                 snap_out = next_snap;
                 occ_out = owned_occ;
-                state = new_state;
+                opt_state = Some(new_state);
             }
         });
         proof {
@@ -410,7 +413,8 @@ impl<T> BoundedMpSlot<T> for TaggedSlot<T> {
             let ghost mut empty_out: Option<(Window<T>, EmptyFrontRead<u8>)> = None;
             let tracked mut cert_out: Option<QueueEvent> = None;
             let tracked mut snap_out: Option<WindowSnap<T>> = None;
-            open_atomic_invariant!(inv.inner() => state => {
+            open_atomic_invariant!(inv.inner() => opt_state => {
+                let tracked state = opt_state.tracked_unwrap();
                 let tracked (life, before_parts, rest) =
                     access.open_observe_state(state, reader);
                 let ghost start = view@;
@@ -421,20 +425,20 @@ impl<T> BoundedMpSlot<T> for TaggedSlot<T> {
                 proof {
                     if Self::is_payload_word(word) {
                         let tracked (new_state, receipt) = access.finish_observe_full_proof(
-                            rest, life, before_parts@, reader, read_cred, word, load, start, view@,
+                            rest, life, before_parts@, reader, Some(read_cred), word, load, start, view@,
                         );
                         loan_out = Some(receipt);
-                        state = new_state;
+                        opt_state = Some(new_state);
                     } else {
                         let tracked (new_state, stopped, cert, stop_snap, empty_read) =
                             access.finish_observe_empty_proof(
-                                rest, life, before_parts@, reader, read_cred, prev_snap,
+                                rest, life, before_parts@, reader, Some(read_cred), Some(prev_snap),
                                 word, load, start, view@,
                             );
                         empty_out = Some((stopped@, empty_read@));
                         cert_out = Some(cert);
                         snap_out = Some(stop_snap);
-                        state = new_state;
+                        opt_state = Some(new_state);
                     }
                 }
             });
@@ -493,7 +497,8 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
         }
         verus_exec_expr! {{
             let atomic = self.ptr.raw_atomic();
-            open_atomic_invariant!(inv.inner() => state => {
+            open_atomic_invariant!(inv.inner() => opt_state => {
+                let tracked state = opt_state.tracked_unwrap();
                 let tracked (mut point, life, before_pair, rest) =
                     access.open_publish_word(state, claim_proof.position);
                 let ghost (before, before_parts) = before_pair@;
@@ -512,7 +517,7 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
                         raw, store, start, view@,
                     );
                     res_out = res@;
-                    state = new_state;
+                    opt_state = Some(new_state);
                 }
             });
             proof { ThreadView::contains_trans(view@, after_stage, orig_view); }
@@ -547,7 +552,8 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
             let ghost mut empty_out: Option<(Window<T>, EmptyFrontRead<*mut u8>)> = None;
             let tracked mut cert_out: Option<QueueEvent> = None;
             let tracked mut snap_out: Option<WindowSnap<T>> = None;
-            open_atomic_invariant!(inv.inner() => state => {
+            open_atomic_invariant!(inv.inner() => opt_state => {
+                let tracked state = opt_state.tracked_unwrap();
                 let tracked (life, before_parts, rest) =
                     access.open_observe_state(state, reader);
                 let ghost start = view@;
@@ -558,20 +564,20 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
                 proof {
                     if Self::is_payload_word(word) {
                         let tracked (new_state, receipt) = access.finish_observe_full_proof(
-                            rest, life, before_parts@, reader, read_cred, word, load, start, view@,
+                            rest, life, before_parts@, reader, Some(read_cred), word, load, start, view@,
                         );
                         loan_out = Some(receipt);
-                        state = new_state;
+                        opt_state = Some(new_state);
                     } else {
                         let tracked (new_state, stopped, cert, stop_snap, empty_read) =
                             access.finish_observe_empty_proof(
-                                rest, life, before_parts@, reader, read_cred, prev_snap,
+                                rest, life, before_parts@, reader, Some(read_cred), Some(prev_snap),
                                 word, load, start, view@,
                             );
                         empty_out = Some((stopped@, empty_read@));
                         cert_out = Some(cert);
                         snap_out = Some(stop_snap);
-                        state = new_state;
+                        opt_state = Some(new_state);
                     }
                 }
             });
@@ -603,6 +609,7 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
             let ghost msg = loan.msg;
             let ghost occ = loan.occ;
             ThreadView::contains_trans(view@, reader@.seen, msg.message);
+            ThreadView::contains_trans(view@, reader@.seen, PointerSlot::<T>::parts_thread_view(loan.parts));
             let tracked (parts, loan_snap) = loan.take_parts();
             link_clear::expose_compact_link_words(self, ptr::null_mut());
         }
@@ -628,7 +635,8 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
         verus_exec_expr! {{
             let atomic = self.ptr.raw_atomic();
             let null = ptr::null_mut();
-            open_atomic_invariant!(inv.inner() => state => {
+            open_atomic_invariant!(inv.inner() => opt_state => {
+                let tracked state = opt_state.tracked_unwrap();
                 let tracked (mut point, life, before_pair, rest) =
                     access.open_clear_word(state, reader);
                 let ghost (before, before_parts) = before_pair@;
@@ -640,13 +648,13 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
                     ThreadView::contains_trans(view@, start, vac_cell.thread_view());
                     let tracked (new_state, removal, next_snap, owned_occ) =
                         access.finish_clear_proof(
-                            rest, life, before, before_parts, reader, prev_snap, &loan_snap,
+                            rest, life, before, before_parts, reader, Some(prev_snap), &loan_snap,
                             occ, vac_cell, point, clear_store, start, view@,
                         );
                     rem_out = removal@;
                     snap_out = next_snap;
                     occ_out = owned_occ;
-                    state = new_state;
+                    opt_state = Some(new_state);
                 }
             });
             proof {

@@ -83,7 +83,7 @@ impl QueueWord {
         let value;
         proof_decl! { let tracked receipt; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);
@@ -182,7 +182,7 @@ impl QueueWord {
         let value;
         proof_decl! { let tracked receipt; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);
@@ -266,7 +266,7 @@ impl QueueWord {
         let value;
         proof_decl! { let tracked receipt; }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);

@@ -2,7 +2,7 @@
 //! Unified single-producer ticket word operations shared by bounded and growing SPSC queues.
 
 #[cfg(verus_keep_ghost)]
-mod consumer;
+pub(super) mod consumer;
 #[cfg(verus_keep_ghost)]
 mod proof;
 
@@ -361,8 +361,9 @@ impl QueueWord {
     /// Reads the sole SPSC consumer's advertised head with one Relaxed load for bounded or growing queues.
     #[inline(always)]
     #[allow(
+        dead_code,
         clippy::extra_unused_type_parameters,
-        reason = "the SPSC invariant and head cursor vanish from native code"
+        reason = "SPSC-only head load superseded at runtime by unified consumer"
     )]
     #[verus_spec(value =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
@@ -425,9 +426,10 @@ impl QueueWord {
     /// and every slot strictly before `target` must already be retired.
     #[inline(always)]
     #[allow(
+        dead_code,
         clippy::extra_unused_type_parameters,
         clippy::unused_unit,
-        reason = "the SPSC invariant and optional boundary receipt vanish from native code"
+        reason = "SPSC-only head commit used by sc_advance_chunk_spsc"
     )]
     #[verus_spec(
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
@@ -517,8 +519,9 @@ impl QueueWord {
     /// Acquires the SPSC consumer head word for size queries without owning either role.
     #[inline(always)]
     #[allow(
+        dead_code,
         clippy::extra_unused_type_parameters,
-        reason = "the SPSC invariant and head receipt vanish from native code"
+        reason = "SPSC-only head acquire superseded at runtime by unified size_long"
     )]
     #[verus_spec(value =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,
@@ -560,8 +563,9 @@ impl QueueWord {
     /// Acquires the SPSC producer tail word for size queries without owning either role.
     #[inline(always)]
     #[allow(
+        dead_code,
         clippy::extra_unused_type_parameters,
-        reason = "the SPSC invariant and tail receipt vanish from native code"
+        reason = "SPSC-only tail acquire superseded at runtime by unified size_long"
     )]
     #[verus_spec(value =>
         with Tracked(shared): Tracked<&PhysicalInvariant<R, E, V>>,

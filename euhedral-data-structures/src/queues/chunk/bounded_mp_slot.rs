@@ -21,9 +21,9 @@ use super::compact_payload::{
     expose_staged_release, lease_initialized_at, lease_pointer, staged_release,
 };
 pub(in crate::queues) use super::link_clear::LinkWord;
-use super::{CompactPointer, FULL, LINK_ADDRESS, PointerSlot, SlotStorage, TaggedSlot};
+use super::{CompactPointer, FULL, LINK_ADDRESS, PointerSlot, SlotSpec, TaggedSlot};
 #[cfg(verus_keep_ghost)]
-use super::{EMPTY, LINK, SlotSpec, link_clear};
+use super::{EMPTY, LINK, link_clear};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::store_release;
 
@@ -38,7 +38,7 @@ broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
     private_interfaces,
     reason = "bounded multi-producer slot specs stay inside crate::queues"
 )]
-pub(in crate::queues) trait BoundedMpSlotSpec<T>: SlotStorage<T> {
+pub(in crate::queues) trait BoundedMpSlotSpec<T>: SlotSpec<T> {
     type PublishedParts: Objective;
     type Staged;
     type TakenPayload;
@@ -47,6 +47,8 @@ pub(in crate::queues) trait BoundedMpSlotSpec<T>: SlotStorage<T> {
 
     spec fn packed_item(parts: Self::PublishedParts) -> T;
 
+    spec fn parts_thread_view(parts: Self::PublishedParts) -> ThreadView;
+
     spec fn packed_records(
         slots: Seq<Self>,
         index: usize,
@@ -54,6 +56,29 @@ pub(in crate::queues) trait BoundedMpSlotSpec<T>: SlotStorage<T> {
         point: AtomicPointsTo<Self::MarkerWord>,
         msg: FrontMessage<Self::MarkerWord>,
     ) -> bool;
+
+    spec fn repacked_matches(
+        slots: Seq<Self>,
+        index: usize,
+        new_parts: Self::PublishedParts,
+        item: T,
+    ) -> bool;
+
+    proof fn rebind_packed_meta(
+        slots: Seq<Self>,
+        index: usize,
+        old_parts: Self::PublishedParts,
+        tracked new_parts: Self::PublishedParts,
+        point: AtomicPointsTo<Self::MarkerWord>,
+        msg: FrontMessage<Self::MarkerWord>,
+    ) -> (tracked bound: Self::PublishedParts)
+        requires
+            Self::packed_records(slots, index, old_parts, point, msg),
+            Self::repacked_matches(slots, index, new_parts, Self::packed_item(old_parts)),
+        ensures
+            Self::packed_records(slots, index, bound, point, msg),
+            Self::packed_item(bound) == Self::packed_item(old_parts),
+            Self::parts_thread_view(bound) == Self::parts_thread_view(new_parts);
 
     spec fn staged_matches(slot: Self, staged: Self::Staged, value: T, view: ThreadView) -> bool;
 
@@ -135,6 +160,7 @@ pub(in crate::queues) trait BoundedMpSlotExec<T>: BoundedMpSlotSpec<T> {
             Self::packed_records(slots, index, parts, tag, msg),
             word == msg.word,
             old(view)@.contains(msg.message),
+            old(view)@.contains(Self::parts_thread_view(parts)),
         ensures
             final(view)@.contains(old(view)@),
             Self::slot_cell_vacant(*self, out.1@.value()),
@@ -169,6 +195,10 @@ impl<T> BoundedMpSlotSpec<T> for TaggedSlot<T> {
         parts.0.value().value()
     }
 
+    closed spec fn parts_thread_view(parts: Self::PublishedParts) -> ThreadView {
+        parts.0.thread_view()
+    }
+
     closed spec fn packed_records(
         slots: Seq<Self>,
         index: usize,
@@ -187,7 +217,29 @@ impl<T> BoundedMpSlotSpec<T> for TaggedSlot<T> {
         &&& point.hist().get(msg.stamp) == Some((FULL, msg.message))
         &&& receipt.timestamp == msg.stamp
         &&& receipt.message_view == msg.message
-        &&& msg.message.contains(parts.0.thread_view())
+    }
+
+    closed spec fn repacked_matches(
+        slots: Seq<Self>,
+        index: usize,
+        new_parts: Self::PublishedParts,
+        item: T,
+    ) -> bool {
+        &&& index < slots.len()
+        &&& slots[index as int].value.id() == new_parts.0.value().id()
+        &&& new_parts.0.value().is_init()
+        &&& new_parts.0.value().value() == item
+    }
+
+    proof fn rebind_packed_meta(
+        _slots: Seq<Self>,
+        _index: usize,
+        old_parts: Self::PublishedParts,
+        tracked new_parts: Self::PublishedParts,
+        _point: AtomicPointsTo<u8>,
+        _msg: FrontMessage<u8>,
+    ) -> (tracked bound: Self::PublishedParts) {
+        (new_parts.0, Ghost(old_parts.1@))
     }
 
     closed spec fn staged_matches(
@@ -232,6 +284,10 @@ impl<T: CompactPointer> BoundedMpSlotSpec<T> for PointerSlot<T> {
         parts.0.value().value()
     }
 
+    closed spec fn parts_thread_view(parts: Self::PublishedParts) -> ThreadView {
+        parts.0.thread_view()
+    }
+
     closed spec fn packed_records(
         slots: Seq<Self>,
         index: usize,
@@ -250,8 +306,27 @@ impl<T: CompactPointer> BoundedMpSlotSpec<T> for PointerSlot<T> {
         &&& point.hist().get(msg.stamp) == Some((msg.word, msg.message))
         &&& receipt.timestamp == msg.stamp
         &&& receipt.message_view == msg.message
-        &&& msg.message.contains(parts.0.thread_view())
         &&& parts.0.thread_view().contains(lease_initialized_at(parts.0.value()))
+    }
+
+    closed spec fn repacked_matches(
+        _slots: Seq<Self>,
+        _index: usize,
+        _new_parts: Self::PublishedParts,
+        _item: T,
+    ) -> bool {
+        false
+    }
+
+    proof fn rebind_packed_meta(
+        _slots: Seq<Self>,
+        _index: usize,
+        _old_parts: Self::PublishedParts,
+        tracked new_parts: Self::PublishedParts,
+        _point: AtomicPointsTo<*mut u8>,
+        _msg: FrontMessage<*mut u8>,
+    ) -> (tracked bound: Self::PublishedParts) {
+        new_parts
     }
 
     closed spec fn staged_matches(
@@ -318,6 +393,7 @@ pub(super) proof fn pack_tagged_publish<T>(
     ensures
         TaggedSlot::<T>::packed_item(parts) == value,
         TaggedSlot::<T>::is_payload_word(FULL),
+        store.message_view.contains(TaggedSlot::<T>::parts_thread_view(parts)),
         TaggedSlot::<T>::packed_records(
             slots, index, parts, after_pt,
             FrontMessage { stamp: store.timestamp, word: FULL, message: store.message_view },
@@ -350,6 +426,7 @@ pub(super) proof fn pack_compact_publish<T: CompactPointer>(
     ensures
         PointerSlot::<T>::packed_item(parts) == value,
         PointerSlot::<T>::is_payload_word(raw),
+        store.message_view.contains(PointerSlot::<T>::parts_thread_view(parts)),
         PointerSlot::<T>::packed_records(
             slots, index, parts, after_pt,
             FrontMessage { stamp: store.timestamp, word: raw, message: store.message_view },
@@ -359,6 +436,49 @@ pub(super) proof fn pack_compact_publish<T: CompactPointer>(
     expose_staged_release(staged, raw, value);
     ThreadView::contains_trans(store.message_view, start, staged.thread_view());
     (staged, Ghost((store, after_pt.loc())))
+}
+
+pub(super) proof fn tagged_parts_to_readable<T>(
+    slots: Seq<TaggedSlot<T>>,
+    index: usize,
+    tracked parts: <TaggedSlot<T> as BoundedMpSlotSpec<T>>::PublishedParts,
+    point: AtomicPointsTo<u8>,
+    msg: FrontMessage<u8>,
+    tracked view: ViewSeen,
+) -> (tracked readable: super::tagged_payload::ReadableValue<T>)
+    requires
+        TaggedSlot::<T>::packed_records(slots, index, parts, point, msg),
+        view@.contains(TaggedSlot::<T>::parts_thread_view(parts)),
+    ensures
+        readable.matches(&slots[index as int], point),
+        readable.matches_slot(&slots[index as int]),
+        readable.item() == TaggedSlot::<T>::packed_item(parts),
+        readable.receipt().timestamp == msg.stamp,
+        readable.receipt().message_view == msg.message,
+{
+    let tracked perm = parts.0.into_inner(view);
+    super::tagged_payload::ReadableValue::from_value(&slots[index as int], point, parts.1@.0, perm)
+}
+
+pub(super) proof fn readable_to_tagged_parts<T>(
+    slots: Seq<TaggedSlot<T>>,
+    index: usize,
+    tracked readable: super::tagged_payload::ReadableValue<T>,
+    tracked view: &mut ViewSeen,
+) -> (tracked parts: <TaggedSlot<T> as BoundedMpSlotSpec<T>>::PublishedParts)
+    requires
+        index < slots.len(),
+        readable.matches_slot(&slots[index as int]),
+    ensures
+        final(view)@.contains(old(view)@),
+        final(view)@.contains(TaggedSlot::<T>::parts_thread_view(parts)),
+        TaggedSlot::<T>::repacked_matches(slots, index, parts, readable.item()),
+        TaggedSlot::<T>::packed_item(parts) == readable.item(),
+{
+    let tracked perm = readable.into_value(&slots[index as int]);
+    let tracked (va, next) = ViewAt::new_incl(perm, *view);
+    *view = next;
+    (va, Ghost((readable.receipt(), slots[index as int].state.loc())))
 }
 
 pub(super) trait TaggedStageExec<T>: BoundedMpSlotSpec<T> {
@@ -442,9 +562,6 @@ impl<T> BoundedMpSlotExec<T> for TaggedSlot<T> {
         proof_decl! {
             let tracked parts = _parts.get();
             let tracked view = _view.get();
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(
-                view@, _msg@.message, parts.0.thread_view(),
-            );
             let tracked mut perm = parts.0.into_inner(*view);
         }
         let value = {
@@ -504,9 +621,6 @@ impl<T: CompactPointer> BoundedMpSlotExec<T> for PointerSlot<T> {
         proof_decl! {
             let tracked parts = _parts.get();
             let tracked view = _view.get();
-            euhedral_weak_memory::thread_view::ThreadView::contains_trans(
-                view@, _msg@.message, parts.0.thread_view(),
-            );
             let tracked lease = parts.0.into_inner(*view);
             let tracked (vac, next) = ViewAt::new_incl((), *view);
             euhedral_weak_memory::thread_view::ThreadView::contains_trans(

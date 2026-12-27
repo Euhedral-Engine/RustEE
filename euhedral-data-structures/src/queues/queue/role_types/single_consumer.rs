@@ -269,4 +269,68 @@ pub(in crate::queues) proof fn append_dequeue_map<T, S: SlotStorage<T>>(
     }
 }
 
+pub(in crate::queues) proof fn append_dequeue_map_increasing<T, S: SlotStorage<T>>(
+    tracked first: &mut Map<int, SpscDequeue<T, S>>,
+    first_len: int,
+    tracked second: Map<int, SpscDequeue<T, S>>,
+    second_len: int,
+    reg: vstd::tokens::InstanceId,
+    second_base: int,
+)
+    requires
+        0 <= first_len,
+        0 <= second_len,
+        forall |i: int| #[trigger] old(first).contains_key(i) <==> 0 <= i < first_len,
+        forall |i: int| 0 <= i < first_len ==> (#[trigger] old(first)[i]).registry() == reg,
+        forall |i: int, j: int| 0 <= i < j < first_len ==>
+            (#[trigger] old(first)[i]).ticket() < (#[trigger] old(first)[j]).ticket(),
+        first_len > 0 && second_len > 0 ==> old(first)[first_len - 1].ticket() < second_base,
+        forall |i: int| #[trigger] second.contains_key(i) <==> 0 <= i < second_len,
+        forall |i: int| 0 <= i < second_len ==> {
+            let d = #[trigger] second[i];
+            &&& d.registry() == reg
+            &&& d.ticket() == second_base + i
+        },
+    ensures
+        forall |i: int| #[trigger] final(first).contains_key(i) <==> 0 <= i < first_len + second_len,
+        forall |i: int| 0 <= i < first_len ==> final(first)[i] == old(first)[i],
+        forall |i: int| 0 <= i < second_len ==> final(first)[first_len + i] == second[i],
+        forall |i: int| 0 <= i < first_len + second_len ==> (#[trigger] final(first)[i]).registry() == reg,
+        forall |i: int, j: int| 0 <= i < j < first_len + second_len ==>
+            (#[trigger] final(first)[i]).ticket() < (#[trigger] final(first)[j]).ticket(),
+    decreases second_len,
+{
+    if second_len > 0 {
+        let ghost orig_first = *first;
+        let tracked mut rest = second;
+        let tracked last = rest.tracked_remove(second_len - 1);
+        append_dequeue_map_increasing(first, first_len, rest, second_len - 1, reg, second_base);
+        let ghost before_ins = *first;
+        first.tracked_insert(first_len + second_len - 1, last);
+        assert forall |i: int| 0 <= i < second_len implies final(first)[first_len + i] == second[i] by {
+            if i < second_len - 1 {
+                assert(before_ins[first_len + i] == rest[i]);
+            }
+        };
+        assert forall |i: int, j: int| 0 <= i < j < first_len + second_len implies
+            (#[trigger] final(first)[i]).ticket() < (#[trigger] final(first)[j]).ticket() by {
+            if j == first_len + second_len - 1 {
+                assert(final(first)[j] == last);
+                if i < first_len {
+                    if i < first_len - 1 {
+                        assert(orig_first[i].ticket() < orig_first[first_len - 1].ticket());
+                    }
+                    assert(orig_first[first_len - 1].ticket() < second_base);
+                } else {
+                    let k = i - first_len;
+                    assert(before_ins[first_len + k] == rest[k]);
+                    assert(final(first)[i].ticket() == second_base + k);
+                }
+            } else {
+                assert(before_ins[i].ticket() < before_ins[j].ticket());
+            }
+        };
+    }
+}
+
 } // verus!

@@ -63,7 +63,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(start): Tracked<BoundedStart<T, S>>, Tracked(pending): Tracked<&Unpublished>
             -> prepared: Tracked<BoundedHandleStart<T, S>>
         requires
-            old(self).without_bounded_protocol(), old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
+            old(self).without_bounded_protocol(), old(self).without_mp_protocols(),
+            old(self).default_sentinel_namespaces(),
+            old(self).without_reader_enrollment(), old(self).without_writer_enrollment(),
             old(self).accepts_adoption(*pending), old(self).starts_bounded(capacity, start),
             0 < capacity <= usize::MAX,
             old(self).role_fields().consumer_flag().needs_initial_reader() == attach,
@@ -80,6 +82,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(self).ring_layout() == old(self).ring_layout(),
             final(self).bounded_capacity() == old(self).bounded_capacity(),
             final(self).role_fields().consumer_flag().checkout_id() == old(self).role_fields().consumer_flag().checkout_id(),
+            final(self).without_mc_reader_enrollment() == old(self).without_mc_reader_enrollment(),
             final(self).accepts_adoption(*pending), final(self).has_adoption_phase(),
         opens_invariants none
         no_unwind
@@ -103,12 +106,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let tracked prepared = BoundedHandleStart {
                     attached: Some(initial), checkout_seen: actors.slots_seen, words_seen: actors.words_seen,
                     allocation_seen: actors.allocation_seen, producer_startup, detached: None,
+                    mp_bundle: None,
                 };
                 (Some(protocol), prepared, Some(reader), Some(parked))
             } else {
                 let tracked prepared = BoundedHandleStart {
                     attached: None, checkout_seen: ViewSeen::new(), words_seen: ViewSeen::new(), allocation_seen: ViewSeen::new(),
-                    producer_startup: ViewSeen::new(), detached: Some(start),
+                    producer_startup: ViewSeen::new(), detached: Some(start), mp_bundle: None,
                 };
                 (None, prepared, None, None)
             };

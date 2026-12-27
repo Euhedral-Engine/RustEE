@@ -32,10 +32,25 @@ impl Config {
     #[verifier::type_invariant]
     closed spec fn capacity_matches_mode(&self) -> bool {
         &&& self.valid_credit_window()
+        &&& self.batch_limit() > 0
         &&& self.bounded_mode() ==> self.credit_window() as int == 2 * self.configured_capacity() as int
         &&& !self.bounded_mode() ==> self.configured_capacity() == u64::MAX
             && self.credit_window() as int == 2 * (self.ring_layout().slots() as int - 1)
     }
+
+    pub(super) closed spec fn with_batch_limit(self, batch: u64) -> Self {
+        Self { max_consume_batch: batch, ..self }
+    }
+
+    pub(super) proof fn with_batch_limit_fields(self, batch: u64)
+        ensures
+            self.with_batch_limit(batch).batch_limit() == batch,
+            self.with_batch_limit(batch).ring_layout() == self.ring_layout(),
+            self.with_batch_limit(batch).credit_window() == self.credit_window(),
+            self.with_batch_limit(batch).bounded_mode() == self.bounded_mode(),
+            self.with_batch_limit(batch).configured_capacity() == self.configured_capacity(),
+            self.with_batch_limit(batch).valid_credit_window() == self.valid_credit_window(),
+    {}
 
     pub(in crate::queues) open spec fn valid_credit_window(&self) -> bool {
         let window = self.credit_window() as int;
@@ -127,16 +142,21 @@ impl Config {
 
     #[inline]
     pub(super) fn max_consume_batch(&self) -> (batch: u64)
-        ensures batch == self.batch_limit(),
+        ensures
+            batch == self.batch_limit(),
+            batch > 0,
         opens_invariants none
         no_unwind
     {
+        proof { use_type_invariant(self); }
         self.max_consume_batch
     }
 
     #[inline]
     pub(super) fn set_max_consume_batch(&mut self, batch: u64)
+        requires batch > 0,
         ensures
+            *final(self) == old(self).with_batch_limit(batch),
             final(self).batch_limit() == batch,
             final(self).configured_capacity() == old(self).configured_capacity(),
             final(self).ring_layout() == old(self).ring_layout(),

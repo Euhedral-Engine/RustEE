@@ -17,7 +17,7 @@ use crate::queues::queue_utils::RESIZING;
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::obs_floor;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
-    ConsumerCursor, CycleObserver, LiveShared,
+    ConsumerCursor, CycleObserver, LiveShared, mp_entry_right_monotonic,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt};
@@ -89,7 +89,6 @@ impl<T, S: LiveConsume<T>> Core<T, S> {
             final(cursor).head_tok@.head_tip == old(cursor).head_tok@.head_tip,
             final(cursor).head_tok@.head_pos == old(cursor).head_tok@.head_pos,
             final(cursor).head_tok@.head_view == old(cursor).head_tok@.head_view,
-            final(cursor).head_tok@.cycle_floor == old(cursor).head_tok@.cycle_floor,
             !(step.item.is_some() && step.crossed),
             shared.constant().words.bounded() ==> {
                 &&& final(cursor).gen_receipt == old(cursor).gen_receipt
@@ -142,6 +141,12 @@ impl<T, S: LiveConsume<T>> Core<T, S> {
                 ThreadView::contains_trans(view@, before_all, cursor.head_tok@.gen_cover_view);
                 ThreadView::contains_trans(view@, before_all, cursor.reader@.floor);
                 ThreadView::contains_trans(view@, before_all, cursor.gen_receipt.1@.1.owner.1@.initialized_at());
+                if !key.words.bounded() {
+                    mp_entry_right_monotonic(
+                        cursor.entry.unwrap(), cursor.gen_receipt.1@.1, key.words.head(), before_all, view@,
+                    );
+                    ThreadView::contains_trans(view@, before_all, cursor.give.unwrap()@.view);
+                }
                 assert forall |i: usize| i < key.slots && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
                     view@.contains(cursor.head_tok@.gen_vacated[i].seen) by {
                     ThreadView::contains_trans(view@, before_all, cursor.head_tok@.gen_vacated[i].seen);
@@ -162,6 +167,12 @@ impl<T, S: LiveConsume<T>> Core<T, S> {
             ThreadView::contains_trans(after_tail, before_all, cursor.head_tok@.gen_cover_view);
             ThreadView::contains_trans(after_tail, before_all, cursor.reader@.floor);
             ThreadView::contains_trans(after_tail, before_all, old_meta.owner.1@.initialized_at());
+            if !key.words.bounded() {
+                mp_entry_right_monotonic(
+                    cursor.entry.unwrap(), old_meta, key.words.head(), before_all, after_tail,
+                );
+                ThreadView::contains_trans(after_tail, before_all, cursor.give.unwrap()@.view);
+            }
             assert forall |i: usize| i < key.slots && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
                 after_tail.contains(cursor.head_tok@.gen_vacated[i].seen) by {
                 ThreadView::contains_trans(after_tail, before_all, cursor.head_tok@.gen_vacated[i].seen);
@@ -251,6 +262,11 @@ impl<T, S: LiveConsume<T>> Core<T, S> {
                 ThreadView::contains_trans(after_link, after_step, cursor.head_tok@.gen_cover_view);
                 ThreadView::contains_trans(after_link, after_step, cursor.reader@.floor);
                 ThreadView::contains_trans(after_link, after_step, cursor.gen_receipt.1@.1.owner.1@.initialized_at());
+                mp_entry_right_monotonic(
+                    cursor.entry.unwrap(), cursor.gen_receipt.1@.1, key.words.head(), after_step, after_link,
+                );
+                ThreadView::contains_trans(after_link, after_step, after_tail);
+                ThreadView::contains_trans(after_link, after_tail, cursor.give.unwrap()@.view);
                 assert forall |i: usize| i < key.slots && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
                     after_link.contains(cursor.head_tok@.gen_vacated[i].seen) by {
                     ThreadView::contains_trans(after_link, after_step, cursor.head_tok@.gen_vacated[i].seen);

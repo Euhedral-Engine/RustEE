@@ -161,35 +161,71 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Single, S> {
 }
 
 impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Multi, S> {
-    open spec fn sink_ready(&self, _view: ThreadView) -> bool {
-        true
+    open spec fn sink_ready(&self, view: ThreadView) -> bool {
+        self.mp_sink_ready(view)
+    }
+
+    open spec fn sink_budget(&self) -> Option<nat> {
+        if self.mp_sink_attached() {
+            Some(self.mp_sink_budget() / 2)
+        } else {
+            Some(0)
+        }
     }
 
     open spec fn sink_always_accepts(&self) -> bool {
-        false
+        self.mp_sink_attached() && !self.mp_sink_session().is_bounded()
     }
 
     open spec fn sink_accepted(
-        _old_self: &Self,
-        _new_self: &Self,
-        _item: T,
-        _old_view: ThreadView,
-        _new_view: ThreadView,
+        old_self: &Self,
+        new_self: &Self,
+        item: T,
+        old_view: ThreadView,
+        new_view: ThreadView,
     ) -> bool {
-        true
+        &&& old_self.mp_sink_attached()
+        &&& new_self.mp_sink_attached()
+        &&& new_self.same_handle_as(old_self)
+        &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
+        &&& new_self.mp_sink_session() == old_self.mp_sink_session()
+        &&& new_self.mp_sink_observer() == old_self.mp_sink_observer()
+        &&& old_self.mp_sink_budget() >= 2
+        &&& new_self.mp_sink_budget() == (old_self.mp_sink_budget() - 2) as nat
+        &&& new_self.mp_sink_count() == old_self.mp_sink_count() + 1
+        &&& (forall |i: int| i != old_self.mp_sink_count() as int ==>
+            #[trigger] new_self.mp_sink_receipt_at(i) == old_self.mp_sink_receipt_at(i))
+        &&& new_self.mp_sink_receipt_at(old_self.mp_sink_count() as int) matches Some(r) && {
+            &&& old_self.mp_sink_session().published_offer(&r, item)
+            &&& r.item() == Some(item)
+            &&& r.started_at() == old_view
+            &&& r.completed_at() == new_view
+            &&& 0 <= r.slot_position()
+        }
     }
 
     open spec fn sink_refused(
-        _old_self: &Self,
-        _new_self: &Self,
+        old_self: &Self,
+        new_self: &Self,
         _item: T,
         _old_view: ThreadView,
         _new_view: ThreadView,
     ) -> bool {
-        true
+        &&& old_self.mp_sink_attached()
+        &&& new_self.mp_sink_attached()
+        &&& old_self.mp_sink_session().is_bounded()
+        &&& new_self.same_handle_as(old_self)
+        &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
+        &&& new_self.mp_sink_session() == old_self.mp_sink_session()
+        &&& new_self.mp_sink_observer() == old_self.mp_sink_observer()
+        &&& new_self.mp_sink_budget() == old_self.mp_sink_budget()
+        &&& new_self.mp_sink_count() == old_self.mp_sink_count()
+        &&& (forall |i: int| #[trigger] new_self.mp_sink_receipt_at(i) == old_self.mp_sink_receipt_at(i))
     }
 
-    proof fn sink_ready_later(&self, _before: ThreadView, _after: ThreadView) {}
+    proof fn sink_ready_later(&self, before: ThreadView, after: ThreadView) {
+        self.mp_sink_ready_later(before, after);
+    }
 }
 
 /// Transfers into a [`Vec`] append every moved item in FIFO order.
@@ -474,6 +510,158 @@ proof fn producer_transfer_advances_trace<T, S: SlotStorage<T>>(
             }
             assert(final_sink.enqueued_ticket(initial.spsc_ticket() + i)
                 == trace.states[n + 1].enqueued_ticket(initial.spsc_ticket() + i));
+        };
+    }
+}
+
+/// Transfers into a multi-producer [`Producer`] preserve handle, session, and observer identity,
+/// deduct `2 * items.len()` from the attached cycle budget, and record an authentic
+/// [`MpOfferReceipt`](crate::queues::MpOfferReceipt) for every transferred item in order.
+pub proof fn mp_producer_transfer_publishes<T, S: SlotStorage<T>>(
+    initial: Producer<T, Multi, S>,
+    final_sink: Producer<T, Multi, S>,
+    items: Seq<T>,
+)
+    requires
+        initial.mp_sink_attached(),
+        sink_transferred_from(initial, final_sink, items),
+    ensures
+        final_sink.mp_sink_attached(),
+        final_sink.same_handle_as(&initial),
+        final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        final_sink.mp_sink_session() == initial.mp_sink_session(),
+        final_sink.mp_sink_observer() == initial.mp_sink_observer(),
+        initial.mp_sink_budget() >= (2 * items.len()) as nat,
+        final_sink.mp_sink_budget() == (initial.mp_sink_budget() - (2 * items.len()) as nat) as nat,
+        final_sink.mp_sink_count() == initial.mp_sink_count() + items.len(),
+        forall |i: int| !(initial.mp_sink_count() as int <= i < initial.mp_sink_count() as int + items.len()) ==>
+            #[trigger] final_sink.mp_sink_receipt_at(i) == initial.mp_sink_receipt_at(i),
+        forall |i: int| 0 <= i < items.len() ==> {
+            let r_opt = #[trigger] final_sink.mp_sink_receipt_at(initial.mp_sink_count() as int + i);
+            &&& r_opt matches Some(r)
+            &&& initial.mp_sink_session().published_offer(&r, items[i])
+            &&& r.item() == Some(items[i])
+            &&& 0 <= r.slot_position()
+        },
+{
+    let trace = choose |trace: TransferTrace<T, Producer<T, Multi, S>>|
+        #[trigger] sink_transferred(initial, final_sink, items, trace);
+    mp_producer_transfer_publishes_trace(initial, final_sink, items, trace);
+}
+
+/// Transfers into a multi-producer [`Producer`] whose step views are covered by `final_view`
+/// also establish `final_view.contains(r.completed_at())` for every transferred receipt.
+pub proof fn mp_producer_transfer_published_views<T, S: SlotStorage<T>>(
+    initial: Producer<T, Multi, S>,
+    final_sink: Producer<T, Multi, S>,
+    items: Seq<T>,
+    trace: TransferTrace<T, Producer<T, Multi, S>>,
+    final_view: ThreadView,
+)
+    requires
+        initial.mp_sink_attached(),
+        sink_transferred(initial, final_sink, items, trace),
+        forall |i: int| 0 <= i < items.len() ==>
+            final_view.contains((#[trigger] trace.step_views[i]).1),
+    ensures
+        final_sink.mp_sink_attached(),
+        final_sink.same_handle_as(&initial),
+        final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        final_sink.mp_sink_session() == initial.mp_sink_session(),
+        final_sink.mp_sink_observer() == initial.mp_sink_observer(),
+        initial.mp_sink_budget() >= (2 * items.len()) as nat,
+        final_sink.mp_sink_budget() == (initial.mp_sink_budget() - (2 * items.len()) as nat) as nat,
+        final_sink.mp_sink_count() == initial.mp_sink_count() + items.len(),
+        forall |i: int| !(initial.mp_sink_count() as int <= i < initial.mp_sink_count() as int + items.len()) ==>
+            #[trigger] final_sink.mp_sink_receipt_at(i) == initial.mp_sink_receipt_at(i),
+        forall |i: int| 0 <= i < items.len() ==> {
+            let r_opt = #[trigger] final_sink.mp_sink_receipt_at(initial.mp_sink_count() as int + i);
+            &&& r_opt matches Some(r)
+            &&& initial.mp_sink_session().published_offer(&r, items[i])
+            &&& r.item() == Some(items[i])
+            &&& 0 <= r.slot_position()
+            &&& final_view.contains(r.completed_at())
+        },
+{
+    mp_producer_transfer_publishes_trace(initial, final_sink, items, trace);
+    assert forall |i: int| 0 <= i < items.len() implies {
+        let r_opt = #[trigger] final_sink.mp_sink_receipt_at(initial.mp_sink_count() as int + i);
+        &&& r_opt matches Some(r)
+        &&& final_view.contains(r.completed_at())
+    } by {
+        let step_view = trace.step_views[i];
+        let r = final_sink.mp_sink_receipt_at(initial.mp_sink_count() as int + i).unwrap();
+        assert(r.completed_at() == step_view.1);
+    };
+}
+
+proof fn mp_producer_transfer_publishes_trace<T, S: SlotStorage<T>>(
+    initial: Producer<T, Multi, S>,
+    final_sink: Producer<T, Multi, S>,
+    items: Seq<T>,
+    trace: TransferTrace<T, Producer<T, Multi, S>>,
+)
+    requires
+        initial.mp_sink_attached(),
+        sink_transferred(initial, final_sink, items, trace),
+    ensures
+        final_sink.mp_sink_attached(),
+        final_sink.same_handle_as(&initial),
+        final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        final_sink.mp_sink_session() == initial.mp_sink_session(),
+        final_sink.mp_sink_observer() == initial.mp_sink_observer(),
+        initial.mp_sink_budget() >= (2 * items.len()) as nat,
+        final_sink.mp_sink_budget() == (initial.mp_sink_budget() - (2 * items.len()) as nat) as nat,
+        final_sink.mp_sink_count() == initial.mp_sink_count() + items.len(),
+        forall |i: int| !(initial.mp_sink_count() as int <= i < initial.mp_sink_count() as int + items.len()) ==>
+            #[trigger] final_sink.mp_sink_receipt_at(i) == initial.mp_sink_receipt_at(i),
+        forall |i: int| 0 <= i < items.len() ==> {
+            let r_opt = #[trigger] final_sink.mp_sink_receipt_at(initial.mp_sink_count() as int + i);
+            &&& r_opt matches Some(r)
+            &&& initial.mp_sink_session().published_offer(&r, items[i])
+            &&& r.item() == Some(items[i])
+            &&& 0 <= r.slot_position()
+            &&& r.completed_at() == trace.step_views[i].1
+        },
+    decreases items.len(),
+{
+    if items.len() == 0 {
+        if trace.refused.is_none() {
+            initial.same_handle_refl();
+        }
+    } else {
+        let n = (items.len() - 1) as int;
+        let step_view = trace.step_views[n];
+        assert(Producer::<T, Multi, S>::sink_accepted(
+            &trace.states[n], &trace.states[n + 1], items[n], step_view.0, step_view.1,
+        ));
+        let prefix = TransferTrace {
+            states: trace.states.subrange(0, n + 1),
+            step_views: trace.step_views.subrange(0, n),
+            refused: None,
+        };
+        assert(sink_transferred(initial, trace.states[n], items.subrange(0, n), prefix));
+        mp_producer_transfer_publishes_trace(initial, trace.states[n], items.subrange(0, n), prefix);
+        trace.states[n + 1].same_handle_trans(&trace.states[n], &initial);
+        if trace.refused.is_some() {
+            final_sink.same_handle_trans(&trace.states[n + 1], &initial);
+        }
+        assert forall |i: int| 0 <= i < items.len() implies {
+            let r_opt = #[trigger] final_sink.mp_sink_receipt_at(initial.mp_sink_count() as int + i);
+            &&& r_opt matches Some(r)
+            &&& initial.mp_sink_session().published_offer(&r, items[i])
+            &&& r.item() == Some(items[i])
+            &&& 0 <= r.slot_position()
+            &&& r.completed_at() == trace.step_views[i].1
+        } by {
+            if i < n {
+                assert(prefix.step_views[i] == trace.step_views[i]);
+                assert(initial.mp_sink_count() as int + i != trace.states[n].mp_sink_count() as int);
+                assert(trace.states[n + 1].mp_sink_receipt_at(initial.mp_sink_count() as int + i)
+                    == trace.states[n].mp_sink_receipt_at(initial.mp_sink_count() as int + i));
+            }
+            assert(final_sink.mp_sink_receipt_at(initial.mp_sink_count() as int + i)
+                == trace.states[n + 1].mp_sink_receipt_at(initial.mp_sink_count() as int + i));
         };
     }
 }

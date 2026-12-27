@@ -710,6 +710,7 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
                 S::physical_cell(self.identity(stamp).chunk_value().slot_values()[key.index(old(life).end) as int]),
         ensures
             final(life).valid(), final(life).key == old(life).key, final(life).instance == old(life).instance,
+            final(life).loaned_word == old(life).loaned_word,
             final(life).consumed == old(life).consumed, final(life).end == old(life).end + 1, final(life).frozen.is_none(),
             final(life).points == old(life).points, final(life).empties == old(life).empties,
             final(life).messages == old(life).messages,
@@ -761,6 +762,7 @@ impl<T, S: SlotStorage<T>> ChunkGenerations<T, S> {
                 S::physical_cell(self.identity(stamp).chunk_value().slot_values()[key.index(old(life).end) as int]),
         ensures
             final(life).valid(), final(life).key == old(life).key, final(life).instance == old(life).instance,
+            final(life).loaned_word == old(life).loaned_word,
             final(life).consumed == old(life).consumed, final(life).end == old(life).end + 1, final(life).frozen.is_none(),
             final(life).points == old(life).points, final(life).empties == old(life).empties,
             final(life).messages == old(life).messages,

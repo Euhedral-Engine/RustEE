@@ -7,11 +7,14 @@ one exclusive release right from the flag. A failed attempt leaves the
 flag and release right untouched. A Release store consumes the right and
 makes it available to the next successful consumer.
 
-A regular operation releases its claim when its guard drops. A partition
-clear transfers the right into its acquired prefix. It acquires the full
-prefix before discarding any items and releases precisely the acquired
-claims on refusal or unwind. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
-still ties those rights to the native queue and invokes its discard.
+A regular operation releases its claim when its guard drops, or explicitly
+through `finish_consumer_lock_with_right` on normal return. A partition clear
+transfers the right into its acquired prefix. It acquires the full prefix before
+discarding any items and releases precisely the acquired claims on refusal or
+unwind. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
+verifies `discard_claimed` directly over `Core::sc_drain` across SPSC, live
+multi-producer, and bounded multi-producer protocols while keeping only the
+one-element slice and empty-guard disposal helpers trusted.
 
 A [clear receipt](../../src/queues/queue/consumer_claims.rs) records the
 completed drain or the claim flag that refused the attempt. Clearing a set
@@ -23,9 +26,14 @@ one acquired with the claim. On refusal these stores cover exactly
 the acquired prefix. On success they cover every queue.
 
 The [checked release](../../src/queues/consumer_claim.rs) consumes the
-claim's right. The native drain under that claim, the one-element slice
-and the disposal of the empty guard remain trusted. The native Drop hook
-runs the checked release loop during unwinding.
+claim's right. Both `discard_claimed` and the multi-consumer handle methods in
+[mpmc.rs](../../src/queues/queue/mpmc.rs) (`poll`, `peek_with`, `drain`,
+`drain_all`, `drain_while`, and `with_max_consume_batch`) are verified directly
+over `Core::try_acquire_consumer_lock_at` and `Core::sc_{poll, peek, drain}` with zero
+extra runtime branches or state. The one-element slice, the disposal of the
+empty guard, the unique-owner `Arc::get_mut` batch setter in
+[trusted_drop.rs](../../src/queues/core/trusted_drop.rs), and the native Drop
+hooks during unwinding remain trusted.
 
 A receipt is a tracked value, and a tracked value may be dropped. A body that
 takes the claim, loses it, and then returns a second refusal in its place
@@ -43,9 +51,14 @@ queued.
 encoding used by native slot reads. Address zero is empty,
 address one is a link, and every non-null aligned payload address is full.
 
-The claim proof covers the flag and its release right. Slot ownership,
-publication, FIFO order, links, and chunk reclamation remain concurrent
-queue obligations.
+The [queue core](../../src/queues/core.rs) and
+[multi-consumer adapters](../../src/queues/queue/mpmc.rs) prove slot
+ownership, publication authentication, FIFO ticket/position ordering across
+batches, non-blocking lock refusal, `LINK` traversal, and chunk reclamation
+across SPSC, MPSC, SPMC, and MPMC queues (both bounded and growing, and both
+`TaggedSlot<T>` and `PointerSlot<T>`). Exclusive `Core::drop` teardown and
+implicit Drop execution during unwinding remain trusted in
+[trusted_drop.rs](../../src/queues/core/trusted_drop.rs).
 
 ## Single-consumer head
 
@@ -71,11 +84,13 @@ when a batch ends, so a callback can run before producers see the space
 it freed.
 
 Following a LINK changes chunks and retries the same logical position.
-The [native schedules](../../tests/unit/queues/chunk.rs) let peek, poll
-and drain each cross first while the successor's first item is unpublished.
-They also check that consumers stop at a gap even if a later item is ready.
-Both slot representations run with and without pooling.
-The checked head steps do not prove the growing selection loop.
+`Core::sc_slot_select`, `Core::sc_slot_select_step`, and
+`Core::sc_advance_chunk_unified` prove the bounded two-iteration growing
+selection loop and successor handoff for both single-producer and
+multi-producer growing queues. The [native schedules](../../tests/unit/queues/chunk.rs)
+also exercise peek, poll, and drain crossing while the successor's first item is
+unpublished, and check that consumers stop at a gap even if a later item is
+ready. Both slot representations run with and without pooling.
 
 A single producer can publish its slots before
 committing the tail. A multi-producer claim advances the tail before the
@@ -93,11 +108,11 @@ marker Release. A pre-entered multi-producer successor gets only the
 Relaxed marker read. The cursor carries the boundary write stamp forward
 to the next head publication.
 
-The [queue core](../../src/queues/core.rs) supplies the requested limit,
-slot availability, successful slot reads and takes, and callback and sink
-outcomes. After a normal refusal, Core restores the returned item to its
-slot, rolls back the cursor, and exits the loop. The caller supplies the
-sole consumer's head right and view, holds the successor link and marker,
-and carries the latest write into a subsequent consumer's view via the
-role handoff. The checked head steps cover normal progress. Slot and
-chunk lifetime and implicit Drop during unwind remain caller obligations.
+The [queue core](../../src/queues/core.rs) (`sc_poll`, `sc_peek`, `sc_drain`,
+`sc_transfer`, `size_long`, `try_acquire_consumer_lock_at`, `with_consumer_lock`)
+discharges slot availability, slot reads and takes, callback and sink outcomes,
+and rollback on normal sink refusal inside Verus across SPSC, live
+multi-producer, and stationary bounded multi-producer protocols. Implicit Drop
+of `ConsumerLock`, `HeadCommit`, `BoundedHeadCommit`, and `Core` during unwind
+or final destruction lives in the pinned trusted module
+[trusted_drop.rs](../../src/queues/core/trusted_drop.rs).

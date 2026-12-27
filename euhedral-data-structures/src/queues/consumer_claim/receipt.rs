@@ -3,7 +3,7 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::compact_payload::ParkingMark;
-use crate::queues::{ReleaseHistory, ReleaseObservation};
+use crate::queues::{ReleaseHistory, ReleaseObservation, ReleaseViewToken};
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, StoreData, UpdateData};
@@ -32,6 +32,7 @@ pub tracked struct FlagReleased {
     ghost store: StoreData,
     tracked history: ReleaseHistory,
     tracked entry: ReleaseObservation,
+    tracked view_tok: ReleaseViewToken,
 }
 
 impl FlagReleased {
@@ -60,9 +61,23 @@ impl FlagReleased {
 
     pub(in crate::queues) closed spec fn history(&self) -> InstanceId { self.history.id() }
 
+    pub(in crate::queues) closed spec fn monotonic(&self) -> bool { self.history.monotonic() }
+
     #[verifier::type_invariant]
     spec fn recorded(&self) -> bool {
-        self.entry.instance_id() == self.history() && self.entry.element().0 == self.store().timestamp
+        &&& self.entry.instance_id() == self.history()
+        &&& self.entry.element().0 == self.store().timestamp
+        &&& self.view_tok.instance_id() == self.history()
+        &&& self.view_tok.element() == (self.store().timestamp, self.store().message_view)
+    }
+
+    pub(super) proof fn borrow_view_tok(tracked &self) -> (tracked tok: &ReleaseViewToken)
+        ensures
+            tok.instance_id() == self.history(),
+            tok.element() == (self.store().timestamp, self.store().message_view),
+    {
+        use_type_invariant(self);
+        &self.view_tok
     }
 
     pub(in crate::queues) proof fn agrees(tracked &self, tracked read: &ReleaseObservation)
@@ -75,14 +90,32 @@ impl FlagReleased {
         self.history.agrees(self.entry.element(), read.element(), &self.entry, read);
     }
 
+    pub(super) proof fn order_before(tracked &self, tracked read: &ReleaseObservation)
+        requires
+            self.monotonic(),
+            read.instance_id() == self.history(),
+            self.store().timestamp <= read.element().0,
+            self.spsc_progress().is_some(),
+            read.element().1@.1.is_some(),
+        ensures
+            self.spsc_progress().unwrap().0 <= read.element().1@.1.unwrap().0,
+    {
+        use_type_invariant(self);
+        self.history.ordered(self.entry.element(), read.element(), &self.entry, read);
+    }
+
     /// Minted while the invariant is open, from the points-to before and after the release store.
+    #[allow(clippy::too_many_arguments, reason = "proof-only receipt constructor")]
     pub(super) proof fn mint<V>(
         tracked authority: &GhostVarAuth<V>, role: Option<Loc>, acquired: nat,
         before: AtomicPointsTo<bool>, after: AtomicPointsTo<bool>, old_view: ThreadView, new_view: ThreadView,
         store: StoreData, tracked history: &ReleaseHistory, tracked entry: ReleaseObservation,
+        tracked view_tok: ReleaseViewToken,
     ) -> (tracked receipt: Self)
         requires
             entry.instance_id() == history.id(), entry.element().0 == store.timestamp,
+            view_tok.instance_id() == history.id(),
+            view_tok.element() == (store.timestamp, store.message_view),
             before.hist().is_max_timestamp(acquired),
             before.hist().get_value(acquired) == Some(true),
             acquired < store.timestamp,
@@ -92,10 +125,11 @@ impl FlagReleased {
             receipt.flag() == authority.id(), receipt.role() == role, receipt.cell() == after.loc(),
             receipt.acquired() == acquired,
             receipt.store() == store, receipt.history() == history.id(),
+            receipt.monotonic() == history.monotonic(),
             receipt.parked() == entry.element().1@.0,
             receipt.spsc_progress() == entry.element().1@.1,
     {
-        Self { flag: authority.id(), role, cell: after.loc(), acquired, store, history: history.clone(), entry }
+        Self { flag: authority.id(), role, cell: after.loc(), acquired, store, history: history.clone(), entry, view_tok }
     }
 }
 

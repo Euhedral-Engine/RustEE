@@ -9,6 +9,7 @@ pub(in crate::queues) use handles::{
     BoundedActors, BoundedHandleStart, bounded_slot_namespace, initial_producer_state,
 };
 
+use super::mp_protocol::MpStartBundle;
 use super::{Config, Core, FirstChunkBinding, FirstChunkSlots, QueueWord, RecyclerStart};
 use crate::queues::WriterLease;
 use crate::queues::chunk::bounded_mp_slot::LinkWord;
@@ -89,6 +90,7 @@ pub tracked struct GrowingDetached<T, S: SlotStorage<T>> {
 #[verifier::reject_recursive_types(S)]
 pub tracked struct GrowingStart<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked detached: Option<GrowingDetached<T, S>>,
+    pub(in crate::queues) tracked mp_bundle: Option<MpStartBundle<T, S>>,
     pub(in crate::queues) tracked identity: CoreIdentity,
 }
 
@@ -114,8 +116,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& start.identity.valid()
         &&& start.identity.id() == self.identity()
         &&& match start.detached {
-            Some(detached) => self.starts_growing_detached(mp, max, detached),
-            None => !mp && self.growing_spsc_ready(max),
+            Some(detached) => start.mp_bundle.is_none() && self.starts_growing_detached(mp, max, detached),
+            None => if mp {
+                &&& self.growing_mp_ready(max)
+                &&& start.mp_bundle matches Some(bundle)
+                    && bundle.matches_protocol(self.mp_protocol_opt().unwrap())
+            } else {
+                &&& start.mp_bundle.is_none()
+                &&& self.growing_spsc_ready(max)
+            },
         }
     }
 }
@@ -252,6 +261,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& seen@.contains(before) && seen@.contains(lease.initialized_at())
         &&& lease.binds(first.0@.pointer()) && lease.chunk_value().slot_values() == first.0@.slot_values()
         &&& lease.chunk_value().entry_location() == owner.entry_location() && lease.chunk_value().terminal_empty()
+        &&& lease.chunk_value().recycle_view().is_none()
         &&& front.id() == self.head_chunk_id() && *front.value() == first.0@.pointer()
         &&& next.loc() == lease.chunk_value().successor_location()
         &&& next.hist().is_singleton(vacant@, (ptr::null_mut::<Chunk<T, S>>(), next.hist().thread_view(vacant@)))
@@ -466,6 +476,7 @@ pub(super) type BuildOut<T, S> = (
     Tracked<Option<ReaderLease>>,
     Tracked<Option<WriterLease>>,
     Tracked<Option<RawBuildDetached<T, S>>>,
+    Tracked<Option<MpStartBundle<T, S>>>,
     Tracked<ViewSeen>,
     Tracked<Unpublished>,
     Tracked<Checkout>,

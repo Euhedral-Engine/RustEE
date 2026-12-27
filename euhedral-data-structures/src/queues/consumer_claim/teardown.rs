@@ -247,7 +247,7 @@ impl QueueClaim {
             let tracked shared = self.invariant.borrow_mut().tracked_take();
             let tracked state = shared.into_inner();
             let tracked (points, ((authority, available), (reader, ((enrolled, pending), writer)))) = state;
-            let ghost (latest, locked, view, enrolled_id, parking_id) = authority@;
+            let ghost (latest, locked, view, enrolled_id, parking_id, _) = authority@;
             if enrollment.is_some() {
                 let tracked witness = enrollment.tracked_unwrap();
                 witness.binding();

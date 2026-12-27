@@ -122,7 +122,7 @@ pub(in crate::queues::chunk) proof fn expose_compact_link_constants<T: CompactPo
 
 /// Publishes the LINK marker of one vacant slot.
 pub(in crate::queues) trait LinkPublisher: LinkWord {
-    #[allow(clippy::too_many_arguments, clippy::type_complexity, reason = "the ghost receipts erase from the plain build")]
+    #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity, reason = "the ghost receipts erase from the plain build; exercised by linked_handoff proof")]
     unsafe fn publish_linked<C>(
         &self,
         Tracked(shared): Tracked<&Exchange<C, Self::MarkerWord>>,

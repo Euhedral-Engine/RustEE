@@ -500,7 +500,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
     }
     proof_decl! { let tracked gd; let tracked _gd_emp; }
     let gpolled = {
-        proof_with! { Tracked(&mut gc_view) => (Tracked(gd), Tracked(_gd_emp)) }
+        proof_with! { Tracked(&mut gc_view) => (Tracked(gd), Tracked(_gd_emp), _, _) }
         c2.poll()
     };
     proof! {
@@ -585,7 +585,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
     }
     proof_decl! { let tracked pd; let tracked _pd_emp; }
     let ppolled = {
-        proof_with! { Tracked(&mut pc_view) => (Tracked(pd), Tracked(_pd_emp)) }
+        proof_with! { Tracked(&mut pc_view) => (Tracked(pd), Tracked(_pd_emp), _, _) }
         c2.poll()
     };
     proof! {
@@ -673,7 +673,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         }
         proof_decl! { let tracked bd; let tracked _bd_emp; }
         let bpolled = {
-            proof_with! { Tracked(&mut bc_view) => (Tracked(bd), Tracked(_bd_emp)) }
+            proof_with! { Tracked(&mut bc_view) => (Tracked(bd), Tracked(_bd_emp), _, _) }
             c2.poll()
         };
         proof! {
@@ -761,7 +761,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         }
         proof_decl! { let tracked bpd; let tracked _bpd_emp; }
         let bppolled = {
-            proof_with! { Tracked(&mut bpc_view) => (Tracked(bpd), Tracked(_bpd_emp)) }
+            proof_with! { Tracked(&mut bpc_view) => (Tracked(bpd), Tracked(_bpd_emp), _, _) }
             c2.poll()
         };
         proof! {

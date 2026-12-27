@@ -19,6 +19,7 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 use vstd::resource::Loc;
+use vstd::resource::frac_opt::Frac;
 
 verus! {
 
@@ -43,6 +44,13 @@ pub(in crate::queues) tracked struct Pending<S: FrontWord, C: Allocation<S>> {
     pub tracked grant: (SlotGrant<C::Lease>, S::Vacancy),
     pub tracked receipt: C::GenReceipt,
     pub ghost offset: int,
+}
+
+#[verifier::reject_recursive_types(S)]
+#[verifier::reject_recursive_types(C)]
+pub(in crate::queues) tracked struct MpLinkRequest<S: FrontWord, C: Allocation<S>> {
+    pub tracked share: Frac<C::Lease>,
+    pub tracked payload: C::LinkPayload,
 }
 
 #[verifier::reject_recursive_types(S)]
@@ -97,7 +105,7 @@ impl<T, S: SlotStorage<T>> Prefix<T, S> {
         let p = self.first() + offset;
         &&& super::occurrence(event, self.batch.0, self.generation, offset, p,
             self.batch.4[p].0.right().mark.id(), self.input[index])
-        &&& super::authenticated::<T, S, Chunk<T, S>>(self.shared.constant(), event, self.generation, p,
+        &&& super::authenticated::<T, S, Chunk<T, S>>(Some(self.shared.constant()), event, self.generation, p,
             self.batch.4[p].0.right().mark.id(), self.input[index], event.auth.0.1@.4)
         &&& seen.contains(event.auth.0.1@.4)
     }

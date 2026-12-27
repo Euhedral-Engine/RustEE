@@ -5,20 +5,19 @@
 #[cfg(verus_keep_ghost)]
 pub mod session;
 
-use super::{Consumer, Multi, Producer, Role, SlotStorage};
-use crate::queues::chunk::mp_consume::LiveConsume;
+use super::{Multi, Producer, SlotStorage};
+pub(in crate::queues) use crate::queues::erased_queue_types::MpSinkAttachment;
+#[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::INCREMENT;
 #[cfg(verus_keep_ghost)]
 pub use session::{
-    MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpFillReceipt,
+    MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt,
 };
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::LiveWitness;
-#[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::exact_wrapping_credit;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 
@@ -76,7 +75,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             self.bind_arc();
             session.open_producer_call(self, observer, budget, view@);
             let tracked ring = match &session.ring {
-                Some(r) => Some(r),
+                Some(r) => Some(r.borrow()),
                 None => None,
             };
             let tracked mut witness: LiveWitness<T, S> = None;
@@ -86,7 +85,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         }
         // SAFETY: a queue with multiple producers never uses the single-producer methods.
         let result = unsafe {
-            proof_with! { Tracked(&session.shared), Tracked(ring), Tracked(&observer.inner),
+            proof_with! { Tracked(session.shared.borrow()), Tracked(ring), Tracked(&observer.inner),
             Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
             => (Tracked(event), Tracked(start_bound), Tracked(end_read)) }
             self.core.mp_offer(item)
@@ -147,7 +146,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             session.open_producer_call(self, observer, budget, view@);
             let ghost before_items = *items;
             let tracked ring = match &session.ring {
-                Some(r) => Some(r),
+                Some(r) => Some(r.borrow()),
                 None => None,
             };
             let tracked mut witness: LiveWitness<T, S> = None;
@@ -157,7 +156,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         }
         // SAFETY: as for `offer`.
         let moved = unsafe {
-            proof_with! { Tracked(&session.shared), Tracked(ring), Tracked(&observer.inner),
+            proof_with! { Tracked(session.shared.borrow()), Tracked(ring), Tracked(&observer.inner),
             Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
             => (Tracked(events), Tracked(start_bound), Tracked(end_read)) }
             self.core.mp_fill(items)
@@ -207,7 +206,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             let tracked head_read;
         }
         let ticket = {
-            proof_with! { Tracked(&session.shared), Tracked(&observer.inner), Tracked(&witness), Tracked(&mut *view)
+            proof_with! { Tracked(session.shared.borrow()), Tracked(&observer.inner), Tracked(&witness), Tracked(&mut *view)
             => Tracked(head_read) }
             self.core.head_word().mp_read_head::<T, S>()
         };
@@ -217,188 +216,287 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         proof_with! { |= Tracked(obs) }
         ticket
     }
-}
 
-#[verus_verify]
-#[allow(
-    private_bounds,
-    reason = "crate-private consumer helper uses the internal LiveConsume trait"
-)]
-impl<T, C: Role, S: LiveConsume<T>> Consumer<T, C, S> {
-    /// Consumes the front published item (crossing at most one frozen `LINK` chunk boundary)
-    /// and publishes the updated consumer head counter under `MpLiveSession`.
-    ///
-    /// # Safety
-    /// The caller holds exclusive access to the queue's sole consumer cursor for the duration of this call.
-    #[inline]
-    #[verus_verify(spinoff_prover)]
-    #[allow(dead_code, reason = "called by verified multi-producer session proofs")]
-    #[verus_spec(item =>
-        with Tracked(session): Tracked<&MpLiveSession<T, S>>,
-            Tracked(head): Tracked<&mut MpConsumerHead<T, S>>,
-            Tracked(pub_hint): Tracked<Option<(&MpOfferReceipt<T, S>, &MpCycleObserver)>>,
-            Tracked(view): Tracked<&mut ViewSeen>
-            -> head_obs: Tracked<Option<MpHeadObservation>>
+    /// Pushes one item through the erased multi-producer sink attachment carried on this handle.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        reason = "called via SinkPush in Verus builds; native Sink calls offer"
+    )]
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen>
         requires
-            session.matches_consumer(self),
-            session.consumer_head_ready(old(head), old(view)@),
-            pub_hint matches Some((receipt, obs)) ==> {
-                &&& receipt.accepted()
-                &&& session.published_offer(receipt, receipt.item().unwrap())
-                &&& receipt.slot_position() == old(head).gen_consumed()
-                &&& old(view)@.contains(receipt.completed_at())
-                &&& session.observer_ready(obs, old(view)@)
-                &&& obs.floor() <= 2 * old(head).gen_consumed()
-            },
+            old(self).mp_sink_ready(old(view)@),
+            old(self).mp_sink_budget() >= 2,
         ensures
             final(view)@.contains(old(view)@),
-            session.consumer_head_ready(final(head), final(view)@),
-            final(head).cycle_floor() == old(head).cycle_floor(),
-            pub_hint matches Some((receipt, _)) ==> item == receipt.item(),
-            head_obs@.is_some() == item.is_some(),
-            match item {
-                Some(_) => {
-                    &&& final(head).gen_consumed() == old(head).gen_consumed() + 1
-                    &&& final(head).head_pos() == old(head).head_pos() + 2
-                    &&& final(head).head_view() == final(view)@
-                    &&& head_obs@.unwrap().position() == final(head).head_pos()
-                    &&& head_obs@.unwrap().seen_at() == final(view)@
-                    &&& final(view)@.contains(head_obs@.unwrap().seen_at())
-                    &&& (pub_hint matches Some((_, obs)) ==>
-                        session.head_observation_ok(&head_obs@.unwrap(), obs))
+            final(self).mp_sink_ready(final(view)@),
+            final(self).same_handle_as(old(self)),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).mp_sink_session() == old(self).mp_sink_session(),
+            final(self).mp_sink_observer() == old(self).mp_sink_observer(),
+            !old(self).mp_sink_session().is_bounded() ==> result.is_ok(),
+            match result {
+                Ok(()) => {
+                    &&& final(self).mp_sink_budget() == (old(self).mp_sink_budget() - 2) as nat
+                    &&& final(self).mp_sink_count() == old(self).mp_sink_count() + 1
+                    &&& (forall |i: int| i != old(self).mp_sink_count() as int ==>
+                        #[trigger] final(self).mp_sink_receipt_at(i) == old(self).mp_sink_receipt_at(i))
+                    &&& final(self).mp_sink_receipt_at(old(self).mp_sink_count() as int) matches Some(r) && {
+                        &&& old(self).mp_sink_session().published_offer(&r, item)
+                        &&& r.item() == Some(item)
+                        &&& r.started_at() == old(view)@
+                        &&& r.completed_at() == final(view)@
+                        &&& 0 <= r.slot_position()
+                    }
                 },
-                None => {
-                    &&& final(head).gen_consumed() == old(head).gen_consumed()
-                    &&& final(head).head_pos() == old(head).head_pos()
+                Err(back) => {
+                    &&& back == item
+                    &&& old(self).mp_sink_session().is_bounded()
+                    &&& final(self).mp_sink_budget() == old(self).mp_sink_budget()
+                    &&& final(self).mp_sink_count() == old(self).mp_sink_count()
+                    &&& (forall |i: int| #[trigger] final(self).mp_sink_receipt_at(i)
+                        == old(self).mp_sink_receipt_at(i))
                 },
             },
         opens_invariants any
     )]
-    pub(crate) unsafe fn mp_consume_and_publish_head(&self) -> Option<T> {
+    pub(in crate::queues) fn push_mp_sink(&mut self, item: T) -> Result<(), T> {
         proof_decl! {
-            let ghost start_view = view@;
-            self.bind_arc();
-            session.open_consumer_call(self, head, start_view);
-            let ghost start_head_pos = head.inner.head_tok@.head_pos;
-            assert(INCREMENT == 2) by (compute);
+            let ghost orig_self = *self;
+            let tracked att = self.mp_sink.borrow_mut().tracked_take();
+            let tracked MpSinkAttachment {
+                session,
+                observer,
+                mut budget,
+                mut receipts,
+                count,
+            } = att;
+            assert(self.arc() == orig_self.arc());
+            session.matches_producer_by_arc(&orig_self, self);
+            let tracked receipt;
         }
-        let pos_ticket = {
-            proof_with! { Tracked(&session.shared), Tracked(&head.inner.head_tok), Tracked(&mut *view) }
-            self.core.head_word().mp_read_own_head::<T, S>()
+        let result = {
+            proof_with! { Tracked(&session), Tracked(&observer), Tracked(&mut budget), Tracked(&mut *view) => Tracked(receipt) }
+            self.offer(item)
         };
         proof_decl! {
-            let ghost after_own_head = view@;
-            let ghost key = session.shared.constant();
-            ThreadView::contains_trans(after_own_head, start_view, key.base);
-            ThreadView::contains_trans(after_own_head, start_view, head.inner.head_tok@.head_view);
-            ThreadView::contains_trans(after_own_head, start_view, head.inner.head_tok@.gen_cover_view);
-            ThreadView::contains_trans(after_own_head, start_view, head.inner.reader@.floor);
-            ThreadView::contains_trans(after_own_head, start_view, head.inner.gen_receipt.1@.1.owner.1@.initialized_at());
-            assert forall |i: usize| i < key.slots
-                && #[trigger] head.inner.head_tok@.gen_vacated.contains_key(i) implies
-                after_own_head.contains(head.inner.head_tok@.gen_vacated[i].seen) by {
-                ThreadView::contains_trans(after_own_head, start_view, head.inner.head_tok@.gen_vacated[i].seen);
+            let ghost next_count = if result.is_ok() {
+                receipts.tracked_insert(count as int, receipt);
+                count + 1
+            } else {
+                count
             };
-            let tracked core_hint = match &pub_hint {
-                Some((receipt, obs)) => {
-                    session.open_offer_hint(receipt, obs, start_view);
-                    let tracked pr = receipt.pub_receipt.tracked_borrow();
-                    ThreadView::contains_trans(after_own_head, start_view, receipt.completed_at());
-                    ThreadView::contains_trans(after_own_head, receipt.completed_at(), pr.1@.4);
-                    if obs.inner.anchor.is_some() {
-                        ThreadView::contains_trans(
-                            after_own_head, start_view, obs.inner.anchor.unwrap().1@.0.observation().seen,
-                        );
-                    }
-                    Some((pr, &obs.inner))
-                },
-                None => None,
-            };
-        }
-        // SAFETY: The caller holds exclusive ownership of the consumer cursor on this queue.
-        let first = unsafe {
-            proof_with! { Tracked(&session.shared), Tracked(&mut head.inner), Tracked(core_hint), Tracked(&mut *view) }
-            self.core.mp_consume_slot_shared(pos_ticket)
-        };
-        let step = if first.crossed {
-            proof_decl! {
-                let ghost after_cross = view@;
-                let tracked core_hint2 = match &pub_hint {
-                    Some((receipt, obs)) => {
-                        session.open_offer_hint(receipt, obs, start_view);
-                        let tracked pr = receipt.pub_receipt.tracked_borrow();
-                        ThreadView::contains_trans(after_cross, after_own_head, start_view);
-                        ThreadView::contains_trans(after_cross, start_view, key.base);
-                        ThreadView::contains_trans(after_cross, start_view, receipt.completed_at());
-                        ThreadView::contains_trans(after_cross, receipt.completed_at(), pr.1@.4);
-                        if obs.inner.anchor.is_some() {
-                            ThreadView::contains_trans(
-                                after_cross, start_view, obs.inner.anchor.unwrap().1@.0.observation().seen,
-                            );
-                        }
-                        Some((pr, &obs.inner))
-                    },
-                    None => None,
-                };
-            }
-            // SAFETY: After crossing `LINK`, the cursor owns the successor generation's chunk.
-            unsafe {
-                proof_with! { Tracked(&session.shared), Tracked(&mut head.inner), Tracked(core_hint2), Tracked(&mut *view) }
-                self.core.mp_consume_slot_shared(pos_ticket)
-            }
-        } else {
-            first
-        };
-        proof! {
-            ThreadView::contains_trans(view@, after_own_head, start_view);
-        }
-        if step.item.is_some() {
-            let next_head = pos_ticket.wrapping_add(INCREMENT);
-            proof_decl! {
-                let ghost before_pub = view@;
-                let ghost new_pos = 2 * head.inner.head_tok@.gen_consumed;
-                exact_wrapping_credit(pos_ticket, pos_ticket, INCREMENT, start_head_pos, start_head_pos);
-                let tracked mut witness: LiveWitness<T, S> = None;
-                let tracked head_read;
-            }
-            {
-                proof_with! {
-                    Tracked(&session.shared), Tracked(&mut head.inner.head_tok),
-                    Ghost(new_pos), Tracked(&mut witness), Tracked(&mut *view)
-                    => (Tracked(head_read), _)
+            *self.mp_sink.borrow_mut() = Some(MpSinkAttachment {
+                session,
+                observer,
+                budget,
+                receipts,
+                count: next_count,
+            });
+            self.bind_same_handle(&orig_self);
+            self.bind_shared_handle();
+            orig_self.bind_shared_handle();
+            self.mp_sink_session().matches_producer_by_arc(&orig_self, self);
+            assert(self.mp_sink_attached());
+            assert(self.mp_sink_session().matches_producer(self));
+            assert(self.mp_sink_session().observer_ready(&self.mp_sink_observer(), view@));
+            assert(self.mp_sink_owns_budget());
+            assert forall |i: int| #[trigger] self.mp_sink_receipt_at(i).is_some() <==> 0 <= i < next_count by {
+                if i == count as int && result.is_ok() {
+                    assert(self.mp_sink_receipt_at(i) == Some(receipt));
+                } else {
+                    assert(self.mp_sink_receipt_at(i) == orig_self.mp_sink_receipt_at(i));
+                    assert(orig_self.mp_sink_receipt_at(i).is_some() <==> 0 <= i < count);
                 }
-                self.core
-                    .head_word()
-                    .mp_publish_head_shared::<T, S>(next_head);
-            }
-            proof_decl! {
-                let ghost after_pub = view@;
-                ThreadView::contains_refl(after_pub);
-                ThreadView::contains_trans(after_pub, before_pub, start_view);
-                ThreadView::contains_trans(after_pub, before_pub, key.base);
-                ThreadView::contains_trans(after_pub, before_pub, head.inner.head_tok@.gen_cover_view);
-                ThreadView::contains_trans(after_pub, before_pub, head.inner.reader@.floor);
-                ThreadView::contains_trans(after_pub, before_pub, head.inner.gen_receipt.1@.1.owner.1@.initialized_at());
-                assert forall |i: usize| i < key.slots
-                    && #[trigger] head.inner.head_tok@.gen_vacated.contains_key(i) implies
-                    after_pub.contains(head.inner.head_tok@.gen_vacated[i].seen) by {
-                    ThreadView::contains_trans(after_pub, before_pub, head.inner.head_tok@.gen_vacated[i].seen);
-                };
-                let tracked obs_out = MpHeadObservation { inner: head_read };
-                let ghost obs_hint: Option<&MpCycleObserver> = match pub_hint {
-                    Some((_, obs)) => Some(obs),
-                    None => None,
-                };
-                session.close_consumer_call(self, head, Some(&obs_out), obs_hint, after_pub);
-            }
-            proof_with! { |= Tracked(Some(obs_out)) }
-            step.item
-        } else {
-            proof! {
-                session.close_consumer_call(self, head, None, None, view@);
-            }
-            proof_with! { |= Tracked(None) }
-            step.item
+            };
+            assert forall |i: int| 0 <= i < next_count implies {
+                let r = #[trigger] self.mp_sink_receipt_at(i).unwrap();
+                &&& r.item() matches Some(v) && self.mp_sink_session().published_offer(&r, v)
+                &&& 0 <= r.slot_position()
+            } by {
+                if i < count as int {
+                    assert(self.mp_sink_receipt_at(i) == orig_self.mp_sink_receipt_at(i));
+                    assert(orig_self.mp_sink_receipt_at(i).is_some());
+                } else {
+                    assert(i == count as int);
+                    assert(result.is_ok());
+                    assert(self.mp_sink_receipt_at(i) == Some(receipt));
+                    assert(receipt.item() == Some(item));
+                    assert(self.mp_sink_session().published_offer(&receipt, item));
+                }
+            };
         }
+        result
     }
 }
+
+verus! {
+
+impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
+    /// Whether this multi-producer handle currently carries an attached live MP sink session.
+    pub closed spec fn mp_sink_attached(&self) -> bool {
+        self.mp_sink@.is_some()
+    }
+
+    /// The live MP session attached to this producer handle for [`Sink::push`].
+    pub closed spec fn mp_sink_session(&self) -> MpLiveSession<T, S> {
+        self.mp_sink@.unwrap().session
+    }
+
+    /// The cycle observer attached to this producer handle for [`Sink::push`].
+    pub closed spec fn mp_sink_observer(&self) -> MpCycleObserver {
+        self.mp_sink@.unwrap().observer
+    }
+
+    /// Remaining cycle budget attached to this producer handle for [`Sink::push`].
+    pub closed spec fn mp_sink_budget(&self) -> nat {
+        self.mp_sink@.unwrap().budget.remaining()
+    }
+
+    /// Number of accepted items published through [`Sink::push`] on this attachment.
+    pub closed spec fn mp_sink_count(&self) -> nat {
+        self.mp_sink@.unwrap().count
+    }
+
+    /// Publication receipt recorded for the `index`-th accepted [`Sink::push`] on this attachment.
+    pub closed spec fn mp_sink_receipt_at(&self, index: int) -> Option<MpOfferReceipt<T, S>> {
+        match self.mp_sink@ {
+            Some(att) => {
+                if att.receipts.contains_key(index) {
+                    Some(att.receipts[index])
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    pub closed spec fn mp_sink_owns_budget(&self) -> bool {
+        self.mp_sink@ matches Some(att) && att.session.owns_budget(&att.budget)
+    }
+
+    /// Whether this multi-producer handle is ready to accept [`Sink::push`] calls at `view`.
+    pub open spec fn mp_sink_ready(&self, view: ThreadView) -> bool {
+        &&& self.mp_sink_attached()
+        &&& self.mp_sink_session().matches_producer(self)
+        &&& self.mp_sink_session().observer_ready(&self.mp_sink_observer(), view)
+        &&& self.mp_sink_owns_budget()
+        &&& (forall |i: int| #[trigger] self.mp_sink_receipt_at(i).is_some() <==> 0 <= i < self.mp_sink_count())
+        &&& (forall |i: int| 0 <= i < self.mp_sink_count() ==> {
+            let r = #[trigger] self.mp_sink_receipt_at(i).unwrap();
+            &&& r.item() matches Some(v) && self.mp_sink_session().published_offer(&r, v)
+            &&& 0 <= r.slot_position()
+        })
+    }
+
+    /// Preserves `mp_sink_ready` under a later thread view.
+    pub proof fn mp_sink_ready_later(&self, before: ThreadView, after: ThreadView)
+        requires
+            self.mp_sink_ready(before),
+            after.contains(before),
+        ensures
+            self.mp_sink_ready(after),
+    {
+        let att = self.mp_sink@.unwrap();
+        att.session.observer_ready_monotonic(&att.observer, before, after);
+    }
+
+    /// A freshly constructed or cloned multi-producer handle has no sink attachment yet.
+    pub proof fn shared_handle_has_no_mp_sink(&self)
+        requires self.shared_handle(),
+        ensures !self.mp_sink_attached(),
+    {
+        self.bind_shared_handle();
+    }
+
+    /// Attaches an [`MpLiveSession`], [`MpCycleObserver`], and [`MpCycleBudget`] to this handle
+    /// so it can be used as a verified [`Sink`] (including with `drain_to` and `drain_to_inspect`).
+    pub proof fn attach_mp_sink(
+        tracked &mut self,
+        tracked session: MpLiveSession<T, S>,
+        tracked observer: MpCycleObserver,
+        tracked budget: MpCycleBudget,
+        view: ThreadView,
+    )
+        requires
+            !old(self).mp_sink_attached(),
+            session.matches_producer(old(self)),
+            session.observer_ready(&observer, view),
+            session.owns_budget(&budget),
+        ensures
+            final(self).queue_id() == old(self).queue_id(),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            final(self).mp_sink_attached(),
+            final(self).mp_sink_ready(view),
+            final(self).mp_sink_session() == session,
+            final(self).mp_sink_observer() == observer,
+            final(self).mp_sink_budget() == budget.remaining(),
+            final(self).mp_sink_count() == 0,
+    {
+        let ghost orig = *self;
+        *self.mp_sink.borrow_mut() = Some(MpSinkAttachment {
+            session,
+            observer,
+            budget,
+            receipts: Map::tracked_empty(),
+            count: 0,
+        });
+        session.matches_producer_by_arc(&orig, self);
+    }
+
+    /// Detaches the multi-producer sink state, returning the session, observer, remaining budget,
+    /// and every [`MpOfferReceipt`] recorded by [`Sink::push`].
+    pub proof fn detach_mp_sink(
+        tracked &mut self,
+    ) -> (tracked out: (
+        MpLiveSession<T, S>,
+        MpCycleObserver,
+        MpCycleBudget,
+        Map<int, MpOfferReceipt<T, S>>,
+    ))
+        requires
+            old(self).mp_sink_attached(),
+        ensures
+            !final(self).mp_sink_attached(),
+            final(self).queue_id() == old(self).queue_id(),
+            final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
+            out.0 == old(self).mp_sink_session(),
+            out.0.matches_producer(old(self)) ==> out.0.matches_producer(final(self)),
+            out.1 == old(self).mp_sink_observer(),
+            out.2.remaining() == old(self).mp_sink_budget(),
+            old(self).mp_sink_owns_budget() ==> out.0.owns_budget(&out.2),
+            forall |i: int| #[trigger] out.3.contains_key(i) <==> old(self).mp_sink_receipt_at(i).is_some(),
+            forall |i: int| old(self).mp_sink_receipt_at(i).is_some() ==>
+                Some(#[trigger] out.3[i]) == old(self).mp_sink_receipt_at(i),
+    {
+        let ghost orig = *self;
+        let tracked MpSinkAttachment {
+            session,
+            observer,
+            budget,
+            receipts,
+            count: _,
+        } = self.mp_sink.borrow_mut().tracked_take();
+        if session.matches_producer(&orig) {
+            session.matches_producer_by_arc(&orig, self);
+        }
+        (session, observer, budget, receipts)
+    }
+
+    /// Borrows the [`MpOfferReceipt`] recorded for the `index`-th accepted [`Sink::push`].
+    pub proof fn borrow_mp_sink_receipt(
+        tracked &self,
+        index: int,
+    ) -> (tracked receipt: &MpOfferReceipt<T, S>)
+        requires
+            self.mp_sink_receipt_at(index).is_some(),
+        ensures
+            Some(*receipt) == self.mp_sink_receipt_at(index),
+    {
+        self.mp_sink.borrow().tracked_borrow().receipts.tracked_borrow(index)
+    }
+}
+
+} // verus!

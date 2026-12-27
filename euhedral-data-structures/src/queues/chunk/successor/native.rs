@@ -63,11 +63,11 @@ verus! {
 #[allow(clippy::type_complexity, reason = "the receipts erase from the physical access")]
 pub(in crate::queues) fn publish_byte_link<T>(tag: &PAtomicWeakU8,
     Tracked(point): Tracked<&mut AtomicPointsTo<u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>,
+        Tracked(staged): Tracked<StagedLink<T>>, Ghost(successor): Ghost<AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>,
 ) -> (published: (Tracked<LinkPublication<T, u8>>, Tracked<Option<ReleasedSuccessor<T>>>))
     requires
         tag.loc() == old(point).loc(), tag.loc() == staged.write().slot,
-        staged.write().cell.matches(*successor),
+        staged.write().cell.matches(successor),
         staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
         old(view)@.contains(staged.write().cell.stored_at()),
         sees_latest(*old(point), old(view)@, vacant),
@@ -132,12 +132,12 @@ pub(in crate::queues) fn observe_byte_link<T>(tag: &PAtomicWeakU8,
 #[allow(clippy::type_complexity, reason = "the receipts erase from the physical access")]
 pub(in crate::queues) fn publish_pointer_link<T>(tag: &PAtomicWeakPtr<u8>, marker: *mut u8,
     Tracked(point): Tracked<&mut AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(staged): Tracked<StagedLink<T>>, Tracked(successor): Tracked<&AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>,
+        Tracked(staged): Tracked<StagedLink<T>>, Ghost(successor): Ghost<AtomicPointsTo<*mut T>>, Ghost(vacant): Ghost<nat>,
 ) -> (published: (Tracked<LinkPublication<T, *mut u8>>, Tracked<Option<ReleasedSuccessor<T>>>))
     requires
         tag.loc() == old(point).loc(), tag.loc() == staged.write().slot,
         marker.addr() == LINK_ADDRESS,
-        staged.write().cell.matches(*successor),
+        staged.write().cell.matches(successor),
         staged.source().is_some() ==> staged.write().activation == staged.source().unwrap().2.positions().pending,
         old(view)@.contains(staged.write().cell.stored_at()),
         sees_latest(*old(point), old(view)@, vacant),
@@ -470,6 +470,10 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
     }
 
     #[inline(always)]
+    #[allow(
+        dead_code,
+        reason = "checked shared successor handoff leaf exercised by Verus proofs"
+    )]
     #[verus_spec(result =>
         with Tracked(point): Tracked<&AtomicPointsTo<*mut Chunk<T, S>>>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(staged): Tracked<StagedShare<T, S>>, Tracked(link): Tracked<LinkHandoff<Chunk<T, S>>>
@@ -523,10 +527,160 @@ impl<T, S: SlotStorage<T>> ChunkNext<Chunk<T, S>> {
         proof_with! { |= (Tracked(share), Tracked(observed)) }
         raw
     }
+    /// Follows a published `LINK` successor pointer with one `Acquire` load for either SPSC or MP.
+    #[inline(always)]
+    #[verus_spec(result =>
+        with Tracked(point): Tracked<&AtomicPointsTo<*mut Chunk<T, S>>>,
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(spsc): Tracked<Option<(StagedShare<T, S>, LinkHandoff<Chunk<T, S>>)>>,
+            Ghost(mp_info): Ghost<Option<(nat, *mut Chunk<T, S>)>>
+            -> out: (
+                Tracked<Option<(Frac<ChunkLease<T, S>>, SuccessorRead<Chunk<T, S>>)>>,
+                Ghost<LoadData>,
+            )
+        requires
+            self.loc() == point.loc(),
+            spsc.is_some() != mp_info.is_some(),
+            spsc matches Some((staged, link)) ==> {
+                &&& staged.matches(*point)
+                &&& link.covers(staged.write(), old(view)@)
+            },
+            mp_info matches Some((succ_stamp, next_ptr)) ==> {
+                &&& point.hist().is_max_timestamp(succ_stamp)
+                &&& point.hist().get_value(succ_stamp) == Some(next_ptr)
+                &&& point.get_timestamp(old(view)@) matches Some(sf) && succ_stamp <= sf
+            },
+        ensures
+            final(view)@.contains(old(view)@),
+            out.1@.order == Ordering::Acquire,
+            load_acquire(*point, old(view)@, final(view)@, result, out.1@.timestamp, out.1@.message_view),
+            out.0@.is_some() == spsc.is_some(),
+            spsc matches Some((staged, link)) ==> {
+                let (share, obs) = out.0@.unwrap();
+                &&& share == staged.custody()
+                &&& share.resource().binds(result)
+                &&& obs.write() == staged.write()
+                &&& share.resource().allocation_identity() == obs.write().cell.lease
+                &&& obs.write().cell.lease.pointer() == result
+                &&& obs.matches(*point)
+                &&& obs.link_receipt() == link.receipt()
+                &&& obs.link_receipt().order == Ordering::Acquire
+                &&& final(view)@.contains(obs.link_receipt().message_view)
+                &&& obs.before() == old(view)@
+                &&& obs.after() == final(view)@
+                &&& result == share.resource().pointer() && result.addr() != 0
+                &&& final(view)@.contains(obs.write().cell.stored_at())
+                &&& final(view)@.contains(share.resource().initialized_at())
+            },
+            mp_info matches Some((succ_stamp, next_ptr)) ==> {
+                &&& result == next_ptr
+                &&& out.1@.timestamp == succ_stamp
+            },
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn follow_unified(&self) -> *mut Chunk<T, S> {
+        proof_decl! {
+            let ghost before = view@;
+            let tracked mut spsc_out: Option<(Frac<ChunkLease<T, S>>, SuccessorRead<Chunk<T, S>>)> = None;
+            let ghost read_out;
+        }
+        let raw = verus_exec_expr! {{
+            proof {
+                if spsc.is_some() {
+                    let tracked (staged, link) = spsc.tracked_borrow();
+                    staged.match_write(*point);
+                    link.visible(staged.write(), before);
+                    point.get_timestamp_monotonic(before, staged.write().cell.stored_at());
+                }
+            }
+            let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));
+            proof {
+                read_out = read;
+                if spsc.is_some() {
+                    let tracked (staged, link) = spsc.tracked_unwrap();
+                    let ghost original = staged.write();
+                    assert(read.order == Ordering::Acquire);
+                    assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));
+                    assert(read.timestamp == original.cell.stamp());
+                    assert(value == original.cell.lease.pointer());
+                    let tracked share = staged.into_share(*point, *view);
+                    share.resource().expose_allocation_identity();
+                    let tracked observed = SuccessorRead::confirm(original, *point, read, link, before, view@);
+                    spsc_out = Some((share, observed));
+                }
+            }
+            value
+        }};
+        proof_with! { |= (Tracked(spsc_out), Ghost(read_out)) }
+        raw
+    }
 }
 
 #[verus_verify]
 impl<T> ChunkNext<T> {
+    /// Resets the followed successor pointer to null with one `Relaxed` store for either SPSC or MP.
+    #[inline(always)]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the null reset receipt"
+    )]
+    #[verus_spec(
+        with Tracked(point): Tracked<&mut AtomicPointsTo<*mut T>>,
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(spsc_followed): Tracked<Option<SuccessorRead<T>>>,
+            Ghost(mp_succ_stamp): Ghost<Option<nat>>
+            -> reset: Ghost<StoreData>
+        requires
+            self.loc() == old(point).loc(),
+            spsc_followed.is_some() != mp_succ_stamp.is_some(),
+            spsc_followed matches Some(followed) ==> {
+                &&& followed.matches(*old(point))
+                &&& old(view)@.contains(followed.after())
+            },
+            mp_succ_stamp matches Some(succ_stamp) ==> {
+                &&& old(point).hist().is_max_timestamp(succ_stamp)
+                &&& old(point).get_timestamp(old(view)@) matches Some(sf) && succ_stamp <= sf
+            },
+        ensures
+            final(point).loc() == self.loc(),
+            reset@.order == Ordering::Relaxed,
+            spsc_followed matches Some(followed) ==> followed.receipt().timestamp < reset@.timestamp,
+            mp_succ_stamp matches Some(succ_stamp) ==> succ_stamp < reset@.timestamp,
+            store_relaxed(*old(point), *final(point), old(view)@, final(view)@, ptr::null_mut::<T>(),
+                reset@.timestamp, reset@.message_view),
+            final(point).hist().is_max_timestamp(reset@.timestamp),
+            final(point).hist().get_value(reset@.timestamp) == Some(ptr::null_mut::<T>()),
+            final(point).get_timestamp(final(view)@) matches Some(seen) && reset@.timestamp <= seen,
+            final(view)@.contains(old(view)@),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn clear_unified(&self) {
+        proof_decl! {
+            let ghost prior = *point;
+            let ghost before = view@;
+            let ghost base_stamp = match &spsc_followed {
+                Some(followed) => followed.receipt().timestamp,
+                None => mp_succ_stamp.unwrap(),
+            };
+            if let Some(followed) = &spsc_followed {
+                followed.visible(*point, before);
+            }
+            let ghost reset;
+        }
+        verus_exec_expr! {{
+            let Ghost(write) = self.atomic.store(ptr::null_mut(), Ordering::Relaxed, Tracked(view), Tracked(point));
+            proof {
+                assert(write.order == Ordering::Relaxed);
+                successor_store_is_latest(prior, *point, base_stamp, ptr::null_mut(), before, view@, write);
+                reset = write;
+            }
+        }};
+        proof_with! { |= Ghost(reset) }
+        ()
+    }
+
     #[inline(always)]
     #[allow(
         clippy::unused_unit,
@@ -587,5 +741,80 @@ impl<T> ChunkNext<T> {
             verus_exec_expr! { self.atomic.load(order, Tracked(view), Tracked(point)) };
         proof_with! { |= _read }
         raw
+    }
+
+    /// Reads the staged successor pointer with `Ordering::Acquire` once a published MP LINK has
+    /// synchronized the successor store into `view`.
+    #[inline(always)]
+    #[verus_spec(result =>
+        with Tracked(point): Tracked<&AtomicPointsTo<*mut T>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(succ_stamp): Ghost<nat>, Ghost(next_ptr): Ghost<*mut T>
+            -> read: Ghost<LoadData>
+        requires
+            self.loc() == point.loc(),
+            point.hist().is_max_timestamp(succ_stamp),
+            point.hist().get_value(succ_stamp) == Some(next_ptr),
+            point.get_timestamp(old(view)@) matches Some(sf) && succ_stamp <= sf,
+        ensures
+            result == next_ptr,
+            read@.order == Ordering::Acquire,
+            read@.timestamp == succ_stamp,
+            load_acquire(*point, old(view)@, final(view)@, result, read@.timestamp, read@.message_view),
+            final(view)@.contains(old(view)@),
+        opens_invariants none
+        no_unwind
+    )]
+    #[allow(dead_code, reason = "called by growing MP chunk advancement")]
+    pub(in crate::queues) fn follow_mp(&self) -> *mut T {
+        let (raw, _read) =
+            verus_exec_expr! { self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) };
+        proof_with! { |= _read }
+        raw
+    }
+
+    /// Resets the followed successor pointer to null before returning the predecessor chunk.
+    #[inline(always)]
+    #[allow(
+        dead_code,
+        clippy::unused_unit,
+        reason = "called by growing MP chunk advancement; proof returns reset receipt"
+    )]
+    #[verus_spec(
+        with Tracked(point): Tracked<&mut AtomicPointsTo<*mut T>>, Tracked(view): Tracked<&mut ViewSeen>,
+            Ghost(succ_stamp): Ghost<nat>
+            -> reset: Ghost<StoreData>
+        requires
+            self.loc() == old(point).loc(),
+            old(point).hist().is_max_timestamp(succ_stamp),
+            old(point).get_timestamp(old(view)@) matches Some(sf) && succ_stamp <= sf,
+        ensures
+            final(point).loc() == self.loc(),
+            reset@.order == Ordering::Relaxed,
+            succ_stamp < reset@.timestamp,
+            store_relaxed(*old(point), *final(point), old(view)@, final(view)@, ptr::null_mut::<T>(),
+                reset@.timestamp, reset@.message_view),
+            final(point).hist().is_max_timestamp(reset@.timestamp),
+            final(point).hist().get_value(reset@.timestamp) == Some(ptr::null_mut::<T>()),
+            final(point).get_timestamp(final(view)@) matches Some(seen) && reset@.timestamp <= seen,
+            final(view)@.contains(old(view)@),
+        opens_invariants none
+        no_unwind
+    )]
+    pub(in crate::queues) fn clear_mp(&self) {
+        proof_decl! {
+            let ghost prior = *point;
+            let ghost before = view@;
+            let ghost reset;
+        }
+        verus_exec_expr! {{
+            let Ghost(write) = self.atomic.store(ptr::null_mut(), Ordering::Relaxed, Tracked(view), Tracked(point));
+            proof {
+                assert(write.order == Ordering::Relaxed);
+                successor_store_is_latest(prior, *point, succ_stamp, ptr::null_mut(), before, view@, write);
+                reset = write;
+            }
+        }};
+        proof_with! { |= Ghost(reset) }
+        ()
     }
 }

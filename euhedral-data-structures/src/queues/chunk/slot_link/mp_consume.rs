@@ -34,9 +34,10 @@ use crate::queues::chunk::FULL;
 use crate::queues::queue_utils::RESIZING;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
-    ConsumerHeadState, GenEntry, LiveKey, LiveSlots, LiveState, gen_entry_valid,
-    gen_entry_valid_fields, gen_fixed_map, gen_intervals_valid, live_inv, live_mp_inv_iff,
-    open_live_words, preserve_repacked_gen, pub_valid, tail_views_monotone_at,
+    FrozenLinkHandoff, GenEntry, LiveKey, LiveSlots, LiveState, all_gen_fixed_map, gen_entry_valid,
+    gen_entry_valid_fields, gen_frozen, gen_intervals_valid, live_inv, live_mp_inv_iff,
+    mp_entry_right_monotonic, mp_entry_right_valid, open_live_words, preserve_repacked_gen,
+    pub_valid, tail_views_monotone_at,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live_transitions::{
@@ -84,8 +85,82 @@ broadcast use {
 /// Result of one multi-producer consumer slot step on the current chunk:
 /// `(Some(v), false)` took an item, `(None, true)` crossed a frozen `LINK`, and `(None, false)` was empty.
 pub(crate) struct MpConsumeStep<T> {
+    #[allow(dead_code, reason = "read by Verus multi-producer consumer proofs")]
     pub(crate) item: Option<T>,
     pub(crate) crossed: bool,
+}
+
+#[verifier::spinoff_prover]
+proof fn consumer_gen_in_generations_from_tail<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>,
+    state: LiveState<T, S>,
+    g: nat,
+    consumed: int,
+    pos_ticket: i64,
+    loaded_val: i64,
+    loaded_ts: nat,
+)
+    requires
+        live_inv(key, state),
+        g == state.consumer_auth@.gen_stamp,
+        consumed == state.consumer_auth@.gen_consumed,
+        represents(pos_ticket, 2 * consumed),
+        pos_ticket & RESIZING == 0,
+        state.tails@.positions().contains_key(loaded_ts),
+        state.tail.hist().get_value(loaded_ts) == Some(loaded_val),
+        state.consumer_auth@.gen_cover_stamp <= loaded_ts,
+        loaded_val != pos_ticket,
+        loaded_val != (pos_ticket | RESIZING),
+    ensures
+        state.generations.contains_key(g),
+{
+    reveal(live_inv);
+    if !state.generations.contains_key(g) {
+        assert(RESIZING == 1) by (compute);
+        let ghost tip = state.tails@.tip();
+        let ghost cover_s = state.consumer_auth@.gen_cover_stamp;
+        state.tails@.positions_cover(state.tail);
+        crate::queues::sp_access::verus::multi_producer::head_cover::view_covers_tail_seen(
+            state.tails@, state.tail, state.epochs@, state.epoch,
+            key.words.window() as int, state.consumer_auth@.gen_cover_view, cover_s,
+        );
+        if cover_s < loaded_ts {
+            assert(state.tails@.positions()[cover_s] < state.tails@.positions()[loaded_ts]);
+        }
+        assert(2 * consumed <= state.tails@.positions()[loaded_ts]);
+        assert(pos_ticket <= i64::MAX - 1 && (pos_ticket | 1i64) == pos_ticket + 1) by (bit_vector)
+            requires pos_ticket & 1i64 == 0;
+        assert(represents(pos_ticket | RESIZING, 2 * consumed + 1)) by {
+            crate::queues::verus::sp_credit::exact_wrapping_credit(
+                pos_ticket, pos_ticket, 1i64, 2 * consumed, 2 * consumed,
+            );
+        };
+        assert(state.tails@.positions()[loaded_ts] != 2 * consumed) by {
+            if state.tails@.positions()[loaded_ts] == 2 * consumed {
+                crate::queues::verus::sp_credit::one_ticket_per_position(loaded_val, pos_ticket, 2 * consumed);
+            }
+        };
+        assert(state.tails@.positions()[loaded_ts] != 2 * consumed + 1) by {
+            if state.tails@.positions()[loaded_ts] == 2 * consumed + 1 {
+                crate::queues::verus::sp_credit::one_ticket_per_position(
+                    loaded_val, pos_ticket | RESIZING, 2 * consumed + 1,
+                );
+            }
+        };
+        assert(2 * consumed + 2 <= state.tails@.positions()[loaded_ts]);
+        let ghost sn = crate::queues::sp_access::verus::multi_producer::live::StagedNext::from_parts(
+            state.staged_next.unwrap(),
+        );
+        let ghost l = state.phase_auth@.frozen_at.unwrap();
+        assert(l % 2 == 0);
+        assert(consumed == l / 2);
+        assert(state.tails@.positions()[tip] == l + 1 == 2 * consumed + 1);
+        assert(loaded_ts <= tip);
+        if loaded_ts < tip {
+            assert(state.tails@.positions()[loaded_ts] < state.tails@.positions()[tip]);
+        }
+        assert(false);
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -119,68 +194,78 @@ proof fn open_consumer_entry_facts<T, S: SlotStorage<T>>(
             let loaded_val = tail_read.1@.0.observation().ticket;
             let eg = GenEntry::from_parts(state.generations[g]);
             let f = eg.fixed@;
-            let life = Life::from_parts(eg.life);
-            &&& state.consumer_auth@ == cursor.head_tok@
-            &&& state.generations.contains_key(g)
-            &&& gen_entry_valid(key, *state, g)
-            &&& eg.instance == f.instance && life.instance == f.instance
-            &&& life.key == guarded_key(f.key, f.owner, f.share_id)
-            &&& life.valid_with_link(eg.link_point@)
-            &&& life.loaned_word.is_none()
-            &&& S::accepts(f.key, f.owner.1@.chunk_value().slot_values())
-            &&& f.key.slots() == key.slots
-            &&& (forall |i: int| 0 <= i < key.slots ==>
-                #[trigger] f.key.cells[i] == S::physical_cell(f.owner.1@.chunk_value().slot_values()[i]))
-            &&& f.key.empty == S::link_vacancy()
-            &&& S::is_link(f.key.link)
-            &&& f == cursor.gen_receipt.1@.1
-            &&& state.tails@.positions().contains_key(loaded_ts)
-            &&& state.tail.hist().get_value(loaded_ts) == Some(loaded_val)
-            &&& state.tail.hist().thread_view(loaded_ts) == tail_read.1@.0.observation().message
-            &&& before.contains(state.tail.hist().thread_view(loaded_ts))
-            &&& life.frozen == Some(consumed) ==> {
-                &&& !key.words.bounded()
-                &&& g < state.ledger@.generation_at(state.tails@.tip())
-                &&& eg.link_handoff.is_some()
-                &&& eg.link_word.is_some()
-                &&& ({
-                    let lh = eg.link_handoff.unwrap().value();
-                    let g_next = lh.next_gen;
-                    let eg_next = GenEntry::from_parts(state.generations[g_next]);
-                    let lw = eg.link_word.unwrap();
-                    &&& state.generations.contains_key(g_next)
-                    &&& g < g_next <= state.ledger@.generation_at(state.tails@.tip())
-                    &&& eg_next.fixed@.key.first == consumed
-                    &&& eg_next.consumer_start.is_some()
-                    &&& eg_next.fixed@.born_tail_stamp <= loaded_ts
-                    &&& lw.loc() == f.key.cells[f.key.index(consumed) as int]
-                    &&& lh.publication@.recorded_by(lw)
-                    &&& S::is_link(lh.publication@.marker())
-                    &&& lw.hist().is_max_timestamp(lh.publication@.receipt().timestamp)
-                    &&& lw.get_timestamp(before) matches Some(lf)
-                        && lh.publication@.receipt().timestamp <= lf
-                })
-            }
+            &&& eg.life.is_some()
+            &&& ({
+                let life = Life::from_parts(eg.life.unwrap());
+                &&& state.consumer_auth@ == cursor.head_tok@
+                &&& state.generations.contains_key(g)
+                &&& gen_entry_valid(key, *state, g)
+                &&& eg.instance == f.instance && life.instance == f.instance
+                &&& life.key == guarded_key(f.key, f.owner, f.share_id)
+                &&& life.valid_with_link(eg.link_point@)
+                &&& life.loaned_word.is_none()
+                &&& S::accepts(f.key, f.owner.1@.chunk_value().slot_values())
+                &&& f.key.slots() == key.slots
+                &&& (forall |i: int| 0 <= i < key.slots ==>
+                    #[trigger] f.key.cells[i] == S::physical_cell(f.owner.1@.chunk_value().slot_values()[i]))
+                &&& f.key.empty == S::link_vacancy()
+                &&& S::is_link(f.key.link)
+                &&& f == cursor.gen_receipt.1@.1
+                &&& state.tails@.positions().contains_key(loaded_ts)
+                &&& state.tail.hist().get_value(loaded_ts) == Some(loaded_val)
+                &&& state.tail.hist().thread_view(loaded_ts) == tail_read.1@.0.observation().message
+                &&& before.contains(state.tail.hist().thread_view(loaded_ts))
+                &&& life.frozen == Some(consumed) ==> {
+                    &&& !key.words.bounded()
+                    &&& g < state.ledger@.generation_at(state.tails@.tip())
+                    &&& eg.link_handoff.is_some()
+                    &&& eg.link_word.is_some()
+                    &&& ({
+                        let lh = FrozenLinkHandoff::from_parts(eg.link_handoff.unwrap());
+                        let g_next = lh.next_gen;
+                        let eg_next = GenEntry::from_parts(state.generations[g_next]);
+                        let lw = eg.link_word.unwrap();
+                        &&& state.generations.contains_key(g_next)
+                        &&& g < g_next <= state.ledger@.generation_at(state.tails@.tip())
+                        &&& eg_next.fixed@.key.first == consumed
+                        &&& eg_next.consumer_start.is_some()
+                        &&& eg_next.fixed@.born_tail_stamp <= loaded_ts
+                        &&& lw.loc() == f.key.cells[f.key.index(consumed) as int]
+                        &&& lh.publication@.recorded_by(lw)
+                        &&& S::is_link(lh.publication@.marker())
+                        &&& lw.hist().is_max_timestamp(lh.publication@.receipt().timestamp)
+                        &&& lw.get_timestamp(before) matches Some(lf)
+                            && lh.publication@.receipt().timestamp <= lf
+                    })
+                }
+            })
         }),
 {
     reveal(live_inv);
-    reveal(gen_entry_valid_fields);
     state.consumer_auth.agree(&cursor.head_tok);
-    observations::authenticate_gen(&state.gen_log, &state.gen_log_inst, &cursor.gen_receipt, gen_fixed_map(state.generations));
+    observations::authenticate_gen(
+        &state.gen_log, &state.gen_log_inst, &cursor.gen_receipt,
+        all_gen_fixed_map(state.generations, state.staged_next),
+    );
     observations::authenticate_word(&state.tail_reads, &state.tail_reads_inst, tail_read, state.tail, state.tails@.positions(), before);
     let ghost g = cursor.head_tok@.gen_stamp;
     let ghost consumed = cursor.head_tok@.gen_consumed;
     let ghost loaded_ts = tail_read.1@.0.observation().stamp;
     let ghost loaded_val = tail_read.1@.0.observation().ticket;
+    consumer_gen_in_generations_from_tail(key, *state, g, consumed, pos_ticket, loaded_val, loaded_ts);
+    reveal(gen_entry_valid_fields);
+    assert(gen_entry_valid(key, *state, g));
     let ghost eg = GenEntry::from_parts(state.generations[g]);
-    let ghost life = Life::from_parts(eg.life);
+    let ghost life = Life::from_parts(eg.life.unwrap());
     if life.frozen == Some(consumed) {
         frozen_tail_past_reopen(key, *state, g, consumed, pos_ticket, loaded_val, loaded_ts);
-        let ghost lh = eg.link_handoff.unwrap().value();
+        let ghost lh = FrozenLinkHandoff::from_parts(eg.link_handoff.unwrap());
         let ghost g_next = lh.next_gen;
+        assert(gen_entry_valid(key, *state, g_next));
         let ghost eg_next = GenEntry::from_parts(state.generations[g_next]);
         let ghost lw = eg.link_word.unwrap();
         let ghost born_ts = eg_next.fixed@.born_tail_stamp;
+        state.tails@.positions_cover(state.tail);
         tail_views_monotone_at(state.tails@, state.tail, born_ts, loaded_ts);
         assert(state.tail.hist().thread_view(loaded_ts).contains(state.tail.hist().thread_view(born_ts)));
         ThreadView::contains_trans(before, state.tail.hist().thread_view(loaded_ts), state.tail.hist().thread_view(born_ts));
@@ -209,6 +294,7 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
         state.generations.contains_key(cursor.head_tok@.gen_stamp),
         cursor.reader.id() == GenEntry::from_parts(state.generations[cursor.head_tok@.gen_stamp]).fixed@.key.reader,
         cursor.reader@.hold == Hold::Free,
+        before.contains(cursor.reader@.floor),
         observations::pub_issued(*pr, key.pub_log),
         pr.1@.0 == cursor.head_tok@.gen_consumed,
         before.contains(pr.1@.4),
@@ -217,17 +303,20 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
             let g = cursor.head_tok@.gen_stamp;
             let consumed = cursor.head_tok@.gen_consumed;
             let eg = GenEntry::from_parts(state.generations[g]);
-            let life = Life::from_parts(eg.life);
             let slot = eg.fixed@.key.index(consumed);
-            &&& (life.frozen == Some(consumed) ==> (eg.link_handoff matches Some(lh) ==> lh.value().next_gen == pr.1@.1))
-            &&& (life.frozen != Some(consumed) ==> {
-                let full = life.with_link_word(eg.link_point@);
-                &&& g == pr.1@.1
-                &&& life.state(consumed) is Published
-                &&& life.records.contains_key(consumed)
-                &&& S::item(life.records[consumed].0) == pr.1@.3
-                &&& full.messages[slot] matches Some(msg)
-                &&& full.points[slot].get_timestamp(before) matches Some(f) && msg.stamp <= f
+            &&& eg.life.is_some()
+            &&& ({
+                let life = Life::from_parts(eg.life.unwrap());
+                &&& (life.frozen == Some(consumed) ==> (eg.link_handoff matches Some(lh) ==> FrozenLinkHandoff::from_parts(lh).next_gen == pr.1@.1))
+                &&& (life.frozen != Some(consumed) ==> {
+                    let full = life.with_link_word(eg.link_point@);
+                    &&& g == pr.1@.1
+                    &&& life.state(consumed) is Published
+                    &&& life.records.contains_key(consumed)
+                    &&& S::item(life.records[consumed].0) == pr.1@.3
+                    &&& full.messages[slot] matches Some(msg)
+                    &&& full.all_points()[slot].get_timestamp(before) matches Some(f) && msg.stamp <= f
+                })
             })
         }),
 {
@@ -238,7 +327,8 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
     let ghost g = cursor.head_tok@.gen_stamp;
     let ghost consumed = cursor.head_tok@.gen_consumed;
     let ghost eg = GenEntry::from_parts(state.generations[g]);
-    let ghost life = Life::from_parts(eg.life);
+    assert(gen_entry_valid(key, *state, g));
+    let ghost life = Life::from_parts(eg.life.unwrap());
     let ghost slot = eg.fixed@.key.index(consumed);
     observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, pr, state.pub_table@);
     assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()));
@@ -246,35 +336,34 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
     assert(g_pr == pr.1@.1 && it == pr.1@.3 && pv == pr.1@.4);
     assert(state.generations.contains_key(g_pr));
     let ghost eg_pr = GenEntry::from_parts(state.generations[g_pr]);
-    let ghost l_pr = Life::from_parts(eg_pr.life);
-    assert(gen_entry_valid(key, *state, g));
     assert(gen_entry_valid(key, *state, g_pr));
     assert(gen_intervals_valid(state.generations));
     let ghost full = life.with_link_word(eg.link_point@);
     assert(full.valid());
     assert(eg.fixed@.key.first <= consumed <= life.end);
     if g_pr < g {
-        assert(l_pr.frozen matches Some(fr_pr) && fr_pr <= eg.fixed@.key.first);
-        let ghost fr_pr = l_pr.frozen.unwrap();
+        assert(gen_frozen(eg_pr) matches Some(fr_pr) && fr_pr <= eg.fixed@.key.first);
+        let ghost fr_pr = gen_frozen(eg_pr).unwrap();
         assert(consumed < fr_pr);
         assert(false);
     }
     assert(g <= g_pr);
+    assert(eg_pr.life.is_some());
     if life.frozen == Some(consumed) {
         if g_pr == g {
             assert(consumed < consumed);
             assert(false);
         }
         assert(g < g_pr);
-        if let Some(lh) = eg.link_handoff {
-            let ghost g_next = lh.value().next_gen;
-            assert(g_next <= g_pr);
+        if let Some(lh_p) = eg.link_handoff {
+            let ghost g_next = FrozenLinkHandoff::from_parts(lh_p).next_gen;
+            assert(g < state.ledger@.generation_at(state.tails@.tip()));
             assert(state.generations.contains_key(g_next));
+            assert(g_next <= g_pr);
             let ghost eg_next = GenEntry::from_parts(state.generations[g_next]);
             assert(eg_next.fixed@.key.first == consumed);
             if g_next < g_pr {
-                let ghost l_next = Life::from_parts(eg_next.life);
-                assert(l_next.frozen matches Some(fr_next) && l_next.key.first < fr_next <= eg_pr.fixed@.key.first);
+                assert(gen_frozen(eg_next) matches Some(fr_next) && eg_next.fixed@.key.first < fr_next <= eg_pr.fixed@.key.first);
                 assert(consumed < consumed);
                 assert(false);
             }
@@ -300,10 +389,10 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
         assert(full.marks.contains_key(consumed));
         let tracked g_parts = state.generations.tracked_borrow(g);
         let ghost eg_b = GenEntry::from_parts(*g_parts);
-        let ghost full_b = Life::from_parts(eg_b.life).with_link_word(eg_b.link_point@);
+        let ghost full_b = Life::from_parts(eg_b.life.unwrap()).with_link_word(eg_b.link_point@);
         assert(full_b == full);
         assert(full.rights_valid());
-        Life::borrow_reader_parts(&g_parts.1.0.0).agree(&cursor.reader);
+        Life::borrow_reader_parts(g_parts.1.0.0.0.tracked_borrow()).agree(&cursor.reader);
         assert(full.hold() == Hold::Free);
         assert(!(life.state(consumed) is Claimed));
         assert(life.state(consumed) is Published);
@@ -311,7 +400,13 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
         assert(life.records.contains_key(consumed));
         assert(S::item(life.records[consumed].0) == it);
         assert(full.messages[slot] matches Some(msg));
-        full.points[slot].get_timestamp_monotonic(before, pv);
+        let ghost msg = full.messages[slot].unwrap();
+        if full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f {
+            full.all_points()[slot].get_timestamp_monotonic(before, pv);
+        } else {
+            assert(full.all_points()[slot].get_timestamp(life.floor) matches Some(f) && msg.stamp <= f);
+            full.all_points()[slot].get_timestamp_monotonic(before, life.floor);
+        }
     }
 }
 
@@ -326,6 +421,10 @@ proof fn open_loaned_entry_facts<T, S: SlotStorage<T>>(
         cursor.head_tok.id() == key.consumer_id,
         observations::gen_issued(cursor.gen_receipt, key.gen_log),
         cursor.gen_receipt.1@.0 == cursor.head_tok@.gen_stamp,
+        cursor.reader.id() == cursor.gen_receipt.1@.1.key.reader,
+        cursor.reader@.hold == Hold::Loaned,
+        !cursor.head_tok@.word_loaned,
+        cursor.head_tok@.word_loan_hist.is_none(),
     ensures
         state.consumer_auth@ == cursor.head_tok@,
         state.generations.contains_key(cursor.head_tok@.gen_stamp),
@@ -333,24 +432,41 @@ proof fn open_loaned_entry_facts<T, S: SlotStorage<T>>(
         ({
             let eg = GenEntry::from_parts(state.generations[cursor.head_tok@.gen_stamp]);
             let f = eg.fixed@;
-            let life = Life::from_parts(eg.life);
-            &&& f == cursor.gen_receipt.1@.1
-            &&& eg.instance == f.instance && life.instance == f.instance
-            &&& life.key == guarded_key(f.key, f.owner, f.share_id)
-            &&& life.valid_with_link(eg.link_point@)
-            &&& life.loaned_word.is_none()
-            &&& S::accepts(f.key, f.owner.1@.chunk_value().slot_values())
-            &&& f.key.slots() == key.slots
-            &&& (forall |i: int| 0 <= i < key.slots ==>
-                #[trigger] f.key.cells[i] == S::physical_cell(f.owner.1@.chunk_value().slot_values()[i]))
-            &&& f.key.empty == S::link_vacancy()
-            &&& S::is_link(f.key.link)
+            &&& eg.life.is_some()
+            &&& ({
+                let life = Life::from_parts(eg.life.unwrap());
+                &&& f == cursor.gen_receipt.1@.1
+                &&& eg.instance == f.instance && life.instance == f.instance
+                &&& life.key == guarded_key(f.key, f.owner, f.share_id)
+                &&& life.valid_with_link(eg.link_point@)
+                &&& life.loaned_word.is_none()
+                &&& S::accepts(f.key, f.owner.1@.chunk_value().slot_values())
+                &&& f.key.slots() == key.slots
+                &&& (forall |i: int| 0 <= i < key.slots ==>
+                    #[trigger] f.key.cells[i] == S::physical_cell(f.owner.1@.chunk_value().slot_values()[i]))
+                &&& f.key.empty == S::link_vacancy()
+                &&& S::is_link(f.key.link)
+            })
         }),
 {
     reveal(live_inv);
     reveal(gen_entry_valid_fields);
     state.consumer_auth.agree(&cursor.head_tok);
-    observations::authenticate_gen(&state.gen_log, &state.gen_log_inst, &cursor.gen_receipt, gen_fixed_map(state.generations));
+    observations::authenticate_gen(
+        &state.gen_log, &state.gen_log_inst, &cursor.gen_receipt,
+        all_gen_fixed_map(state.generations, state.staged_next),
+    );
+    if !state.generations.contains_key(cursor.head_tok@.gen_stamp) {
+        let tracked sn_parts = state.staged_next.tracked_borrow();
+        let tracked r_auth = Life::borrow_reader_parts(&sn_parts.1.0);
+        r_auth.agree(&cursor.reader);
+        let ghost sn = crate::queues::sp_access::verus::multi_producer::live::StagedNext::from_parts(*sn_parts);
+        let ghost sn_life = Life::from_parts(sn.life);
+        assert(sn_life.valid());
+        assert(sn_life.consumed == sn_life.end);
+        assert(sn_life.reader@.hold == Hold::Free);
+        assert(false);
+    }
 }
 
 pub(in crate::queues) open spec fn consume_slot_ready<T, S: SlotStorage<T>>(
@@ -404,7 +520,7 @@ pub(in crate::queues) open spec fn consume_slot_done<T, S: SlotStorage<T>>(
     &&& after_cursor.head_tok@.head_tip == before_cursor.head_tok@.head_tip
     &&& after_cursor.head_tok@.head_pos == before_cursor.head_tok@.head_pos
     &&& after_cursor.head_tok@.head_view == before_cursor.head_tok@.head_view
-    &&& after_cursor.head_tok@.cycle_floor == before_cursor.head_tok@.cycle_floor
+    &&& after_cursor.give == before_cursor.give
     &&& !(step.item.is_some() && step.crossed)
     &&& (pub_hint matches Some(pr) ==> {
         &&& (step.item.is_some() || step.crossed)
@@ -425,9 +541,13 @@ pub(in crate::queues) open spec fn consume_slot_done<T, S: SlotStorage<T>>(
         &&& after_cursor.share matches Some(sh)
             && sh.valid(after_cursor.gen_receipt.1@.1.share_id, remaining(key.slots))
             && sh.resource() == after_cursor.gen_receipt.1@.1.owner
+        &&& after_cursor.entry matches Some(er)
+            && mp_entry_right_valid(er, after_cursor.gen_receipt.1@.1, key.words.head(), after_view)
         &&& after_cursor.reader.id() == after_cursor.gen_receipt.1@.1.key.reader
         &&& after_cursor.reader@.consumed == after_cursor.head_tok@.gen_consumed
         &&& after_cursor.reader@.hold == Hold::Free
+        &&& !after_cursor.head_tok@.word_loaned
+        &&& after_cursor.head_tok@.word_loan_hist.is_none()
         &&& after_view.contains(after_cursor.reader@.floor)
         &&& after_view.contains(after_cursor.head_tok@.gen_cover_view)
         &&& after_view.contains(after_cursor.gen_receipt.1@.1.owner.1@.initialized_at())
@@ -482,10 +602,13 @@ proof fn finish_frozen_cross_link<T, S: SlotStorage<T>>(
             life: entry.life,
             ..GenEntry::from_parts(prior_state.generations[old(cursor).head_tok@.gen_stamp])
         }),
-        Life::from_parts(entry.life) == Life::from_parts(
-            GenEntry::from_parts(prior_state.generations[old(cursor).head_tok@.gen_stamp]).life,
+        entry.life.is_some(),
+        GenEntry::from_parts(prior_state.generations[old(cursor).head_tok@.gen_stamp]).life.is_some(),
+        Life::from_parts(entry.life.unwrap()) == Life::from_parts(
+            GenEntry::from_parts(prior_state.generations[old(cursor).head_tok@.gen_stamp]).life.unwrap(),
         ),
-        Life::from_parts(entry.life).frozen == Some(old(cursor).head_tok@.gen_consumed),
+        Life::from_parts(entry.life.unwrap()).frozen == Some(old(cursor).head_tok@.gen_consumed),
+        Life::from_parts(entry.life.unwrap()).loaned_word.is_none(),
         !key.words.bounded(),
         entry.link_handoff.is_some(),
         entry.link_word.is_some(),
@@ -495,7 +618,7 @@ proof fn finish_frozen_cross_link<T, S: SlotStorage<T>>(
         ({
             let g = old(cursor).head_tok@.gen_stamp;
             let consumed = old(cursor).head_tok@.gen_consumed;
-            let lh = entry.link_handoff.unwrap().value();
+            let lh = FrozenLinkHandoff::from_parts(entry.link_handoff.unwrap());
             let g_next = lh.next_gen;
             let eg_next = GenEntry::from_parts(prior_state.generations[g_next]);
             let lw = entry.link_word.unwrap();
@@ -518,13 +641,15 @@ proof fn finish_frozen_cross_link<T, S: SlotStorage<T>>(
     ensures
         live_inv(key, *final(state)),
         S::is_link(val),
-        val == entry.link_handoff.unwrap().value().publication@.marker(),
+        val == FrozenLinkHandoff::from_parts(entry.link_handoff.unwrap()).publication@.marker(),
         final(cursor).head_tok.id() == key.consumer_id,
         final(cursor).head_chunk == old(cursor).head_chunk,
+        final(cursor).give == old(cursor).give,
+        final(cursor).entry matches Some(er)
+            && mp_entry_right_valid(er, final(cursor).gen_receipt.1@.1, key.words.head(), after_view@),
         final(cursor).head_tok@.head_tip == old(cursor).head_tok@.head_tip,
         final(cursor).head_tok@.head_pos == old(cursor).head_tok@.head_pos,
         final(cursor).head_tok@.head_view == old(cursor).head_tok@.head_view,
-        final(cursor).head_tok@.cycle_floor == old(cursor).head_tok@.cycle_floor,
         old(cursor).head_tok@.gen_stamp < final(cursor).head_tok@.gen_stamp,
         final(cursor).head_tok@.gen_consumed == old(cursor).head_tok@.gen_consumed,
         pub_hint matches Some(pr) ==> final(cursor).head_tok@.gen_stamp == pr.1@.1,
@@ -540,6 +665,8 @@ proof fn finish_frozen_cross_link<T, S: SlotStorage<T>>(
         final(cursor).reader.id() == final(cursor).gen_receipt.1@.1.key.reader,
         final(cursor).reader@.consumed == final(cursor).head_tok@.gen_consumed,
         final(cursor).reader@.hold == Hold::Free,
+        !final(cursor).head_tok@.word_loaned,
+        final(cursor).head_tok@.word_loan_hist.is_none(),
         after_view@.contains(final(cursor).reader@.floor),
         after_view@.contains(final(cursor).head_tok@.gen_cover_view),
         after_view@.contains(final(cursor).gen_receipt.1@.1.owner.1@.initialized_at()),
@@ -553,7 +680,7 @@ proof fn finish_frozen_cross_link<T, S: SlotStorage<T>>(
 {
     let ghost g = cursor.head_tok@.gen_stamp;
     let ghost meta = cursor.gen_receipt.1@.1;
-    let ghost lh = entry.link_handoff.unwrap().value();
+    let ghost lh = FrozenLinkHandoff::from_parts(entry.link_handoff.unwrap());
     let ghost g_next = lh.next_gen;
     let ghost loaded_ts = tail_read.1@.0.observation().stamp;
     let ghost lw = entry.link_word.unwrap();
@@ -569,6 +696,8 @@ proof fn finish_frozen_cross_link<T, S: SlotStorage<T>>(
     ThreadView::contains_trans(after_view@, before_acq, cursor.head_tok@.gen_cover_view);
     ThreadView::contains_trans(after_view@, before_acq, cursor.reader@.floor);
     ThreadView::contains_trans(after_view@, before_acq, meta.owner.1@.initialized_at());
+    mp_entry_right_monotonic(cursor.entry.unwrap(), meta, key.words.head(), before_acq, after_view@);
+    ThreadView::contains_trans(after_view@, before_acq, cursor.give.unwrap()@.view);
     assert forall |i: usize| i < key.slots && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
         after_view@.contains(cursor.head_tok@.gen_vacated[i].seen) by {
         ThreadView::contains_trans(after_view@, before_acq, cursor.head_tok@.gen_vacated[i].seen);
@@ -614,8 +743,9 @@ proof fn finish_non_frozen_acquire<T, S: SlotStorage<T>>(
             let slot_idx = meta.key.index(consumed);
             let prior_entry = GenEntry::from_parts(prior_state.generations[g]);
             &&& entry.fixed@ == meta && entry.instance == meta.instance && before_life.instance == meta.instance
-            &&& before_life == Life::from_parts(prior_entry.life)
-            &&& before_life == Life::from_parts(entry.life)
+            &&& prior_entry.life.is_some() && entry.life.is_some()
+            &&& before_life == Life::from_parts(prior_entry.life.unwrap())
+            &&& before_life == Life::from_parts(entry.life.unwrap())
             &&& entry == (GenEntry { life: entry.life, ..prior_entry })
             &&& before_life.frozen != Some(consumed)
             &&& before_life.key == guarded_key(meta.key, meta.owner, meta.share_id)
@@ -639,7 +769,7 @@ proof fn finish_non_frozen_acquire<T, S: SlotStorage<T>>(
                 &&& before_life.records.contains_key(consumed)
                 &&& S::item(before_life.records[consumed].0) == pr.1@.3
                 &&& full.messages[slot_idx] matches Some(msg)
-                &&& full.points[slot_idx].get_timestamp(before_acq) matches Some(f) && msg.stamp <= f
+                &&& full.all_points()[slot_idx].get_timestamp(before_acq) matches Some(f) && msg.stamp <= f
             })
         }),
         load.order == Ordering::Acquire,
@@ -658,6 +788,7 @@ proof fn finish_non_frozen_acquire<T, S: SlotStorage<T>>(
             &&& final(cursor).head_tok == old(cursor).head_tok
             &&& final(cursor).share == old(cursor).share
             &&& final(cursor).entry == old(cursor).entry
+            &&& final(cursor).give == old(cursor).give
             &&& final(cursor).head_chunk == old(cursor).head_chunk
             &&& final(cursor).gen_receipt == old(cursor).gen_receipt
             &&& final(cursor).reader.id() == meta.key.reader
@@ -675,7 +806,7 @@ proof fn finish_non_frozen_acquire<T, S: SlotStorage<T>>(
     let ghost consumed = cursor.head_tok@.gen_consumed;
     let ghost meta = cursor.gen_receipt.1@.1;
     let ghost slot_idx = meta.key.index(consumed);
-    let tracked mut life = Life::unpack(entry.life, entry.instance.clone());
+    let tracked mut life = Life::unpack(entry.life.tracked_take(), entry.instance.clone());
     assert(life == before_life);
     let ghost full_life = life.with_link_word(entry.link_point@);
     assert(full_life.valid());
@@ -700,7 +831,7 @@ proof fn finish_non_frozen_acquire<T, S: SlotStorage<T>>(
             assert((full_life.key.full)(val));
             assert(false);
         }
-        entry.life = life.pack();
+        entry.life = Some(life.pack());
         state.generations.tracked_insert(g, entry.pack());
         preserve_repacked_gen(key, prior_state, *state, g);
         None
@@ -719,6 +850,8 @@ proof fn finish_non_frozen_acquire<T, S: SlotStorage<T>>(
         assert(full_life.marks.contains_key(consumed) && full_life.live(consumed));
         assert(full_life.state(consumed).has_message());
         assert(!(full_life.state(consumed) is Linked));
+        assert(full_life.records.contains_key(consumed));
+        assert(before_life.records.contains_key(consumed));
         assert((full_life.key.full)(val));
         assert((meta.key.full)(val));
         ThreadView::contains_trans(after_view, before_acq, life.floor);
@@ -727,7 +860,11 @@ proof fn finish_non_frozen_acquire<T, S: SlotStorage<T>>(
         );
         let ghost msg = before_life.message(consumed).unwrap();
         let ghost after_life = life;
-        entry.life = life.pack();
+        assert(entry.retired.is_none()) by {
+            reveal(gen_entry_valid_fields);
+            assert(gen_entry_valid(key, prior_state, g));
+        };
+        entry.life = Some(life.pack());
         state.generations.tracked_insert(g, entry.pack());
         let _cov = commit_lend_slot(key, prior_state, state, g, before_life, after_life, after_view);
         Some((rec_parts, share_guard, Ghost(pt_snap), Ghost(msg)))
@@ -768,7 +905,8 @@ proof fn finish_retire_slot<T, S: SlotStorage<T>>(
             let slot_idx = meta.key.index(consumed);
             let prior_entry = GenEntry::from_parts(prior_state.generations[g]);
             &&& entry.fixed@ == meta && entry.instance == meta.instance && before_life.instance == meta.instance
-            &&& before_life == Life::from_parts(prior_entry.life)
+            &&& prior_entry.life.is_some() && entry.life.is_some()
+            &&& before_life == Life::from_parts(prior_entry.life.unwrap())
             &&& entry == (GenEntry { life: entry.life, ..prior_entry })
             &&& before_life.key == guarded_key(meta.key, meta.owner, meta.share_id)
             &&& before_life.valid_with_link(entry.link_point@)
@@ -780,7 +918,7 @@ proof fn finish_retire_slot<T, S: SlotStorage<T>>(
             &&& old(cursor).reader@.hold == Hold::Loaned
             &&& entry.link_point@.is_some() ==> consumed < before_life.frozen.unwrap()
             &&& before_life.points.contains_key(slot_idx)
-            &&& Life::from_parts(entry.life) == (Life { points: before_life.points.remove(slot_idx), ..before_life })
+            &&& Life::from_parts(entry.life.unwrap()) == (Life { points: before_life.points.remove(slot_idx), ..before_life })
             &&& clear.order == Ordering::Relaxed
             &&& store_relaxed(
                 before_life.points[slot_idx], word_val, before_clear, after_clear,
@@ -798,17 +936,19 @@ proof fn finish_retire_slot<T, S: SlotStorage<T>>(
         final(cursor).head_tok@.head_tip == old(cursor).head_tok@.head_tip,
         final(cursor).head_tok@.head_pos == old(cursor).head_tok@.head_pos,
         final(cursor).head_tok@.head_view == old(cursor).head_tok@.head_view,
-        final(cursor).head_tok@.cycle_floor == old(cursor).head_tok@.cycle_floor,
         final(cursor).head_tok@.gen_stamp == old(cursor).head_tok@.gen_stamp,
         final(cursor).head_tok@.gen_consumed == old(cursor).head_tok@.gen_consumed + 1,
         final(cursor).head_tok@.gen_cover_view == after_clear,
         final(cursor).share == old(cursor).share,
         final(cursor).entry == old(cursor).entry,
+        final(cursor).give == old(cursor).give,
         final(cursor).head_chunk == old(cursor).head_chunk,
         final(cursor).gen_receipt == old(cursor).gen_receipt,
         final(cursor).reader.id() == old(cursor).gen_receipt.1@.1.key.reader,
         final(cursor).reader@.consumed == old(cursor).head_tok@.gen_consumed + 1,
         final(cursor).reader@.hold == Hold::Free,
+        !final(cursor).head_tok@.word_loaned,
+        final(cursor).head_tok@.word_loan_hist.is_none(),
         after_clear.contains(final(cursor).reader@.floor),
         forall |i: usize| i < key.slots
             && #[trigger] final(cursor).head_tok@.gen_vacated.contains_key(i)
@@ -816,7 +956,7 @@ proof fn finish_retire_slot<T, S: SlotStorage<T>>(
 {
     let ghost g = cursor.head_tok@.gen_stamp;
     let ghost consumed = cursor.head_tok@.gen_consumed;
-    let tracked mut life = Life::unpack(entry.life, entry.instance.clone());
+    let tracked mut life = Life::unpack(entry.life.tracked_take(), entry.instance.clone());
     ThreadView::contains_trans(before_clear, after_acq, before_life.floor);
     ThreadView::contains_trans(after_clear, before_clear, after_acq);
     let tracked held = life.take_with_link(
@@ -831,7 +971,11 @@ proof fn finish_retire_slot<T, S: SlotStorage<T>>(
     assert(full_before.floor.contains(full_before.marks[consumed]@.granted));
     ThreadView::contains_trans(after_acq, before_life.floor, before_life.marks[consumed]@.granted);
     ThreadView::contains_trans(after_clear, after_acq, before_life.marks[consumed]@.granted);
-    entry.life = life.pack();
+    assert(entry.retired.is_none()) by {
+        reveal(gen_entry_valid_fields);
+        assert(gen_entry_valid(key, prior_state, g));
+    };
+    entry.life = Some(life.pack());
     state.generations.tracked_insert(g, entry.pack());
     commit_retire_slot(
         key, prior_state, state, &mut cursor.head_tok, g,
@@ -923,7 +1067,7 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
         }
         let observed: u8;
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let tracked mut state = LiveState::unpack(parts);
                 let ghost prior_state = state;
                 proof {
@@ -939,7 +1083,7 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
                 }
                 let tracked entry_parts = state.generations.tracked_remove(g);
                 let tracked mut entry = GenEntry::unpack(entry_parts);
-                let tracked mut life = Life::unpack(entry.life, entry.instance.clone());
+                let tracked mut life = Life::unpack(entry.life.tracked_take(), entry.instance.clone());
                 let ghost before_life = life;
                 let ghost is_frozen = life.frozen == Some(consumed);
                 let tracked word_val = if is_frozen {
@@ -967,7 +1111,7 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
                     expose_tagged_link_words(self, val);
                     if is_frozen {
                         entry.link_word = Some(word_val);
-                        entry.life = life.pack();
+                        entry.life = Some(life.pack());
                         let tracked next_succ = finish_frozen_cross_link(
                             key, prior_state, &mut state, cursor, old_share, entry,
                             &tail_read, pub_hint, before_acq, *view, val, load,
@@ -978,7 +1122,7 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
                         life.points.tracked_insert(slot_idx, word_val);
                         assert(life.points =~= before_life.points);
                         assert(life == before_life);
-                        entry.life = life.pack();
+                        entry.life = Some(life.pack());
                         lent_out = finish_non_frozen_acquire(
                             key, prior_state, &mut state, cursor, entry, before_life, pt_snap,
                             pub_hint, before_acq, view@, val, load,
@@ -995,6 +1139,10 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
                 ThreadView::contains_trans(view@, before_acq, cursor.head_tok@.gen_cover_view);
                 ThreadView::contains_trans(view@, before_acq, cursor.reader@.floor);
                 ThreadView::contains_trans(view@, before_acq, meta.owner.1@.initialized_at());
+                if !key.words.bounded() {
+                    mp_entry_right_monotonic(cursor.entry.unwrap(), meta, key.words.head(), before_acq, view@);
+                    ThreadView::contains_trans(view@, before_acq, cursor.give.unwrap()@.view);
+                }
                 assert forall |i: usize| i < key.slots && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
                     view@.contains(cursor.head_tok@.gen_vacated[i].seen) by {
                     ThreadView::contains_trans(view@, before_acq, cursor.head_tok@.gen_vacated[i].seen);
@@ -1027,7 +1175,7 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
             ThreadView::contains_trans(before_clear, msg.message, share_guard.0.thread_view());
         }
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let tracked mut state = LiveState::unpack(parts);
                 let ghost prior_state = state;
                 proof {
@@ -1036,7 +1184,7 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
                 }
                 let tracked entry_parts = state.generations.tracked_remove(g);
                 let tracked mut entry = GenEntry::unpack(entry_parts);
-                let tracked mut life = Life::unpack(entry.life, entry.instance.clone());
+                let tracked mut life = Life::unpack(entry.life.tracked_take(), entry.instance.clone());
                 let ghost before_life = life;
                 proof {
                     let full = life.with_link_word(entry.link_point@);
@@ -1061,7 +1209,7 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
                     ThreadView::contains_trans(after_clear, before_clear, vac_cell.thread_view());
                     ThreadView::contains_trans(after_clear, before_clear, share_guard.0.thread_view());
                     match_tagged_vacancy(slots, slot_idx, vac_cell, after_clear);
-                    entry.life = life.pack();
+                    entry.life = Some(life.pack());
                     finish_retire_slot(
                         key, prior_state, &mut state, cursor, entry, before_life,
                         vac_cell, share_guard, word_val, clear, before_clear, after_clear, after_acq,
@@ -1075,6 +1223,10 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
             ThreadView::contains_trans(view@, before_acq, key.base);
             ThreadView::contains_trans(view@, before_acq, cursor.head_tok@.head_view);
             ThreadView::contains_trans(view@, before_acq, meta.owner.1@.initialized_at());
+            if !key.words.bounded() {
+                mp_entry_right_monotonic(cursor.entry.unwrap(), meta, key.words.head(), before_acq, view@);
+                ThreadView::contains_trans(view@, before_acq, cursor.give.unwrap()@.view);
+            }
         }
         verus_exec_expr! { (MpConsumeStep { item: Some(item), crossed: false }, Tracked(None)) }
     }
@@ -1123,7 +1275,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
         }
         let observed: *mut u8;
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let tracked mut state = LiveState::unpack(parts);
                 let ghost prior_state = state;
                 proof {
@@ -1138,7 +1290,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
                 }
                 let tracked entry_parts = state.generations.tracked_remove(g);
                 let tracked mut entry = GenEntry::unpack(entry_parts);
-                let tracked mut life = Life::unpack(entry.life, entry.instance.clone());
+                let tracked mut life = Life::unpack(entry.life.tracked_take(), entry.instance.clone());
                 let ghost before_life = life;
                 let ghost is_frozen = life.frozen == Some(consumed);
                 let tracked word_val = if is_frozen {
@@ -1166,7 +1318,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
                     expose_compact_link_words(self, val);
                     if is_frozen {
                         entry.link_word = Some(word_val);
-                        entry.life = life.pack();
+                        entry.life = Some(life.pack());
                         let tracked next_succ = finish_frozen_cross_link(
                             key, prior_state, &mut state, cursor, old_share, entry,
                             &tail_read, pub_hint, before_acq, *view, val, load,
@@ -1177,7 +1329,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
                         life.points.tracked_insert(slot_idx, word_val);
                         assert(life.points =~= before_life.points);
                         assert(life == before_life);
-                        entry.life = life.pack();
+                        entry.life = Some(life.pack());
                         lent_out = finish_non_frozen_acquire(
                             key, prior_state, &mut state, cursor, entry, before_life, pt_snap,
                             pub_hint, before_acq, view@, val, load,
@@ -1194,6 +1346,10 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
                 ThreadView::contains_trans(view@, before_acq, cursor.head_tok@.gen_cover_view);
                 ThreadView::contains_trans(view@, before_acq, cursor.reader@.floor);
                 ThreadView::contains_trans(view@, before_acq, meta.owner.1@.initialized_at());
+                if !key.words.bounded() {
+                    mp_entry_right_monotonic(cursor.entry.unwrap(), meta, key.words.head(), before_acq, view@);
+                    ThreadView::contains_trans(view@, before_acq, cursor.give.unwrap()@.view);
+                }
                 assert forall |i: usize| i < key.slots && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
                     view@.contains(cursor.head_tok@.gen_vacated[i].seen) by {
                     ThreadView::contains_trans(view@, before_acq, cursor.head_tok@.gen_vacated[i].seen);
@@ -1216,7 +1372,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
         }
         let null_ptr = ptr::null_mut();
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let tracked mut state = LiveState::unpack(parts);
                 let ghost prior_state = state;
                 proof {
@@ -1225,7 +1381,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
                 }
                 let tracked entry_parts = state.generations.tracked_remove(g);
                 let tracked mut entry = GenEntry::unpack(entry_parts);
-                let tracked mut life = Life::unpack(entry.life, entry.instance.clone());
+                let tracked mut life = Life::unpack(entry.life.tracked_take(), entry.instance.clone());
                 let ghost before_life = life;
                 proof {
                     let full = life.with_link_word(entry.link_point@);
@@ -1248,7 +1404,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
                 proof {
                     let ghost after_clear = view@;
                     ThreadView::contains_trans(after_clear, after_acq, share_guard.0.thread_view());
-                    entry.life = life.pack();
+                    entry.life = Some(life.pack());
                     finish_retire_slot(
                         key, prior_state, &mut state, cursor, entry, before_life,
                         (), share_guard, word_val, clear, after_acq, after_clear, after_acq,
@@ -1263,6 +1419,10 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
             ThreadView::contains_trans(view@, before_acq, key.base);
             ThreadView::contains_trans(view@, before_acq, cursor.head_tok@.head_view);
             ThreadView::contains_trans(view@, before_acq, meta.owner.1@.initialized_at());
+            if !key.words.bounded() {
+                mp_entry_right_monotonic(cursor.entry.unwrap(), meta, key.words.head(), before_acq, view@);
+                ThreadView::contains_trans(view@, before_acq, cursor.give.unwrap()@.view);
+            }
         }
         // SAFETY: The slot word was cleared and `readable` carries exclusive ownership of `observed`.
         let item = unsafe {

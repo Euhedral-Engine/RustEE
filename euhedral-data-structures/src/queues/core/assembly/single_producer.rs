@@ -211,7 +211,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
         }
         let next = {
             proof_with! {
-                Tracked(&proto.ring), Tracked(&mut take), Tracked(&mut *view),
+                Tracked(proto.ring.borrow()), Tracked(&mut take), Tracked(&mut *view),
                 Tracked(&mut tickets_opt),
                 Tracked(Some((old_marker.borrow(), &old_active, distinct_credit))),
                 Ghost(start_pos)

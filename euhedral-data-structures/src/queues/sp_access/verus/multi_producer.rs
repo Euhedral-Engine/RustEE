@@ -7,6 +7,7 @@ pub(in crate::queues) mod cycle_budget;
 mod head_boundary;
 pub(in crate::queues) mod head_cover;
 pub(in crate::queues) mod live;
+pub(in crate::queues) mod live_consumer_transitions;
 pub(in crate::queues) mod live_transitions;
 pub(in crate::queues) mod observations;
 mod pre_crossing;

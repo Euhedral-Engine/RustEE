@@ -63,43 +63,104 @@ impl MarkerKey {
 /// holds the chunk as its active one, 1 once it released it at the link, 2 after retirement.
 /// `seen` carries `(view, retired, published)` so the consumer's `EntrySeen` token proves the marker
 /// is neither retired nor yet published when entering a successor chunk.
-pub(in crate::queues) type MarkerState = (
+pub(in crate::queues) type MarkerStateInner = (
     Option<EntryParts>,
     ((GhostVarAuth<int>, GhostVarAuth<(ThreadView, bool, bool)>), Option<GhostVar<Option<HeadFloor>>>),
 );
+
+pub(in crate::queues) type MarkerState = Option<MarkerStateInner>;
 
 pub(in crate::queues) struct MarkerHeld {}
 
 impl InvariantPredicate<MarkerKey, MarkerState> for MarkerHeld {
     closed spec fn inv(key: MarkerKey, state: MarkerState) -> bool {
-        let (right, ((claim, seen), bound)) = state;
-        &&& claim.id() == key.claim
-        &&& seen.id() == key.seen
-        &&& bound.is_some() == key.bound.is_some()
-        &&& bound matches Some(var) ==> var.id() == key.bound.unwrap().0
-        &&& claim@ == 0 || claim@ == 1 || claim@ == 2
-        &&& (claim@ == 2) <==> seen@.1
-        &&& claim@ != 2 ==> right.is_some()
-        &&& right matches Some(parts) ==> {
-            let right = EntryRight::of_parts(parts);
-            &&& right.valid()
-            &&& right.activation() == key.activation
-            &&& right.owner().is_none() || right.owner() == Some(key.head)
-            &&& seen@.0.contains(right.reset_seen())
-            &&& sees_latest(right.word(), seen@.0, right.latest())
-            &&& right.entry().is_some() == seen@.2
-            &&& (key.bound matches Some((_, reset_seen, start, initial_entered)) ==> {
-                &&& right.owner() == Some(key.head)
-                &&& right.reset_seen() == reset_seen
-                &&& right.start() == start
-                &&& right.initial_entered() == initial_entered
-            })
-            &&& (match (bound, right.entry()) { (Some(var), Some(w)) => var@ == Some(w.floor), _ => true })
+        state matches Some(inner) && {
+            let (right, ((claim, seen), bound)) = inner;
+            &&& claim.id() == key.claim
+            &&& seen.id() == key.seen
+            &&& bound.is_some() == key.bound.is_some()
+            &&& bound matches Some(var) ==> var.id() == key.bound.unwrap().0
+            &&& claim@ == 0 || claim@ == 1 || claim@ == 2
+            &&& (claim@ == 2) <==> seen@.1
+            &&& claim@ != 2 ==> right.is_some()
+            &&& right matches Some(parts) ==> {
+                let right = EntryRight::of_parts(parts);
+                &&& right.valid()
+                &&& right.activation() == key.activation
+                &&& right.owner().is_none() || right.owner() == Some(key.head)
+                &&& seen@.0.contains(right.reset_seen())
+                &&& sees_latest(right.word(), seen@.0, right.latest())
+                &&& right.entry().is_some() == seen@.2
+                &&& (key.bound matches Some((_, reset_seen, start, initial_entered)) ==> {
+                    &&& right.owner() == Some(key.head)
+                    &&& right.reset_seen() == reset_seen
+                    &&& right.start() == start
+                    &&& right.initial_entered() == initial_entered
+                })
+                &&& (match (bound, right.entry()) { (Some(var), Some(w)) => var@ == Some(w.floor), _ => true })
+            }
         }
     }
 }
 
-pub(in crate::queues) type MarkerInvariant = ObjectiveInvariant<MarkerKey, MarkerState, MarkerHeld>;
+pub(in crate::queues) struct MarkerOptHeld {}
+
+impl InvariantPredicate<Option<MarkerKey>, MarkerState> for MarkerOptHeld {
+    open spec fn inv(key: Option<MarkerKey>, state: MarkerState) -> bool {
+        match key {
+            Some(k) => MarkerHeld::inv(k, state),
+            None => state.is_none(),
+        }
+    }
+}
+
+pub(in crate::queues) type MarkerOptInv =
+    ObjectiveInvariant<Option<MarkerKey>, MarkerState, MarkerOptHeld>;
+
+pub(in crate::queues) tracked struct MarkerInvariant {
+    tracked inv: MarkerOptInv,
+}
+
+impl MarkerInvariant {
+    #[verifier::type_invariant]
+    closed spec fn wf(&self) -> bool {
+        self.inv.constant().is_some()
+    }
+
+    pub(in crate::queues) closed spec fn constant(&self) -> MarkerKey {
+        self.inv.constant().unwrap()
+    }
+
+    pub(in crate::queues) closed spec fn namespace(&self) -> int {
+        self.inv.namespace()
+    }
+
+    pub(in crate::queues) proof fn new(
+        key: MarkerKey,
+        tracked state: MarkerState,
+        ns: int,
+    ) -> (tracked out: Self)
+        requires MarkerHeld::inv(key, state),
+        ensures out.constant() == key, out.namespace() == ns,
+    {
+        Self { inv: ObjectiveInvariant::new(Some(key), state, ns) }
+    }
+
+    pub(in crate::queues) proof fn objective(tracked &self) -> (tracked inv: &MarkerOptInv)
+        ensures inv.constant() == Some(self.constant()), inv.namespace() == self.namespace(),
+    {
+        use_type_invariant(self);
+        &self.inv
+    }
+}
+
+pub(in crate::queues) proof fn inactive_marker_inv(ns: int) -> (tracked inv: MarkerOptInv)
+    ensures
+        inv.constant().is_none(),
+        inv.namespace() == ns,
+{
+    ObjectiveInvariant::new(None, None, ns)
+}
 
 /// The producer's claim on the chunk's marker: the chunk is its active one and not yet linked past.
 pub(in crate::queues) tracked struct ActiveClaim {
@@ -185,7 +246,7 @@ pub(in crate::queues) proof fn register(tracked right: EntryRight, view: ThreadV
     let tracked (seen_auth, seen) = GhostVarAuth::<(ThreadView, bool, bool)>::new((view, false, right.entry().is_some()));
     let ghost key = MarkerKey { activation: right.activation(), claim: claim_auth.id(), seen: seen_auth.id(), head, bound: None };
     let tracked parts = right.into_parts();
-    let tracked state = (Some(parts), ((claim_auth, seen_auth), None));
+    let tracked state = Some((Some(parts), ((claim_auth, seen_auth), None)));
     let tracked marker = MarkerInvariant::new(key, state, ns);
     (marker, ActiveClaim { held: claim }, EntrySeen { seen })
 }
@@ -217,7 +278,7 @@ pub(in crate::queues) proof fn register_bound(
         bound: Some((bound_auth.id(), right.reset_seen(), right.start(), right.initial_entered())),
     };
     let tracked parts = right.into_parts();
-    let tracked state = (Some(parts), ((claim_auth, seen_auth), Some(bound_var)));
+    let tracked state = Some((Some(parts), ((claim_auth, seen_auth), Some(bound_var))));
     let tracked marker = MarkerInvariant::new(key, state, ns);
     (marker, ActiveClaim { held: claim }, EntrySeen { seen }, bound_auth)
 }
@@ -244,7 +305,7 @@ pub(in crate::queues) proof fn open_active_bound(
         out.3.id() == marker.constant().bound_loc().unwrap(),
         out.0.entry() matches Some(w) ==> out.3@ == Some(w.floor),
 {
-    let tracked (right, ((claim_auth, seen_auth), bound)) = state;
+    let tracked (right, ((claim_auth, seen_auth), bound)) = state.tracked_unwrap();
     claim_auth.agree(&claim.held);
     let tracked bound_var = bound.tracked_unwrap();
     let tracked held = EntryRight::from_parts(right.tracked_unwrap());
@@ -268,7 +329,7 @@ pub(in crate::queues) proof fn close_active_bound(
         right.entry() matches Some(w) ==> bound_var@ == Some(w.floor),
     ensures MarkerHeld::inv(key, state),
 {
-    (Some(right.into_parts()), ((claim_auth, seen_auth), Some(bound_var)))
+    Some((Some(right.into_parts()), ((claim_auth, seen_auth), Some(bound_var))))
 }
 
 /// Opens a bound marker's right for consumer entry publication (Relaxed read or Release store `true`).
@@ -295,7 +356,7 @@ pub(in crate::queues) proof fn open_bound_for_publish(
         out.3.id() == marker.constant().bound_loc().unwrap(),
         out.0.entry() matches Some(w) ==> out.3@ == Some(w.floor),
 {
-    let tracked (right, ((claim_auth, seen_auth), bound)) = state;
+    let tracked (right, ((claim_auth, seen_auth), bound)) = state.tracked_unwrap();
     seen_auth.agree(&seen.seen);
     let tracked bound_var = bound.tracked_unwrap();
     let tracked held = EntryRight::from_parts(right.tracked_unwrap());
@@ -331,7 +392,7 @@ pub(in crate::queues) proof fn close_bound_published(
         final(seen).published() == right.entry().is_some(),
 {
     seen_auth.update(&mut seen.seen, (after, false, right.entry().is_some()));
-    (Some(right.into_parts()), ((claim_auth, seen_auth), Some(bound_var)))
+    Some((Some(right.into_parts()), ((claim_auth, seen_auth), Some(bound_var))))
 }
 
 /// The right of another chunk that a thread holds is for a different word than an active chunk's.
@@ -345,12 +406,12 @@ pub(in crate::queues) proof fn distinct(
         final(other).word().loc() != marker.constant().activation.0,
     opens_invariants [marker.namespace()]
 {
-    open_atomic_invariant_in_proof!(credit => marker.inner() => state => {
-        let tracked (right, ((mut claim_auth, seen), bound)) = state;
+    open_atomic_invariant_in_proof!(credit => marker.objective().inner() => state => {
+        let tracked (right, ((mut claim_auth, seen), bound)) = state.tracked_unwrap();
         claim_auth.agree(&claim.held);
         let tracked held = EntryRight::from_parts(right.tracked_unwrap());
         other.separate(&held);
-        state = (Some(held.into_parts()), ((claim_auth, seen), bound));
+        state = Some((Some(held.into_parts()), ((claim_auth, seen), bound)));
     });
 }
 
@@ -362,11 +423,11 @@ pub(in crate::queues) proof fn release(tracked marker: &MarkerInvariant, tracked
     opens_invariants [marker.namespace()]
 {
     let tracked mut held = claim.held;
-    open_atomic_invariant_in_proof!(credit => marker.inner() => state => {
-        let tracked (right, ((mut claim_auth, seen), bound)) = state;
+    open_atomic_invariant_in_proof!(credit => marker.objective().inner() => state => {
+        let tracked (right, ((mut claim_auth, seen), bound)) = state.tracked_unwrap();
         claim_auth.agree(&held);
         claim_auth.update(&mut held, 1);
-        state = (right, ((claim_auth, seen), bound));
+        state = Some((right, ((claim_auth, seen), bound)));
     });
     ReleasedClaim { held }
 }
@@ -385,8 +446,8 @@ pub(in crate::queues) proof fn retire(
 {
     let tracked mut held = released.held;
     let tracked mut out;
-    open_atomic_invariant_in_proof!(credit => marker.inner() => state => {
-        let tracked (right, ((mut claim_auth, mut seen_auth), bound)) = state;
+    open_atomic_invariant_in_proof!(credit => marker.objective().inner() => state => {
+        let tracked (right, ((mut claim_auth, mut seen_auth), bound)) = state.tracked_unwrap();
         claim_auth.agree(&held);
         seen_auth.agree(&seen.seen);
         let tracked taken = EntryRight::from_parts(right.tracked_unwrap());
@@ -395,7 +456,7 @@ pub(in crate::queues) proof fn retire(
         claim_auth.update(&mut held, 2);
         seen_auth.update(&mut seen.seen, (view, true, seen_auth@.2));
         out = taken;
-        state = (None, ((claim_auth, seen_auth), bound));
+        state = Some((None, ((claim_auth, seen_auth), bound)));
     });
     out
 }

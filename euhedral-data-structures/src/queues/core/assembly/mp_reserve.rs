@@ -1049,7 +1049,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                                 let p = batch_start / 2 + offset;
                                 assert(published_pos(batch_receipts[i]) == p);
                                 assert(authenticated::<T, S, Chunk<T, S>>(
-                                    shared.constant(), batch_receipts[i], batch.1@, p,
+                                    Some(shared.constant()), batch_receipts[i], batch.1@, p,
                                     batch.4[p].0.right().mark.id(), incoming[i], batch_receipts[i].auth.0.1@.4,
                                 ));
                             }

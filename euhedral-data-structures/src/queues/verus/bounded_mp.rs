@@ -11,6 +11,6 @@ pub(in crate::queues) use consumer::LoanReceipt;
 pub(in crate::queues) use logs::{CounterSnap, WindowSnap};
 pub(crate) use state::BoundedMpAccess;
 pub(in crate::queues) use state::{
-    BoundedMpKey, BoundedMpPred, BoundedMpState, ClaimProof, ClaimReceipt, EpochSample, HeadObs,
-    TailSample,
+    BoundedMpKey, BoundedMpOptInv, BoundedMpOptPred, BoundedMpPred, BoundedMpState, ClaimProof,
+    ClaimReceipt, EpochSample, HeadObs, TailSample, inactive_bounded_mp_inv,
 };

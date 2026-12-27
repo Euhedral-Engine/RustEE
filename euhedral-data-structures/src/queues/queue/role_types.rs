@@ -12,9 +12,18 @@ pub(in crate::queues::queue) mod single_consumer;
 mod single_producer;
 mod spsc_drain;
 
+pub(in crate::queues) use multi_producer::MpSinkAttachment;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use multi_producer::session::McBatchState;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use multi_producer::session::MpSinkAttachment as RawMpSinkAttachment;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues::queue) use multi_producer::session::{
+    append_mp_dequeue_map, head_bound_order_in_core, wrap_mp_dequeue_map,
+};
 #[cfg(verus_keep_ghost)]
 pub use multi_producer::{
-    MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpFillReceipt,
+    MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt,
 };
 #[cfg(verus_keep_ghost)]
@@ -33,6 +42,7 @@ use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 use crate::queues::consumer_reader::ReaderLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::GrowingStart;
+use crate::queues::erased_queue_types::ErasedMpActiveFront;
 use crate::queues::role_access::RoleRight;
 use crate::queues::{SpscEnqueueMap, WriterLease};
 #[cfg(verus_keep_ghost)]
@@ -144,6 +154,8 @@ pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) writer: Tracked<Option<WriterLease>>,
     #[allow(dead_code, reason = "published SPSC receipts are erased from the native handle")]
     pub(super) enqueues: Tracked<SpscEnqueueMap<T, S>>,
+    #[allow(dead_code, reason = "attached multi-producer sink state is erased from the native handle")]
+    pub(super) mp_sink: Tracked<Option<MpSinkAttachment<T, S>>>,
 }
 
 /// The consuming side of a [`Queue`].
@@ -162,9 +174,39 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) single_view: Tracked<Option<ViewSeen>>,
     #[allow(dead_code, reason = "active SPSC consumer front custody is erased from the native handle")]
     pub(super) spsc_active: Tracked<Option<ErasedSpscActiveFront<T, S>>>,
+    #[allow(dead_code, reason = "active live-MP consumer front custody is erased from the native handle")]
+    pub(super) mp_active: Tracked<Option<ErasedMpActiveFront<T, S>>>,
 }
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
+    #[verifier::type_invariant]
+    pub(in crate::queues::queue) open spec fn queue_protocol_wf(&self) -> bool {
+        &&& C::MULTI ==> self.core.has_mc_consumer_protocol()
+        &&& !C::MULTI ==> self.core.without_mc_reader_enrollment()
+    }
+
+    pub(in crate::queues) proof fn expose_mc_protocol(tracked &self)
+        requires C::MULTI,
+        ensures self.arc().has_mc_consumer_protocol(),
+    {
+        use_type_invariant(self);
+    }
+
+    pub(in crate::queues) proof fn expose_single_protocol(tracked &self)
+        requires !C::MULTI,
+        ensures self.arc().without_mc_reader_enrollment(),
+    {
+        use_type_invariant(self);
+    }
+
+    pub(super) proof fn bind_queue_fields(&self)
+        ensures
+            self.max_consume_batch_spec() == self.arc().batch_limit(),
+            self.queue_id() == self.arc().claim_flag(),
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
+            self.has_shared_checkout() == self.shared_checkout(),
+    {}
+
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
     pub closed spec fn queue_id(&self) -> Loc { self.arc().claim_flag() }
@@ -209,6 +251,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
         self.arc().bounded_capacity()
+    }
+
+    /// Configured multi-consumer batch limit for this queue (`u64::MAX` by default).
+    pub closed spec fn max_consume_batch_spec(&self) -> u64 {
+        self.arc().batch_limit()
     }
 
     /// The requested bound, or `u64::MAX` for an unbounded queue.
@@ -328,6 +375,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
             final(self).spsc_ready() == old(self).spsc_ready(),
             final(self).spsc_registry() == old(self).spsc_registry(),
+            final(self).mp_ready() == old(self).mp_ready(),
             forall |h: &Consumer<T, C, S>| #[trigger] final(self).consumer_here(h) == old(self).consumer_here(h),
             forall |h: &Producer<T, P, S>| #[trigger] final(self).producer_here(h) == old(self).producer_here(h),
             forall |v: ThreadView| #[trigger] final(self).consumer_flag_ready(v) == old(self).consumer_flag_ready(v),
@@ -338,9 +386,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             final(self).consumer_checkout_token(pass),
             pass@.is_none(),
     {
+        use_type_invariant(&*self);
         self.expose_spsc_ready();
+        self.expose_mp_ready();
         let tracked pass = self.checkout.borrow_mut().tracked_take();
         self.expose_spsc_ready();
+        self.expose_mp_ready();
         pass
     }
 
@@ -355,6 +406,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
             final(self).spsc_ready() == old(self).spsc_ready(),
             final(self).spsc_registry() == old(self).spsc_registry(),
+            final(self).mp_ready() == old(self).mp_ready(),
             forall |h: &Consumer<T, C, S>| #[trigger] final(self).consumer_here(h) == old(self).consumer_here(h),
             forall |h: &Producer<T, P, S>| #[trigger] final(self).producer_here(h) == old(self).producer_here(h),
             forall |v: ThreadView| #[trigger] final(self).consumer_flag_ready(v) == old(self).consumer_flag_ready(v),
@@ -362,9 +414,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             forall |v: ThreadView| #[trigger] final(self).producer_checkout_ready(v) == old(self).producer_checkout_ready(v),
             forall |r: &FlagReleased| #[trigger] final(self).consumer_released(r) == old(self).consumer_released(r),
     {
+        use_type_invariant(&*self);
         self.expose_spsc_ready();
+        self.expose_mp_ready();
         *self.checkout.borrow_mut() = Some(pass);
         self.expose_spsc_ready();
+        self.expose_mp_ready();
     }
 
     /// Ties a queue's checkout token predicate to a consumer handle belonging to the same queue.
@@ -501,13 +556,19 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     pub(in crate::queues) closed spec fn carried_writer(&self) -> Option<WriterLease> { self.writer@ }
 
     pub closed spec fn shared_handle(&self) -> bool {
-        self.carried().is_none() && self.carried_writer().is_none() && self.enqueues@ == Map::empty()
+        self.carried().is_none()
+            && self.carried_writer().is_none()
+            && self.enqueues@ == Map::empty()
+            && self.mp_sink@.is_none()
     }
 
     pub(super) proof fn bind_shared_handle(&self)
         ensures
             self.shared_handle()
-                == (self.carried().is_none() && self.carried_writer().is_none() && self.enqueues@ == Map::empty()),
+                == (self.carried().is_none()
+                    && self.carried_writer().is_none()
+                    && self.enqueues@ == Map::empty()
+                    && self.mp_sink@.is_none()),
     {}
 
     /// Publication receipt recorded by this producer handle for `ticket`, if published by it.
@@ -716,6 +777,28 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         self.can_release_at(view);
     }
 
+    /// True when this producer belongs to an active live multi-producer queue.
+    pub closed spec fn mp_ready(&self) -> bool {
+        self.arc().mp_attached()
+    }
+
+    pub(in crate::queues) proof fn bind_mp_ready(&self)
+        requires self.mp_ready(),
+        ensures self.arc().mp_attached(),
+    {}
+
+    /// Transfers `Queue::mp_ready()` onto a producer issued by `queue`.
+    pub proof fn bind_mp_ready_from_queue<C: Role>(&self, queue: &Queue<T, P, C, S>)
+        requires
+            queue.mp_ready(),
+            queue.issued_producer(self),
+        ensures
+            self.mp_ready(),
+    {
+        queue.bind_mp_ready();
+        queue.producer_origin(self);
+    }
+
     pub(in crate::queues) proof fn authenticate_spsc(
         tracked &self,
         tracked credit: vstd::invariant::OpenInvariantCredit,
@@ -750,6 +833,76 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
         self.arc().bounded_capacity()
+    }
+
+    /// Configured multi-consumer batch limit on this consumer's queue (`u64::MAX` by default).
+    pub closed spec fn max_consume_batch_spec(&self) -> u64 {
+        self.arc().batch_limit()
+    }
+
+    /// True when this consumer belongs to an SPSC-protocol queue (e.g. `SpscQueue` or `SpmcQueue`).
+    pub closed spec fn spsc_ready(&self) -> bool {
+        &&& self.arc().spsc_attached()
+        &&& (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().spsc_reader_id()))
+    }
+
+    /// True when this consumer belongs to a live multi-producer queue (e.g. `MpscQueue` or `MpmcQueue`).
+    pub closed spec fn mp_ready(&self) -> bool {
+        &&& self.arc().mp_attached()
+        &&& (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id()))
+    }
+
+    pub(in crate::queues) proof fn expose_ready_flags(&self)
+        ensures
+            self.spsc_ready() == (
+                self.arc().spsc_attached()
+                && (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().spsc_reader_id()))
+            ),
+            self.mp_ready() == (
+                self.arc().mp_attached()
+                && (C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id()))
+            ),
+            self.spsc_registry() == self.arc().spsc_registry_id(),
+    {}
+
+    pub(in crate::queues) proof fn bind_spsc_ready(&self)
+        requires self.spsc_ready(),
+        ensures
+            self.arc().spsc_attached(),
+            C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().spsc_reader_id()),
+            self.spsc_registry() == self.arc().spsc_registry_id(),
+    {}
+
+    pub(in crate::queues) proof fn bind_mp_ready(&self)
+        requires self.mp_ready(),
+        ensures
+            self.arc().mp_attached(),
+            C::MULTI ==> self.arc().mc_reader_enrolled(self.arc().mp_reader_id()),
+    {}
+
+    /// Transfers `Queue::spsc_ready()` and `Queue::spsc_registry()` onto a consumer issued by `queue`.
+    pub proof fn bind_spsc_ready_from_queue<P: Role>(&self, queue: &Queue<T, P, C, S>)
+        requires
+            queue.spsc_ready(),
+            queue.issued_consumer(self),
+        ensures
+            self.spsc_ready(),
+            self.spsc_registry() == queue.spsc_registry(),
+    {
+        queue.bind_spsc_ready();
+        queue.consumer_origin(self);
+    }
+
+    /// Transfers `Queue::mp_ready()` onto a consumer issued by `queue`.
+    pub proof fn bind_mp_ready_from_queue<P: Role>(&self, queue: &Queue<T, P, C, S>)
+        requires
+            queue.mp_ready(),
+            queue.issued_consumer(self),
+        ensures
+            self.mp_ready(),
+    {
+        queue.bind_mp_ready();
+        queue.consumer_origin(self);
     }
 
     /// The requested bound, or `u64::MAX` for an unbounded queue.
@@ -818,7 +971,28 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             self.held_front() == self.front@,
             self.carried_view() == self.single_view@,
             self.carried_spsc_active() == self.spsc_active@,
+            self.carried_mp_active() == self.mp_active@,
     {}
+
+    #[verifier::type_invariant]
+    pub(in crate::queues::queue) open spec fn consumer_protocol_wf(&self) -> bool {
+        &&& C::MULTI ==> self.core.has_mc_consumer_protocol()
+        &&& !C::MULTI ==> self.core.without_mc_reader_enrollment()
+    }
+
+    pub(in crate::queues) proof fn expose_mc_protocol(tracked &self)
+        requires C::MULTI,
+        ensures self.arc().has_mc_consumer_protocol(),
+    {
+        use_type_invariant(self);
+    }
+
+    pub(in crate::queues) proof fn expose_single_protocol(tracked &self)
+        requires !C::MULTI,
+        ensures self.arc().without_mc_reader_enrollment(),
+    {
+        use_type_invariant(self);
+    }
 
 
     pub(in crate::queues) closed spec fn carried_reader(&self) -> Option<ReaderLease> { self.reader@ }
@@ -833,10 +1007,17 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         self.spsc_active@
     }
 
+    pub(in crate::queues) closed spec fn carried_mp_active(
+        &self,
+    ) -> Option<crate::queues::core::assembly::mp_protocol::MpActiveFront<T, S>> {
+        self.mp_active@
+    }
+
     pub closed spec fn shared_handle(&self) -> bool {
         self.carried().is_none() && self.carried_reader().is_none()
             && self.held_front().is_none() && self.carried_view().is_none()
             && self.carried_spsc_active().is_none()
+            && self.carried_mp_active().is_none()
     }
 
     pub(in crate::queues) proof fn bind_shared_handle(&self)
@@ -844,7 +1025,8 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             self.shared_handle()
                 == (self.carried().is_none() && self.carried_reader().is_none()
                     && self.held_front().is_none() && self.carried_view().is_none()
-                    && self.carried_spsc_active().is_none()),
+                    && self.carried_spsc_active().is_none()
+                    && self.carried_mp_active().is_none()),
     {}
 
     pub(in crate::queues) closed spec fn single_mp_ready(&self, reader_id: Loc) -> bool {
@@ -911,6 +1093,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             final(self).can_release(seen@) == old(self).can_release(seen@),
             final(self).droppable(seen@) == old(self).droppable(seen@),
     {
+        use_type_invariant(&*self);
         *self.single_view.borrow_mut() = Some(seen);
     }
 
@@ -931,6 +1114,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             out.1@.contains(out.0@.seen),
             old(self).carried() matches Some(right) && out.1@.contains(right.required_view()),
     {
+        use_type_invariant(&*self);
         let ghost flag_id = self.arc().role_fields().consumer_flag().id();
         let ghost stamp = self.carried().unwrap().stamp();
         let tracked lease = self.reader.borrow_mut().tracked_take();
@@ -967,6 +1151,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             final(self).single_mp_ready(reader_id),
             final(self).carried_view() == Some(seen),
     {
+        use_type_invariant(&*self);
         let ghost flag_id = self.arc().role_fields().consumer_flag().id();
         let ghost stamp = self.carried().unwrap().stamp();
         let ghost head = self.arc().head_counter().loc();
@@ -980,7 +1165,8 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     }
 
     pub(in crate::queues) open spec fn matches_reader_enrollment(&self) -> bool {
-        forall |id: vstd::resource::Loc| #[trigger] self.arc().reader_enrolled(id)
+        &&& self.arc().without_mc_reader_enrollment()
+        &&& forall |id: vstd::resource::Loc| #[trigger] self.arc().reader_enrolled(id)
             ==> (self.carried_reader() matches Some(lease)
                 && lease.physical().id() == id && lease.parking_id() == self.arc().reader_parking_id())
     }
@@ -1021,7 +1207,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     /// What the automatic drop hook assumes: the handle can be released under the dropping
     /// thread's view. It is the precondition of `release_claim`.
     pub open spec fn droppable(&self, view: ThreadView) -> bool {
-        self.can_release(view) || self.held_releasable(view) || self.spsc_releasable(view)
+        self.can_release(view) || self.held_releasable(view) || self.spsc_releasable(view) || self.mp_releasable(view)
     }
 
     /// The handle holds a front of its reader, and the drop can give it back: the release parks the
@@ -1047,6 +1233,16 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         ensures self.spsc_releasable(view) == self.spsc_active_facts(view),
     {}
 
+    /// The handle carries an active live-MP consumer front that `release_claim` parks back
+    /// before releasing the single-consumer role flag.
+    pub closed spec fn mp_releasable(&self, view: ThreadView) -> bool {
+        self.mp_active_facts(view)
+    }
+
+    pub(in crate::queues) proof fn mp_releasable_is(&self, view: ThreadView)
+        ensures self.mp_releasable(view) == self.mp_active_facts(view),
+    {}
+
     /// A thread that peeks, does other work and drops: the handle stays droppable under any
     /// later view of the same thread.
     pub proof fn droppable_later(&self, earlier: ThreadView, later: ThreadView)
@@ -1057,6 +1253,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         self.can_release_at(earlier);
         self.held_releasable_is(earlier);
         self.spsc_releasable_is(earlier);
+        self.mp_releasable_is(earlier);
         if self.can_release(earlier) {
             self.can_release_at(later);
         } else if self.held_releasable(earlier) {
@@ -1065,7 +1262,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
                     self.arc().bounded_state(), front, self.carried_reader().unwrap().physical(), earlier, later);
             }
             self.held_releasable_is(later);
-        } else {
+        } else if self.spsc_releasable(earlier) {
             let active = self.carried_spsc_active().unwrap();
             let lease = self.carried_reader().unwrap();
             crate::queues::core::assembly::spsc_consumer_active_later(
@@ -1073,11 +1270,24 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
                 active.held matches Some(hf) && hf.word_loan.is_some(),
             );
             self.spsc_releasable_is(later);
+        } else {
+            let active = self.carried_mp_active().unwrap();
+            crate::queues::core::assembly::mp_protocol::mp_consumer_active_later(
+                self.arc().mp_live_shared().constant(),
+                self.arc().head_chunk_id(),
+                active.cursor,
+                active.held,
+                earlier,
+                later,
+                active.held matches Some(h) && h.word_loan.is_some(),
+            );
+            self.mp_releasable_is(later);
         }
     }
 
     pub(in crate::queues) open spec fn held_facts(&self, view: ThreadView) -> bool {
         &&& self.carried_spsc_active().is_none()
+        &&& self.carried_mp_active().is_none()
         &&& self.role_bound() &&& self.accessible_at(view)
         &&& !self.arc().without_bounded_protocol()
         &&& self.held_front() matches Some(front) && self.carried_reader() matches Some(lease) && {
@@ -1103,6 +1313,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
 
     pub(in crate::queues) open spec fn spsc_active_facts(&self, view: ThreadView) -> bool {
         &&& self.held_front().is_none()
+        &&& self.carried_mp_active().is_none()
         &&& self.role_bound()
         &&& self.accessible_at(view)
         &&& self.carries_enrolled_reader()
@@ -1121,9 +1332,42 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             == crate::queues::chunk::spsc_consumer::proof::spsc_front_ticket(lease.physical())
     }
 
+    pub(in crate::queues) open spec fn mp_idle_facts(&self, view: ThreadView) -> bool {
+        &&& self.release_bound()
+        &&& self.accessible_at(view)
+        &&& self.carried_reader() matches Some(lease)
+        &&& lease.parking_id().is_none()
+        &&& lease.parking_receipt().is_none()
+    }
+
+    pub(in crate::queues) open spec fn mp_active_facts(&self, view: ThreadView) -> bool {
+        &&& self.held_front().is_none()
+        &&& self.carried_spsc_active().is_none()
+        &&& self.role_bound()
+        &&& self.accessible_at(view)
+        &&& self.carries_enrolled_reader()
+        &&& self.arc().mp_attached()
+        &&& self.carried_mp_active() matches Some(active)
+        &&& self.carried_reader() matches Some(lease)
+        &&& lease.parking_id().is_none()
+        &&& lease.parking_receipt().is_none()
+        &&& lease.physical().id() == self.arc().mp_reader_id()
+        &&& lease.physical()@.loaned()
+        &&& active.cursor.head_tok@.head_pos == 2 * active.cursor.head_tok@.gen_consumed
+        &&& crate::queues::core::assembly::mp_protocol::mp_consumer_active(
+            self.arc().mp_live_shared().constant(),
+            self.arc().head_chunk_id(),
+            active.cursor,
+            active.held,
+            view,
+            active.held matches Some(h) && h.word_loan.is_some(),
+        )
+    }
+
     pub(in crate::queues) open spec fn release_bound(&self) -> bool {
         &&& self.held_front().is_none()
         &&& self.carried_spsc_active().is_none()
+        &&& self.carried_mp_active().is_none()
         &&& self.role_bound()
         &&& self.carried_reader() matches Some(reader) ==> reader.ready_to_return()
     }
@@ -1409,6 +1653,138 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         self.bind_reader_enrollment();
         self.carries_ready_reader_is();
         let ghost rid = self.arc().spsc_reader_id();
+        self.arc().without_mc_excludes_mc_enrolled(rid);
+        assert(self.arc().reader_enrolled(rid));
+    }
+
+    /// True when this single-consumer handle carries an active enrolled live-MP reader ready at `view`.
+    pub closed spec fn mp_attached_at(&self, view: ThreadView) -> bool {
+        &&& self.arc().mp_attached()
+        &&& self.carries_enrolled_reader()
+        &&& (self.mp_idle_facts(view) || self.mp_active_facts(view))
+    }
+
+    /// Next logical FIFO slot position to be consumed by this live-MP single consumer.
+    pub closed spec fn mp_consumed(&self) -> int {
+        match self.carried_mp_active() {
+            Some(active) => active.cursor.head_tok@.gen_consumed,
+            None => self.carried_reader().unwrap().physical()@.published,
+        }
+    }
+
+    /// True when this live-MP single consumer currently holds a peeked front item awaiting consumption.
+    pub closed spec fn mp_held_peek(&self) -> bool {
+        match self.carried_mp_active() {
+            Some(active) => active.held.is_some(),
+            None => self.carried_reader() matches Some(lease) && lease.physical()@.front_parked,
+        }
+    }
+
+    /// Value of the currently held active live-MP peeked front item, if any.
+    pub closed spec fn mp_held_item(&self) -> Option<T> {
+        match self.carried_mp_active() {
+            Some(active) => match active.held {
+                Some(h) => Some(h.meta.item),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    pub(in crate::queues) proof fn borrow_mp_held_receipt(
+        tracked &self,
+        view: ThreadView,
+    ) -> (tracked receipt: &crate::queues::sp_access::verus::multi_producer::observations::PubReceipt<T>)
+        requires
+            self.mp_attached_at(view),
+            self.mp_held_item().is_some(),
+        ensures
+            crate::queues::sp_access::verus::multi_producer::observations::pub_issued(
+                *receipt, self.arc().mp_live_shared().constant().pub_log,
+            ),
+            receipt.1@.0 == self.mp_consumed(),
+            Some(receipt.1@.3) == self.mp_held_item(),
+    {
+        let tracked active = self.mp_active.borrow().tracked_borrow();
+        let tracked h = active.held.tracked_borrow();
+        &h.meta.receipt
+    }
+
+    pub(in crate::queues) proof fn expose_mp_attached(&self, view: ThreadView)
+        ensures
+            self.mp_attached_at(view) <==> (
+                self.arc().mp_attached()
+                && self.carries_enrolled_reader()
+                && (self.mp_idle_facts(view) || self.mp_active_facts(view))
+            ),
+            self.mp_consumed() == match self.carried_mp_active() {
+                Some(active) => active.cursor.head_tok@.gen_consumed,
+                None => self.carried_reader().unwrap().physical()@.published,
+            },
+            self.mp_held_peek() == match self.carried_mp_active() {
+                Some(active) => active.held.is_some(),
+                None => self.carried_reader() matches Some(lease) && lease.physical()@.front_parked,
+            },
+            self.mp_held_item() == match self.carried_mp_active() {
+                Some(active) => match active.held {
+                    Some(h) => Some(h.meta.item),
+                    None => None,
+                },
+                None => None,
+            },
+    {}
+
+    /// Monotonicity of `mp_attached_at` under a later thread view.
+    pub proof fn mp_attached_later(&self, before: ThreadView, after: ThreadView)
+        requires self.mp_attached_at(before), after.contains(before),
+        ensures
+            self.mp_attached_at(after),
+            self.droppable(after),
+            self.can_use(after),
+            self.carries_enrolled_reader(),
+    {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        if self.mp_idle_facts(before) {
+            self.can_release_at(after);
+            self.can_use_at(after);
+        } else {
+            let active = self.carried_mp_active().unwrap();
+            crate::queues::core::assembly::mp_protocol::mp_consumer_active_later(
+                self.arc().mp_live_shared().constant(),
+                self.arc().head_chunk_id(),
+                active.cursor,
+                active.held,
+                before,
+                after,
+                active.held matches Some(h) && h.word_loan.is_some(),
+            );
+            self.mp_releasable_is(after);
+            self.can_use_at(after);
+        }
+    }
+
+    /// Combines a live-MP queue's `mp_ready()` witness with a checked-out single consumer handle.
+    pub proof fn attach_mp_from_queue<P: Role>(
+        &self, queue: &Queue<T, P, C, S>, view: ThreadView,
+    )
+        requires
+            queue.mp_ready(),
+            queue.consumer_here(self),
+            self.can_use(view),
+            self.can_release(view),
+            self.carries_enrolled_reader(),
+            self.carries_ready_reader(),
+        ensures
+            self.mp_attached_at(view),
+    {
+        queue.bind_mp_ready();
+        queue.consumer_binding_fact(self);
+        self.can_use_at(view);
+        self.can_release_at(view);
+        self.bind_reader_enrollment();
+        self.carries_ready_reader_is();
+        let ghost rid = self.arc().mp_reader_id();
+        self.arc().without_mc_excludes_mc_enrolled(rid);
         assert(self.arc().reader_enrolled(rid));
     }
 

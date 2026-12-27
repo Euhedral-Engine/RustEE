@@ -7,6 +7,7 @@ mod trait_def;
 
 #[cfg(verus_keep_ghost)]
 pub use spec::{
+    mp_producer_transfer_published_views, mp_producer_transfer_publishes,
     plain_queue_transfer_appends, producer_transfer_advances, producer_transfer_published_views,
     vec_deque_transfer_appends, vec_transfer_appends,
 };
@@ -24,6 +25,11 @@ verus! {
 #[allow(dead_code, reason = "proof-only sink contract erased from native builds")]
 pub trait SinkSpec<T>: Sized {
     spec fn sink_ready(&self, view: ThreadView) -> bool;
+
+    /// Remaining push budget, or `None` when the sink has no step budget limit.
+    open spec fn sink_budget(&self) -> Option<nat> {
+        None
+    }
 
     spec fn sink_always_accepts(&self) -> bool;
 
@@ -49,6 +55,14 @@ pub trait SinkSpec<T>: Sized {
             after.contains(before),
         ensures
             self.sink_ready(after);
+}
+
+/// Whether `sink` has sufficient budget for at least `steps` more pushes.
+pub open spec fn sink_has_budget<T, K: SinkSpec<T>>(sink: &K, steps: nat) -> bool {
+    match sink.sink_budget() {
+        None => true,
+        Some(rem) => steps <= rem,
+    }
 }
 
 /// Ghost outcome of a single transfer iteration.

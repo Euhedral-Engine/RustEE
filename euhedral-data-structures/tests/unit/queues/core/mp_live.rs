@@ -18,8 +18,9 @@ use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
     ConsumerCursor, CycleObserver, LiveLease, LiveShared, LiveWitness, advance_observer_with_head,
-    enter_peer_observer, leave_observer, reclaim_observer_share, slide_cycle_floor_sole,
-    start_live_bounded, start_live_growing, tail_read_budget_upper_bound, witness_id,
+    enter_peer_observer, leave_observer, mp_entry_right_monotonic, reclaim_observer_share,
+    slide_cycle_floor_sole, start_live_bounded, start_live_growing, tail_read_budget_upper_bound,
+    witness_id,
 };
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt};
 use crate::queues::sp_access::verus::producer_state_valid;
@@ -64,7 +65,7 @@ fn unbounded_offer_and_fill_grow_across_generations_with_peer_observer<T, S: Slo
         assert(pow2(1) == 2);
         rounded_power_of_two(2, 1);
         let tracked (session, mut budget, obs, _head, mut view) =
-            queue.start_live_mp_growing(0, 2, start, 100, 200);
+            queue.start_live_mp_growing(0, start);
         session.bind_producer(&queue, &producer);
         session.bind_cloned_producer(&producer, &peer);
         let tracked (obs, peer_obs) = session.enter_peer_observer(
@@ -131,7 +132,7 @@ fn bounded_offer_and_fill_preserve_item_and_suffix_on_refusal<T, S: SlotStorage<
     };
     proof_decl! {
         let tracked (session, mut budget, obs, _head, mut view) =
-            queue.start_live_mp_bounded_with_handles(2, start, &consumer, 100, 200);
+            queue.start_live_mp_bounded_with_handles(2, start, &consumer);
         session.bind_producer(&queue, &producer);
         let ghost pre_offer_budget = budget.remaining();
         let tracked offer_receipt;
@@ -189,27 +190,16 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
     first_item: T,
     peer_items: &mut Vec<T>,
 ) {
-    proof_decl! { let tracked start; }
-    let (queue, writer, _consumer_handle) = {
-        proof_with! { => (_, _, Tracked(start)) }
-        Queue::<T, Multi, Multi, S>::new_with_handles(2)
-    };
-    let other = writer.clone();
     proof_decl! {
-        Multi::permits_shared_ownership();
-        queue.bind_growing(0, start);
-        queue.producer_origin(&writer);
-        writer.shared_origin(&other);
-        assert(other.arc() == writer.arc());
+        crate::queues::verus::chunk_reuse::capacity_limit();
+        let tracked start;
     }
-    let core = {
-        proof_with! { Ghost(0), Tracked(&start) }
-        writer.growing_core()
+    let raw_core = {
+        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        Core::<T, S>::new_growing(2, 0, false, false)
     };
-    let peer = {
-        proof_with! { Ghost(0), Tracked(&start) }
-        other.growing_core()
-    };
+    let core = &raw_core;
+    let peer = &raw_core;
     proof_decl! {
         let tracked detached = start.detached.tracked_unwrap();
         let tracked first = detached.slots;
@@ -258,10 +248,10 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
         chunk_word.get_timestamp_monotonic(seen@, pre_rec);
         successor.get_timestamp_monotonic(seen@, pre_rec);
         let ghost generation = ledger.generation_at(progress.tip());
-        let tracked (shared, mut budget, obs, _consumer_tok, _first_gen_rcpt, mut witness) =
+        let tracked (shared, mut budget, obs, _floor_tok, _consumer_tok, _first_gen_rcpt, mut witness) =
             start_live_growing(
                 words, core.tail_chunk_loc(), 2, generation, binding@.pointer(),
-                original.chunk_value().slot_values(), ring, 200, 100, false, false,
+                original.chunk_value().slot_values(), ring@, 200, 100, false, false,
                 tail, progress, epoch, epochs, head, chunk_word, ledger, take,
                 successor, successor_stamp, key, (Some(original), Ghost(original)), consumer.id(), life, seen,
             );
@@ -306,7 +296,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
     // Producer B fills 4 items into a 2-slot growing queue (forcing resize into newer generations)
     // while Producer A is STILL paused holding its generation-`g` batch.
     let moved_b = unsafe {
-        proof_with! { Tracked(&shared), Tracked(Some(&ring)), Tracked(&peer_obs),
+        proof_with! { Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&peer_obs),
         Tracked(&mut peer_budget), Tracked(&mut witness), Tracked(&mut peer_seen)
         => (Tracked(peer_receipts), _, _) }
         peer.mp_fill(peer_items)
@@ -379,7 +369,6 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
         final(cursor).head_tok@.gen_consumed == old(cursor).head_tok@.gen_consumed + 1,
         final(cursor).head_tok@.head_pos == old(cursor).head_tok@.head_pos + 2,
         final(cursor).head_tok@.head_view == final(view)@,
-        final(cursor).head_tok@.cycle_floor == old(cursor).head_tok@.cycle_floor,
         final(cursor).head_tok@.gen_stamp == old(cursor).head_tok@.gen_stamp,
         final(cursor).gen_receipt == old(cursor).gen_receipt,
         final(cursor).head_chunk.is_some() == old(cursor).head_chunk.is_some(),
@@ -413,6 +402,12 @@ fn consume_hinted_and_publish_head<T, S: LiveConsume<T>>(core: &Core<T, S>) -> T
         ThreadView::contains_trans(after_own, start_view, cursor.head_tok@.gen_cover_view);
         ThreadView::contains_trans(after_own, start_view, cursor.reader@.floor);
         ThreadView::contains_trans(after_own, start_view, cursor.gen_receipt.1@.1.owner.1@.initialized_at());
+        if !key.words.bounded() {
+            mp_entry_right_monotonic(
+                cursor.entry.unwrap(), cursor.gen_receipt.1@.1, key.words.head(), start_view, after_own,
+            );
+            ThreadView::contains_trans(after_own, start_view, cursor.give.unwrap()@.view);
+        }
         ThreadView::contains_trans(after_own, start_view, pr.1@.4);
         if obs.anchor.is_some() {
             ThreadView::contains_trans(after_own, start_view, obs.anchor.unwrap().1@.0.observation().seen);
@@ -450,6 +445,12 @@ fn consume_hinted_and_publish_head<T, S: LiveConsume<T>>(core: &Core<T, S>) -> T
         ThreadView::contains_trans(after_pub, before_pub, cursor.head_tok@.gen_cover_view);
         ThreadView::contains_trans(after_pub, before_pub, cursor.reader@.floor);
         ThreadView::contains_trans(after_pub, before_pub, cursor.gen_receipt.1@.1.owner.1@.initialized_at());
+        if !key.words.bounded() {
+            mp_entry_right_monotonic(
+                cursor.entry.unwrap(), cursor.gen_receipt.1@.1, key.words.head(), before_pub, after_pub,
+            );
+            ThreadView::contains_trans(after_pub, before_pub, cursor.give.unwrap()@.view);
+        }
         if obs.anchor.is_some() {
             ThreadView::contains_trans(after_pub, start_view, obs.anchor.unwrap().1@.0.observation().seen);
         }
@@ -468,33 +469,30 @@ fn consume_hinted_and_publish_head<T, S: LiveConsume<T>>(core: &Core<T, S>) -> T
 /// consumes slot 1 in `g1`, publishes `head_pos = 4`, and slides `cycle_floor` again (`+2 > 0`).
 #[verus_verify(spinoff_prover)]
 fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<T>>(x0: T, x1: T) {
-    proof_decl! { let tracked start; }
-    let (queue, writer, _consumer) = {
-        proof_with! { => (_, _, Tracked(start)) }
-        Queue::<T, Multi, Multi, S>::new_with_handles(2)
-    };
     proof_decl! {
-        Multi::permits_shared_ownership();
-        queue.bind_growing(0, start);
-        queue.producer_origin(&writer);
+        crate::queues::verus::chunk_reuse::capacity_limit();
+        let tracked start;
     }
-    let core = {
-        proof_with! { Ghost(0), Tracked(&start) }
-        writer.growing_core()
+    let raw_core = {
+        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        Core::<T, S>::new_growing(2, 0, false, false)
     };
+    let core = &raw_core;
     proof_decl! {
         let tracked detached = start.detached.tracked_unwrap();
         let tracked first = detached.slots;
         let tracked cursors = detached.owner;
         let tracked permissions = detached.words;
+        let tracked (entry_right, _) = detached.entry;
         let tracked recycler = detached.recycler;
+        let ghost words_view = permissions.snapshot().3;
         core.first_slot_custody(first);
         let tracked (
             (tail, epoch, Ghost(words), progress, epochs),
             (lease, front, chunk_word, successor, Ghost(successor_stamp)),
             ledger, head, entry, seen,
         ) = core.start_mp(first, permissions, cursors);
-        let tracked (ring, take, _give, recycler_seen) = recycler;
+        let tracked (ring, take, give, recycler_seen) = recycler;
         let tracked (binding, slots) = first;
         let ghost original = lease;
         assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
@@ -517,11 +515,15 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
             );
         ThreadView::contains_trans(seen@, post_vac, pre_vac);
         ThreadView::contains_trans(seen@, pre_vac, pre_rec);
+        ThreadView::contains_trans(seen@, pre_rec, words_view);
+        ThreadView::contains_trans(seen@, words_view, entry_right.reset_seen());
+        entry_right.word().get_timestamp_monotonic(seen@, entry_right.reset_seen());
         ThreadView::contains_trans(seen@, pre_rec, ledger.base());
         ThreadView::contains_trans(seen@, pre_rec, original.initialized_at());
         ThreadView::contains_trans(seen@, pre_rec, tail.hist().thread_view(progress.tip()));
         ThreadView::contains_trans(seen@, pre_rec, head.word().hist().thread_view(head.tip()));
         ThreadView::contains_trans(seen@, pre_vac, take@.view);
+        ThreadView::contains_trans(seen@, pre_vac, give@.view);
         tail.get_timestamp_monotonic(seen@, pre_rec);
         epoch.get_timestamp_monotonic(seen@, pre_rec);
         head.word().get_timestamp_monotonic(seen@, pre_rec);
@@ -532,10 +534,10 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
             life.slot_words(i);
         };
         let ghost g0 = ledger.generation_at(progress.tip());
-        let tracked (shared, mut budget, mut obs, consumer_tok, first_gen_rcpt, mut witness) =
+        let tracked (shared, mut budget, mut obs, mut floor_tok, consumer_tok, first_gen_rcpt, mut witness) =
             start_live_growing(
                 words, core.tail_chunk_loc(), 2, g0, binding@.pointer(),
-                original.chunk_value().slot_values(), ring, 200, 100, false, false,
+                original.chunk_value().slot_values(), ring@, 200, 100, false, false,
                 tail, progress, epoch, epochs, head, chunk_word, ledger, take,
                 successor, successor_stamp, key, (Some(original), Ghost(original)), consumer_share.id(), life, seen,
             );
@@ -543,10 +545,12 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
             head_tok: consumer_tok,
             share: Some(consumer_share),
             reader,
-            entry: None,
+            entry: Some(entry_right),
+            give: Some(give),
             head_chunk: Some(front),
             gen_receipt: first_gen_rcpt,
         };
+        let ghost init_seen = seen@;
         let tracked ev0_opt;
         let tracked er0_opt;
     }
@@ -554,7 +558,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
     // Offer 0: occupies slot 0 in generation `g0`.
     let r0 = unsafe {
         proof_with! {
-            Tracked(&shared), Tracked(Some(&ring)), Tracked(&obs),
+            Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&obs),
             Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen)
             => (Tracked(ev0_opt), _, Tracked(er0_opt))
         }
@@ -565,7 +569,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         let tracked ev0 = ev0_opt.tracked_unwrap();
         let tracked er0 = er0_opt.tracked_unwrap();
         let ghost after_o0 = seen@;
-        tail_read_budget_upper_bound(&shared, create_open_invariant_credit(), &cursor.head_tok, &budget, &er0);
+        tail_read_budget_upper_bound(&shared, create_open_invariant_credit(), &floor_tok, &budget, &er0);
         assert(published_pos(ev0) == 0);
         let tracked ev1_opt;
         let tracked sb1_opt;
@@ -575,7 +579,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
     // Offer 1: fills the 2-slot chunk (window = 2), forcing resize from `g0` to `g1` and freezing slot 1 as `LINK`.
     let r1 = unsafe {
         proof_with! {
-            Tracked(&shared), Tracked(Some(&ring)), Tracked(&obs),
+            Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&obs),
             Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen)
             => (Tracked(ev1_opt), Tracked(sb1_opt), Tracked(er1_opt))
         }
@@ -587,11 +591,16 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         let tracked sb1 = sb1_opt.tracked_unwrap();
         let tracked er1 = er1_opt.tracked_unwrap();
         let ghost after_o1 = seen@;
+        ThreadView::contains_trans(after_o1, after_o0, init_seen);
         ThreadView::contains_trans(after_o1, after_o0, shared.constant().base);
         ThreadView::contains_trans(after_o1, after_o0, cursor.head_tok@.head_view);
         ThreadView::contains_trans(after_o1, after_o0, cursor.head_tok@.gen_cover_view);
         ThreadView::contains_trans(after_o1, after_o0, cursor.reader@.floor);
         ThreadView::contains_trans(after_o1, after_o0, cursor.gen_receipt.1@.1.owner.1@.initialized_at());
+        mp_entry_right_monotonic(
+            cursor.entry.unwrap(), cursor.gen_receipt.1@.1, shared.constant().words.head(), init_seen, after_o1,
+        );
+        ThreadView::contains_trans(after_o1, init_seen, cursor.give.unwrap()@.view);
         assert forall |i: usize| i < 2usize && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
             after_o1.contains(cursor.head_tok@.gen_vacated[i].seen) by {
             ThreadView::contains_trans(after_o1, after_o0, cursor.head_tok@.gen_vacated[i].seen);
@@ -600,7 +609,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         crate::queues::sp_access::verus::multi_producer::live::fifo_order_positions(
             &shared, create_open_invariant_credit(), &er0, &sb1, 0, published_pos(ev1),
         );
-        tail_read_budget_upper_bound(&shared, create_open_invariant_credit(), &cursor.head_tok, &budget, &er1);
+        tail_read_budget_upper_bound(&shared, create_open_invariant_credit(), &floor_tok, &budget, &er1);
         assert(published_pos(ev1) == 1);
     }
 
@@ -616,6 +625,10 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         ThreadView::contains_trans(pre_c0, after_o1, cursor.head_tok@.gen_cover_view);
         ThreadView::contains_trans(pre_c0, after_o1, cursor.reader@.floor);
         ThreadView::contains_trans(pre_c0, after_o1, cursor.gen_receipt.1@.1.owner.1@.initialized_at());
+        mp_entry_right_monotonic(
+            cursor.entry.unwrap(), cursor.gen_receipt.1@.1, shared.constant().words.head(), after_o1, pre_c0,
+        );
+        ThreadView::contains_trans(pre_c0, after_o1, cursor.give.unwrap()@.view);
         ThreadView::contains_trans(pre_c0, after_o1, ev0.auth.0.1@.4);
         ThreadView::contains_trans(pre_c0, after_o1, ev1.auth.0.1@.4);
         assert forall |i: usize| i < 2usize && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
@@ -670,6 +683,10 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         ThreadView::contains_trans(post_pub2, pre_pub2, cursor.head_tok@.gen_cover_view);
         ThreadView::contains_trans(post_pub2, pre_pub2, cursor.reader@.floor);
         ThreadView::contains_trans(post_pub2, pre_pub2, cursor.gen_receipt.1@.1.owner.1@.initialized_at());
+        mp_entry_right_monotonic(
+            cursor.entry.unwrap(), cursor.gen_receipt.1@.1, shared.constant().words.head(), pre_pub2, post_pub2,
+        );
+        ThreadView::contains_trans(post_pub2, pre_pub2, cursor.give.unwrap()@.view);
         assert forall |i: usize| i < 2usize && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
             post_pub2.contains(cursor.head_tok@.gen_vacated[i].seen) by {
             ThreadView::contains_trans(post_pub2, pre_pub2, cursor.head_tok@.gen_vacated[i].seen);
@@ -677,7 +694,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         obs = advance_observer_with_head(&shared, create_open_invariant_credit(), obs, hr2, seen@);
         assert(obs_floor(obs.token) == 2);
         let ghost pre_budget = budget_count(budget);
-        let tracked extra = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut cursor.head_tok, 2);
+        let tracked extra = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 2, seen@);
         assert(budget_count(extra) == 2 && budget_count(extra) > 0);
         budget_join(&mut budget, extra);
         assert(budget_count(budget) == pre_budget + 2);
@@ -726,11 +743,11 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         ThreadView::contains_trans(seen@, post_pub2, shared.constant().base);
         ThreadView::contains_trans(seen@, post_pub2, obs.anchor.unwrap().1@.0.observation().seen);
         obs = advance_observer_with_head(&shared, create_open_invariant_credit(), obs, hr4, seen@);
-        let tracked extra2 = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut cursor.head_tok, 4);
+        let tracked extra2 = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 4, seen@);
         assert(budget_count(extra2) == 2 && budget_count(extra2) > 0);
         budget_join(&mut budget, extra2);
         assert(cursor.head_tok@.head_pos == 4);
-        assert(cursor.head_tok@.cycle_floor == 4);
+        assert(floor_tok@ == 4);
     }
 }
 
@@ -957,19 +974,15 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<T, S: LiveConsum
             }
             assert(width == 2);
         };
-        crate::queues::queue::role_types::multi_is_multi();
-        let tracked start;
+        let tracked bounded_start;
     }
-    let (queue, writer, consumer) = {
-        proof_with! { => (_, _, Tracked(start)) }
-        Queue::<T, Multi, Multi, S>::bounded_with_handles(2)
+    let raw_core = {
+        proof_with! { Ghost(false) => (_, _, _, _, Tracked(bounded_start), _, _) }
+        Core::<T, S>::bounded(2, false, false)
     };
-    let core_ref = writer.mp_core();
+    let core_ref = &raw_core;
     proof_decl! {
-        queue.open_bounded_with_handles(2, &start, &consumer);
-        queue.producer_origin(&writer);
         let ghost core = *core_ref;
-        let tracked bounded_start = start.detached.tracked_unwrap();
         let tracked (
             first_slots,
             (tail, epoch, Ghost(words), progress, epochs),
@@ -1004,7 +1017,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<T, S: LiveConsum
             life.slot_words(i);
         };
         let ghost g0 = core.bounded_tail_stamp();
-        let tracked (shared, mut budget, mut obs, consumer_tok, first_gen_rcpt, mut witness) =
+        let tracked (shared, mut budget, mut obs, mut floor_tok, consumer_tok, first_gen_rcpt, mut witness) =
             start_live_bounded(
                 words, core.tail_chunk_loc(), 4, g0, binding@.pointer(),
                 original.chunk_value().slot_values(), core.bounded_tail_word(),
@@ -1017,6 +1030,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<T, S: LiveConsum
             share: Some(consumer_share),
             reader,
             entry: None,
+            give: None,
             head_chunk: None,
             gen_receipt: first_gen_rcpt,
         };
@@ -1063,7 +1077,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<T, S: LiveConsum
         obs = advance_observer_with_head(&shared, create_open_invariant_credit(), obs, hr0, seen@);
         assert(obs_floor(obs.token) == 2);
         let ghost b_before = budget_count(budget);
-        let tracked extra = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut cursor.head_tok, 2);
+        let tracked extra = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 2, seen@);
         assert(budget_count(extra) == 2 && budget_count(extra) > 0);
         budget_join(&mut budget, extra);
         assert(budget_count(budget) == b_before + 2);
@@ -1155,7 +1169,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<T, S: LiveConsum
         assert(cursor.head_tok@.gen_consumed == 5);
         assert(cursor.head_tok@.head_pos == 10);
         obs = advance_observer_with_head(&shared, create_open_invariant_credit(), obs, hr4, seen@);
-        let tracked extra2 = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut cursor.head_tok, 10);
+        let tracked extra2 = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 10, seen@);
         assert(budget_count(extra2) == 8 && budget_count(extra2) > 0);
         budget_join(&mut budget, extra2);
     }

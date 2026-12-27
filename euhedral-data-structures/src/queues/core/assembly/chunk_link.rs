@@ -98,8 +98,9 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
     ///
     /// The caller must own that slot, which is free, and hold the vacant successor `next` exclusively.
     #[allow(
+        dead_code,
         clippy::unused_unit,
-        reason = "the proof returns the staged and published receipts"
+        reason = "checked LINK publication path exercised by linked_handoff proof"
     )]
     #[verus_spec(
         with Tracked(prior): Tracked<&ChunkLease<T, S>>, Tracked(next_lease): Tracked<ChunkLease<T, S>>,

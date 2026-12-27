@@ -137,7 +137,7 @@ impl QueueWord {
         proof_decl! { let tracked grant; let tracked start_bound; let tracked end_read; let ghost event; }
         let result;
         verus_exec_expr! {{
-            open_atomic_invariant!(shared.inner() => parts => {
+            open_atomic_invariant!(shared.objective().inner() => parts => {
                 let ghost key = shared.constant();
                 let ghost before = view@;
                 let tracked mut state = LiveState::unpack(parts);

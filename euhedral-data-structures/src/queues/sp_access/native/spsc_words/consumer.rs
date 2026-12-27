@@ -42,7 +42,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms, head_fields, ticket_fields};
 
-pub(super) proof fn borrow_spsc_consumer_head<'a, R: Objective, E: Objective, V>(
+pub(in super::super) proof fn borrow_spsc_consumer_head<'a, R: Objective, E: Objective, V>(
     tracked spsc: &'a SpscParts<R, E, V>,
     key: SpscKey<R, E, V>,
     tracked reader: &PhysicalReader,
@@ -89,7 +89,7 @@ pub(super) proof fn borrow_spsc_consumer_head<'a, R: Objective, E: Objective, V>
     }
 }
 
-pub(super) proof fn borrow_spsc_size_head<'a, R: Objective, E: Objective, V>(
+pub(in super::super) proof fn borrow_spsc_size_head<'a, R: Objective, E: Objective, V>(
     tracked spsc: &'a SpscParts<R, E, V>,
     key: SpscKey<R, E, V>,
 ) -> (tracked out: (&'a AtomicPointsTo<i64>, Ghost<HeadRight>))
@@ -118,7 +118,7 @@ pub(super) proof fn borrow_spsc_size_head<'a, R: Objective, E: Objective, V>(
     }
 }
 
-pub(super) proof fn borrow_spsc_size_tail<'a, R: Objective, E: Objective, V>(
+pub(in super::super) proof fn borrow_spsc_size_tail<'a, R: Objective, E: Objective, V>(
     tracked spsc: &'a SpscParts<R, E, V>,
     key: SpscKey<R, E, V>,
 ) -> (tracked out: (&'a AtomicPointsTo<i64>, Ghost<ProducerTickets>))
@@ -157,7 +157,7 @@ pub(super) proof fn borrow_spsc_size_tail<'a, R: Objective, E: Objective, V>(
 }
 
 #[verifier::reject_recursive_types(R)]
-pub(super) tracked struct BoundedHeadShell<R> {
+pub(in super::super) tracked struct BoundedHeadShell<R> {
     tracked tickets: ProducerTickets,
     ghost reserved: Option<ReservedTicket>,
     ghost released: nat,
@@ -173,7 +173,7 @@ pub(super) tracked struct BoundedHeadShell<R> {
 #[verifier::reject_recursive_types(R)]
 #[verifier::reject_recursive_types(E)]
 #[verifier::reject_recursive_types(V)]
-pub(super) tracked struct GrowingHeadShell<R, E, V> {
+pub(in super::super) tracked struct GrowingHeadShell<R, E, V> {
     tracked tickets: Option<ProducerTickets>,
     tracked grow_tail: Option<AtomicPointsTo<i64>>,
     tracked lives: Map<nat, GrowingLifeEntry<R, E, V>>,
@@ -232,13 +232,13 @@ type BoundedHeadTuple<R, E, V> = (
 #[verifier::reject_recursive_types(R)]
 #[verifier::reject_recursive_types(E)]
 #[verifier::reject_recursive_types(V)]
-pub(super) tracked struct SpscHeadCtx<R, E, V> {
+pub(in super::super) tracked struct SpscHeadCtx<R, E, V> {
     tracked bounded: Option<BoundedHeadTuple<R, E, V>>,
     tracked growing: Option<(GrowingHeadShell<R, E, V>, Ghost<ReaderProgress>)>,
 }
 
 #[verifier::opaque]
-pub(super) closed spec fn head_ctx_ready<R: Objective, E: Objective, V>(
+pub(in super::super) closed spec fn head_ctx_ready<R: Objective, E: Objective, V>(
     key: SpscKey<R, E, V>,
     ctx: SpscHeadCtx<R, E, V>,
     prior_head: HeadRight,
@@ -301,7 +301,7 @@ pub(super) closed spec fn head_ctx_ready<R: Objective, E: Objective, V>(
     }
 }
 
-pub(super) proof fn take_spsc_head_word<R: Objective, E: Objective, V>(
+pub(in super::super) proof fn take_spsc_head_word<R: Objective, E: Objective, V>(
     tracked spsc: SpscParts<R, E, V>,
     key: SpscKey<R, E, V>,
     tracked reader: &PhysicalReader,
@@ -379,7 +379,7 @@ pub(super) proof fn take_spsc_head_word<R: Objective, E: Objective, V>(
     }
 }
 
-pub(super) proof fn commit_spsc_head_word<R: Objective, E: Objective, V>(
+pub(in super::super) proof fn commit_spsc_head_word<R: Objective, E: Objective, V>(
     tracked ctx: SpscHeadCtx<R, E, V>,
     key: SpscKey<R, E, V>,
     tracked mut head: HeadRight,
