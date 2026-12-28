@@ -515,7 +515,7 @@ proof fn subset_count<T>(smaller: Set<T>, larger: Set<T>)
     assert(larger.filter(membership) =~= smaller);
 }
 
-proof fn count_remaining<T>(all: Set<T>, excluded: Set<T>)
+pub(in crate::pool::banked_lifo) proof fn count_remaining<T>(all: Set<T>, excluded: Set<T>)
     requires excluded.subset_of(all),
     ensures all.difference(excluded).len() + excluded.len() == all.len(),
     decreases excluded.len(),

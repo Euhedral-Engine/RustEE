@@ -14,6 +14,7 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 impl BankedLifo {
+    #[verifier::opaque]
     pub(in crate::pool::banked_lifo) open spec fn epoch_miss_progress(
         &self, observed: (WordObservation, WordObservation), entered: ThreadView, returned: ThreadView,
     ) -> bool {
@@ -29,6 +30,7 @@ impl BankedLifo {
         &&& first.entered.contains(entered) && returned.contains(last.returned)
         &&& last.entered.contains(first.returned)
         &&& first.snapshot.key() < last.snapshot.key()
+        &&& first.snapshot.value().counted() && last.snapshot.value().counted()
         &&& last.snapshot.value().change.is_some()
         &&& self.free_epochs.registered_change(last.snapshot.value().change.unwrap())
     }
@@ -36,7 +38,24 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) open spec fn epoch_retries(
         &self, misses: Seq<(WordObservation, WordObservation)>, entered: ThreadView, returned: ThreadView,
     ) -> bool {
-        forall|i: int| 0 <= i < misses.len() ==> {
+        misses.len() == 0 || self.ordered_epoch_misses(misses, entered, returned)
+    }
+
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn ordered_epoch_misses(
+        &self, misses: Seq<(WordObservation, WordObservation)>, entered: ThreadView, returned: ThreadView,
+    ) -> bool {
+        // Each unsuccessful sweep requires a distinct revision. Every
+        // claim enables at most two changes, and each occupation already
+        // present at the first observation enables only its own return.
+        &&& misses.len() > 0 ==> {
+            let first = misses[0].0.snapshot;
+            let last = misses.last().1.snapshot;
+            &&& misses.len() + first.key() <= last.key()
+            &&& misses.len() + 2 * first.value().births.len()
+                <= first.value().occupied.len() + 2 * last.value().births.len()
+        }
+        &&& forall|i: int| 0 <= i < misses.len() ==> {
             let miss = #[trigger] misses[i];
             &&& self.epoch_miss_progress(miss, entered, returned)
             &&& i > 0 ==> misses[i - 1].1.snapshot.key() < miss.1.snapshot.key()
@@ -53,7 +72,21 @@ impl BankedLifo {
             misses.len() > 0 ==> misses.last().1.snapshot.key() < progress.1.snapshot.key(),
         ensures self.epoch_retries(misses.push(progress), entered, after),
     {
+        reveal(BankedLifo::ordered_epoch_misses);
+        reveal(BankedLifo::epoch_miss_progress);
         let extended = misses.push(progress);
+        let first = extended[0].0.snapshot;
+        let last = extended.last().1.snapshot;
+        assert(last == progress.1.snapshot);
+        if misses.len() > 0 {
+            assert(extended[0] == misses[0]);
+            assert(self.epoch_miss_progress(misses[0], entered, before));
+        } else {
+            assert(extended[0] == progress);
+        }
+        assert(extended.len() + first.key() <= last.key());
+        assert(extended.len() + 2 * first.value().births.len()
+            <= first.value().occupied.len() + 2 * last.value().births.len());
         assert forall|i: int| 0 <= i < extended.len() implies {
             let miss = #[trigger] extended[i];
             &&& self.epoch_miss_progress(miss, entered, after)
@@ -70,7 +103,7 @@ impl BankedLifo {
     }
 
     pub(in crate::pool::banked_lifo) proof fn resume_epoch_scan(
-        &self, tracked ready: &BankedReady, tracked missed: EpochAllocation,
+        tracked &self, tracked ready: &BankedReady, tracked missed: EpochAllocation,
         prior: Option<bitmap_inventory::samples>, entered: ThreadView, returned: ThreadView,
     ) -> (tracked retry: (epoch_charges::slots, bitmap_inventory::samples,
         Ghost<(WordObservation, WordObservation)>))
@@ -106,6 +139,7 @@ impl BankedLifo {
                 &&& self.free_epochs.registered_change(retry.1.value().change.unwrap())
             },
     {
+        reveal(BankedLifo::epoch_miss_progress);
         self.epoch_allocation_range(*ready);
         let bound = self.epochs@.len() as usize;
         let length = ceil_words(bound as nat);
@@ -118,6 +152,7 @@ impl BankedLifo {
         let sweep = missed.sweep.unwrap();
         assert(first.observed() == sweep.first && last.observed() == sweep.later.unwrap());
         assert(first.snapshot.key() < last.snapshot.key());
+        self.free_epochs.inventory().count_changes(&first.snapshot, &last.snapshot);
         assert(last_word > 0);
         let tracked floor = last.snapshot.clone();
         (missed.charge.tracked_unwrap(), floor, Ghost((*first, *last)))

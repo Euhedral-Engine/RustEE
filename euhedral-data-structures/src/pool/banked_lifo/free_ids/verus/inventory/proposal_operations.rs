@@ -240,6 +240,7 @@ impl Inventory {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             state.0.value().advance_directory(change, self.capacity(), self.locations());
+            state.0.value().record_issue(self.proposal_registry(), self.capacity(), self.locations(), change);
             let before = state.0.value();
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             prefix_mask_bits(self.capacity(), change.word, change.bit);
@@ -291,6 +292,7 @@ impl Inventory {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             state.0.value().advance_directory(change, self.capacity(), self.locations());
+            state.0.value().record_issue(self.proposal_registry(), self.capacity(), self.locations(), change);
             self.machine.census_at(census.key(), census.value(), &census, &state.0);
             let prior = state.0.value();
             let retired = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };
