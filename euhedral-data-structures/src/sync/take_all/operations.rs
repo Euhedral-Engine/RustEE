@@ -100,6 +100,8 @@ impl<N: Linked> TakeAllStack<N> {
             receipt.element().pushed.contains(admission.element().1),
             receipt.element().origins.dom().contains(admission.element().1),
             receipt.element().origins[admission.element().1] == admission.element().2,
+            receipt.element().fields.dom().contains(admission.element().1),
+            receipt.element().fields[admission.element().1] == admission.element().3,
     {
         self.head.admission_in_seal(admission, receipt);
     }
@@ -126,12 +128,15 @@ impl<N: Linked> TakeAllStack<N> {
             self.wf(),
             entry.instance_id() == self.order_id(),
             seal.instance_id() == self.order_id(),
-            entry.element() == (seal.element().generation, node.addr(), node@.provenance),
+            entry.element().0 == seal.element().generation,
+            entry.element().1 == node.addr(), entry.element().2 == node@.provenance,
             pointer_origins(pointers, seal.element().origins),
         ensures
             seal.element().pushed.contains(node.addr()),
             pointers.dom().contains(node.addr()),
             pointers[node.addr()] == node,
+            seal.element().fields.dom().contains(node.addr()),
+            seal.element().fields[node.addr()] == entry.element().3,
     {
         super::handoff::winning_chain_contains(&self.head, entry, seal, pointers, node);
     }
@@ -494,7 +499,9 @@ impl<N: Linked> TakeAllStack<N> {
                 &&& outcome@.1.is_none()
                 &&& outcome@.2@.1
                 &&& outcome@.0.unwrap().instance_id() == self.order_id()
-                &&& outcome@.0.unwrap().element() == (outcome@.2@.0.generation, node.as_ptr().addr(), node.as_ptr()@.provenance)
+                &&& outcome@.0.unwrap().element() == (
+                    outcome@.2@.0.generation, node.as_ptr().addr(), node.as_ptr()@.provenance, lease.0@.cell,
+                )
             } else {
                 let (receipt, returned, after) = outcome@.1.unwrap();
                 &&& outcome@.0.is_none()
@@ -561,6 +568,10 @@ impl<N: Linked> TakeAllStack<N> {
                 &&& taken.order() == outcome@.0.element().pushed
                 &&& taken.order().no_duplicates()
                 &&& pointer_origins(taken.pointers(), outcome@.0.element().origins)
+                &&& forall|address| #[trigger] taken.order().to_set().contains(address) ==> {
+                    &&& outcome@.0.element().fields.dom().contains(address)
+                    &&& taken.link_binding(address).cell == outcome@.0.element().fields[address]
+                }
             } else {
                 &&& taken.order().len() == 0
             },

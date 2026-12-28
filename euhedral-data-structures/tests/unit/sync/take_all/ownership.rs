@@ -35,6 +35,24 @@ unsafe impl Linked for Waiter {
 
 type Allocation = (Ghost<LinkBinding<Waiter>>, LinkLease<Waiter>, ViewSeen);
 
+/// Full permissions cannot name the same link. Retain both allocations for publication.
+proof fn distinct_fields(
+    first: NonNull<Waiter>, second: NonNull<Waiter>, tracked a: Allocation, tracked b: Allocation,
+) -> (tracked pair: (Allocation, Allocation))
+    requires bound(first, a), bound(second, b),
+    ensures pair == (a, b), a.0@.cell != b.0@.cell,
+{
+    if a.0@.cell == b.0@.cell {
+        let tracked mut left = a.1.1.0.into_inner(a.2);
+        let tracked right = b.1.1.0.into_inner(b.2);
+        left.bounded_with(&right);
+        assert(false);
+        proof_from_false()
+    } else {
+        (a, b)
+    }
+}
+
 spec fn bound(node: NonNull<Waiter>, allocation: Allocation) -> bool {
     let (live, lease, seen) = allocation;
     &&& live@.node == node.as_ptr()
@@ -438,6 +456,139 @@ fn constructed_waiter(use_default: bool, close_first: bool) -> (usize, Option<Bo
     (pointer.addr(), Some(owned))
 }
 
+/// The closer receives the two actual allocations newest first. Taking
+/// the newest one must preserve the older node's field identity.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(pair =>
+    with Tracked(a): Tracked<Allocation>, Tracked(b): Tracked<Allocation>
+    requires
+        bound(first, a), bound(second, b),
+        first.as_ptr().addr() >= 4, second.as_ptr().addr() >= 4,
+        first.as_ptr().addr() != second.as_ptr().addr(),
+    ensures
+        pair.0.link.id() == b.0@.cell,
+        pair.1.link.id() == a.0@.cell,
+        pair.0.link.id() != pair.1.link.id(),
+    opens_invariants any
+)]
+fn closing_two_waiters_returns_each_nodes_own_link(
+    first: NonNull<Waiter>,
+    second: NonNull<Waiter>,
+) -> (Box<Waiter>, Box<Waiter>) {
+    proof_decl! {
+        let tracked (a, b) = distinct_fields(first, second, a, b);
+        let tracked start: (ViewSeen, StackAccess<'static>);
+    }
+    let stack = {
+        proof_with! { Ghost(0) => Tracked(start) }
+        TakeAllStack::<Waiter>::new()
+    };
+    proof_decl! {
+        let tracked mut access = start.1;
+        let tracked offer_a = stack.prepare_push(create_open_invariant_credit(), &mut access, &a.1);
+        assert(offer_a.is_some());
+        let tracked push_a: Push;
+    }
+    // SAFETY: The first lease holds the node's own exclusive field.
+    let result_a = unsafe {
+        proof_with! { Tracked(a.1), Tracked(a.2), Tracked(offer_a.tracked_unwrap()), Tracked(&mut access) => Tracked(push_a) }
+        stack.push(first)
+    };
+    proof_decl! {
+        assert(result_a.is_ok());
+        let tracked offer_b = stack.prepare_push(create_open_invariant_credit(), &mut access, &b.1);
+        assert(offer_b.is_some());
+        let tracked push_b: Push;
+    }
+    // SAFETY: The second lease holds a different node and field.
+    let result_b = unsafe {
+        proof_with! { Tracked(b.1), Tracked(b.2), Tracked(offer_b.tracked_unwrap()), Tracked(&mut access) => Tracked(push_b) }
+        stack.push(second)
+    };
+    proof_decl! {
+        assert(result_b.is_ok());
+        let tracked close: Close;
+    }
+    let mut list = {
+        proof_with! { Tracked(&mut access) => Tracked(close) }
+        stack.seal(Sealed::Delivered)
+    };
+    proof! {
+        broadcast use vstd::seq_lib::group_seq_properties;
+        assert(close.1.is_some());
+        assert(list.order() =~= seq![first.as_ptr().addr(), second.as_ptr().addr()]);
+        stack.winning_chain_contains(push_a.0.tracked_borrow(), &close.0, list.pointers(), first.as_ptr());
+        stack.winning_chain_contains(push_b.0.tracked_borrow(), &close.0, list.pointers(), second.as_ptr());
+        assert(list.order().to_set().contains(first.as_ptr().addr()));
+        assert(list.order().to_set().contains(second.as_ptr().addr()));
+        assert(list.link_binding(first.as_ptr().addr()).cell == a.0@.cell);
+        assert(list.link_binding(second.as_ptr().addr()).cell == b.0@.cell);
+    }
+    let (newest, newer) = list.next_owned();
+    proof_decl! {
+        broadcast use vstd::seq_lib::group_seq_properties;
+        assert(newest.is_some() && newest.unwrap().as_ptr() == second.as_ptr());
+        assert(list.order() =~= seq![first.as_ptr().addr()]);
+        assert(list.order().to_set().contains(first.as_ptr().addr()));
+        assert(list.link_binding(first.as_ptr().addr()).cell == a.0@.cell);
+        let tracked (lease_b, seen_b) = newer.get().tracked_unwrap();
+        assert(lease_b.0@ == b.0@);
+    }
+    let (oldest, older) = list.next_owned();
+    proof_decl! {
+        assert(oldest.is_some() && oldest.unwrap().as_ptr() == first.as_ptr());
+        let tracked (lease_a, seen_a) = older.get().tracked_unwrap();
+        assert(lease_a.0@ == a.0@);
+        assert(list.order().len() == 0);
+        let tracked done = list.handed_back(&close.0);
+        assert(done.stamp() == close.0.element().stamp);
+    }
+    // SAFETY: Both addresses have been returned with their original leases.
+    let new_box = verus_exec_expr! { unsafe { recover_box(second.as_ptr(), Tracked(lease_b), Tracked(seen_b)) } };
+    // SAFETY: The older lease is distinct and the traversal is exhausted.
+    let old_box = verus_exec_expr! { unsafe { recover_box(first.as_ptr(), Tracked(lease_a), Tracked(seen_a)) } };
+    (new_box, old_box)
+}
+
+/// Allocate one node per link constructor before closing. Native storage supplies the two distinct
+/// aligned addresses. The link identities follow from the acquired permissions.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(result =>
+    ensures result.2.is_some() == (result.0 >= 4 && result.1 >= 4 && result.0 != result.1),
+    opens_invariants any
+)]
+fn closing_constructed_waiters() -> (usize, usize, Option<(Box<Waiter>, Box<Waiter>)>) {
+    proof_decl! { let tracked a: Allocation; let tracked b: Allocation; }
+    let first = {
+        proof_with! { => Tracked(a) }
+        waiter(false)
+    };
+    let second = {
+        proof_with! { => Tracked(b) }
+        waiter(true)
+    };
+    let x = first.as_ptr().addr();
+    let y = second.as_ptr().addr();
+    if x < 4 || y < 4 || x == y {
+        // SAFETY: Neither allocation has been offered and both original leases remain live.
+        let _a =
+            verus_exec_expr! { unsafe { recover_box(first.as_ptr(), Tracked(a.1), Tracked(a.2)) } };
+        // SAFETY: The second box still has its own exclusive permission.
+        let _b = verus_exec_expr! { unsafe { recover_box(second.as_ptr(), Tracked(b.1), Tracked(b.2)) } };
+        return (x, y, None);
+    }
+    let pair = {
+        proof_with! { Tracked(a), Tracked(b) }
+        closing_two_waiters_returns_each_nodes_own_link(first, second)
+    };
+    proof! {
+        assert(pair.0.link.id() == b.0@.cell);
+        assert(pair.1.link.id() == a.0@.cell);
+        assert(pair.0.link.id() != pair.1.link.id());
+    }
+    (x, y, Some(pair))
+}
+
 use crate::sync::take_all::checked::Taken;
 use crate::sync::take_all::{checked, head::Head};
 
@@ -464,6 +615,7 @@ unsafe fn check_handoff<N: Linked>(
         list.order().no_duplicates(),
         list.order().contains(node.as_ptr().addr()) == (accepted && winner@.is_some()),
         accepted && winner@.is_some() ==> list.pointers()[node.as_ptr().addr()] == node.as_ptr(),
+        accepted && winner@.is_some() ==> list.link_binding(node.as_ptr().addr()).cell == input@.0@.cell,
         winner@.is_none() ==> list.order().len() == 0,
     opens_invariants any
 {
@@ -484,6 +636,8 @@ unsafe fn check_handoff<N: Linked>(
                 crate::sync::take_all::handoff::winning_chain_contains(
                     head, &entry, receipt.borrow(), list.pointers(), node.as_ptr(),
                 );
+                assert(list.order().to_set().contains(node.as_ptr().addr()));
+                assert(list.link_binding(node.as_ptr().addr()).cell == binding.cell);
             }
         } else {
             let tracked (earlier, returned, ready) = refusal.tracked_unwrap();

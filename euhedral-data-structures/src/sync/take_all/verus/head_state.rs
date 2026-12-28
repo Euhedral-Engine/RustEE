@@ -114,7 +114,11 @@ impl<N: super::Linked> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPred
         &&& facts@.pointers.dom() =~= current.pushed.to_set()
         &&& pointer_origins(facts@.pointers, current.origins)
         &&& forall|address: usize| #[trigger] leases.dom().contains(address)
-            ==> current.linked.contains(leases[address].0@.cell)
+            ==> {
+                &&& current.linked.contains(leases[address].0@.cell)
+                &&& current.fields.dom().contains(address)
+                &&& current.fields[address] == leases[address].0@.cell
+            }
         &&& if current.sealed.is_some() {
             leases.dom().is_empty()
         } else {

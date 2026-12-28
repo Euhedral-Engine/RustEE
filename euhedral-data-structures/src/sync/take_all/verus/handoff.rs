@@ -38,12 +38,15 @@ pub(super) proof fn winning_chain_contains<N: Linked>(
         head.wf(),
         entry.instance_id() == head.order_id(),
         seal.instance_id() == head.order_id(),
-        entry.element() == (seal.element().generation, node.addr(), node@.provenance),
+        entry.element().0 == seal.element().generation,
+        entry.element().1 == node.addr(), entry.element().2 == node@.provenance,
         pointer_origins(pointers, seal.element().origins),
     ensures
         seal.element().pushed.contains(node.addr()),
         pointers.dom().contains(node.addr()),
         pointers[node.addr()] == node,
+        seal.element().fields.dom().contains(node.addr()),
+        seal.element().fields[node.addr()] == entry.element().3,
 {
     head.admission_in_seal(entry, seal);
     ptrs_mut_eq_sized(pointers[node.addr()]);

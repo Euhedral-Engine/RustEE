@@ -102,6 +102,8 @@ impl<N: Linked> TakenState<N> {
         ensures
             final(self).valid(),
             final(self).pointers() == old(self).pointers(),
+            forall|address| #[trigger] final(self).order().to_set().contains(address) ==>
+                final(self).link_binding(address) == old(self).link_binding(address),
             out == Some(node),
             handed_back@.is_some(),
             old(self).pointers().dom().contains(old(self).order().last()),
@@ -133,6 +135,11 @@ impl<N: Linked> TakenState<N> {
             super::links::chain_visible_at(leases, order.drop_last(), pointers, ptr::null_mut(), view@, after@);
             let kept = order.drop_last();
             assert(kept.to_set().subset_of(order.to_set()));
+            assert forall|a| #[trigger] kept.to_set().contains(a) implies
+                leases[a].0@ == old(self).link_binding(a) by {
+                assert(kept.contains(a));
+                assert(a != address);
+            };
             if kept.len() > 0 {
                 assert(kept.contains(kept.last()));
                 assert(pointers.dom().contains(kept.last()));
@@ -218,6 +225,8 @@ impl<N: Linked> Taken<N> {
         ensures
             final(self).valid(),
             final(self).pointers() == old(self).pointers(),
+            forall|address| #[trigger] final(self).order().to_set().contains(address) ==>
+                final(self).link_binding(address) == old(self).link_binding(address),
             final(self).winning_run() == old(self).winning_run(),
             if old(self).order().len() > 0 {
                 &&& node.is_some()
@@ -269,6 +278,8 @@ impl<N: Linked> Iterator for Taken<N> {
         ensures
             final(self).valid(),
             final(self).pointers() == old(self).pointers(),
+            forall|address| #[trigger] final(self).order().to_set().contains(address) ==>
+                final(self).link_binding(address) == old(self).link_binding(address),
             final(self).winning_run() == old(self).winning_run(),
             if old(self).order().len() > 0 {
                 &&& node.is_some()
@@ -409,7 +420,9 @@ pub(super) unsafe fn push<N: Linked>(
             &&& refusal@.is_none()
             &&& attempted@.1
             &&& pushed@.unwrap().instance_id() == head.order_id()
-            &&& pushed@.unwrap().element() == (attempted@.0.generation, node.as_ptr().addr(), node.as_ptr()@.provenance)
+            &&& pushed@.unwrap().element() == (
+                attempted@.0.generation, node.as_ptr().addr(), node.as_ptr()@.provenance, initial@.0@.cell,
+            )
         } else {
             let (receipt, returned, seen) = refusal@.unwrap();
             &&& pushed@.is_none()
@@ -580,6 +593,10 @@ pub(super) fn seal<N: Linked>(head: &Head<N>, reason: Sealed, attempt: Tracked<S
             &&& taken.order() == receipt@.element().pushed
             &&& taken.order().no_duplicates()
             &&& pointer_origins(taken.pointers(), receipt@.element().origins)
+            &&& forall|address| #[trigger] taken.order().to_set().contains(address) ==> {
+                &&& receipt@.element().fields.dom().contains(address)
+                &&& taken.link_binding(address).cell == receipt@.element().fields[address]
+            }
         } else {
             &&& taken.order().len() == 0
         },
