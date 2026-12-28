@@ -136,10 +136,9 @@ pub(super) fn attribute(path: &str, source: &[Token]) -> Option<usize> {
 #[test]
 fn the_checked_head_store_is_scoped_to_its_exact_single_release_leaf() {
     use super::rules::{cleanup_effect_problems, proven_problems};
-    use super::workspace::workspace;
-    use std::fs;
+    use super::workspace::{read_source, workspace};
 
-    let source = fs::read_to_string(workspace().join(SOURCE)).unwrap();
+    let source = read_source(&workspace().join(SOURCE));
     let source_tokens = tokens(&source);
     assert!(proven_problems(SOURCE, &source_tokens, false, true, None).is_empty());
     assert!(cleanup_effect_problems(SOURCE, &source_tokens).is_empty());
@@ -213,10 +212,9 @@ fn the_checked_head_store_is_scoped_to_its_exact_single_release_leaf() {
 #[test]
 fn the_shared_tag_store_publishes_full_once_with_release() {
     use super::rules::{cleanup_effect_problems, proven_problems};
-    use super::workspace::workspace;
-    use std::fs;
+    use super::workspace::{read_source, workspace};
 
-    let source = fs::read_to_string(workspace().join(TAG_SOURCE)).unwrap();
+    let source = read_source(&workspace().join(TAG_SOURCE));
     let store = "self.atomic.store(FULL, Ordering::Release, Tracked(view), Tracked(point))";
     assert_eq!(source.matches(store).count(), 1);
     let checked = tokens(&source);
@@ -246,7 +244,7 @@ fn the_shared_tag_store_publishes_full_once_with_release() {
         );
     }
     let caller = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
-    let source = fs::read_to_string(workspace().join(caller)).unwrap();
+    let source = read_source(&workspace().join(caller));
     let call = "self.state.publish_tag(Tracked(tag), Tracked(view))";
     assert_eq!(source.matches(call).count(), 1);
     for mutant in [
@@ -265,10 +263,9 @@ fn the_shared_tag_store_publishes_full_once_with_release() {
 #[test]
 fn the_tagged_front_returns_the_word_from_its_one_acquire() {
     use super::rules::{cleanup_effect_problems, proven_problems};
-    use super::workspace::workspace;
-    use std::fs;
+    use super::workspace::{read_source, workspace};
 
-    let source = fs::read_to_string(workspace().join(OBSERVE_SOURCE)).unwrap();
+    let source = read_source(&workspace().join(OBSERVE_SOURCE));
     let call = "native::observe_byte_link::<T>(&self.atomic, Tracked(point), Tracked(view), Tracked(published))";
     assert_eq!(source.matches(call).count(), 1);
     for mutant in [
@@ -291,7 +288,7 @@ fn the_tagged_front_returns_the_word_from_its_one_acquire() {
         );
     }
     let caller = "euhedral-data-structures/src/queues/chunk/slot_link/bounded_consumer.rs";
-    let source = fs::read_to_string(workspace().join(caller)).unwrap();
+    let source = read_source(&workspace().join(caller));
     let call = "self.observe_link::<()>(Tracked(point), Tracked(view), Tracked(None))";
     assert_eq!(source.matches(call).count(), 1);
     for mutant in [
@@ -325,10 +322,9 @@ fn the_tagged_front_returns_the_word_from_its_one_acquire() {
 #[test]
 fn the_compact_publication_seals_one_release_of_the_given_pointer() {
     use super::rules::{cleanup_effect_problems, proven_problems};
-    use super::workspace::workspace;
-    use std::fs;
+    use super::workspace::{read_source, workspace};
 
-    let source = fs::read_to_string(workspace().join(COMPACT_SOURCE)).unwrap();
+    let source = read_source(&workspace().join(COMPACT_SOURCE));
     let store = "self.store(value, Ordering::Release, Tracked(view), Tracked(point))";
     let checked = tokens(&source);
     assert!(proven_problems(COMPACT_SOURCE, &checked, false, false, None).is_empty());

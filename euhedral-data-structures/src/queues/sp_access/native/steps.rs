@@ -563,6 +563,7 @@ impl QueueWord {
     /// Install the successor epoch one window above the frozen logical tail: the state holds
     /// with the new epoch history, and the resize right records the install.
     #[inline(always)]
+    #[verus_verify(spinoff_prover)]
     #[allow(dead_code, reason = "called by the producer loop once it is ported")]
     #[verus_spec(
         with Tracked(claim): Tracked<&mut ResizeClaim>, Tracked(epoch): Tracked<&mut AtomicPointsTo<i64>>,
@@ -625,11 +626,20 @@ impl QueueWord {
             epoch_tip_bound(*progress, *tail, *epochs, *epoch, *head, state_window, before);
             freeze_ticket_frozen(claim.sample().ticket);
             assert(tail.hist().value(progress.tip()) & RESIZING != 0);
-            reveal(RESIZING);
-            reveal(INCREMENT);
-            assert(RESIZING == 1) by (compute_only);
-            assert(epochs.positions()[epochs.tip()] <= claim.sample().logical_tail + window);
+            assert(RESIZING == 1) by {
+                reveal(RESIZING);
+                reveal(INCREMENT);
+                assert(RESIZING == 1) by (compute_only);
+            };
             assert(progress.positions()[progress.tip()] == claim.sample().logical_tail + 1);
+            assert(epochs.positions()[epochs.tip()] <= position && position % 2 == 0) by {
+                let e = epochs.positions()[epochs.tip()];
+                let lt = claim.sample().logical_tail;
+                assert(e <= lt + 1 + window);
+                assert(e % 2 == 0);
+                assert(lt % 2 == 0);
+                assert(window % 2 == 0);
+            };
         }
         {
             proof_with! { Tracked(&mut *claim), Tracked(&mut *epoch), Tracked(&mut *epochs),
@@ -648,6 +658,7 @@ impl QueueWord {
     /// Reopen the tail after the link: the state holds with the unfrozen tail write, which
     /// the installed epoch authorizes.
     #[inline(always)]
+    #[verus_verify(spinoff_prover)]
     #[allow(dead_code, reason = "called by the producer loop once it is ported")]
     #[verus_spec(previous =>
         with Tracked(claim): Tracked<ResizeClaim>, Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>,
@@ -702,8 +713,10 @@ impl QueueWord {
             let ghost sample = claim.sample();
             let ghost exchange;
             producer_state_valid(*progress, *tail, *epochs, *epoch, *head, window, before);
-            reveal(INCREMENT);
-            assert(INCREMENT == 2) by (compute_only);
+            assert(INCREMENT == 2) by {
+                reveal(INCREMENT);
+                assert(INCREMENT == 2) by (compute_only);
+            };
             freeze_ticket_frozen(claim.sample().ticket);
         }
         let previous = {
