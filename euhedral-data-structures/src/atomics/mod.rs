@@ -9,6 +9,9 @@ pub mod atomic_double;
 mod atomic_long;
 mod binary64;
 pub mod closable_count;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/atomics/closable_count.rs"]
+mod count_history;
 mod formatting;
 pub mod padded_atomic_double;
 pub mod padded_atomic_double_array;
@@ -31,6 +34,8 @@ pub use atomic_double::{FloatAddWitness, FloatCallbackWitness};
 pub use atomic_long::{
     AtomicLong, CallbackWitness, LoadWitness, RetryAttempt, StoreWitness, UpdateWitness,
 };
+#[cfg(verus_keep_ghost)]
+pub use closable_count::CountCursor;
 pub use closable_count::{ClosableCount, Leaving};
 pub use padded_atomic_double::PaddedAtomicDouble;
 #[cfg(verus_keep_ghost)]

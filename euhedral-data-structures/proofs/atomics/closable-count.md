@@ -57,11 +57,36 @@ Rust calls `leave_now()` when it drops the guard, including during unwinding. Ve
 including unwinding, and check that a guard can move between threads (`Send`) but cannot be
 shared by reference across threads (`!Sync`).
 
+## Consecutive calls
+
+The [verified callers](../../tests/unit/atomics/closable_count.rs) begin at
+zero and keep a linear cursor for the newest timestamp, close bit and count.
+The atomic invariant binds that cursor to the actual latest modification.
+The caller carries a view that has reached that modification, so a load or a
+failed compare-and-exchange cannot select an older message. The cursor
+advances on each successful write. Giving up the cursor enables independent
+callers and retains the history evidence for reads after an observed close.
+
+One caller enters, fails to close a busy count, checks the unchanged state,
+leaves and spends the returned right to close the empty count. It then
+checks a repeated close, an entry that returns `false`, the outstanding
+one, and the closed zero after leaving. Another closes with a live entry.
+A shared caller gives an entry to a guard and observes one departure
+followed by zero on a second explicit release.
+
 ## Using the count in another proof
 
 Proof arguments and results disappear from the compiled program. Verified callers use
 `proof_with!` to pass the extra arguments listed under `with` and receive the proof results.
 
+- The last proof argument of `new` selects ordered access. The result carries
+  the initial state, view and optional cursor. Pass the view and cursor by
+  mutable reference across count operations. To switch to sharing, pass the
+  cursor and an invariant credit to `share`. Choosing shared access at
+  construction or using `Default` also supports ordinary concurrent use.
+  Shared callers establish `shared_access` for their view and pass an
+  empty cursor. A `Leaving` guard requires this mode because it may release
+  entries implicitly on another thread.
 - Get one right from `enter_right()` for each call to `enter()`. A failed `close_if_empty()`
   returns the right obtained from `close_if_empty_right()` so the caller can try again.
 - Keep the evidence of a close returned by `close`, a successful `close_if_empty`, or a read
