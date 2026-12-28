@@ -33,6 +33,10 @@ mod producers;
 mod targeted;
 mod trusted;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/partitioned/clear.rs"]
+mod clear;
+
 /// Single producer, single consumer.
 pub type PartitionedSpscQueue<T> = PartitionedQueue<T, Single, Single, TaggedSlot<T>>;
 /// Multiple producers, single consumer.

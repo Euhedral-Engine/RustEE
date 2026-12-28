@@ -1,7 +1,11 @@
 // verus: proven
-use super::super::queue::consumer_claims::{ClearObservation, ClearReceipt, clear_all};
+use super::super::queue::consumer_claims::{
+    ClearObservation, ClearPublications, ClearReceipt, Known, Reservation, clear_all,
+};
 #[cfg(verus_keep_ghost)]
-use super::super::queue::consumer_claims::{attempted_claims, clear_observed};
+use super::super::queue::consumer_claims::{
+    all_reserved, attempted_claims, clear_observed, pass_at,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::verus::callback_identity;
 use super::drains::PartitionedConsumer;
@@ -11,6 +15,10 @@ use super::drains::current;
 use super::trusted::Dispatch;
 use super::trusted::{DispatchHistory, clear_single, peek_multi, peek_multi_once, peek_single};
 use super::{Consumer, Multi, Role, Single, SlotStorage};
+use crate::queues::consumer_claim::{Checkout, McIdle};
+#[cfg(verus_keep_ghost)]
+use crate::queues::queue::MpPublications;
+use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;
@@ -899,14 +907,23 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         value
     }
 
-    /// Drains the available FIFO prefix of each partition or returns false if a claim is refused.
-    /// The receipt backs the result: the finished drain of every partition, or the refusal of
-    /// the claim flag of the partition the attempts stopped at.
+    /// Drains one available FIFO prefix per partition if all claims succeed.
+    /// On refusal the receipt identifies the failed claim and every release before it.
     #[verus_spec(result =>
-        with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>
-        -> evidence: (Ghost<ClearObservation<Consumer<T, Multi, S>>>, Tracked<ClearReceipt<T, S>>)
+        with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+             Tracked(extra): Tracked<Option<&Map<int, &Checkout>>>,
+             Tracked(input): Tracked<Option<(Map<int, McIdle>, ViewSeen)>>,
+             Tracked(known): Tracked<Map<int, &MpPublications<T>>>
+        -> evidence: (
+            Ghost<ClearObservation<Consumer<T, Multi, S>>>, Tracked<ClearReceipt<T, S>>,
+            Tracked<Option<Map<int, McIdle>>>,
+        )
         requires
-            self.checked_out(),
+            self.handles_ready(),
+            input matches Some((idle, _)) ==> self.reserved(idle),
+            input.is_none() ==> (forall |i: int| 0 <= i < self.consumer_partitions().len()
+                ==> (#[trigger] self.consumer_partitions()[i]).permits_shared(
+                    if extra.is_some() { extra.unwrap().get(i) } else { None })),
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
         ensures
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
@@ -923,6 +940,16 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             !result ==> 0 < evidence.0@.0.len() <= self.consumer_partitions().len(),
             !result ==> attempted_claims(self.consumer_partitions(), (evidence.0@.0.len() - 1) as usize, evidence.0@.0),
             evidence.1@.backs_all(self.consumer_partitions(), result, evidence.0@),
+            evidence.2@.is_some() == input.is_some(),
+            input matches Some((map, before)) ==> {
+                &&& result
+                &&& self.reserved(evidence.2@.unwrap())
+                &&& forall |i: usize| #![trigger evidence.1@.batches()[i]]
+                    i < self.consumer_partitions().len() ==> evidence.1@.resumed_at(
+                    i, &self.consumer_partitions()[i as int], map[i as int], before@,
+                    known.get(i as int), evidence.2@.unwrap()[i as int],
+                )
+            },
         opens_invariants any
     )]
     pub fn clear(&self) -> bool {
@@ -931,11 +958,14 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             self.consumer_view();
             assert(self.consumers@ =~= self.consumer_partitions());
         }
-        let (result, _observed, _receipt) = verus_exec_expr!(clear_partition_set(
+        let (result, _observed, _receipt, _next) = verus_exec_expr!(clear_partition_set(
             self.consumers.as_slice(),
-            Tracked(history)
+            Tracked(history),
+            Tracked(extra),
+            Tracked(input),
+            Tracked(known)
         ));
-        proof_with! { |= (_observed, _receipt) }
+        proof_with! { |= (_observed, _receipt, _next) }
         result
     }
 }
@@ -944,19 +974,25 @@ type SetCleared<T, S> = (
     bool,
     Ghost<ClearObservation<Consumer<T, Multi, S>>>,
     Tracked<ClearReceipt<T, S>>,
+    Tracked<Option<Map<int, McIdle>>>,
 );
 
 verus! {
 
-/// Clears every partition in turn and records the clear in the history.
+/// Each claim contributes its own receipt before the dispatch is recorded.
 #[inline]
 fn clear_partition_set<T, S: SlotStorage<T>>(
     consumers: &[Consumer<T, Multi, S>],
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-) -> ((cleared, observation, receipt): SetCleared<T, S>)
+    Tracked(extra): Tracked<Option<&Map<int, &Checkout>>>,
+    Tracked(input): Tracked<Option<(Map<int, McIdle>, ViewSeen)>>,
+    Tracked(known): Tracked<ClearPublications<'_, T>>,
+) -> ((cleared, observation, receipt, next): SetCleared<T, S>)
     requires
         old(history).handles() == consumers@,
-        forall |i: int| 0 <= i < consumers@.len() ==> (#[trigger] consumers@[i]).permits_shared(None),
+        input matches Some((map, _)) ==> all_reserved(consumers@, map),
+        input.is_none() ==> (forall |i: int| 0 <= i < consumers@.len()
+            ==> (#[trigger] consumers@[i]).permits_shared(pass_at(extra, i))),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::ClearAll {
@@ -967,24 +1003,63 @@ fn clear_partition_set<T, S: SlotStorage<T>>(
         }),
         clear_observed(consumers@, cleared, observation@),
         receipt@.backs_all(consumers@, cleared, observation@),
+        next@.is_some() == input.is_some(),
+        input matches Some((map, before)) ==> {
+            &&& cleared
+            &&& all_reserved(consumers@, next@.unwrap())
+            &&& forall |i: usize| #![trigger receipt@.batches()[i]]
+                i < consumers@.len() ==> receipt@.resumed_at(
+                i, &consumers@[i as int], map[i as int], before@, known.get(i as int), next@.unwrap()[i as int],
+            )
+        },
 {
     let ghost target = (history.identity(), history.events().len(), true);
-    let (cleared, Ghost(actions), Tracked(mut receipt)) = clear_all(consumers, Ghost(Some(target)), Tracked(None));
+    let tracked (rights, view) = if input.is_some() {
+        let tracked (map, seen) = input.tracked_unwrap();
+        (Some(map), seen)
+    } else { (None, ViewSeen::new()) };
+    let (cleared, Ghost(actions), Tracked(mut receipt), Tracked(idle)) = clear_all(
+        consumers, Ghost(Some(target)), Tracked(extra), Tracked(rights), Tracked(view),
+        Tracked(known), Tracked(None),
+    );
+    let ghost original = receipt;
     proof { history.append_clear_all(cleared, actions, &mut receipt); }
-    (cleared, Ghost(actions), Tracked(receipt))
+    let tracked next = if rights.is_some() { Some(idle) } else { None };
+    proof {
+        if input.is_some() {
+            assert forall |i: usize| #![trigger receipt.batches()[i]] i < consumers@.len() implies receipt.resumed_at(
+                i, &consumers@[i as int], input.unwrap().0[i as int], view@,
+                known.get(i as int), next.unwrap()[i as int],
+            ) by {
+                assert(original.resumed_at(i, &consumers@[i as int], rights.unwrap()[i as int],
+                    view@, known.get(i as int), idle[i as int]));
+            };
+        }
+    }
+    (cleared, Ghost(actions), Tracked(receipt), Tracked(next))
 }
 
-type SelectedClear<T, S> = (bool, Ghost<Option<Consumer<T, Multi, S>>>, Tracked<Option<ClearReceipt<T, S>>>);
+type SelectedClear<T, S> = (
+    bool, Ghost<Option<Consumer<T, Multi, S>>>, Tracked<Option<ClearReceipt<T, S>>>, Tracked<Reservation>,
+);
 type SingleSelected<T, S> = (bool, Ghost<Option<Consumer<T, Single, S>>>);
-type SingleCleared<T, S> = (bool, Ghost<Consumer<T, Multi, S>>, Tracked<ClearReceipt<T, S>>);
+type SingleCleared<T, S> = (
+    bool, Ghost<Consumer<T, Multi, S>>, Tracked<ClearReceipt<T, S>>, Tracked<Reservation>,
+);
 
-/// Clears one consumer and records the clear in the history.
+/// The history event must use the selected consumer's own release and discarded prefix.
 #[inline]
 fn clear_multi<T, S: SlotStorage<T>>(
     consumer: &Consumer<T, Multi, S>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-) -> ((cleared, observation, receipt): SingleCleared<T, S>)
-    requires consumer.permits_shared(None), old(history).handles().contains(*consumer),
+    Tracked(extra): Tracked<Option<&Checkout>>,
+    Tracked(input): Tracked<Reservation>,
+    Tracked(known): Tracked<Known<'_, T>>,
+) -> ((cleared, observation, receipt, next): SingleCleared<T, S>)
+    requires
+        input.is_none() ==> consumer.permits_shared(extra),
+        input matches Some((idle, _)) ==> consumer.reserved_consumption(idle),
+        old(history).handles().contains(*consumer),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Clear {
@@ -993,45 +1068,60 @@ fn clear_multi<T, S: SlotStorage<T>>(
         }),
         observation@ == *consumer,
         receipt@.backs(*consumer, cleared),
+        next@.is_some() == input.is_some(),
+        input matches Some((idle, before)) ==> cleared && receipt@.resumed(consumer, idle, before@, known, next@),
 {
     let ghost target = (history.identity(), history.events().len(), false);
-    let (cleared, _observed, Tracked(mut receipt)) = consumer.clear_single_for(Ghost(Some(target)), Tracked(None));
+    let (cleared, _observed, Tracked(mut receipt), next) = consumer.clear_single_for(
+        Ghost(Some(target)), Tracked(extra), Tracked(input), Tracked(known), Tracked(None),
+    );
     proof { history.append_clear(*consumer, cleared, &mut receipt); }
-    (cleared, Ghost(*consumer), Tracked(receipt))
+    (cleared, Ghost(*consumer), Tracked(receipt), next)
 }
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     #[inline]
     fn clear_selected(
-        &self,
-        partition: usize,
+        &self, partition: usize,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ((cleared, observation, receipt): SelectedClear<T, S>)
+        Tracked(extra): Tracked<Option<&Checkout>>,
+        Tracked(input): Tracked<Reservation>,
+        Tracked(known): Tracked<Known<'_, T>>,
+    ) -> ((cleared, observation, receipt, next): SelectedClear<T, S>)
         requires
-            self.checked_out(),
+            self.handles_ready(),
+            partition < self.consumer_partitions().len() ==> {
+                let c = self.consumer_partitions()[partition as int];
+                &&& (input.is_none() ==> c.permits_shared(extra))
+                &&& (input matches Some((idle, _)) ==> c.reserved_consumption(idle))
+            },
             old(history).matches(current(self).dispatch_identity(), current(self).consumer_partitions()),
         ensures
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events() + clear_effect(observation@, cleared),
             selected_clear(current(self).consumer_partitions(), partition, observation@, cleared, true),
             observation@ matches Some(selected) ==> receipt@ matches Some(backing) && backing.backs(selected, cleared),
+            next@.is_some() == input.is_some(),
+            partition >= self.consumer_partitions().len() ==> next@ == input && receipt@.is_none(),
+            partition < self.consumer_partitions().len() ==> (input matches Some((idle, before))
+                ==> cleared && receipt@.is_some() && receipt@.unwrap().resumed(
+                    &self.consumer_partitions()[partition as int], idle, before@, known, next@)),
     {
         proof {
             Multi::permits_shared_ownership();
             self.consumer_view();
         }
         if partition >= self.consumers.len() {
-            return (false, Ghost(None), Tracked(None));
+            return (false, Ghost(None), Tracked(None), Tracked(input));
         }
         proof {
             assert(self.consumers@[partition as int] == self.consumer_partitions()[partition as int]);
             assert(self.consumer_partitions().contains(self.consumers@[partition as int]));
         }
-        let (cleared, Ghost(selected), Tracked(receipt)) = clear_multi(
-            &self.consumers[partition],
-            Tracked(&mut *history),
+        let (cleared, Ghost(selected), Tracked(receipt), next) = clear_multi(
+            &self.consumers[partition], Tracked(&mut *history), Tracked(extra), Tracked(input), Tracked(known),
         );
-        (cleared, Ghost(Some(selected)), Tracked(Some(receipt)))
+        (cleared, Ghost(Some(selected)), Tracked(Some(receipt)), next)
     }
 }
 
@@ -1039,26 +1129,47 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
-    /// Drains the partition's available FIFO prefix, or returns false if absent or busy. The
-    /// receipt of a present partition backs the result with the partition's own claim.
+    /// Drains the selected partition's available FIFO prefix. An absent index skips
+    /// acquisition and returns the caller's unchanged permission.
     #[verus_spec(cleared =>
-        with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>
-        -> evidence: (Ghost<Option<Consumer<T, Multi, S>>>, Tracked<Option<ClearReceipt<T, S>>>)
+        with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
+             Tracked(extra): Tracked<Option<&Checkout>>,
+             Tracked(input): Tracked<Option<(McIdle, ViewSeen)>>,
+             Tracked(known): Tracked<Option<&MpPublications<T>>>
+        -> evidence: (
+            Ghost<Option<Consumer<T, Multi, S>>>, Tracked<Option<ClearReceipt<T, S>>>,
+            Tracked<Option<(McIdle, ViewSeen)>>,
+        )
         requires
-            self.checked_out(),
+            self.handles_ready(),
+            partition < self.consumer_partitions().len() ==> {
+                let c = self.consumer_partitions()[partition as int];
+                &&& (input.is_none() ==> c.permits_shared(extra))
+                &&& (input matches Some((idle, _)) ==> c.reserved_consumption(idle))
+            },
             old(history).matches(current(self).dispatch_identity(), current(self).consumer_partitions()),
         ensures
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events() + clear_effect(evidence.0@, cleared),
             selected_clear(current(self).consumer_partitions(), partition, evidence.0@, cleared, true),
             evidence.0@ matches Some(selected) ==> evidence.1@ matches Some(backing) && backing.backs(selected, cleared),
+            evidence.2@.is_some() == input.is_some(),
+            partition >= self.consumer_partitions().len() ==> evidence.2@ == input && evidence.1@.is_none(),
+            partition < self.consumer_partitions().len() ==> (input matches Some((idle, before))
+                ==> cleared && evidence.1@.is_some() && evidence.1@.unwrap().resumed(
+                    &self.consumer_partitions()[partition as int], idle, before@, known, evidence.2@)),
         opens_invariants any
     )]
     #[inline]
     pub fn clear_partition(&self, partition: usize) -> bool {
-        let (cleared, _observation, _receipt) =
-            verus_exec_expr!(self.clear_selected(partition, Tracked(history)));
-        proof_with! { |= (_observation, _receipt) }
+        let (cleared, _observation, _receipt, _next) = verus_exec_expr!(self.clear_selected(
+            partition,
+            Tracked(history),
+            Tracked(extra),
+            Tracked(input),
+            Tracked(known)
+        ));
+        proof_with! { |= (_observation, _receipt, _next) }
         cleared
     }
 }

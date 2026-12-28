@@ -83,6 +83,7 @@ impl<T, S: SlotStorage<T>> PartitionPoll<T, S> {
             let step = if item.is_some() { 1int } else { 0int };
             &&& next.same_handle_as(prior)
             &&& (sp ==> next.spsc_attached_at(self.after)
+                && next.spsc_registry() == prior.spsc_registry()
                 && next.spsc_ticket() == prior.spsc_ticket() + step
                 && !next.spsc_held_peek() && !next.spsc_front_ready()
                 && (prior.spsc_front_ready() || prior.spsc_held_peek() ==> item.is_some()))

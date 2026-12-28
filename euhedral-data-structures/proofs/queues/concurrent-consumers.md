@@ -8,13 +8,17 @@ flag and release right untouched. A Release store consumes the right and
 makes it available to the next successful consumer.
 
 A regular operation releases its claim when its guard drops, or explicitly
-through `finish_consumer_lock_with_right` on normal return. A partition clear
-transfers the right into its acquired prefix. It acquires the full prefix before
-discarding any items. On refusal, it releases precisely the acquired claims.
-Unwinding relies on the native guard's destructor. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
-verifies `discard_claimed` directly over `Core::sc_drain` across SPSC, live
-multi-producer, and bounded multi-producer protocols while keeping only the
-one-element slice and empty-guard disposal helpers trusted.
+through `finish_consumer_lock_with_right` on normal return. A partition
+clear first acquires each requested claim in order. The claim still holds
+the original reader position while acquisition continues. Only a complete
+set enters the discard loop. If acquisition stops, each earlier claim
+releases its original position.
+
+The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
+checks the discard callback through `Core::sc_drain` under the claim. The
+one-element slice and disposal of an empty guard are trusted. Unwinding
+relies on native destructor dispatch. The checked results describe normal
+returns.
 
 A [clear receipt](../../src/queues/queue/consumer_claims.rs) records the
 completed drain or the claim flag that refused the attempt. Clearing a set
@@ -28,19 +32,23 @@ the acquired prefix. On success they cover every queue.
 When clear succeeds, each claimed queue has one
 [discarded prefix](../../src/queues/verus/cleared.rs).
 Its first ticket is the head at acquisition. Its end is the head returned
-by the release. The discard callback receives exactly the items in that
-interval, in ticket order. Each dequeue identifies the publication of that
-item, even when two tickets carry equal values. A drain shorter than
-`u64::MAX` records an observation of an unpublished slot at the next ticket. The consumer
-cannot skip that slot and reach a later publication.
+by the release. The callback receives exactly the items counted in this
+interval. For a single producer or a live multi-producer session, each
+dequeue authenticates the publication at the next ticket, even for equal
+values. A drain shorter than `u64::MAX` also records the observation of
+an unpublished slot at the stopping ticket. These facts apply to live
+sessions with bounded or growing storage. The separate stationary
+bounded multi-producer proof records the callback items, count, interval
+and released head. It supplies no per-item publication or vacancy receipt.
 
-A [checked caller](../../tests/unit/mpmc_consumer_client.rs) follows a
-reserved clear across a link. For a stationary single producer, the
-producer's next ticket bounds every discarded ticket. When the whole
-remaining interval fits in one drain and its publications are visible
-at entry, the discarded interval reaches that bound. For multiple
-producers, a visible publication at the stopping ticket rules out a
-short drain. A reservation alone leaves that slot unavailable.
+For a stationary single producer, the producer's next ticket bounds
+every discarded ticket. If the whole remaining interval fits in one drain
+and its publications are visible at entry, the discard reaches that bound.
+A [multi-producer caller](../../tests/unit/mpmc_consumer_client.rs) carries
+an exclusive consumer reservation and visible publication receipts through
+a clear across a link. A supplied publication that was visible at entry
+rules out a short drain at its ticket. A reservation for an unwritten
+slot gives no such evidence.
 
 A [competing clear](../../tests/unit/queues/core/mp_custody.rs) on a
 second handle fails while the first consumer holds the claim. The
@@ -144,13 +152,14 @@ matching stop item. A caller can collect visible publication receipts by
 position. While the consumer has exclusive access, these receipts rule
 out a vacancy within that prefix and identify the first stop item.
 
-The [single-writer caller](../../tests/unit/mpmc_consumer_client.rs) starts
-a drain with the consumer's own view. A hit returns the offered item and
-acquires its publication. A miss leaves the head in place. After joining
-the producer's view, the retry must take that item. A separate caller
-sets the claim limit to one before issuing handles. If the writer checks
-out at ticket zero, one drain takes the two visible items in order across
-that limit. The contract for acquiring the single producer permits refusal.
+Two [single-writer callers](../../tests/unit/mpmc_consumer_client.rs)
+retain exclusive consumer access, including when using a cloned handle.
+The first starts a drain with the consumer's own view. A hit returns
+the offered item and acquires its publication. A miss leaves the head
+in place. After joining the producer's view, the retry must take that
+item. The other sets the claim limit to one before issuing handles. If
+the writer checks out at ticket zero, one drain takes the two visible
+items in order across that limit. Writer checkout can refuse.
 
 When a predicate stops a drain, the consumer has acquired the release
 of the item it inspected. The stop receipt records that position, item and

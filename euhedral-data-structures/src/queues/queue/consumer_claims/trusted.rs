@@ -8,7 +8,6 @@ use super::super::super::consumer_claim::claim_namespace;
 use super::super::super::consumer_claim::{Checkout, ConsumerRight, FlagRefused, FlagReleased};
 use super::super::{Consumer, Multi, SlotStorage};
 use super::ConsumerClaims;
-#[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::McIdle;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue::MpPublications;
@@ -27,13 +26,17 @@ use vstd::prelude::*;
 use vstd::resource::Loc;
 
 #[cfg(verus_keep_ghost)]
-pub(super) type Reservation = Option<(McIdle, ViewSeen)>;
+pub(in crate::queues) type Reservation = Option<(McIdle, ViewSeen)>;
 #[cfg(not(verus_keep_ghost))]
-pub(super) type Reservation = ();
+pub(in crate::queues) type Reservation = ();
 #[cfg(verus_keep_ghost)]
-pub(super) type Known<'a, T> = Option<&'a MpPublications<T>>;
+pub(in crate::queues) type Known<'a, T> = Option<&'a MpPublications<T>>;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) type ClearPublications<'a, T> = Map<int, &'a MpPublications<T>>;
 #[cfg(not(verus_keep_ghost))]
-pub(super) type Known<'a, T> = Option<&'a core::marker::PhantomData<T>>;
+pub(in crate::queues) type ClearPublications<'a, T> = Map<int, &'a core::marker::PhantomData<T>>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type Known<'a, T> = Option<&'a core::marker::PhantomData<T>>;
 #[cfg(not(verus_keep_ghost))]
 pub type ClearedPrefix<T, S> = core::marker::PhantomData<fn() -> (T, S)>;
 
@@ -43,12 +46,28 @@ verus! {
 #[verifier::reject_recursive_types(S)]
 pub(super) tracked struct Claim<T, S: SlotStorage<T>> {
     ghost _consumer: Consumer<T, Multi, S>,
+    ghost _initial: bool,
     tracked _right: ConsumerRight,
     tracked _exclusive: Option<Checkout>,
 }
 
 impl<T, S: SlotStorage<T>> Claim<T, S> {
     pub(super) closed spec fn reserved(&self) -> bool { self._exclusive.is_some() }
+
+    /// Only the claim created by the successful atomic attempt has its original lease.
+    pub(super) closed spec fn fresh(&self) -> bool {
+        &&& self._initial
+        &&& self._right.2.is_some()
+    }
+
+    pub(super) closed spec fn acquired_head(&self) -> int {
+        self._right.2.unwrap().physical()@.published
+    }
+
+    pub(super) proof fn unchanged_on_release(&self, receipt: FlagReleased)
+        requires self.fresh(), self.returned_by(receipt),
+        ensures receipt.spsc_progress() matches Some(p) && p.0 == self.acquired_head(),
+    {}
 
     pub(super) closed spec fn accepted(&self, input: Reservation) -> bool {
         &&& self.reserved() == input.is_some()
@@ -68,13 +87,12 @@ impl<T, S: SlotStorage<T>> Claim<T, S> {
         ensures start == input.unwrap().0.published(), before.contains(input.unwrap().1@),
     {}
 
-    pub(super) open spec fn renewed(&self, receipt: FlagReleased, output: Reservation) -> bool {
+    pub(super) open spec fn renewed(&self, receipt: FlagReleased, output: Option<McIdle>) -> bool {
         &&& self.reserved() == output.is_some()
-        &&& (output matches Some((idle, seen)) ==> {
+        &&& (output matches Some(idle) ==> {
             &&& owner(*self).reserved_consumption(idle)
-            &&& idle.seen() == seen@
             &&& receipt.spsc_progress() matches Some(p) && p.0 == idle.published()
-            &&& self.covers(seen@)
+            &&& self.covers(idle.seen())
         })
     }
 
@@ -98,9 +116,14 @@ impl<T, S: SlotStorage<T>> Claim<T, S> {
         receipt.bind_stamp();
     }
 
-    pub(super) closed spec fn started(&self, pos: int, before: ThreadView) -> bool {
-        &&& before == self._right.1@
-        &&& self._right.2 matches Some(lease) && lease.physical()@.published == pos
+    pub(super) open spec fn started(&self, pos: int, before: ThreadView) -> bool {
+        &&& self.fresh()
+        &&& self.acquired_head() == pos
+        &&& self.began_in(before)
+    }
+
+    pub(super) closed spec fn began_in(&self, before: ThreadView) -> bool {
+        before == self._right.1@
     }
 
     pub(super) closed spec fn returned_by(&self, receipt: FlagReleased) -> bool {
@@ -192,6 +215,7 @@ pub(super) fn retain_claim<T, S: SlotStorage<T>>(
         peer.is_some() ==> !acquired,
         acquired == token@.is_some(),
         input.is_some() ==> acquired,
+        acquired ==> token@.unwrap().fresh(),
         acquired ==> token@.unwrap().accepted(input),
         acquired ==> owner(token@.unwrap()) == *consumer,
         !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == consumer.arc().claim_flag()
@@ -211,7 +235,7 @@ pub(super) fn retain_claim<T, S: SlotStorage<T>>(
         Tracked(extra), Tracked(start), Tracked(idle), Tracked(peer),
     );
     let tracked token = if acquired {
-        Some(Claim { _consumer: *consumer, _right: right.tracked_unwrap(), _exclusive: exclusive })
+        Some(Claim { _consumer: *consumer, _initial: true, _right: right.tracked_unwrap(), _exclusive: exclusive })
     } else {
         None
     };
@@ -223,7 +247,7 @@ pub(super) fn release_claim<T, S: SlotStorage<T>>(
     consumer: &Consumer<T, Multi, S>,
     Tracked(claim): Tracked<Claim<T, S>>,
     Tracked(progress): Tracked<&mut Progress<Consumer<T, Multi, S>>>,
-) -> (receipt: Tracked<(FlagReleased, Reservation)>)
+) -> (receipt: Tracked<(FlagReleased, Option<McIdle>)>)
     requires owner(claim) == *consumer, old(progress).next_is(*consumer), !old(progress).is_clearing(),
     ensures
         claim.released_by(receipt@.0),
@@ -246,7 +270,7 @@ pub(super) fn release_claim<T, S: SlotStorage<T>>(
     }
     let tracked next = if let Some(pass) = exclusive {
         let tracked idle = McIdle::after_release(pass, view, receipt.copy_observation());
-        Some((idle, view))
+        Some(idle)
     } else { None };
     Tracked((receipt, next))
 }
@@ -281,6 +305,7 @@ trait DiscardClaimed<T, S: SlotStorage<T>> {
         Tracked(known): Tracked<Known<'_, T>>,
     ) -> (next: Discarded<T, S>)
         requires
+            claim.fresh(),
             owner(claim) == *consumer,
             old(progress).next_is(*consumer),
             old(progress).is_clearing(),
@@ -307,6 +332,7 @@ pub(super) fn discard_claimed<T, S: SlotStorage<T>>(
     Tracked(known): Tracked<Known<'_, T>>,
 ) -> (next: Discarded<T, S>)
     requires
+        claim.fresh(),
         owner(claim) == *consumer,
         old(progress).next_is(*consumer),
         old(progress).is_clearing(),
@@ -416,17 +442,17 @@ impl<T, S: SlotStorage<T>> DiscardClaimed<T, S> for Consumer<T, Multi, S> {
             );
             ThreadView::contains_trans(op_view@, after_drain, after_unpark);
             assert forall |receipt: FlagReleased|
-                #[trigger] (Claim { _consumer: *consumer, _right: returned, _exclusive: claim._exclusive }).returned_by(receipt)
+                #[trigger] (Claim { _consumer: *consumer, _initial: false, _right: returned, _exclusive: claim._exclusive }).returned_by(receipt)
                 implies claim.released_by(receipt) && batch.released(receipt) by {
                 ThreadView::contains_trans(receipt.store().message_view, returned.1@, after_drain);
                 ThreadView::contains_trans(receipt.store().message_view, returned.1@, orig_right.1@);
             };
-            assert forall |later: ThreadView| later.contains(returned.1@)
+            assert forall |later: ThreadView| #[trigger] later.contains(returned.1@)
                 implies later.contains(after_drain) by {
                 ThreadView::contains_trans(later, returned.1@, after_drain);
             };
             progress._completed = progress._completed.push(*consumer);
-            let tracked next_claim = Claim { _consumer: *consumer, _right: returned, _exclusive: claim._exclusive };
+            let tracked next_claim = Claim { _consumer: *consumer, _initial: false, _right: returned, _exclusive: claim._exclusive };
         }
         verus_exec_expr! { Tracked((next_claim, batch)) }
     }

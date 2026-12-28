@@ -71,12 +71,16 @@ consumer, requested budget, and callback arguments sent to that consumer.
 Poll, peek, clear, and targeted drain calls refuse an absent partition before
 dispatch.
 
+A successful single-producer offer advances just the selected writer.
+The next offer there uses the next ticket in the same publication registry.
+A missing index leaves every writer unchanged.
+
 A poll scan stops at its first hit. Each [visit](../../src/queues/verus/partitioned.rs)
 identifies the partition's consumer, its position if acquired, and the views
 before and after the operation. A hit carries the actual item and its publication
 release. A miss carries either the observation of a vacant front slot or a
-refused multi-consumer claim. A single consumer advances its cursor exactly
-once on a hit and leaves it in place on a miss. The scan leaves every unvisited
+refused multi-consumer claim. A single consumer keeps its publication registry and advances its cursor
+exactly once on a hit. A miss leaves the position unchanged. The scan leaves every unvisited
 handle unchanged. When a caller supplies a visible multi-producer publication
 for an acquired position, the poll must return that item. A later publication
 in the same partition cannot satisfy a gap at the front.
@@ -121,33 +125,36 @@ drain come from the selected consumer's actual operation.
 
 Single-consumer clear records a clear of every configured partition in order.
 Multi-consumer clear [claims the partitions in order](../../src/queues/queue/consumer_claims.rs).
-It can start clearing only after acquiring every requested claim. On a
-refusal, the guard releases precisely the acquired prefix without dispatching
-a clear. The guard also releases those claims during unwinding. Its
-[concurrent boundary](../../src/queues/queue/consumer_claims/trusted.rs) supplies
-the [native release right](concurrent-consumers.md) from a successful
-atomic acquisition. It associates that right with the partition, releases
-it through the native claim, and drains one queue under its exclusive claim. The
-proof records release and discard at those operations and checks their
-complete ordered sequences. Acquisition stores each claim in the guard as
-it succeeds. Normal completion and refusal explicitly release through the
-same checked routine used by Drop. A discard requires a full claim set.
-The multi-consumer receipt ties every release to the acquired timestamp
-of that flag. The checked store observes it as the latest locked write.
-A later use of the same flag cannot supply the release for an earlier claim.
-Before dispatch, a clear names the destination history, its next event index
-and whether it covers one or all partitions. Recording that event consumes
-the receipt's append permission. The caller retains the drain or refusal
-evidence. An individual clear also requires membership in the history.
-On success, each release records the end of its own [discarded FIFO
-prefix](../../src/queues/verus/cleared.rs). On refusal,
-there are no discarded items in the returned receipt. The
-[consumer-claim boundary](../../src/queues/queue/consumer_claims/trusted.rs)
-checks the discard callback through the core drain. The native one-element
-slice, disposal of the empty guard and implicit Drop dispatch on unwind
-remain trusted.
-Single consumers hold no claim and prove `clear_single` directly through
-`Consumer::clear`.
+The guard retains the original reader position of every successful claim.
+If a later claim fails, it releases just the acquired prefix. Each release
+returns exactly the position acquired on that partition. The caller can
+check this equality even with a nonempty prefix and no discarded items.
+
+After all claims succeed, the guard drains one [FIFO prefix](../../src/queues/verus/cleared.rs)
+per partition. Its first position is the acquired head and its end is the
+position returned by the release. The checked release store observes the
+acquisition timestamp as the latest locked write on that flag. A later use
+of the same flag cannot supply the release for an earlier claim. The
+[claim adapter](../../src/queues/queue/consumer_claims/trusted.rs) checks the
+callback through the core drain. Normal completion and refusal release
+explicitly. The native one-element slice, empty guard disposal and dispatch
+of the destructor on unwind remain trusted.
+
+An exclusive reservation for each partition rules out a failed claim.
+A caller may use that map with a clone and recover each reservation at its
+own next position. A targeted clear consumes only the selected reservation.
+An absent index returns it unchanged. A [two-partition caller](../../tests/unit/partitioned_queue_client.rs)
+uses a visible multi-producer publication to force the discard on one
+partition while the other releases at zero. A [single-producer caller](../../tests/unit/queues/partitioned/clear.rs)
+holds the selected writer stationary across a clear and checks both items
+across a link.
+
+Before dispatch, a clear names its destination history, the next event
+index and whether it covers one or all partitions. Recording that event
+consumes this receipt's append permission. The caller retains the drain
+or refusal evidence. An individual clear also requires membership in the
+history. These receipts describe the recorded attempt. They do not count
+independent attempts made through other shared handles.
 
 Each concurrent offer proves it returns a refused item intact and succeeds on
 every in-range unbounded partition (yielding an `SpscEnqueue` or

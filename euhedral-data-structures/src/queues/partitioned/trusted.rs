@@ -116,6 +116,9 @@ impl<T, S: SlotStorage<T>> DispatchHistory<Consumer<T, Multi, S>, T> {
                 clear_done: cleared,
             }),
             final(receipt).backs(consumer, cleared),
+            final(receipt).batches() == old(receipt).batches(),
+            final(receipt).releases() == old(receipt).releases(),
+            final(receipt).refused_queue() == old(receipt).refused_queue(),
             forall|target| !(#[trigger] final(receipt).pending(target)),
     {
         receipt.record((self.identity(), self.events().len(), false));
@@ -140,6 +143,9 @@ impl<T, S: SlotStorage<T>> DispatchHistory<Consumer<T, Multi, S>, T> {
                 clear_all_done: cleared,
             }),
             final(receipt).backs_all(old(self).handles(), cleared, observed),
+            final(receipt).batches() == old(receipt).batches(),
+            final(receipt).releases() == old(receipt).releases(),
+            final(receipt).refused_queue() == old(receipt).refused_queue(),
             forall|target| !(#[trigger] final(receipt).pending(target)),
     {
         receipt.record((self.identity(), self.events().len(), true));
@@ -1310,6 +1316,13 @@ impl PartitionOps for PartitionBridge {
         out.0.is_ok() == receipt@.is_some(),
         out.0 matches Ok(()) ==> {
             &&& final(producer).spsc_ticket() == old(producer).spsc_ticket() + 1
+            &&& (forall |t: int| t != old(producer).spsc_ticket() ==>
+                #[trigger] final(producer).enqueued_ticket(t) == old(producer).enqueued_ticket(t))
+            &&& final(producer).enqueued_ticket(old(producer).spsc_ticket()) matches Some(stored)
+                && stored.registry() == old(producer).spsc_registry()
+                && stored.ticket() == old(producer).spsc_ticket()
+                && stored.item() == item
+                && final(view)@.contains(stored.published_view())
             &&& receipt@ matches Some(enq)
                 && enq.registry() == old(producer).spsc_registry()
                 && enq.ticket() == old(producer).spsc_ticket()

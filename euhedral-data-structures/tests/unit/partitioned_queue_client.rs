@@ -402,11 +402,11 @@ fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         let tracked clear_all_receipt;
     }
     let cleared_part = {
-        proof_with! { Tracked(&mut c_hist) => (Ghost(clear_p_obs), Tracked(clear_p_receipt)) }
+        proof_with! { Tracked(&mut c_hist), Tracked(None), Tracked(None), Tracked(None) => (Ghost(clear_p_obs), Tracked(clear_p_receipt), _) }
         consumer.clear_partition(0)
     };
     let cleared_all = {
-        proof_with! { Tracked(&mut c_hist) => (Ghost(clear_all_obs), Tracked(clear_all_receipt)) }
+        proof_with! { Tracked(&mut c_hist), Tracked(None), Tracked(None), Tracked(Map::tracked_empty()) => (Ghost(clear_all_obs), Tracked(clear_all_receipt), _) }
         consumer2.clear()
     };
     proof! {
@@ -416,6 +416,14 @@ fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         assert(clear_p_obs == Some(consumer.consumer_partitions()[0]));
         assert(clear_p_receipt matches Some(r) && r.backs(consumer.consumer_partitions()[0], cleared_part));
         assert(clear_all_receipt.backs_all(consumer2.consumer_partitions(), cleared_all, clear_all_obs));
+        clear_all_receipt.expose_all(consumer2.consumer_partitions(), cleared_all, clear_all_obs);
+        if !cleared_all && clear_all_obs.2.len() == 1 {
+            assert(clear_all_obs.0[0].1 && !clear_all_obs.0[1].1);
+            assert(!clear_all_receipt.batches().contains_key(0usize));
+            let tracked first = clear_all_receipt.release(0usize);
+            assert(first.spsc_progress() matches Some(pair) && pair.0 == clear_all_receipt.acquired_head(0usize));
+            assert(!clear_all_receipt.releases().contains_key(1usize));
+        }
     }
     let out_parts = consumer2.into_partitions();
     proof! {
@@ -447,7 +455,7 @@ fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         ptr_c.peek_with::<bool>(|_x: &T| true)
     };
     let _cl = {
-        proof_with! { Tracked(&mut ptr_ch) => (_, _) }
+        proof_with! { Tracked(&mut ptr_ch), Tracked(None), Tracked(None), Tracked(Map::tracked_empty()) => (_, _, _) }
         ptr_c.clear()
     };
     proof! { assert(r0 == Ok::<(), T>(()) && r1 == Ok::<(), T>(())); }
@@ -874,11 +882,11 @@ fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         consumer2.drain_while(|_v: u64| {}, |v: &u64| *v == 0, 2)
     };
     let _cp = {
-        proof_with! { Tracked(&mut c_hist) => (_, _) }
+        proof_with! { Tracked(&mut c_hist), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         consumer.clear_partition(0)
     };
     let _ca = {
-        proof_with! { Tracked(&mut c_hist) => (_, _) }
+        proof_with! { Tracked(&mut c_hist), Tracked(None), Tracked(None), Tracked(Map::tracked_empty()) => (_, _, _) }
         consumer2.clear()
     };
     let out_parts = consumer.into_partitions();
@@ -924,13 +932,13 @@ fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         ptr_c.poll()
     };
     let _pcl = {
-        proof_with! { Tracked(&mut ptr_ch) => (_, _) }
+        proof_with! { Tracked(&mut ptr_ch), Tracked(None), Tracked(None), Tracked(Map::tracked_empty()) => (_, _, _) }
         ptr_c.clear()
     };
     proof! { assert(pr0 == Ok::<(), T>(()) && pr1 == Ok::<(), T>(())); }
 }
 
-/// A missed index leaves the first ticket for the subsequent targeted poll.
+/// A missed index leaves both tickets for the next two polls across a chunk link.
 #[verus_verify(spinoff_prover)]
 fn an_absent_partition_preserves_the_visible_first_ticket() {
     proof_decl! {
@@ -939,7 +947,7 @@ fn an_absent_partition_preserves_the_visible_first_ticket() {
     }
     let (_queue, mut producer, mut consumer) = {
         proof_with! { Ghost(false) => (Tracked(histories), _, _) }
-        PartitionedSpscQueue::<u64>::with_partitions_and_handles(2, 4)
+        PartitionedSpscQueue::<u64>::with_partitions_and_handles(2, 2)
     };
     proof_decl! {
         let tracked (mut produce, mut consume) = histories;
@@ -954,7 +962,18 @@ fn an_absent_partition_preserves_the_visible_first_ticket() {
         producer.offer_to(1, 42)
     };
     proof_decl! {
+        let ghost published = producer.checkout_view();
+        let tracked other;
+    }
+    let also_sent = {
+        proof_with! { Tracked(&mut produce) => (_, Tracked(other)) }
+        producer.offer_to(1, 43)
+    };
+    proof_decl! {
         let tracked mut view = producer.borrow_checkout_view();
+        let tracked later = other.tracked_unwrap();
+        assert(also_sent == Ok(()));
+        assert(later.registry() == second.spsc_registry() && later.ticket() == 1);
         let tracked enq = offered.tracked_unwrap();
         assert(sent == Ok(()));
         assert(enq.registry() == second.spsc_registry() && enq.ticket() == 0);
@@ -974,9 +993,10 @@ fn an_absent_partition_preserves_the_visible_first_ticket() {
         proof_with! { Tracked(&mut view), Tracked(&mut consume), Tracked(None) => (_, Tracked(receipt)) }
         consumer.poll_partition(1)
     };
-    proof! {
+    proof_decl! {
         let tracked visit = receipt.tracked_unwrap();
         second.spsc_attached_later(checkout, visit.before);
+        ThreadView::contains_trans(seen, published, enq.published_view());
         ThreadView::contains_trans(visit.before, seen, enq.published_view());
         if item.is_none() {
             visit.empty.tracked_borrow().excludes_visible(&enq, visit.before);
@@ -985,6 +1005,27 @@ fn an_absent_partition_preserves_the_visible_first_ticket() {
         assert(item == Some(42u64));
         assert(view@.contains(enq.published_view()));
         assert(consumer.live_consumers()[1].spsc_ticket() == 1);
+        assert(consumer.live_consumers()[0] == first);
+        let ghost advanced = consumer.live_consumers()[1];
+        assert(advanced.spsc_registry() == second.spsc_registry());
+        let ghost between = view@;
+        ThreadView::contains_trans(between, seen, later.published_view());
+        let tracked last;
+    }
+    let following = {
+        proof_with! { Tracked(&mut view), Tracked(&mut consume), Tracked(None) => (_, Tracked(last)) }
+        consumer.poll_partition(1)
+    };
+    proof! {
+        let tracked step = last.tracked_unwrap();
+        advanced.spsc_attached_later(visit.after, step.before);
+        ThreadView::contains_trans(step.before, between, later.published_view());
+        if following.is_none() {
+            step.empty.tracked_borrow().excludes_visible(&later, step.before);
+        }
+        step.spsc.tracked_borrow().agrees_with(&later);
+        assert(following == Some(43u64) && view@.contains(later.published_view()));
+        assert(consumer.live_consumers()[1].spsc_ticket() == 2);
         assert(consumer.live_consumers()[0] == first);
     }
 }
@@ -1258,5 +1299,107 @@ fn a_reserved_clone_returns_the_successor_head_only_for_the_winning_partition() 
         assert(next.unwrap()[0].published() == 0 && next.unwrap()[1].published() == 1);
         assert(next.unwrap()[2] == initial[2]);
         assert(owner.reserved(next.unwrap()));
+    }
+}
+
+#[verus_verify(spinoff_prover)]
+fn a_reserved_clear_discards_the_visible_item_and_releases_both_heads() {
+    proof_decl! {
+        crate::queues::Multi::permits_shared_ownership();
+        let tracked histories;
+        let tracked births;
+        let tracked rights;
+    }
+    let (queue, producer, owner) = {
+        proof_with! { Ghost(true) => (Tracked(histories), Tracked(births), Tracked(rights)) }
+        PartitionedMpmcQueue::<u64>::with_partitions_and_handles(2, 4)
+    };
+    let alias = owner.clone();
+    let sibling = owner.clone();
+    proof! { sibling.shared_consumers(); }
+    let parts = sibling.into_partitions();
+    let selected = &parts[1];
+    proof_decl! {
+        alias.shared_consumers();
+        assert(alias.consumer_partitions() == owner.consumer_partitions());
+        queue.configured()[0].issued_consumer_shared(&alias.consumer_partitions()[0]);
+        assert(!alias.checked_out());
+        let tracked (mut produce, mut consume) = histories;
+        let tracked (mut mp, heads, mut view) = queue.start_live_mp(0, births);
+        mp.bind_producers(queue.configured(), producer.producer_partitions(), view@);
+        assert(mp.has_budget(1, 2));
+        let ghost start = view@;
+        let tracked granted;
+    }
+    let sent = {
+        proof_with! { Tracked(&mut produce), Tracked(&mut mp), Tracked(&mut view) => (_, Tracked(granted)) }
+        producer.offer_to(1, 91)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        let ghost handles = alias.consumer_partitions();
+        queue.partition_ready(0);
+        queue.partition_ready(1);
+        mp.sessions[0].bind_consumer(&queue.configured()[0], &handles[0]);
+        mp.sessions[1].bind_consumer(&queue.configured()[1], &handles[1]);
+        let tracked offer = granted.tracked_unwrap();
+        let tracked session = mp.sessions.tracked_borrow(1);
+        let tracked head = heads.heads.tracked_borrow(1);
+        session.consumer_head_ready_monotonic(head, start, view@);
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), head, mp.budgets.tracked_borrow(1), &offer, 91u64, view@,
+        );
+        ThreadView::contains_refl(view@);
+        session.visible_offer(&handles[1], &offer, 91u64, view@);
+        assert(offer.slot_position() == 0);
+        let tracked mut pubs = crate::queues::MpPublications::empty();
+        assert(*selected == handles[1]);
+        pubs.include(create_open_invariant_credit(), selected, &offer, view@);
+        let tracked mut known = Map::tracked_empty();
+        known.tracked_insert(1int, &pubs);
+        let ghost before = view@;
+        let ghost obs;
+        let tracked receipt;
+        let tracked next;
+    }
+    let cleared = {
+        proof_with! {
+            Tracked(&mut consume), Tracked(None), Tracked(Some((rights.tracked_unwrap(), view))),
+            Tracked(known) => (Ghost(obs), Tracked(receipt), Tracked(next))
+        }
+        alias.clear()
+    };
+    proof! {
+        assert(cleared);
+        receipt.expose_all(handles, cleared, obs);
+        assert(next.is_some() && owner.reserved(next.unwrap()));
+        assert(known.get(1) == Some(&pubs));
+        let tracked empty = receipt.batch(0usize);
+        let tracked first = mp.sessions.tracked_borrow(0);
+        let tracked zero = heads.heads.tracked_borrow(0);
+        first.consumer_head_ready_monotonic(zero, start, before);
+        let tracked empty_release = empty.head.tracked_borrow();
+        first.bind_head_observation(&handles[0], empty_release);
+        first.head_position_budget_bound(
+            create_open_invariant_credit(), zero, mp.budgets.tracked_borrow(0), empty_release, before,
+        );
+        assert(empty.start == 0 && empty.end == 0);
+        assert(next.unwrap()[0].published() == 0);
+        let tracked batch = receipt.batch(1usize);
+        assert(batch.start == 0 && receipt.acquired_head(1usize) == 0);
+        assert(pubs.visible(&handles[1], 0, before));
+        assert(batch.count > 0);
+        let tracked release = batch.head.tracked_borrow();
+        session.bind_head_observation(&handles[1], release);
+        session.head_position_budget_bound(
+            create_open_invariant_credit(), head, mp.budgets.tracked_borrow(1), release, before,
+        );
+        assert(batch.count == 1 && batch.end == 1);
+        let tracked value = batch.multi.tracked_borrow(0);
+        session.bind_dequeue(&handles[1], value);
+        session.dequeued_matches_offer(create_open_invariant_credit(), value, &offer, 91u64);
+        assert(batch.items[0] == 91u64 && batch.after.contains(value.published_view()));
+        assert(next.unwrap()[1].published() == 1);
+        assert(receipt.releases()[1usize].spsc_progress().unwrap().0 == 1);
     }
 }
