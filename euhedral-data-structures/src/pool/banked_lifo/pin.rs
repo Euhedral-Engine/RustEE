@@ -76,6 +76,7 @@ impl BankedLifo {
         proof_decl! {
             let ghost initial = PinLoad { point: loaded.0@.0, event: loaded.0@.1, count, returned: vs@ };
             let tracked mut observed = loaded.1;
+            let ghost mut failures = 0nat;
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
@@ -96,7 +97,7 @@ impl BankedLifo {
                     initial.event.message_view),
                 observed.witnessed(refs.history_id(), refs.loc()), observed.count() == count,
                 count <= pin_limit(refs.slot_catalog().1),
-                initial.event.timestamp <= observed.at(), vs@.contains(observed.view),
+                initial.event.timestamp + failures <= observed.at(), vs@.contains(observed.view),
         ))]
         loop {
             // A read-only zero can be stale. Confirm zero in modification order.
@@ -131,7 +132,7 @@ impl BankedLifo {
             }
             proof_decl! { let ghost entered = vs@; let tracked attempted; }
             let result = {
-                proof_with! { Tracked(&mut *vs), Tracked(catalog), Tracked(actor), Tracked(right), Tracked(backing) => Tracked(attempted) }
+                proof_with! { Tracked(&mut *vs), Tracked(catalog), Tracked(actor), Tracked(right), Tracked(backing), Tracked(&observed) => Tracked(attempted) }
                 refs.try_pin(count)
             };
             match result {
@@ -154,6 +155,8 @@ impl BankedLifo {
                 Err(actual) => {
                     proof! {
                         refs.observe_count_change(&observed, &attempted.2, entered);
+                        attempted.2.count_retry_bound(observed, initial.event.timestamp, failures);
+                        failures = failures + 1;
                         observed = attempted.2;
                         right = attempted.3.tracked_unwrap();
                     }

@@ -566,7 +566,7 @@ impl ReferenceCount {
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
             let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _, _, _, _, _, _, _, _, _) =
                 RefModel::Instance::start(at, view@, debt_source, catalog, writer, None, Map::tracked_empty(), Map::tracked_empty());
-            let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(at, view@);
+            let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(at, view@, 0u64);
             proof {
                 initial_ref_region(point, at, view@);
                 assert(point.hist().0 =~= writes.value());
@@ -831,10 +831,11 @@ impl ReferenceCount {
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>,
              Tracked(actor): Tracked<&SlotActor>, Tracked(raw): Tracked<RawActorRight>,
-             Tracked(backing): Tracked<&BackingInvariant>
+             Tracked(backing): Tracked<&BackingInvariant>, Tracked(previous): Tracked<&CountObservation>
             -> observed: Tracked<(Option<ReferenceUnits>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 CountObservation, Option<RawActorRight>)>
         requires
+            previous.witnessed(self.history_id(), self.loc()), previous.count() == expected,
             self.wf(), 0 < expected <= pin_limit(self.slot_catalog().1),
             backing.namespace() != self.namespace(),
             backing.constant() == (self.key().budget.0, self.backing_id(), self.slot_catalog().0),
@@ -853,6 +854,7 @@ impl ReferenceCount {
             &&& before.loc() == self.loc() && after.loc() == self.loc()
             &&& event.success_order == Ordering::AcqRel && event.failure_order == Some(Ordering::Relaxed)
             &&& event.weak == Some(false)
+            &&& before.hist().get(previous.at()) == Some((previous.count(), previous.message()))
             &&& observed@.2.witnessed(self.history_id(), self.loc())
             &&& observed@.2.point == before && observed@.2.view == final(vs)@
             &&& observed@.2.at() == event.load_timestamp && observed@.2.message() == event.load_message_view
@@ -895,6 +897,7 @@ impl ReferenceCount {
                 );
                 result = out;
                 proof {
+                    self.log.borrow().recall(previous.receipt.element(), &writes, &previous.receipt);
                     if out.is_ok() {
                         let old_region = state.value().region;
                         let region = apply_ref_update(before, point, old_region, expected, next, event);

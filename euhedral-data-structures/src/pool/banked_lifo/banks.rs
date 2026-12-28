@@ -28,7 +28,9 @@ use super::trusted::tagged_actors::{
     SlotActors, TaggedActorEdit, TaggedActorEffect, reserved, returning,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::tags::{DependentRead, LatestSample, MarkObservation, TaggedMutation};
+use super::trusted::tags::{
+    DependentRead, LatestSample, MarkObservation, TaggedMutation, covers_updates,
+};
 use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS, low_index};
 
 verus! {
@@ -69,6 +71,7 @@ impl FastHead {
             within_call(receipt@.1@, old(vs)@, final(vs)@),
             match out {
                 Ok((word, reader)) => self.ready_for_pop(&reader, word, receipt@.0)
+                    && self.tagged.selected(word, receipt@.0, final(vs)@)
                     && self.tagged.observes(word, receipt@.0, final(vs)@),
                 Err(word) => in_range(word, self.capacity()) && tag(word) == COHORT
                     && self.tagged.observes(word, receipt@.0, final(vs)@),
@@ -83,12 +86,13 @@ impl FastHead {
             let tracked loaded;
         }
         let mut expected = {
-            proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(loaded) }
+            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(None) => Tracked(loaded) }
             self.tagged.load()
         };
         proof_decl! {
             let tracked mut selector = loaded.1;
             let ghost mut selector_view = vs@;
+            let ghost mut acquired = None::<euhedral_weak_memory::atomic_weak::AtomicHistory<u64>>;
             let ghost mut attempts = Seq::<SwitchAttempt>::empty();
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -97,6 +101,8 @@ impl FastHead {
                 all_settled(attempts, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc()),
                 within_call(attempts, initial, vs@),
                 self.tagged.observes(expected, selector, selector_view),
+                self.tagged.selected(expected, selector, selector_view),
+                acquired.is_some() ==> covers_updates(acquired.unwrap(), selector_view),
         ))]
         'attempt: loop {
             proof! { assert((expected >> 32) <= u32::MAX as u64) by (bit_vector); }
@@ -109,8 +115,9 @@ impl FastHead {
                 };
             }
             if current_tag == FROZEN {
+                proof! { self.tagged.carry_selection(expected, selector, selector_view, vs@); }
                 proof_decl! { let tracked switch; let ghost from = expected; let ghost called = vs@; }
-                proof_with! { Tracked(&mut *vs) => Tracked(switch) }
+                proof_with! { Tracked(&mut *vs), Tracked(&selector) => Tracked(switch) }
                 self.change_bank(expected);
                 proof! {
                     let attempt = SwitchAttempt { from, direct: false, invoked: called, returned: vs@, switch };
@@ -122,16 +129,22 @@ impl FastHead {
                     proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(observed) }
                     self.tagged.sample()
                 };
-                proof! { selector = observed.stamp; selector_view = vs@; }
+                proof! {
+                    selector = observed.stamp;
+                    selector_view = vs@;
+                    acquired = Some(observed.before.hist());
+                }
                 continue;
             }
             let bank = current_tag & 1;
             proof! { assert(bank < 2) by (bit_vector) requires bank == current_tag & 1,; }
             let gate = &self.banks[bank as usize];
+            proof_decl! { let tracked mut observed; let ghost read_from = vs@; }
             let mut state = {
-                proof_with! { Tracked(&mut *vs) }
+                proof_with! { Tracked(&mut *vs) => Tracked(observed) }
                 gate.load()
             };
+            proof_decl! { let ghost first = observed.at(); let ghost mut failures = 0nat; }
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant
                     self.wf(),
@@ -144,22 +157,41 @@ impl FastHead {
                     bank == current_tag & 1,
                     bank < 2,
                     *gate == self.banks[bank as int],
+                    observed.witnessed(gate.count_id(), gate.loc()),
+                    observed.view == vs@, observed.count() == state,
+                    first + failures <= observed.at(),
+                    read_from.contains(selector_view),
+                    observed.point.get_timestamp(read_from).is_some() ==>
+                        observed.point.get_timestamp(read_from).unwrap() <= observed.at(),
                     self.tagged.observes(expected, selector, selector_view),
+                    self.tagged.selected(expected, selector, selector_view),
+                    acquired.is_some() ==> covers_updates(acquired.unwrap(), selector_view),
                     vs@.contains(selector_view),
             ))]
             loop {
                 if state & CLOSED != 0 {
+                    proof! {
+                        if let Some(history) = acquired {
+                            observed.point.get_timestamp_monotonic(read_from, selector_view);
+                            observed.closed_after_activation(history, selector_view);
+                        }
+                    }
                     proof_decl! { let tracked observed; }
                     expected = {
                         proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(observed) }
                         self.tagged.sample()
                     };
-                    proof! { selector = observed.stamp; selector_view = vs@; }
+                    proof! {
+                        selector = observed.stamp;
+                        selector_view = vs@;
+                        acquired = Some(observed.before.hist());
+                    }
                     continue 'attempt;
                 }
                 if state == MAX_READERS {
+                    proof! { self.tagged.carry_selection(expected, selector, selector_view, vs@); }
                     proof_decl! { let tracked switch; let ghost from = expected; let ghost called = vs@; }
-                    proof_with! { Tracked(&mut *vs) => Tracked(switch) }
+                    proof_with! { Tracked(&mut *vs), Tracked(&selector) => Tracked(switch) }
                     self.use_fallback(expected);
                     proof! {
                         let attempt = SwitchAttempt { from, direct: true, invoked: called, returned: vs@, switch };
@@ -171,7 +203,11 @@ impl FastHead {
                         proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(observed) }
                         self.tagged.sample()
                     };
-                    proof! { selector = observed.stamp; selector_view = vs@; }
+                    proof! {
+                        selector = observed.stamp;
+                        selector_view = vs@;
+                        acquired = Some(observed.before.hist());
+                    }
                     continue 'attempt;
                 }
                 proof! {
@@ -181,15 +217,18 @@ impl FastHead {
                 }
                 proof_decl! { let tracked refusal; }
                 let attempt = {
-                    proof_with! { Tracked(&mut *vs) => Tracked(refusal) }
+                    proof_with! { Tracked(&mut *vs), Tracked(&observed) => Tracked(refusal) }
                     gate.try_enter(state)
                 };
                 match attempt {
                     Ok(reader) => {
                         // The first load chose a bank. This load chooses the head to dereference.
-                        proof_decl! { let tracked stamp; }
+                        proof_decl! {
+                            let tracked stamp;
+                            self.tagged.carry_selection(expected, selector, selector_view, vs@);
+                        }
                         let fresh = {
-                            proof_with! { Tracked(&mut *vs) => Tracked(stamp) }
+                            proof_with! { Tracked(&mut *vs), Tracked(&selector) => Tracked(stamp) }
                             self.load_for_reader(&reader)
                         };
                         proof! { assert((fresh >> 32) <= u32::MAX as u64) by (bit_vector); }
@@ -201,6 +240,10 @@ impl FastHead {
                                 Ok((fresh, reader))
                             };
                         }
+                        proof! {
+                            assert(fresh != expected);
+                            assert(selector.element().0 < stamp.element().0);
+                        }
                         proof_decl! { let tracked departed; }
                         proof_with! { Tracked(&mut *vs) => Tracked(departed) }
                         reader.release();
@@ -209,10 +252,23 @@ impl FastHead {
                             proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(observed) }
                             self.tagged.sample()
                         };
-                        proof! { selector = observed.stamp; selector_view = vs@; }
+                        proof! {
+                            selector = observed.stamp;
+                            selector_view = vs@;
+                            acquired = Some(observed.before.hist());
+                        }
                         continue 'attempt;
                     }
-                    Err(actual) => state = actual,
+                    Err(actual) => {
+                        proof! {
+                            let tracked later = refusal.1.tracked_unwrap();
+                            later.count_retry_bound(observed, first, failures);
+                            observed.point.get_timestamp_loc(later.point, read_from);
+                            observed = later;
+                            failures = failures + 1;
+                        }
+                        state = actual;
+                    }
                 }
             }
         }
@@ -326,7 +382,7 @@ impl FastHead {
                     let tracked sample;
                 }
                 let confirmed = {
-                    proof_with! { Tracked(&mut *vs), Tracked(Some(&*access)) => Tracked(sample) }
+                    proof_with! { Tracked(&mut *vs), Tracked(Some((&*access, &admission))) => Tracked(sample) }
                     self.tagged.sample()
                 };
                 proof_decl! { let ghost after = vs@; }
@@ -343,6 +399,7 @@ impl FastHead {
                         Ok(None)
                     };
                 }
+                proof! { assert(admission.element().0 < sample.update.load_timestamp); }
                 continue;
             }
             let link = &links[slot as usize];
@@ -356,6 +413,7 @@ impl FastHead {
             };
             proof_decl! {
                 let tracked stamp = admission;
+                self.tagged.carry_selection(word, stamp, read_view, vs@);
                 let tracked copied = observed.duplicate();
                 let tracked changed_at;
             }
@@ -398,6 +456,7 @@ impl FastHead {
             -> result: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect, Option<Closure>)>
         requires
             self.wf(), self.uses_roster(*authority), self.ready_for_pop(_reader, expected, stamp),
+            self.tagged.selected(expected, stamp, old(vs)@),
             old(access).valid(), old(access).id() == self.tagged.actor_registration().0,
             slot == END || slot < self.capacity(),
             ChainEdit::Pop(seen, read_view).valid(self.tagged.directory(), old(vs)@, expected as u32, slot,
@@ -437,6 +496,7 @@ impl FastHead {
         slot: u32,
     ) -> bool {
         proof_decl! {
+            let tracked selected = stamp.clone();
             let tracked dependency = DependentRead { lease: _reader.lease(), observation: stamp };
             let tracked edit = ChainEdit::Pop(seen, read_view);
             let tracked token = access.take_out();
@@ -449,7 +509,7 @@ impl FastHead {
             assert(bank_of(self.tagged.banks(), expected) == dependency.lease.instance_id());
         }
         let changed = {
-            proof_with! { Tracked(vs), Tracked(Some(dependency)), Tracked(edit), Tracked(actor_edit) => Tracked(advanced) }
+            proof_with! { Tracked(vs), Tracked(Some(dependency)), Tracked(edit), Tracked(actor_edit), Tracked(&selected) => Tracked(advanced) }
             self.advance(expected, slot)
         };
         proof_decl! {
@@ -473,6 +533,7 @@ impl FastHead {
                 Ok(word) => tag(word) < FROZEN && in_range(word, self.capacity()),
                 Err(word) => tag(word) == COHORT && in_range(word, self.capacity()),
             },
+            self.tagged.selected(if out.is_ok() { out.unwrap() } else { out.unwrap_err() }, receipt@.0, final(vs)@),
             self.tagged.observes(if out.is_ok() { out.unwrap() } else { out.unwrap_err() }, receipt@.0, final(vs)@),
         opens_invariants [self.tagged.namespace(), self.banks[0].namespace(), self.banks[1].namespace()]
         no_unwind
@@ -484,7 +545,7 @@ impl FastHead {
             let tracked loaded;
         }
         let mut word = {
-            proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(loaded) }
+            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(None) => Tracked(loaded) }
             self.tagged.load()
         };
         proof_decl! {
@@ -499,6 +560,7 @@ impl FastHead {
                 all_settled(attempts, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc()),
                 within_call(attempts, initial, vs@),
                 in_range(word, self.capacity()), self.tagged.observes(word, selector, vs@),
+                self.tagged.selected(word, selector, vs@),
         ))]
         loop {
             proof! { assert((word >> 32) <= u32::MAX as u64) by (bit_vector); }
@@ -516,7 +578,7 @@ impl FastHead {
                 };
             }
             proof_decl! { let tracked switch; let ghost from = word; let ghost called = vs@; }
-            proof_with! { Tracked(&mut *vs) => Tracked(switch) }
+            proof_with! { Tracked(&mut *vs), Tracked(&selector) => Tracked(switch) }
             self.change_bank(word);
             proof! {
                 let attempt = SwitchAttempt { from, direct: false, invoked: called, returned: vs@, switch };
@@ -621,12 +683,14 @@ impl FastHead {
                     };
                 }
             };
+            proof_decl! { let ghost selected_at = vs@; }
             let predecessor = low_index(word);
             proof_decl! { let ghost _write; }
             proof_with! { Tracked(&mut *vs), Tracked(&mut owner) => Ghost(_write) }
             node.store(predecessor);
             proof_decl! {
                 let ghost last_write_view = vs@;
+                self.tagged.carry_selection(word, receipt, selected_at, vs@);
                 let ghost written = owner.publication();
                 let tracked edit = ChainEdit::Push(owner);
                 let tracked token = access.take_out();
@@ -634,7 +698,7 @@ impl FastHead {
                 let tracked edited;
             }
             let placed = {
-                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(edit), Tracked(actor_edit) => Tracked(edited) }
+                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(edit), Tracked(actor_edit), Tracked(&receipt) => Tracked(edited) }
                 self.advance(word, slot)
             };
             proof_decl! {
@@ -756,7 +820,7 @@ impl FastHead {
                     let tracked sample;
                 }
                 let confirmed = {
-                    proof_with! { Tracked(&mut *vs), Tracked(Some(&*access)) => Tracked(sample) }
+                    proof_with! { Tracked(&mut *vs), Tracked(Some((&*access, &receipt))) => Tracked(sample) }
                     self.tagged.sample()
                 };
                 if confirmed == word {
@@ -769,6 +833,7 @@ impl FastHead {
                         Ok(END)
                     };
                 }
+                proof! { assert(receipt.element().0 < sample.update.load_timestamp); }
                 continue;
             }
             proof_decl! {
@@ -778,7 +843,7 @@ impl FastHead {
                 let tracked actor_edit = TaggedActorEdit { authority: Some(authority), incoming: None, access: Some(token) };
             }
             let detached = {
-                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(ChainEdit::Detach), Tracked(actor_edit) => Tracked(edited) }
+                proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(ChainEdit::Detach), Tracked(actor_edit), Tracked(&receipt) => Tracked(edited) }
                 self.advance(word, END)
             };
             proof_decl! {

@@ -145,6 +145,7 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         let last = last_of(pt, key.1);
         &&& pt.loc() == key.0
         &&& contiguous(history, key.1, last)
+        &&& tags::covers_updates(history, history.thread_view(last))
         &&& ledger.instance_id() == key.4
         &&& stored.instance_id() == key.6
         &&& cohort_valid(key, cohort)
@@ -650,6 +651,7 @@ impl TaggedHead {
                 assert forall|at: nat| #[trigger] pt.hist().contains_timestamp(at)
                     <==> time <= at <= time by {}
                 last_is_unique(pt, time, time);
+                tags::first_update(pt.hist(), time);
                 assert(contiguous(cohort_point.hist(), cohort_first, cohort_first));
                 last_is_unique(cohort_point, cohort_first, cohort_first);
                 chain.publish_top(directory, pt.hist().thread_view(time));

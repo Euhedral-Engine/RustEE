@@ -177,9 +177,10 @@ impl FastHead {
 
     #[inline]
     #[verus_spec(word =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> stamp: Tracked<MarkObservation>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(earlier): Tracked<&MarkObservation> -> stamp: Tracked<MarkObservation>
         requires
             self.wf(),
+            self.tagged.selected(earlier.element().1.word, *earlier, old(vs)@),
             _reader.wf(),
             _reader.bank_id() < 2,
             _reader.identity() == self.banks[_reader.bank_id() as int].id(),
@@ -189,6 +190,8 @@ impl FastHead {
             final(vs)@.contains(old(vs)@),
             in_range(word, self.capacity()),
             self.tagged.observes(word, stamp@, final(vs)@),
+            self.tagged.selected(word, stamp@, final(vs)@),
+            word != earlier.element().1.word ==> earlier.element().0 < stamp@.element().0,
             tag(word) < FROZEN && tag(word) & 1 == _reader.bank_id() ==>
                 stamp@.element().1.generation == Some(_reader.generation()),
         opens_invariants [self.tagged.namespace()]
@@ -206,7 +209,7 @@ impl FastHead {
             assert(self.tagged.valid_guard(guard, vs@));
         }
         let word = {
-            proof_with! { Tracked(vs), Tracked(Some(guard)) => Tracked(receipt) }
+            proof_with! { Tracked(vs), Tracked(Some(guard)), Tracked(Some(earlier)) => Tracked(receipt) }
             self.tagged.load()
         };
         proof_decl! { let tracked stamp = receipt.1; }
@@ -215,8 +218,9 @@ impl FastHead {
     }
 
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen> -> switch: Tracked<BankSwitch>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(earlier): Tracked<&MarkObservation> -> switch: Tracked<BankSwitch>
         requires self.wf(), tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
+            self.tagged.selected(frozen, *earlier, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
             switch@.replaced(self.tagged.loc(), self.tagged.history_id(), frozen, old(vs)@, final(vs)@),
@@ -234,7 +238,7 @@ impl FastHead {
     pub(super) fn change_bank(&self, frozen: u64) {
         proof_decl! { let ghost invoked = vs@; let tracked first; let tracked second; let tracked fallback; }
         let claimed = {
-            proof_with! { Tracked(&mut *vs) => Tracked(first) }
+            proof_with! { Tracked(&mut *vs), Tracked(earlier) => Tracked(first) }
             self.activate_bank(frozen, 0)
         };
         if claimed {
@@ -243,9 +247,9 @@ impl FastHead {
                 ()
             };
         }
-        proof_decl! { let ghost middle = vs@; }
+        proof_decl! { let ghost middle = vs@; self.tagged.carry_selection(frozen, *earlier, invoked, middle); }
         let claimed = {
-            proof_with! { Tracked(&mut *vs) => Tracked(second) }
+            proof_with! { Tracked(&mut *vs), Tracked(earlier) => Tracked(second) }
             self.activate_bank(frozen, 1)
         };
         if claimed {
@@ -267,8 +271,8 @@ impl FastHead {
                 ()
             };
         }
-        proof_decl! { let ghost last = vs@; }
-        proof_with! { Tracked(&mut *vs) => Tracked(fallback) }
+        proof_decl! { let ghost last = vs@; self.tagged.carry_selection(frozen, *earlier, middle, last); }
+        proof_with! { Tracked(&mut *vs), Tracked(earlier) => Tracked(fallback) }
         self.use_fallback(frozen);
         proof! {
             ThreadView::contains_refl(invoked);
@@ -290,8 +294,9 @@ impl FastHead {
 
     #[inline]
     #[verus_spec(claimed =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> switch: Tracked<BankSwitch>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(earlier): Tracked<&MarkObservation> -> switch: Tracked<BankSwitch>
         requires self.wf(), bank < 2, tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
+            self.tagged.selected(frozen, *earlier, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
             claimed == switch@.refused.is_none(),
@@ -337,6 +342,7 @@ impl FastHead {
             let ghost opening = opened.step;
             let tracked permit = Some(opened.activation);
             let ghost reopened_view = vs@;
+            self.tagged.carry_selection(frozen, *earlier, invoked, reopened_view);
         }
         proof! {
             let proposed_tag = tag(proposed);
@@ -347,7 +353,7 @@ impl FastHead {
         }
         proof_decl! { let tracked receipt; }
         let result = {
-            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve), Tracked(TaggedActorEdit::unchanged()) => Tracked(receipt) }
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve), Tracked(TaggedActorEdit::unchanged()), Tracked(earlier) => Tracked(receipt) }
             self.tagged.replace(frozen, proposed)
         };
         proof_decl! {
@@ -364,6 +370,7 @@ impl FastHead {
                 assert(((proposed >> 32) as u32) == bank_tag) by (bit_vector)
                     requires proposed == (((bank_tag as u64) << 32) | slot as u64), bank_tag <= 1,;
                 ThreadView::contains_refl(vs@);
+                opening.publish_opening(receipt.4.unwrap(), invoked, reopened_view, vs@);
                 receipt.4.unwrap().extend(self.tagged.loc(), self.tagged.history_id(), reopened_view, vs@, invoked, vs@);
                 ThreadView::contains_refl(invoked);
                 opening.extend(gate.loc(), invoked, reopened_view, invoked, vs@);
@@ -409,8 +416,9 @@ impl FastHead {
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen> -> switch: Tracked<BankSwitch>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(earlier): Tracked<&MarkObservation> -> switch: Tracked<BankSwitch>
         requires self.wf(), tag(expected) < COHORT, in_range(expected, self.capacity()),
+            self.tagged.selected(expected, *earlier, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
             switch@.replaced(self.tagged.loc(), self.tagged.history_id(), expected, old(vs)@, final(vs)@),
@@ -435,7 +443,7 @@ impl FastHead {
             let ghost invoked = vs@;
         }
         let _result = {
-            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve), Tracked(TaggedActorEdit::unchanged()) => Tracked(receipt) }
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(None), Tracked(ChainEdit::Preserve), Tracked(TaggedActorEdit::unchanged()), Tracked(earlier) => Tracked(receipt) }
             self.tagged.replace(expected, proposed)
         };
         proof! {
@@ -472,10 +480,11 @@ impl FastHead {
     #[inline]
     #[verus_spec(changed =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>,
-            Tracked(edit): Tracked<ChainEdit>, Tracked(actor_edit): Tracked<TaggedActorEdit<'_>>
+            Tracked(edit): Tracked<ChainEdit>, Tracked(actor_edit): Tracked<TaggedActorEdit<'_>>, Tracked(earlier): Tracked<&MarkObservation>
             -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect, Option<Closure>)>
         requires
             self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
+            self.tagged.selected(expected, *earlier, old(vs)@),
             actor_edit.accepts(edit, self.tagged.actor_registration().0, self.capacity(), self.tagged.namespace(), slot),
             dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),
             edit.valid(self.tagged.directory(), old(vs)@, expected as u32, slot,
@@ -533,7 +542,7 @@ impl FastHead {
         proof_decl! { let tracked permit: Option<Activation> = None; let ghost caller = vs@; }
         proof_decl! { let tracked receipt; }
         let result = {
-            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency), Tracked(edit), Tracked(actor_edit) => Tracked(receipt) }
+            proof_with! { Tracked(&mut *vs), Tracked(permit), Tracked(dependency), Tracked(edit), Tracked(actor_edit), Tracked(earlier) => Tracked(receipt) }
             self.tagged.replace(expected, proposed)
         };
         let Ok(_) = result else {

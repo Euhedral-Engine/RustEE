@@ -24,10 +24,14 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 use super::CLOSED;
 #[cfg(verus_keep_ghost)]
+use super::trusted::refs_history::CountObservation;
+#[cfg(verus_keep_ghost)]
 use super::trusted::tags::{FrozenObservation, ReadGuard};
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
-use super::trusted::{Admission, GateModel, MarkObservation, discard_released};
+use super::trusted::{
+    Admission, CountLog, CountWrites, GateModel, MarkObservation, discard_released,
+};
 #[cfg(verus_keep_ghost)]
 use super::word::MAX_READERS;
 
@@ -36,8 +40,8 @@ mod guard_drop;
 verus! {
 
 pub(super) type HeadIdentity = (CellId, InstanceId, u32);
-type Key = (CellId, InstanceId, nat, HeadIdentity);
-type Contents = (AtomicPointsTo<u64>, (GateModel::state, Option<MarkObservation>));
+type Key = (CellId, InstanceId, nat, HeadIdentity, InstanceId);
+type Contents = (AtomicPointsTo<u64>, (GateModel::state, (Option<MarkObservation>, (CountLog, CountWrites))));
 type Inv = ObjectiveInvariant<Key, Contents, GatePred>;
 
 pub(super) struct BankGate {
@@ -145,9 +149,11 @@ struct GatePred;
 
 impl InvariantPredicate<Key, Contents> for GatePred {
     closed spec fn inv(key: Key, held: Contents) -> bool {
-        let (pt, (state, retired)) = held;
+        let (pt, (state, (retired, (log, writes)))) = held;
         let time = last_of(pt, key.2);
         let floor = state.value().floor;
+        &&& log.id() == key.4 && writes.instance_id() == key.4
+        &&& writes.value() == pt.hist().0
         &&& pt.loc() == key.0
         &&& state.instance_id() == key.1
         &&& contiguous(pt.hist(), key.2, time)
@@ -196,6 +202,10 @@ impl BankGate {
         self.invariant@.constant().3
     }
 
+    pub(super) closed spec fn count_id(&self) -> InstanceId {
+        self.invariant@.constant().4
+    }
+
     pub closed spec fn id(&self) -> InstanceId {
         self.instance@.id()
     }
@@ -228,14 +238,16 @@ impl BankGate {
             let (atomic, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU64::new(value);
             let tracked (Tracked(instance), Tracked(state), _, Tracked(ticket), _) =
                 GateModel::Instance::initialize(closed);
-            let ghost key: Key = (atomic.loc(), instance.id(), timestamp, head);
+            let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(timestamp, view@, value);
+            let ghost key: Key = (atomic.loc(), instance.id(), timestamp, head, log.id());
             proof {
                 assert forall|t: nat| #[trigger] pt.hist().contains_timestamp(t)
                     <==> timestamp <= t <= timestamp by {}
                 assert(pt.hist().get(timestamp) == Some((value, view@)));
+                assert(pt.hist().0 =~= writes.value());
                 last_is_unique(pt, timestamp, timestamp);
             }
-            let tracked invariant = Inv::new(key, (pt, (state, None)), ns);
+            let tracked invariant = Inv::new(key, (pt, (state, (None, (log, writes)))), ns);
             proof { activation = ticket; }
             Self { atomic, instance: Tracked(instance), invariant: Tracked(invariant) }
         }};
@@ -245,34 +257,57 @@ impl BankGate {
 
     #[inline]
     #[verus_spec(word =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> observed: Tracked<CountObservation>
         requires self.wf(),
         ensures final(vs)@.contains(old(vs)@),
+            observed@.witnessed(self.count_id(), self.loc()),
+            observed@.count() == word, observed@.view == final(vs)@,
+            observed@.point.get_timestamp(old(vs)@).is_some() ==>
+                observed@.point.get_timestamp(old(vs)@).unwrap() <= observed@.at(),
         opens_invariants [self.namespace()]
         no_unwind
     )]
     pub(super) fn load(&self) -> u64 {
-        verus_exec_expr! {{
+        proof_decl! { let tracked observation; }
+        let loaded = verus_exec_expr! {{
             let word;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (pt, _) = &content;
-                let (value, _) = self.atomic.load(Ordering::Acquire, Tracked(vs), Tracked(pt));
+                let tracked (pt, (_, (_, (log, writes)))) = &content;
+                let (value, Ghost(event)) = self.atomic.load(Ordering::Acquire, Tracked(vs), Tracked(pt));
                 word = value;
+                proof {
+                    let tracked receipt = log.observe(event.timestamp, value, event.message_view, writes);
+                    observation = CountObservation { receipt, point: *pt, view: vs@ };
+                }
             });
             word
-        }}
+        }};
+        proof_with! { |= Tracked(observation) }
+        loaded
     }
 
     #[inline]
     #[verus_spec(out =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> refusal: Tracked<Option<GateRefusal>>
-        requires self.wf(), expected < MAX_READERS,
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(previous): Tracked<&CountObservation>
+            -> refusal: Tracked<(Option<GateRefusal>, Option<CountObservation>)>
+        requires self.wf(), expected < MAX_READERS, previous.count() == expected,
+            previous.witnessed(self.count_id(), self.loc()), previous.view == old(vs)@,
         ensures
             final(vs)@.contains(old(vs)@),
-            out.is_ok() == refusal@.is_none(),
-            out is Err ==> refusal@.unwrap().word == out->Err_0
+            out.is_ok() == refusal@.0.is_none(),
+            out is Err ==> refusal@.0.unwrap().word == out->Err_0
                 && out->Err_0 != expected
-                && refusal@.unwrap().during(self.loc(), old(vs)@, final(vs)@),
+                && refusal@.0.unwrap().during(self.loc(), old(vs)@, final(vs)@),
+            out is Err ==> {
+                let next = refusal@.1.unwrap();
+                &&& refusal@.1.is_some()
+                &&& next.witnessed(self.count_id(), self.loc())
+                &&& next.count() == out->Err_0 && next.view == final(vs)@
+                &&& previous.at() < next.at()
+                &&& next.point.hist().get(previous.at()) == Some((previous.count(), previous.message()))
+                &&& next.at() == refusal@.0.unwrap().event.load_timestamp
+                &&& next.point == refusal@.0.unwrap().before
+            },
             out.is_ok() ==> out->Ok_0.wf()
                 && out->Ok_0.bank_id() == self.head_identity().2
                 && out->Ok_0.identity() == self.id()
@@ -284,14 +319,14 @@ impl BankGate {
         no_unwind
     )]
     pub(super) fn try_enter(&self, expected: u64) -> Result<BankReader<'_>, u64> {
-        proof_decl! { let tracked mut refusal = None; }
+        proof_decl! { let tracked mut refusal = None; let tracked mut observation = None; }
         let entered = verus_exec_expr! {{
             let result;
             let tracked mut lease = None;
             let next = expected + 1;
             let ghost invoked = vs@;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (mut pt, (mut state, retired)) = content;
+                let tracked (mut pt, (mut state, (retired, (log, mut writes)))) = content;
                 let ghost prior = pt;
                 let ghost first = self.invariant@.constant().2;
                 let ghost last = last_of(pt, first);
@@ -302,6 +337,7 @@ impl BankGate {
                 proof {
                     if out.is_ok() {
                         advance(prior, pt, first, last, expected, next, step);
+                        log.append(last + 1, next, step.store_message_view, &mut writes);
                         last_is_unique(pt, first, last + 1);
                         let floor = state.value().floor;
                         carries_floor(step, floor);
@@ -326,11 +362,16 @@ impl BankGate {
                     } else {
                         ThreadView::contains_refl(invoked);
                         ThreadView::contains_refl(vs@);
+                        log.recall(previous.receipt.element(), &writes, &previous.receipt);
+                        let tracked receipt = log.observe(step.load_timestamp, result->Err_0, step.load_message_view, &writes);
+                        let tracked next_read = CountObservation { receipt, point: prior, view: vs@ };
+                        previous.advances_on_change(&next_read, &log, invoked);
+                        observation = Some(next_read);
                         refusal = Some(GateRefusal {
                             word: result->Err_0, before: prior, event: step, entered: invoked, exited: vs@,
                         });
                     }
-                    content = (pt, (state, retired));
+                    content = (pt, (state, (retired, (log, writes))));
                 }
             });
             match result {
@@ -338,7 +379,7 @@ impl BankGate {
                 Err(actual) => Err(actual),
             }
         }};
-        proof_with! { |= Tracked(refusal) }
+        proof_with! { |= Tracked((refusal, observation)) }
         entered
     }
 
@@ -370,7 +411,7 @@ impl BankGate {
             let result;
             let ghost invoked = vs@;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (mut pt, (mut state, retired)) = content;
+                let tracked (mut pt, (mut state, (retired, (log, mut writes)))) = content;
                 let ghost prior = pt;
                 let ghost first = self.invariant@.constant().2;
                 let ghost last = last_of(pt, first);
@@ -381,6 +422,7 @@ impl BankGate {
                 proof {
                     if out.is_ok() {
                         advance(prior, pt, first, last, CLOSED, 0u64, step);
+                        log.append(last + 1, 0u64, step.store_message_view, &mut writes);
                         last_is_unique(pt, first, last + 1);
                         contiguous_is_max(prior.hist(), first, last);
                         contiguous_is_max(pt.hist(), first, last + 1);
@@ -419,7 +461,7 @@ impl BankGate {
                             word: result->Err_0, before: prior, event: step, entered: invoked, exited: vs@,
                         });
                     }
-                    content = (pt, (state, retired));
+                    content = (pt, (state, (retired, (log, writes))));
                 }
             });
             result
@@ -456,7 +498,7 @@ impl BankGate {
         verus_exec_expr! {{
             let ghost invoked = vs@;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (mut pt, (mut state, retired)) = content;
+                let tracked (mut pt, (mut state, (retired, (log, mut writes)))) = content;
                 let ghost prior = pt;
                 let ghost before = vs@;
                 let ghost first = self.invariant@.constant().2;
@@ -466,6 +508,7 @@ impl BankGate {
                 );
                 proof {
                     advance(prior, pt, first, last, _prior_word, _prior_word | CLOSED, step);
+                    log.append(last + 1, _prior_word | CLOSED, step.store_message_view, &mut writes);
                     last_is_unique(pt, first, last + 1);
                     self.instance.borrow().state_count_in_range(&state);
                     let old = state.value();
@@ -509,7 +552,7 @@ impl BankGate {
                     closure = Closure {
                         generation, before: prior, after: pt, event: step, entered: invoked, exited: vs@,
                     };
-                    content = (pt, (state, next_retired));
+                    content = (pt, (state, (next_retired, (log, writes))));
                 }
             });
         }};
@@ -538,7 +581,7 @@ impl BankGate {
         verus_exec_expr! {{
             let ghost invoked = vs@;
             open_atomic_invariant!(self.invariant.borrow().inner() => content => {
-                let tracked (mut pt, (mut state, retired)) = content;
+                let tracked (mut pt, (mut state, (retired, (log, mut writes)))) = content;
                 let ghost prior = pt;
                 let ghost first = self.invariant@.constant().2;
                 let ghost last = last_of(pt, first);
@@ -552,6 +595,7 @@ impl BankGate {
                     assert(state.value().count > 0);
                     let reduced = wrapping_sub(_prior_word, 1);
                     advance(prior, pt, first, last, _prior_word, reduced, step);
+                    log.append(last + 1, reduced, step.store_message_view, &mut writes);
                     last_is_unique(pt, first, last + 1);
                     assert(_prior_word > 0);
                     assert(_prior_word != CLOSED);
@@ -565,7 +609,7 @@ impl BankGate {
                     departed = Departure {
                         admission, before: prior, after: pt, event: step, entered: invoked, exited: vs@,
                     };
-                    content = (pt, (state, retired));
+                    content = (pt, (state, (retired, (log, writes))));
                 }
             });
         }};

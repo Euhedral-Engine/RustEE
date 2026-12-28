@@ -444,9 +444,18 @@ proof fn count_epoch_steps(
         let (misses, entered, returned) = epochs[end - 1];
         if misses.len() > 0 {
             reveal(BankedLifo::ordered_epoch_misses);
+            reveal(BankedLifo::epoch_miss_progress);
             assert(stack.epoch_retries(misses, entered, returned));
+            assert(stack.epoch_miss_progress(misses[0], entered, returned));
+            assert(stack.epoch_miss_progress(misses[misses.len() - 1], entered, returned));
+            let first = misses[0].0.snapshot.value();
+            let last = misses.last().1.snapshot.value();
+            let cost = first.occupied.len() + 2 * last.new_claims(first).len();
+            last.bound_changes(first);
+            assert(misses.len() <= cost);
+            assert(cost + first.revision == 2 * last.births.len());
             bound_inventory(rows, wins, misses.last().1.snapshot, true);
-            assert(misses.len() <= misses.last().1.snapshot.key());
+            assert(cost <= 2 * record_limit(wins.len()));
         }
         let cost = 2 * record_limit(wins.len());
         assert(previous * cost + cost == end * cost) by(nonlinear_arith)

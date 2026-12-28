@@ -21,11 +21,12 @@ including first rollover, per-slot attachment isolation across heads, and
 the cohort retry loops (`push_cohort`, `pop_cohort`, and `detach_cohort`).
 The actual head CAS proofs track transfers of slot actors, idle raw-pin
 rights, per-slot attachment receipts, and private head counts. The actor
-census still needs to account for occupied metadata IDs at the same sampled
+census accounts for occupied metadata IDs at the same sampled allocator
 revision. Shared push, pop, and detach connect the tagged and cohort selector
 paths to public `FreeIndexStack::{push, pop}` and `SizeClassPool::{new, default, push, pop, drain_class}`.
-System-wide lock-free progress remains a separate obligation. The free-index
-and size-class bitmap proofs cover their own checkout and return boundaries.
+[Progress](banked-lifo-progress.md) bounds retries given a complete
+execution prefix. The free-index and size-class bitmap proofs cover
+their own checkout and return boundaries.
 [Free-index bitmap](free-index-stack.md) | [Size-class slot ownership](size-class-pool.md)
 
 ## Stack order

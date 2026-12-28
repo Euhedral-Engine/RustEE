@@ -185,7 +185,11 @@ that member's second position at the sample.
 [Surviving references](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/survivors.rs)
 
 An actor returned to the Remove caller is distinct from actors in
-payment custody while the caller holds it. Complete coverage of
-surviving members, global position exclusivity, total quota, and the
-public pop retry, inline, and epoch-mismatch paths remain open.
+payment custody while the caller holds it. An installed record
+retains its selected role, an actual outstanding predecessor obligation,
+or a surviving member or raw reference. A paid unit requires its own
+debit or matching winning discharge. A later reservation of the same
+physical index has a different birth. These assignments let the
+[allocation guard](../../src/pool/banked_lifo/verus/quota.rs)
+count the occupied records without charging a member twice.
 [Snapshot records and reference counts](banked-lifo-records.md)

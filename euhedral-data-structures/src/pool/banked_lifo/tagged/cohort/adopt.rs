@@ -110,6 +110,11 @@ proof fn finish_handoff(
         },
     ensures
         cohort_valid(key, (point, output.0)),
+        // Cursor ownership moves to the epoch. The record and publication
+        // charged to this class head in the actor census stay the same.
+        output.0.1.value().root == held.1.value().root,
+        output.0.1.value().publication() == held.1.value().publication(),
+        output.0.0.1 == held.0.1,
         output.0.1.value().inline_tip == held.1.value().inline_tip,
         output.0.0.0.value().unwrap().available_order() == held.0.0.value().unwrap().available_order(),
         output.0.0.0.value().unwrap().unreserved() == held.0.0.value().unwrap().unreserved(),

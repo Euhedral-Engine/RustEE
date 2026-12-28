@@ -68,7 +68,8 @@ that an executing operation takes steps. In a stable interval a word retry
 cannot keep failing and a complete fallback sweep finds a free slot. Under
 interference the retry evidence establishes other operations changing the
 count or bitmap. Verus checks the safety contracts and the evidence used by
-this argument. The argument from that evidence to lock-free progress is manual.
+this argument. Applying the local evidence to a complete execution
+uses the [banked stack progress argument](banked-lifo-progress.md).
 
 ## Construction
 
@@ -377,8 +378,9 @@ order. Both pops succeed with the expected slots, stamps and values.
 The client places no bound on earlier calls and uses the same contract
 for a class that has already switched to cohort mode.
 
-System-wide lock-free progress and the runtime unwind handoff into
-`DrainGuard::drop` remain outside the current Verus model.
+The [system bound](banked-lifo-progress.md) counts completed banked
+operations given complete execution prefixes. The runtime unwind
+handoff into `DrainGuard::drop` remains outside the current Verus model.
 
 ## Drain return rights
 

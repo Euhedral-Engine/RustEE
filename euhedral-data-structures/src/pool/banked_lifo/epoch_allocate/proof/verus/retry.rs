@@ -31,6 +31,7 @@ impl BankedLifo {
         &&& last.entered.contains(first.returned)
         &&& first.snapshot.key() < last.snapshot.key()
         &&& first.snapshot.value().counted() && last.snapshot.value().counted()
+        &&& last.snapshot.value().includes(first.snapshot.value())
         &&& last.snapshot.value().change.is_some()
         &&& self.free_epochs.registered_change(last.snapshot.value().change.unwrap())
     }
@@ -52,13 +53,17 @@ impl BankedLifo {
             let first = misses[0].0.snapshot;
             let last = misses.last().1.snapshot;
             &&& misses.len() + first.key() <= last.key()
+            &&& last.value().includes(first.value())
+            &&& misses.len() <= first.value().occupied.len() + 2 * last.value().new_claims(first.value()).len()
             &&& misses.len() + 2 * first.value().births.len()
                 <= first.value().occupied.len() + 2 * last.value().births.len()
         }
         &&& forall|i: int| 0 <= i < misses.len() ==> {
-            let miss = #[trigger] misses[i];
-            &&& self.epoch_miss_progress(miss, entered, returned)
+            let miss = misses[i];
+            &&& #[trigger] self.epoch_miss_progress(misses[i], entered, returned)
             &&& i > 0 ==> misses[i - 1].1.snapshot.key() < miss.1.snapshot.key()
+            &&& i > 0 ==> misses[i - 1].1.snapshot.key() <= miss.0.snapshot.key()
+            &&& i > 0 ==> miss.0.snapshot.value().includes(misses[i - 1].1.snapshot.value())
         }
     }
 
@@ -69,7 +74,8 @@ impl BankedLifo {
         requires
             self.epoch_retries(misses, entered, before), before.contains(entered), after.contains(before),
             self.epoch_miss_progress(progress, before, after),
-            misses.len() > 0 ==> misses.last().1.snapshot.key() < progress.1.snapshot.key(),
+            misses.len() > 0 ==> misses.last().1.snapshot.key() <= progress.0.snapshot.key(),
+            misses.len() > 0 ==> progress.0.snapshot.value().includes(misses.last().1.snapshot.value()),
         ensures self.epoch_retries(misses.push(progress), entered, after),
     {
         reveal(BankedLifo::ordered_epoch_misses);
@@ -81,22 +87,37 @@ impl BankedLifo {
         if misses.len() > 0 {
             assert(extended[0] == misses[0]);
             assert(self.epoch_miss_progress(misses[0], entered, before));
+            let prior = misses.last().1.snapshot.value();
+            let next = progress.0.snapshot.value();
+            assert(prior.includes(first.value()));
+            assert forall|id: nat| id <= first.value().revision implies
+                #[trigger] last.value().births.get(id) == first.value().births.get(id) by {
+                assert(last.value().births.get(id) == next.births.get(id));
+                assert(next.births.get(id) == prior.births.get(id));
+                assert(prior.births.get(id) == first.value().births.get(id));
+            }
         } else {
             assert(extended[0] == progress);
         }
+        assert(last.value().includes(first.value()));
+        last.value().bound_changes(first.value());
         assert(extended.len() + first.key() <= last.key());
         assert(extended.len() + 2 * first.value().births.len()
             <= first.value().occupied.len() + 2 * last.value().births.len());
         assert forall|i: int| 0 <= i < extended.len() implies {
-            let miss = #[trigger] extended[i];
-            &&& self.epoch_miss_progress(miss, entered, after)
+            let miss = extended[i];
+            &&& #[trigger] self.epoch_miss_progress(extended[i], entered, after)
             &&& i > 0 ==> extended[i - 1].1.snapshot.key() < miss.1.snapshot.key()
+            &&& i > 0 ==> extended[i - 1].1.snapshot.key() <= miss.0.snapshot.key()
+            &&& i > 0 ==> miss.0.snapshot.value().includes(extended[i - 1].1.snapshot.value())
         } by {
             if i == misses.len() {
                 if i > 0 { assert(extended[i - 1] == misses.last()); }
                 assert(progress.0.entered.contains(entered));
             } else {
                 assert(misses[i] == extended[i]);
+                assert(self.epoch_miss_progress(misses[i], entered, before));
+                if i > 0 { assert(misses[i - 1] == extended[i - 1]); }
                 assert(after.contains(misses[i].1.returned));
             }
         }
@@ -119,6 +140,7 @@ impl BankedLifo {
             missed.sweep.unwrap().witnessed(self.free_epochs.inventory_id(), self.epochs@.len()),
             FreeIds::scanned_in(missed.inspected, entered, returned),
             prior.is_some() ==> FreeIds::follows_floor(prior.unwrap(), missed.sweep.unwrap().first),
+            prior.is_some() ==> missed.sweep.unwrap().first.snapshot.includes(prior.unwrap().value()),
         ensures
             retry.0 == missed.charge.unwrap(),
             self.epoch_miss_progress(retry.2@, entered, returned),
@@ -126,6 +148,8 @@ impl BankedLifo {
             retry.1.key() == retry.1.value().revision,
             retry.1.value().valid(),
             prior.is_some() ==> prior.unwrap().key() < retry.1.key(),
+            prior.is_some() ==> prior.unwrap().key() <= retry.2@.0.snapshot.key(),
+            prior.is_some() ==> retry.2@.0.snapshot.value().includes(prior.unwrap().value()),
             {
                 let (first, last) = retry.2@;
                 let bound = self.epochs@.len();
