@@ -127,7 +127,7 @@ fn pooled_growing_spsc_handles_fill_and_offer() {
 fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
     proof_decl! { let tracked _birth; }
     let queue = {
-        proof_with! { => Tracked(_birth) }
+        proof_with! { Ghost(false) => (Tracked(_birth), _) }
         SpscQueue::<u64>::new(2)
     };
     proof_decl! {

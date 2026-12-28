@@ -658,6 +658,21 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.head_observation_valid(head_obs),
     {}
 
+    /// Carries a completed offer into a later consumer observation.
+    pub proof fn visible_offer<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, receipt: &MpOfferReceipt<T, S>, item: T, view: ThreadView,
+    )
+        requires
+            self.matches_consumer(consumer),
+            self.published_offer(receipt, item),
+            view.contains(receipt.completed_at()),
+        ensures
+            receipt.visible_to(consumer, view),
+            receipt.item() == Some(item),
+    {
+        ThreadView::contains_trans(view, receipt.end_view, receipt.pub_receipt.unwrap().1@.4);
+    }
+
     /// Authenticates that a dequeued item at `offer.slot_position()` equals the offered item.
     pub proof fn dequeued_matches_offer(
         tracked &self,
@@ -1769,6 +1784,27 @@ impl<T, S: SlotStorage<T>> MpConsumerHead<T, S> {
 }
 
 impl<T, S: SlotStorage<T>> MpOfferReceipt<T, S> {
+    pub closed spec fn visible_to<C: Role>(&self, consumer: &Consumer<T, C, S>, view: ThreadView) -> bool {
+        &&& consumer.arc().mp_attached()
+        &&& self.pub_receipt matches Some(pr)
+        &&& observations::pub_issued(pr, consumer.arc().mp_live_shared().constant().pub_log)
+        &&& pr.1@.0 == self.position
+        &&& self.item == Some(pr.1@.3)
+        &&& view.contains(pr.1@.4)
+    }
+
+    pub(in crate::queues) proof fn expose_visible<C: Role>(&self, consumer: &Consumer<T, C, S>, view: ThreadView)
+        requires self.visible_to(consumer, view),
+        ensures
+            consumer.arc().mp_attached(),
+            self.pub_receipt matches Some(pr) && {
+                &&& observations::pub_issued(pr, consumer.arc().mp_live_shared().constant().pub_log)
+                &&& pr.1@.0 == self.slot_position()
+                &&& self.item() == Some(pr.1@.3)
+                &&& view.contains(pr.1@.4)
+            },
+    {}
+
     /// Whether the offer published an item.
     pub closed spec fn accepted(&self) -> bool {
         self.item.is_some()

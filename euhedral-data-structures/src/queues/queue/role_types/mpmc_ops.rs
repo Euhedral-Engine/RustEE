@@ -159,7 +159,12 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
             self.expose_mp_ready(access.consumer_id());
             access.expose_key();
         }
-        let (acquired, Tracked(right_opt), Tracked(_refused)) = self.try_take_claim();
+        proof {
+            self.bind_arc();
+            self.core.bounded_shared_consumption();
+            self.expose_consumption(None);
+        }
+        let (acquired, Tracked(right_opt), Tracked(_refused)) = self.try_take_claim(Tracked(None));
         if !acquired {
             return (None, Ghost(None), Tracked(None), Ghost(None));
         }
@@ -226,7 +231,12 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             self.expose_mp_ready(access.consumer_id());
             access.expose_key();
         }
-        let (acquired, Tracked(right_opt), Tracked(_refused)) = self.try_take_claim();
+        proof {
+            self.bind_arc();
+            self.core.bounded_shared_consumption();
+            self.expose_consumption(None);
+        }
+        let (acquired, Tracked(right_opt), Tracked(_refused)) = self.try_take_claim(Tracked(None));
         if !acquired {
             return (None, Ghost(None), Tracked(None), Ghost(None));
         }
@@ -277,7 +287,12 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             self.expose_mp_ready(access.consumer_id());
             access.expose_key();
         }
-        let (acquired, Tracked(right_opt), Tracked(_refused)) = self.try_take_claim();
+        proof {
+            self.bind_arc();
+            self.core.bounded_shared_consumption();
+            self.expose_consumption(None);
+        }
+        let (acquired, Tracked(right_opt), Tracked(_refused)) = self.try_take_claim(Tracked(None));
         if !acquired {
             return (false, Ghost(None), Ghost(None));
         }

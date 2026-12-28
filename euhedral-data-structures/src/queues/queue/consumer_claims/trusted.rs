@@ -5,7 +5,7 @@
 use super::super::super::consumer_claim::belongs_to;
 #[cfg(verus_keep_ghost)]
 use super::super::super::consumer_claim::claim_namespace;
-use super::super::super::consumer_claim::{ConsumerRight, FlagRefused, FlagReleased};
+use super::super::super::consumer_claim::{Checkout, ConsumerRight, FlagRefused, FlagReleased};
 use super::super::{Consumer, Multi, SlotStorage};
 use super::ConsumerClaims;
 #[cfg(verus_keep_ghost)]
@@ -100,8 +100,11 @@ pub(super) proof fn start_clear<T, S: SlotStorage<T>>(
 pub(super) type Retained<T, S> = (bool, Tracked<Option<Claim<T, S>>>, Tracked<Option<FlagRefused>>);
 
 #[inline]
-pub(super) fn retain_claim<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S>)
+pub(super) fn retain_claim<T, S: SlotStorage<T>>(
+    consumer: &Consumer<T, Multi, S>, Tracked(extra): Tracked<Option<&Checkout>>,
+)
     -> ((acquired, token, refused): Retained<T, S>)
+    requires consumer.permits_shared(extra),
     ensures
         acquired == token@.is_some(),
         acquired ==> owner(token@.unwrap()) == *consumer,
@@ -114,7 +117,7 @@ pub(super) fn retain_claim<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S
         Multi::permits_shared_ownership();
         consumer.expose_mc_protocol();
     }
-    let (acquired, Tracked(right), Tracked(refused)) = consumer.try_take_claim();
+    let (acquired, Tracked(right), Tracked(refused)) = consumer.try_take_claim(Tracked(extra));
     let tracked token = if acquired {
         Some(Claim { _consumer: *consumer, _right: right.tracked_unwrap() })
     } else {

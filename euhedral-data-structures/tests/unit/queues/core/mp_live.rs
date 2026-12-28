@@ -195,7 +195,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<T, S>::new_growing(2, 0, false, false)
     };
     let core = &raw_core;
@@ -474,7 +474,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<T, S>::new_growing(2, 0, false, false)
     };
     let core = &raw_core;

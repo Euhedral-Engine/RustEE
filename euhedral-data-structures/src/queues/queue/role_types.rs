@@ -12,6 +12,8 @@ pub(in crate::queues::queue) mod single_consumer;
 mod single_producer;
 mod spsc_drain;
 
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_claim::McIdle;
 pub(in crate::queues) use multi_producer::MpSinkAttachment;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use multi_producer::session::McBatchState;
@@ -52,9 +54,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
+#[cfg(verus_keep_ghost)]
+use vstd::shared::Shared;
 
 pub(super) mod sealed {
     use vstd::prelude::*;
@@ -230,6 +236,26 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures handle.shared_handle(),
     {}
 
+    pub closed spec fn shared_consumption(&self) -> bool {
+        self.arc().shared_consumption()
+    }
+
+    pub closed spec fn reserved_consumption(&self, idle: McIdle) -> bool {
+        self.arc().reserved_consumption(idle)
+    }
+
+    pub(in crate::queues) proof fn expose_consumption(&self)
+        ensures
+            self.shared_consumption() == self.arc().shared_consumption(),
+            forall |token: McIdle| #[trigger] self.reserved_consumption(token)
+                == self.arc().reserved_consumption(token),
+    {}
+
+    pub proof fn consumer_reservation(&self, handle: &Consumer<T, C, S>, idle: McIdle)
+        requires self.issued_consumer(handle), self.reserved_consumption(idle),
+        ensures handle.reserved_consumption(idle),
+    {}
+
     pub closed spec fn issued_consumer(&self, handle: &Consumer<T, C, S>) -> bool {
         &&& handle.arc() == self.arc()
         &&& if C::MULTI { handle.shared_handle() } else { self.consumer_here(handle) }
@@ -246,7 +272,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     pub proof fn issued_consumer_shared(&self, handle: &Consumer<T, C, S>)
         requires C::MULTI, self.issued_consumer(handle),
-        ensures handle.shared_handle(),
+        ensures
+            handle.shared_handle(),
+            self.shared_consumption() ==> handle.permits_shared(None),
     {}
 
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
@@ -924,10 +952,42 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             self.requested_bounded_capacity() == self.arc().bounded_capacity(),
     {}
 
+    pub closed spec fn reserved_consumption(&self, idle: McIdle) -> bool {
+        self.arc().reserved_consumption(idle)
+    }
+
+    pub closed spec fn shared_consumption(&self) -> bool {
+        self.arc().shared_consumption()
+    }
+
+    pub closed spec fn permits_shared(&self, extra: Option<&Checkout>) -> bool {
+        self.arc().permits_shared(extra)
+    }
+
+    pub(in crate::queues) proof fn expose_consumption(&self, extra: Option<&Checkout>)
+        ensures
+            self.shared_consumption() == self.arc().shared_consumption(),
+            self.permits_shared(extra) == self.arc().permits_shared(extra),
+            forall |right: McIdle| #[trigger] self.reserved_consumption(right)
+                == self.arc().reserved_consumption(right),
+    {}
+
+    /// Permanently relinquishes the idle reservation. The proof token can be cloned or borrowed.
+    pub proof fn share_consumption(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked idle: McIdle,
+    ) -> (tracked shared: Shared<Checkout>)
+        requires self.reserved_consumption(idle),
+        ensures self.permits_shared(Some(&shared@)),
+        opens_invariants [claim_namespace()]
+    {
+        self.core.share_consumption(credit, idle)
+    }
+
     /// Takes the queue's multi-consumer claim, or returns the refusal of the claim flag.
     #[inline(always)]
-    pub(in crate::queues) fn try_take_claim(&self)
+    pub(in crate::queues) fn try_take_claim(&self, Tracked(extra): Tracked<Option<&Checkout>>)
         -> ((acquired, right, refused): (bool, Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>))
+        requires self.permits_shared(extra),
         ensures
             acquired == right@.is_some(),
             acquired ==> belongs_to(right@.unwrap(), self.arc().claim_flag()),
@@ -941,7 +1001,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         opens_invariants [claim_namespace()]
         no_unwind
     {
-        self.core.try_take_claim()
+        self.core.try_take_claim(Tracked(extra))
     }
 
     /// Releases the multi-consumer claim taken from this queue.

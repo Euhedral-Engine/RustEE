@@ -40,7 +40,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<u64, TaggedSlot<u64>>::new_growing(2, 0, false, false)
     };
     let core = &raw_core;
@@ -326,7 +326,7 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<u64, TaggedSlot<u64>>::new_growing(4, 0, false, false)
     };
     let core = &raw_core;

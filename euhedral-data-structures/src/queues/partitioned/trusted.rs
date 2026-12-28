@@ -306,6 +306,7 @@ trait PartitionOps {
         Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
     ) -> ((count, observation): ObservedDrain<Consumer<T, Multi, S>>)
         requires
+            consumer.permits_shared(None),
             limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
             old(callbacks).current() == (*old(consume), *old(stop)),
             old(history).handles().contains(*consumer),
@@ -358,7 +359,7 @@ trait PartitionOps {
         consumer: &Consumer<T, Multi, S>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
     ) -> ((result, observation): ObservedPoll<T, Consumer<T, Multi, S>>)
-        requires old(history).handles().contains(*consumer),
+        requires consumer.permits_shared(None), old(history).handles().contains(*consumer),
         ensures
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events().push(Dispatch::Poll {
@@ -426,6 +427,7 @@ trait PartitionOps {
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
     ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
         requires
+            consumer.permits_shared(None),
             old(history).handles().contains(*consumer),
             forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
@@ -447,6 +449,7 @@ trait PartitionOps {
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
     ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
         requires
+            consumer.permits_shared(None),
             old(look).is_some(),
             old(history).handles().contains(*consumer),
             forall|value: &T| #[trigger] call_requires(old(look).unwrap(), (value,)),
@@ -551,6 +554,7 @@ pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> boo
     Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
 ) -> ((count, observation): ObservedDrain<Consumer<T, Multi, S>>)
     requires
+        consumer.permits_shared(None),
         limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
         old(callbacks).current() == (*old(consume), *old(stop)),
         old(history).handles().contains(*consumer),
@@ -611,7 +615,7 @@ pub(super) fn poll_multi<T, S: SlotStorage<T>>(
     consumer: &Consumer<T, Multi, S>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
 ) -> ((result, observation): ObservedPoll<T, Consumer<T, Multi, S>>)
-    requires old(history).handles().contains(*consumer),
+    requires consumer.permits_shared(None), old(history).handles().contains(*consumer),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Poll {
@@ -689,6 +693,7 @@ pub(super) fn peek_multi<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
 ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
     requires
+        consumer.permits_shared(None),
         old(history).handles().contains(*consumer),
         forall|value: &T| #[trigger] call_requires(look, (value,)),
     ensures
@@ -713,6 +718,7 @@ pub(super) fn peek_multi_once<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
 ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
     requires
+        consumer.permits_shared(None),
         old(look).is_some(),
         old(history).handles().contains(*consumer),
         forall|value: &T| #[trigger] call_requires(old(look).unwrap(), (value,)),
@@ -856,7 +862,7 @@ impl PartitionOps for PartitionBridge {
         let count = match stop.as_mut() {
             Some(predicate) => {
                 proof_with! {
-                    Tracked(&mut view) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped))
+                    Tracked(&mut view), Tracked(None) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped))
                 }
                 consumer.drain_while_mut(consume, predicate, limit)
             }
@@ -864,7 +870,7 @@ impl PartitionOps for PartitionBridge {
                 let mut never_stop =
                     verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
                 proof_with! {
-                    Tracked(&mut view) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped))
+                    Tracked(&mut view), Tracked(None) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped))
                 }
                 consumer.drain_while_mut(consume, &mut never_stop, limit)
             }
@@ -922,7 +928,7 @@ impl PartitionOps for PartitionBridge {
             let tracked _mp_head;
         }
         let result = {
-            proof_with! { Tracked(&mut view) => (Tracked(_spsc_deq), Tracked(_mp_deq), Tracked(_mp_head)) }
+            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deq), Tracked(_mp_deq), Tracked(_mp_head), _) }
             consumer.poll()
         };
         proof! {
@@ -1002,7 +1008,7 @@ impl PartitionOps for PartitionBridge {
             let ghost read;
         }
         let value = {
-            proof_with! { Tracked(&mut view) => Ghost(read) }
+            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(read), _) }
             consumer.peek_with(look)
         };
         proof! {
@@ -1037,7 +1043,7 @@ impl PartitionOps for PartitionBridge {
         }
         let callback = look.take().unwrap();
         let outcome = {
-            proof_with! { Tracked(&mut view) => Ghost(read) }
+            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(read), _) }
             consumer.peek_with_inner(callback)
         };
         let value = if outcome.is_ok() {

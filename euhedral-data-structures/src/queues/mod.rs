@@ -118,7 +118,7 @@ pub(in crate::queues) mod erased_queue_types {
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 pub use consumer_claim::{
-    Checkout, FlagRefused, FlagReleased, claim_namespace as consumer_claim_namespace,
+    Checkout, FlagRefused, FlagReleased, McIdle, claim_namespace as consumer_claim_namespace,
 };
 pub use partitioned::{
     Dispatch, DispatchHistory, PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue,
