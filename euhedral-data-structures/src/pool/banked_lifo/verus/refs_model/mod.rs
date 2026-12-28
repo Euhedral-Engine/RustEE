@@ -37,6 +37,7 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     account_births,
     acknowledged,
     escrow_rights,
+    converted,
     rejections,
     coverage_updates,
     retired
@@ -288,6 +289,8 @@ tokenized_state_machine! {
             pub acknowledged: Set<nat>,
             #[sharding(map)]
             pub escrow_rights: Map<nat, ()>,
+            #[sharding(persistent_set)]
+            pub converted: Set<nat>,
             #[sharding(map)]
             pub rejections: Map<nat, RejectedCoverage>,
             #[sharding(map)]
@@ -420,6 +423,8 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn unused_escrow(&self) -> bool {
+            &&& forall|birth: nat| #[trigger] self.converted.contains(birth)
+                ==> birth <= self.state.region.first && !self.escrow_rights.dom().contains(birth)
             &&& forall|at: nat| #[trigger] self.escrow_rights.dom().contains(at) ==> at <= self.state.region.first
             &&& self.escrow_rights.dom().contains(self.state.region.first) ==> !self.state.escrowed
             &&& forall|birth: nat| #[trigger] self.rejections.dom().contains(birth) ==>
@@ -472,6 +477,7 @@ tokenized_state_machine! {
                     birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
                     paid: false, zero_rejection: None, coverage_updated: None };
                 init escrow_rights = Map::empty();
+                init converted = Set::empty();
                 init rejections = Map::empty();
                 init coverage_updates = Map::empty();
                 init raw_rights = Map::empty();
@@ -530,6 +536,14 @@ tokenized_state_machine! {
                     range_set_properties(0nat, pre.slot_catalog.1 as nat);
                     lemma_len_subset(pre.state.raw.dom(), range);
                 };
+            }
+        }
+
+        property! {
+            unused_not_converted(birth: nat) {
+                have escrow_rights >= [birth => ()];
+                have converted >= set { birth };
+                assert(false);
             }
         }
 
@@ -640,6 +654,7 @@ tokenized_state_machine! {
                 require(pre.state.raw.dom().contains(actor) && unit.raw == Some(actor));
                 require(unit.birth == pre.state.region.first);
                 remove escrow_rights -= [unit.birth => ()];
+                add converted (union)= set { unit.birth };
                 withdraw raw_rights -= [actor => pre.state.raw[actor]];
                 remove refs -= { unit };
                 let released = RefUnit { raw: None, ..unit };
@@ -1053,7 +1068,7 @@ impl ZeroReferenceCount {
         requires
             old(self).can_return(occupation, Some(old(backing).0.id())),
             BackingPred::well_formed(*old(backing), old(backing).0.id()),
-            sample.instance_id() == occupation.inventory, sample.value().valid(),
+            sample.key() == sample.value().revision, sample.instance_id() == occupation.inventory, sample.value().valid(),
             sample.value().changed_birth == Some(occupation.birth),
             sample.value().change.is_some() && sample.value().change.unwrap().available,
             sample.value().change.unwrap().index() == occupation.index,
@@ -1090,7 +1105,12 @@ impl ZeroReferenceCount {
             let actor = pin.key();
             backing.1.1.0.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1.0);
             assert(census.1.get(actor) == Some(lane));
+            let prior = BackingPred::raw_accounts(*backing);
             let tracked idle = backing.1.1.0.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1.0);
+            let ghost slot = Ghost(lane.occupation);
+            backing.1.1.1.1.1.tracked_insert(slot, sample.clone());
+            prior.returned(BackingPred::lane_accounts(*backing), actor, slot, *sample);
+            BackingPred::restore_raw(*backing);
             let next = BackingPred::rejected_census(*backing);
             assert(next.0.remove(row.key()) =~= census.0.remove(row.key()));
             assert(next.1.remove(idle.key()) =~= census.1.remove(idle.key()));

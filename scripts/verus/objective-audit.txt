@@ -68,6 +68,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtOrigin obj
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtSettlement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RecordAccount objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RootAllocation objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/operations.rs RawAccounts objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs CountDebit objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs PaidUnits objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs AccountBook objective

@@ -12,9 +12,12 @@ use crate::pool::banked_lifo::free_ids::FreeIds;
 use crate::pool::banked_lifo::references::ReferenceCount;
 use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::backings::{
-    BackingInvariant, BackingPred, BackingState, ReleaseRight,
+    BackingInvariant, BackingPred, BackingState, CountDebit, MemberKey, ReleaseRight,
+    same_member_units,
 };
-use crate::pool::banked_lifo::trusted::debt_calls::{DebtCommitted, DebtInvariant, DebtPayment};
+use crate::pool::banked_lifo::trusted::debt_calls::{
+    DebtCommitted, DebtInvariant, DebtKey, DebtPayment,
+};
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
 use crate::pool::banked_lifo::trusted::proposal_custody::{ProposalSample, SponsoredProposal};
@@ -155,18 +158,37 @@ impl CensusSource<'_> {
         tracked record_credit: OpenInvariantCredit,
     ) -> (tracked observed: (ProposalSample, PredecessorCensus))
         requires
+            BackingPred::well_formed(*backing, backing.0.id()),
             self.records.wf(), self.records.proposal_registry().is_some(),
             self.records.proposal_registry().unwrap().0 == catalog.id(), parked.instance_id() == catalog.id(),
             self.records.proposal_registry().unwrap().1 == backing.0.id(),
             backing.0.id() == self.debts.constant().2, backing.1.0.instance_id() == backing.0.id(),
             backing.0.catalog() == catalog.id(),
-            backing.1.1.1.1.instance_id() == backing.0.id(),
+            backing.1.1.1.1.0.instance_id() == backing.0.id(),
+            BackingPred::accounted_raw(BackingPred::lane_accounts(*backing)),
             self.history.is_some() ==> self.history.unwrap().registered(self.debts.constant().1, self.records.inventory_id()),
             self.floor.is_some() ==> self.history.is_none() && self.floor.unwrap().instance_id() == self.records.inventory_id(),
             self.proposal.is_some() ==> self.owns_proposal(*self.proposal.unwrap()),
             self.payment.is_some() ==> self.payment.unwrap().instance_id() == self.debts.constant().1,
             exact_debt(if debt.is_some() { Some(*debt.unwrap()) } else { None }, anchor.root().value(), self.debts.constant().1),
         ensures
+            forall|key: MemberKey| #[trigger] backing.1.0.value().assigned.dom().contains(key) ==> {
+                let rows = backing.1.0.value();
+                let original = rows.assigned[key];
+                Revision::of(observed.0.records()).has_occupation(original.occupation()) ==> {
+                    if rows.unit_of(key).is_some() {
+                        &&& rows.counted_units().dom().contains(key)
+                        &&& same_member_units(original, rows.counted_units()[key])
+                    } else {
+                        backing.1.1.1.1.0.value().covered(CountDebit::member_only(key, original))
+                    }
+                }
+            },
+            forall|key: DebtKey| #[trigger] observed.1.ledger().discharged.dom().contains(key) ==> {
+                let done = observed.1.ledger().discharged[key];
+                Revision::of(observed.0.records()).has_occupation(done.units().occupation()) ==>
+                    backing.1.1.1.1.0.value().covered(CountDebit::predecessor(done.units()))
+            },
             observed.0.records().instance_id() == self.records.inventory_id(),
             observed.0.records().key() == observed.0.records().value().revision,
             observed.0.records().value().valid(),
@@ -175,6 +197,7 @@ impl CensusSource<'_> {
             observed.0.parked() == parked.value(), observed.0.projects(catalog.capacity()),
             observed.0.in_first_positions(observed.1.first_positions()),
             observed.0.complete(backing.1.0.value().rejected),
+            observed.0.accounts_raw(backing.1.1.1.0.value()),
             self.floor.is_some() ==> FreeIds::follows_floor(*self.floor.unwrap(), Revision::of(observed.0.records())),
             self.floor.is_some() ==> self.floor.unwrap().key() == self.floor.unwrap().value().revision,
             self.proposal.is_some() ==> observed.0.holds(*self.proposal.unwrap()),
@@ -193,9 +216,11 @@ impl CensusSource<'_> {
             earlier.project_registry(self.debts.constant().1, self.records.inventory_id());
             (earlier.floor(), Some(earlier.evidence()))
         } else { (self.floor, None) };
-        let tracked proposals = records.sample_proposals(record_credit, backing, catalog, parked, floor, self.proposal);
-        let tracked predecessors = PredecessorCensus::read(anchor, proposals.borrow_records(), self.debts, debt,
+        let tracked (selected, receipts) = PredecessorCensus::read(anchor, self.debts, debt,
             history, self.payment, self.winner, backing, catalog, parked, debt_credit);
+        let tracked proposals = records.sample_proposals(record_credit, backing, catalog, parked, floor, self.proposal,
+            selected.ledger(), &receipts);
+        let tracked predecessors = selected.attach(proposals.records(), self.winner);
         if self.history.is_some() {
             let earlier = self.history.unwrap();
             predecessors.project(root, proposals.records(), self.debts.constant());
@@ -688,6 +713,7 @@ impl CohortCensus {
         &&& self.proposal_book() == source.records.proposal_registry().unwrap().2
         &&& self.proposal_positions_match(capacity)
         &&& self.proposal_origin().complete(self.rejected())
+        &&& self.proposal_origin().accounts_raw(self.raw_lanes())
         &&& self.proposal_origin().in_first_positions(self.predecessors().first_positions())
         &&& rejected_lanes_match(self.rejected(), self.raw_lanes())
         &&& forall|key: RejectedKey| #[trigger] self.rejected().dom().contains(key)

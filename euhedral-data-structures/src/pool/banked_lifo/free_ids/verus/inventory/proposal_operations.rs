@@ -8,7 +8,10 @@ use vstd::prelude::*;
 use crate::pool::banked_lifo::free_ids::{CandidateLoan, FreeIds, prefix_mask_bits};
 use crate::pool::banked_lifo::tagged::TaggedHead;
 use crate::pool::banked_lifo::trusted::SlotActor;
-use crate::pool::banked_lifo::trusted::backings::{AccountIdentity, BackingPred, BackingState};
+use crate::pool::banked_lifo::trusted::backings::{
+    AccountIdentity, BackingPred, BackingState, CountDebit, MemberKey, same_member_units,
+};
+use crate::pool::banked_lifo::trusted::debt_calls::{DebtKey, DebtLedger};
 use crate::pool::banked_lifo::trusted::id_model::{IdRelease, OccupationId};
 use crate::pool::banked_lifo::trusted::proposal_custody::{
     ProposalCustody, ProposalSample, ProposalState, SponsoredProposal,
@@ -96,6 +99,80 @@ proof fn preserve_coverage(
 }
 
 impl Inventory {
+    /// Once a member has left the ledger, a still occupied publication
+    /// must retain the debit for that member, even after a transfer.
+    proof fn member_charges(
+        tracked &self, tracked current: &bitmap_inventory::current, tracked backing: &BackingState,
+        keys: Set<MemberKey>,
+    )
+        requires
+            backing.0.id() == backing.1.0.instance_id(), backing.1.1.1.1.0.instance_id() == backing.0.id(),
+            self.valid(), current.instance_id() == self.id(),
+            keys.subset_of(backing.1.0.value().assigned.dom()),
+        ensures
+            forall|key: MemberKey| #[trigger] keys.contains(key) ==> {
+                let rows = backing.1.0.value();
+                let original = rows.assigned[key];
+                let revision = Revision { inventory: self.id(), snapshot: current.value() };
+                revision.has_occupation(original.occupation()) ==> {
+                    if rows.unit_of(key).is_some() {
+                        &&& rows.counted_units().dom().contains(key)
+                        &&& same_member_units(original, rows.counted_units()[key])
+                    } else {
+                        backing.1.1.1.1.0.value().covered(CountDebit::member_only(key, original))
+                    }
+                }
+            },
+        decreases keys.len(),
+    {
+        if !keys.is_empty() {
+            let key = keys.choose();
+            let rows = backing.1.0.value();
+            let original = rows.assigned[key];
+            backing.0.assignment_at(key, &backing.1.0, &backing.1.1.1.1.0);
+            let revision = Revision { inventory: self.id(), snapshot: current.value() };
+            if revision.has_occupation(original.occupation()) {
+                if rows.unit_of(key).is_some() {
+                    assert(rows.counted_units().dom().contains(key));
+                } else if rows.retired[key].1.is_some() {
+                    let tracked retired = backing.0.returned_assignment(key, &backing.1.0);
+                    self.excludes_retired(current, original.occupation(), retired.1.tracked_borrow());
+                }
+            }
+            let rest = keys.remove(key);
+            self.member_charges(current, backing, rest);
+            assert forall|member: MemberKey| #[trigger] keys.contains(member) implies {
+                let original = rows.assigned[member];
+                revision.has_occupation(original.occupation()) ==> {
+                    if rows.unit_of(member).is_some() {
+                        &&& rows.counted_units().dom().contains(member)
+                        &&& same_member_units(original, rows.counted_units()[member])
+                    } else {
+                        backing.1.1.1.1.0.value().covered(CountDebit::member_only(member, original))
+                    }
+                }
+            } by {
+                if member != key { assert(rest.contains(member)); }
+            }
+        }
+    }
+
+    proof fn excludes_retired(
+        tracked &self, tracked current: &bitmap_inventory::current, slot: OccupationId,
+        tracked retired: &bitmap_inventory::samples,
+    )
+        requires
+            self.valid(), current.instance_id() == self.id(),
+            slot.returned_by(*retired),
+        ensures !((Revision { inventory: self.id(), snapshot: current.value() }).has_occupation(slot)),
+    {
+        if slot.inventory == self.id() {
+            self.machine.earlier_sample(retired.key(), retired.value(), current, retired);
+            assert(slot.birth < retired.value().revision);
+            assert(!retired.value().occupied.contains(slot.index));
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn reserve(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
         change: InventoryChange, tracked actor: SlotActor, tracked backing: &mut BackingState,
@@ -227,16 +304,45 @@ impl Inventory {
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked backing: &BackingState, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
         tracked floor: Option<&bitmap_inventory::samples>, tracked proposal: Option<&SponsoredProposal>,
+        debts: DebtLedger, tracked receipts: &Map<DebtKey, bitmap_inventory::samples>,
     ) -> (tracked observed: ProposalSample)
         requires
-            backing.1.1.1.1.instance_id() == backing.0.id(),
+            forall|key: DebtKey| #[trigger] debts.discharged.dom().contains(key) ==> {
+                let done = debts.discharged[key];
+                if done.bitmap_receipt().is_some() {
+                    &&& receipts.get(key) == done.bitmap_receipt()
+                    &&& done.units().occupation().returned_by(receipts[key])
+                } else {
+                    backing.1.1.1.1.0.value().covered(CountDebit::predecessor(done.units()))
+                }
+            },
+            backing.1.1.1.1.0.instance_id() == backing.0.id(),
+            BackingPred::accounted_raw(BackingPred::lane_accounts(*backing)),
             self.valid(), self.proposal_registry().is_some(),
             proposal.is_some() ==> self.owns_proposal(*proposal.unwrap()),
             self.proposal_registry().unwrap().0 == catalog.id(), parked.instance_id() == catalog.id(),
             backing.0.id() == self.proposal_registry().unwrap().1 && backing.1.0.instance_id() == backing.0.id(),
             floor.is_some() ==> floor.unwrap().instance_id() == self.id(),
         ensures
-            observed.accounts() == backing.1.1.1.1.value().accounts,
+            forall|key: MemberKey| #[trigger] backing.1.0.value().assigned.dom().contains(key) ==> {
+                let rows = backing.1.0.value();
+                let original = rows.assigned[key];
+                Revision::of(observed.records()).has_occupation(original.occupation()) ==> {
+                    if rows.unit_of(key).is_some() {
+                        &&& rows.counted_units().dom().contains(key)
+                        &&& same_member_units(original, rows.counted_units()[key])
+                    } else {
+                        backing.1.1.1.1.0.value().covered(CountDebit::member_only(key, original))
+                    }
+                }
+            },
+            forall|key: DebtKey| #[trigger] debts.discharged.dom().contains(key) ==> {
+                let done = debts.discharged[key];
+                Revision::of(observed.records()).has_occupation(done.units().occupation()) ==>
+                    backing.1.1.1.1.0.value().covered(CountDebit::predecessor(done.units()))
+            },
+            observed.accounts() == backing.1.1.1.1.0.value().accounts,
+            observed.accounts_raw(backing.1.1.1.0.value()),
             observed.records().instance_id() == self.id(),
             observed.records().key() == observed.records().value().revision,
             observed.records().value().valid(),
@@ -259,7 +365,53 @@ impl Inventory {
             let tracked sample = self.machine.sample_current(&state.0);
             let tracked proposals = state.1.0.1.tracked_borrow();
             observed = ProposalCustody::sampled_positions(proposals, backing, catalog, parked, sample, proposal);
+            self.member_charges(&state.0, backing, backing.1.0.value().assigned.dom());
+            let bad = debts.discharged.dom().filter(|key: DebtKey| {
+                let done = debts.discharged[key];
+                Revision::of(observed.records()).has_occupation(done.units().occupation()) &&
+                    !backing.1.1.1.1.0.value().covered(CountDebit::predecessor(done.units()))
+            });
+            if !bad.is_empty() {
+                let key = bad.choose();
+                assert(debts.discharged.dom().contains(key));
+                let done = debts.discharged[key];
+                assert(done.bitmap_receipt().is_some());
+                let tracked prior = receipts.tracked_borrow(key);
+                self.excludes_retired(&state.0, done.units().occupation(), prior);
+                assert(false);
+            }
+            assert forall|key: DebtKey| #[trigger] debts.discharged.dom().contains(key) implies {
+                let done = debts.discharged[key];
+                Revision::of(observed.records()).has_occupation(done.units().occupation()) ==>
+                    backing.1.1.1.1.0.value().covered(CountDebit::predecessor(done.units()))
+            } by { assert(!bad.contains(key)); }
             let records = sample.value();
+            let raw = BackingPred::raw_accounts(*backing);
+            let installed = observed.installed();
+            // A return may already have cleared the raw lane of another
+            // generation. Its sample precludes this one still being installed.
+            if !observed.accounts_raw(raw.lanes) {
+                let index = choose|index: nat| #[trigger] installed.dom().contains(index)
+                    && exists|actor: nat| #[trigger] observed.accounts()[installed[index].identity.key()].raw.contains(actor)
+                        && !observed.lane_at(index, actor, raw.lanes);
+                let slot = installed[index].occupation;
+                let id = installed[index].identity.key();
+                let actor = choose|actor: nat| #[trigger] observed.accounts()[id].raw.contains(actor)
+                    && !observed.lane_at(index, actor, raw.lanes);
+                assert(observed.installed_at_revision());
+                assert(raw.rows[id].occupation == slot);
+                if raw.returned_before(slot) {
+                    let key = choose|key: Ghost<OccupationId>| #[trigger] raw.returns.dom().contains(key) && key@ == slot;
+                    let tracked retired = backing.1.1.1.1.1.tracked_borrow(key);
+                    self.machine.earlier_sample(retired.key(), retired.value(), &state.0, retired);
+                    assert(slot.birth < retired.value().revision);
+                    assert(!retired.value().occupied.contains(index));
+                    assert(false);
+                }
+                assert(raw.active(id, actor));
+                assert(raw.witnessed(id, actor));
+                assert(false);
+            }
             let rejected = backing.1.0.value().rejected;
             if !observed.complete(rejected) {
                 let index = choose|index: nat| #[trigger] records.occupied.contains(index)

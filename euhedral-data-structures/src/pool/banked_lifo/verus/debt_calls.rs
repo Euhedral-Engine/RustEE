@@ -16,7 +16,8 @@ use vstd::tokens::InstanceId;
 use super::super::custody::{DebtPaymentDone, DebtReleaseSeal};
 use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::backings::{
-    BackingPred, BackingState, FirstPosition, FirstPositionKind, FirstPositionTicket,
+    BackingPred, BackingState, DebtLink, DebtStart, FirstPosition, FirstPositionKind,
+    FirstPositionTicket,
 };
 
 use super::super::record::NO_DEBT;
@@ -135,7 +136,7 @@ pub type DebtKey = (InstanceId, nat);
 pub type DebtCommitted = debt_storage::committed;
 pub(in crate::pool::banked_lifo) type DebtPayment = debt_storage::paying;
 pub(in crate::pool::banked_lifo) type DebtDischarged = debt_storage::discharged;
-pub type DebtState = (debt_storage::Instance, debt_storage::state);
+pub type DebtState = (debt_storage::Instance, (debt_storage::state, DebtLink));
 pub type DebtInvariant = ObjectiveInvariant<(InstanceId, InstanceId, InstanceId), DebtState, DebtCustody>;
 
 pub ghost struct DebtInstall {
@@ -318,8 +319,8 @@ pub struct DebtCustody;
 
 impl InvariantPredicate<(InstanceId, InstanceId, InstanceId), DebtState> for DebtCustody {
     open spec fn inv(key: (InstanceId, InstanceId, InstanceId), state: DebtState) -> bool {
-        state.0.id() == key.1 && state.1.instance_id() == key.1 && state.0.registry() == key.0
-            && state.0.backing() == key.2
+        state.0.id() == key.1 && state.1.0.instance_id() == key.1 && state.0.registry() == key.0
+            && state.0.backing() == key.2 && state.1.1.instance_id() == key.2 && state.1.1.value() == key.1
     }
 }
 
@@ -637,21 +638,23 @@ pub open spec fn paid_matches(key: DebtKey, origin: DebtOrigin, exchange: ref_mo
 
 impl DebtCustody {
     pub(in crate::pool::banked_lifo) proof fn project_ledger(tracked state: &DebtState)
-        requires state.0.id() == state.1.instance_id(),
-        ensures state.1.value().registered(state.0.registry()),
+        requires state.0.id() == state.1.0.instance_id(),
+        ensures state.1.0.value().registered(state.0.registry()),
     {
-        state.0.registered_ledger(&state.1);
+        state.0.registered_ledger(&state.1.0);
     }
 
-    pub(in crate::pool::banked_lifo) proof fn initialize(registry: InstanceId, backing: InstanceId, namespace: int)
+    pub(in crate::pool::banked_lifo) proof fn initialize(registry: InstanceId, backing: InstanceId, namespace: int, tracked startup: DebtStart)
         -> (tracked custody: DebtInvariant)
+        requires startup.0.id() == backing, startup.1.instance_id() == backing,
         ensures custody.constant().0 == registry, custody.constant().2 == backing, custody.namespace() == namespace,
     {
         let tracked (Tracked(instance), Tracked(state), _, _, _) =
             debt_storage::Instance::start(registry, backing, Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost key = (registry, instance.id(), backing);
-        ObjectiveInvariant::new(key, (instance, state), namespace)
+        let tracked link = startup.0.register_debt(instance.id(), startup.1);
+        ObjectiveInvariant::new(key, (instance, (state, link)), namespace)
     }
 
     pub(in crate::pool::banked_lifo) proof fn deposit(
@@ -684,45 +687,45 @@ impl DebtCustody {
             candidate: candidate.value(), install: commit, previous: commit.previous,
             amount: (commit.available + 2) as u64, view: commit.finished, units: predecessor,
         };
-        if state.1.value().origins.dom().contains(key) {
-            let tracked original = state.0.draft_for(key, state.1.value().drafts[key], &state.1);
+        if state.1.0.value().origins.dom().contains(key) {
+            let tracked original = state.0.draft_for(key, state.1.0.value().drafts[key], &state.1.0);
             candidate.original.unique(original);
             assert(false);
         }
-        state.0.deposit(key, origin, predecessor, candidate, &mut state.1, (predecessor, candidate.ticket), candidate.original)
+        state.0.deposit(key, origin, predecessor, candidate, &mut state.1.0, (predecessor, candidate.ticket), candidate.original)
     }
 
     pub(in crate::pool::banked_lifo) proof fn observe(
         tracked state: &DebtState, key: DebtKey,
     ) -> (tracked commit: DebtCommitted)
-        requires state.0.id() == state.1.instance_id(), state.1.value().origins.dom().contains(key),
+        requires state.0.id() == state.1.0.instance_id(), state.1.0.value().origins.dom().contains(key),
         ensures
             commit.instance_id() == state.0.id(), commit.key() == key,
-            commit.value() == state.1.value().origins[key], commit.value().installed(),
+            commit.value() == state.1.0.value().origins[key], commit.value().installed(),
     {
-        let tracked commit = state.0.observe(key, state.1.value().origins[key], &state.1);
+        let tracked commit = state.0.observe(key, state.1.0.value().origins[key], &state.1.0);
         Self::confirm(state, &commit);
         commit
     }
 
     pub(in crate::pool::banked_lifo) proof fn confirm(tracked state: &DebtState, tracked commit: &DebtCommitted)
-        requires state.0.id() == state.1.instance_id() && state.0.id() == commit.instance_id(),
+        requires state.0.id() == state.1.0.instance_id() && state.0.id() == commit.instance_id(),
         ensures
-            state.1.value().origins.get(commit.key()) == Some(commit.value()),
+            state.1.0.value().origins.get(commit.key()) == Some(commit.value()),
             commit.value().valid(commit.key(), state.0.registry()),
     {
-        state.0.confirmation(commit.key(), commit.value(), &state.1, commit);
+        state.0.confirmation(commit.key(), commit.value(), &state.1.0, commit);
     }
 
     pub(in crate::pool::banked_lifo) proof fn payment<'a>(
         tracked state: &'a DebtState, tracked commit: &'a DebtCommitted,
     ) -> (tracked paid: &'a ref_model::exchanges)
         requires
-            state.0.id() == state.1.instance_id() && state.0.id() == commit.instance_id(),
-            state.1.value().paid.dom().contains(commit.key()),
+            state.0.id() == state.1.0.instance_id() && state.0.id() == commit.instance_id(),
+            state.1.0.value().paid.dom().contains(commit.key()),
         ensures paid_matches(commit.key(), commit.value(), *paid),
     {
-        state.0.payment(commit.key(), commit.value(), state.1.value().paid[commit.key()], &state.1, commit)
+        state.0.payment(commit.key(), commit.value(), state.1.0.value().paid[commit.key()], &state.1.0, commit)
     }
 
     /// Every observer of the completed exchange can recover the winning
@@ -731,41 +734,41 @@ impl DebtCustody {
         tracked state: &DebtState, key: DebtKey, tracked receipt: &DebtAcknowledgment,
     )
         requires
-            state.0.id() == state.1.instance_id(),
-            state.1.value().origins.dom().contains(key), receipt.matches(key),
-        ensures state.1.value().paid.dom().contains(key),
+            state.0.id() == state.1.0.instance_id(),
+            state.1.0.value().origins.dom().contains(key), receipt.matches(key),
+        ensures state.1.0.value().paid.dom().contains(key),
     {
-        if !state.1.value().paid.dom().contains(key) {
-            let tracked pending = state.0.unpaid_at(key, &state.1);
+        if !state.1.0.value().paid.dom().contains(key) {
+            let tracked pending = state.0.unpaid_at(key, &state.1.0);
             receipt.model.excludes_unpaid(key.1, &pending.1, &receipt.paid);
         }
     }
 
     pub(in crate::pool::banked_lifo) proof fn confirm_payment(tracked state: &DebtState, tracked payment: &DebtPayment)
-        requires state.0.id() == state.1.instance_id() && state.0.id() == payment.instance_id(),
+        requires state.0.id() == state.1.0.instance_id() && state.0.id() == payment.instance_id(),
         ensures
-            state.1.value().paying.get(payment.key()) == Some(payment.value()),
-            state.1.value().paid.dom().contains(payment.key()),
+            state.1.0.value().paying.get(payment.key()) == Some(payment.value()),
+            state.1.0.value().paid.dom().contains(payment.key()),
     {
-        state.0.checkout(payment.key(), payment.value(), &state.1, payment);
+        state.0.checkout(payment.key(), payment.value(), &state.1.0, payment);
     }
 
     pub(in crate::pool::banked_lifo) proof fn confirm_discharge(
         tracked state: &DebtState, tracked receipt: &DebtDischarged,
     )
-        requires state.0.id() == state.1.instance_id(), receipt.instance_id() == state.0.id(),
-        ensures state.1.value().discharged.get(receipt.key()) == Some(receipt.value()),
+        requires state.0.id() == state.1.0.instance_id(), receipt.instance_id() == state.0.id(),
+        ensures state.1.0.value().discharged.get(receipt.key()) == Some(receipt.value()),
     {
-        let tracked _ = state.0.settled_seal(receipt.key(), receipt.value(), &state.1, receipt);
+        let tracked _ = state.0.settled_seal(receipt.key(), receipt.value(), &state.1.0, receipt);
     }
 
     pub(in crate::pool::banked_lifo) proof fn settled_bitmap(
         tracked state: &DebtState, tracked receipt: &DebtDischarged,
     ) -> (tracked sample: Option<bitmap_inventory::samples>)
-        requires state.0.id() == state.1.instance_id(), receipt.instance_id() == state.0.id(),
+        requires state.0.id() == state.1.0.instance_id(), receipt.instance_id() == state.0.id(),
         ensures sample == receipt.value().bitmap_receipt(),
     {
-        let tracked seal = state.0.settled_seal(receipt.key(), receipt.value(), &state.1, receipt);
+        let tracked seal = state.0.settled_seal(receipt.key(), receipt.value(), &state.1.0, receipt);
         seal.clone_bitmap_sample()
     }
 
@@ -774,7 +777,7 @@ impl DebtCustody {
         tracked payment: DebtPayment, tracked seal: DebtReleaseSeal,
     ) -> (tracked completed: (DebtDischarged, Option<SlotActor>))
         requires
-            old(state).0.id() == old(state).1.instance_id(),
+            old(state).0.id() == old(state).1.0.instance_id(),
             payment.instance_id() == old(state).0.id(),
             BackingPred::well_formed(*old(backing), old(state).0.backing()),
             seal.instance_id() == payment.instance_id(),
@@ -782,8 +785,8 @@ impl DebtCustody {
             payment.value().actor == seal.done().actor(),
             seal.bitmap_sample() == seal.done().bitmap_receipt(), seal.charged(old(state).0.backing()),
         ensures
-            final(state).0 == old(state).0, final(state).1.instance_id() == old(state).1.instance_id(),
-            final(state).1.value().paying == old(state).1.value().paying.remove(payment.key()),
+            final(state).0 == old(state).0, final(state).1.1 == old(state).1.1, final(state).1.0.instance_id() == old(state).1.0.instance_id(),
+            final(state).1.0.value().paying == old(state).1.0.value().paying.remove(payment.key()),
             completed.0.instance_id() == payment.instance_id(),
             completed.0.key() == payment.key(), completed.0.value() == seal.done(),
             completed.1 == payment.value().actor,
@@ -793,9 +796,9 @@ impl DebtCustody {
         let key = payment.key();
         let actor = payment.value().actor;
         BackingPred::project_rejected_census(*backing);
-        state.0.checkout(key, payment.value(), &state.1, &payment);
+        state.0.checkout(key, payment.value(), &state.1.0, &payment);
         let tracked (Tracked(receipt), Tracked(mut returned)) =
-            state.0.discharge(key, seal, actor, &mut state.1, payment, seal);
+            state.0.discharge(key, seal, actor, &mut state.1.0, payment, seal);
         let tracked actor = if actor.is_some() {
             let tracked ticket = returned.tracked_remove(key);
             Some(backing.0.return_first_position(&mut backing.1.0, ticket))

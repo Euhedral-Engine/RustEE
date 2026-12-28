@@ -453,7 +453,7 @@ impl TaggedHead {
                             step.load_message_view, caller, step.store_message_view, &mut registered);
                         let ghost tip = updated.tip();
                         self.rooted_chain.borrow().put(updated, &mut chain, updated);
-                        let tracked (mut retired, draft, escrow) = self.record_roots.borrow().edit_root(&mut records, encoding, registry,
+                        let tracked (mut retired, draft, mut escrow) = self.record_roots.borrow().edit_root(&mut records, encoding, registry,
                             previous, next, action, proposal, tip, step.load_message_view, step.store_message_view, &mut registered);
                         let tracked mut committed = None;
                         let tracked mut ready_actor = None;
@@ -467,12 +467,13 @@ impl TaggedHead {
                                 encoding, available: previous.0, previous: previous.1, previous_origin,
                                 before, after: point, event: step, entered: caller, finished: vs@,
                             };
-                            let tracked (receipt, idle) = settle_predecessor(
+                            let tracked (receipt, idle, _link) = settle_predecessor(
                                 debts, self.record_roots.borrow(), &mut records, &mut registered,
                                 proposal, retired, push_pin, escrow, catalog, install, debt_credit, escrow_credit,
                             );
                             ready_actor = idle;
                             retired = None;
+                            escrow = None;
                             if prior.publication().is_some() {
                                 let publication = prior.publication().unwrap();
                                 assert(registered_publication(publication, key.10.1));
@@ -522,7 +523,7 @@ impl TaggedHead {
                             proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &mut registered,
                             proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action,
                             key, previous, next, tip.0, raw_actor, backing.constant(), backing.namespace(),
-                            effect, previous_chain, updated, actors, ready_actor, actor_credit, clearing, retired,
+                            effect, previous_chain, updated, actors, ready_actor, actor_credit, clearing, retired, escrow,
                         );
 
                         assert(actors.1.value().unwrap().1.dom().len() == next.0);
