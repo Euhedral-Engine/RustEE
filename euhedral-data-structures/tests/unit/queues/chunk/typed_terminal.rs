@@ -98,6 +98,9 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
     let tracked mut window = window;
     let ghost stamped = FrontMessage { stamp: release.timestamp, word: message, message: release.message_view };
     record_publication(before, first, empty_first.0, vacancy, stamped);
+    before.covers_initial(empty_first.0, vacancy, empty_first.1, empty_first.1);
+    before.preserves_prefix(first, empty_first.0, empty_first.1, message, release.timestamp, release.message_view);
+    second.0.covers_initial(second.1@.0, vacancy, second.1@.1, second.1@.1);
     let tracked _role = window.release_slot(key, full, &first, before, message, release, reservation);
     let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen, taken: false, republished: false, front_parked: false });
     let ghost physical = PhysicalKey {

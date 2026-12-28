@@ -39,6 +39,7 @@ broadcast use group_view_history;
         acquired.acquired_from(publication, old(seen)@),
         publication.recorded_by(*old(tag)), publication.marker() == LINK,
         sees_latest(*old(tag), old(seen)@, publication.receipt().timestamp),
+        old(tag).covers_messages(publication.receipt().timestamp, old(seen)@),
     ensures
         successor == staged.custody().pointer(),
         traversal.0@ == staged.custody(),
@@ -48,6 +49,7 @@ broadcast use group_view_history;
         final(tag).loc() == old(tag).loc(), traversal.1@.order == Ordering::Relaxed,
         final(tag).hist().get_value(traversal.1@.timestamp) == Some(EMPTY),
         final(tag).hist().is_max_timestamp(traversal.1@.timestamp),
+        final(tag).covers_messages(traversal.1@.timestamp, final(seen)@),
         final(seen)@.contains(final(tag).hist().thread_view(traversal.1@.timestamp)),
         final(tag).get_timestamp(final(seen)@) matches Some(latest) && traversal.1@.timestamp <= latest,
         final(next).loc() == old(next).loc(), traversal.2@.order == Ordering::Relaxed,
@@ -85,6 +87,7 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
         let ghost followed = reset_right;
         let ghost followed_view = seen@;
         tag.get_timestamp_monotonic(seen@, before_follow);
+        tag.covers_later(publication.receipt().timestamp, before_follow, seen@);
     }
     let _clear = verus_exec_expr! { unsafe {
         slot.clear_followed_link(Tracked(tag), Tracked(seen), Ghost(reset_right.link_receipt()))
@@ -102,6 +105,7 @@ pub(super) fn follow_and_clear(chunk: &Chunk<u64>, slot: &TaggedSlot<u64>) -> *m
         owner.expose_allocation_identity();
         assert(tag.hist().get_value(cleared.timestamp) == Some(EMPTY));
         tag.get_timestamp_monotonic(seen@, after_clear);
+        tag.covers_later(cleared.timestamp, after_clear, seen@);
         ThreadView::contains_trans(seen@, after_clear, followed_view);
         ThreadView::contains_trans(seen@, followed_view, owner.initialized_at());
         assert(tag.hist().thread_view(cleared.timestamp) == cleared.message_view);

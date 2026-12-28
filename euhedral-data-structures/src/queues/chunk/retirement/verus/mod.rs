@@ -12,7 +12,7 @@ use crate::queues::chunk::tagged_allocation::{
 };
 use crate::queues::chunk::tagged_payload::physical::{PublicationParts, TaggedCell, records};
 use crate::queues::chunk::{Chunk, EMPTY, FULL, LINK};
-use crate::queues::verus::front_history::FrontMessage;
+use crate::queues::verus::front_history::{FrontMessage, visible_front};
 use crate::queues::verus::growing_physical::life::{Hold, Life, LifeKey, Reader};
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history, load_acquire};
@@ -133,6 +133,7 @@ pub(in crate::queues::chunk) proof fn read_tagged_link<T>(
         out.2.loc() == slots[life.key.index(life.consumed) as int].link_location(),
         TaggedSlot::<T>::link_vacancy() == EMPTY,
         sees_latest(out.2, seen@, acquired.receipt().timestamp),
+        out.2.covers_messages(acquired.receipt().timestamp, seen@),
         TaggedSlot::<T>::slots_vacant_but(slots, out.0, life.key.index(life.consumed)),
         TaggedSlot::<T>::vacancy_view(out.0) == seen@,
         TaggedSlot::<T>::link_cell_vacant(slots, life.key.index(life.consumed), out.1),
@@ -144,6 +145,7 @@ pub(in crate::queues::chunk) proof fn read_tagged_link<T>(
     life.slot_words(link);
     let ghost key = tagged_key(slots, life.key.first, life.key.initial, life.key.registry, reader.id());
     let tracked guarded = life.read_link(reader, acquired.receipt(), start, seen@, LINK);
+    visible_front(guarded.points[link], guarded.empties[link], EMPTY, guarded.message, seen@, seen@);
     assert forall |i: usize, e: TaggedCell<T>, a: ThreadView, b: ThreadView|
         #[trigger] (key.vacant)(i, e, a) && #[trigger] b.contains(a)
         implies (key.vacant)(i, e, b) by {
