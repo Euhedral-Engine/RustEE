@@ -127,12 +127,11 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
 #[test]
 fn the_shared_and_local_reservations_issue_one_strong_tail_update() {
     use super::rules::cleanup_effect_problems;
-    use super::workspace::workspace;
-    use std::fs;
+    use super::workspace::{read_source, workspace};
 
     let dir = "euhedral-data-structures/src/queues/sp_access";
     let path = format!("{dir}/native.rs");
-    let source = fs::read_to_string(workspace().join(&path)).unwrap();
+    let source = read_source(&workspace().join(&path));
     let update = "($word).0.compare_exchange($current, $next, Ordering::AcqRel, Ordering::Relaxed, Tracked($view), Tracked($point))";
     assert_eq!(source.matches(update).count(), 1);
     assert!(cleanup_effect_problems(&path, &tokens(&source)).is_empty());
@@ -152,7 +151,7 @@ fn the_shared_and_local_reservations_issue_one_strong_tail_update() {
     }
     for file in ["multi_producer", "shared_claim"] {
         let path = format!("{dir}/native/{file}.rs");
-        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let source = read_source(&workspace().join(&path));
         assert!(cleanup_effect_problems(&path, &tokens(&source)).is_empty());
         for changed in [
             source.replace("claim_tail_word!", "other!"),
@@ -174,8 +173,7 @@ fn the_shared_and_local_reservations_issue_one_strong_tail_update() {
 #[test]
 fn an_ordinary_reservation_uses_its_own_three_reads_and_the_shared_claim() {
     use super::rules::cleanup_effect_problems;
-    use super::workspace::workspace;
-    use std::fs;
+    use super::workspace::{read_source, workspace};
 
     for (name, method, from, to) in [
         (
@@ -258,7 +256,7 @@ fn an_ordinary_reservation_uses_its_own_three_reads_and_the_shared_claim() {
         ),
     ] {
         let path = format!("euhedral-data-structures/src/queues/{name}.rs");
-        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let source = read_source(&workspace().join(&path));
         assert!(cleanup_effect_problems(&path, &tokens(&source)).is_empty());
         assert_eq!(source.matches(from).count(), 1);
         let changed = source.replace(from, to);
