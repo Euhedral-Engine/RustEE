@@ -25,6 +25,9 @@ the allocation, field identity, and visibility needed for the next access.
 
 A checked preparation reserves the address and link together. It cannot
 reserve an address or link already in the list or in another pending offer.
+Exclusive access identifies the available addresses and fields, so the
+caller can establish preparation for a fresh pair. With shared access,
+the push guarantee begins when preparation returns its reservation.
 A caller that has recovered a node and observed the closing write can
 present that receipt to prove an immediate refusal
 without reserving it again. Preparation and receipts add no runtime checks.
@@ -34,9 +37,12 @@ acquired permissions for every published link. Each pointer update carries
 the preceding publication as well as the new link. Native comparison uses
 addresses. The head history associates each address with the submitted
 pointer's provenance and the identity of its link field. The first close
-freezes these associations. Each step returns that pointer once, newest
-first, with the lease for its own link. The remaining nodes keep their
-original links.
+freezes these associations. Traversal returns each pointer once, newest
+first. The remaining nodes keep their original links. The checked
+`next_owned` operation also returns the lease for the removed node's
+link. The ordinary iterator returns only the pointer and drops the
+proof of ownership.
+
 The traversal borrows the link before changing the cursor, so an unwind in
 the caller's link accessor leaves the list valid. The caller must iterate the
 list to recover every node. Only an exhausted winning traversal can certify
