@@ -717,7 +717,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         proof! {
             queue.expose_consumption();
             queue.bind_arc();
-            queue.core.bounded_shared_consumption();
             queue.expose_spsc_ready();
             queue.expose_mp_ready();
             queue.bound_free_start_at_core(requested, &prepared);
@@ -1055,7 +1054,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.expose_consumption();
             out.2.expose_consumption(None);
             out.0.bind_arc();
-            out.0.core.bounded_shared_consumption();
             out.0.producer_binding_fact(&out.1);
             out.0.consumer_binding_fact(&out.2);
             out.0.producer_origin(&out.1);
@@ -1116,8 +1114,12 @@ impl<T, C: Role> Queue<T, Multi, C, TaggedSlot<T>> {
     /// Creates a bounded multi-producer handle pair together with its verified shared access invariant.
     #[inline]
     #[verus_spec(out =>
-        requires 1 <= capacity < MAX_SIZE,
+        with Ghost(reserve): Ghost<bool> -> issued: Tracked<Option<McIdle>>
+        requires 1 <= capacity < MAX_SIZE, reserve ==> C::MULTI,
         ensures
+            out.0.permits_shared(None) == !reserve,
+            issued@.is_some() == reserve,
+            issued@ matches Some(idle) ==> out.0.reserved_consumption(idle) && idle.published() == 0,
             out.0.queue_id() == out.1.queue_id(),
             out.2@@.queue_id() == out.1.queue_id(),
             out.2@@.capacity() == capacity,
@@ -1140,9 +1142,10 @@ impl<T, C: Role> Queue<T, Multi, C, TaggedSlot<T>> {
             let tracked prepared;
             let tracked shared;
             let tracked fresh;
+            let tracked idle;
         }
         let mut core = {
-            proof_with! { Ghost(C::MULTI), Ghost(_namespace@) => (Tracked(raw_producer), Tracked(raw_producer_seen), Tracked(raw_consumer), Tracked(raw_consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+            proof_with! { Ghost(C::MULTI), Ghost(_namespace@), Ghost(reserve) => (Tracked(raw_producer), Tracked(raw_producer_seen), Tracked(raw_consumer), Tracked(raw_consumer_seen), Tracked(start), Tracked(pending), Tracked(access), Tracked(idle)) }
             Core::bounded_for_mp_pair(capacity, !C::MULTI)
         };
         {
@@ -1188,10 +1191,12 @@ impl<T, C: Role> Queue<T, Multi, C, TaggedSlot<T>> {
             _queue.bind_queue_fields();
             _queue.producer_origin(&producer);
             _queue.consumer_origin(&consumer);
+            consumer.expose_consumption(None);
             consumer.expose_mp_ready(shared@.consumer_id());
             shared@.expose_producer_match(&producer);
             shared@.expose_consumer_match(&consumer);
         }
+        proof_with! { |= Tracked(idle) }
         (
             consumer,
             producer,

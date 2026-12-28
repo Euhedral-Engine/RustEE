@@ -82,6 +82,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             !final(reader)@.parked,
             final(reader)@.at_published_head(),
             old(reader)@.published <= final(reader)@.published,
+            final(reader)@.published == old(reader)@.published + (if out.0.is_some() { 1int } else { 0int }),
             final(view)@.contains(final(reader)@.seen),
             *read_cred is Fresh ==> out.0.is_none(),
             out.1@.ledger == access.ledger_id(),

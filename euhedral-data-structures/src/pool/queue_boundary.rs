@@ -20,6 +20,8 @@ pub(super) use crate::queues::pool_types::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::{MAX_SIZE, rounded_slots};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::resource::Loc;
 use vstd::tokens::InstanceId;
 
@@ -75,7 +77,7 @@ impl<T> QueueAccess<T> {
     }
 
     pub(super) closed spec fn matches_consumer<C: Role>(&self, consumer: &Consumer<T, C>) -> bool {
-        self.shared@@.matches_consumer(consumer)
+        self.shared@@.matches_consumer(consumer) && consumer.permits_shared(None)
     }
 
     pub(super) closed spec fn witnesses_empty_front(
@@ -151,26 +153,36 @@ type ObservedClear<T> = (bool, Ghost<SharedClear<T>>, Ghost<Option<ReadBatch<T>>
 #[allow(clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
 type BoundedRoles<T, C> = (Consumer<T, C>, Producer<T, Multi>, QueueAccess<T>, Tracked<QueueFresh>);
 
+} // verus!
+
 #[inline]
-pub(super) fn bounded_pair<T, C: Role>(capacity: usize, Ghost(namespace): Ghost<int>)
-    -> ((consumer, producer, access, fresh): BoundedRoles<T, C>)
+#[verus_verify]
+#[verus_spec(out =>
     requires 1 <= capacity <= MAX_CAPACITY, capacity == rounded_slots(capacity as u64),
     ensures
-        consumer_id(consumer) == producer_id(producer),
-        access.id() == producer_id(producer),
-        access.capacity() == capacity,
-        access.namespace() == namespace,
-        access.matches_producer(&producer),
-        access.matches_consumer(&consumer),
-        fresh@.id() == access.credential(),
-{
-    proof {
+        consumer_id(out.0) == producer_id(out.1),
+        out.2.id() == producer_id(out.1),
+        out.2.capacity() == capacity,
+        out.2.namespace() == namespace@,
+        out.2.matches_producer(&out.1),
+        out.2.matches_consumer(&out.0),
+        out.3@.id() == out.2.credential(),
+)]
+pub(super) fn bounded_pair<T, C: Role>(
+    capacity: usize,
+    namespace: Ghost<int>,
+) -> BoundedRoles<T, C> {
+    proof! {
         assert(MAX_CAPACITY < MAX_SIZE) by (compute);
     }
-    let (consumer, producer, shared, fresh) =
-        Queue::<T, Multi, C>::bounded_mp_pair(capacity, Ghost(namespace));
+    let (consumer, producer, shared, fresh) = {
+        proof_with! { Ghost(false) => _ }
+        Queue::<T, Multi, C>::bounded_mp_pair(capacity, namespace)
+    };
     (consumer, producer, QueueAccess { shared }, fresh)
 }
+
+verus! {
 
 #[inline]
 pub(super) fn offer<T>(
@@ -270,8 +282,10 @@ pub(super) fn poll<T>(
     opens_invariants [_access.namespace(), consumer_claim_namespace()]
     no_unwind
 {
-    let (item, observed, owned, Ghost(empty_read)) = consumer.poll_bounded_tagged(
-        Tracked(_access.shared.borrow().borrow()), Tracked(read),
+    let tracked mut current = ViewSeen::new();
+    let (item, observed, owned, Ghost(empty_read), _) = consumer.poll_bounded_tagged(
+        Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(None),
+        Tracked(&mut current), Tracked(None),
     );
     proof {
         if let Some(witness) = empty_read {
@@ -334,7 +348,7 @@ pub(super) fn clear_shared_batch<T>(
     opens_invariants any
 {
     let (cleared, batch, Ghost(empty_read)) = consumer.clear_bounded_single(
-        Tracked(_access.shared.borrow().borrow()), Tracked(read),
+        Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(None),
     );
     let ghost observed = SharedClear {
         queue: consumer_id(*consumer),

@@ -146,3 +146,10 @@ multi-producer, and stationary bounded multi-producer protocols. Implicit Drop
 of `ConsumerLock`, `HeadCommit`, `BoundedHeadCommit`, and `Core` during unwind
 or final destruction lives in the pinned trusted module
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs).
+
+The bounded multi-producer pair can reserve the same permission at
+construction. A fresh read right excludes prior offers. A poll with both
+rights must acquire the consumer and read the first slot as vacant. It
+returns the permission at position zero. [The bounded client](../../tests/unit/queues/core/mp_custody.rs)
+checks the slot observation as well as the returned permission. The normal
+shared pair permits every consumer to attempt a claim.

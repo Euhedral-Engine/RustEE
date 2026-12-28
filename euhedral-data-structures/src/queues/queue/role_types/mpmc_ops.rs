@@ -9,11 +9,13 @@ use crate::queues::chunk::bounded_mp_types::{
     BoundedMpAccess, EmptyFrontRead, OwnsOccurrence, QueueRead, QueueShared, ReadBatch, Refusal,
     Reservation,
 };
+use crate::queues::consumer_claim::{Checkout, McIdle};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{claim_namespace, close_mc_reader, open_mc_reader};
 use crate::queues::core::consumer_lock::finish_consumer_lock;
+use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;
 
 verus! {
@@ -34,6 +36,7 @@ pub(crate) type BoundedPollResult<T, S> = (
     Ghost<Option<ReadBatch<T>>>,
     Tracked<Option<OwnsOccurrence<T>>>,
     Ghost<Option<EmptyFrontRead<<S as crate::queues::chunk::bounded_mp_slot::LinkWord>::MarkerWord>>>,
+    Tracked<Option<McIdle>>,
 );
 
 #[allow(dead_code, private_bounds, private_interfaces, clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
@@ -133,11 +136,23 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
         &self,
         Tracked(access): Tracked<&BoundedMpAccess<T, TaggedSlot<T>>>,
         Tracked(read_cred): Tracked<QueueRead<'_>>,
+        Tracked(extra): Tracked<Option<&Checkout>>,
+        Tracked(current): Tracked<&mut ViewSeen>,
+        Tracked(idle): Tracked<Option<McIdle>>,
     ) -> (out: BoundedPollResult<T, TaggedSlot<T>>)
         requires
+            idle.is_none() ==> self.permits_shared(extra),
+            idle matches Some(token) ==> self.reserved_consumption(token),
             access.matches_multi_consumer(self),
             read_cred.id() == access.credential_id(),
         ensures
+            out.4@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& out.1@.is_some()
+                &&& self.reserved_consumption(out.4@.unwrap())
+                &&& out.4@.unwrap().published() == token.published() + (if out.0.is_some() { 1int } else { 0int })
+            },
+            final(current)@.contains(old(current)@),
             read_cred is Fresh ==> out.0.is_none(),
             out.1@ matches Some(batch) ==> batch.ledger == access.ledger_id(),
             out.1@ is None ==> out.0 is None && out.3@ is None,
@@ -158,15 +173,15 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
             access.expose_multi_consumer_match(self);
             self.expose_mp_ready(access.consumer_id());
             access.expose_key();
+            self.expose_consumption(extra);
         }
-        proof {
-            self.bind_arc();
-            self.core.bounded_shared_consumption();
-            self.expose_consumption(None);
-        }
-        let (acquired, Tracked(right_opt), Tracked(_refused)) = self.try_take_claim(Tracked(None));
+        let ghost before = current@;
+        let (acquired, Tracked(right_opt), Tracked(_refused), Tracked(mut exclusive)) = self.try_take_claim(
+            Tracked(extra), Tracked(*current), Tracked(idle),
+        );
         if !acquired {
-            return (None, Ghost(None), Tracked(None), Ghost(None));
+            proof { ThreadView::contains_refl(before); }
+            return (None, Ghost(None), Tracked(None), Ghost(None), Tracked(None));
         }
         let tracked (claim, mut view, mut physical, Ghost(head_id)) =
             open_mc_reader(right_opt.tracked_unwrap(), self.arc().claim_flag());
@@ -184,8 +199,18 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
             }
         }
         let tracked returned = close_mc_reader(claim, view, physical, head_id, self.arc().claim_flag());
-        let _released = self.release_claim_right(Tracked(returned));
-        (item, Ghost(Some(batch)), Tracked(owned), Ghost(empty_read))
+        let _released = self.release_claim_right(Tracked(returned), Tracked(&mut view), Tracked(&mut exclusive));
+        let tracked next_idle = if exclusive.is_some() {
+            Some(McIdle::after_release(exclusive.tracked_unwrap(), view, _released.get()))
+        } else {
+            None
+        };
+        proof {
+            ThreadView::contains_trans(view@, returned.1@, orig_view);
+            ThreadView::contains_trans(view@, orig_view, before);
+            *current = view;
+        }
+        (item, Ghost(Some(batch)), Tracked(owned), Ghost(empty_read), Tracked(next_idle))
     }
 }
 
@@ -198,8 +223,10 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
         &self,
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
         Tracked(read_cred): Tracked<QueueRead<'_>>,
+        Tracked(extra): Tracked<Option<&Checkout>>,
     ) -> (out: BoundedPollResult<T, S>)
         requires
+            self.permits_shared(extra),
             access.matches_core(&self.arc()),
             self.shared_mp_ready(access.consumer_id()),
             read_cred.id() == access.credential_id(),
@@ -231,14 +258,11 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             self.expose_mp_ready(access.consumer_id());
             access.expose_key();
         }
-        proof {
-            self.bind_arc();
-            self.core.bounded_shared_consumption();
-            self.expose_consumption(None);
-        }
-        let (acquired, Tracked(right_opt), Tracked(_refused)) = self.try_take_claim(Tracked(None));
+        let (acquired, Tracked(right_opt), Tracked(_refused), Tracked(mut exclusive)) = self.try_take_claim(
+            Tracked(extra), Tracked(ViewSeen::new()), Tracked(None),
+        );
         if !acquired {
-            return (None, Ghost(None), Tracked(None), Ghost(None));
+            return (None, Ghost(None), Tracked(None), Ghost(None), Tracked(None));
         }
         let tracked (claim, mut view, mut physical, Ghost(head_id)) =
             open_mc_reader(right_opt.tracked_unwrap(), self.arc().claim_flag());
@@ -253,8 +277,8 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             ThreadView::contains_trans(view@, orig_view, claim@.2);
         }
         let tracked returned = close_mc_reader(claim, view, physical, head_id, self.arc().claim_flag());
-        let _released = self.release_claim_right(Tracked(returned));
-        (item, Ghost(Some(batch)), Tracked(owned), Ghost(empty_read))
+        let _released = self.release_claim_right(Tracked(returned), Tracked(&mut view), Tracked(&mut exclusive));
+        (item, Ghost(Some(batch)), Tracked(owned), Ghost(empty_read), Tracked(None))
     }
 
     /// Acquires the multi-consumer lock once without blocking and drains published items until empty.
@@ -266,8 +290,10 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
         &self,
         Tracked(access): Tracked<&BoundedMpAccess<T, S>>,
         Tracked(read_cred): Tracked<QueueRead<'_>>,
+        Tracked(extra): Tracked<Option<&Checkout>>,
     ) -> (out: BoundedSharedClearResult<T, S>)
         requires
+            self.permits_shared(extra),
             access.matches_multi_consumer(self),
             read_cred.id() == access.credential_id(),
         ensures
@@ -287,12 +313,9 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             self.expose_mp_ready(access.consumer_id());
             access.expose_key();
         }
-        proof {
-            self.bind_arc();
-            self.core.bounded_shared_consumption();
-            self.expose_consumption(None);
-        }
-        let (acquired, Tracked(right_opt), Tracked(_refused)) = self.try_take_claim(Tracked(None));
+        let (acquired, Tracked(right_opt), Tracked(_refused), _) = self.try_take_claim(
+            Tracked(extra), Tracked(ViewSeen::new()), Tracked(None),
+        );
         if !acquired {
             return (false, Ghost(None), Ghost(None));
         }

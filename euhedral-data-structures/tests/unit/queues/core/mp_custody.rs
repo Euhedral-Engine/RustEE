@@ -5,12 +5,15 @@
 mod mp_live;
 
 use crate::collections::vec_support::allocated_capacity;
+use crate::queues::chunk::bounded_mp_types::QueueRead;
 use crate::queues::chunk::empty_slots::tagged_initialized_is_vacant;
 use crate::queues::chunk::raw_owner::DetachedChunk;
 use crate::queues::chunk::returned::{Payload, publication_id, stored};
 use crate::queues::chunk::{Chunk, SlotStorage, TaggedSlot};
 use crate::queues::core::Core;
-use crate::queues::queue_utils::{INCREMENT, RESIZING, mp_fill_wanted, rounded_power_of_two};
+use crate::queues::queue_utils::{
+    INCREMENT, MAX_SIZE, RESIZING, mp_fill_wanted, rounded_power_of_two,
+};
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     budget_count, budget_id, budget_split,
 };
@@ -31,6 +34,34 @@ use vstd::prelude::*;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
+}
+
+#[verus_verify(spinoff_prover)]
+fn a_reserved_bounded_poll_reaches_the_vacant_front() {
+    proof! {
+        Multi::permits_shared_ownership();
+        assert(4 < MAX_SIZE) by (compute);
+    }
+    proof_decl! { let tracked idle; }
+    let (consumer, _producer, access, fresh) = {
+        proof_with! { Ghost(true) => Tracked(idle) }
+        MpmcQueue::<u64>::bounded_mp_pair(4, verus_exec_expr!(Ghost(1int)))
+    };
+    proof_decl! { let tracked mut current = ViewSeen::new(); }
+    let result = verus_exec_expr! {
+        consumer.poll_bounded_tagged(
+            Tracked(access.borrow().borrow()), Tracked(QueueRead::Fresh(fresh.borrow())),
+            Tracked(None), Tracked(&mut current), Tracked(idle),
+        )
+    };
+    proof! {
+        let tracked (item, Ghost(observed), Tracked(owned), Ghost(empty), Tracked(next)) = result;
+        assert(item.is_none() && owned.is_none());
+        assert(observed.is_some() && empty.is_some());
+        assert(access@@.witnesses_empty_front(empty.unwrap(), observed.unwrap().stopped));
+        assert(next.is_some() && next.unwrap().published() == 0);
+        assert(consumer.reserved_consumption(next.unwrap()));
+    }
 }
 
 #[verus_verify]

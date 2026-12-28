@@ -51,8 +51,7 @@ use crate::queues::erased_queue_types::{
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::vacancy::{live_accepts, live_required_view};
 use crate::queues::consumer_claim::Checkout;
-#[cfg(verus_keep_ghost)]
-use crate::queues::consumer_claim::McIdle;
+use crate::queues::consumer_claim::{McClaimAttempt, McIdle};
 use crate::queues::consumer_reader::ReaderEnrollment;
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::ReaderLease;
@@ -108,7 +107,7 @@ use super::storage::PointsTo;
 use crate::atomics::padding::padded_get;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::verus::padding::padded_inner;
-use crate::queues::consumer_claim::{ConsumerRight, FlagRefused, FlagReleased};
+use crate::queues::consumer_claim::{ConsumerRight, FlagReleased};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{belongs_to, claim_namespace};
 #[cfg(verus_keep_ghost)]
@@ -124,7 +123,8 @@ use crate::queues::verus::chunk_reuse::{capacity_fits, capacity_limit};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::RingInvariant;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::cell::CellId;
 use vstd::resource::Loc;
 #[cfg(verus_keep_ghost)]
@@ -235,7 +235,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& mc.reader_role() ==> {
             &&& mc.reader_head() == Some(self.head_counter().loc())
             &&& self.mc_checkout@ matches Some(pass) ==> pass.id() == mc.checkout_id() && pass@.is_none()
-            &&& padded_inner(self.config).bounded_mode() ==> self.mc_checkout@.is_some()
             &&& self.mc_reader_enrollment@ matches Some(receipt) && receipt.id() == mc.enrollment_id()
                 && receipt.parking_id().is_none() && receipt@.is_some()
         }
@@ -318,13 +317,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     {
         use_type_invariant(self);
         self.mc_lock.0.share_consumption(credit, idle)
-    }
-
-    pub(in crate::queues) proof fn bounded_shared_consumption(tracked &self)
-        requires self.bounded_capacity().is_some(),
-        ensures self.shared_consumption(),
-    {
-        use_type_invariant(self);
     }
 
     pub(in crate::queues) closed spec fn claim_history(&self) -> vstd::tokens::InstanceId {
@@ -769,12 +761,27 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     /// Takes the multi-consumer claim, or returns the refusal of the claim flag's load.
     #[inline(always)]
-    pub(in crate::queues) fn try_take_claim(&self, Tracked(extra): Tracked<Option<&Checkout>>)
-        -> ((acquired, right, refused): (bool, Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>))
+    pub(in crate::queues) fn try_take_claim(
+        &self,
+        Tracked(extra): Tracked<Option<&Checkout>>,
+        Tracked(start): Tracked<ViewSeen>,
+        Tracked(idle): Tracked<Option<McIdle>>,
+    )
+        -> ((acquired, right, refused, exclusive): McClaimAttempt)
         requires
-            !self.shared_consumption() ==> (extra matches Some(pass)
-                && pass.id() == self.mc_lock_spec().checkout_id() && pass@.is_none()),
+            idle.is_none() ==> self.permits_shared(extra),
+            idle matches Some(token) ==> self.reserved_consumption(token),
         ensures
+            exclusive@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& acquired
+                &&& exclusive@.unwrap().id() == self.mc_lock_spec().checkout_id()
+                &&& exclusive@.unwrap()@.is_none()
+                &&& self.mc_lock_spec().reader_role()
+                &&& right@.unwrap().2 matches Some(lease)
+                &&& lease.physical()@.published == token.published()
+            },
+            acquired ==> right@.unwrap().1@.contains(start@),
             acquired == right@.is_some(),
             acquired ==> belongs_to(right@.unwrap(), self.claim_flag()),
             acquired ==> (forall|id: Loc| #[trigger] self.mc_reader_enrolled(id) ==> {
@@ -796,7 +803,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Some(enrollment) => Some(enrollment),
             None => None,
         };
-        padded_get(&self.mc_lock).try_take_with(Tracked(shared), Tracked(receipt))
+        let tracked mut view = start;
+        padded_get(&self.mc_lock).try_take_with_at(
+            Tracked(&mut view), Tracked(shared), Tracked(receipt), Tracked(idle),
+            Tracked(None),
+        )
     }
 
     /// Builds an unwind guard for an already-acquired multi-consumer claim.
@@ -816,10 +827,26 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     /// Releases the multi-consumer claim taken from this core.
     #[inline(always)]
-    pub(in crate::queues) fn release_claim_right(&self, Tracked(right): Tracked<ConsumerRight>)
+    pub(in crate::queues) fn release_claim_right(
+        &self,
+        Tracked(right): Tracked<ConsumerRight>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(exclusive): Tracked<&mut Option<Checkout>>,
+    )
         -> (released: Tracked<FlagReleased>)
-        requires belongs_to(right, self.claim_flag()),
+        requires
+            *old(exclusive) matches Some(pass) ==> self.mc_lock_spec().reader_role()
+                && pass.id() == self.mc_lock_spec().checkout_id() && pass@.is_none(),
+            old(view)@ == right.1@,
+            belongs_to(right, self.claim_flag()),
         ensures
+            final(exclusive).is_some() == old(exclusive).is_some(),
+            *final(exclusive) matches Some(pass) ==> pass.id() == self.mc_lock_spec().checkout_id()
+                && pass@ == Some((released@.store().timestamp, final(view)@)),
+            final(view)@.contains(old(view)@),
+            released@.history() == self.mc_lock_spec().release_history(),
+            right.2 matches Some(lease) ==> released@.spsc_progress() matches Some(p)
+                && p.0 == lease.physical()@.published,
             released@.flag() == self.claim_flag(), released@.cell() == self.claim_cell(),
             released@.acquired() == right.0@.0,
             released@.store().timestamp > right.0@.0,
@@ -829,7 +856,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         no_unwind
     {
         proof { use_type_invariant(self); }
-        padded_get(&self.mc_lock).release_right(Tracked(right))
+        padded_get(&self.mc_lock).release_right_with_view(Tracked(right), Tracked(view), Tracked(exclusive))
     }
 
     pub(in crate::queues) closed spec fn configuration(&self) -> Config { padded_inner(self.config) }
@@ -1546,6 +1573,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Ghost(writer_role): Ghost<bool>, Ghost(mc_reader): Ghost<bool>, Ghost(unpack_mp): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>, Tracked<Checkout>)
         requires 1 <= capacity < MAX_SIZE, mc_reader ==> unpack_mp,
         ensures
+            core.shared_consumption(),
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.role_fields().consumer_flag().ready(),
@@ -1582,7 +1610,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked access;
         }
         let core = {
-            proof_with! { Ghost(false), Ghost(writer_role), Ghost(mc_reader), Ghost(unpack_mp), Ghost(None) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+            proof_with! { Ghost(false), Ghost(writer_role), Ghost(mc_reader), Ghost(unpack_mp), Ghost(None), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access), _) }
             Self::bounded_with_role_start_and_mc(capacity, producer_held, consumer_held)
         };
         proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
@@ -1593,9 +1621,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// disjoint from caller-supplied `namespace`.
     #[inline(always)]
     #[verus_spec(core =>
-        with Ghost(mc_reader): Ghost<bool>, Ghost(namespace): Ghost<int> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>, Tracked<Checkout>)
-        requires 1 <= capacity < MAX_SIZE,
+        with Ghost(mc_reader): Ghost<bool>, Ghost(namespace): Ghost<int>, Ghost(reserve): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>, Tracked<Checkout>, Tracked<Option<McIdle>>)
+        requires reserve ==> mc_reader, 1 <= capacity < MAX_SIZE,
         ensures
+            core.shared_consumption() == !reserve,
+            roles.7@.is_some() == reserve,
+            roles.7@ matches Some(idle) ==> core.reserved_consumption(idle) && idle.published() == 0,
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), false),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.role_fields().consumer_flag().ready(),
@@ -1627,12 +1658,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked start;
             let tracked pending;
             let tracked access;
+            let tracked idle;
         }
         let core = {
-            proof_with! { Ghost(false), Ghost(false), Ghost(mc_reader), Ghost(true), Ghost(Some(namespace)) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+            proof_with! { Ghost(false), Ghost(false), Ghost(mc_reader), Ghost(true), Ghost(Some(namespace)), Ghost(reserve) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access), Tracked(idle)) }
             Self::bounded_with_role_start_and_mc(capacity, false, consumer_held)
         };
-        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access), Tracked(idle)) }
         core
     }
 
@@ -1642,6 +1674,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>, Tracked<Checkout>)
         requires 1 <= capacity < MAX_SIZE, defer_free ==> !consumer_held && (writer_role ==> !producer_held),
         ensures
+            core.shared_consumption(),
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.role_fields().consumer_flag().ready() == !defer_free,
@@ -1679,7 +1712,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked access;
         }
         let core = {
-            proof_with! { Ghost(defer_free), Ghost(writer_role), Ghost(false), Ghost(false), Ghost(None) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+            proof_with! { Ghost(defer_free), Ghost(writer_role), Ghost(false), Ghost(false), Ghost(None), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access), _) }
             Self::bounded_with_role_start_and_mc(capacity, producer_held, consumer_held)
         };
         proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
@@ -1688,9 +1721,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 
     #[inline(always)]
     #[verus_spec(core =>
-        with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool>, Ghost(mc_reader): Ghost<bool>, Ghost(unpack_mp): Ghost<bool>, Ghost(custom_bmp_ns): Ghost<Option<int>> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>, Tracked<Checkout>)
-        requires 1 <= capacity < MAX_SIZE, defer_free ==> !consumer_held && (writer_role ==> !producer_held), mc_reader ==> unpack_mp,
+        with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool>, Ghost(mc_reader): Ghost<bool>, Ghost(unpack_mp): Ghost<bool>, Ghost(custom_bmp_ns): Ghost<Option<int>>, Ghost(reserve): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<BoundedStart<T, S>>, Tracked<Unpublished>, Tracked<Checkout>, Tracked<Option<McIdle>>)
+        requires reserve ==> mc_reader && custom_bmp_ns.is_some(), 1 <= capacity < MAX_SIZE, defer_free ==> !consumer_held && (writer_role ==> !producer_held), mc_reader ==> unpack_mp,
         ensures
+            core.shared_consumption() == !reserve,
+            roles.7@.is_some() == reserve,
+            roles.7@ matches Some(idle) ==> core.reserved_consumption(idle) && idle.published() == 0,
             initialized_for(&core.role_fields().producer_flag(), (roles.0, roles.1), producer_held),
             initialized_for(&core.role_fields().consumer_flag(), (roles.2, roles.3), consumer_held),
             core.role_fields().consumer_flag().ready() == !defer_free,
@@ -1742,11 +1778,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked allocation_seen;
             let tracked pending;
             let tracked access;
+            let tracked idle;
             let tracked _identity;
         }
         let config = Config::bounded(capacity);
         let core = {
-            proof_with! { Ghost(defer_free), Ghost(writer_role), Ghost(unpack_mp), Ghost(false), Ghost(mc_reader), Ghost(custom_bmp_ns), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_reader_lease), Tracked(_writer_lease), Tracked(detached), Tracked(_mp_bundle), Tracked(allocation_seen), Tracked(pending), Tracked(access), Tracked(_identity), _) }
+            proof_with! { Ghost(defer_free), Ghost(writer_role), Ghost(unpack_mp), Ghost(false), Ghost(mc_reader), Ghost(custom_bmp_ns), Ghost(reserve) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(_reader_lease), Tracked(_writer_lease), Tracked(detached), Tracked(_mp_bundle), Tracked(allocation_seen), Tracked(pending), Tracked(access), Tracked(_identity), Tracked(idle)) }
             Self::build(config, 0, (producer_held, consumer_held))
         };
         proof_decl! {
@@ -1757,7 +1794,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             };
             start.entry_is_original();
         }
-        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access)) }
+        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(start), Tracked(pending), Tracked(access), Tracked(idle)) }
         core
     }
 
@@ -1767,6 +1804,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<WriterLease>>, Tracked<Unpublished>, Tracked<Checkout>)
         requires 1 <= capacity < MAX_SIZE,
         ensures
+            core.shared_consumption(),
             core.bounded_capacity() == Some(capacity as u64),
             core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             core.ring_layout().slots() > capacity,
@@ -1836,6 +1874,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             1 <= capacity < MAX_SIZE,
             mc_reader ==> !consumer_held,
         ensures
+            core.shared_consumption(),
             core.bounded_capacity() == Some(capacity as u64),
             core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             core.ring_layout().slots() > capacity,
@@ -1931,6 +1970,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             old(self).reader_enrolled(start.reader_authority().unwrap().id())
                 ==> old(self).reader_parking_id().is_none(),
         ensures
+            final(self).shared_consumption() == old(self).shared_consumption(),
+            final(self).mc_lock_spec() == old(self).mc_lock_spec(),
             out.0@@.queue_id() == final(self).claim_flag(),
             out.0@@.capacity() == capacity,
             out.0@@.namespace() == namespace,
@@ -1981,7 +2022,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[verus_spec(core =>
         with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool>, Ghost(mp): Ghost<bool>, Ghost(attach): Ghost<bool>, Ghost(mc_reader): Ghost<bool>, Ghost(custom_bmp_ns): Ghost<Option<int>>, Ghost(reserve): Ghost<bool> -> initial: BuildOut<T, S>
         requires
-            reserve ==> mc_reader && attach && !config.bounded_mode(),
+            reserve ==> mc_reader && (attach && !config.bounded_mode() || custom_bmp_ns.is_some()),
             config.valid_credit_window(), capacity_fits(max_pooled_chunks),
             config.bounded_mode() ==> max_pooled_chunks == 0,
             defer_free ==> !held.1 && (writer_role ==> !held.0),

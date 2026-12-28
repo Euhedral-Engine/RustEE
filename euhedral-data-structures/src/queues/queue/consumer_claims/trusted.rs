@@ -11,6 +11,8 @@ use super::ConsumerClaims;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::create_open_invariant_credit;
@@ -117,7 +119,9 @@ pub(super) fn retain_claim<T, S: SlotStorage<T>>(
         Multi::permits_shared_ownership();
         consumer.expose_mc_protocol();
     }
-    let (acquired, Tracked(right), Tracked(refused)) = consumer.try_take_claim(Tracked(extra));
+    let (acquired, Tracked(right), Tracked(refused), _) = consumer.try_take_claim(
+        Tracked(extra), Tracked(ViewSeen::new()), Tracked(None),
+    );
     let tracked token = if acquired {
         Some(Claim { _consumer: *consumer, _right: right.tracked_unwrap() })
     } else {
@@ -143,7 +147,9 @@ pub(super) fn release_claim<T, S: SlotStorage<T>>(
     no_unwind
 {
     proof { use_type_invariant(&claim); }
-    let receipt = consumer.release_claim_right(Tracked(claim._right));
+    let tracked mut exclusive = None;
+    let tracked mut view = claim._right.1;
+    let receipt = consumer.release_claim_right(Tracked(claim._right), Tracked(&mut view), Tracked(&mut exclusive));
     proof { progress._completed = progress._completed.push(*consumer); }
     receipt
 }
