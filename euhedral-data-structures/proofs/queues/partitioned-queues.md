@@ -86,12 +86,11 @@ come from different times, and a nonzero sample can include an unpublished
 reservation. The emptiness report checks whether each size estimate is zero.
 The pool limit a partition reports is a proven read of the limit its recycler
 stores, which the constructors set to the requested value.
-The sampled queue and value pairs are ghost values that the verified loop
-builds from what the concurrent queue's sampling functions return, but a
-verified body can build such a pair itself, so the proof does not yet rule out
-a size or emptiness answer that never read a partition. This stays open: a
-queue reference without a role holds no right to read the counters, so no
-sample can be created from one until a shared invariant covers them.
+Each partition uses the ordinary head and tail samples. The partition
+adapter records the returned number and queue identity. It currently
+discards the proof of the individual reads and supplies no idle rights.
+The aggregate proof therefore covers the sum of the reported values and
+the traversal order. It leaves the exact idle total open.
 Readiness decisions in poll, peek and
 drain come from the selected consumer's actual operation.
 

@@ -85,12 +85,12 @@ impl IdleWrite {
         }
     }
 
-    proof fn agrees(tracked self, tracked read: &ReleaseObservation)
+    proof fn agrees(tracked &self, tracked read: &ReleaseObservation)
         requires self.records(read.instance_id(), read.element().0),
         ensures read.element().1@.1.is_some(), read.element().1@.1.unwrap().0 == self.position(),
     {
         match self {
-            Self::Initial(log, entry) => log.agrees(entry.element(), read.element(), &entry, read),
+            Self::Initial(log, entry) => log.agrees(entry.element(), read.element(), entry, read),
             Self::Released(release) => release.agrees(read),
         }
     }
@@ -111,6 +111,13 @@ impl McIdle {
         &&& seen == self.view@
         &&& self.write.records(history, stamp)
     }
+
+    /// The exclusive permission already carries the view of its free write.
+    pub closed spec fn seen(&self) -> ThreadView { self.view@ }
+
+    pub proof fn borrow_view(tracked &self) -> (tracked seen: ViewSeen)
+        ensures seen@ == self.seen(),
+    { self.view }
 
     pub closed spec fn published(&self) -> int {
         self.write.position()
@@ -508,6 +515,37 @@ impl QueueClaim {
     }
 
     pub(super) closed spec fn checkout_id(&self) -> Loc { self.key@.7 }
+
+    /// A borrowed exclusive checkout keeps the reader parked at the position
+    /// authenticated by the latest free write.
+    pub(super) proof fn agree_idle_reader(
+        tracked &self, tracked idle: &McIdle, tracked receipt: &ReaderEnrollment,
+        tracked reader_auth: &GhostVarAuth<super::consumer_reader::ReaderProgress>,
+        tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.ready(), self.initial_reader_view().is_none(),
+            idle.valid(self.checkout_id(), self.release_history()),
+            receipt.id() == self.enrollment_id(), receipt.parking_id().is_none(),
+            receipt@ == Some(reader_auth.id()),
+        ensures
+            reader_auth@.at_published_head(),
+            reader_auth@.published == idle.published(),
+            idle.seen().contains(reader_auth@.seen),
+        opens_invariants [claim_namespace()]
+    {
+        use_type_invariant(self);
+        receipt.binding();
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().tracked_borrow().inner() => state => {
+            let tracked history = &state.0.1;
+            history.1.1.1.agree(&idle.pass);
+            state.1.1.1.0.0.agree(&receipt.token);
+            let tracked read = history.0.acquire(history.1.0.value(), &history.1.0);
+            idle.write.agrees(&read);
+            let tracked parked = state.1.1.0.tracked_borrow();
+            reader_auth.agree(&parked.1.0);
+        });
+    }
 
     pub(super) proof fn share_consumption(
         tracked &self, tracked credit: OpenInvariantCredit,

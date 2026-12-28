@@ -198,13 +198,6 @@ also exercise peek, poll, and drain crossing while the successor's first item is
 unpublished, and check that consumers stop at a gap even if a later item is
 ready. Both slot representations run with and without pooling.
 
-A single producer can publish its slots before
-committing the tail. A multi-producer claim advances the tail before the
-producer publishes the slots. At rest, size is exact within its
-[idle bounds](sizing-and-indexing.md#idle-queue-size) and an estimate
-during operations. A sampled size can set a visit's budget, while each
-poll determines whether that visit can take another item.
-
 The checked head Release requires a current cursor with no tentative
 advance. Ordinary head publication and the checked bounded commit share one
 inline Release store. At a chunk boundary, both producer modes publish the successor's
@@ -237,3 +230,35 @@ consumer's position. A hit carries the slot's publication receipt. The
 same position in a visible offer identifies its item. Retaining every
 producer credit on a fresh queue bounds the consumer head at zero, so a
 poll with the idle permission must observe a vacant first slot.
+
+## Size and emptiness
+
+A single producer can publish its slots before committing the tail.
+A multi-producer claim advances the tail before the
+producer publishes the slots. At rest, size is exact within its
+[idle bounds](sizing-and-indexing.md#idle-queue-size) and an estimate
+during operations. A sampled size can set a visit's budget, while each
+poll determines whether that visit can take another item.
+
+Each [sample](../../src/queues/queue/batch.rs) records the head Acquire,
+then the tail Acquire in the resulting view. The native count uses those
+two words. An emptiness query checks the count from its own pair of reads.
+Callers can always use these estimates. Two consecutive queries can give
+different answers while other handles make progress.
+
+The proof of an exact count borrows enough rights to keep both positions
+fixed. The single writer supplies its committed tail. For multiple producers,
+the remaining reservation credits cap the tail and a completed offer or fill
+shows the cap has been reached. A resize first freezes the tail at an odd
+position. The producer must see the later reopening before using that
+reservation to establish the even tail of an idle sample.
+
+A single reader keeps the head position, including while it holds a peek.
+For a multi-consumer queue, a reserved checkout keeps the reader parked at
+the last published head. For a multi-producer queue, a caller can
+also establish an empty queue without that checkout when all credits
+remain unused at construction or a head receipt reaches the end of the
+final reservation while the remaining
+credits are held. The [paused producer](../../tests/unit/queues/core/pending.rs)
+shows why these guarantees concern positions. Two reservations count as two
+even when the first one blocks a peek, poll or drain.

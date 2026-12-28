@@ -3453,6 +3453,7 @@ pub(in crate::queues) proof fn commit_finish<T, S: SlotStorage<T>>(
         observations::issued(out.1, key.tail_reads),
         out.1.1@.0.observation().seen == seen@,
         out.1.1@.1 == claim.sample().logical_tail + RESIZING,
+        observations::reopened(out.1),
         old(witness).is_some() ==> final(witness).unwrap()@ == final(state).snapshot(key),
 {
     reveal(live_inv);
@@ -3757,6 +3758,7 @@ pub(in crate::queues) proof fn commit_finish<T, S: SlotStorage<T>>(
     let tracked end_read = observations::register_word(
         &mut state.tail_reads, &state.tail_reads_inst, state.tail, progress.positions(), freeze_ev,
     );
+    observations::record_reopening(end_read, state.tail);
     assert(logs_valid(key, *state));
     assert(cycle_valid(key, *state));
     assert(observer_valid(key, *state));

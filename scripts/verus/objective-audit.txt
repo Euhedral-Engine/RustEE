@@ -322,6 +322,9 @@ euhedral-data-structures/src/queues/sp_access/verus/consumer.rs ConsumerPosition
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadCursor objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadFloor objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadRight objective
+euhedral-data-structures/src/queues/sp_access/verus/consumer.rs IdleSize contains-negative
+euhedral-data-structures/src/queues/sp_access/verus/consumer.rs SizeObservation objective
+euhedral-data-structures/src/queues/sp_access/verus/consumer.rs SizeWord objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadSample objective
 euhedral-data-structures/src/queues/sp_access/verus/entry.rs EntryCache objective
 euhedral-data-structures/src/queues/sp_access/verus/entry.rs EntryPublication objective

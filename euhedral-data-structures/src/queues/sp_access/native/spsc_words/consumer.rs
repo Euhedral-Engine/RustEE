@@ -8,6 +8,7 @@ use vstd::prelude::*;
 use super::super::super::verus::{
     HeadFloor, HeadRight, ProducerTickets, head_fields, ticket_fields,
 };
+use crate::queues::WriterState;
 use crate::queues::consumer_reader::{FrontClaim, ReaderProgress};
 use crate::queues::verus::bounded_physical::live::{
     WriterProgress, assemble, live_parts_valid, writer_matches,
@@ -89,12 +90,70 @@ pub(in super::super) proof fn borrow_spsc_consumer_head<'a, R: Objective, E: Obj
     }
 }
 
+pub(in super::super) open spec fn size_head<R, E, V>(
+    spsc: SpscParts<R, E, V>, key: SpscKey<R, E, V>,
+) -> AtomicPointsTo<i64> {
+    if key is Bounded { spsc.0.unwrap().0.0.0.0.0 } else { spsc.1.unwrap().0.0.0 }
+}
+
+/// The exclusive checkout borrows the reader through the free claim. Both
+/// representations store the corresponding authority beside the actual head.
+#[verifier::spinoff_prover]
+pub(in super::super) proof fn reserved_size_head<R: Objective, E: Objective, V>(
+    tracked spsc: &SpscParts<R, E, V>,
+    key: SpscKey<R, E, V>,
+    tracked idle: &crate::queues::IdleSize, before: ThreadView,
+    tracked claim: &crate::queues::consumer_claim::QueueClaim,
+    tracked receipt: &crate::queues::consumer_reader::ReaderEnrollment,
+    tracked credit: vstd::invariant::OpenInvariantCredit,
+)
+    requires
+        SpscInterval::inv(key, *spsc),
+        idle.spsc(key.reader(), key.writer()), before.contains(idle.ready),
+        claim.ready(), claim.initial_reader_view().is_none(),
+        idle.checkout matches Some(token) && token.valid(claim.checkout_id(), claim.release_history()),
+        receipt.id() == claim.enrollment_id(), receipt.parking_id().is_none(),
+        receipt@ == Some(key.reader()),
+    ensures
+        crate::queues::sp_access::verus::reads_position(size_head(*spsc, key), before, 2 * idle.first),
+        key is Bounded ==> idle.end - idle.first <= (key->Bounded_0).window.capacity,
+    opens_invariants [crate::queues::consumer_claim::claim_namespace()]
+{
+    let tracked token = idle.checkout.tracked_unwrap();
+    ThreadView::contains_trans(before, idle.ready, token.seen());
+    let ghost right;
+    let tracked authority = if key.is_bounded() {
+        let tracked live = spsc_borrow_bounded(spsc, key);
+        let ghost bkey = key->Bounded_0;
+        live_parts_valid(bkey, *live);
+        physical_parts_valid(bkey, live.0);
+        let tracked state = idle.writer.tracked_unwrap();
+        live.1.0.agree(state.borrow_writer());
+        Window::packed_tickets(live.0.0);
+        Window::original_head(live.0.0);
+        right = HeadRight::from_parts(live.0.0.0.0);
+        &live.0.1.1.1.0.0
+    } else {
+        let tracked tuple = spsc_borrow_growing(spsc, key);
+        GrowingSpscParts::<R, E, V>::packed_fields(*tuple);
+        right = HeadRight::from_parts(tuple.0.0);
+        &tuple.1.1.1.0.0
+    };
+    claim.agree_idle_reader(token, receipt, authority, credit);
+    ThreadView::contains_trans(before, token.seen(), authority@.seen);
+    right.word().get_timestamp_monotonic(before, authority@.seen);
+    assert(right.positions().contains_key(right.tip()));
+    HeadRight::original_word(if key is Bounded { spsc.0.unwrap().0.0.0.0 } else { spsc.1.unwrap().0.0 });
+    crate::queues::sp_access::verus::latest_position(right.word(), before, right.tip(), 2 * idle.first);
+}
+
 pub(in super::super) proof fn borrow_spsc_size_head<'a, R: Objective, E: Objective, V>(
     tracked spsc: &'a SpscParts<R, E, V>,
     key: SpscKey<R, E, V>,
 ) -> (tracked out: (&'a AtomicPointsTo<i64>, Ghost<HeadRight>))
     requires SpscInterval::inv(key, *spsc),
     ensures
+        *out.0 == size_head(*spsc, key),
         out.1@.valid(),
         out.1@.word() == *out.0,
         out.0.loc() == key.head(),
@@ -121,10 +180,14 @@ pub(in super::super) proof fn borrow_spsc_size_head<'a, R: Objective, E: Objecti
 pub(in super::super) proof fn borrow_spsc_size_tail<'a, R: Objective, E: Objective, V>(
     tracked spsc: &'a SpscParts<R, E, V>,
     key: SpscKey<R, E, V>,
+    tracked writer: Option<&WriterState>,
 ) -> (tracked out: (&'a AtomicPointsTo<i64>, Ghost<ProducerTickets>))
-    requires SpscInterval::inv(key, *spsc),
+    requires
+        SpscInterval::inv(key, *spsc),
+        writer matches Some(w) ==> w.writer().id() == key.writer(),
     ensures
         out.1@.valid(),
+        writer matches Some(w) ==> w.writer()@.tickets == out.1@,
         out.1@.tail_word() == *out.0,
         out.0.loc() == key.tail(),
 {
@@ -133,6 +196,9 @@ pub(in super::super) proof fn borrow_spsc_size_tail<'a, R: Objective, E: Objecti
         let ghost bkey = key->Bounded_0;
         live_parts_valid(bkey, *live);
         physical_parts_valid(bkey, live.0);
+        if let Some(state) = writer {
+            live.1.0.agree(state.borrow_writer());
+        }
         let tracked words = &live.0.0.0.1;
         Window::packed_tickets(live.0.0);
         ProducerTickets::packed_words(*words);
@@ -141,6 +207,9 @@ pub(in super::super) proof fn borrow_spsc_size_tail<'a, R: Objective, E: Objecti
     } else {
         let tracked tuple = spsc_borrow_growing(spsc, key);
         GrowingSpscParts::<R, E, V>::packed_fields(*tuple);
+        if let Some(state) = writer {
+            tuple.1.1.1.0.1.agree(state.borrow_writer());
+        }
         let ghost parts = GrowingSpscParts::<R, E, V>::from_parts(*tuple);
         if tuple.0.1.0.is_some() {
             let tracked words = tuple.0.1.0.tracked_borrow();

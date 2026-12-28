@@ -179,6 +179,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
                     &&& observations::issued(er, shared.constant().tail_reads)
                     &&& er.1@.0.observation().seen == final(view)@
                     &&& er.1@.1 == sample.tail.1@.1 + RESIZING
+                    &&& observations::reopened(er)
                 },
                 None => budget_count(*final(budget)) == budget_count(*old(budget)),
             },
@@ -304,6 +305,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& observations::issued(er, shared.constant().tail_reads)
                     &&& er.1@.0.observation().seen == final(view)@
                     &&& er.1@.1 == sample.tail.1@.1 + RESIZING
+                    &&& observations::reopened(er)
                 },
                 RenewOutcome::Full => {
                     &&& out.4@ matches Some(full)
@@ -560,7 +562,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& sb.1@.2 == b.0.interval().2
                     &&& observations::issued(er, shared.constant().tail_reads)
                     &&& er.1@.0.observation().seen == final(view)@
-                    &&& b.0.interval().3 - RESIZING <= er.1@.1 <= b.0.interval().3
+                    &&& observations::reached(er, b.0.interval().3)
                 },
                 Reservation::Full => {
                     &&& out.3@ matches Some(full)
@@ -772,7 +774,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& sb.1@.2 == 2 * p
                     &&& observations::issued(er, shared.constant().tail_reads)
                     &&& final(view)@.contains(er.1@.0.observation().seen)
-                    &&& 2 * p + 1 <= er.1@.1
+                    &&& observations::reached(er, 2 * p + 2)
                 },
                 Err(back) => {
                     &&& shared.constant().words.bounded()
@@ -894,7 +896,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& sb.1@.2 == 2 * published_pos(out.0@[0])
                 &&& observations::issued(er, shared.constant().tail_reads)
                 &&& final(view)@.contains(er.1@.0.observation().seen)
-                &&& 2 * published_pos(out.0@[moved - 1]) + 1 <= er.1@.1
+                &&& observations::reached(er, 2 * published_pos(out.0@[moved - 1]) + 2)
             },
         opens_invariants any
     )]
@@ -954,10 +956,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& sb.1@.2 == 2 * published_pos(all_receipts[0])
                 },
                 last_tail.is_some() == (drain.cursor() > 0),
+                drain.cursor() > 0 ==> 2 * published_pos(all_receipts[drain.cursor() as int - 1]) + 2 == last_end_pos,
                 last_tail matches Some(lt) ==> {
                     &&& observations::issued(lt, shared.constant().tail_reads)
                     &&& view@.contains(lt.1@.0.observation().seen)
-                    &&& last_end_pos - RESIZING <= lt.1@.1 <= last_end_pos
+                    &&& observations::reached(lt, last_end_pos)
                 },
                 forall |i: int| #[trigger] all_receipts.contains_key(i) <==> 0 <= i < drain.cursor(),
                 forall |i: int| #[trigger] all_receipts.contains_key(i) ==> {
@@ -1128,7 +1131,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let last_idx = drain.cursor() as int - 1;
                 assert(all_receipts.contains_key(last_idx));
                 assert(2 * published_pos(all_receipts[last_idx]) + 2 <= last_end_pos);
-                assert(2 * published_pos(all_receipts[last_idx]) + 1 <= last_tail.unwrap().1@.1);
+                assert(observations::reached(last_tail.unwrap(), 2 * published_pos(all_receipts[last_idx]) + 2));
             }
         }
         let taken = drain.taken();

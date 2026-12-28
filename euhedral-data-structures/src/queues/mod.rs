@@ -160,6 +160,9 @@ mod mp_custody;
 mod raw_chunk_retirement;
 
 #[cfg(verus_keep_ghost)]
+pub use sp_access::verus::{IdleSize, SizeObservation};
+
+#[cfg(verus_keep_ghost)]
 pub use queue::role_types::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt, SpscConsumeTrace,
@@ -209,6 +212,7 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::consumer_claim::McIdle as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::sp_access::verus::consumer::IdleSize as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::BoundedStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,

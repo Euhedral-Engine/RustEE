@@ -55,7 +55,7 @@ fn unbounded_offer_and_fill_grow_across_generations_with_peer_observer<T, S: Slo
         let ghost before_batch = *batch;
     }
     let (queue, producer, _consumer) = {
-        proof_with! { => (_, _, Tracked(start)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(start), _) }
         Queue::<T, Multi, Multi, S>::new_with_handles(2)
     };
     let peer = producer.clone();
@@ -130,7 +130,7 @@ fn bounded_offer_and_fill_preserve_item_and_suffix_on_refusal<T, S: SlotStorage<
         let ghost before_items = *items;
     }
     let (queue, producer, consumer) = {
-        proof_with! { => (_, _, Tracked(start)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(start), _) }
         Queue::<T, Multi, Multi, S>::bounded_with_handles(2)
     };
     proof_decl! {

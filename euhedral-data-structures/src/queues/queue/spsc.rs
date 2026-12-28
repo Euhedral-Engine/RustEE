@@ -137,6 +137,7 @@ trait ClearStep<T, S: SlotStorage<T>> {
             },
             !is_spsc ==> {
                 &&& final(consumer).mp_attached_at(final(view)@)
+                &&& final(consumer).mp_cursor_active()
                 &&& final(consumer).mp_consumed() == base_pos + total_cleared + res.0 as int
                 &&& !final(consumer).mp_held_peek()
                 &&& final(consumer).mp_held_item().is_none()
@@ -374,6 +375,7 @@ proof fn restore_consumer_single<T, S: SlotStorage<T>>(
         },
         prior.mp_attached_at(before) ==> {
             &&& consumer.mp_attached_at(view)
+            &&& consumer.mp_cursor_active()
             &&& consumer.mp_consumed() == consumer.carried_mp_active().unwrap().cursor.head_tok@.gen_consumed
             &&& consumer.mp_held_peek() == consumer.carried_mp_active().unwrap().held.is_some()
             &&& consumer.mp_held_item() == match consumer.carried_mp_active().unwrap().held {
@@ -383,6 +385,7 @@ proof fn restore_consumer_single<T, S: SlotStorage<T>>(
         },
 {
     consumer.bind_arc();
+    consumer.expose_mp_cursor();
     prior.bind_arc();
     prior.bind_reader_enrollment();
     consumer.bind_same_handle(prior);
@@ -489,6 +492,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
             old(self).mp_attached_at(old(view)@) ==> {
                 &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_cursor_active()
                 &&& (old(self).mp_held_peek() ==> result.is_some())
                 &&& !final(self).mp_held_peek()
                 &&& final(self).mp_held_item().is_none()
@@ -711,6 +715,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
             old(self).mp_attached_at(old(view)@) ==> {
                 &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_cursor_active()
                 &&& final(self).mp_consumed() == old(self).mp_consumed()
                 &&& (old(self).mp_held_peek() ==> result.is_some())
                 &&& final(self).mp_held_peek() == result.is_some()
@@ -988,6 +993,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
             old(self).mp_attached_at(old(view)@) ==> {
                 &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_cursor_active()
                 &&& final(self).mp_consumed() == old(self).mp_consumed() + count as int
                 &&& out.0@.dom().is_empty()
                 &&& out.2@.is_none()
@@ -1114,6 +1120,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
             old(self).mp_attached_at(old(view)@) ==> {
                 &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_cursor_active()
                 &&& final(self).mp_consumed() == old(self).mp_consumed() + count as int
                 &&& out.0@.dom().is_empty()
                 &&& out.2@.is_none()
@@ -1260,6 +1267,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
             old(self).mp_attached_at(old(view)@) ==> {
                 &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_cursor_active()
                 &&& final(self).mp_consumed() == old(self).mp_consumed() + count as int
                 &&& out.0@.dom().is_empty()
                 &&& out.2@.is_none()
@@ -1424,6 +1432,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
             old(self).mp_attached_at(old(view)@) ==> {
                 &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_cursor_active()
                 &&& final(self).mp_consumed() == old(self).mp_consumed() + count as int
                 &&& out.0@.dom().is_empty()
                 &&& out.2@.is_none()
@@ -1657,6 +1666,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
             old(self).mp_attached_at(old(view)@) ==> {
                 &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_cursor_active()
                 &&& final(self).mp_consumed() == old(self).mp_consumed() + cleared.0@
                 &&& !final(self).mp_held_peek()
                 &&& final(self).mp_held_item().is_none()
@@ -1732,6 +1742,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     !is_spsc ==> {
                         &&& self.mp_attached_at(view@)
                         &&& self.mp_consumed() == base_pos + total_cleared
+                        &&& (finished ==> self.mp_cursor_active())
                         &&& all_receipts.dom().is_empty()
                         &&& final_empty.is_none()
                         &&& (forall |i: int| #[trigger] all_mp_receipts.contains_key(i) <==> 0 <= i < total_cleared)
@@ -1917,6 +1928,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
             old(self).mp_attached_at(old(view)@) ==> {
                 &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_cursor_active()
                 &&& final(self).mp_consumed() == old(self).mp_consumed() + count as int
                 &&& out.0@.dom().is_empty()
                 &&& out.2@.is_none()
@@ -2110,6 +2122,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
             old(self).mp_attached_at(old(view)@) ==> {
                 &&& final(self).mp_attached_at(final(view)@)
+                &&& final(self).mp_cursor_active()
                 &&& final(self).mp_consumed() == old(self).mp_consumed() + count as int
                 &&& out.0@.dom().is_empty()
                 &&& out.3@.is_none()

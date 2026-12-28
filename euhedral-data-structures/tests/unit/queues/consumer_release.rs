@@ -266,7 +266,7 @@ fn the_initial_compact_reader_keeps_its_receipt_through_adoption_and_reissue<T: 
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked startup; let tracked _producer_view; let tracked mut view; }
     let (queue, _producer, mut handle) = {
-        proof_with! { => (Tracked(_producer_view), Tracked(view), Tracked(startup)) }
+        proof_with! { Ghost(false) => (Tracked(_producer_view), Tracked(view), Tracked(startup), _) }
         PointerSpscQueue::<T>::bounded_with_handles(3)
     };
     {

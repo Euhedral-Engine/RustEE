@@ -946,7 +946,7 @@ impl PartitionOps for PartitionBridge {
     ) -> QueueSample<u64, Queue<T, P, C, S>> {
         proof_decl! { let tracked mut view = ViewSeen::new(); }
         let size = {
-            proof_with! { Tracked(&mut view) }
+            proof_with! { Tracked(&mut view), Tracked(None) => _ }
             queue.size_long()
         };
         (size, verus_exec_expr! { Ghost((*queue, size)) })
@@ -958,7 +958,7 @@ impl PartitionOps for PartitionBridge {
     ) -> QueueSample<bool, Queue<T, P, C, S>> {
         proof_decl! { let tracked mut view = ViewSeen::new(); }
         let empty = {
-            proof_with! { Tracked(&mut view) }
+            proof_with! { Tracked(&mut view), Tracked(None) => _ }
             queue.is_empty()
         };
         (empty, verus_exec_expr! { Ghost((*queue, empty)) })

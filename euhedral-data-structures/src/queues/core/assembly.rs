@@ -1801,10 +1801,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// A bounded SPMC core that attaches the bounded SPSC protocol directly onto `mc_lock` and `producer_flag`.
     #[inline(always)]
     #[verus_spec(core =>
-        with -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<WriterLease>>, Tracked<Unpublished>, Tracked<Checkout>)
+        with Ghost(reserve): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<WriterLease>>, Tracked<Unpublished>, Tracked<Checkout>, Tracked<Option<McIdle>>)
         requires 1 <= capacity < MAX_SIZE,
         ensures
-            core.shared_consumption(),
+            core.shared_consumption() == !reserve,
+            roles.5@.is_some() == reserve,
+            roles.5@ matches Some(idle) ==> core.reserved_consumption(idle) && idle.published() == 0,
             core.bounded_capacity() == Some(capacity as u64),
             core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             core.ring_layout().slots() > capacity,
@@ -1831,6 +1833,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& roles.1@@.contains(lease.progress().required_view())
                 &&& lease.progress().writer().id() == core.spsc_writer_id()
                 &&& lease.progress().writer()@.end == 0
+                &&& lease.progress().writer()@.floor.position == 0
             },
             core.accepts_adoption(roles.3@), core.has_adoption_phase(),
             roles.4@.id() == core.role_fields().consumer_flag().checkout_id(), roles.4@@.is_none(),
@@ -1854,14 +1857,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked _allocation_seen;
             let tracked pending;
             let tracked access;
+            let tracked idle;
             let tracked _identity;
         }
         let config = Config::bounded(capacity);
         let core = {
-            proof_with! { Ghost(false), Ghost(true), Ghost(false), Ghost(false), Ghost(true), Ghost(None), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_reader_lease), Tracked(writer_lease), Tracked(_detached), Tracked(_mp_bundle), Tracked(_allocation_seen), Tracked(pending), Tracked(access), Tracked(_identity), _) }
+            proof_with! { Ghost(false), Ghost(true), Ghost(false), Ghost(false), Ghost(true), Ghost(None), Ghost(reserve) => (Tracked(producer), Tracked(producer_seen), Tracked(_consumer), Tracked(_consumer_seen), Tracked(_reader_lease), Tracked(writer_lease), Tracked(_detached), Tracked(_mp_bundle), Tracked(_allocation_seen), Tracked(pending), Tracked(access), Tracked(_identity), Tracked(idle)) }
             Self::build(config, 0, (producer_held, false))
         };
-        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(writer_lease), Tracked(pending), Tracked(access)) }
+        proof_with! { |= (Tracked(producer), Tracked(producer_seen), Tracked(writer_lease), Tracked(pending), Tracked(access), Tracked(idle)) }
         core
     }
 
@@ -1869,12 +1873,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// or `consumer_flag` (MPSC).
     #[inline(always)]
     #[verus_spec(core =>
-        with Ghost(mc_reader): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<ReaderLease>>, Tracked<MpStartBundle<T, S>>, Tracked<Unpublished>, Tracked<Checkout>)
+        with Ghost(mc_reader): Ghost<bool>, Ghost(reserve): Ghost<bool> -> roles: (Tracked<Option<RoleRight>>, Tracked<ViewSeen>, Tracked<Option<ReaderLease>>, Tracked<MpStartBundle<T, S>>, Tracked<Unpublished>, Tracked<Checkout>, Tracked<Option<McIdle>>)
         requires
             1 <= capacity < MAX_SIZE,
             mc_reader ==> !consumer_held,
+            reserve ==> mc_reader,
         ensures
-            core.shared_consumption(),
+            core.shared_consumption() == !reserve,
+            roles.6@.is_some() == reserve,
+            roles.6@ matches Some(idle) ==> core.reserved_consumption(idle) && idle.published() == 0,
             core.bounded_capacity() == Some(capacity as u64),
             core.ring_layout().slots() == rounded_slots((capacity as u64 + 1) as u64),
             core.ring_layout().slots() > capacity,
@@ -1929,17 +1936,18 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked _allocation_seen;
             let tracked pending;
             let tracked access;
+            let tracked idle;
             let tracked _identity;
         }
         let config = Config::bounded(capacity);
         let core = {
-            proof_with! { Ghost(defer_free), Ghost(false), Ghost(true), Ghost(true), Ghost(mc_reader), Ghost(None), Ghost(false) => (Tracked(_producer), Tracked(_producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(_writer_lease), Tracked(_detached), Tracked(mp_bundle), Tracked(_allocation_seen), Tracked(pending), Tracked(access), Tracked(_identity), _) }
+            proof_with! { Ghost(defer_free), Ghost(false), Ghost(true), Ghost(true), Ghost(mc_reader), Ghost(None), Ghost(reserve) => (Tracked(_producer), Tracked(_producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(_writer_lease), Tracked(_detached), Tracked(mp_bundle), Tracked(_allocation_seen), Tracked(pending), Tracked(access), Tracked(_identity), Tracked(idle)) }
             Self::build(config, 0, (false, consumer_held))
         };
         proof_decl! {
             let tracked bundle = mp_bundle.tracked_unwrap();
         }
-        proof_with! { |= (Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(bundle), Tracked(pending), Tracked(access)) }
+        proof_with! { |= (Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(bundle), Tracked(pending), Tracked(access), Tracked(idle)) }
         core
     }
 
@@ -2022,7 +2030,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[verus_spec(core =>
         with Ghost(defer_free): Ghost<bool>, Ghost(writer_role): Ghost<bool>, Ghost(mp): Ghost<bool>, Ghost(attach): Ghost<bool>, Ghost(mc_reader): Ghost<bool>, Ghost(custom_bmp_ns): Ghost<Option<int>>, Ghost(reserve): Ghost<bool> -> initial: BuildOut<T, S>
         requires
-            reserve ==> mc_reader && (attach && !config.bounded_mode() || custom_bmp_ns.is_some()),
+            reserve ==> mc_reader,
             config.valid_credit_window(), capacity_fits(max_pooled_chunks),
             config.bounded_mode() ==> max_pooled_chunks == 0,
             defer_free ==> !held.1 && (writer_role ==> !held.0),
@@ -2084,6 +2092,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& core.writer_enrolled(lease.progress().writer().id())
                     &&& lease.progress().writer().id() == core.spsc_writer_id()
                     &&& lease.progress().writer()@.end == 0
+                    &&& !attach ==> lease.progress().writer()@.floor.position == 0
                 }
                 &&& held.1 == initial.2@.is_some()
                 &&& held.1 ==> {

@@ -51,6 +51,7 @@ CORE_STORAGE_TYPES = {
     "euhedral_data_structures::queues::queue::role_types::batch_state::McBatchState":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::consumer_claim::McIdle": "",
+    "euhedral_data_structures::queues::sp_access::verus::consumer::IdleSize": "",
     "euhedral_data_structures::queues::core::assembly::activation::BoundedStart":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::activation::GrowingDetached":

@@ -75,6 +75,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         self.arc().ring_layout().slots()
     }
 
+    pub(super) proof fn bind_size_layout(&self)
+        ensures self.arc().ring_layout().slots() == self.configured_ring_slots(),
+    {}
+
     pub closed spec fn pool_limit(&self) -> usize {
         self.arc().growing_recycler().max_spec()
     }
@@ -594,7 +598,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ) -> BornHandles<T, P, C, S> {
         proof_decl! { let tracked birth; let tracked produced; let tracked consumed; }
         let (queue, producer, consumer) = {
-            proof_with! { => (Tracked(produced), Tracked(consumed), Tracked(birth)) }
+            proof_with! { Ghost(false) => (Tracked(produced), Tracked(consumed), Tracked(birth), _) }
             Self::with_pool_and_handles(chunk_size, max_pooled_chunks)
         };
         proof_decl! {
@@ -654,7 +658,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 let tracked _writer_lease;
             }
             let core = {
-                proof_with! { => (Tracked(_producer), Tracked(_producer_seen), Tracked(_writer_lease), Tracked(pending), Tracked(access)) }
+                proof_with! { Ghost(false) => (Tracked(_producer), Tracked(_producer_seen), Tracked(_writer_lease), Tracked(pending), Tracked(access), _) }
                 Core::bounded_spmc(capacity, false)
             };
             proof! {
@@ -677,7 +681,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 let tracked bundle;
             }
             let core = {
-                proof_with! { Ghost(C::MULTI) => (Tracked(_consumer), Tracked(_consumer_seen), Tracked(_reader_lease), Tracked(bundle), Tracked(pending), Tracked(access)) }
+                proof_with! { Ghost(C::MULTI), Ghost(false) => (Tracked(_consumer), Tracked(_consumer_seen), Tracked(_reader_lease), Tracked(bundle), Tracked(pending), Tracked(access), _) }
                 Core::bounded_mp(capacity, false)
             };
             proof! {
@@ -731,9 +735,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     ///
     /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     #[verus_spec(out =>
-        with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<GrowingStart<T, S>>)
+        with Ghost(reserve): Ghost<bool> -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<GrowingStart<T, S>>, Tracked<Option<McIdle>>)
+        requires reserve ==> C::MULTI,
         ensures
-            out.0.shared_consumption(),
+            out.0.shared_consumption() == !reserve,
+            seen.3@.is_some() == reserve,
+            seen.3@ matches Some(idle) ==> out.0.reserved_consumption(idle)
+                && out.2.reserved_consumption(idle) && idle.published() == 0,
             out.0.starts_growing(0, seen.2@),
             !P::MULTI ==> out.0.spsc_ready()
                 && out.1.spsc_attached_at(seen.0@@)
@@ -755,7 +763,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.issued_producer(&out.1),
             out.0.issued_consumer(&out.2),
             P::MULTI ==> out.1.shared_handle(),
-            C::MULTI ==> out.2.shared_handle() && out.2.permits_shared(None),
+            C::MULTI ==> out.2.shared_handle() && (out.2.permits_shared(None) == !reserve),
             out.0.requested_bounded_capacity().is_none(),
             out.1.requested_bounded_capacity().is_none(),
             out.2.requested_bounded_capacity().is_none(),
@@ -770,12 +778,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked producer_seen;
             let tracked consumer_seen;
             let tracked birth;
+            let tracked idle;
         }
         let out = {
-            proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth)) }
+            proof_with! { Ghost(reserve) => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth), Tracked(idle)) }
             Self::with_pool_and_handles(chunk_size, 0)
         };
-        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth)) }
+        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth), Tracked(idle)) }
         out
     }
 
@@ -786,10 +795,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// Panics if rounding `max_pooled_chunks` up to a power of two would overflow, such as with
     /// `usize::MAX`, or if the chunk or pool storage exceeds `isize::MAX` bytes.
     #[verus_spec(out =>
-        with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<GrowingStart<T, S>>)
-        requires Self::supported_pool_limit(max_pooled_chunks),
+        with Ghost(reserve): Ghost<bool> -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<GrowingStart<T, S>>, Tracked<Option<McIdle>>)
+        requires Self::supported_pool_limit(max_pooled_chunks), reserve ==> C::MULTI,
         ensures
-            out.0.shared_consumption(),
+            out.0.shared_consumption() == !reserve,
+            seen.3@.is_some() == reserve,
+            seen.3@ matches Some(idle) ==> out.0.reserved_consumption(idle)
+                && out.2.reserved_consumption(idle) && idle.published() == 0,
             out.0.starts_growing(max_pooled_chunks, seen.2@),
             !P::MULTI ==> out.0.spsc_ready()
                 && out.1.spsc_attached_at(seen.0@@)
@@ -811,7 +823,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.issued_producer(&out.1),
             out.0.issued_consumer(&out.2),
             P::MULTI ==> out.1.shared_handle(),
-            C::MULTI ==> out.2.shared_handle() && out.2.permits_shared(None),
+            C::MULTI ==> out.2.shared_handle() && (out.2.permits_shared(None) == !reserve),
             out.0.requested_bounded_capacity().is_none(),
             out.1.requested_bounded_capacity().is_none(),
             out.2.requested_bounded_capacity().is_none(),
@@ -834,11 +846,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked reader_lease;
             let tracked writer_lease;
             let tracked birth;
+            let tracked idle;
             let tracked pending;
             let tracked access;
         }
         let core = {
-            proof_with! { Ghost(P::MULTI), Ghost(attach), Ghost(mc_reader), Ghost(false) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(writer_lease), Tracked(birth), Tracked(pending), Tracked(access), _) }
+            proof_with! { Ghost(P::MULTI), Ghost(attach), Ghost(mc_reader), Ghost(reserve) => (Tracked(producer), Tracked(producer_seen), Tracked(consumer), Tracked(consumer_seen), Tracked(reader_lease), Tracked(writer_lease), Tracked(birth), Tracked(pending), Tracked(access), Tracked(idle)) }
             Core::new_growing(chunk_size, max_pooled_chunks, !P::MULTI, !C::MULTI)
         };
         let out = {
@@ -895,7 +908,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 }
             }
         }
-        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth)) }
+        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(birth), Tracked(idle)) }
         out
     }
 
@@ -906,14 +919,17 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// Panics unless `1 <= capacity < MAX_SIZE` (`1 << 30`), or if the chunk's slot allocation
     /// exceeds `isize::MAX` bytes.
     #[verus_spec(out =>
-        with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<BoundedHandleStart<T, S>>)
-        requires 1 <= capacity < MAX_SIZE,
+        with Ghost(reserve): Ghost<bool> -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<BoundedHandleStart<T, S>>, Tracked<Option<McIdle>>)
+        requires 1 <= capacity < MAX_SIZE, reserve ==> C::MULTI,
         ensures
-            out.0.shared_consumption(),
+            out.0.shared_consumption() == !reserve,
+            seen.3@.is_some() == reserve,
+            seen.3@ matches Some(idle) ==> out.0.reserved_consumption(idle)
+                && out.2.reserved_consumption(idle) && idle.published() == 0,
             out.0.issued_producer(&out.1),
             out.0.issued_consumer(&out.2),
             P::MULTI ==> out.1.shared_handle(),
-            C::MULTI ==> out.2.shared_handle() && out.2.permits_shared(None),
+            C::MULTI ==> out.2.shared_handle() && (out.2.permits_shared(None) == !reserve),
             out.1.queue_id() == out.0.queue_id(),
             out.2.queue_id() == out.0.queue_id(),
             out.0.requested_bounded_capacity() == Some(capacity as u64),
@@ -941,7 +957,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 && !out.2.mp_held_peek(),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
             out.0.writer_starts_here(seen.2@, &out.1),
-            !P::MULTI && !C::MULTI ==> out.1.spsc_head_floor() == 0,
+            !P::MULTI ==> out.1.spsc_head_floor() == 0,
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@) && out.2.droppable(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
@@ -958,12 +974,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             let tracked reader;
             let tracked writer;
             let tracked startup;
+            let tracked idle;
             let tracked pending;
             let tracked access;
         }
         let core = if !P::MULTI && C::MULTI {
             let core = {
-                proof_with! { => (Tracked(producer), Tracked(producer_seen), Tracked(writer), Tracked(pending), Tracked(access)) }
+                proof_with! { Ghost(reserve) => (Tracked(producer), Tracked(producer_seen), Tracked(writer), Tracked(pending), Tracked(access), Tracked(idle)) }
                 Core::bounded_spmc(capacity, true)
             };
             proof! {
@@ -984,7 +1001,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         } else if P::MULTI {
             proof_decl! { let tracked bundle; }
             let core = {
-                proof_with! { Ghost(C::MULTI) => (Tracked(consumer), Tracked(consumer_seen), Tracked(reader), Tracked(bundle), Tracked(pending), Tracked(access)) }
+                proof_with! { Ghost(C::MULTI), Ghost(reserve) => (Tracked(consumer), Tracked(consumer_seen), Tracked(reader), Tracked(bundle), Tracked(pending), Tracked(access), Tracked(idle)) }
                 Core::bounded_mp(capacity, !C::MULTI)
             };
             proof! {
@@ -1004,6 +1021,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             core
         } else {
             proof_decl! {
+                idle = None;
                 let tracked raw_producer;
                 let tracked raw_producer_seen;
                 let tracked raw_consumer;
@@ -1105,7 +1123,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.2.can_use_at(consumer_seen@);
             out.2.can_release_at(consumer_seen@);
         }
-        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(startup)) }
+        proof_with! { |= (Tracked(producer_seen), Tracked(consumer_seen), Tracked(startup), Tracked(idle)) }
         out
     }
 }

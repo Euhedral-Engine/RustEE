@@ -52,6 +52,8 @@ use crate::queues::erased_queue_types::ErasedMpActiveFront;
 use crate::queues::role_access::RoleRight;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::ConsumerHeadTok;
+#[cfg(verus_keep_ghost)]
+use crate::queues::{IdleSize, SizeObservation};
 use crate::queues::{SpscEnqueueMap, WriterLease};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -191,6 +193,26 @@ pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
+    #[cfg(verus_keep_ghost)]
+    pub closed spec fn size_ready(&self, idle: IdleSize, before: ThreadView) -> bool {
+        self.arc().size_ready(idle, before)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    pub closed spec fn sampled_size(&self, obs: SizeObservation, before: ThreadView, after: ThreadView) -> bool {
+        self.arc().sampled_size(obs, before, after)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    pub(in crate::queues) proof fn expose_size(&self)
+        ensures
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
+            forall |idle: IdleSize, before: ThreadView|
+                #[trigger] self.size_ready(idle, before) == self.arc().size_ready(idle, before),
+            forall |obs: SizeObservation, before: ThreadView, after: ThreadView|
+                #[trigger] self.sampled_size(obs, before, after) == self.arc().sampled_size(obs, before, after),
+    {}
+
     #[verifier::type_invariant]
     pub(in crate::queues::queue) open spec fn queue_protocol_wf(&self) -> bool {
         &&& C::MULTI ==> self.core.has_mc_consumer_protocol()
@@ -298,6 +320,161 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 #![trigger other.reserved_consumption(idle)]
                 first.reserved_consumption(idle) == other.reserved_consumption(idle),
     {}
+
+    #[cfg(verus_keep_ghost)]
+    proof fn size_writer<'a>(
+        &self, tracked producer: &'a Producer<T, P, S>, view: ThreadView,
+    ) -> (tracked writer: &'a crate::queues::WriterState)
+        requires self.issued_producer(producer), producer.spsc_attached_at(view),
+        ensures
+            writer.writer().id() == self.arc().spsc_writer_id(),
+            writer.valid(), view.contains(writer.writer()@.seen),
+            producer.spsc_ticket() == writer.writer()@.end,
+    {
+        producer.bind_custody();
+        assert(self.arc().writer_enrolled(self.arc().spsc_writer_id()));
+        let tracked wlease = producer.writer.borrow().tracked_borrow();
+        let ghost wflag = self.arc().role_fields().producer_flag();
+        wlease.valid_progress(wflag.id(), producer.carried().unwrap().stamp());
+        let tracked writer = wlease.borrow_progress();
+        let ghost seen = writer.writer()@.seen;
+        let ghost base = seen.join(writer.startup());
+        ThreadView::join_contains(seen, writer.startup());
+        if let Some(park) = writer.cursor_park() {
+            if let Some((stashed, _)) = park@ {
+                ThreadView::join_contains(base, stashed);
+            }
+        }
+        ThreadView::contains_refl(base);
+        ThreadView::contains_trans(writer.required_view(), base, seen);
+        ThreadView::contains_trans(view, writer.required_view(), seen);
+        writer
+    }
+
+    /// The single writer cannot advance, and the reserved checkout
+    /// prevents any consumer from moving the published head.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn spmc_idle_size<'a>(
+        tracked &self,
+        tracked producer: &'a Producer<T, P, S>,
+        consumer: &Consumer<T, C, S>,
+        tracked checkout: &'a McIdle,
+        view: ThreadView,
+    ) -> (tracked idle: IdleSize<'a>)
+        requires
+            !P::MULTI && C::MULTI, self.spsc_ready(),
+            self.issued_producer(producer), self.issued_consumer(consumer),
+            producer.spsc_attached_at(view), consumer.reserved_consumption(*checkout),
+            view.contains(checkout.seen()), checkout.published() <= producer.spsc_ticket(),
+        ensures
+            idle.head_ticket() == checkout.published(),
+            idle.tail_ticket() == producer.spsc_ticket(),
+            idle.count() == producer.spsc_ticket() - checkout.published(),
+            self.size_ready(idle, view),
+            producer.size_ready(idle, view),
+            consumer.size_ready(idle, view),
+    {
+        self.bind_spsc_ready();
+        let tracked writer = self.size_writer(producer, view);
+        let tracked idle = IdleSize {
+            checkout: Some(checkout),
+            reader: None, writer: Some(writer),
+            active: None, consumed: None, last: None, cycle: None,
+            first: checkout.published(), end: writer.writer()@.end, ready: view,
+        };
+        ThreadView::contains_refl(view);
+        idle.expose();
+        idle
+    }
+
+    /// Both handles are borrowed until the last measurement using this bound.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn spsc_idle_size<'a>(
+        tracked &self,
+        tracked producer: &'a Producer<T, P, S>,
+        tracked consumer: &'a Consumer<T, C, S>,
+        view: ThreadView,
+    ) -> (tracked idle: IdleSize<'a>)
+        requires
+            !P::MULTI && !C::MULTI,
+            self.issued_producer(producer), self.issued_consumer(consumer),
+            producer.spsc_attached_at(view), consumer.spsc_attached_at(view),
+            consumer.spsc_ticket() <= producer.spsc_ticket(),
+        ensures
+            idle.head_ticket() == consumer.spsc_ticket(),
+            idle.tail_ticket() == producer.spsc_ticket(),
+            idle.count() == producer.spsc_ticket() - consumer.spsc_ticket(),
+            self.size_ready(idle, view),
+            producer.size_ready(idle, view),
+            consumer.size_ready(idle, view),
+    {
+        self.bind_arc();
+        producer.bind_custody();
+        consumer.bind_custody();
+        consumer.expose_spsc_attached(view);
+        let ghost rid = self.arc().spsc_reader_id();
+        self.arc().without_mc_excludes_mc_enrolled(rid);
+        assert(self.arc().reader_enrolled(rid));
+        let tracked writer = self.size_writer(producer, view);
+        let tracked lease = consumer.reader.borrow().tracked_borrow();
+        let ghost flag = self.arc().role_fields().consumer_flag();
+        let tracked reader = lease.borrow_physical(flag.id(), consumer.carried().unwrap().stamp());
+        let tracked idle = IdleSize {
+            checkout: None,
+            reader: Some(reader), writer: Some(writer),
+            active: None, consumed: None, last: None, cycle: None,
+            first: reader@.published, end: writer.writer()@.end, ready: view,
+        };
+        ThreadView::contains_refl(view);
+        idle.expose();
+        idle
+    }
+
+    /// Identify the queue and the window used by this producer's sample.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn producer_sample(
+        &self, handle: &Producer<T, P, S>,
+        sample: SizeObservation, before: ThreadView, after: ThreadView,
+    )
+        requires
+            self.issued_producer(handle), handle.sampled_size(sample, before, after),
+        ensures
+            self.sampled_size(sample, before, after),
+            !sample.is_bounded() ==> sample.window() == 2 * (self.configured_ring_slots() as int - 1),
+    {
+        self.bind_size_layout();
+    }
+
+    /// Identify the queue and the window used by this consumer's sample.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn consumer_sample(
+        &self, handle: &Consumer<T, C, S>,
+        sample: SizeObservation, before: ThreadView, after: ThreadView,
+    )
+        requires
+            self.issued_consumer(handle), handle.sampled_size(sample, before, after),
+        ensures
+            self.sampled_size(sample, before, after),
+            !sample.is_bounded() ==> sample.window() == 2 * (self.configured_ring_slots() as int - 1),
+    {
+        self.bind_size_layout();
+    }
+
+    /// All three wrappers sample the same head and tail histories.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn issued_size_rights(
+        &self, producer: &Producer<T, P, S>, consumer: &Consumer<T, C, S>,
+        idle: IdleSize, before: ThreadView, after: ThreadView,
+    )
+        requires
+            self.issued_producer(producer), self.issued_consumer(consumer),
+            self.size_ready(idle, before) || producer.size_ready(idle, before) || consumer.size_ready(idle, before),
+            after.contains(before),
+        ensures
+            self.size_ready(idle, after), producer.size_ready(idle, after), consumer.size_ready(idle, after),
+    {
+        ThreadView::contains_trans(after, before, idle.ready);
+    }
 
     /// With both exclusive handles, the writer can be at most one requested capacity ahead.
     pub proof fn bounded_spsc_window(
@@ -649,6 +826,26 @@ impl<T, S: SlotStorage<T>> Queue<T, Single, Single, S> {
 }
 
 impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
+    #[cfg(verus_keep_ghost)]
+    pub closed spec fn size_ready(&self, idle: IdleSize, before: ThreadView) -> bool {
+        self.arc().size_ready(idle, before)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    pub closed spec fn sampled_size(&self, obs: SizeObservation, before: ThreadView, after: ThreadView) -> bool {
+        self.arc().sampled_size(obs, before, after)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    pub(in crate::queues) proof fn expose_size(&self)
+        ensures
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
+            forall |idle: IdleSize, before: ThreadView|
+                #[trigger] self.size_ready(idle, before) == self.arc().size_ready(idle, before),
+            forall |obs: SizeObservation, before: ThreadView, after: ThreadView|
+                #[trigger] self.sampled_size(obs, before, after) == self.arc().sampled_size(obs, before, after),
+    {}
+
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
     pub closed spec fn queue_id(&self) -> Loc { self.arc().claim_flag() }
@@ -959,6 +1156,26 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
 }
 
 impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
+    #[cfg(verus_keep_ghost)]
+    pub closed spec fn size_ready(&self, idle: IdleSize, before: ThreadView) -> bool {
+        self.arc().size_ready(idle, before)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    pub closed spec fn sampled_size(&self, obs: SizeObservation, before: ThreadView, after: ThreadView) -> bool {
+        self.arc().sampled_size(obs, before, after)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    pub(in crate::queues) proof fn expose_size(&self)
+        ensures
+            self.requested_bounded_capacity() == self.arc().bounded_capacity(),
+            forall |idle: IdleSize, before: ThreadView|
+                #[trigger] self.size_ready(idle, before) == self.arc().size_ready(idle, before),
+            forall |obs: SizeObservation, before: ThreadView, after: ThreadView|
+                #[trigger] self.sampled_size(obs, before, after) == self.arc().sampled_size(obs, before, after),
+    {}
+
     pub(in crate::queues) closed spec fn arc(&self) -> Arc<Core<T, S>> { self.core }
 
     pub closed spec fn queue_id(&self) -> Loc { self.arc().claim_flag() }
@@ -1888,15 +2105,59 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         }
     }
 
+    /// The caller holds the live reader cursor after a peek, poll, drain or transfer.
+    pub closed spec fn mp_cursor_active(&self) -> bool {
+        self.carried_mp_active().is_some()
+    }
+
+    pub(in crate::queues) proof fn expose_mp_cursor(&self)
+        ensures self.mp_cursor_active() == self.carried_mp_active().is_some(),
+    {}
+
+    pub(in crate::queues) proof fn mp_size_head(
+        tracked &self, view: ThreadView,
+    ) -> (tracked pair: (Option<&crate::queues::consumer_reader::PhysicalReader>, Option<&ConsumerHeadTok>))
+        requires self.mp_attached_at(view),
+        ensures
+            pair.0.is_some() != pair.1.is_some(),
+            pair.0 matches Some(reader) ==> {
+                &&& reader.id() == self.arc().mp_reader_id()
+                &&& !reader@.loaned() && reader@.published == self.mp_consumed()
+                &&& view.contains(reader@.seen)
+            },
+            pair.1 matches Some(tok) ==> {
+                &&& tok.id() == self.arc().mp_live_shared().constant().consumer_id
+                &&& tok@.head_pos == 2 * self.mp_consumed()
+                &&& view.contains(tok@.head_view)
+            },
+    {
+        if self.mp_cursor_active() {
+            (None, Some(self.held_mp_head(view)))
+        } else {
+            self.bind_arc();
+            self.bind_custody();
+            self.bind_reader_enrollment();
+            (&*self.core).expose_consumer_mode();
+            let ghost rid = self.arc().mp_reader_id();
+            self.arc().without_mc_excludes_mc_enrolled(rid);
+            assert(self.arc().reader_enrolled(rid));
+            let tracked lease = self.reader.borrow().tracked_borrow();
+            let ghost flag = self.arc().role_fields().consumer_flag();
+            let tracked reader = lease.borrow_physical(flag.id(), self.carried().unwrap().stamp());
+            (Some(reader), None)
+        }
+    }
+
     pub(in crate::queues) proof fn held_mp_head(
         tracked &self, view: ThreadView,
     ) -> (tracked head: &ConsumerHeadTok)
         requires
             self.mp_attached_at(view),
-            self.mp_held_item().is_some(),
+            self.mp_cursor_active() || self.mp_held_item().is_some(),
         ensures
             head.id() == self.arc().mp_live_shared().constant().consumer_id,
             head@.head_pos == 2 * self.mp_consumed(),
+            view.contains(head@.head_view),
             0 <= head@.head_pos,
     {
         let tracked active = self.mp_active.borrow().tracked_borrow();
