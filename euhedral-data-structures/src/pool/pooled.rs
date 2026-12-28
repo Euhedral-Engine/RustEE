@@ -259,6 +259,7 @@ impl<T> Pooled<T> {
             Some(result) == self.boxed(),
             detached@.occurrence().value == result,
             Some(detached@.occurrence().id) == self.occurrence_id(),
+            forall|ledger: Loc| #[trigger] detached@.previous(ledger) == self.custody_token().unwrap().previous(ledger),
             forall|ledger: Loc, pos: nat, item: Occurrence<Box<T>>|
                 #[trigger] self.custody_token().unwrap().received(ledger, pos, item)
                     ==> detached@.received(ledger, pos, item),
@@ -309,7 +310,9 @@ impl<T> Pooled<T> {
             match old(self).boxed() {
                 None => outcome@.is_none(),
                 Some(input) => outcome@ matches Some((returned, receipt))
-                    && receipt.matches(input, old(self).occurrence_id().unwrap(), &*old(self), returned, true),
+                    && receipt.matches(input, old(self).occurrence_id().unwrap(), &*old(self), returned, true)
+                    && (receipt.accepted matches Some(sent) ==> old(self).custody_token().unwrap().precedes(
+                        old(self).return_recycler().ledger_id(), sent.before.tail() as int)),
             },
     )]
     #[allow(

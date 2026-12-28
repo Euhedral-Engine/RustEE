@@ -64,6 +64,8 @@ proof fn automatic_boxed_offer_receipt(
             &&& after.return_recycler() == before.return_recycler()
             &&& after.reset_callback() == before.reset_callback()
             &&& outcome.1@.is_some()
+            &&& outcome.1@.unwrap().1.accepted matches Some(sent) ==>
+                before.custody_token().unwrap().precedes(before.return_recycler().ledger_id(), sent.before.tail() as int)
         } by {
             let (returned, receipt) = outcome.1@.unwrap();
             offer_evidence(before, returned, receipt, true);

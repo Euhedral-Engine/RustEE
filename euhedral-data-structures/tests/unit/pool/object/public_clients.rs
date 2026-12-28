@@ -406,6 +406,7 @@ pub(super) fn buffered_box_keeps_its_return_receipt_when_detached(
     last: u64,
     reset: Reset<u64>,
     other: Reset<u64>,
+    automatic: bool,
 ) -> (u64, bool) {
     proof_decl! { let tracked fresh; }
     let mut pool = {
@@ -468,16 +469,53 @@ pub(super) fn buffered_box_keeps_its_return_receipt_when_detached(
             &detached, pool.ledger_id(), pool.queue_id(), pool.queue_bound(), original, removed,
         );
         assert(*value == middle);
+        assert(detached.previous(pool.ledger_id()) == Some(1nat));
+    }
+    let payload = *value;
+    proof_decl! {
+        let tracked mut rewriter = shared.duplicate().writer();
+        let tracked replay;
+    }
+    let reoffered = {
+        proof_with! { Tracked(&mut rewriter), Tracked(detached) => Tracked(replay) }
+        pool.try_recycle(value)
+    };
+    proof! {
+        if reoffered.is_ok() {
+            let tracked sent = replay.accepted.tracked_borrow();
+            assert(sent.before.tail() > sent_b.accepted.unwrap().before.tail());
+            assert(sent.before.tail() > 1);
+            let ghost item = replay.observed.original;
+            assert(item.id == original.id);
+            let _snapshot = pool.locate(create_open_invariant_credit(), sent, item);
+        } else {
+            assert(replay.rejected == Some(detached));
+        }
     }
     let pending = {
         proof_with! { Tracked(&shared) => Ghost(returned) }
         pool.take_with_reset(other)
     };
-    let guard = pending.unwrap();
+    let mut guard = pending.unwrap();
     proof_decl! {
         assert(returned.item.unwrap().position() == 0);
         let tracked mut view = initial;
         let tracked receipt;
+    }
+    if automatic {
+        proof_decl! { let ghost outcome; }
+        proof_with! { Tracked(&mut view) => Ghost(outcome) }
+        guard.return_on_drop();
+        proof! {
+            assert(outcome.is_some());
+            let (accepted, receipt) = outcome.unwrap();
+            if accepted {
+                assert(receipt.accepted.is_some());
+                assert(receipt.offer_observation().unwrap().original.id == returned.item.unwrap().occurrence().id);
+                assert(receipt.accepted.unwrap().before.tail() > sent_a.accepted.unwrap().before.tail());
+            }
+        }
+        return (payload, reoffered.is_ok());
     }
     let accepted = {
         proof_with! { Tracked(&mut view) => Tracked(receipt) }
@@ -494,5 +532,5 @@ pub(super) fn buffered_box_keeps_its_return_receipt_when_detached(
             assert(receipt.accepted.is_none());
         }
     }
-    (*value, accepted)
+    (payload, reoffered.is_ok())
 }
