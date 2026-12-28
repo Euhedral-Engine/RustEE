@@ -199,6 +199,7 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
                 let full = life.with_link_word(link_point);
                 let slot = before.key.index(position);
                 &&& full.messages[slot] matches Some(msg)
+                &&& msg.message == pub_view
                 &&& full.all_points()[slot].get_timestamp(pub_view) matches Some(f) && msg.stamp <= f
             }),
             forall |i: usize| i < before.key.slots() && i != before.key.index(position) ==>

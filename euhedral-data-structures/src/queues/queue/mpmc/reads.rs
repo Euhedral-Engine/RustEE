@@ -7,6 +7,7 @@ use crate::queues::chunk::mp_consumer_window::MpVacancy;
 use crate::queues::consumer_claim::FlagRefused;
 use crate::queues::sp_access::verus::multi_producer::live::{clone_publication, visible_at};
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt};
+use crate::queues::{MpFillReceipt, MpLiveSession};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;
 
@@ -67,6 +68,34 @@ impl<T> MpPublications<T> {
         );
         self.entries.tracked_insert(offer.slot_position(), pr);
     }
+
+    /// Include a single published input. No later release in this fill is required.
+    pub proof fn include_fill<C: Role, S: SlotStorage<T>>(
+        tracked &mut self, tracked credit: vstd::invariant::OpenInvariantCredit,
+        tracked session: &MpLiveSession<T, S>, tracked consumer: &Consumer<T, C, S>,
+        tracked fill: &MpFillReceipt<T, S>, idx: int, item: T, view: ThreadView,
+    )
+        requires
+            session.matches_consumer(consumer),
+            session.published_fill_at(fill, idx, item),
+            view.contains(fill.publication_at(idx)),
+        ensures
+            final(self).visible(consumer, fill.slot_position(idx), view),
+            final(self).item(fill.slot_position(idx)) == Some(item),
+            forall |pos: int| pos != fill.slot_position(idx) ==>
+                #[trigger] final(self).item(pos) == old(self).item(pos),
+            forall |pos: int| #[trigger] old(self).visible(consumer, pos, view)
+                ==> final(self).visible(consumer, pos, view),
+        opens_invariants any
+    {
+        session.expose_fill_publication(consumer, fill, idx, item, view);
+        consumer.bind_arc();
+        let tracked proto = consumer.core.borrow_mp_protocol();
+        let tracked pr = clone_publication(
+            proto.shared.borrow(), credit, fill.pub_receipts.tracked_borrow(idx),
+        );
+        self.entries.tracked_insert(fill.slot_position(idx), pr);
+    }
 }
 
 /// One front observation. A refused attempt has no position. A successful claim
@@ -107,6 +136,8 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
         requires self.issued_for(consumer, before, after), self.item().is_some(),
         ensures
             self.position() == Some(publication.1@.0),
+            self.item() == Some(publication.1@.3),
+            after.contains(publication.1@.4),
             observations::pub_issued(*publication, consumer.arc().mp_live_shared().constant().pub_log),
     {
         self.published.tracked_borrow()
@@ -145,7 +176,8 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
             && r.cell() == core.claim_cell() && r.attempted(before, after))
         &&& (self.vacant matches Some(read) ==> read.observed(key)
             && read.observed_from().contains(before) && after.contains(read.observed_at()))
-        &&& (self.published matches Some(entry) ==> observations::pub_issued(entry, key.pub_log))
+        &&& (self.published matches Some(entry) ==> observations::pub_issued(entry, key.pub_log)
+            && after.contains(entry.1@.4))
     }
 
     pub(in crate::queues::queue) proof fn single<C: Role>(
@@ -158,7 +190,7 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
             vacant matches Some(v) ==> v.observed(consumer.arc().mp_live_shared().constant())
                 && v.position() == pos && v.observed_from().contains(before) && after.contains(v.observed_at()),
             published matches Some(pr) ==> observations::pub_issued(pr, consumer.arc().mp_live_shared().constant().pub_log)
-                && pr.1@.0 == pos,
+                && pr.1@.0 == pos && after.contains(pr.1@.4),
         ensures
             read.issued_for(consumer, before, after), !read.busy(), read.position() == Some(pos),
             read.unavailable() == vacant.is_some(),

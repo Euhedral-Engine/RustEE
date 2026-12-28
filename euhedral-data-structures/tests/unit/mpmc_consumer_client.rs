@@ -250,17 +250,22 @@ fn a_peek_and_two_polls_deliver_a_single_publication_once() {
         session.visible_offer(&consumer, &receipt, 11u64, view@);
         let ghost published = view@;
         let tracked after_peek;
+        let tracked read;
     }
     let first = {
         proof_with! {
             Tracked(&mut view), Tracked(None), Tracked(initial), Tracked(Some(&receipt))
-                => (_, Tracked(after_peek), _)
+                => (_, Tracked(after_peek), Tracked(read))
         }
         consumer.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (y: u64) ensures y == *x { *x } })
     };
     proof_decl! {
         assert(first == Some(11u64) && after_peek.unwrap().published() == 0);
         session.visible_offer(&consumer, &receipt, 11u64, view@);
+        session.acquired_offer(
+            create_open_invariant_credit(), &consumer, &read, &receipt, 11u64, published, view@,
+        );
+        assert(view@.contains(receipt.completed_at()) && view@.contains(receipt.started_at()));
         let ghost peeked = view@;
         let tracked after_take;
         let tracked removed;
@@ -275,6 +280,10 @@ fn a_peek_and_two_polls_deliver_a_single_publication_once() {
     proof_decl! {
         assert(taken == Some(11u64) && removed.unwrap().position() == 0);
         assert(after_take.unwrap().published() == 1);
+        let tracked deq = removed.tracked_unwrap();
+        session.bind_dequeue(&consumer, &deq);
+        session.dequeued_matches_offer(create_open_invariant_credit(), &deq, &receipt, 11u64);
+        assert(view@.contains(deq.published_view()) && deq.published_view() == receipt.completed_at());
         ThreadView::contains_trans(view@, peeked, published);
         session.consumer_head_ready_monotonic(&head, published, view@);
         let ghost emptied = view@;
@@ -298,6 +307,89 @@ fn a_peek_and_two_polls_deliver_a_single_publication_once() {
         }
         assert(again.is_none() && final_idle.unwrap().published() == 1);
         assert(last.unavailable() && last.position() == Some(1int));
+    }
+}
+
+/// A three-item fill crosses a link. Each dequeue authenticates its own release.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(requires old(batch)@.len() == 3)]
+fn a_drain_acquires_each_publication_from_a_fill(batch: &mut Vec<u64>) {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&consumer, initial.unwrap());
+        let tracked (session, mut budget, obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let ghost fresh = view@;
+        let ghost input = batch@;
+        let tracked fill;
+    }
+    let moved = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(fill) }
+        producer.fill(batch)
+    };
+    proof_decl! {
+        assert(moved == 3 && batch@.len() == 0);
+        session.consumer_head_ready_monotonic(&head, fresh, view@);
+        session.fill_position_budget_bound(create_open_invariant_credit(), &head, &budget, &fill, 3, view@);
+        assert(fill.slot_position(2) <= 2);
+        assert(0 <= fill.slot_position(0));
+        assert(fill.slot_position(0) < fill.slot_position(1));
+        assert(fill.slot_position(1) < fill.slot_position(2));
+        assert(fill.slot_position(0) == 0 && fill.slot_position(1) == 1 && fill.slot_position(2) == 2);
+        let tracked mut pubs = MpPublications::empty();
+        session.fill_publication(&fill, 0, input[0]);
+        pubs.include_fill(create_open_invariant_credit(), &session, &consumer, &fill, 0, input[0], view@);
+        session.fill_publication(&fill, 1, input[1]);
+        pubs.include_fill(create_open_invariant_credit(), &session, &consumer, &fill, 1, input[1], view@);
+        session.fill_publication(&fill, 2, input[2]);
+        pubs.include_fill(create_open_invariant_credit(), &session, &consumer, &fill, 2, input[2], view@);
+        let ghost visible = view@;
+        let tracked deqs;
+        let ghost items;
+        let tracked next;
+        let tracked miss;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial), Tracked(Some(pubs))
+                => (_, Tracked(deqs), _, Ghost(items), Tracked(next), Tracked(miss))
+        }
+        consumer.drain(|_x: u64| {}, 3)
+    };
+    proof! {
+        if count < 3 {
+            assert(pubs.visible(&consumer, count as int, visible));
+            assert(false);
+        }
+        assert(count == 3 && next.unwrap().published() == 3 && miss.is_none());
+        let tracked deq0 = deqs.tracked_borrow(0);
+        session.bind_dequeue(&consumer, deq0);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), deq0, &fill, 0, input[0]);
+        assert(items[0] == input[0] && view@.contains(fill.publication_at(0)));
+        let tracked deq1 = deqs.tracked_borrow(1);
+        session.bind_dequeue(&consumer, deq1);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), deq1, &fill, 1, input[1]);
+        assert(items[1] == input[1] && view@.contains(fill.publication_at(1)));
+        let tracked deq2 = deqs.tracked_borrow(2);
+        session.bind_dequeue(&consumer, deq2);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), deq2, &fill, 2, input[2]);
+        assert(items[2] == input[2] && view@.contains(fill.publication_at(2)));
+        assert(items =~= input);
     }
 }
 
@@ -366,6 +458,84 @@ fn shared_reads_account_for_the_claim_and_the_observed_position() {
         assert(polled.issued_for(&consumer, after_peek, view@));
         assert(taken.is_none() == (polled.busy() || polled.unavailable()));
         assert(polled.position() == Some(offer.slot_position()) ==> taken == Some(77u64));
+    }
+}
+
+/// A reader starting at the initial view can authenticate a hit without assuming visibility.
+#[verus_verify(spinoff_prover)]
+fn a_shared_read_acquires_the_publication_without_a_prior_join() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+    }
+    let queue = {
+        proof_with! { Ghost(false) => (Tracked(start), _) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        let tracked (session, mut budget, obs, _head, mut view) =
+            queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let tracked mut writer = view;
+        let tracked offer;
+    }
+    let sent = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut writer) => Tracked(offer) }
+        producer.offer(77u64)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        let ghost before = view@;
+        let tracked peek;
+    }
+    let seen = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None)
+                => (_, _, Tracked(peek))
+        }
+        consumer.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (y: u64) ensures y == *x { *x } })
+    };
+    proof_decl! {
+        assert(!(peek.busy() && peek.unavailable()));
+        assert(peek.issued_for(&consumer, before, view@));
+        assert(seen.is_none() == (peek.busy() || peek.unavailable()));
+        if seen.is_some() && peek.position() == Some(offer.slot_position()) {
+            session.acquired_offer(
+                create_open_invariant_credit(), &consumer, &peek, &offer, 77u64, before, view@,
+            );
+            assert(seen == Some(77u64));
+            assert(view@.contains(offer.completed_at()) && view@.contains(offer.started_at()));
+        }
+        let ghost after_peek = view@;
+        let tracked polled;
+        let tracked removed;
+    }
+    let taken = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None)
+                => (_, Tracked(removed), _, _, Tracked(polled))
+        }
+        consumer.poll()
+    };
+    proof! {
+        assert(!(polled.busy() && polled.unavailable()));
+        assert(taken.is_some() ==> polled.position() == Some(removed.unwrap().position()));
+        assert(polled.issued_for(&consumer, after_peek, view@));
+        assert(taken.is_none() == (polled.busy() || polled.unavailable()));
+        if taken.is_some() && polled.position() == Some(offer.slot_position()) {
+            session.acquired_offer(
+                create_open_invariant_credit(), &consumer, &polled, &offer, 77u64, after_peek, view@,
+            );
+            assert(taken == Some(77u64));
+            assert(view@.contains(offer.completed_at()) && view@.contains(offer.started_at()));
+        }
     }
 }
 
@@ -720,6 +890,8 @@ fn a_reserved_drain_returns_the_visible_prefix_before_the_matching_ticket() {
         session.bind_dequeue(&consumer, receipt_2);
         session.dequeued_matches_offer(create_open_invariant_credit(), deqs.tracked_borrow(2), &r2, 33u64);
         assert(items[2] == 33u64);
+        assert(view@.contains(deqs[2].published_view()));
+        assert(deqs[2].published_view() == r2.completed_at());
         session.visible_offer(&consumer, &r3, 44u64, view@);
         let tracked released;
     }
@@ -1185,6 +1357,8 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
         let tracked deq = p_mp_deq.tracked_unwrap();
         let tracked ho = p_mp_head.tracked_unwrap();
         sess.bind_dequeue(&src_cons, &deq);
+        sess.dequeued_matches_offer(create_open_invariant_credit(), &deq, &r0, 100u64);
+        assert(view@.contains(deq.published_view()));
         sess.bind_head_observation(&src_cons, &ho);
         assert(ho.position() == 2 * (deq.position() + 1) && ho.position() >= 2);
         ThreadView::contains_refl(before_poll);
@@ -1257,8 +1431,10 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
         let tracked second = dw_mp_deqs.tracked_borrow(0);
         sess.bind_dequeue(&src_cons, second);
         sess.dequeued_matches_offer(create_open_invariant_credit(), second, &r1, 200u64);
+        assert(view@.contains(second.published_view()));
         assert(dw_tr.deliveries[0].1 == 200u64);
         sess.mp_held_matches_offer(create_open_invariant_credit(), &src_cons, &r2, 300u64, view@);
+        assert(view@.contains(r2.completed_at()) && view@.contains(r2.started_at()));
         assert(dw_tr.checked[1].1 == 300u64);
     }
 
@@ -1310,6 +1486,14 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     proof_decl! {
         let ghost moved1_items = Seq::new(moved1 as nat, |i: int| dt_mp_deqs[i].item());
         mp_producer_transfer_published_views(init_dst_prod, dst_prod, moved1_items, dt_tr, view@);
+        if moved1 > 0 {
+            let ghost last = moved1 - 1;
+            let ghost source = dt_mp_deqs[last].published_view();
+            let ghost target = dst_prod.mp_sink_receipt_at(init_dst_prod.mp_sink_count() as int + last).unwrap();
+            assert(view@.contains(source));
+            assert(target.started_at().contains(source));
+            assert(view@.contains(target.completed_at()));
+        }
         assert(dst_prod.mp_sink_count() == moved1 as nat);
         let ghost init_dst_prod2 = dst_prod;
         let tracked _dti_spsc;
@@ -1329,6 +1513,15 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     proof_decl! {
         let ghost moved2_items = Seq::new(moved2 as nat, |i: int| dti_mp_deqs[i].item());
         mp_producer_transfer_publishes(init_dst_prod2, dst_prod, moved2_items);
+        mp_producer_transfer_published_views(init_dst_prod2, dst_prod, moved2_items, dti_tr, view@);
+        if moved2 > 0 {
+            let ghost last = moved2 - 1;
+            let ghost source = dti_mp_deqs[last].published_view();
+            let ghost target = dst_prod.mp_sink_receipt_at(init_dst_prod2.mp_sink_count() as int + last).unwrap();
+            assert(view@.contains(source));
+            assert(target.started_at().contains(source));
+            assert(view@.contains(target.completed_at()));
+        }
         assert(dst_prod.mp_sink_count() == (moved1 + moved2) as nat);
         let ghost pre_detach = dst_prod;
         if moved1 > 0 {

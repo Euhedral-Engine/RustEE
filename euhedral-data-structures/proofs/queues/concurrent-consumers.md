@@ -84,6 +84,19 @@ grant already covers publication of LINK. Seeing the successor item therefore
 also makes the link visible. Seeing LINK alone allows the consumer to reach
 the successor and find an empty slot without advancing its logical head.
 
+Each successful read acquires the release for that item, even when a
+consumer started without a view of the publication. If the slot was
+borrowed and returned, the replacement message carries the original
+release. The same ordering holds for each item of a drain. A transfer
+to another producer acquires the input publication before starting the
+output offer.
+
+A fill can publish one item while the next is still pending. The release
+for each accepted item covers the producer's view on entry. The final
+producer view covers all those releases, including the last one when a
+bounded queue takes only a prefix. A consumer can use an individual
+release without waiting for the rest of the fill.
+
 The [constructor client](../../tests/unit/mpmc_consumer_client.rs) makes four
 offers, peeks at the first item and polls the first two items through different
 handles. The argument uses the returned positions, the caller's accumulated

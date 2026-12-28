@@ -397,6 +397,8 @@ pub(in crate::queues) open spec fn mp_held_entry_valid<T, S: SlotStorage<T>>(
     &&& h.receipt.1@.0 == h.pos
     &&& h.receipt.1@.1 == h.gen_stamp
     &&& h.receipt.1@.3 == h.item
+    &&& h.seen.contains(h.receipt.1@.4)
+    &&& view.contains(h.receipt.1@.4)
 }
 
 /// Monotonicity of `mp_held_entry_valid` under view extension.
@@ -417,6 +419,7 @@ pub(in crate::queues) proof fn mp_held_entry_valid_later<T, S: SlotStorage<T>>(
         mp_held_entry_valid(key, slot, slots, cursor, held, later, need_loan),
 {
     ThreadView::contains_trans(later, earlier, held.meta.seen);
+    ThreadView::contains_trans(later, earlier, held.meta.receipt.1@.4);
     ThreadView::contains_trans(later, earlier, cursor.reader@.floor);
     if !S::spsc_needs_word_loan() || need_loan {
         S::front_readable_valid_later(slot, held.readable, held.word_loan, earlier, later);
@@ -464,6 +467,7 @@ pub(in crate::queues) open spec fn mp_taken_entry_valid<T, S: SlotStorage<T>>(
     &&& tk.receipt.1@.0 == tk.pos
     &&& tk.receipt.1@.1 == tk.gen_stamp
     &&& tk.receipt.1@.3 == tk.item
+    &&& tk.seen.contains(tk.receipt.1@.4)
 }
 
 proof fn frozen_gen_facts<T, S: SlotStorage<T>>(
@@ -933,6 +937,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
             &&& after.contains(before)
             &&& item == meta.item
             &&& receipt == meta.receipt
+            &&& after.contains(receipt.1@.4)
             &&& observations::pub_issued(receipt, key.pub_log)
             &&& receipt.1@.0 == old_cursor.head_tok@.gen_consumed
             &&& receipt.1@.1 == old_cursor.head_tok@.gen_stamp
@@ -1649,6 +1654,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                     ThreadView::contains_trans(after@, before, old_meta.seen);
                     ThreadView::contains_trans(after@, before, cursor.reader@.floor);
                     ThreadView::contains_trans(after@, old_meta.seen, old_meta.msg.message);
+                    ThreadView::contains_trans(after@, old_meta.seen, old_meta.receipt.1@.4);
                     S::front_readable_rebind_point(slot, slots, slot_idx, oh.readable, old_meta.rec, pt_val, cur_msg);
                     let tracked new_meta = MpHeldMeta {
                         point: pt_val,
@@ -1911,6 +1917,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
         S::accepts_implies_spsc_key(meta_f.key, slots);
         let tracked MpHeldMeta { share_guard, receipt, seen, msg, .. } = meta;
         ThreadView::contains_trans(after, start, seen);
+        ThreadView::contains_trans(after, seen, receipt.1@.4);
         ThreadView::contains_trans(after, seen, msg.message);
         ThreadView::contains_trans(after, msg.message, share_guard.0.thread_view());
         assert(lends(meta_f.owner, meta_f.share_id, slot_idx, share_guard, after));
@@ -1983,6 +1990,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
         let tracked MpHeldMeta { gen_stamp, pos, index, seen, msg, share_guard, receipt, .. } = meta;
         ThreadView::contains_trans(start, seen, cursor.reader@.floor);
         ThreadView::contains_trans(after, start, seen);
+        ThreadView::contains_trans(after, seen, receipt.1@.4);
         ThreadView::contains_trans(after, seen, msg.message);
         ThreadView::contains_trans(after, msg.message, share_guard.0.thread_view());
         assert(lends(meta_f.owner, meta_f.share_id, slot_idx, share_guard, after));
@@ -2047,6 +2055,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
         ThreadView::contains_trans(start, seen, cursor.reader@.floor);
         assert(release.message_view.contains(start));
         ThreadView::contains_trans(release.message_view, start, seen);
+        ThreadView::contains_trans(release.message_view, seen, receipt.1@.4);
         ThreadView::contains_trans(release.message_view, seen, share_guard.0.thread_view());
         assert(lends(meta_f.owner, meta_f.share_id, slot_idx, share_guard, release.message_view));
         life.republish_with_link(
@@ -2311,6 +2320,7 @@ pub(in crate::queues) proof fn retire_mp_transfer<T, S: SlotStorage<T>>(
         mp_taken_entry_valid(shared.constant(), slot, slots, *old(cursor), taken, taken.meta.item, view),
     ensures
         receipt == taken.meta.receipt,
+        view.contains(receipt.1@.4),
         observations::pub_issued(receipt, shared.constant().pub_log),
         receipt.1@.0 == old(cursor).head_tok@.gen_consumed,
         receipt.1@.1 == old(cursor).head_tok@.gen_stamp,
@@ -2344,6 +2354,7 @@ pub(in crate::queues) proof fn retire_mp_transfer<T, S: SlotStorage<T>>(
     let ghost g = cursor.head_tok@.gen_stamp;
     let ghost consumed = cursor.head_tok@.gen_consumed;
     let tracked UnifiedMpTaken { phantom: _, vacancy, meta } = taken;
+    ThreadView::contains_trans(view, meta.seen, meta.receipt.1@.4);
     let tracked MpTakenMeta { share_guard, receipt, .. } = meta;
     open_atomic_invariant_in_proof!(credit => shared.objective().inner() => mp_parts => {
         let tracked mut state = LiveState::unpack(mp_parts);

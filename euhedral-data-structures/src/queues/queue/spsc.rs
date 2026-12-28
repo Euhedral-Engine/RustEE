@@ -103,6 +103,7 @@ trait ClearStep<T, S: SlotStorage<T>> {
                 &&& (forall |i: int| 0 <= i < total_cleared ==> {
                     let d = #[trigger] old(all_mp_receipts)[i];
                     &&& d.matches_consumer(old(consumer))
+                    &&& old(view)@.contains(d.published_view())
                     &&& d.position() == base_pos + i
                 })
             },
@@ -143,6 +144,7 @@ trait ClearStep<T, S: SlotStorage<T>> {
                 &&& (forall |i: int| 0 <= i < total_cleared + res.0 as int ==> {
                     let d = #[trigger] final(all_mp_receipts)[i];
                     &&& d.matches_consumer(final(consumer))
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.position() == base_pos + i
                 })
                 &&& res.2@ matches Some(ho)
@@ -498,6 +500,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                         &&& out.2@ matches Some(deq)
                             && deq.matches_consumer(final(self))
                             && deq.position() == old(self).mp_consumed()
+                            && final(view)@.contains(deq.published_view())
                             && deq.item() == v
                         &&& out.3@ matches Some(ho)
                             && ho.matches_consumer(final(self))
@@ -990,6 +993,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.3@[i];
                     &&& d.matches_consumer(final(self))
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.position() == old(self).mp_consumed() + i
                     &&& out.1@.deliveries[i].1 == d.item()
                 })
@@ -1114,6 +1118,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.3@[i];
                     &&& d.matches_consumer(final(self))
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.position() == old(self).mp_consumed() + i
                     &&& out.1@.deliveries[i].1 == d.item()
                 })
@@ -1251,6 +1256,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.3@[i];
                     &&& d.matches_consumer(final(self))
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.position() == old(self).mp_consumed() + i
                     &&& out.1@.deliveries[i].1 == d.item()
                 })
@@ -1404,6 +1410,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.3@[i];
                     &&& d.matches_consumer(final(self))
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.position() == old(self).mp_consumed() + i
                     &&& out.1@.deliveries[i].1 == d.item()
                 })
@@ -1629,6 +1636,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < cleared.0@ ==> {
                     let d = #[trigger] cleared.3@[i];
                     &&& d.matches_consumer(final(self))
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.position() == old(self).mp_consumed() + i
                 })
                 &&& cleared.4@ matches Some(ho)
@@ -1700,6 +1708,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                         &&& (forall |i: int| 0 <= i < total_cleared ==> {
                             let d = #[trigger] all_mp_receipts[i];
                             &&& d.matches_consumer(self)
+                            &&& view@.contains(d.published_view())
                             &&& d.position() == base_pos + i
                         })
                         &&& (combined_mp_head.is_none() ==> (view@ == orig_view && total_cleared == 0))
@@ -1845,6 +1854,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.3@[i];
                     &&& d.matches_consumer(final(self))
+                    &&& final(view)@.contains(d.published_view())
+                    &&& out.1@.step_views[i].0.contains(d.published_view())
                     &&& d.position() == old(self).mp_consumed() + i
                 })
                 &&& out.4@ matches Some(ho)
@@ -1990,6 +2001,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.4@[i];
                     &&& d.matches_consumer(final(self))
+                    &&& final(view)@.contains(d.published_view())
+                    &&& out.1@.step_views[i].0.contains(d.published_view())
                     &&& d.position() == old(self).mp_consumed() + i
                     &&& out.2@.inspected[i].1 == d.item()
                 })
@@ -2187,6 +2200,7 @@ impl<T, S: SlotStorage<T>> ClearStep<T, S> for Consumer<T, Single, S> {
             let tracked all_receipts = _all_receipts.get();
             let tracked all_mp_receipts = _all_mp_receipts.get();
             let ghost prior_c = *consumer;
+            let ghost prior_view = view@;
             let tracked pass_receipts;
             let ghost _pass_trace;
             let tracked pass_empty;
@@ -2226,9 +2240,11 @@ impl<T, S: SlotStorage<T>> ClearStep<T, S> for Consumer<T, Single, S> {
                     _base_pos@ + _total_cleared@,
                 );
                 assert forall |i: int| 0 <= i < _total_cleared@ + drained as int implies
-                    (#[trigger] all_mp_receipts[i]).position() == _base_pos@ + i by {
+                    (#[trigger] all_mp_receipts[i]).position() == _base_pos@ + i
+                        && view@.contains(all_mp_receipts[i].published_view()) by {
                     if i < _total_cleared@ {
                         assert(all_mp_receipts[i] == prior_mp[i]);
+                        ThreadView::contains_trans(view@, prior_view, prior_mp[i].published_view());
                     } else {
                         let j = i - _total_cleared@;
                         assert(all_mp_receipts[_total_cleared@ + j] == pass_mp_receipts[j]);

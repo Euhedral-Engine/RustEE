@@ -1814,6 +1814,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             ),
             receipt.1@.0 == self.mp_consumed(),
             Some(receipt.1@.3) == self.mp_held_item(),
+            view.contains(receipt.1@.4),
     {
         let tracked active = self.mp_active.borrow().tracked_borrow();
         let tracked h = active.held.tracked_borrow();

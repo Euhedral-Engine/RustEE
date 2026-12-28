@@ -248,6 +248,7 @@ pub(in crate::queues) proof fn commit_lend_slot_with_pub<T, S: SlotStorage<T>>(
             &&& after_life.instance == before_life.instance
             &&& after_life.consumed == before_life.consumed
             &&& after_life.floor == after_acq
+            &&& after_acq.contains(before_life.message(before_life.consumed).unwrap().message)
             &&& after_acq.contains(before_life.floor)
             &&& before_life.records.contains_key(before_life.consumed)
             &&& after_life.reader@.lent == Some(before_life.records[before_life.consumed])
@@ -275,6 +276,7 @@ pub(in crate::queues) proof fn commit_lend_slot_with_pub<T, S: SlotStorage<T>>(
         final(state).pub_table == old(state).pub_table,
         final(state).consumer_auth == old(state).consumer_auth,
         observations::pub_issued(out.1, key.pub_log),
+        after_acq.contains(out.1.1@.4),
         out.1.1@.0 == before_life.consumed,
         out.1.1@.1 == g,
         out.1.1@.2 == before_life.marks[before_life.consumed].id(),
@@ -325,6 +327,14 @@ pub(in crate::queues) proof fn commit_lend_slot_with_pub<T, S: SlotStorage<T>>(
         assert(gp == g);
     };
     let ghost (gp, mid, it, pv) = state.pub_table@[pos];
+    assert(after_acq.contains(pv)) by {
+        reveal(pub_valid);
+        assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
+        assert(prior_state.pub_table@[pos].0 == g);
+        assert(gen_entry_valid(key, prior_state, g));
+        reveal(gen_entry_valid_fields);
+        ThreadView::contains_trans(after_acq, before_life.message(pos).unwrap().message, pv);
+    };
     let tracked receipt = observations::register_pub(
         &mut state.pub_log, &state.pub_log_inst, state.pub_table@, pos, gp, mid, it, pv,
     );
@@ -701,9 +711,11 @@ proof fn commit_give_back_slot_pub_valid<T, S: SlotStorage<T>>(
                     &&& !(lx.state(p) is Claimed)
                     &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                     &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                    &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
                     &&& (lx.state(p) is Published ==> {
                         let full = lx.with_link_word(eg.link_point@);
                         &&& full.messages[p_slot] matches Some(msg)
+                        &&& msg.message.contains(pv)
                         &&& (
                             (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                             || (p == lx.consumed
@@ -933,9 +945,11 @@ pub(in crate::queues) proof fn commit_take_slot<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[p_slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
                             &&& (
                                 (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
@@ -1203,9 +1217,11 @@ pub(in crate::queues) proof fn commit_retire_taken_slot<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[p_slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
                             &&& (
                                 (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
@@ -1356,8 +1372,9 @@ proof fn commit_republish_slot_pub_valid<T, S: SlotStorage<T>>(
             &&& forall |p: int| before_life.marks.contains_key(p) && p != pos ==>
                 #[trigger] after_life.marks[p] == before_life.marks[p]
             &&& full.messages[slot] matches Some(msg)
-                && full.all_points()[slot].get_timestamp(after_life.floor) matches Some(f)
-                && msg.stamp <= f
+                && (full.all_points()[slot].get_timestamp(after_life.floor) matches Some(f)
+                    && msg.stamp <= f)
+                && msg.message.contains(pub_table[pos].3)
             &&& forall |i: usize| i < before_life.key.slots() && i != slot ==>
                 #[trigger] full.all_points()[i] == before_life.with_link_word(lp).all_points()[i]
                 && full.messages[i] == before_life.with_link_word(lp).messages[i]
@@ -1392,9 +1409,11 @@ proof fn commit_republish_slot_pub_valid<T, S: SlotStorage<T>>(
                     &&& !(lx.state(p) is Claimed)
                     &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                     &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                    &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
                     &&& (lx.state(p) is Published ==> {
                         let full = lx.with_link_word(eg.link_point@);
                         &&& full.messages[p_slot] matches Some(msg)
+                        &&& msg.message.contains(pv)
                         &&& (
                             (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                             || (p == lx.consumed
@@ -1523,8 +1542,9 @@ pub(in crate::queues) proof fn commit_republish_slot<T, S: SlotStorage<T>>(
             &&& forall |p: int| before_life.marks.contains_key(p) && p != pos ==>
                 #[trigger] after_life.marks[p] == before_life.marks[p]
             &&& full.messages[slot] matches Some(msg)
-                && full.all_points()[slot].get_timestamp(after_life.floor) matches Some(f)
-                && msg.stamp <= f
+                && (full.all_points()[slot].get_timestamp(after_life.floor) matches Some(f)
+                    && msg.stamp <= f)
+                && msg.message.contains(receipt.1@.4)
             &&& forall |i: usize| i < before_life.key.slots() && i != slot ==>
                 #[trigger] full.all_points()[i] == before_life.with_link_word(lp).all_points()[i]
                 && full.messages[i] == before_life.with_link_word(lp).messages[i]
@@ -1641,9 +1661,11 @@ proof fn cross_link_retire_intervals_and_pub<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[p_slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
                             &&& (
                                 (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed

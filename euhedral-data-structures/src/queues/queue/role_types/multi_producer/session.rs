@@ -141,6 +141,7 @@ proof fn extract_fill_auth<T, S: SlotStorage<T>>(
     key: crate::queues::sp_access::verus::multi_producer::live::LiveKey<T, S>,
     tracked mut events: Map<int, Published<S, Chunk<T, S>>>,
     incoming: Seq<T>,
+    start_view: ThreadView,
     end_view: ThreadView,
     n: nat,
 ) -> (tracked out: (Map<int, PubReceipt<T>>, Map<int, PubPosTok>))
@@ -155,6 +156,7 @@ proof fn extract_fill_auth<T, S: SlotStorage<T>>(
             &&& sent.auth.0.1@.0 == p
             &&& sent.auth.0.1@.3 == incoming[i]
             &&& end_view.contains(sent.auth.0.1@.4)
+            &&& sent.auth.0.1@.4.contains(start_view)
             &&& sent.auth.1.instance_id() == key.pub_slots.id()
             &&& sent.auth.1.element() == p
         },
@@ -169,6 +171,7 @@ proof fn extract_fill_auth<T, S: SlotStorage<T>>(
             &&& out.0[i].1@.0 == p
             &&& out.0[i].1@.3 == incoming[i]
             &&& end_view.contains(out.0[i].1@.4)
+            &&& out.0[i].1@.4.contains(start_view)
             &&& out.1[i].instance_id() == key.pub_slots.id()
             &&& out.1[i].element() == p
         },
@@ -181,7 +184,7 @@ proof fn extract_fill_auth<T, S: SlotStorage<T>>(
     assert(events.contains_key(last));
     let tracked sent = events.tracked_remove(last);
     let tracked Published { auth: (pr, pt), .. } = sent;
-    let tracked (mut prs, mut pts) = extract_fill_auth(key, events, incoming, end_view, (n - 1) as nat);
+    let tracked (mut prs, mut pts) = extract_fill_auth(key, events, incoming, start_view, end_view, (n - 1) as nat);
     prs.tracked_insert(last, pr);
     pts.tracked_insert(last, pt);
     (prs, pts)
@@ -360,6 +363,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             && pr.1@.0 == receipt.position
             && pr.1@.3 == item
             && receipt.end_view.contains(pr.1@.4)
+            && pr.1@.4 == receipt.end_view
         &&& receipt.pos_tok matches Some(pt)
             && pt.instance_id() == key.pub_slots.id()
             && pt.element() == receipt.position
@@ -410,6 +414,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         &&& receipt.pub_receipts[idx].1@.0 == receipt.entries[idx].0
         &&& receipt.pub_receipts[idx].1@.3 == item
         &&& receipt.end_view.contains(receipt.pub_receipts[idx].1@.4)
+        &&& receipt.pub_receipts[idx].1@.4.contains(receipt.start_view)
         &&& receipt.pos_toks.contains_key(idx)
         &&& receipt.pos_toks[idx].instance_id() == key.pub_slots.id()
         &&& receipt.pos_toks[idx].element() == receipt.entries[idx].0
@@ -667,6 +672,56 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         ThreadView::contains_trans(view, receipt.end_view, receipt.pub_receipt.unwrap().1@.4);
     }
 
+    /// A fill can release each item at a different view, even within one reservation.
+    pub proof fn fill_publication(
+        &self, fill: &MpFillReceipt<T, S>, idx: int, item: T,
+    )
+        requires self.published_fill_at(fill, idx, item),
+        ensures
+            fill.publication_at(idx).contains(fill.started_at()),
+            fill.completed_at().contains(fill.publication_at(idx)),
+    {}
+
+    pub(in crate::queues) proof fn expose_fill_publication<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, fill: &MpFillReceipt<T, S>,
+        idx: int, item: T, view: ThreadView,
+    )
+        requires
+            self.matches_consumer(consumer),
+            self.published_fill_at(fill, idx, item),
+            view.contains(fill.publication_at(idx)),
+        ensures
+            consumer.arc().mp_attached(),
+            fill.pub_receipts.contains_key(idx),
+            observations::pub_issued(fill.pub_receipts[idx], consumer.arc().mp_live_shared().constant().pub_log),
+            fill.pub_receipts[idx].1@.0 == fill.slot_position(idx),
+            fill.pub_receipts[idx].1@.3 == item,
+            view.contains(fill.pub_receipts[idx].1@.4),
+    {}
+
+    /// A successful observation acquires the publication, including the producer's earlier writes.
+    pub proof fn acquired_offer<C: Role>(
+        tracked &self, tracked credit: OpenInvariantCredit, consumer: &Consumer<T, C, S>,
+        tracked read: &crate::queues::MpRead<T, S>, tracked offer: &MpOfferReceipt<T, S>,
+        item: T, before: ThreadView, after: ThreadView,
+    )
+        requires
+            self.matches_consumer(consumer),
+            self.published_offer(offer, item),
+            read.issued_for(consumer, before, after),
+            read.item().is_some(),
+            read.position() == Some(offer.slot_position()),
+        ensures
+            read.item() == Some(item),
+            after.contains(offer.completed_at()),
+            after.contains(offer.started_at()),
+        opens_invariants [self.namespace()]
+    {
+        let tracked seen = read.publication(consumer, before, after);
+        authenticate_pub_unique(self.shared.borrow(), credit, seen, offer.pub_receipt.tracked_borrow());
+        ThreadView::contains_trans(after, offer.completed_at(), offer.started_at());
+    }
+
     /// Authenticates that a dequeued item at `offer.slot_position()` equals the offered item.
     pub proof fn dequeued_matches_offer(
         tracked &self,
@@ -680,6 +735,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.published_offer(offer, offered),
             deq.position() == offer.slot_position(),
         ensures
+            deq.published_view() == offer.completed_at(),
+            deq.published_view().contains(offer.started_at()),
             deq.item() == offered,
         opens_invariants [self.namespace()]
     {
@@ -701,7 +758,10 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.published_fill_at(fill, idx, filled),
             deq.position() == fill.slot_position(idx),
         ensures
+            deq.published_view() == fill.publication_at(idx),
             deq.item() == filled,
+            deq.published_view().contains(fill.started_at()),
+            fill.completed_at().contains(deq.published_view()),
         opens_invariants [self.namespace()]
     {
         let tracked pr = fill.pub_receipts.tracked_borrow(idx);
@@ -726,11 +786,14 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             consumer.mp_consumed() == offer.slot_position(),
         ensures
             consumer.mp_held_item() == Some(offered),
+            view.contains(offer.completed_at()),
+            view.contains(offer.started_at()),
         opens_invariants [self.namespace()]
     {
         let tracked held_pr = consumer.borrow_mp_held_receipt(view);
         let tracked pr = offer.pub_receipt.tracked_borrow();
         authenticate_pub_unique(self.shared.borrow(), credit, held_pr, pr);
+        ThreadView::contains_trans(view, offer.completed_at(), offer.started_at());
     }
 
     /// Authenticates that a single consumer's currently held front item (from `peek` or a
@@ -752,11 +815,14 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             consumer.mp_consumed() == fill.slot_position(idx),
         ensures
             consumer.mp_held_item() == Some(filled),
+            view.contains(fill.publication_at(idx)),
+            view.contains(fill.started_at()),
         opens_invariants [self.namespace()]
     {
         let tracked held_pr = consumer.borrow_mp_held_receipt(view);
         let tracked pr = fill.pub_receipts.tracked_borrow(idx);
         authenticate_pub_unique(self.shared.borrow(), credit, held_pr, pr);
+        ThreadView::contains_trans(view, fill.publication_at(idx), fill.started_at());
     }
 
     /// Clones a valid head observation for any active observer whose floor is at or below the observed head.
@@ -1077,6 +1143,26 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, er);
     }
 
+    /// The final reservation of a nonempty fill fits the same cycle as its tail read.
+    pub proof fn fill_position_budget_bound(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked head: &MpConsumerHead<T, S>, tracked budget: &MpCycleBudget,
+        tracked receipt: &MpFillReceipt<T, S>, moved: nat, view: ThreadView,
+    )
+        requires
+            self.consumer_head_ready(head, view),
+            self.owns_budget(budget),
+            self.published_fill(receipt, moved),
+            moved > 0,
+        ensures
+            2 * receipt.slot_position(moved - 1) + 1 <= head.cycle_floor()
+                + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int),
+        opens_invariants [self.namespace()]
+    {
+        let tracked er = receipt.end_read.tracked_borrow();
+        tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, er);
+    }
+
     /// A peek or poll that saw an item used a position reserved by a producer.
     pub proof fn read_position_budget_bound<C: Role>(
         tracked &self, tracked credit: OpenInvariantCredit,
@@ -1371,6 +1457,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
                 &&& sent.auth.0.1@.0 == p
                 &&& sent.auth.0.1@.3 == old_items@[i]
                 &&& end_view.contains(sent.auth.0.1@.4)
+                &&& sent.auth.0.1@.4.contains(start_view)
                 &&& sent.auth.1.instance_id() == self.shared@.constant().pub_slots.id()
                 &&& sent.auth.1.element() == p
             },
@@ -1410,7 +1497,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             |i: int| (published_pos(events[i]), old_items@[i]),
         );
         let tracked (pub_receipts, pos_toks) = extract_fill_auth(
-            self.shared@.constant(), events, old_items@, end_view, moved as nat,
+            self.shared@.constant(), events, old_items@, start_view, end_view, moved as nat,
         );
         let tracked receipt = MpFillReceipt {
             tail_word: self.shared@.constant().words.tail(),
@@ -1754,6 +1841,7 @@ pub(in crate::queues) proof fn wrap_mp_dequeue_map<T, C: Role, S: SlotStorage<T>
             &&& d.matches_consumer(consumer)
             &&& d.position() == base_pos + i
             &&& d.item() == raw[i].1@.3
+            &&& d.published_view() == raw[i].1@.4
         },
     decreases len,
 {
@@ -1925,6 +2013,11 @@ impl<T, S: SlotStorage<T>> MpFillReceipt<T, S> {
     /// Item published at input index `idx`.
     pub closed spec fn item_at(&self, idx: int) -> T {
         self.entries[idx].1
+    }
+
+    /// Release view for an index authenticated by `published_fill_at`.
+    pub closed spec fn publication_at(&self, idx: int) -> ThreadView {
+        self.pub_receipts[idx].1@.4
     }
 
     /// Caller thread view at the start of the `fill` call.

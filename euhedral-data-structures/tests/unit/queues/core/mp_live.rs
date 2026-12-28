@@ -107,6 +107,9 @@ fn unbounded_offer_and_fill_grow_across_generations_with_peer_observer<T, S: Slo
         assert(fill_receipt.slot_position(0) < fill_receipt.slot_position(1));
         assert(fill_receipt.slot_position(1) < fill_receipt.slot_position(2));
         assert(fill_receipt.slot_position(2) < fill_receipt.slot_position(3));
+        session.fill_publication(&fill_receipt, 3, incoming[3]);
+        assert(peer_view@.contains(fill_receipt.publication_at(3)));
+        assert(fill_receipt.publication_at(3).contains(fill_receipt.started_at()));
     }
 }
 
@@ -170,6 +173,12 @@ fn bounded_offer_and_fill_preserve_item_and_suffix_on_refusal<T, S: SlotStorage<
         assert(0 <= moved <= 3);
         assert(items@ == incoming.skip(moved as int));
         assert(MpFillReceipt::<T, S>::preserves_capacity(before_items, *items));
+        if moved > 0 {
+            let ghost last = moved - 1;
+            session.fill_publication(&fill_receipt, last, incoming[last]);
+            assert(view@.contains(fill_receipt.publication_at(last)));
+            assert(fill_receipt.publication_at(last).contains(fill_receipt.started_at()));
+        }
         if moved >= 1 {
             assert(session.published_fill_at(&fill_receipt, 0, incoming[0]));
         }

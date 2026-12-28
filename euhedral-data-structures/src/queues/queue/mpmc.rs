@@ -207,6 +207,7 @@ proof fn append_mp_batch<T, S: SlotStorage<T>>(
         forall |i: int| #[trigger] final(prior).contains_key(i) <==> 0 <= i < total as int,
         forall |i: int| 0 <= i < start as int ==> final(prior)[i] == old(prior)[i],
         forall |i: int| 0 <= i < items.len() ==> final(prior)[start as int + i].item() == items[i],
+        forall |i: int| 0 <= i < items.len() ==> final(prior)[start as int + i] == batch[i],
         forall |i: int| start as int <= i < total as int ==>
             (#[trigger] final(prior)[i]).position() == base + i - start as int,
         forall |i: int| 0 <= i < total as int ==> (#[trigger] final(prior)[i]).matches_consumer(consumer),
@@ -295,6 +296,8 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                 &&& (forall |i: int| #[trigger] old(mp_deqs).contains_key(i) <==> 0 <= i < *old(total) as int)
                 &&& (forall |i: int| 0 <= i < *old(total) as int ==>
                     (#[trigger] old(mp_deqs)[i]).matches_consumer(consumer))
+                &&& (forall |i: int| 0 <= i < *old(total) as int ==>
+                    old(view)@.contains((#[trigger] old(mp_deqs)[i]).published_view()))
                 &&& (forall |i: int, j: int| 0 <= i < j < *old(total) as int ==>
                     (#[trigger] old(mp_deqs)[i]).position() < (#[trigger] old(mp_deqs)[j]).position())
                 &&& mp_batch_head_inv(
@@ -379,6 +382,8 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                     final(mp_deqs)[*old(total) as int + i].item() == out.1@[i])
                 &&& (forall |i: int| 0 <= i < *final(total) as int ==>
                     (#[trigger] final(mp_deqs)[i]).matches_consumer(consumer))
+                &&& (forall |i: int| 0 <= i < *final(total) as int ==>
+                    final(view)@.contains((#[trigger] final(mp_deqs)[i]).published_view()))
                 &&& (forall |i: int, j: int| 0 <= i < j < *final(total) as int ==>
                     (#[trigger] final(mp_deqs)[i]).position() < (#[trigger] final(mp_deqs)[j]).position())
                 &&& mp_batch_head_inv(
@@ -535,6 +540,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     &&& deq.matches_consumer(self)
                     &&& 0 <= deq.position()
                     &&& out.4@.position() == Some(deq.position())
+                    &&& final(view)@.contains(deq.published_view())
                     &&& deq.item() == v
                     &&& out.2@ matches Some(obs)
                     &&& obs.matches_consumer(self)
@@ -650,6 +656,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     assert(next.unwrap().published() == orig_head + (if item.is_some() { 1int } else { 0int }));
                 }
                 ThreadView::contains_trans(view@, op_view@, after_poll);
+                if let Some(pr) = &published {
+                    ThreadView::contains_trans(view@, after_poll, pr.1@.4);
+                }
                 ThreadView::contains_trans(view@, after_poll, after_lock);
                 ThreadView::contains_trans(view@, after_lock, orig_view);
                 if raw_claim.is_some() {
@@ -822,6 +831,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     assert(next.unwrap().published() == orig_head);
                 }
                 ThreadView::contains_trans(view@, op_view@, after_peek);
+                if let Some(pr) = &published {
+                    ThreadView::contains_trans(view@, after_peek, pr.1@.4);
+                }
                 ThreadView::contains_trans(view@, after_peek, after_lock);
                 ThreadView::contains_trans(view@, after_lock, orig_view);
             }
@@ -962,6 +974,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
                     &&& d.matches_consumer(self)
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1056,6 +1069,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
                     &&& d.matches_consumer(self)
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1164,6 +1178,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
                     &&& d.matches_consumer(self)
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1280,6 +1295,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
                     &&& d.matches_consumer(self)
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1396,6 +1412,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         &&& (forall |i: int| 0 <= i < total as int ==> {
                             let d = #[trigger] mp_deqs[i];
                             &&& d.matches_consumer(self)
+                            &&& view@.contains(d.published_view())
                             &&& d.item() == items[i]
                         })
                         &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1572,6 +1589,10 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                     assert(read.issued_for(consumer, start_view, view@));
                     read.expose_stop(consumer, orig_view, start_view, view@);
                     assert(read.stopped_during(consumer, orig_view, view@));
+                    assert forall |i: int| 0 <= i < prev_total as int implies
+                        view@.contains((#[trigger] mp_deqs[i]).published_view()) by {
+                        ThreadView::contains_trans(view@, start_view, mp_deqs[i].published_view());
+                    };
                     state.miss = Some(read);
                     if let Some(hr) = &state.mp_last_read {
                         ThreadView::contains_trans(view@, start_view, hr.1@.0.observation().seen);
@@ -1727,6 +1748,16 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                     state,
                     prev_total, *total, wrapped, batch_base, hr, hb, orig_view, start_view, view@, batch_items,
                 );
+                assert forall |i: int| 0 <= i < *total as int implies
+                    view@.contains((#[trigger] mp_deqs[i]).published_view()) by {
+                    if i < prev_total as int {
+                        ThreadView::contains_trans(view@, start_view, mp_deqs[i].published_view());
+                    } else {
+                        let j = i - prev_total as int;
+                        assert(mp_deqs[i] == wrapped[j]);
+                        ThreadView::contains_trans(view@, after_drain, batch_mp_rcpts[j].1@.4);
+                    }
+                };
             }
         }
         (

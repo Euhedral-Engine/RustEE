@@ -1722,9 +1722,11 @@ pub(in crate::queues) open spec fn pub_valid<T, S: SlotStorage<T>>(
                     &&& !(life.state(p) is Claimed)
                     &&& (life.records.contains_key(p) ==> S::item(life.records[p].0) == item)
                     &&& (p == life.consumed ==> (life.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == item))
+                    &&& (life.state(p) is Loaned ==> (life.messages[slot] matches Some(msg) && msg.message.contains(pub_view)))
                     &&& (life.state(p) is Published ==> {
                         let full = life.with_link_word(eg.link_point@);
                         &&& full.messages[slot] matches Some(msg)
+                        &&& msg.message.contains(pub_view)
                         &&& (
                             (full.all_points()[slot].get_timestamp(pub_view) matches Some(f) && msg.stamp <= f)
                             || (p == life.consumed
@@ -3740,6 +3742,7 @@ proof fn close_generation_pub_valid<T, S: SlotStorage<T>>(
             let full = life.with_link_word(link_point);
             let slot = before.key.index(position);
             &&& full.messages[slot] matches Some(msg)
+            &&& msg.message == pub_view
             &&& full.all_points()[slot].get_timestamp(pub_view) matches Some(f) && msg.stamp <= f
         }),
         forall |i: usize| i < before.key.slots() && i != before.key.index(position) ==>
@@ -3754,6 +3757,7 @@ proof fn close_generation_pub_valid<T, S: SlotStorage<T>>(
         pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()),
 {
     reveal(live_inv);
+    ThreadView::contains_refl(pub_view);
     reveal(pub_valid);
     let ghost eg_gen = GenEntry::from_parts(state.generations[generation]);
     assert(
@@ -3784,9 +3788,11 @@ proof fn close_generation_pub_valid<T, S: SlotStorage<T>>(
                     &&& !(l.state(p) is Claimed)
                     &&& (l.records.contains_key(p) ==> S::item(l.records[p].0) == it)
                     &&& (p == l.consumed ==> (l.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                    &&& (l.state(p) is Loaned ==> (l.messages[slot] matches Some(msg) && msg.message.contains(pv)))
                     &&& (l.state(p) is Published ==> {
                         let full = l.with_link_word(eg.link_point@);
                         &&& full.messages[slot] matches Some(msg)
+                        &&& msg.message.contains(pv)
                         &&& (
                             (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                             || (p == l.consumed
@@ -4029,6 +4035,7 @@ pub(in crate::queues) proof fn close_generation<T, S: SlotStorage<T>>(
             let full = life.with_link_word(link_point);
             let slot = before.key.index(position);
             &&& full.messages[slot] matches Some(msg)
+            &&& msg.message == pub_view
             &&& full.all_points()[slot].get_timestamp(pub_view) matches Some(f) && msg.stamp <= f
         }),
         forall |i: usize| i < before.key.slots() && i != before.key.index(position) ==>

@@ -849,6 +849,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& sent.auth.0.1@.0 == p
                 &&& sent.auth.0.1@.3 == old(items)@[i]
                 &&& final(view)@.contains(sent.auth.0.1@.4)
+                &&& sent.auth.0.1@.4.contains(old(view)@)
                 &&& sent.auth.1.instance_id() == shared.constant().pub_slots.id()
                 &&& sent.auth.1.element() == p
             },
@@ -939,6 +940,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& sent.auth.0.1@.0 == p
                     &&& sent.auth.0.1@.3 == incoming[i]
                     &&& view@.contains(sent.auth.0.1@.4)
+                    &&& sent.auth.0.1@.4.contains(start_view)
                     &&& sent.auth.1.instance_id() == shared.constant().pub_slots.id()
                     &&& sent.auth.1.element() == p
                     &&& 2 * p + 2 <= last_end_pos
@@ -1035,6 +1037,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             &&& sent.auth.0.1@.0 == p
                             &&& sent.auth.0.1@.3 == incoming[i]
                             &&& view@.contains(sent.auth.0.1@.4)
+                            &&& sent.auth.0.1@.4.contains(start_view)
                             &&& sent.auth.1.instance_id() == shared.constant().pub_slots.id()
                             &&& sent.auth.1.element() == p
                             &&& 2 * p + 2 <= last_end_pos
@@ -1047,6 +1050,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             } else {
                                 assert(batch_receipts.contains_key(i));
                                 assert(all_receipts[i] == batch_receipts[i]);
+                                ThreadView::contains_trans(batch_receipts[i].auth.0.1@.4, after_reserve, start_view);
                                 let offset = i - prev_cursor as int;
                                 let p = batch_start / 2 + offset;
                                 assert(published_pos(batch_receipts[i]) == p);

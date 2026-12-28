@@ -716,9 +716,11 @@ pub(in crate::queues) proof fn commit_claim<T, S: SlotStorage<T>>(
                         &&& !(l.state(p) is Claimed)
                         &&& (l.records.contains_key(p) ==> S::item(l.records[p].0) == it)
                         &&& (p == l.consumed ==> (l.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (l.state(p) is Loaned ==> (l.messages[slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (l.state(p) is Published ==> {
                             let full = l.with_link_word(eg.link_point@);
                             &&& full.messages[slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
                             &&& (
                                 (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == l.consumed
@@ -1322,9 +1324,11 @@ proof fn commit_freeze_aux_inv<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
                             &&& (
                                 (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
@@ -2500,6 +2504,87 @@ pub(in crate::queues) proof fn open_mp_link_state<T, S: SlotStorage<T>>(
     (link_word, staged_link, Ghost(vacant_stamp), Ghost(succ_snap), rest)
 }
 
+/// Only the tip generation's LINK changes. Its payloads, intervals and recorded tails remain valid.
+#[verifier::spinoff_prover]
+proof fn preserve_link_history<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior_state: LiveState<T, S>, state: LiveState<T, S>, old_gen: nat,
+)
+    requires
+        live_inv(key, prior_state),
+        old_gen == prior_state.ledger@.generation_at(prior_state.tails@.tip()),
+        state.tail == prior_state.tail,
+        state.tails == prior_state.tails,
+        state.ledger == prior_state.ledger,
+        state.pub_table == prior_state.pub_table,
+        state.pub_slots_map == prior_state.pub_slots_map,
+        state.generations.dom() =~= prior_state.generations.dom(),
+        prior_state.generations.contains_key(old_gen),
+        forall |i: nat| i != old_gen && prior_state.generations.contains_key(i) ==>
+            #[trigger] state.generations[i] == prior_state.generations[i],
+        ({
+            let before = GenEntry::from_parts(prior_state.generations[old_gen]);
+            let after = GenEntry::from_parts(state.generations[old_gen]);
+            &&& after.life == before.life
+            &&& after.retired == before.retired
+            &&& after.fixed == before.fixed
+            &&& after.link_point == before.link_point
+            &&& after.successor == before.successor
+        }),
+    ensures
+        gen_intervals_valid(state.generations),
+        pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()),
+        tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations),
+{
+    reveal(live_inv);
+    assert(gen_intervals_valid(state.generations)) by {
+        reveal(gen_intervals_valid);
+        assert forall |g1: nat, g2: nat|
+            #[trigger] state.generations.contains_key(g1)
+            && #[trigger] state.generations.contains_key(g2)
+            && g1 < g2 implies {
+            let e1 = GenEntry::from_parts(state.generations[g1]);
+            let f1 = e1.fixed@;
+            let f2 = GenEntry::from_parts(state.generations[g2]).fixed@;
+            &&& gen_frozen(e1) matches Some(fr)
+            &&& f1.key.first < fr <= f2.key.first
+            &&& gen_end(e1) == fr + 1
+            &&& (e1.link_handoff matches Some(lh1) ==> FrozenLinkHandoff::from_parts(lh1).next_gen <= g2)
+        } by {
+            assert(prior_state.generations.contains_key(g1) && prior_state.generations.contains_key(g2));
+            assert(g2 <= old_gen) by {
+                reveal(gen_entry_valid_fields);
+                assert(gen_entry_valid(key, prior_state, g2));
+            };
+            assert(g1 != old_gen);
+            assert(state.generations[g1] == prior_state.generations[g1]);
+            assert(gen_intervals_valid(prior_state.generations));
+        };
+    };
+    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
+        reveal(pub_valid);
+        assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
+    };
+    assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations)) by {
+        reveal(tail_views_valid);
+        assert(tail_views_valid(key, prior_state.tail, prior_state.tails@, prior_state.ledger@, prior_state.generations));
+        assert forall |s: nat| #[trigger] state.tails@.positions().contains_key(s)
+            && state.tail.hist().value(s) & RESIZING == 0 implies {
+            let gs = state.ledger@.generation_at(s);
+            let eg = GenEntry::from_parts(state.generations[gs]);
+            &&& state.ledger@.has_tail(s)
+            &&& state.generations.contains_key(gs)
+            &&& (gs == key.first_gen || state.tail.hist().thread_view(s).contains(eg.fixed@.key.initial))
+            &&& (gs == key.first_gen || eg.successor.is_none()
+                || (eg.successor.unwrap().get_timestamp(state.tail.hist().thread_view(s)) matches Some(f)
+                    && eg.fixed@.successor_empty <= f))
+        } by {
+            let gs = state.ledger@.generation_at(s);
+            assert(GenEntry::from_parts(state.generations[gs]).fixed == GenEntry::from_parts(prior_state.generations[gs]).fixed);
+            assert(GenEntry::from_parts(state.generations[gs]).successor == GenEntry::from_parts(prior_state.generations[gs]).successor);
+        };
+    };
+}
+
 /// Commits the atomic LINK Release store inside `Publisher::publish_mp_link`, installing
 /// `FrozenLinkHandoff` on `g_old` and staging `g_new` in `state.staged_next`.
 #[verifier::spinoff_prover]
@@ -2673,54 +2758,8 @@ pub(in crate::queues) proof fn commit_publish_mp_link<T, S: SlotStorage<T>>(
             }
         }
     };
-    assert(gen_intervals_valid(state.generations)) by {
-        reveal(gen_intervals_valid);
-        assert forall |g1: nat, g2: nat|
-            #[trigger] state.generations.contains_key(g1)
-            && #[trigger] state.generations.contains_key(g2)
-            && g1 < g2 implies {
-            let e1 = GenEntry::from_parts(state.generations[g1]);
-            let f1 = e1.fixed@;
-            let f2 = GenEntry::from_parts(state.generations[g2]).fixed@;
-            &&& gen_frozen(e1) matches Some(fr)
-            &&& f1.key.first < fr <= f2.key.first
-            &&& gen_end(e1) == fr + 1
-            &&& (e1.link_handoff matches Some(lh1) ==> FrozenLinkHandoff::from_parts(lh1).next_gen <= g2)
-        } by {
-            assert(prior_state.generations.contains_key(g1) && prior_state.generations.contains_key(g2));
-            assert(g2 <= old_gen) by {
-                reveal(gen_entry_valid_fields);
-                assert(gen_entry_valid(key, prior_state, g2));
-            };
-            assert(g1 != old_gen);
-            assert(state.generations[g1] == prior_state.generations[g1]);
-            assert(gen_intervals_valid(prior_state.generations));
-        };
-    };
-    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
-        reveal(pub_valid);
-        assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
-    };
+    preserve_link_history(key, prior_state, state, old_gen);
     assert(active_gen_valid(key, state));
-    assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations)) by {
-        reveal(tail_views_valid);
-        assert(tail_views_valid(key, prior_state.tail, prior_state.tails@, prior_state.ledger@, prior_state.generations));
-        assert forall |s: nat| #[trigger] state.tails@.positions().contains_key(s)
-            && state.tail.hist().value(s) & RESIZING == 0 implies {
-            let gs = state.ledger@.generation_at(s);
-            let eg = GenEntry::from_parts(state.generations[gs]);
-            &&& state.ledger@.has_tail(s)
-            &&& state.generations.contains_key(gs)
-            &&& (gs == key.first_gen || state.tail.hist().thread_view(s).contains(eg.fixed@.key.initial))
-            &&& (gs == key.first_gen || eg.successor.is_none()
-                || (eg.successor.unwrap().get_timestamp(state.tail.hist().thread_view(s)) matches Some(f)
-                    && eg.fixed@.successor_empty <= f))
-        } by {
-            let gs = state.ledger@.generation_at(s);
-            assert(GenEntry::from_parts(state.generations[gs]).fixed == GenEntry::from_parts(prior_state.generations[gs]).fixed);
-            assert(GenEntry::from_parts(state.generations[gs]).successor == GenEntry::from_parts(prior_state.generations[gs]).successor);
-        };
-    };
     assert(epoch_reuse_valid(key, state));
     assert(logs_valid(key, state));
     assert(cycle_valid(key, state));
@@ -3286,9 +3325,11 @@ proof fn commit_finish_intervals_and_pub<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
                             &&& (
                                 (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
@@ -3987,9 +4028,11 @@ proof fn commit_lend_slot_pub_valid<T, S: SlotStorage<T>>(
                     &&& !(lx.state(p) is Claimed)
                     &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                     &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                    &&& (lx.state(p) is Loaned ==> (lx.messages[slot] matches Some(msg) && msg.message.contains(pv)))
                     &&& (lx.state(p) is Published ==> {
                         let full = lx.with_link_word(eg.link_point@);
                         &&& full.messages[slot] matches Some(msg)
+                        &&& msg.message.contains(pv)
                         &&& (
                             (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                             || (p == lx.consumed
@@ -4428,9 +4471,11 @@ pub(in crate::queues) proof fn commit_retire_slot<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[p_slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
                             &&& (
                                 (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
@@ -4777,9 +4822,11 @@ proof fn commit_cross_link_intervals_and_pub<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[p_slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
                             &&& (
                                 (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
