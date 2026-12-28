@@ -6,15 +6,17 @@ use super::super::partition_traversal::PartitionEvent;
 #[cfg(verus_keep_ghost)]
 use super::super::queue::consumer_claims::{ClearObservation, ClearReceipt, clear_observed};
 #[cfg(verus_keep_ghost)]
-use super::super::queue::role_types::{
-    MpCycleBudget, MpCycleObserver, MpLiveSession, MpOfferReceipt, SpscEnqueue,
-};
+use super::super::queue::role_types::{MpCycleBudget, MpCycleObserver, MpLiveSession, SpscEnqueue};
 #[cfg(verus_keep_ghost)]
 use super::drains::callbacks_ready;
 #[cfg(verus_keep_ghost)]
 use super::layout::DispatchIssuer;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
+use crate::queues::MpOfferReceipt;
+use crate::queues::PartitionPoll;
 use crate::queues::erased_queue_types::{IdleSize, SizeObservation};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
@@ -241,7 +243,7 @@ impl<C> CallbackHistory<C> {
 }
 
 type ObservedDrain<P> = (u64, Ghost<PartitionEvent<P>>);
-type ObservedPoll<T, P> = (Option<T>, Ghost<(P, Option<T>)>);
+type ObservedPoll<T, P, S> = (Option<T>, Ghost<(P, Option<T>)>, Tracked<PartitionPoll<T, S>>);
 pub(super) type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T, Result<(), T>)>);
 type QueueSample<R, Q> = (R, Ghost<(Q, R)>, Ghost<SizeObservation>);
 type ObservedPeek<T, P> = (Option<T>, Ghost<P>);
@@ -334,12 +336,15 @@ trait PartitionOps {
         consumer: &mut Consumer<T, Single, S>,
         canonical: Ghost<Consumer<T, Single, S>>,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ((result, observation): ObservedPoll<T, Consumer<T, Single, S>>)
+    ) -> ((result, observation, receipt): ObservedPoll<T, Consumer<T, Single, S>, S>)
         requires
             old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
             old(consumer).same_handle_as(&canonical@),
             old(history).handles().contains(canonical@),
+            front matches Some(offer) ==> old(consumer).mp_attached_at(old(view)@)
+                && offer.visible_to(old(consumer), old(view)@),
         ensures
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events().push(Dispatch::Poll {
@@ -347,6 +352,9 @@ trait PartitionOps {
                 poll_result: result,
             }),
             observation@ == (canonical@, result),
+            receipt@.before == old(view)@,
+            receipt@.after == final(view)@,
+            receipt@.observed(old(consumer), final(consumer), result, front),
             final(consumer).same_handle_as(old(consumer)),
             final(consumer).same_handle_as(&canonical@),
             final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
@@ -358,9 +366,14 @@ trait PartitionOps {
 
     fn poll_multi_op<T, S: SlotStorage<T>>(
         consumer: &Consumer<T, Multi, S>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ((result, observation): ObservedPoll<T, Consumer<T, Multi, S>>)
-        requires consumer.permits_shared(None), old(history).handles().contains(*consumer),
+    ) -> ((result, observation, receipt): ObservedPoll<T, Consumer<T, Multi, S>, S>)
+        requires
+            consumer.spsc_ready() || consumer.mp_ready(),
+            front matches Some(offer) ==> consumer.mp_ready() && offer.visible_to(consumer, old(view)@),
+            consumer.permits_shared(None), old(history).handles().contains(*consumer),
         ensures
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events().push(Dispatch::Poll {
@@ -368,6 +381,9 @@ trait PartitionOps {
                 poll_result: result,
             }),
             observation@ == (*consumer, result),
+            receipt@.before == old(view)@,
+            receipt@.after == final(view)@,
+            receipt@.observed(consumer, consumer, result, front),
         opens_invariants any;
 
     fn queue_size_op<T, P: Role, C: Role, S: SlotStorage<T>>(
@@ -618,12 +634,15 @@ pub(super) fn poll_single<T, S: SlotStorage<T>>(
     consumer: &mut Consumer<T, Single, S>,
     canonical: Ghost<Consumer<T, Single, S>>,
     Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-) -> ((result, observation): ObservedPoll<T, Consumer<T, Single, S>>)
+) -> ((result, observation, receipt): ObservedPoll<T, Consumer<T, Single, S>, S>)
     requires
         old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
         old(consumer).same_handle_as(&canonical@),
         old(history).handles().contains(canonical@),
+        front matches Some(offer) ==> old(consumer).mp_attached_at(old(view)@)
+            && offer.visible_to(old(consumer), old(view)@),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Poll {
@@ -631,6 +650,9 @@ pub(super) fn poll_single<T, S: SlotStorage<T>>(
             poll_result: result,
         }),
         observation@ == (canonical@, result),
+        receipt@.before == old(view)@,
+        receipt@.after == final(view)@,
+        receipt@.observed(old(consumer), final(consumer), result, front),
         final(consumer).same_handle_as(old(consumer)),
         final(consumer).same_handle_as(&canonical@),
         final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
@@ -639,15 +661,20 @@ pub(super) fn poll_single<T, S: SlotStorage<T>>(
         old(consumer).spsc_attached_at(old(view)@) ==> final(consumer).spsc_attached_at(final(view)@),
         old(consumer).mp_attached_at(old(view)@) ==> final(consumer).mp_attached_at(final(view)@),
 {
-    PartitionBridge::poll_single_op(consumer, canonical, Tracked(view), Tracked(history))
+    PartitionBridge::poll_single_op(consumer, canonical, Tracked(view), Tracked(front), Tracked(history))
 }
 
 #[inline]
 pub(super) fn poll_multi<T, S: SlotStorage<T>>(
     consumer: &Consumer<T, Multi, S>,
+    Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-) -> ((result, observation): ObservedPoll<T, Consumer<T, Multi, S>>)
-    requires consumer.permits_shared(None), old(history).handles().contains(*consumer),
+) -> ((result, observation, receipt): ObservedPoll<T, Consumer<T, Multi, S>, S>)
+    requires
+        consumer.spsc_ready() || consumer.mp_ready(),
+        front matches Some(offer) ==> consumer.mp_ready() && offer.visible_to(consumer, old(view)@),
+        consumer.permits_shared(None), old(history).handles().contains(*consumer),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Poll {
@@ -655,8 +682,11 @@ pub(super) fn poll_multi<T, S: SlotStorage<T>>(
             poll_result: result,
         }),
         observation@ == (*consumer, result),
+        receipt@.before == old(view)@,
+        receipt@.after == final(view)@,
+        receipt@.observed(consumer, consumer, result, front),
 {
-    PartitionBridge::poll_multi_op(consumer, Tracked(history))
+    PartitionBridge::poll_multi_op(consumer, Tracked(view), Tracked(front), Tracked(history))
 }
 
 #[inline]
@@ -954,10 +984,13 @@ impl PartitionOps for PartitionBridge {
         consumer: &mut Consumer<T, Single, S>,
         _canonical: Ghost<Consumer<T, Single, S>>,
         _view: Tracked<&mut ViewSeen>,
+        _front: Tracked<Option<&MpOfferReceipt<T, S>>>,
         _history: Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ObservedPoll<T, Consumer<T, Single, S>> {
+    ) -> ObservedPoll<T, Consumer<T, Single, S>, S> {
         proof_decl! {
             let tracked view = _view.get();
+            let ghost before = view@;
+            let tracked read;
             let tracked history = _history.get();
             let tracked _spsc_deq;
             let tracked _spsc_empty;
@@ -965,42 +998,68 @@ impl PartitionOps for PartitionBridge {
             let tracked _mp_head;
         }
         let result = {
-            proof_with! { Tracked(view), Tracked(None) => (Tracked(_spsc_deq), Tracked(_spsc_empty), Tracked(_mp_deq), Tracked(_mp_head), _) }
+            proof_with! { Tracked(&mut *view), _front => (Tracked(_spsc_deq), Tracked(_spsc_empty), Tracked(_mp_deq), Tracked(_mp_head), Tracked(read)) }
             consumer.poll()
         };
-        proof! {
+        proof_decl! {
+            Single::requires_exclusive_ownership();
+            ThreadView::contains_refl(before);
+            ThreadView::contains_refl(view@);
             consumer.same_handle_trans(old(consumer), &_canonical@);
             history.append(Dispatch::Poll {
                 poll_handle: _canonical@,
                 poll_result: result,
             });
+            let tracked receipt = PartitionPoll {
+                before, after: view@, spsc: _spsc_deq, empty: _spsc_empty,
+                mp: _mp_deq, head: _mp_head, read,
+            };
         }
-        (result, verus_exec_expr! { Ghost((_canonical@, result)) })
+        (
+            result,
+            verus_exec_expr! { Ghost((_canonical@, result)) },
+            verus_exec_expr! { Tracked(receipt) },
+        )
     }
 
     #[inline(always)]
     fn poll_multi_op<T, S: SlotStorage<T>>(
         consumer: &Consumer<T, Multi, S>,
+        _view: Tracked<&mut ViewSeen>,
+        _front: Tracked<Option<&MpOfferReceipt<T, S>>>,
         _history: Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ObservedPoll<T, Consumer<T, Multi, S>> {
+    ) -> ObservedPoll<T, Consumer<T, Multi, S>, S> {
         proof_decl! {
-            let tracked mut view = ViewSeen::new();
+            let tracked view = _view.get();
+            let ghost before = view@;
+            let tracked read;
             let tracked history = _history.get();
             let tracked _spsc_deq;
             let tracked _mp_deq;
             let tracked _mp_head;
         }
         let result = {
-            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deq), Tracked(_mp_deq), Tracked(_mp_head), _, _) }
+            proof_with! { Tracked(&mut *view), Tracked(None), Tracked(None), _front => (Tracked(_spsc_deq), Tracked(_mp_deq), Tracked(_mp_head), _, Tracked(read)) }
             consumer.poll()
         };
-        proof! {
+        proof_decl! {
+            Multi::permits_shared_ownership();
+            ThreadView::contains_refl(before);
+            ThreadView::contains_refl(view@);
             history.append(Dispatch::Poll {
                 poll_handle: *consumer,
                 poll_result: result,
             });
+            let tracked receipt = PartitionPoll {
+                before, after: view@, spsc: _spsc_deq, empty: None,
+                mp: _mp_deq, head: _mp_head, read: Some(read),
+            };
         }
-        (result, verus_exec_expr! { Ghost((*consumer, result)) })
+        (
+            result,
+            verus_exec_expr! { Ghost((*consumer, result)) },
+            verus_exec_expr! { Tracked(receipt) },
+        )
     }
 
     #[inline(always)]

@@ -25,6 +25,7 @@ use vstd::prelude::*;
 /// `drain_all`, `clear_partition`, `clear`, and `into_partitions`.
 #[verus_verify(spinoff_prover)]
 fn partitioned_spsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
+    proof_decl! { let tracked mut poll_view = ViewSeen::new(); }
     // 1. Multi-partition tagged SPSC via with_partitions_and_handles.
     proof_decl! {
         let tracked histories;
@@ -161,12 +162,12 @@ fn partitioned_spsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
     };
     proof_decl! { let ghost _poll0_obs; }
     let _polled0 = {
-        proof_with! { Tracked(&mut c_hist) => Ghost(_poll0_obs) }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None) => (Ghost(_poll0_obs), _) }
         consumer.poll_partition(0)
     };
     proof_decl! { let ghost _poll_any_obs; }
     let _polled_any = {
-        proof_with! { Tracked(&mut c_hist) => Ghost(_poll_any_obs) }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None) => (Ghost(_poll_any_obs), _) }
         consumer.poll()
     };
     let dp = {
@@ -256,7 +257,7 @@ fn partitioned_spsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
             ptr_c.peek()
         };
         let _polled = {
-            proof_with! { Tracked(&mut ptr_c_hist) => _ }
+            proof_with! { Tracked(&mut poll_view), Tracked(&mut ptr_c_hist), Tracked(None) => (_, _) }
             ptr_c.poll()
         };
         {
@@ -287,6 +288,7 @@ fn partitioned_spsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
 /// `clear_partition`, `clear` (with `ClearReceipt`), and `into_partitions`.
 #[verus_verify(spinoff_prover)]
 fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
+    proof_decl! { let tracked mut poll_view = ViewSeen::new(); }
     proof_decl! {
         let tracked histories;
         let tracked _births;
@@ -344,12 +346,33 @@ fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         }
     }
 
-    let _polled0 = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+    proof_decl! {
+        crate::queues::Multi::permits_shared_ownership();
+        let tracked receipt;
+        crate::queues::Single::requires_exclusive_ownership();
+        consumer2.shared_consumers();
+        let ghost handle = consumer2.consumer_partitions()[0];
+        queue.partition_ready(0);
+        handle.bind_spsc_ready_from_queue(&queue.configured()[0]);
+    }
+    let polled0 = {
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None) => (_, Tracked(receipt)) }
         consumer2.poll_partition(0)
     };
+    proof! {
+        let visit = receipt.unwrap();
+        let read = visit.read.unwrap();
+        assert(read.spsc_issued_for(&handle, visit.before, visit.after));
+        assert(read.item() == polled0);
+        assert(polled0.is_none() == (read.busy() || read.unavailable()));
+        assert(read.busy() == read.position().is_none());
+        if polled0.is_some() {
+            assert(read.position() == Some(visit.spsc.unwrap().ticket()));
+            assert(poll_view@.contains(visit.spsc.unwrap().published_view()));
+        }
+    }
     let _polled = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None) => (_, _) }
         consumer.poll()
     };
     let dp = {
@@ -437,6 +460,7 @@ fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
 /// and single-consumer `try_consumer` + `poll` + `peek` + `drain` + `clear`.
 #[verus_verify(spinoff_prover)]
 fn partitioned_mpsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
+    proof_decl! { let tracked mut poll_view = ViewSeen::new(); }
     proof_decl! {
         let tracked births;
         let tracked mut p_hist;
@@ -519,7 +543,7 @@ fn partitioned_mpsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
             consumer.peek()
         };
         let _polled = {
-            proof_with! { Tracked(&mut c_hist) => _ }
+            proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None) => (_, _) }
             consumer.poll()
         };
         let drained = {
@@ -566,7 +590,7 @@ fn partitioned_mpsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         ptr_c.peek_partition(0)
     };
     let _ppoll = {
-        proof_with! { Tracked(&mut ptr_ch) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut ptr_ch), Tracked(None) => (_, _) }
         ptr_c.poll()
     };
     proof! { assert(pr0 == Ok::<(), T>(()) && pr1 == Ok::<(), T>(())); }
@@ -750,6 +774,7 @@ fn a_partition_offer_counts_once_and_ends_the_empty_scan() {
 /// `size_long`, `is_empty`, and `into_partitions`.
 #[verus_verify(spinoff_prover)]
 fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
+    proof_decl! { let tracked mut poll_view = ViewSeen::new(); }
     proof! { Queue::<u64, crate::queues::Multi, crate::queues::Multi>::small_pool_limit_supported(4); }
     proof_decl! {
         let tracked histories;
@@ -812,12 +837,32 @@ fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         proof_with! { Tracked(&mut c_hist) => _ }
         consumer.peek_partition_with::<u64>(1, |x: &u64| *x)
     };
-    let _polled1 = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+    proof_decl! {
+        crate::queues::Multi::permits_shared_ownership();
+        let tracked receipt;
+        consumer.shared_consumers();
+        let ghost handle = consumer.consumer_partitions()[1];
+        queue.partition_ready(1);
+        handle.bind_mp_ready_from_queue(&queue.configured()[1]);
+    }
+    let polled1 = {
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None) => (_, Tracked(receipt)) }
         consumer.poll_partition(1)
     };
+    proof! {
+        let visit = receipt.unwrap();
+        let read = visit.read.unwrap();
+        assert(read.issued_for(&handle, visit.before, visit.after));
+        assert(read.item() == polled1);
+        assert(polled1.is_none() == (read.busy() || read.unavailable()));
+        assert(read.busy() == read.position().is_none());
+        if polled1.is_some() {
+            assert(read.position() == Some(visit.mp.unwrap().position()));
+            assert(poll_view@.contains(visit.mp.unwrap().published_view()));
+        }
+    }
     let _polled = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None) => (_, _) }
         consumer2.poll()
     };
     let df = {
@@ -875,7 +920,7 @@ fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         ptr_c.peek_with::<bool>(|_x: &T| true)
     };
     let _ppoll = {
-        proof_with! { Tracked(&mut ptr_ch) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut ptr_ch), Tracked(None) => (_, _) }
         ptr_c.poll()
     };
     let _pcl = {
@@ -883,4 +928,148 @@ fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         ptr_c.clear()
     };
     proof! { assert(pr0 == Ok::<(), T>(()) && pr1 == Ok::<(), T>(())); }
+}
+
+/// A missed index leaves the first ticket for the subsequent targeted poll.
+#[verus_verify(spinoff_prover)]
+fn an_absent_partition_preserves_the_visible_first_ticket() {
+    proof_decl! {
+        crate::queues::Single::requires_exclusive_ownership();
+        let tracked histories;
+    }
+    let (_queue, mut producer, mut consumer) = {
+        proof_with! { => (Tracked(histories), _) }
+        PartitionedSpscQueue::<u64>::with_partitions_and_handles(2, 4)
+    };
+    proof_decl! {
+        let tracked (mut produce, mut consume) = histories;
+        let tracked offered;
+        let ghost first = consumer.live_consumers()[0];
+        let ghost second = consumer.live_consumers()[1];
+        let ghost checkout = consumer.checkout_view();
+        second.spsc_attached_later(consumer.acquired_views()[1]@, checkout);
+    }
+    let sent = {
+        proof_with! { Tracked(&mut produce) => (_, Tracked(offered)) }
+        producer.offer_to(1, 42)
+    };
+    proof_decl! {
+        let tracked mut view = producer.borrow_checkout_view();
+        let tracked enq = offered.tracked_unwrap();
+        assert(sent == Ok(()));
+        assert(enq.registry() == second.spsc_registry() && enq.ticket() == 0);
+        let tracked absent;
+        let ghost seen = view@;
+    }
+    let miss = {
+        proof_with! { Tracked(&mut view), Tracked(&mut consume), Tracked(None) => (_, Tracked(absent)) }
+        consumer.poll_partition(2)
+    };
+    proof_decl! {
+        assert(miss.is_none() && absent.is_none() && view@ == seen);
+        assert(consumer.live_consumers()[1] == second);
+        let tracked receipt;
+    }
+    let item = {
+        proof_with! { Tracked(&mut view), Tracked(&mut consume), Tracked(None) => (_, Tracked(receipt)) }
+        consumer.poll_partition(1)
+    };
+    proof! {
+        let tracked visit = receipt.tracked_unwrap();
+        second.spsc_attached_later(checkout, visit.before);
+        ThreadView::contains_trans(visit.before, seen, enq.published_view());
+        if item.is_none() {
+            visit.empty.tracked_borrow().excludes_visible(&enq, visit.before);
+        }
+        visit.spsc.tracked_borrow().agrees_with(&enq);
+        assert(item == Some(42u64));
+        assert(view@.contains(enq.published_view()));
+        assert(consumer.live_consumers()[1].spsc_ticket() == 1);
+        assert(consumer.live_consumers()[0] == first);
+    }
+}
+
+/// All credits for partition zero are unspent. The scan must reach the
+/// visible reservation in partition one and leave partition two untouched.
+#[verus_verify(spinoff_prover)]
+fn a_scan_skips_a_vacant_partition_and_takes_the_next_visible_reservation() {
+    proof_decl! {
+        crate::queues::Single::requires_exclusive_ownership();
+        crate::queues::Multi::permits_shared_ownership();
+        let tracked births;
+        let tracked histories;
+    }
+    let (queue, producer, mut consumer) = {
+        proof_with! { => (Tracked(histories), Tracked(births)) }
+        PartitionedMpscQueue::<u64>::with_partitions_and_handles(3, 4)
+    };
+    proof_decl! {
+        let tracked (mut produce, mut consume) = histories;
+        let tracked (mut mp, heads, mut view) = queue.start_live_mp(0, births);
+        mp.bind_producers(queue.configured(), producer.producer_partitions(), view@);
+        assert(mp.has_budget(1, 2));
+        let ghost start = view@;
+        let tracked granted;
+    }
+    let sent = {
+        proof_with! { Tracked(&mut produce), Tracked(&mut mp), Tracked(&mut view) => (_, Tracked(granted)) }
+        producer.offer_to(1, 42)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        let ghost before = consumer.live_consumers();
+        let ghost checkout = consumer.checkout_view();
+        before[0].mp_attached_later(consumer.acquired_views()[0]@, checkout);
+        before[1].mp_attached_later(consumer.acquired_views()[1]@, checkout);
+        mp.sessions[0].bind_consumer(&queue.configured()[0], &before[0]);
+        mp.sessions[1].bind_consumer(&queue.configured()[1], &before[1]);
+        let tracked offer = granted.tracked_unwrap();
+        let tracked session = mp.sessions.tracked_borrow(1);
+        let tracked head = heads.heads.tracked_borrow(1);
+        session.consumer_head_ready_monotonic(head, start, view@);
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), head, mp.budgets.tracked_borrow(1), &offer, 42u64, view@,
+        );
+        assert(offer.slot_position() == 0);
+        ThreadView::contains_refl(view@);
+        session.visible_offer(&before[1], &offer, 42u64, view@);
+        let tracked mut visible = Map::tracked_empty();
+        visible.tracked_insert(1, offer);
+        assert(consumer.visible_entries(Some(&visible), view@));
+        let ghost visits;
+        let tracked reads;
+        let ghost published = view@;
+    }
+    let item = {
+        proof_with! {
+            Tracked(&mut view), Tracked(&mut consume), Tracked(Some(&visible))
+                => (Ghost(visits), Tracked(reads))
+        }
+        consumer.poll()
+    };
+    proof! {
+        assert(visits.len() > 0);
+        let tracked first = reads.tracked_borrow(0);
+        before[0].mp_attached_later(checkout, first.before);
+        let tracked read = first.read.tracked_borrow();
+        if read.item().is_some() {
+            let tracked session = mp.sessions.tracked_borrow(0);
+            let tracked head = heads.heads.tracked_borrow(0);
+            ThreadView::contains_trans(first.before, published, start);
+            session.consumer_head_ready_monotonic(head, start, first.before);
+            session.read_position_budget_bound(
+                create_open_invariant_credit(), &before[0], head, mp.budgets.tracked_borrow(0),
+                read, first.before, first.after,
+            );
+        }
+        assert(read.unavailable() && read.position() == Some(0int));
+        assert(visits.len() >= 2);
+        assert(reads[1].read.unwrap().position() == Some(0int));
+        assert(item == Some(42u64) && visits.len() == 2);
+        assert(reads[1].mp.unwrap().position() == 0 && reads[1].head.unwrap().position() == 2);
+        assert(view@.contains(reads[1].mp.unwrap().published_view()));
+        assert(consumer.live_consumers()[0].mp_consumed() == 0);
+        assert(consumer.live_consumers()[1].mp_consumed() == 1);
+        assert(consumer.live_consumers()[2] == before[2] && !reads.contains_key(2));
+    }
 }

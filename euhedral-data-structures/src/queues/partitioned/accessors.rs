@@ -101,6 +101,11 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
         }
     }
 
+    pub proof fn shared_consumers(&self)
+        requires C::MULTI,
+        ensures self.live_consumers() == self.consumer_partitions(),
+    {}
+
     pub(super) proof fn consumer_view(&self)
         ensures
             self.consumer_partitions() == if C::MULTI { self.consumers@ } else { self._initial@ },

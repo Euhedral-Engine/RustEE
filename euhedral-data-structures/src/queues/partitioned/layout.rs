@@ -229,6 +229,13 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedProducer<T, P, S> {
 
     pub closed spec fn checkout_view(&self) -> ThreadView { self._views.1@@ }
 
+    /// The producing thread may pass its acquired releases to a consumer.
+    pub proof fn borrow_checkout_view(tracked &self) -> (tracked view: ViewSeen)
+        ensures view@ == self.checkout_view(),
+    {
+        *self._views.1.borrow()
+    }
+
     pub(super) proof fn expose_views(&self)
         ensures
             self.acquired_views() == self._views.0@,
@@ -278,7 +285,8 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
         &&& self.live_consumers_ready()
         &&& forall|i: int| #![trigger handles[i]] #![trigger views.dom().contains(i)] 0 <= i < handles.len() ==>
             views.dom().contains(i) && self.checkout_view().contains(views[i]@)
-                && (C::MULTI ==> handles[i].shared_handle() && handles[i].permits_shared(None))
+                && (C::MULTI ==> handles[i].shared_handle() && handles[i].permits_shared(None)
+                    && (handles[i].spsc_ready() || handles[i].mp_ready()))
                 && (!C::MULTI ==> handles[i].droppable(views[i]@))
     }
 }
@@ -340,6 +348,15 @@ pub struct PartitionedQueue<T, P: Role, C: Role, S: SlotStorage<T> = TaggedSlot<
 impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     pub closed spec fn configured(&self) -> Seq<Queue<T, P, C, S>> {
         self.queues@
+    }
+
+    pub proof fn partition_ready(tracked &self, i: int)
+        requires 0 <= i < self.configured().len(),
+        ensures
+            P::MULTI ==> self.configured()[i].mp_ready(),
+            !P::MULTI ==> self.configured()[i].spsc_ready(),
+    {
+        use_type_invariant(self);
     }
 
     /// Every partition stores `chunk_size` rounded up to a power of two (at least two slots) and
@@ -443,6 +460,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         &&& consumers.len() == self.configured().len()
         &&& producers.no_duplicates()
         &&& producer.checked_out()
+        &&& producers == producer.live_producers()
+        &&& forall|i: int| #![trigger producers[i]] 0 <= i < producers.len() && !P::MULTI ==> {
+            &&& producers[i].spsc_ticket() == 0
+            &&& producers[i].spsc_registry() == consumers[i].spsc_registry()
+        }
         &&& consumers == consumer.live_consumers()
         &&& forall|i: int| #![trigger consumers[i]] 0 <= i < consumers.len() && !C::MULTI ==> {
             &&& P::MULTI ==> consumers[i].mp_consumed() == 0
@@ -502,6 +524,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                     &&& queues@[i].requested_bounded_capacity().is_none()
                     &&& (!P::MULTI ==> queues@[i].spsc_ready())
                     &&& (P::MULTI ==> queues@[i].mp_ready())
+                },
+                forall|i: int| #![trigger producers@[i]] 0 <= i < producers@.len() && !P::MULTI ==> {
+                    &&& producers@[i].spsc_ticket() == 0
+                    &&& producers@[i].spsc_registry() == consumers@[i].spsc_registry()
                 },
                 forall|i: int| #![trigger producers@[i]] #![trigger producer_views.dom().contains(i)]
                     0 <= i < producers@.len() ==>
@@ -646,6 +672,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             complete == (producer.producer_partitions().len() == self.configured().len()),
             producer.checked_out(),
             producer.producer_partitions() == producers@,
+            producer.live_producers() == producers@,
             history@.matches(producer.dispatch_identity(), producer.producer_partitions()),
             history@.events().len() == 0,
             self.configured().no_duplicates() ==> producer.producer_partitions().no_duplicates(),
@@ -819,7 +846,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             };
             assert forall|i: int| 0 <= i < result.consumer_partitions().len() && C::MULTI implies
                 (#[trigger] result.consumer_partitions()[i]).shared_handle()
-                    && result.consumer_partitions()[i].permits_shared(None) by {
+                    && result.consumer_partitions()[i].permits_shared(None)
+                    && (result.consumer_partitions()[i].spsc_ready() || result.consumer_partitions()[i].mp_ready()) by {
+                if P::MULTI {
+                    result.consumer_partitions()[i].bind_mp_ready_from_queue(&configured[i]);
+                } else {
+                    result.consumer_partitions()[i].bind_spsc_ready_from_queue(&configured[i]);
+                }
                 configured[i].issued_consumer_shared(&result.consumer_partitions()[i]);
             }
             if configured.no_duplicates() {

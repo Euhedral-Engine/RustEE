@@ -478,6 +478,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                         &&& out.0@ matches Some(deq)
                             && deq.registry() == old(self).spsc_registry()
                             && deq.ticket() == old(self).spsc_ticket()
+                            && final(view)@.contains(deq.published_view())
                             && deq.item() == v
                     }
                     None => {

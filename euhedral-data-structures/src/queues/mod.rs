@@ -140,7 +140,11 @@ pub use partitioned::{
     PartitionedSpscQueue,
 };
 #[cfg(verus_keep_ghost)]
-pub use partitioned::{PartitionedMpAccess, PartitionedMpHeads};
+pub use partitioned::{PartitionPoll, PartitionedMpAccess, PartitionedMpHeads};
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type MpOfferReceipt<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type PartitionPoll<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
 pub use plain_queue::PlainQueue;
 #[cfg(verus_keep_ghost)]
 pub use queue::consumer_claims::ClearReceipt;

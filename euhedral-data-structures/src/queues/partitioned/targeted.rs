@@ -1,7 +1,5 @@
 // verus: proven
 use super::super::partition_traversal::PartitionEvent;
-#[cfg(verus_keep_ghost)]
-use super::Role;
 use super::drains::{PartitionedConsumer, no_stop};
 #[cfg(verus_keep_ghost)]
 use super::drains::{callbacks_ready, current};
@@ -9,7 +7,10 @@ use super::trusted::DispatchHistory;
 #[cfg(verus_keep_ghost)]
 use super::trusted::{CallbackHistory, Dispatch};
 use super::trusted::{CallbackReceipt, drain_multi, drain_single, poll_multi, poll_single};
-use super::{Consumer, Multi, Single, SlotStorage};
+use super::{Consumer, Multi, Role, Single, SlotStorage};
+use crate::queues::MpOfferReceipt;
+use crate::queues::PartitionPoll;
+use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;
@@ -20,8 +21,12 @@ broadcast use group_thread_view_axioms;
 
 pub type PollEvent<T, P> = (usize, P, Option<T>);
 pub type CheckedDrain<P, C> = CallbackReceipt<C, Option<(usize, PartitionEvent<P>)>>;
-type TargetedPoll<T, P> = (Option<T>, Ghost<Option<PollEvent<T, P>>>);
-type ScannedPoll<T, P> = (Option<T>, Ghost<Seq<PollEvent<T, P>>>);
+type TargetedPoll<T, P, S> = (
+    Option<T>, Ghost<Option<PollEvent<T, P>>>, Tracked<Option<PartitionPoll<T, S>>>,
+);
+type ScannedPoll<T, P, S> = (
+    Option<T>, Ghost<Seq<PollEvent<T, P>>>, Tracked<Map<int, PartitionPoll<T, S>>>,
+);
 type TargetedDrain<P, C, F> = (Option<u64>, Tracked<CheckedDrain<P, (C, Option<F>)>>);
 
 pub open spec fn poll_effect<T, P>(observation: Option<PollEvent<T, P>>) -> Seq<Dispatch<P, T>> {
@@ -107,17 +112,93 @@ pub open spec fn same_predicate_mode<P, C, F>(receipt: &CheckedDrain<P, (C, Opti
         == receipt.handoffs()[0].1.1.is_some()
 }
 
+pub open spec fn entry<T, S: SlotStorage<T>>(
+    fronts: Option<&Map<int, MpOfferReceipt<T, S>>>, i: int,
+) -> Option<&MpOfferReceipt<T, S>> {
+    if let Some(map) = fronts {
+        if map.contains_key(i) { Some(&map[i]) } else { None }
+    } else { None }
+}
+
+impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
+    pub open spec fn visible_entry(
+        &self, i: int, front: Option<&MpOfferReceipt<T, S>>, view: ThreadView,
+    ) -> bool {
+        let handle = self.live_consumers()[i];
+        front matches Some(offer) ==> {
+            &&& offer.visible_to(&handle, view)
+            &&& if C::MULTI { handle.mp_ready() } else { handle.mp_attached_at(self.checkout_view()) }
+        }
+    }
+
+    pub open spec fn visible_entries(
+        &self, fronts: Option<&Map<int, MpOfferReceipt<T, S>>>, view: ThreadView,
+    ) -> bool {
+        forall |i: int| 0 <= i < self.consumer_partitions().len()
+            ==> self.visible_entry(i, #[trigger] entry(fronts, i), view)
+    }
+
+    pub open spec fn polled_partition(
+        &self, next: &Self, i: int, item: Option<T>, before: ThreadView, after: ThreadView,
+        front: Option<&MpOfferReceipt<T, S>>, receipt: Option<PartitionPoll<T, S>>,
+    ) -> bool {
+        &&& after.contains(before)
+        &&& next.checkout_view().contains(self.checkout_view())
+        &&& next.live_consumers().len() == self.live_consumers().len() == self.consumer_partitions().len()
+        &&& forall |j: int| 0 <= j < self.live_consumers().len() && j != i ==>
+            #[trigger] next.live_consumers()[j] == self.live_consumers()[j]
+        &&& if 0 <= i < self.live_consumers().len() {
+            &&& receipt matches Some(visit)
+            &&& visit.before.contains(before)
+            &&& visit.after == after
+            &&& visit.observed(&self.live_consumers()[i], &next.live_consumers()[i], item, front)
+            &&& (!C::MULTI ==> visit.before.contains(self.checkout_view()) && visit.after == next.checkout_view())
+        } else {
+            &&& receipt.is_none()
+            &&& before == after
+            &&& self.checkout_view() == next.checkout_view()
+        }
+    }
+
+    pub open spec fn polled_prefix(
+        &self, next: &Self, visits: Seq<PollEvent<T, Consumer<T, C, S>>>,
+        before: ThreadView, after: ThreadView, fronts: Option<&Map<int, MpOfferReceipt<T, S>>>,
+        receipts: Map<int, PartitionPoll<T, S>>,
+    ) -> bool {
+        &&& after.contains(before)
+        &&& next.checkout_view().contains(self.checkout_view())
+        &&& next.live_consumers().len() == self.live_consumers().len() == self.consumer_partitions().len()
+        &&& forall |j: int| visits.len() <= j < self.live_consumers().len() ==>
+            #[trigger] next.live_consumers()[j] == self.live_consumers()[j]
+        &&& forall |i: int| #[trigger] receipts.contains_key(i) == (0 <= i < visits.len())
+        &&& forall |i: int| 0 <= i < visits.len() ==> {
+            let visit = #[trigger] receipts[i];
+            &&& visit.before.contains(before)
+            &&& (i > 0 ==> visit.before.contains(receipts[i-1].after))
+            &&& after.contains(visit.after)
+            &&& visit.observed(&self.live_consumers()[i], &next.live_consumers()[i], visits[i].2, entry(fronts, i))
+            &&& (!C::MULTI ==> visit.before.contains(self.checkout_view()))
+        }
+        &&& (visits.len() > 0 ==> receipts[visits.len()-1].after == after)
+        &&& (!C::MULTI && visits.len() > 0 ==> next.checkout_view() == after)
+    }
+}
+
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     #[inline]
     fn poll_selected(
         &mut self,
         index: usize,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ((result, observation): TargetedPoll<T, Consumer<T, Single, S>>)
+    ) -> ((result, observation, receipt): TargetedPoll<T, Consumer<T, Single, S>, S>)
         requires
+            index < old(self).consumer_partitions().len() ==> old(self).visible_entry(index as int, front, old(view)@),
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
         ensures
+            old(self).polled_partition(final(self), index as int, result, old(view)@, final(view)@, front, receipt@),
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(self).checkout_view().contains(old(self).checkout_view()),
@@ -133,22 +214,42 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         }
         if index >= self.consumers.len() {
             proof { ThreadView::contains_refl(self._views.1@@); }
-            return (None, Ghost(None));
+            proof { ThreadView::contains_refl(view@); }
+            return (None, Ghost(None), Tracked(None));
         }
         let ghost prior_consumers = self.consumers@;
         let ghost before_view = self._views.1@@;
         let ghost canonical = self._initial@[index as int];
         proof { assert(self.consumer_partitions().contains(canonical)); }
-        let (result, Ghost(polled)) = poll_single(
+        proof {
+            let tracked active = self._views.1.borrow_mut();
+            *active = active.join(*view);
+            let handle = &prior_consumers[index as int];
+            if handle.spsc_attached_at(before_view) {
+                handle.spsc_attached_later(before_view, active@);
+            }
+            if handle.mp_attached_at(before_view) {
+                handle.mp_attached_later(before_view, active@);
+            }
+            if let Some(offer) = front {
+                offer.visible_later(handle, view@, active@);
+            }
+        }
+        let ghost entered = self._views.1@@;
+        let (result, Ghost(polled), Tracked(receipt)) = poll_single(
             &mut self.consumers[index],
             Ghost(canonical),
             Tracked(self._views.1.borrow_mut()),
+            Tracked(front),
             Tracked(&mut *history),
         );
         proof {
             self.consumer_view();
             self.expose_views();
             let after_view = self._views.1@@;
+            ThreadView::contains_trans(after_view, entered, before_view);
+            ThreadView::contains_trans(after_view, entered, view@);
+            *view = *self._views.1.borrow();
             assert forall|i: int| 0 <= i < self.consumers@.len() implies {
                 &&& (#[trigger] self.consumers@[i]).same_handle_as(&self._initial@[i])
                 &&& self.consumers@[i].requested_bounded_capacity().is_none()
@@ -178,18 +279,22 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 ThreadView::contains_trans(after_view, before_view, self.acquired_views()[i]@);
             };
         }
-        (result, Ghost(Some((index, polled.0, polled.1))))
+        (result, Ghost(Some((index, polled.0, polled.1))), Tracked(Some(receipt)))
     }
 
     #[inline]
     fn poll_in_order(
         &mut self,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(fronts): Tracked<Option<&Map<int, MpOfferReceipt<T, S>>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ((result, visits): ScannedPoll<T, Consumer<T, Single, S>>)
+    ) -> ((result, visits, receipts): ScannedPoll<T, Consumer<T, Single, S>, S>)
         requires
+            old(self).visible_entries(fronts, old(view)@),
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
         ensures
+            old(self).polled_prefix(final(self), visits@, old(view)@, final(view)@, fronts, receipts@),
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(self).checkout_view().contains(old(self).checkout_view()),
@@ -204,6 +309,11 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             self.expose_views();
             ThreadView::contains_refl(self._views.1@@);
         }
+        proof {
+            ThreadView::contains_refl(view@);
+            ThreadView::contains_refl(self.checkout_view());
+        }
+        let tracked mut receipts = Map::<int, PartitionPoll<T, S>>::tracked_empty();
         let ghost prior = history.events();
         let ghost identity = self.dispatch_identity();
         let ghost configured = self.consumer_partitions();
@@ -214,6 +324,8 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         while index < len
             invariant
                 self.checked_out(),
+                old(self).visible_entries(fronts, old(view)@),
+                old(self).polled_prefix(self, visits, old(view)@, view@, fronts, receipts),
                 orig_view == old(self).checkout_view(),
                 self.checkout_view().contains(orig_view),
                 index == visits.len() <= len,
@@ -232,22 +344,47 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 },
             decreases len - index,
         {
-            let ghost iter_view = self.checkout_view();
-            let (result, Ghost(observation)) = self.poll_selected(index, Tracked(&mut *history));
+            proof { Single::requires_exclusive_ownership(); }
+            let ghost prior_handles = self.live_consumers();
+            let ghost prior_seen = view@;
+            let ghost prior_checkout = self.checkout_view();
+            let tracked front = if entry(fronts, index as int).is_some() {
+                let tracked offer = fronts.tracked_unwrap().tracked_borrow(index as int);
+                let handle = &prior_handles[index as int];
+                offer.visible_later(handle, old(view)@, prior_seen);
+                handle.mp_attached_later(old(self).checkout_view(), prior_checkout);
+                Some(offer)
+            } else {
+                None
+            };
+            let (result, Ghost(observation), Tracked(receipt)) = self.poll_selected(
+                index, Tracked(&mut *view), Tracked(front), Tracked(&mut *history),
+            );
             proof {
-                ThreadView::contains_trans(self.checkout_view(), iter_view, orig_view);
+                ThreadView::contains_trans(self.checkout_view(), prior_checkout, orig_view);
                 let prior_visits = visits;
+                let ghost prior_reads = receipts;
+                receipts.tracked_insert(index as int, receipt.tracked_unwrap());
                 visits = visits.push(observation.unwrap());
                 assert(poll_effects(visits) =~= poll_effects(prior_visits) + poll_effect(observation));
                 assert(history.events() =~= prior + poll_effects(visits));
+                ThreadView::contains_refl(view@);
+                ThreadView::contains_trans(view@, prior_seen, old(view)@);
+                ThreadView::contains_trans(receipts[index as int].before, prior_seen, old(view)@);
+                ThreadView::contains_trans(receipts[index as int].before, prior_checkout, old(self).checkout_view());
+                assert forall |i: int| 0 <= i < prior_visits.len() implies
+                    view@.contains(#[trigger] receipts[i].after) by {
+                    ThreadView::contains_trans(view@, prior_seen, prior_reads[i].after);
+                }
+                assert(old(self).polled_prefix(self, visits, old(view)@, view@, fronts, receipts));
             }
             if result.is_some() {
                 proof { assert(history.matches(old(history).identity(), old(history).handles())); }
-                return (result, Ghost(visits));
+                return (result, Ghost(visits), Tracked(receipts));
             }
             index += 1;
         }
-        (None, Ghost(visits))
+        (None, Ghost(visits), Tracked(receipts))
     }
 
     #[inline]
@@ -343,12 +480,16 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     fn poll_selected(
         &self,
         index: usize,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ((result, observation): TargetedPoll<T, Consumer<T, Multi, S>>)
+    ) -> ((result, observation, receipt): TargetedPoll<T, Consumer<T, Multi, S>, S>)
         requires
+            index < self.consumer_partitions().len() ==> self.visible_entry(index as int, front, old(view)@),
             self.checked_out(),
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
         ensures
+            self.polled_partition(self, index as int, result, old(view)@, final(view)@, front, receipt@),
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events() + poll_effect(observation@),
             selected_poll(self.consumer_partitions(), index, result, observation@),
@@ -358,25 +499,33 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             self.consumer_view();
         }
         if index >= self.consumers.len() {
-            return (None, Ghost(None));
+            proof { ThreadView::contains_refl(view@); }
+            return (None, Ghost(None), Tracked(None));
         }
         proof {
             assert(self.consumers@[index as int] == self.consumer_partitions()[index as int]);
             assert(self.consumer_partitions().contains(self.consumers@[index as int]));
         }
-        let (result, Ghost(polled)) = poll_multi(&self.consumers[index], Tracked(&mut *history));
-        (result, Ghost(Some((index, polled.0, polled.1))))
+        proof { ThreadView::contains_refl(self.checkout_view()); }
+        let (result, Ghost(polled), Tracked(receipt)) = poll_multi(
+            &self.consumers[index], Tracked(view), Tracked(front), Tracked(&mut *history),
+        );
+        (result, Ghost(Some((index, polled.0, polled.1))), Tracked(Some(receipt)))
     }
 
     #[inline]
     fn poll_in_order(
         &self,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(fronts): Tracked<Option<&Map<int, MpOfferReceipt<T, S>>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ((result, visits): ScannedPoll<T, Consumer<T, Multi, S>>)
+    ) -> ((result, visits, receipts): ScannedPoll<T, Consumer<T, Multi, S>, S>)
         requires
+            self.visible_entries(fronts, old(view)@),
             self.checked_out(),
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
         ensures
+            self.polled_prefix(self, visits@, old(view)@, final(view)@, fronts, receipts@),
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events() + poll_effects(visits@),
             first_poll(self.consumer_partitions(), result, visits@),
@@ -385,6 +534,11 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             Multi::permits_shared_ownership();
             self.consumer_view();
         }
+        proof {
+            ThreadView::contains_refl(view@);
+            ThreadView::contains_refl(self.checkout_view());
+        }
+        let tracked mut receipts = Map::<int, PartitionPoll<T, S>>::tracked_empty();
         let ghost prior = history.events();
         let ghost identity = self.dispatch_identity();
         let ghost configured = self.consumer_partitions();
@@ -394,6 +548,8 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         while index < len
             invariant
                 self.checked_out(),
+                self.visible_entries(fronts, old(view)@),
+                self.polled_prefix(self, visits, old(view)@, view@, fronts, receipts),
                 index == visits.len() <= len,
                 len == configured.len(),
                 self.dispatch_identity() == identity,
@@ -408,20 +564,42 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 },
             decreases len - index,
         {
-            let (result, Ghost(observation)) = self.poll_selected(index, Tracked(&mut *history));
+            let ghost prior_handles = self.live_consumers();
+            let ghost prior_seen = view@;
+            let tracked front = if entry(fronts, index as int).is_some() {
+                let tracked offer = fronts.tracked_unwrap().tracked_borrow(index as int);
+                let handle = &prior_handles[index as int];
+                offer.visible_later(handle, old(view)@, prior_seen);
+                Some(offer)
+            } else {
+                None
+            };
+            let (result, Ghost(observation), Tracked(receipt)) = self.poll_selected(
+                index, Tracked(&mut *view), Tracked(front), Tracked(&mut *history),
+            );
             proof {
                 let prior_visits = visits;
+                let ghost prior_reads = receipts;
+                receipts.tracked_insert(index as int, receipt.tracked_unwrap());
                 visits = visits.push(observation.unwrap());
                 assert(poll_effects(visits) =~= poll_effects(prior_visits) + poll_effect(observation));
                 assert(history.events() =~= prior + poll_effects(visits));
+                ThreadView::contains_refl(view@);
+                ThreadView::contains_trans(view@, prior_seen, old(view)@);
+                ThreadView::contains_trans(receipts[index as int].before, prior_seen, old(view)@);
+                assert forall |i: int| 0 <= i < prior_visits.len() implies
+                    view@.contains(#[trigger] receipts[i].after) by {
+                    ThreadView::contains_trans(view@, prior_seen, prior_reads[i].after);
+                }
+                assert(self.polled_prefix(self, visits, old(view)@, view@, fronts, receipts));
             }
             if result.is_some() {
                 proof { assert(history.matches(old(history).identity(), old(history).handles())); }
-                return (result, Ghost(visits));
+                return (result, Ghost(visits), Tracked(receipts));
             }
             index += 1;
         }
-        (None, Ghost(visits))
+        (None, Ghost(visits), Tracked(receipts))
     }
 
     #[inline]
@@ -480,47 +658,60 @@ macro_rules! partition_access {
             /// Removes the partition's first item if it is available. Returns `None` if the
             /// partition is absent, its front item is unavailable, or its consumer claim is refused.
             #[verus_spec(result =>
-                with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> observation: Ghost<Option<PollEvent<T, Consumer<T, $role, S>>>>
+                with Tracked(view): Tracked<&mut ViewSeen>,
+                    Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>,
+                    Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
+                -> out: (Ghost<Option<PollEvent<T, Consumer<T, $role, S>>>>, Tracked<Option<PartitionPoll<T, S>>>)
                 requires
+                    partition >= $initial(self).consumer_partitions().len() ||
+                        $initial(self).visible_entry(partition as int, front, old(view)@),
                     $initial(self).checked_out(),
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
                 ensures
+                    $initial(self).polled_partition($after(self), partition as int, result, old(view)@, final(view)@, front, out.1@),
                     $after(self).checked_out(),
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + poll_effect(observation@),
-                    selected_poll($initial(self).consumer_partitions(), partition, result, observation@),
+                    final(history).events() == old(history).events() + poll_effect(out.0@),
+                    selected_poll($initial(self).consumer_partitions(), partition, result, out.0@),
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
                 opens_invariants any
             )]
             #[inline]
             pub fn poll_partition(self: $recv, partition: usize) -> Option<T> {
-                let (result, _observation) = verus_exec_expr!(self.poll_selected(partition, Tracked(history)));
-                proof_with! { |= _observation }
+                let (result, _observation, _read) = verus_exec_expr!(self.poll_selected(
+                    partition, Tracked(view), Tracked(front), Tracked(history),
+                ));
+                proof_with! { |= (_observation, _read) }
                 result
             }
 
             /// Polls partitions in order and returns the first item taken.
             #[verus_spec(result =>
-                with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> visits: Ghost<Seq<PollEvent<T, Consumer<T, $role, S>>>>
+                with Tracked(view): Tracked<&mut ViewSeen>,
+                    Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>,
+                    Tracked(fronts): Tracked<Option<&Map<int, MpOfferReceipt<T, S>>>>
+                -> out: (Ghost<Seq<PollEvent<T, Consumer<T, $role, S>>>>, Tracked<Map<int, PartitionPoll<T, S>>>)
                 requires
+                    $initial(self).visible_entries(fronts, old(view)@),
                     $initial(self).checked_out(),
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
                 ensures
+                    $initial(self).polled_prefix($after(self), out.0@, old(view)@, final(view)@, fronts, out.1@),
                     $after(self).checked_out(),
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + poll_effects(visits@),
-                    first_poll($initial(self).consumer_partitions(), result, visits@),
+                    final(history).events() == old(history).events() + poll_effects(out.0@),
+                    first_poll($initial(self).consumer_partitions(), result, out.0@),
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
                 opens_invariants any
             )]
             #[inline]
             pub fn poll(self: $recv) -> Option<T> {
-                let (result, _visits) = verus_exec_expr!(self.poll_in_order(Tracked(history)));
-                proof_with! { |= _visits }
+                let (result, _visits, _reads) = verus_exec_expr!(self.poll_in_order(
+                    Tracked(view), Tracked(fronts), Tracked(history),
+                ));
+                proof_with! { |= (_visits, _reads) }
                 result
             }
 
