@@ -75,6 +75,7 @@ pub(in crate::queues) mod erased_queue_types {
         McBatchState as ErasedMcBatchState, RawMpSinkAttachment as MpSinkAttachment,
     };
     pub(in crate::queues) use super::queue::sink::TransferBound;
+    pub(in crate::queues) use super::sp_access::verus::{IdleSize, SizeObservation};
     pub(in crate::queues) type ErasedRecyclerRing<T, S> =
         vstd::shared::Shared<super::verus::chunk_window::RingInvariant<super::chunk::Chunk<T, S>>>;
     pub(in crate::queues) type ErasedCoreMpProtocol<T, S> =
@@ -109,6 +110,8 @@ pub(in crate::queues) mod erased_queue_types {
 
     pub(in crate::queues) type UnifiedActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedMcBatchState<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type IdleSize<'a> = PhantomData<&'a ()>;
+    pub(in crate::queues) type SizeObservation = ();
     pub(in crate::queues) type TransferBound<'a, T, S> = PhantomData<(&'a (), fn() -> (T, S))>;
     pub(in crate::queues) type MpSinkAttachment<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedRecyclerRing<T, S> = PhantomData<fn() -> (T, S)>;
@@ -168,6 +171,9 @@ mod mp_custody;
 mod raw_chunk_retirement;
 
 #[cfg(verus_keep_ghost)]
+pub use sp_access::verus::{IdleSize, MpFillWindow, SizeObservation};
+
+#[cfg(verus_keep_ghost)]
 pub use queue::role_types::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt, SpscConsumeTrace,
@@ -217,6 +223,9 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::consumer_claim::McIdle as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::sp_access::verus::consumer::IdleSize as AmbiguousIfObjective<_>>::check;
+    let _ =
+        <crate::queues::sp_access::verus::consumer::MpFillWindow as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::BoundedStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,

@@ -32,6 +32,7 @@ use crate::queues::sp_access::verus::multi_producer::observations::{
 };
 use crate::queues::verus::chunk_window::RingInvariant;
 use crate::queues::verus::sp_credit::represents;
+use crate::queues::{IdleSize, MpFillWindow};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 use std::marker::PhantomData;
 use vstd::cell::CellId;
@@ -391,6 +392,360 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         bound
     }
 
+    /// The maximum counter position reachable without returning the borrowed credits.
+    pub open spec fn tail_ceiling(&self, head: &MpConsumerHead<T, S>, budget: &MpCycleBudget) -> int {
+        head.cycle_floor() + MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int
+    }
+
+    /// Initially all credits are unspent. No consumer access is necessary for this case.
+    pub proof fn initial_size<'a, C: Role>(
+        &self, queue: &Queue<T, Multi, C, S>,
+        tracked head: &'a MpConsumerHead<T, S>, tracked budget: &'a MpCycleBudget,
+        view: ThreadView,
+    ) -> (tracked idle: IdleSize<'a>)
+        requires
+            self.matches_queue(queue), self.consumer_head_ready(head, view), self.owns_budget(budget),
+            self.tail_ceiling(head, budget) == 0,
+        ensures
+            queue.size_ready(idle, view), idle.count() == 0,
+            2 * idle.head_ticket() == self.tail_ceiling(head, budget),
+            2 * idle.tail_ticket() == self.tail_ceiling(head, budget),
+    {
+        let tracked idle = IdleSize {
+            checkout: None,
+            reader: None, writer: None, active: None, consumed: None, last: None,
+            cycle: Some((&head.floor, &budget.inner)), first: 0, end: 0, ready: view,
+        };
+        queue.expose_size();
+        ThreadView::contains_refl(view);
+        idle.expose();
+        idle
+    }
+
+    /// An observed head already at the end of the last reservation is final
+    /// while the caller retains the remaining credits.
+    pub proof fn emptied_after_offer<'a, C: Role>(
+        &self, queue: &Queue<T, Multi, C, S>,
+        tracked head: &'a MpConsumerHead<T, S>, tracked budget: &'a MpCycleBudget,
+        tracked receipt: &'a MpOfferReceipt<T, S>, item: T,
+        tracked consumed: &'a MpHeadObservation, view: ThreadView,
+    ) -> (tracked idle: IdleSize<'a>)
+        requires
+            self.matches_queue(queue), self.consumer_head_ready(head, view), self.owns_budget(budget),
+            self.published_offer(receipt, item), view.contains(receipt.completed_at()),
+            self.head_observation_valid(consumed), view.contains(consumed.seen_at()),
+            self.tail_ceiling(head, budget) == 2 * (receipt.slot_position() + 1),
+            consumed.position() == self.tail_ceiling(head, budget),
+        ensures
+            queue.size_ready(idle, view), idle.count() == 0,
+            2 * idle.head_ticket() == self.tail_ceiling(head, budget),
+            2 * idle.tail_ticket() == self.tail_ceiling(head, budget),
+    {
+        let tracked last = receipt.end_read.tracked_borrow();
+        let ghost end = receipt.position + 1;
+        ThreadView::contains_trans(view, receipt.end_view, last.1@.0.observation().seen);
+        let tracked idle = IdleSize {
+            checkout: None,
+            reader: None, writer: None, active: None, consumed: Some(&consumed.inner), last: Some(last),
+            cycle: Some((&head.floor, &budget.inner)), first: end, end, ready: view,
+        };
+        queue.expose_size();
+        ThreadView::contains_refl(view);
+        idle.expose();
+        idle
+    }
+
+    pub closed spec fn can_limit_fill(
+        &self, producer: &Producer<T, Multi, S>, held: &MpFillWindow, view: ThreadView,
+    ) -> bool {
+        &&& producer.arc().fill_window(*held, self.shared@)
+        &&& view.contains(held.ready)
+    }
+
+    /// Borrow the exclusive reader while this and other producers can still reserve.
+    pub proof fn hold_fill_head<'a>(
+        &self, queue: &Queue<T, Multi, Single, S>, producer: &Producer<T, Multi, S>,
+        tracked consumer: &'a Consumer<T, Single, S>, view: ThreadView,
+    ) -> (tracked held: MpFillWindow<'a>)
+        requires
+            self.is_bounded(), self.matches_producer(producer),
+            queue.issued_producer(producer), queue.issued_consumer(consumer),
+            consumer.mp_attached_at(view),
+        ensures
+            self.can_limit_fill(producer, &held, view),
+            held.head_ticket() == consumer.mp_consumed(),
+            held.limit() == 2 * consumer.mp_consumed() + self.window(),
+            forall |floor: int| #[trigger] held.lower(floor) == floor,
+    {
+        queue.producer_origin(producer);
+        queue.consumer_origin(consumer);
+        let tracked (reader, active) = consumer.mp_size_head(view);
+        let tracked held = MpFillWindow {
+            reader, active, checkout: None, last: None, ready: view,
+            head: consumer.mp_consumed(), limit: 2 * consumer.mp_consumed() + self.window(),
+        };
+        ThreadView::contains_refl(view);
+        held.expose();
+        held
+    }
+
+    /// An outstanding checkout keeps the reader parked even if a peer owns another handle.
+    pub proof fn reserve_fill_head<'a>(
+        &self, queue: &Queue<T, Multi, Multi, S>, producer: &Producer<T, Multi, S>,
+        tracked consumer: &Consumer<T, Multi, S>, tracked checkout: &'a crate::queues::McIdle,
+        view: ThreadView,
+    ) -> (tracked held: MpFillWindow<'a>)
+        requires
+            Multi::MULTI, self.is_bounded(), self.matches_producer(producer),
+            queue.issued_producer(producer), queue.issued_consumer(consumer),
+            consumer.reserved_consumption(*checkout), view.contains(checkout.seen()),
+        ensures
+            self.can_limit_fill(producer, &held, view),
+            held.head_ticket() == checkout.published(),
+            held.limit() == 2 * checkout.published() + self.window(),
+            forall |floor: int| #[trigger] held.lower(floor) == floor,
+    {
+        queue.producer_origin(producer);
+        queue.consumer_origin(consumer);
+        consumer.expose_mc_protocol();
+        consumer.expose_consumption(None);
+        consumer.bind_arc();
+        (&*consumer.core).expose_consumer_mode();
+        let tracked held = MpFillWindow {
+            reader: None, active: None, checkout: Some(checkout), last: None, ready: view,
+            head: checkout.published(), limit: 2 * checkout.published() + self.window(),
+        };
+        ThreadView::contains_refl(view);
+        held.expose();
+        held
+    }
+
+    pub proof fn fill_window_later(
+        &self, producer: &Producer<T, Multi, S>, held: &MpFillWindow, before: ThreadView, after: ThreadView,
+    )
+        requires self.can_limit_fill(producer, held, before), after.contains(before),
+        ensures self.can_limit_fill(producer, held, after),
+    {
+        ThreadView::contains_trans(after, before, held.ready);
+    }
+
+    /// The completed offer authenticated an earlier tail. A fresh reservation
+    /// can only spend the portion of the held window beyond that tail.
+    pub proof fn fill_after_offer<'a>(
+        &self, producer: &Producer<T, Multi, S>, tracked held: MpFillWindow<'a>,
+        tracked receipt: &'a MpOfferReceipt<T, S>, item: T, view: ThreadView,
+    ) -> (tracked out: MpFillWindow<'a>)
+        requires
+            self.can_limit_fill(producer, &held, view),
+            self.published_offer(receipt, item), view.contains(receipt.completed_at()),
+        ensures
+            self.can_limit_fill(producer, &out, view),
+            out.head_ticket() == held.head_ticket(), out.limit() == held.limit(),
+            forall |floor: int| #[trigger] out.lower(floor) == 2 * (receipt.slot_position() + 1),
+    {
+        held.expose();
+        let tracked mut held = held;
+        let tracked last = receipt.end_read.tracked_borrow();
+        ThreadView::contains_trans(view, receipt.end_view, last.1@.0.observation().seen);
+        if let Some(rd) = held.reader {
+            ThreadView::contains_trans(view, held.ready, rd@.seen);
+        }
+        if let Some(token) = held.checkout {
+            ThreadView::contains_trans(view, held.ready, token.seen());
+        }
+        held.last = Some(last);
+        held.ready = view;
+        ThreadView::contains_refl(view);
+        held.expose();
+        held
+    }
+
+    /// The completed fill authenticated an earlier tail. A fresh reservation
+    /// can only spend the portion of the held window beyond that tail.
+    pub proof fn fill_after_fill<'a>(
+        &self, producer: &Producer<T, Multi, S>, tracked held: MpFillWindow<'a>,
+        tracked receipt: &'a MpFillReceipt<T, S>, moved: nat, view: ThreadView,
+    ) -> (tracked out: MpFillWindow<'a>)
+        requires
+            self.can_limit_fill(producer, &held, view),
+            moved > 0, self.published_fill(receipt, moved), view.contains(receipt.completed_at()),
+        ensures
+            self.can_limit_fill(producer, &out, view),
+            out.head_ticket() == held.head_ticket(), out.limit() == held.limit(),
+            forall |floor: int| #[trigger] out.lower(floor) == 2 * (receipt.slot_position(moved as int - 1) + 1),
+    {
+        held.expose();
+        let tracked mut held = held;
+        let tracked last = receipt.end_read.tracked_borrow();
+        ThreadView::contains_trans(view, receipt.end_view, last.1@.0.observation().seen);
+        if let Some(rd) = held.reader {
+            ThreadView::contains_trans(view, held.ready, rd@.seen);
+        }
+        if let Some(token) = held.checkout {
+            ThreadView::contains_trans(view, held.ready, token.seen());
+        }
+        held.last = Some(last);
+        held.ready = view;
+        ThreadView::contains_refl(view);
+        held.expose();
+        held
+    }
+
+    pub(super) proof fn open_fill_window(
+        &self, producer: &Producer<T, Multi, S>, held: &MpFillWindow,
+        observer: &MpCycleObserver, view: ThreadView,
+    )
+        requires self.can_limit_fill(producer, held, view),
+        ensures
+            producer.arc().fill_window(*held, self.shared@),
+            view.contains(held.ready),
+            observer.floor() == obs_floor(observer.inner.token),
+    {}
+
+    /// The last offer publication and the remaining credits pin the producer
+    /// position while the single consumer holds its cursor.
+    pub proof fn size_after_offer<'a>(
+        &self, tracked consumer: &'a Consumer<T, Single, S>,
+        tracked head: &'a MpConsumerHead<T, S>, tracked budget: &'a MpCycleBudget,
+        tracked receipt: &'a MpOfferReceipt<T, S>, item: T, view: ThreadView,
+    ) -> (tracked idle: IdleSize<'a>)
+        requires
+            self.matches_consumer(consumer), consumer.mp_attached_at(view),
+            self.consumer_head_ready(head, view),
+            self.owns_budget(budget), self.published_offer(receipt, item), view.contains(receipt.completed_at()),
+            self.tail_ceiling(head, budget) == 2 * (receipt.slot_position() + 1),
+            consumer.mp_consumed() <= receipt.slot_position() + 1,
+        ensures
+            consumer.size_ready(idle, view),
+            2 * idle.tail_ticket() == self.tail_ceiling(head, budget),
+            idle.head_ticket() == consumer.mp_consumed(),
+            idle.count() == receipt.slot_position() + 1 - consumer.mp_consumed(),
+    {
+        let tracked (reader, active) = consumer.mp_size_head(view);
+        let tracked last = receipt.end_read.tracked_borrow();
+        ThreadView::contains_trans(view, receipt.end_view, last.1@.0.observation().seen);
+        let tracked idle = IdleSize {
+            checkout: None,
+            reader, writer: None, active, consumed: None, last: Some(last),
+            cycle: Some((&head.floor, &budget.inner)), first: consumer.mp_consumed(),
+            end: receipt.slot_position() + 1, ready: view,
+        };
+        consumer.expose_size();
+        ThreadView::contains_refl(view);
+        idle.expose();
+        idle
+    }
+
+    /// The last fill publication and the remaining credits pin the producer
+    /// position while the single consumer holds its cursor.
+    pub proof fn size_after_fill<'a>(
+        &self, tracked consumer: &'a Consumer<T, Single, S>,
+        tracked head: &'a MpConsumerHead<T, S>, tracked budget: &'a MpCycleBudget,
+        tracked receipt: &'a MpFillReceipt<T, S>, moved: nat, view: ThreadView,
+    ) -> (tracked idle: IdleSize<'a>)
+        requires
+            self.matches_consumer(consumer), consumer.mp_attached_at(view),
+            self.consumer_head_ready(head, view),
+            self.owns_budget(budget), moved > 0, self.published_fill(receipt, moved), view.contains(receipt.completed_at()),
+            self.tail_ceiling(head, budget) == 2 * (receipt.slot_position((moved - 1) as int) + 1),
+            consumer.mp_consumed() <= receipt.slot_position((moved - 1) as int) + 1,
+        ensures
+            consumer.size_ready(idle, view),
+            2 * idle.tail_ticket() == self.tail_ceiling(head, budget),
+            idle.head_ticket() == consumer.mp_consumed(),
+            idle.count() == receipt.slot_position((moved - 1) as int) + 1 - consumer.mp_consumed(),
+    {
+        let tracked (reader, active) = consumer.mp_size_head(view);
+        let tracked last = receipt.end_read.tracked_borrow();
+        ThreadView::contains_trans(view, receipt.end_view, last.1@.0.observation().seen);
+        let tracked idle = IdleSize {
+            checkout: None,
+            reader, writer: None, active, consumed: None, last: Some(last),
+            cycle: Some((&head.floor, &budget.inner)), first: consumer.mp_consumed(),
+            end: receipt.slot_position((moved - 1) as int) + 1, ready: view,
+        };
+        consumer.expose_size();
+        ThreadView::contains_refl(view);
+        idle.expose();
+        idle
+    }
+
+    /// A reserved consumer holds the parked head while the remaining
+    /// producer credits pin the end of the last offer.
+    pub proof fn reserved_size_after_offer<'a>(
+        &self, tracked consumer: &Consumer<T, Multi, S>,
+        tracked checkout: &'a crate::queues::McIdle,
+        tracked head: &'a MpConsumerHead<T, S>, tracked budget: &'a MpCycleBudget,
+        tracked receipt: &'a MpOfferReceipt<T, S>, item: T, view: ThreadView,
+    ) -> (tracked idle: IdleSize<'a>)
+        requires
+            Multi::MULTI, self.matches_consumer(consumer), consumer.reserved_consumption(*checkout),
+            view.contains(checkout.seen()), self.consumer_head_ready(head, view),
+            self.owns_budget(budget), self.published_offer(receipt, item), view.contains(receipt.completed_at()),
+            self.tail_ceiling(head, budget) == 2 * (receipt.slot_position() + 1),
+            checkout.published() <= receipt.slot_position() + 1,
+        ensures
+            2 * idle.tail_ticket() == self.tail_ceiling(head, budget),
+            idle.head_ticket() == checkout.published(),
+            consumer.size_ready(idle, view),
+            idle.count() == receipt.slot_position() + 1 - checkout.published(),
+    {
+        let tracked last = receipt.end_read.tracked_borrow();
+        ThreadView::contains_trans(view, receipt.end_view, last.1@.0.observation().seen);
+        let tracked idle = IdleSize {
+            checkout: Some(checkout),
+            reader: None, writer: None, active: None, consumed: None, last: Some(last),
+            cycle: Some((&head.floor, &budget.inner)), first: checkout.published(),
+            end: receipt.slot_position() + 1, ready: view,
+        };
+        consumer.expose_size();
+        consumer.expose_mc_protocol();
+        consumer.expose_consumption(None);
+        consumer.bind_arc();
+        (&*consumer.core).expose_consumer_mode();
+        ThreadView::contains_refl(view);
+        idle.expose();
+        idle
+    }
+
+    /// A reserved consumer holds the parked head while the remaining
+    /// producer credits pin the end of the last fill.
+    pub proof fn reserved_size_after_fill<'a>(
+        &self, tracked consumer: &Consumer<T, Multi, S>,
+        tracked checkout: &'a crate::queues::McIdle,
+        tracked head: &'a MpConsumerHead<T, S>, tracked budget: &'a MpCycleBudget,
+        tracked receipt: &'a MpFillReceipt<T, S>, moved: nat, view: ThreadView,
+    ) -> (tracked idle: IdleSize<'a>)
+        requires
+            Multi::MULTI, self.matches_consumer(consumer), consumer.reserved_consumption(*checkout),
+            view.contains(checkout.seen()), self.consumer_head_ready(head, view),
+            self.owns_budget(budget), moved > 0, self.published_fill(receipt, moved), view.contains(receipt.completed_at()),
+            self.tail_ceiling(head, budget) == 2 * (receipt.slot_position((moved - 1) as int) + 1),
+            checkout.published() <= receipt.slot_position((moved - 1) as int) + 1,
+        ensures
+            2 * idle.tail_ticket() == self.tail_ceiling(head, budget),
+            idle.head_ticket() == checkout.published(),
+            consumer.size_ready(idle, view),
+            idle.count() == receipt.slot_position((moved - 1) as int) + 1 - checkout.published(),
+    {
+        let tracked last = receipt.end_read.tracked_borrow();
+        ThreadView::contains_trans(view, receipt.end_view, last.1@.0.observation().seen);
+        let tracked idle = IdleSize {
+            checkout: Some(checkout),
+            reader: None, writer: None, active: None, consumed: None, last: Some(last),
+            cycle: Some((&head.floor, &budget.inner)), first: checkout.published(),
+            end: receipt.slot_position((moved - 1) as int) + 1, ready: view,
+        };
+        consumer.expose_size();
+        consumer.expose_mc_protocol();
+        consumer.expose_consumption(None);
+        consumer.bind_arc();
+        (&*consumer.core).expose_consumer_mode();
+        ThreadView::contains_refl(view);
+        idle.expose();
+        idle
+    }
+
     /// Whether an offer receipt authentically published `item` on this session's queue.
     pub closed spec fn published_offer(&self, receipt: &MpOfferReceipt<T, S>, item: T) -> bool {
         let key = self.shared@.constant();
@@ -414,7 +769,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         &&& receipt.end_read matches Some(er)
             && observations::issued(er, key.tail_reads)
             && receipt.end_view.contains(er.1@.0.observation().seen)
-            && 2 * receipt.position + 1 <= er.1@.1
+            && observations::reached(er, 2 * receipt.position + 2)
     }
 
     /// Whether a fill receipt authentically bound `moved` published items and call boundaries to this session.
@@ -433,7 +788,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             &&& receipt.end_read matches Some(er)
                 && observations::issued(er, key.tail_reads)
                 && receipt.end_view.contains(er.1@.0.observation().seen)
-                && 2 * receipt.entries[(moved - 1) as int].0 + 1 <= er.1@.1
+                && observations::reached(er, 2 * receipt.entries[(moved - 1) as int].0 + 2)
         })
     }
 
@@ -1657,7 +2012,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
                 &&& sb.1@.2 == 2 * p
                 &&& observations::issued(er, self.shared@.constant().tail_reads)
                 &&& end_view.contains(er.1@.0.observation().seen)
-                &&& 2 * p + 1 <= er.1@.1
+                &&& observations::reached(er, 2 * p + 2)
             },
         ensures
             self.observer_ready(observer, end_view),
@@ -1763,7 +2118,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
                 &&& sb.1@.2 == 2 * published_pos(events[0])
                 &&& observations::issued(er, self.shared@.constant().tail_reads)
                 &&& end_view.contains(er.1@.0.observation().seen)
-                &&& 2 * published_pos(events[moved - 1]) + 1 <= er.1@.1
+                &&& observations::reached(er, 2 * published_pos(events[moved - 1]) + 2)
             },
         ensures
             self.observer_ready(observer, end_view),
@@ -1774,6 +2129,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             receipt.completed_at() == end_view,
             receipt.full_observation().is_some() == (moved < old_items@.len()),
             (moved < old_items@.len()) ==> self.refused_fill(&receipt, observer),
+            moved > 0 ==> receipt.slot_position(moved as int - 1) == published_pos(events[moved as int - 1]),
             receipt.count() == moved as nat,
             self.published_fill(&receipt, moved as nat),
             forall |i: int| #[trigger] receipt.has_index(i) <==> 0 <= i < moved,
@@ -2277,6 +2633,16 @@ impl<T, S: SlotStorage<T>> MpOfferReceipt<T, S> {
         &&& pr.1@.0 == self.position
         &&& self.item == Some(pr.1@.3)
         &&& view.contains(pr.1@.4)
+    }
+
+    /// A later thread view still covers a release acquired earlier.
+    pub proof fn visible_later<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    )
+        requires self.visible_to(consumer, before), after.contains(before),
+        ensures self.visible_to(consumer, after),
+    {
+        ThreadView::contains_trans(after, before, self.pub_receipt.unwrap().1@.4);
     }
 
     pub(in crate::queues) proof fn expose_projection<C: Role>(

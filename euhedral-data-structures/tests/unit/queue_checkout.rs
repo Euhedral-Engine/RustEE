@@ -124,7 +124,7 @@ fn a_three_item_bound_is_reported_on_a_four_slot_ring<T, P: Role, C: Role, S: Sl
         rounded_power_of_two(4, 2);
     }
     let (queue, producer, consumer) = {
-        proof_with! { => (_, _, _) }
+        proof_with! { Ghost(false) => (_, _, _, _) }
         Queue::<T, P, C, S>::bounded_with_handles(3)
     };
     let bound = queue.capacity();
@@ -161,7 +161,7 @@ fn unbounded_queues_and_handles_report_the_sentinel<T, P: Role, C: Role, S: Slot
     proof! { assert(bound == u64::MAX); }
     proof_decl! { let tracked start; }
     let (queue, producer, consumer) = {
-        proof_with! { => (_, _, Tracked(start)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(start), _) }
         Queue::<T, P, C, S>::new_with_handles(3)
     };
     proof! {
@@ -187,7 +187,7 @@ fn unbounded_queues_and_handles_report_the_sentinel<T, P: Role, C: Role, S: Slot
     proof! { assert(bound == u64::MAX); }
     proof_decl! { let tracked start; }
     let (pooled, producer, consumer) = {
-        proof_with! { => (_, _, Tracked(start)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(start), _) }
         Queue::<T, P, C, S>::with_pool_and_handles(3, 1)
     };
     proof! {
@@ -279,7 +279,7 @@ fn cloned_multi_handles_keep_origin_and_dispatch_history() {
         assert(1 <= 4usize < crate::queues::queue_utils::MAX_SIZE) by (compute);
     }
     let (queue, init_p, init_c) = {
-        proof_with! { => _ }
+        proof_with! { Ghost(false) => _ }
         Queue::<u64, crate::queues::Multi, crate::queues::Multi>::bounded_with_handles(4)
     };
     let p_clone = init_p.clone();
@@ -321,7 +321,7 @@ fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T:
         let ghost tagged_in = tagged_items@;
     }
     let (tagged_q, tagged_p, _tagged_c) = {
-        proof_with! { => (_, _, Tracked(tagged_start)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(tagged_start), _) }
         MpmcQueue::<u64>::new_with_handles(2)
     };
     proof_decl! {
@@ -340,7 +340,7 @@ fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T:
     };
     let tagged_moved = {
         proof_with! {
-            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view), Tracked(None)
             => Tracked(tagged_fill_rcpt)
         }
         tagged_p.fill(tagged_items)
@@ -371,7 +371,7 @@ fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T:
         let ghost ptr_in = pointer_items@;
     }
     let (ptr_q, ptr_p, _ptr_c) = {
-        proof_with! { => (_, _, Tracked(ptr_start)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(ptr_start), _) }
         PointerMpmcQueue::<T>::new_with_handles(2)
     };
     proof_decl! {
@@ -390,7 +390,7 @@ fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T:
     };
     let ptr_moved = {
         proof_with! {
-            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view), Tracked(None)
             => Tracked(ptr_fill_rcpt)
         }
         ptr_p.fill(pointer_items)
@@ -455,7 +455,7 @@ fn external_bounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: C
     };
     let tagged_moved = {
         proof_with! {
-            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view), Tracked(None)
             => Tracked(tagged_fill_rcpt)
         }
         tagged_p.fill(tagged_items)
@@ -474,7 +474,7 @@ fn external_bounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: C
         let ghost ptr_in = pointer_items@;
     }
     let (ptr_q, ptr_p, ptr_c) = {
-        proof_with! { => (_, _, Tracked(ptr_start)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(ptr_start), _) }
         PointerMpmcQueue::<T>::bounded_with_handles(2)
     };
     proof_decl! {
@@ -493,7 +493,7 @@ fn external_bounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: C
     };
     let ptr_moved = {
         proof_with! {
-            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view), Tracked(None)
             => Tracked(ptr_fill_rcpt)
         }
         ptr_p.fill(pointer_items)
@@ -530,7 +530,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
         let tracked start;
     }
     let (queue, producer, consumer) = {
-        proof_with! { => (_, _, Tracked(start)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(start), _) }
         MpmcQueue::<u64>::new_with_handles(2)
     };
     let peer = producer.clone();
@@ -640,7 +640,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
         // Exercise offer->fill, fill->offer, and fill->fill FIFO ordering across producer + peer!
         let moved1 = {
             proof_with! {
-                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view), Tracked(None)
                 => Tracked(rf1)
             }
             peer.fill(batch1)
@@ -660,7 +660,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
         }
         let moved2 = {
             proof_with! {
-                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view), Tracked(None)
                 => Tracked(rf2)
             }
             peer.fill(batch2)
@@ -775,7 +775,7 @@ fn external_mpmc_pointer_cycle_renewal_and_fifo_ordering<T: CompactPointer>(
         let tracked start;
     }
     let (queue, producer, consumer) = {
-        proof_with! { => (_, _, Tracked(start)) }
+        proof_with! { Ghost(false) => (_, _, Tracked(start), _) }
         PointerMpmcQueue::<T>::new_with_handles(2)
     };
     let peer = producer.clone();
@@ -868,7 +868,7 @@ fn external_mpmc_pointer_cycle_renewal_and_fifo_ordering<T: CompactPointer>(
         }
         let moved = {
             proof_with! {
-                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view), Tracked(None)
                 => Tracked(rf)
             }
             peer.fill(batch)

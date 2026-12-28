@@ -72,6 +72,8 @@ use crate::queues::verus::publication_registry::EmptyObservation;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::represents;
 #[cfg(verus_keep_ghost)]
+use crate::queues::{IdleSize, SizeObservation};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
@@ -2005,17 +2007,59 @@ impl<'a> HeadCommit<'a> {
     }
 }
 
+verus! {
+impl<T, S: SlotStorage<T>> Core<T, S> {
+    pub(in crate::queues) open spec fn size_ready(&self, idle: IdleSize, before: ThreadView) -> bool {
+        &&& before.contains(idle.ready)
+        &&& idle.first <= idle.end
+        &&& (self.spsc_attached() && idle.spsc(self.spsc_reader_id(), self.spsc_writer_id())
+            && (idle.checkout matches Some(token) ==> self.reserved_consumption(*token)
+                && self.mc_reader_enrolled(self.spsc_reader_id()))
+            || {
+            &&& self.mp_attached()
+            &&& idle.live(self.mp_live_shared().constant())
+            &&& (idle.reader matches Some(reader) ==> reader.id() == self.mp_reader_id())
+            &&& idle.checkout matches Some(token) ==> {
+                &&& self.reserved_consumption(*token)
+                &&& self.mc_reader_enrolled(self.mp_reader_id())
+            }
+        })
+    }
+
+    pub(in crate::queues) open spec fn sampled_size(
+        &self, obs: SizeObservation, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        &&& obs.acquired(
+            self.head_counter().loc(), self.tail_counter().loc(),
+            self.configuration().bounded_mode(), self.configuration().credit_window(), before, after,
+        )
+        &&& !obs.is_bounded() ==> obs.window() == 2 * (self.ring_layout().slots() as int - 1)
+    }
+
+}
+}
+
 #[verus_verify]
 impl<T, S: SlotStorage<T>> Core<T, S> {
     /// The element count at rest within the counter range, or an estimate during concurrent changes.
     #[inline]
     #[verus_spec(size =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<Option<&IdleSize>>
+            -> sampled: Ghost<SizeObservation>
         requires
             self.has_consumer_protocol(),
+            idle matches Some(bound) ==> self.size_ready(*bound, old(view)@),
         ensures
             final(view)@.contains(old(view)@),
             size < (1u64 << 63),
+            self.sampled_size(sampled@, old(view)@, final(view)@),
+            sampled@.is_bounded() == self.bounded_capacity().is_some(),
+            self.bounded_capacity() matches Some(cap) ==> sampled@.window() == 2 * cap as int,
+            !sampled@.is_bounded() ==> sampled@.window() == 2 * (self.ring_layout().slots() as int - 1),
+            size == sampled@.count(),
+            idle matches Some(bound) ==> sampled@.positions(*bound),
+            idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> size == bound.count(),
         opens_invariants any
         no_unwind
     )]
@@ -2030,24 +2074,63 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 None
             };
             let ghost before_tail;
+            let ghost head_read;
+            let tracked sample_read;
+            let ghost tail_read;
+            if mode is LiveMp { let tracked _ = self.borrow_mp_protocol(); }
+            self.config.0.size_geometry();
+            let tracked (_, enrollment) = self.borrow_mc_lock_parts();
         }
         // Head first, so a later tail sample includes prior reservations.
         let head = {
             proof_with! {
                 Ghost(mode), Tracked(spsc_inv), Tracked(mp_inv), Tracked(bmp_inv),
-                Tracked(bmp_access), Tracked(&mut *view)
+                Tracked(bmp_access), Tracked(&mut *view), Tracked(idle),
+                Tracked(&self.mc_lock.0), Tracked(enrollment) => (Ghost(head_read), Tracked(sample_read))
             }
             self.head_word().acquire_head_unified::<T, S>()
         };
-        proof! { before_tail = view@; }
+        proof! {
+            before_tail = view@;
+            if let Some(bound) = idle {
+                ThreadView::contains_trans(before_tail, old(view)@, bound.ready);
+                if self.spsc_attached() && self.configuration().bounded_mode() && bound.checkout.is_none() {
+                    self.bounded_spsc_window(
+                        bound.writer.tracked_unwrap(), bound.reader.tracked_unwrap(),
+                        create_open_invariant_credit(),
+                    );
+                }
+                if bound.parked() {
+                    self.identify_parked_head(
+                        bound, sample_read.tracked_borrow(), head_read, old(view)@,
+                        create_open_invariant_credit(), create_open_invariant_credit(), create_open_invariant_credit(),
+                    );
+                }
+            }
+        }
         let tail = {
             proof_with! {
                 Ghost(mode), Tracked(spsc_inv), Tracked(mp_inv), Tracked(bmp_inv),
-                Tracked(bmp_access), Tracked(&mut *view)
+                Tracked(bmp_access), Tracked(&mut *view), Tracked(idle) => Ghost(tail_read)
             }
             self.tail_word().acquire_tail_unified::<T, S>()
         };
-        proof! { ThreadView::contains_trans(view@, before_tail, old(view)@); }
+        proof_decl! {
+            ThreadView::contains_trans(view@, before_tail, old(view)@);
+            let ghost config = self.configuration();
+            let ghost sample = SizeObservation {
+                head: head_read, tail: tail_read, bounded: config.bounded_mode(), window: config.credit_window(),
+            };
+            sample.expose();
+            if let Some(bound) = idle {
+                bound.expose();
+                assert(sample.is_bounded() ==> 2 * bound.count() <= sample.window());
+                assert(sample.positions(*bound));
+                if sample.in_range(bound.count()) {
+                    sample.exact_count(*bound);
+                }
+            }
+        }
         let distance = tail.wrapping_sub(head);
         if distance >= 0 {
             let out = (distance as u64) >> SHIFT;
@@ -2056,7 +2139,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 assert(out < (1u64 << 63)) by (bit_vector)
                     requires out == (distance as u64) >> 1u32;
             }
-            return out;
+            return {
+                proof_with! { |= Ghost(sample) }
+                out
+            };
         }
 
         // A single producer can publish one window before it advances tail. A consumer that
@@ -2069,7 +2155,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         if bounded || distance >= -window {
             proof! { assert(0u64 < (1u64 << 63)) by (compute); }
-            return 0;
+            return {
+                proof_with! { |= Ghost(sample) }
+                0
+            };
         }
         let out = (distance as u64) >> SHIFT;
         proof! {
@@ -2077,6 +2166,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             assert(out < (1u64 << 63)) by (bit_vector)
                 requires out == (distance as u64) >> 1u32;
         }
+        proof_with! { |= Ghost(sample) }
         out
     }
 

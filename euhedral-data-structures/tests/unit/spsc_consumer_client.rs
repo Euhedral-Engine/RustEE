@@ -134,6 +134,76 @@ impl<T> SinkPush<T> for RefusingSink<T> {
     }
 }
 
+/// All three handles observe the same two cursor positions at rest.
+#[verus_verify(spinoff_prover)]
+fn a_single_producer_and_consumer_agree_on_the_idle_count() {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        let tracked p_view;
+        let tracked c_view;
+    }
+    let (queue, mut producer, consumer) = {
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(c_view), _, _) }
+        SpscQueue::<u64>::new_with_handles(2)
+    };
+    proof_decl! {
+        ThreadView::join_contains(p_view@, c_view@);
+        let tracked mut view = p_view.join(c_view);
+        producer.spsc_attached_later(p_view@, view@);
+        consumer.spsc_attached_later(c_view@, view@);
+        let tracked initial = queue.spsc_idle_size(&producer, &consumer, view@);
+        let ghost start = view@;
+        let ghost sample;
+    }
+    let empty = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&initial)) => Ghost(sample) }
+        queue.is_empty()
+    };
+    proof_decl! {
+        assert(empty && sample.count() == 0);
+        assert(queue.sampled_size(sample, start, view@));
+        producer.spsc_attached_later(start, view@);
+        let ghost first = view@;
+        let ghost original = producer;
+    }
+    let sent = {
+        proof_with! { Tracked(&mut view) => _ }
+        producer.offer(11u64)
+    };
+    proof_decl! {
+        assert(sent.is_ok());
+        producer.same_handle_preserves_producer(&original, &queue);
+        ThreadView::contains_trans(view@, first, start);
+        consumer.spsc_attached_later(start, view@);
+        let tracked bound = queue.spsc_idle_size(&producer, &consumer, view@);
+        assert(bound.count() == 1);
+        let ghost offered = view@;
+        let ghost produced;
+    }
+    let size = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&bound)) => Ghost(produced) }
+        producer.size_long()
+    };
+    proof_decl! {
+        assert(size == 1);
+        queue.producer_sample(&producer, produced, offered, view@);
+        assert(produced.window() == 2 * (queue.configured_ring_slots() as int - 1));
+        let ghost observed = view@;
+        let ghost consumed;
+        queue.issued_size_rights(&producer, &consumer, bound, offered, view@);
+        consumer.spsc_attached_later(offered, view@);
+    }
+    let appears_empty = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&bound)) => Ghost(consumed) }
+        consumer.is_empty()
+    };
+    proof! {
+        assert(!appears_empty);
+        queue.consumer_sample(&consumer, consumed, observed, view@);
+        assert(consumed.window() == produced.window());
+    }
+}
+
 #[verus_verify]
 fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     proof_decl! {
@@ -142,7 +212,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
         let tracked _birth;
     }
     let (queue, mut producer, mut consumer) = {
-        proof_with! { => (Tracked(p_view), Tracked(c_view), Tracked(_birth)) }
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(c_view), Tracked(_birth), _) }
         SpscQueue::<u64>::new_with_handles(2)
     };
     proof_decl! {
@@ -217,12 +287,12 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
 
     // Exercise size_long and is_empty on Queue, Producer, and Consumer.
     let q_sz = {
-        proof_with! { Tracked(&mut p_view) }
+        proof_with! { Tracked(&mut p_view), Tracked(None) => _ }
         queue.size_long()
     };
     proof_decl! { let ghost mid_q_size = p_view@; }
     let _q_empty = {
-        proof_with! { Tracked(&mut p_view) }
+        proof_with! { Tracked(&mut p_view), Tracked(None) => _ }
         queue.is_empty()
     };
     proof! {
@@ -231,7 +301,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     }
     proof_decl! { let ghost after_q_empty = p_view@; }
     let p_sz = {
-        proof_with! { Tracked(&mut p_view) }
+        proof_with! { Tracked(&mut p_view), Tracked(None) => _ }
         producer.size_long()
     };
     proof_decl! {
@@ -239,16 +309,16 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
         ThreadView::contains_trans(after_p_sz, after_q_empty, before_q_size);
     }
     let _p_empty = {
-        proof_with! { Tracked(&mut p_view) }
+        proof_with! { Tracked(&mut p_view), Tracked(None) => _ }
         producer.is_empty()
     };
     proof! { ThreadView::contains_trans(p_view@, after_p_sz, before_q_size); }
     let c_sz = {
-        proof_with! { Tracked(&mut c_view) }
+        proof_with! { Tracked(&mut c_view), Tracked(None) => _ }
         consumer.size_long()
     };
     let _c_empty = {
-        proof_with! { Tracked(&mut c_view) }
+        proof_with! { Tracked(&mut c_view), Tracked(None) => _ }
         consumer.is_empty()
     };
     proof_decl! {
@@ -538,7 +608,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
         let tracked _bstart;
     }
     let (bqueue, mut bprod, mut bcons) = {
-        proof_with! { => (Tracked(bp_view), Tracked(bc_view), Tracked(_bstart)) }
+        proof_with! { Ghost(false) => (Tracked(bp_view), Tracked(bc_view), Tracked(_bstart), _) }
         SpscQueue::<u64>::bounded_with_handles(3)
     };
     proof_decl! { let ghost orig_bcons = bcons; let tracked br0; }
@@ -609,7 +679,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
         let tracked _pbirth;
     }
     let (pqueue, mut pprod, mut pcons) = {
-        proof_with! { => (Tracked(pp_view), Tracked(pc_view), Tracked(_pbirth)) }
+        proof_with! { Ghost(false) => (Tracked(pp_view), Tracked(pc_view), Tracked(_pbirth), _) }
         PointerSpscQueue::<T>::with_pool_and_handles(2, 2)
     };
     proof_decl! { let ghost orig_pcons = pcons; let tracked pr0; }
@@ -762,7 +832,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
         let tracked _birth;
     }
     let (queue, mut producer, mut consumer) = {
-        proof_with! { => (Tracked(p_view), Tracked(c_view), Tracked(_birth)) }
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(c_view), Tracked(_birth), _) }
         SpscQueue::<u64>::new_with_handles(2)
     };
     proof_decl! { let tracked r0; }
@@ -954,7 +1024,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
         let tracked _dst_birth;
     }
     let (_dst_q, mut dst_prod, mut dst_cons) = {
-        proof_with! { => (Tracked(dst_p_view), Tracked(dst_c_view), Tracked(_dst_birth)) }
+        proof_with! { Ghost(false) => (Tracked(dst_p_view), Tracked(dst_c_view), Tracked(_dst_birth), _) }
         SpscQueue::<u64>::new_with_handles(2)
     };
     proof_decl! {
@@ -1108,7 +1178,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
         let tracked _bounded_birth;
     }
     let (bounded_q, mut bounded_prod, bounded_cons) = {
-        proof_with! { => (Tracked(bounded_p_view), Tracked(bounded_c_view), Tracked(_bounded_birth)) }
+        proof_with! { Ghost(false) => (Tracked(bounded_p_view), Tracked(bounded_c_view), Tracked(_bounded_birth), _) }
         SpscQueue::<u64>::bounded_with_handles(1)
     };
     proof_decl! {
@@ -1186,7 +1256,7 @@ fn spsc_consumer_release_handoff_preserves_peeked_front() {
         let tracked _birth;
     }
     let (mut queue, mut producer, mut consumer) = {
-        proof_with! { => (Tracked(p_view), Tracked(c_view), Tracked(_birth)) }
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(c_view), Tracked(_birth), _) }
         SpscQueue::<u64>::new_with_handles(2)
     };
     proof_decl! { let ghost init_consumer = consumer; let tracked r0; }

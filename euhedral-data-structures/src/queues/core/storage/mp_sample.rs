@@ -297,7 +297,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             shared.constant().sample_ready(sample, *obs, old(view)@),
             self.tail_counter().loc() == shared.constant().words.tail(),
             budget_id(*old(budget)) == shared.constant().cycle.id(),
-            budget_count(*old(budget)) >= wanted as nat,
+            budget_count(*old(budget)) >= wanted as nat
+                || !SINGLE && sample.epoch.1@.1 - sample.tail.1@.1 <= budget_count(*old(budget)) as int,
             chunk == sample.chunk.1@.1,
             tail == sample.tail.1@.0.observation().ticket,
             limit == sample.epoch.1@.0.observation().ticket,
@@ -316,6 +317,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Some((pointer, start, count)) => {
                     &&& pointer == chunk && start == tail
                     &&& 0 < count <= wanted && count % 2 == 0
+                    &&& !SINGLE ==> count <= sample.epoch.1@.1 - sample.tail.1@.1
                     &&& count == if SINGLE {
                         INCREMENT
                     } else if wanted < vstd::wrapping::i64_specs::wrapping_sub(limit, tail) {
@@ -380,6 +382,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Ghost(None)) }
                     None
                 };
+            }
+            proof_decl! {
+                if sample.epoch.1@.1 - sample.tail.1@.1 <= i64::MAX {
+                    crate::queues::verus::sp_credit::exact_ticket_distance(
+                        tail, limit, sample.tail.1@.1, sample.epoch.1@.1,
+                    );
+                }
             }
             mp_min_count(wanted, room)
         };

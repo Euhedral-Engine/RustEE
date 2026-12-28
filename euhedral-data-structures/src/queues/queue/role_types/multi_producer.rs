@@ -112,13 +112,18 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         with Tracked(session): Tracked<&MpLiveSession<T, S>>,
             Tracked(observer): Tracked<&MpCycleObserver>,
             Tracked(budget): Tracked<&mut MpCycleBudget>,
-            Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(window): Tracked<Option<&crate::queues::MpFillWindow>>
             -> receipt: Tracked<MpFillReceipt<T, S>>
         requires
             session.matches_producer(self),
             session.owns_budget(old(budget)),
             session.observer_ready(observer, old(view)@),
-            old(budget).remaining() >= (2 * old(items)@.len()) as nat,
+            match window {
+                Some(held) => session.can_limit_fill(self, held, old(view)@)
+                    && held.needed(observer.floor()) <= old(budget).remaining(),
+                None => old(budget).remaining() >= (2 * old(items)@.len()) as nat,
+            },
         ensures
             final(view)@.contains(old(view)@),
             receipt@.started_at() == old(view)@,
@@ -129,6 +134,8 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             session.observer_ready(observer, final(view)@),
             session.owns_budget(final(budget)),
             0 <= moved <= old(items)@.len(),
+            window matches Some(held) ==> moved > 0 ==> 2 * receipt@.slot_position(moved as int - 1) + 2 <= held.limit(),
+            window matches Some(held) ==> 2 * moved <= held.needed(observer.floor()),
             !session.is_bounded() ==> moved == old(items)@.len(),
             final(items)@ == old(items)@.skip(moved as int),
             MpFillReceipt::<T, S>::preserves_capacity(*old(items), *final(items)),
@@ -149,6 +156,10 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             let ghost start_view = view@;
             self.bind_arc();
             session.open_producer_call(self, observer, budget, view@);
+            if let Some(held) = window {
+                session.open_fill_window(self, held, observer, view@);
+                held.expose();
+            }
             let ghost before_items = *items;
             let tracked ring = match &session.ring {
                 Some(r) => Some(r.borrow()),
@@ -162,7 +173,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         }
         // SAFETY: as for `offer`.
         let moved = unsafe {
-            proof_with! { Tracked(session.shared.borrow()), Tracked(ring), Tracked(&observer.inner),
+            proof_with! { Tracked(session.shared.borrow()), Tracked(ring), Tracked(&observer.inner), Tracked(window),
             Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
             => (Tracked(events), Tracked(start_bound), Tracked(end_read), Tracked(refusal)) }
             self.core.mp_fill(items)

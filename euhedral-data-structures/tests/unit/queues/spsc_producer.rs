@@ -16,7 +16,7 @@ fn growing_spsc_handles_offer_and_fill_across_chunk_growth() {
         let tracked _birth;
     }
     let (queue, mut producer, _consumer) = {
-        proof_with! { => (Tracked(p_view), Tracked(_c_view), Tracked(_birth)) }
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(_c_view), Tracked(_birth), _) }
         SpscQueue::<u64>::new_with_handles(2)
     };
     proof! {
@@ -87,7 +87,7 @@ fn pooled_growing_spsc_handles_fill_and_offer() {
         let tracked _birth;
     }
     let (queue, mut producer, _consumer) = {
-        proof_with! { => (Tracked(p_view), Tracked(_c_view), Tracked(_birth)) }
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(_c_view), Tracked(_birth), _) }
         SpscQueue::<u64>::with_pool_and_handles(4, 4)
     };
     proof! {
@@ -216,7 +216,7 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         let tracked _start;
     }
     let (queue, mut producer, consumer) = {
-        proof_with! { => (Tracked(p_view), Tracked(_c_view), Tracked(_start)) }
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(_c_view), Tracked(_start), _) }
         SpscQueue::<u64>::bounded_with_handles(3)
     };
     proof! {
@@ -376,7 +376,7 @@ fn pointer_spsc_growing_and_bounded_offer_and_fill<T: CompactPointer>(
         let tracked _gbirth;
     }
     let (gqueue, mut gprod, _gcons) = {
-        proof_with! { => (Tracked(gp_view), Tracked(_gc_view), Tracked(_gbirth)) }
+        proof_with! { Ghost(false) => (Tracked(gp_view), Tracked(_gc_view), Tracked(_gbirth), _) }
         PointerSpscQueue::<T>::new_with_handles(2)
     };
     proof! {
@@ -414,7 +414,7 @@ fn pointer_spsc_growing_and_bounded_offer_and_fill<T: CompactPointer>(
         let tracked _bstart;
     }
     let (bqueue, mut bprod, _bcons) = {
-        proof_with! { => (Tracked(bp_view), Tracked(_bc_view), Tracked(_bstart)) }
+        proof_with! { Ghost(false) => (Tracked(bp_view), Tracked(_bc_view), Tracked(_bstart), _) }
         PointerSpscQueue::<T>::bounded_with_handles(2)
     };
     proof! {
@@ -464,7 +464,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         let tracked _gbirth;
     }
     let (mut gqueue, mut gprod, mut gcons) = {
-        proof_with! { => (Tracked(gp_view), Tracked(gc_view), Tracked(_gbirth)) }
+        proof_with! { Ghost(false) => (Tracked(gp_view), Tracked(gc_view), Tracked(_gbirth), _) }
         SpscQueue::<u64>::new_with_handles(2)
     };
     proof_decl! { let ghost ginit_cons = gcons; let tracked gr0; }
@@ -549,7 +549,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         let tracked _pbirth;
     }
     let (mut pqueue, mut pprod, mut pcons) = {
-        proof_with! { => (Tracked(pp_view), Tracked(pc_view), Tracked(_pbirth)) }
+        proof_with! { Ghost(false) => (Tracked(pp_view), Tracked(pc_view), Tracked(_pbirth), _) }
         PointerSpscQueue::<T>::new_with_handles(2)
     };
     proof_decl! { let ghost pinit_cons = pcons; let tracked pr0; }
@@ -635,7 +635,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         let tracked _bstart;
     }
     let (mut bqueue, mut bprod, mut bcons) = {
-        proof_with! { => (Tracked(bp_view), Tracked(bc_view), Tracked(_bstart)) }
+        proof_with! { Ghost(false) => (Tracked(bp_view), Tracked(bc_view), Tracked(_bstart), _) }
         SpscQueue::<u64>::bounded_with_handles(3)
     };
     proof_decl! { let ghost binit_cons = bcons; let tracked br0; }
@@ -723,7 +723,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         let tracked _bpstart;
     }
     let (mut bpqueue, mut bpprod, mut bpcons) = {
-        proof_with! { => (Tracked(bpp_view), Tracked(bpc_view), Tracked(_bpstart)) }
+        proof_with! { Ghost(false) => (Tracked(bpp_view), Tracked(bpc_view), Tracked(_bpstart), _) }
         PointerSpscQueue::<T>::bounded_with_handles(3)
     };
     proof_decl! { let ghost bpinit_cons = bpcons; let tracked bpr0; }
@@ -815,7 +815,7 @@ fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value:
         let tracked reader_view;
     }
     let (queue, mut writer, mut source) = {
-        proof_with! { => (Tracked(writer_view), Tracked(reader_view), _) }
+        proof_with! { Ghost(false) => (Tracked(writer_view), Tracked(reader_view), _, _) }
         SpscQueue::<u64>::new_with_handles(2)
     };
     let mut values = Vec::new();

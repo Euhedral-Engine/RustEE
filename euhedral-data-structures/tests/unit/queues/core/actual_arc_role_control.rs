@@ -14,7 +14,7 @@ fn public_constructor_gives_both_exact_initial_roles() {
         let tracked mut consumer_seen;
     }
     let (queue, producer, consumer) = {
-        proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), _) }
+        proof_with! { Ghost(false) => (Tracked(producer_seen), Tracked(consumer_seen), _, _) }
         SpscQueue::<u64>::new_with_handles(4)
     };
     let busy_p = {

@@ -145,7 +145,7 @@ fn the_next_consumer_polls_the_peeked_publication_after_release<T: CompactPointe
 ) {
     proof_decl! { let tracked mut sending; let tracked receiving; let tracked start; }
     let (mut queue, mut producer, mut consumer) = {
-        proof_with! { => (Tracked(sending), Tracked(receiving), Tracked(start)) }
+        proof_with! { Ghost(false) => (Tracked(sending), Tracked(receiving), Tracked(start), _) }
         PointerSpscQueue::<T>::bounded_with_handles(capacity)
     };
     proof_decl! {
@@ -369,7 +369,7 @@ fn the_held_compact_front_is_polled_once_after_two_peeks<T: CompactPointer>(item
     proof! { assert(1 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked mut sending; let tracked receiving; let tracked start; }
     let (queue, mut producer, mut consumer) = {
-        proof_with! { => (Tracked(sending), Tracked(receiving), Tracked(start)) }
+        proof_with! { Ghost(false) => (Tracked(sending), Tracked(receiving), Tracked(start), _) }
         PointerSpscQueue::<T>::bounded_with_handles(1)
     };
     proof_decl! {
@@ -507,7 +507,7 @@ fn a_handle_holding_a_compact_front_is_released_after_peeks_and_a_poll<T: Compac
     proof! { assert(1 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked mut sending; let tracked receiving; let tracked start; }
     let (queue, mut producer, mut consumer) = {
-        proof_with! { => (Tracked(sending), Tracked(receiving), Tracked(start)) }
+        proof_with! { Ghost(false) => (Tracked(sending), Tracked(receiving), Tracked(start), _) }
         PointerSpscQueue::<T>::bounded_with_handles(1)
     };
     proof_decl! {

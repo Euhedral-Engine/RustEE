@@ -28,6 +28,42 @@ type Stored = (Ticket, GhostVarAuth<Entry>);
 pub(in crate::queues) type ReadLog = (TicketNext, Map<int, Stored>);
 pub(in crate::queues) type TailRead = (Ticket, GhostVar<Entry>);
 
+/// A release reopens a frozen tail one stamp after its read. The writer
+/// observes that stamp even when it does not acquire the release sequence.
+pub(in crate::queues) closed spec fn reopened(read: TailRead) -> bool {
+    let obs = read.1@.0.observation();
+    exists |pt: AtomicPointsTo<i64>| pt.loc() == obs.word
+        && (#[trigger] pt.get_timestamp(obs.seen) matches Some(t) && obs.stamp < t)
+}
+
+pub(in crate::queues) proof fn record_reopening(read: TailRead, pt: AtomicPointsTo<i64>)
+    requires
+        pt.loc() == read.1@.0.observation().word,
+        pt.get_timestamp(read.1@.0.observation().seen) matches Some(t) && read.1@.0.observation().stamp < t,
+    ensures reopened(read),
+{}
+
+pub(in crate::queues) proof fn reopening_stamp(
+    read: TailRead, pt: AtomicPointsTo<i64>, before: ThreadView,
+)
+    requires
+        reopened(read),
+        pt.loc() == read.1@.0.observation().word,
+        before.contains(read.1@.0.observation().seen),
+    ensures
+        pt.get_timestamp(before) matches Some(t) && read.1@.0.observation().stamp < t,
+{
+    let obs = read.1@.0.observation();
+    let recorded = choose |prior: AtomicPointsTo<i64>| prior.loc() == obs.word
+        && (#[trigger] prior.get_timestamp(obs.seen) matches Some(t) && obs.stamp < t);
+    pt.get_timestamp_loc(recorded, obs.seen);
+    pt.get_timestamp_monotonic(before, obs.seen);
+}
+
+pub(in crate::queues) open spec fn reached(read: TailRead, end: int) -> bool {
+    read.1@.1 == end || (read.1@.1 + 1 == end && reopened(read))
+}
+
 pub(in crate::queues) open spec fn issued(receipt: TailRead, log: TicketInstance) -> bool {
     &&& receipt.0.instance_id() == log.id()
     &&& receipt.0.element().1@ == receipt.1.id()

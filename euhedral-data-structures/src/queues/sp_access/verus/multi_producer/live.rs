@@ -36,8 +36,8 @@ use crate::queues::consumer_reader::ClaimedHistory;
 use crate::queues::core::assembly::HeadChunkPointsTo as PointsTo;
 use crate::queues::queue_utils::{INCREMENT, MAX_SIZE, RESIZING};
 use crate::queues::sp_access::verus::{
-    EntryRight, HeadParts, HeadRight, MpEpochHistory, MpTailHistory, TicketEvidence,
-    TicketObservation, ticket_observation,
+    EntryRight, HeadParts, HeadRight, IdleSize, MpEpochHistory, MpTailHistory, TicketEvidence,
+    TicketObservation, latest_position, reads_position, ticket_observation,
 };
 use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
 use crate::queues::verus::growing_physical::life::{
@@ -215,6 +215,47 @@ pub(in crate::queues) tracked struct ConsumerCursor<T, S: SlotStorage<T>> {
     pub tracked gen_receipt: LiveGenReceipt<T, S>,
     pub tracked expected: Option<PubReceipt<T>>,
     pub tracked vacancy: Option<MpVacancy<T, S>>,
+}
+
+/// Every cursor permission other than the objective head token stays
+/// behind the view that parked it.
+pub(in crate::queues) type CursorRemainder<T, S> = (
+    Option<Frac<LiveLease<T, S>>>,
+    GhostVar<Reader<LiveRecord<T, S>, LiveVacancy<T, S>>>,
+    Option<EntryRight>,
+    Option<SideRight>,
+    Option<PointsTo<*mut Chunk<T, S>>>,
+    LiveGenReceipt<T, S>,
+    Option<PubReceipt<T>>,
+    Option<MpVacancy<T, S>>,
+);
+
+impl<T, S: SlotStorage<T>> ConsumerCursor<T, S> {
+    pub(in crate::queues) open spec fn restored(
+        head_tok: ConsumerHeadTok, rest: CursorRemainder<T, S>,
+    ) -> Self {
+        Self {
+            head_tok, share: rest.0, reader: rest.1, entry: rest.2, give: rest.3,
+            head_chunk: rest.4, gen_receipt: rest.5, expected: rest.6, vacancy: rest.7,
+        }
+    }
+
+    pub(in crate::queues) proof fn separate_head(tracked self)
+        -> (tracked out: (ConsumerHeadTok, CursorRemainder<T, S>))
+        ensures Self::restored(out.0, out.1) == self,
+    {
+        (self.head_tok, (self.share, self.reader, self.entry, self.give, self.head_chunk,
+            self.gen_receipt, self.expected, self.vacancy))
+    }
+
+    pub(in crate::queues) proof fn restore_head(
+        tracked head_tok: ConsumerHeadTok, tracked rest: CursorRemainder<T, S>,
+    ) -> (tracked cursor: Self)
+        ensures cursor == Self::restored(head_tok, rest),
+    {
+        let tracked (share, reader, entry, give, head_chunk, gen_receipt, expected, vacancy) = rest;
+        Self { head_tok, share, reader, entry, give, head_chunk, gen_receipt, expected, vacancy }
+    }
 }
 
 /// A visible publication at the requested position rules out a vacant drain step.
@@ -4429,6 +4470,114 @@ pub(in crate::queues) proof fn authenticate_pub_unique<T, S: SlotStorage<T>>(
     });
 }
 
+/// With a fixed floor no producer can claim more than the unborrowed credits.
+proof fn idle_upper_bound<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>, tracked idle: &IdleSize,
+)
+    requires live_inv(key, *state), idle.live(key),
+    ensures state.tails@.positions()[state.tails@.tip()] <= 2 * idle.end,
+{
+    reveal(live_inv);
+    let tracked pair = idle.cycle.tracked_borrow();
+    state.cycle_floor_auth.agree(pair.0);
+    state.cycle_inst.budget_tail_upper_bound(
+        pair.1.count(), &state.cycle_tail, &state.cycle_floor, pair.1,
+    );
+}
+
+/// The observed reservation ends at the ordinary claim or the release that
+/// reopens a frozen tail. A later prefix cannot exceed the retained budget.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn idle_tail<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>, tracked idle: &IdleSize, before: ThreadView,
+)
+    requires live_inv(key, *state), idle.live(key), before.contains(idle.ready),
+    ensures reads_position(state.tail, before, 2 * idle.end),
+{
+    reveal(live_inv);
+    open_live_words(key, *state);
+    idle_upper_bound(key, state, idle);
+    let ghost positions = state.tails@.positions();
+    let ghost tip = state.tails@.tip();
+    let ghost lower;
+    state.tails@.positions_cover(state.tail);
+    if let Some(read) = idle.last {
+        let ghost seen = read.1@.0.observation().seen;
+        lower = read.1@.0.observation().stamp;
+        ThreadView::contains_trans(before, idle.ready, seen);
+        observations::authenticate_word(
+            &state.tail_reads, &state.tail_reads_inst, read, state.tail, positions, before,
+        );
+        if read.1@.1 != 2 * idle.end {
+            observations::reopening_stamp(*read, state.tail, before);
+        }
+    } else {
+        lower = key.first_tail_stamp;
+        ThreadView::contains_trans(before, idle.ready, key.base);
+        state.tail.get_timestamp_monotonic(before, key.base);
+    }
+    assert(positions.contains_key(lower));
+    assert forall |t: nat| #[trigger] state.tail.hist().contains_timestamp(t)
+        && state.tail.get_timestamp(before).unwrap() <= t implies
+        represents(state.tail.hist().value(t), 2 * idle.end) by {
+        assert(positions.contains_key(t));
+        assert(lower <= t <= tip);
+        if lower < t { assert(positions[lower] < positions[t]); }
+        if t < tip { assert(positions[t] < positions[tip]); }
+        assert(positions[t] == 2 * idle.end);
+    };
+}
+
+/// A held consumer cursor fixes the latest head. At the end of a queue,
+/// a previous head observation and the remaining budget also suffice.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn idle_head<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>, tracked idle: &IdleSize, before: ThreadView,
+)
+    requires live_inv(key, *state), idle.live(key), !idle.parked(), before.contains(idle.ready),
+    ensures
+        reads_position(HeadRight::from_parts(state.head).word(), before, 2 * idle.first),
+        key.words.bounded() ==> 2 * (idle.end - idle.first) <= key.words.window(),
+{
+    reveal(live_inv);
+    open_live_words(key, *state);
+    let ghost head = HeadRight::from_parts(state.head);
+    let ghost word = head.word();
+    let ghost positions = head.positions();
+    if let Some(tok) = idle.active {
+        state.consumer_auth.agree(tok);
+        if key.words.bounded() { bounded_idle_window(key, state, idle); }
+        ThreadView::contains_trans(before, idle.ready, tok@.head_view);
+        word.get_timestamp_monotonic(before, tok@.head_view);
+        assert(positions.contains_key(head.tip()));
+        latest_position(word, before, head.tip(), 2 * idle.first);
+    } else {
+        idle_upper_bound(key, state, idle);
+        let ghost lower;
+        if let Some(read) = idle.consumed {
+            let ghost seen = read.1@.0.observation().seen;
+            lower = read.1@.0.observation().stamp;
+            ThreadView::contains_trans(before, idle.ready, seen);
+            observations::authenticate_word(
+                &state.head_reads, &state.head_reads_inst, read, word, positions, before,
+            );
+        } else {
+            lower = key.first_head_stamp;
+            ThreadView::contains_trans(before, idle.ready, key.base);
+            word.get_timestamp_monotonic(before, key.base);
+        }
+        assert(positions.contains_key(lower));
+        assert forall |t: nat| #[trigger] word.hist().contains_timestamp(t)
+            && word.get_timestamp(before).unwrap() <= t implies
+            represents(word.hist().value(t), 2 * idle.first) by {
+            assert(positions.contains_key(t));
+            assert(positions[lower] <= positions[t]);
+            head_at_most_tail(key, *state, t);
+            assert(positions[t] == 2 * idle.first);
+        };
+    }
+}
+
 /// Bounds any authenticated tail read from above using the caller's held budget share and known `cycle_floor`.
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn tail_read_budget_upper_bound<T, S: SlotStorage<T>>(
@@ -4471,6 +4620,120 @@ pub(in crate::queues) proof fn tail_read_budget_upper_bound<T, S: SlotStorage<T>
     });
 }
 
+proof fn nonnegative_idle_head<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>,
+)
+    requires live_inv(key, *state),
+    ensures 0 <= state.consumer_auth@.head_pos,
+{
+    reveal(live_inv);
+    open_live_words(key, *state);
+    let ghost head = HeadRight::from_parts(state.head);
+    assert(head.word().hist().contains_timestamp(key.first_head_stamp));
+    assert(key.first_head_stamp <= head.tip());
+    if key.first_head_stamp < head.tip() {
+        assert(head.positions()[key.first_head_stamp] <= head.positions()[head.tip()]);
+    }
+}
+
+/// In a bounded queue the latest epoch covers at most one window
+/// beyond the published consumer head.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn bounded_read_window<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>, tracked tail_read: &TailRead,
+)
+    requires
+        live_inv(key, *state), key.words.bounded(),
+        observations::issued(*tail_read, key.tail_reads),
+    ensures tail_read.1@.1 <= state.consumer_auth@.head_pos + key.words.window(),
+{
+    reveal(live_inv);
+    reveal(initial_epoch_limit);
+    open_live_words(key, *state);
+    let ghost head = HeadRight::from_parts(state.head);
+    nonnegative_idle_head(key, state);
+    observations::authenticate_word(
+        &state.tail_reads, &state.tail_reads_inst, tail_read,
+        state.tail, state.tails@.positions(), tail_read.1@.0.observation().seen,
+    );
+    let ghost ts = tail_read.1@.0.observation().stamp;
+    let ghost tip = state.tails@.tip();
+    state.tails@.positions_cover(state.tail);
+    assert(state.tail.hist().contains_timestamp(ts));
+    assert(ts <= tip);
+    if ts < tip {
+        assert(state.tails@.positions()[ts] < state.tails@.positions()[tip]);
+    }
+    coherence::unfrozen_below_epoch_tip(
+        state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int, tip,
+    );
+    let ghost e = state.epochs@.tip();
+    state.epochs@.positions_cover(state.epoch);
+    assert(state.epochs@.positions().contains_key(e));
+    bounded_epoch_limit(key, state, e);
+}
+
+/// Each epoch is backed by the initial capacity or a real head release.
+/// The release cannot exceed the current head.
+#[verifier::spinoff_prover]
+proof fn bounded_epoch_limit<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>, e: nat,
+)
+    requires live_inv(key, *state), key.words.bounded(), state.epochs@.positions().contains_key(e),
+    ensures state.epochs@.positions()[e] <= state.consumer_auth@.head_pos + key.words.window(),
+{
+    reveal(live_inv);
+    reveal(initial_epoch_limit);
+    open_live_words(key, *state);
+    let ghost head = HeadRight::from_parts(state.head);
+    nonnegative_idle_head(key, state);
+    if state.epochs@.positions()[e] > key.words.window() {
+        assert(epoch_reuse_valid(key, *state));
+        let h = choose |h: nat| #[trigger] head.positions().contains_key(h)
+            && state.epochs@.positions()[e] <= head.positions()[h] + key.words.window()
+            && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h));
+        assert(head.word().hist().contains_timestamp(h));
+        assert(h <= head.tip());
+        if h < head.tip() {
+            assert(head.positions()[h] <= head.positions()[head.tip()]);
+        }
+    }
+    assert(state.epochs@.positions()[e] <= state.consumer_auth@.head_pos + key.words.window());
+}
+
+pub(in crate::queues) proof fn bounded_epoch_sample<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>, tracked sample: &EpochRead,
+)
+    requires
+        live_inv(key, *state), key.words.bounded(),
+        observations::issued(*sample, key.epoch_reads),
+    ensures sample.1@.1 <= state.consumer_auth@.head_pos + key.words.window(),
+{
+    reveal(live_inv);
+    observations::authenticate_word(
+        &state.epoch_reads, &state.epoch_reads_inst, sample,
+        state.epoch, state.epochs@.positions(), sample.1@.0.observation().seen,
+    );
+    bounded_epoch_limit(key, state, sample.1@.0.observation().stamp);
+}
+
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn bounded_idle_window<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>, tracked idle: &IdleSize,
+)
+    requires
+        live_inv(key, *state), key.words.bounded(), idle.live(key),
+        state.consumer_auth@.head_pos == 2 * idle.first,
+    ensures 2 * (idle.end - idle.first) <= key.words.window(),
+{
+    open_live_words(key, *state);
+    if idle.last.is_some() {
+        bounded_read_window(key, state, idle.last.tracked_unwrap());
+    } else {
+        nonnegative_idle_head(key, state);
+    }
+}
+
 /// A held consumer head bounds all earlier reservations in the same bounded queue.
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn tail_read_behind_capacity<T, S: SlotStorage<T>>(
@@ -4488,43 +4751,12 @@ pub(in crate::queues) proof fn tail_read_behind_capacity<T, S: SlotStorage<T>>(
         tail_read.1@.1 <= held@.head_pos + shared.constant().words.window(),
     opens_invariants [shared.namespace()]
 {
-    reveal(initial_epoch_limit);
     let ghost key = shared.constant();
     open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
         reveal(live_inv);
         let tracked state = LiveState::unpack(parts);
-        let ghost head = HeadRight::from_parts(state.head);
         state.consumer_auth.agree(held);
-        observations::authenticate_word(
-            &state.tail_reads, &state.tail_reads_inst, tail_read,
-            state.tail, state.tails@.positions(), tail_read.1@.0.observation().seen,
-        );
-        let ghost ts = tail_read.1@.0.observation().stamp;
-        let ghost tip = state.tails@.tip();
-        state.tails@.positions_cover(state.tail);
-        assert(state.tail.hist().contains_timestamp(ts));
-        assert(ts <= tip);
-        if ts < tip {
-            assert(state.tails@.positions()[ts] < state.tails@.positions()[tip]);
-        }
-        coherence::unfrozen_below_epoch_tip(
-            state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int, tip,
-        );
-        let ghost e = state.epochs@.tip();
-        state.epochs@.positions_cover(state.epoch);
-        assert(state.epochs@.positions().contains_key(e));
-        if state.epochs@.positions()[e] > key.words.window() {
-            assert(epoch_reuse_valid(key, state));
-            let h = choose |h: nat| #[trigger] head.positions().contains_key(h)
-                && state.epochs@.positions()[e] <= head.positions()[h] + key.words.window()
-                && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h));
-            assert(head.word().hist().contains_timestamp(h));
-            assert(h <= head.tip());
-            if h < head.tip() {
-                assert(head.positions()[h] <= head.positions()[head.tip()]);
-            }
-        }
-        assert(state.epochs@.positions()[e] <= held@.head_pos + key.words.window());
+        bounded_read_window(key, &state, tail_read);
         parts = state.pack();
     });
 }

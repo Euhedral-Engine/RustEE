@@ -38,6 +38,15 @@ impl Config {
             && self.credit_window() as int == 2 * (self.ring_layout().slots() as int - 1)
     }
 
+    pub(super) proof fn size_geometry(tracked &self)
+        ensures
+            self.valid_credit_window(),
+            self.bounded_mode() ==> self.credit_window() as int == 2 * self.configured_capacity() as int,
+            !self.bounded_mode() ==> self.credit_window() as int == 2 * (self.ring_layout().slots() as int - 1),
+    {
+        use_type_invariant(self);
+    }
+
     pub(super) closed spec fn with_batch_limit(self, batch: u64) -> Self {
         Self { max_consume_batch: batch, ..self }
     }

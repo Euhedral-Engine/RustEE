@@ -56,7 +56,7 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
     // SAFETY: The multi-producer queue uses a shared reservation protocol.
     let claim = unsafe {
         proof_with! {
-            Tracked(shared), Tracked(ring), Tracked(&obs.inner), Tracked(None),
+            Tracked(shared), Tracked(ring), Tracked(&obs.inner), Tracked(None), Tracked(None),
             Tracked(&mut first_budget.inner), Tracked(&mut witness), Tracked(&mut writer)
                 => (Tracked(reservation), Tracked(bound), Tracked(tail_read), _)
         }
@@ -100,6 +100,24 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
             create_open_invariant_credit(), &head, &budget, &second, 22u64, view@,
         );
         assert(second.slot_position() == 1);
+        let ghost sent = view@;
+        let tracked free = idle.tracked_borrow().borrow_view();
+        ThreadView::join_contains(view@, free@);
+        let tracked mut sample_view = view.join(free);
+        session.consumer_head_ready_monotonic(&head, sent, sample_view@);
+        let tracked size = session.reserved_size_after_offer(
+            &consumer, idle.tracked_borrow(), &head, &budget, &second, 22u64, sample_view@,
+        );
+        assert(size.count() == 2);
+        let ghost reading;
+    }
+    let reserved = {
+        proof_with! { Tracked(&mut sample_view), Tracked(Some(&size)) => Ghost(reading) }
+        consumer.size_long()
+    };
+    proof_decl! {
+        assert(reserved == 2 && reading.count() == 2);
+        assert(reading.head_word() == 0 && reading.tail_word() == 4);
         let ghost before_peek = view@;
         let tracked peek_idle;
         let tracked peek;

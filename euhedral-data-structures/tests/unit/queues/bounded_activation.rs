@@ -78,7 +78,7 @@ fn the_bounded_tagged_handles_share_the_installed_original_slots() {
     proof! { assert(5 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked producer_seen; let tracked consumer_seen; let tracked start; }
     let (queue, producer, consumer) = {
-        proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start)) }
+        proof_with! { Ghost(false) => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start), _) }
         Queue::<u64, Single, Single>::bounded_with_handles(5)
     };
     proof! {
@@ -133,7 +133,7 @@ fn the_bounded_compact_handles_share_the_installed_original_slots<T: CompactPoin
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked producer_seen; let tracked consumer_seen; let tracked start; }
     let (queue, producer, consumer) = {
-        proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start)) }
+        proof_with! { Ghost(false) => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start), _) }
         Queue::<T, Single, Single, PointerSlot<T>>::bounded_with_handles(3)
     };
     proof! {
@@ -187,7 +187,7 @@ fn the_multi_producer_constructor_attaches_its_live_protocol() {
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked _producer_seen; let tracked consumer_seen; let tracked start; }
     let (queue, _producer, consumer) = {
-        proof_with! { => (Tracked(_producer_seen), Tracked(consumer_seen), Tracked(start)) }
+        proof_with! { Ghost(false) => (Tracked(_producer_seen), Tracked(consumer_seen), Tracked(start), _) }
         Queue::<u64, Multi, Single>::bounded_with_handles(3)
     };
     proof! {
@@ -215,7 +215,7 @@ fn the_bounded_tagged_offers_keep_the_original_writer(
     proof! { assert(2 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked mut producer_seen; let tracked consumer_seen; let tracked start; }
     let (queue, mut producer, consumer) = {
-        proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start)) }
+        proof_with! { Ghost(false) => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start), _) }
         Queue::<u64, Single, Single>::bounded_with_handles(2)
     };
     proof_decl! {
@@ -317,7 +317,7 @@ fn the_bounded_compact_offers_use_the_original_slots<T: CompactPointer>(item: T,
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked mut producer_seen; let tracked consumer_seen; let tracked start; }
     let (queue, mut producer, consumer) = {
-        proof_with! { => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start)) }
+        proof_with! { Ghost(false) => (Tracked(producer_seen), Tracked(consumer_seen), Tracked(start), _) }
         Queue::<T, Single, Single, PointerSlot<T>>::bounded_with_handles(3)
     };
     proof_decl! {

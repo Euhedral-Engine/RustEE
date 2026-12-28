@@ -10,8 +10,8 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::live::{
-    ConsumerHeadState, ConsumerHeadTok, HeadRead, LiveOptInv, LiveState, live_mp_inv_iff,
-    open_live_words, register_head_bound,
+    ConsumerHeadState, ConsumerHeadTok, HeadRead, LiveOptInv, LiveState, idle_head, idle_tail,
+    live_mp_inv_iff, open_live_words, register_head_bound, register_head_read,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::live_transitions::commit_head_release;
@@ -19,8 +19,9 @@ use super::super::verus::multi_producer::live_transitions::commit_head_release;
 use super::super::verus::multi_producer::observations::{self, StartBound};
 #[cfg(verus_keep_ghost)]
 use super::super::verus::{
-    BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadRight, HeadSample, consumer_fields,
-    head_fields, ticket_fields,
+    BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadRight, HeadSample, IdleSize,
+    SizeWord, TicketEvidence, TicketObservation, consumer_fields, head_fields, latest_position,
+    reads_position, ticket_fields,
 };
 #[cfg(verus_keep_ghost)]
 use super::spsc_words::consumer::{
@@ -165,21 +166,27 @@ proof fn borrow_unified_size_pt<'a, T, S: SlotStorage<T>, const IS_HEAD: bool>(
     tracked bmp_state: &'a Option<BoundedMpState<T, S>>,
     tracked bmp_access: Option<&BoundedMpAccess<T, S>>,
     word_loc: CellId,
+    tracked idle: Option<&IdleSize>,
+    before: ThreadView,
 ) -> (tracked pt: &'a AtomicPointsTo<i64>)
     requires
+        idle matches Some(bound) ==> before.contains(bound.ready),
         match mode {
             ConsumerMode::Spsc => {
                 &&& spsc_key matches Some(skey)
                 &&& SpscInterval::inv(skey, *spsc)
+                &&& (idle matches Some(bound) ==> bound.spsc(skey.reader(), skey.writer()))
                 &&& word_loc == (if IS_HEAD { skey.head() } else { skey.tail() })
             }
             ConsumerMode::LiveMp => {
                 &&& mp_key matches Some(key)
                 &&& mp_state matches Some(st)
                 &&& super::super::verus::multi_producer::live::live_inv(key, *st)
+                &&& (idle matches Some(bound) ==> bound.live(key))
                 &&& word_loc == (if IS_HEAD { key.words.head() } else { key.words.tail() })
             }
             ConsumerMode::BoundedMp => {
+                &&& idle.is_none()
                 &&& bmp_access matches Some(acc)
                 &&& bmp_state matches Some(st)
                 &&& crate::queues::verus::bounded_mp::BoundedMpPred::inv(acc.key(), *st)
@@ -188,22 +195,61 @@ proof fn borrow_unified_size_pt<'a, T, S: SlotStorage<T>, const IS_HEAD: bool>(
         },
     ensures
         pt.loc() == word_loc,
+        mode is LiveMp && IS_HEAD ==> *pt == mp_state.unwrap().head.0,
+        mode is Spsc && IS_HEAD && (idle matches Some(bound) && bound.checkout.is_some()) ==>
+            *pt == super::spsc_words::consumer::size_head(*spsc, spsc_key.unwrap()),
+        mode is LiveMp && IS_HEAD && mp_key.unwrap().words.bounded() ==> (
+            idle matches Some(bound) ==> !bound.parked() ==>
+                2 * (bound.end - bound.first) <= mp_key.unwrap().words.window()
+        ),
+        idle matches Some(bound) ==> (!IS_HEAD || !bound.parked() && !(mode is Spsc && bound.checkout.is_some())) ==> reads_position(*pt, before, 2 * (if IS_HEAD { bound.first } else { bound.end })),
 {
     match mode {
         ConsumerMode::Spsc => {
+            let ghost key = spsc_key.unwrap();
             if IS_HEAD {
-                borrow_spsc_size_head(spsc, spsc_key.unwrap()).0
+                if let Some(bound) = idle {
+                    if bound.checkout.is_some() {
+                        return borrow_spsc_size_head(spsc, key).0;
+                    }
+                    let tracked reader = bound.reader.tracked_unwrap();
+                    ThreadView::contains_trans(before, bound.ready, reader@.seen);
+                    let tracked (pt, Ghost(right)) = borrow_spsc_consumer_head(spsc, key, reader, before);
+                    assert(right.positions().contains_key(right.tip()));
+                    latest_position(*pt, before, right.tip(), 2 * bound.first);
+                    pt
+                } else {
+                    borrow_spsc_size_head(spsc, key).0
+                }
             } else {
-                borrow_spsc_size_tail(spsc, spsc_key.unwrap()).0
+                let tracked writer = match idle {
+                    Some(bound) => bound.writer,
+                    None => None,
+                };
+                let tracked (pt, Ghost(tickets)) = borrow_spsc_size_tail(spsc, key, writer);
+                if let Some(bound) = idle {
+                    let state = bound.writer.unwrap();
+                    let seen = state.writer()@.seen;
+                    ThreadView::contains_trans(before, bound.ready, seen);
+                    tickets.visible_later(seen, before);
+                    latest_position(*pt, before, tickets.positions().tail_stamp, 2 * bound.end);
+                }
+                pt
             }
         }
         ConsumerMode::LiveMp => {
             let tracked st = mp_state.tracked_borrow();
             open_live_words(mp_key.unwrap(), *st);
             if IS_HEAD {
+                if let Some(bound) = idle {
+                    if !bound.parked() {
+                        idle_head(mp_key.unwrap(), st, bound, before);
+                    }
+                }
                 HeadRight::original_word(st.head);
                 &st.head.0
             } else {
+                if let Some(bound) = idle { idle_tail(mp_key.unwrap(), st, bound, before); }
                 &st.tail
             }
         }
@@ -682,25 +728,43 @@ impl QueueWord {
             Tracked(mp_inv): Tracked<&LiveOptInv<T, S>>,
             Tracked(bmp_inv): Tracked<&BoundedMpOptInv<T, S>>,
             Tracked(bmp_access): Tracked<Option<&BoundedMpAccess<T, S>>>,
-            Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(idle): Tracked<Option<&IdleSize>>,
+            Tracked(claim): Tracked<&crate::queues::consumer_claim::QueueClaim>,
+            Tracked(enrollment): Tracked<Option<&crate::queues::consumer_reader::ReaderEnrollment>>
+            -> observation: (Ghost<SizeWord>, Tracked<Option<HeadRead>>)
         requires
             spsc_inv.namespace() != mp_inv.namespace(),
             spsc_inv.namespace() != bmp_inv.namespace(),
             mp_inv.namespace() != bmp_inv.namespace(),
+            idle matches Some(bound) ==> old(view)@.contains(bound.ready),
             match mode {
                 ConsumerMode::Spsc => {
-                    &&& spsc_inv.constant() matches Some(skey) && self.loc() == skey.head()
+                    &&& spsc_inv.constant() matches Some(skey)
+                    &&& self.loc() == skey.head()
+                    &&& spsc_inv.namespace() != crate::queues::consumer_claim::claim_namespace()
+                    &&& (idle matches Some(bound) ==> bound.checkout matches Some(token) ==> {
+                        &&& claim.ready() && claim.initial_reader_view().is_none()
+                        &&& token.valid(claim.checkout_id(), claim.release_history())
+                        &&& enrollment matches Some(receipt)
+                        &&& receipt.id() == claim.enrollment_id() && receipt.parking_id().is_none()
+                        &&& receipt@ == Some(skey.reader())
+                    })
+                    &&& (idle matches Some(bound) ==> bound.spsc(skey.reader(), skey.writer()))
                     &&& mp_inv.constant().is_none()
                     &&& bmp_inv.constant().is_none()
                 }
                 ConsumerMode::LiveMp => {
                     &&& spsc_inv.constant().is_none()
-                    &&& mp_inv.constant() matches Some(key) && self.loc() == key.words.head()
+                    &&& mp_inv.constant() matches Some(key)
+                    &&& self.loc() == key.words.head()
+                    &&& (idle matches Some(bound) ==> bound.live(key))
                     &&& bmp_inv.constant().is_none()
                 }
                 ConsumerMode::BoundedMp => {
                     &&& spsc_inv.constant().is_none()
                     &&& mp_inv.constant().is_none()
+                    &&& idle.is_none()
                     &&& bmp_access matches Some(acc)
                     &&& bmp_inv.constant() == Some(acc.key())
                     &&& self.loc() == acc.key().head_loc
@@ -708,13 +772,44 @@ impl QueueWord {
             },
         ensures
             final(view)@.contains(old(view)@),
-        opens_invariants [spsc_inv.namespace(), mp_inv.namespace(), bmp_inv.namespace()]
+            observation.0@.acquired(self.loc(), old(view)@),
+            observation.0@.after == final(view)@,
+            observation.0@.wire == value,
+            idle matches Some(bound) ==> if !bound.parked() {
+                &&& represents(value, 2 * bound.first)
+                &&& mode is Spsc && bound.checkout.is_some() && spsc_inv.constant().unwrap() is Bounded ==>
+                    bound.end - bound.first <= (spsc_inv.constant().unwrap()->Bounded_0).window.capacity
+                &&& mode is LiveMp && mp_inv.constant().unwrap().words.bounded() ==>
+                    2 * (bound.end - bound.first) <= mp_inv.constant().unwrap().words.window()
+            } else {
+                &&& mode is LiveMp
+                &&& observation.1@ matches Some(receipt)
+                &&& observations::issued(receipt, mp_inv.constant().unwrap().head_reads)
+                &&& receipt.1@.0.observation().ticket == value
+                &&& receipt.1@.0.observation().seen == final(view)@
+                &&& receipt.1@.0.observation().stamp == observation.0@.read.timestamp
+            },
+        opens_invariants [spsc_inv.namespace(), mp_inv.namespace(), bmp_inv.namespace(), crate::queues::consumer_claim::claim_namespace()]
         no_unwind
     )]
     pub(in crate::queues) fn acquire_head_unified<T, S: SlotStorage<T>>(&self) -> i64 {
         let value;
+        proof_decl! { let tracked credit = vstd::invariant::create_open_invariant_credit(); }
+        proof_decl! { let ghost sample; let tracked mut receipt = None; }
         verus_exec_expr! {{
             open_atomic_invariant!(spsc_inv.inner() => spsc => {
+                proof {
+                    if mode is Spsc {
+                        if let Some(bound) = idle {
+                            if bound.checkout.is_some() {
+                                super::spsc_words::consumer::reserved_size_head(
+                                    &spsc, spsc_inv.constant().unwrap(), bound, old(view)@, claim,
+                                    enrollment.tracked_unwrap(), credit,
+                                );
+                            }
+                        }
+                    }
+                }
                 open_atomic_invariant!(mp_inv.inner() => mp_parts => {
                     open_atomic_invariant!(bmp_inv.inner() => bmp_opt => {
                         let tracked mut mp_state_opt: Option<LiveState<T, S>> = None;
@@ -733,12 +828,30 @@ impl QueueWord {
                         let tracked pt = borrow_unified_size_pt::<T, S, true>(
                             mode, &spsc, spsc_inv.constant(),
                             &mp_state_opt, mp_inv.constant(),
-                            &bmp_state_opt, bmp_access, self.loc(),
+                            &bmp_state_opt, bmp_access, self.loc(), idle, old(view)@,
                         );
-                        let (raw, Ghost(_read)) =
+                        let (raw, Ghost(read)) =
                             (self.0).load(Ordering::Acquire, Tracked(view), Tracked(pt));
                         value = raw;
                         proof {
+                            sample = SizeWord { point: *pt, read, wire: raw, after: view@ };
+                            if let Some(bound) = idle {
+                                if !bound.parked() {
+                                    sample.exact(old(view)@, 2 * bound.first);
+                                } else {
+                                    let ghost key = mp_inv.constant().unwrap();
+                                    let tracked st = mp_state_opt.tracked_borrow_mut();
+                                    open_live_words(key, *st);
+                                    HeadRight::original_word(st.head);
+                                    let evidence = TicketEvidence::from_observation(TicketObservation {
+                                        word: self.loc(), ticket: raw, stamp: read.timestamp,
+                                        message: read.message_view, seen: view@,
+                                    });
+                                    assert(HeadRight::from_parts(st.head).word().hist().contains_timestamp(read.timestamp));
+                                    assert(HeadRight::from_parts(st.head).positions().contains_key(read.timestamp));
+                                    receipt = Some(register_head_read(key, st, evidence));
+                                }
+                            }
                             if mode is LiveMp {
                                 mp_parts = mp_state_opt.tracked_unwrap().pack();
                             } else if mode is BoundedMp {
@@ -749,6 +862,7 @@ impl QueueWord {
                 });
             });
         }};
+        proof_with! { |= (Ghost(sample), Tracked(receipt)) }
         value
     }
 
@@ -764,25 +878,33 @@ impl QueueWord {
             Tracked(mp_inv): Tracked<&LiveOptInv<T, S>>,
             Tracked(bmp_inv): Tracked<&BoundedMpOptInv<T, S>>,
             Tracked(bmp_access): Tracked<Option<&BoundedMpAccess<T, S>>>,
-            Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(idle): Tracked<Option<&IdleSize>>
+            -> observation: Ghost<SizeWord>
         requires
             spsc_inv.namespace() != mp_inv.namespace(),
             spsc_inv.namespace() != bmp_inv.namespace(),
             mp_inv.namespace() != bmp_inv.namespace(),
+            idle matches Some(bound) ==> old(view)@.contains(bound.ready),
             match mode {
                 ConsumerMode::Spsc => {
-                    &&& spsc_inv.constant() matches Some(skey) && self.loc() == skey.tail()
+                    &&& spsc_inv.constant() matches Some(skey)
+                    &&& self.loc() == skey.tail()
+                    &&& (idle matches Some(bound) ==> bound.spsc(skey.reader(), skey.writer()))
                     &&& mp_inv.constant().is_none()
                     &&& bmp_inv.constant().is_none()
                 }
                 ConsumerMode::LiveMp => {
                     &&& spsc_inv.constant().is_none()
-                    &&& mp_inv.constant() matches Some(key) && self.loc() == key.words.tail()
+                    &&& mp_inv.constant() matches Some(key)
+                    &&& self.loc() == key.words.tail()
+                    &&& (idle matches Some(bound) ==> bound.live(key))
                     &&& bmp_inv.constant().is_none()
                 }
                 ConsumerMode::BoundedMp => {
                     &&& spsc_inv.constant().is_none()
                     &&& mp_inv.constant().is_none()
+                    &&& idle.is_none()
                     &&& bmp_access matches Some(acc)
                     &&& bmp_inv.constant() == Some(acc.key())
                     &&& self.loc() == acc.key().tail_loc
@@ -790,11 +912,16 @@ impl QueueWord {
             },
         ensures
             final(view)@.contains(old(view)@),
+            observation@.acquired(self.loc(), old(view)@),
+            observation@.after == final(view)@,
+            observation@.wire == value,
+            idle matches Some(bound) ==> represents(value, 2 * bound.end),
         opens_invariants [spsc_inv.namespace(), mp_inv.namespace(), bmp_inv.namespace()]
         no_unwind
     )]
     pub(in crate::queues) fn acquire_tail_unified<T, S: SlotStorage<T>>(&self) -> i64 {
         let value;
+        proof_decl! { let ghost sample; }
         verus_exec_expr! {{
             open_atomic_invariant!(spsc_inv.inner() => spsc => {
                 open_atomic_invariant!(mp_inv.inner() => mp_parts => {
@@ -815,12 +942,14 @@ impl QueueWord {
                         let tracked pt = borrow_unified_size_pt::<T, S, false>(
                             mode, &spsc, spsc_inv.constant(),
                             &mp_state_opt, mp_inv.constant(),
-                            &bmp_state_opt, bmp_access, self.loc(),
+                            &bmp_state_opt, bmp_access, self.loc(), idle, old(view)@,
                         );
-                        let (raw, Ghost(_read)) =
+                        let (raw, Ghost(read)) =
                             (self.0).load(Ordering::Acquire, Tracked(view), Tracked(pt));
                         value = raw;
                         proof {
+                            sample = SizeWord { point: *pt, read, wire: raw, after: view@ };
+                            if let Some(bound) = idle { sample.exact(old(view)@, 2 * bound.end); }
                             if mode is LiveMp {
                                 mp_parts = mp_state_opt.tracked_unwrap().pack();
                             } else if mode is BoundedMp {
@@ -831,6 +960,7 @@ impl QueueWord {
                 });
             });
         }};
+        proof_with! { |= Ghost(sample) }
         value
     }
 }

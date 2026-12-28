@@ -9,6 +9,8 @@ use crate::atomics::thread_random;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::thread_random::RandomStep;
 pub use drains::PartitionedConsumer;
+#[cfg(verus_keep_ghost)]
+pub use layout::sample_sum;
 pub use layout::{PartitionRefusal, PartitionedQueue};
 #[cfg(verus_keep_ghost)]
 pub use mp_access::{PartitionedMpAccess, PartitionedMpHeads};

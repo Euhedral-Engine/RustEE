@@ -561,6 +561,7 @@ pub(super) proof fn prepare_bounded_spmc_protocol<T, S: SlotStorage<T>>(
                 &&& ws.head() == head_loc
                 &&& ws.writer().id() == m.writer
                 &&& ws.writer()@.end == 0
+                &&& ws.writer()@.floor.position == 0
                 &&& cover@.contains(ws.required_view())
             }
             &&& parked_opt matches Some(pw) ==> {

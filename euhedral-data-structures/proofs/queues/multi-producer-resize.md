@@ -280,6 +280,16 @@ ticket wraps, and chunk resizes.
     the head observation. Another consumer can free space before the call
     returns. A short fill records the same pair of observations after its
     accepted prefix. An empty input produces no refusal receipt.
+  - With concurrent consumers, the proof reserves enough credit for the
+    whole input. A bounded caller can instead borrow the single consumer
+    or hold its exclusive checkout for the entire fill. The published
+    head then stays at counter position H. Every observed epoch, including
+    a renewal, is at most H plus the requested capacity in counter units.
+    An earlier reservation or the observer's floor gives a lower bound T
+    on the tail. The producer needs credit only for the distance from T
+    to that upper bound. Every successful claim spends two units per
+    accepted item. Peer producers can take some of the same space first.
+    A full refusal spends nothing, even after the last unit was used.
   - The [bounded client](../../tests/unit/mpmc_consumer_client.rs) holds
     the first item of a capacity-two queue through a peek. A fill accepts
     one more item, leaves the rest in order, and the next offer returns

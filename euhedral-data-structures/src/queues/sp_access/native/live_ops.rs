@@ -670,6 +670,7 @@ impl QueueWord {
             observations::issued(out.1@, shared.constant().tail_reads),
             out.1@.1@.0.observation().seen == final(view)@,
             out.1@.1@.1 == claim.sample().logical_tail + RESIZING,
+            observations::reopened(out.1@),
         opens_invariants [shared.namespace()]
         no_unwind
     )]
