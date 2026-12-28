@@ -5,7 +5,7 @@ use super::{Key, cohort_encoding};
 use crate::pool::banked_lifo::free_ids::CandidateLoan;
 use crate::pool::banked_lifo::references::ReferenceCount;
 use crate::pool::banked_lifo::tagged::TaggedHead;
-use crate::pool::banked_lifo::trusted::active_chain::RootEffect;
+use crate::pool::banked_lifo::trusted::active_chain::{RootChain, RootEffect};
 use crate::pool::banked_lifo::trusted::backings::{
     BackingKey, BackingPred, BackingState, MemberId,
 };
@@ -14,7 +14,7 @@ use crate::pool::banked_lifo::trusted::cohort_actors::{
 };
 use crate::pool::banked_lifo::trusted::root_records::{CohortAction, CohortCas, CohortMessage};
 use crate::pool::banked_lifo::trusted::slot_actor_custody::HeldActors;
-use crate::pool::banked_lifo::trusted::slot_actors::registered_roster;
+use crate::pool::banked_lifo::trusted::slot_actors::{records_order, registered_roster};
 use crate::pool::banked_lifo::trusted::{CohortRoots, Inventory, RawActorRight, SlotActor};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::InvariantPredicate;
@@ -53,6 +53,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     entered: ThreadView, returned: ThreadView, action: CohortAction,
     key: Key, previous: (u32, usize), next: (u32, usize), slot: u32,
     raw: Option<nat>, backing_key: BackingKey, backing_ns: int, effect: RootEffect,
+    prior_chain: RootChain, updated: RootChain,
     tracked actors: HeldActors, tracked ready_actor: Option<RawActorRight>,
     tracked actor_credit: OpenInvariantCredit,
 ) -> (tracked moved: (HeldActors, CohortActorEffect, Option<SlotActor>))
@@ -67,6 +68,11 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
         },
         loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
         action.allows(cohort_encoding(key.2), previous, next),
+        prior_chain.applied(action, updated),
+        action == CohortAction::Push ==> updated.tip().0 == slot,
+        action == CohortAction::Drain ==> effect.drain.unwrap().0.order() == prior_chain.available_order(),
+        prior_chain.available_order().len() == previous.0,
+        updated.available_order().len() == next.0,
         edit.with_actor(if action == CohortAction::Push { Some(loan.unwrap().1.actor()) } else { None })
             .accepts(action, key.16.0, key.2, slot, raw, head.namespace(), backing_ns),
         actors.0.id() == key.16.2 && actors.1.instance_id() == key.16.2,
@@ -75,6 +81,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
             let held = actors.1.value().unwrap();
             &&& held.0.id() == key.16.0 && held.0.capacity() == key.2
             &&& registered_roster(held.0, key.16.1, key.4, held.1, held.2)
+            &&& records_order(held, key.16.1, prior_chain.available_order())
             &&& held.1.dom().len() == previous.0
         },
         matches!(action, CohortAction::Admit | CohortAction::Drain) ==> backing_key.2 == key.16.0,
@@ -108,12 +115,14 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
         },
     ensures
         BackingPred::inv(backing_key, *final(backing)),
+        action == CohortAction::Push ==> edit.access.unwrap().installed(moved.1.access.unwrap(), key.16.1, slot),
         moved.0.0 == actors.0 && moved.0.1.instance_id() == key.16.2,
         moved.0.1.value().is_some(),
         {
             let held = moved.0.1.value().unwrap();
             &&& held.0.id() == key.16.0 && held.0.capacity() == key.2
             &&& registered_roster(held.0, key.16.1, key.4, held.1, held.2)
+            &&& records_order(held, key.16.1, updated.available_order())
             &&& held.1.dom().len() == next.0
         },
         moved.1.for_transition(action, key.16.0, key.2, key.16.1, effect, previous.0 as nat, edit.access),
@@ -151,7 +160,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     let ghost prior_access = edit.access;
     BackingPred::project_rejected_census(*backing);
     let tracked (actors, moved) = move_cohort_actors(action, (key.16.0, key.16.1, key.16.2), key.4, cohort_encoding(key.2), previous, next,
-        slot, raw, head.namespace(), backing_ns, effect, actors, edit, ready_actor, actor_credit, &mut backing.1.1.0.1);
+        slot, raw, head.namespace(), backing_ns, effect, prior_chain, updated, actors, edit, ready_actor, actor_credit, &mut backing.1.1.0.1);
     BackingPred::seal_rejected_census(*backing);
     moved.project_transition(action, key.16.0, key.2, key.16.1, effect, previous.0 as nat, prior_access);
     let prior = before.1.1.0.1.value();

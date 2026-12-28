@@ -699,7 +699,8 @@ tokenized_state_machine! {
             }
             &&& forall|key: RejectedKey| #[trigger] self.state.rejected_origins.dom().contains(key) ==> {
                 let birth = self.state.rejected_origins[key];
-                birth.instance_id() == key.0 && birth.key() == key.1
+                &&& birth.instance_id() == key.0 && birth.key() == key.1
+                &&& self.state.rejected.dom().contains(key) || self.state.retired_rejections.dom().contains(key)
             }
             &&& forall|edit: (RejectedKey, nat)| #[trigger] self.state.rejected_edits.dom().contains(edit) ==> {
                 &&& self.state.rejected_origins.dom().contains(edit.0)
@@ -708,6 +709,14 @@ tokenized_state_machine! {
             &&& forall|key: RejectedKey| #[trigger] self.state.retired_rejections.dom().contains(key) ==> {
                 &&& self.state.rejected_origins.dom().contains(key)
                 &&& self.state.retired_rejections[key].0 == self.rejected_returns[key]
+                &&& {
+                    let occupation = self.state.rejected_origins[key].value().binding.occupation;
+                    let sample = self.rejected_returns[key];
+                    &&& sample.instance_id() == occupation.inventory && sample.value().valid()
+                    &&& sample.value().changed_birth == Some(occupation.birth)
+                    &&& sample.value().change.is_some() && sample.value().change.unwrap().available
+                    &&& sample.value().change.unwrap().index() == occupation.index
+                }
                 &&& self.rejected_retirements[key] == (self.state.rejected_origins[key].value().binding.occupation,
                     self.state.retired_rejections[key].1)
             }
@@ -777,6 +786,29 @@ tokenized_state_machine! {
                     retired_rejections: pre.state.retired_rejections.insert(key, (returned, actor)),
                     ..pre.state
                 };
+            }
+        }
+
+        property! {
+            handoff_position(key: RejectedKey, origin: RejectedCoverage) {
+                have rejected_handoffs >= [key => origin];
+                assert(pre.state.rejected_origins.dom().contains(key));
+                assert(pre.state.rejected_origins[key].value() == origin);
+                assert(pre.state.rejected.dom().contains(key) || pre.state.retired_rejections.dom().contains(key));
+                assert(pre.state.rejected.dom().contains(key) ==> pre.state.rejected[key].binding == origin.binding);
+            }
+        }
+
+        property! {
+            retired_handoff(key: RejectedKey) {
+                require(pre.state.retired_rejections.dom().contains(key));
+                let sample = pre.state.retired_rejections[key].0;
+                let occupation = pre.state.rejected_origins[key].value().binding.occupation;
+                assert(sample.instance_id() == occupation.inventory && sample.value().valid());
+                assert(sample.value().changed_birth == Some(occupation.birth));
+                assert(sample.value().change.is_some() && sample.value().change.unwrap().available);
+                assert(sample.value().change.unwrap().index() == occupation.index);
+                guard rejected_returns >= [key => sample];
             }
         }
 

@@ -66,8 +66,11 @@ allocator, index, and birth revision. The bitmap consumes both at return.
 A successful record claim records the proposer in that revision and puts
 its actual slot actor in the candidate loan. Failed word comparisons and
 missed sweeps return the same actor. The claim identifies the original
-proposer for that occupation. Later role changes still need a shared
-accounting proof. A successful claim acquires the view published when
+proposer for that occupation. Each occupied generation remains in the
+proposal book, enters the installed register or carries an authenticated
+handoff to raw holders. A handoff survives until its bitmap return.
+A later occupation of the same index has a different birth revision.
+A successful claim acquires the view published when
 its bit most recently became free. Physical word operations open the bitmap word and
 shared inventory invariants. A record retirement also opens the backing
 invariant to release the exact retiring occupation at the bitmap RMW.
@@ -124,7 +127,10 @@ revision observed by the sweep and identifies its physical mutation.
 Immutable record and epoch registrations survive direct-charge withdrawal
 and return. A stable occupied sweep can only rule out allocation failure
 once the caller supplies the accounting for that exact revision. Record
-allocation still needs the actor assignments. Epoch allocation applies the
+allocation assigns live proposals and payments to the first position
+and rejected records to raw holders in the second position. Installed
+records still need coverage of structural roots and retained references.
+Epoch allocation applies the
 charge assignment at its first confirmation to rule out a stable miss.
 The [epoch retry](../../src/pool/banked_lifo/epoch_allocate.rs) keeps the
 same unused charge and uses the last observation of each failed scan as

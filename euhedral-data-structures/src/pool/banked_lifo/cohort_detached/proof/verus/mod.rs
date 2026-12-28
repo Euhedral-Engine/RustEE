@@ -80,6 +80,7 @@ impl InstalledSuffix {
         &&& drain.is_some() ==> {
             let chain = self.chain.unwrap();
             &&& top(chain.order) == first
+            &&& chain.order == drain.unwrap().0.order()
             &&& chain.order.len() == drain.unwrap().0.cut()
             &&& chain.order.len() == cursor.binding.value().cut
             &&& chain.valid(cursor.binding.value().directory, returned)

@@ -88,6 +88,119 @@ impl RootChain {
         self.dormant.is_none() && self.active.is_none() && self.detached.is_none()
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn order(self) -> Seq<u32> {
+        if self.active.is_some() { self.active.unwrap().chain.order } else { Seq::empty() }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn entries(self) -> Seq<(u32, Option<nat>)> {
+        if self.active.is_some() { self.active.unwrap().chain.entries() } else { Seq::empty() }
+    }
+
+    /// Admission changes the number of reservations only. The successful removal
+    /// observes the chain at its own update, including any intervening push.
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn transferred(
+        self, action: CohortAction, updated: Self, incoming: Option<LinkOwner>, taken: Option<LinkOwner>,
+    ) -> bool {
+        let before = self.entries();
+        let after = updated.entries();
+        match action {
+            CohortAction::Push => {
+                &&& incoming.is_some()
+                &&& after == seq![(updated.tip().0, incoming.unwrap().stamp())] + before
+            },
+            CohortAction::Remove => {
+                &&& before.len() > 0 && taken.is_some()
+                &&& before[0] == (self.tip().0, taken.unwrap().stamp())
+                &&& after == before.drop_first()
+            },
+            CohortAction::Admit | CohortAction::Drain => before == after,
+            CohortAction::Clear => before.len() == 0 && after.len() == 0,
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn available_order(self) -> Seq<u32> {
+        self.order().skip((self.order().len() - self.unreserved()) as int)
+    }
+
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn applied(
+        self, action: CohortAction, after: Self,
+    ) -> bool {
+        let before = self.order();
+        let next = after.order();
+        let suffix = self.available_order();
+        let available = after.available_order();
+        &&& before.no_duplicates() && next.no_duplicates()
+        &&& matches!(action, CohortAction::Remove | CohortAction::Clear) ==> available == suffix
+        &&& match action {
+            CohortAction::Push => {
+                &&& next == seq![after.tip().0] + before
+                &&& !suffix.contains(after.tip().0)
+                &&& available.len() == suffix.len() + 1
+                &&& available.drop_first() == suffix
+                &&& before == suffix ==> available == next
+            },
+            CohortAction::Admit => {
+                &&& next == before && suffix.len() > 0
+                &&& available == suffix.drop_first()
+            },
+            CohortAction::Remove => {
+                &&& before.len() > suffix.len()
+                &&& before[0] == self.tip().0
+                &&& next == before.drop_first()
+                &&& available == suffix
+            },
+            CohortAction::Drain => {
+                &&& next == before
+                &&& available.len() == 0
+                &&& suffix == next.skip(after.active.unwrap().pending.pending() as int)
+            },
+            CohortAction::Clear => before.len() == 0 && next.len() == 0,
+        }
+    }
+
+    proof fn project_applied(self, action: CohortAction, after: Self)
+        requires
+            self.order().no_duplicates(), after.order().no_duplicates(),
+            self.unreserved() <= self.order().len(),
+            after.unreserved() <= after.order().len(),
+            match action {
+                CohortAction::Push => after.order() == seq![after.tip().0] + self.order()
+                    && after.unreserved() == self.unreserved() + 1,
+                CohortAction::Admit => after.order() == self.order()
+                    && after.unreserved() + 1 == self.unreserved(),
+                CohortAction::Remove => after.order() == self.order().drop_first()
+                    && self.order().len() > self.unreserved()
+                    && self.order()[0] == self.tip().0 && after.unreserved() == self.unreserved(),
+                CohortAction::Drain => after.order() == self.order()
+                    && after.unreserved() == 0
+                    && self.order().len() == self.unreserved() + after.active.unwrap().pending.pending(),
+                CohortAction::Clear => self.order().len() == 0 && after.order().len() == 0,
+            },
+        ensures self.applied(action, after),
+    {
+        reveal(RootChain::applied);
+        match action {
+            CohortAction::Push => {
+                assert(after.available_order().drop_first() =~= self.available_order());
+                if self.available_order().contains(after.tip().0) {
+                    let i = choose|i: int| 0 <= i < self.available_order().len()
+                        && self.available_order()[i] == after.tip().0;
+                    let j = self.order().len() - self.unreserved() + i;
+                    assert(self.order()[j] == after.tip().0);
+                    assert(after.order()[j + 1] != after.order()[0]);
+                }
+                if self.order() == self.available_order() {
+                    assert(after.available_order() =~= after.order());
+                }
+            },
+            CohortAction::Admit => assert(after.available_order() =~= self.available_order().drop_first()),
+            CohortAction::Remove | CohortAction::Clear => assert(after.available_order() =~= self.available_order()),
+            _ => {},
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn unreserved(self) -> nat {
         if self.active.is_some() && self.active.unwrap().pending.cut().is_none() {
             let active = self.active.unwrap();
@@ -157,6 +270,7 @@ impl RootChain {
             chain.order.len() == available <= registration.domain.1,
             forall|i: nat| #[trigger] registration.domain.0.dom().contains(i) ==> i < registration.domain.1,
         ensures
+            root.available_order() == chain.order,
             if available == 0 { root.vacant() }
             else {
                 root.active.is_some() && root.active.unwrap().chain == chain
@@ -165,9 +279,11 @@ impl RootChain {
             },
     {
         if available == 0 {
+            assert(chain.order =~= Seq::<u32>::empty());
             assert(chain.owners.dom().is_empty());
             RootChain { dormant: None, active: None, detached: None }
         } else {
+            assert(chain.order.skip(0) =~= chain.order);
             let tracked pending = self.dormant.tracked_unwrap();
             RootChain { dormant: None, active: Some(ActiveChain { chain, pending }), detached: None }
         }
@@ -326,6 +442,8 @@ impl RootChain {
                 &&& !empty && available > 0 && prior_epoch == new_epoch
             },
         ensures
+            self.applied(action, result.0),
+            self.transferred(action, result.0, edit.owner, result.1.owner),
             result.1.pop.is_some() == (action == CohortAction::Admit),
             result.1.drain.is_some() == (action == CohortAction::Drain),
             result.1.owner.is_some() == (action == CohortAction::Remove),
@@ -372,6 +490,7 @@ impl RootChain {
                     &&& handle.key() == (MemberKey { epoch: drain.epoch(), pending: drain.instance(), member: MemberId::Drain })
                     &&& handle.value() == if member_unit.is_some() { MemberMode::Record(member_unit.unwrap()) } else { MemberMode::Direct(None) }
                     &&& result.1.drain.unwrap().0.cut() == available
+                    &&& result.1.drain.unwrap().0.order() == self.available_order()
                     &&& result.0.active.unwrap().pending.cut() == Some(available)
                 },
                 CohortAction::Clear => result.0.vacant(),
@@ -396,6 +515,7 @@ impl RootChain {
                     prior
                 };
                 let ghost prior_chain = base.chain;
+                assert(prior_chain.entries() =~= self.entries());
                 let tracked incoming = edit.owner.tracked_unwrap();
                 incoming.point.get_timestamp_monotonic(after, caller);
                 incoming.preserve_attachment(attachment, next_slot as nat, ordinal, caller, after);
@@ -468,7 +588,10 @@ impl RootChain {
                 drain = None;
             },
         }
-        (RootChain { dormant: None, active, detached: None }, RootEffect { pop, drain, owner, released })
+        let tracked updated = RootChain { dormant: None, active, detached: None };
+        self.project_applied(action, updated);
+        reveal(RootChain::transferred);
+        (updated, RootEffect { pop, drain, owner, released })
     }
 }
 
@@ -504,6 +627,7 @@ impl ActiveChain {
             &&& available == 0
             &&& self.pending.suffix() == if cut == 0 { None } else { Some(cut) }
             &&& self.chain.order.len() == self.pending.pending() + cut
+            &&& cut > 0 ==> self.pending.suffix_order() == self.chain.order.skip(self.pending.pending() as int)
         } else {
             &&& self.pending.suffix().is_none()
             &&& self.chain.order.len() == self.pending.pending() + available
@@ -572,6 +696,7 @@ impl ActiveChain {
             old(self).pending.cut().is_none(), available > 0, after.contains(before),
         ensures
             final(self).observed(identity, domain, 0, after),
+            pair.0.order() == old(self).chain.order.skip(old(self).chain.order.len() - available),
             final(self).pending.owns_drain(pair.0), pair.0.cut() == available,
             pair.1.instance_id() == final(self).pending.instance(), pair.1.element() == MemberId::Drain,
             final(self).pending.support_ids() == old(self).pending.support_ids().insert(MemberId::Drain),
@@ -582,7 +707,7 @@ impl ActiveChain {
             final(self).chain == old(self).chain,
     {
         self.chain.preserve_view(domain.0, before, after);
-        self.pending.close_for_drain(available)
+        self.pending.close_for_drain(available, self.chain.order.skip(self.chain.order.len() - available))
     }
 
     pub(in crate::pool::banked_lifo) proof fn push(
@@ -595,6 +720,7 @@ impl ActiveChain {
         ensures
             updated.observed(identity, domain, (available + 1) as u32, after),
             updated.pending == self.pending, updated.chain.order == seq![slot] + self.chain.order,
+            updated.chain.entries() == seq![(slot, link.stamp())] + self.chain.entries(),
             updated.chain.owners == self.chain.owners.insert(slot as nat, link),
             updated.chain.top_publication() == Some(link.publication()),
     {
@@ -622,6 +748,8 @@ impl ActiveChain {
             updated.0.pending.instance() == self.pending.instance(), updated.0.pending.covered(registry),
             BackingPred::well_formed(*final(backing), registry), old(backing).0 == final(backing).0,
             released_for(updated.2, pop.1),
+            updated.0.chain.entries() == self.chain.entries().drop_first(),
+            self.chain.entries()[0] == (self.chain.order[0], updated.1.stamp()),
             updated.0.chain.order == self.chain.order.drop_first(), top(updated.0.chain.order) == next,
             updated.0.chain.owners == self.chain.owners.remove(self.chain.order[0] as nat),
             updated.1 == self.chain.owners[self.chain.order[0] as nat],

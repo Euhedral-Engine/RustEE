@@ -190,6 +190,7 @@ impl EpochSegments {
         &&& pending.cut() == Some(binding.cut)
         &&& pending.domain() == (binding.directory, binding.limit)
         &&& pending.pending() == links.pending(binding.cut)
+        &&& pending.suffix().is_some() ==> pending.suffix_order() == links.drain_order(binding.cut)
         &&& pending.suffix() ==
             if links.suffix_custody().is_some() || links.installed().is_none() && binding.cut > 0 {
                 Some(binding.cut)
@@ -778,6 +779,7 @@ impl EpochSegments {
                 let chain = out.2.unwrap();
                 &&& chain.valid(self.binding.directory, view)
                 &&& chain.attached(self.binding.attachment, self.binding.ordinal, view)
+                &&& chain.order == drain.unwrap().0.order()
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == self.binding.cut
                 &&& top(chain.order) == out.1.unwrap().value().1
@@ -823,6 +825,7 @@ impl EpochSegments {
             result.1.installed() == pending.installed(),
             result.2.valid(binding.directory, view),
             result.2.attached(binding.attachment, binding.ordinal, view),
+            result.2.order == ticket.order(),
             result.2.order.len() == ticket.cut(),
             result.2.order.len() == binding.cut,
             top(result.2.order) == links.installed().unwrap().slot,

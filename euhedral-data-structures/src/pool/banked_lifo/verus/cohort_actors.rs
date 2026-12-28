@@ -6,13 +6,13 @@ use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
 use super::super::encoding::Encoding;
-use super::active_chain::RootEffect;
+use super::active_chain::{RootChain, RootEffect};
 use super::backings::{MemberId, MemberKey};
 use super::root_records::CohortAction;
 use super::slot_actor_custody::HeldActors;
 use super::slot_actors::{
     DirectRight, EnrolledActors, HeadActorState, HeadActors, RosterAccess, RosterInvariant,
-    RosterState, actors_accounted, registered_roster,
+    RosterState, actors_accounted, records_order, registered_roster,
 };
 use super::tagged_actors::{SlotActors, reserved};
 use super::{ActorPhase, RawActorRight, SlotActor};
@@ -111,18 +111,20 @@ impl CohortActorEffect {
         &&& match action {
             CohortAction::Push => {
                 let prior = prior_access.unwrap();
-                &&& prior.advanced(self.access.unwrap(), ordinal, prior.count(ordinal) + 1)
+                &&& prior.advanced(self.access.unwrap(), ordinal, 1int)
                 &&& prior.private() ==> prior.count(ordinal) == available
             },
             CohortAction::Admit => {
                 let prior = prior_access.unwrap();
                 &&& prior.private() ==> prior.count(ordinal) == available && prior.count(ordinal) > 0
-                &&& prior.advanced(self.access.unwrap(), ordinal, (prior.count(ordinal) - 1) as nat)
+                &&& prior.advanced(self.access.unwrap(), ordinal, -1int)
             },
             CohortAction::Drain => {
                 let prior = prior_access.unwrap();
                 &&& prior.private() ==> prior.count(ordinal) == available
-                &&& prior.advanced(self.access.unwrap(), ordinal, 0nat)
+                &&& prior.private() ==> prior.order(ordinal) == root.drain.unwrap().0.order()
+                &&& prior.scoped() ==> self.access.unwrap().observation().prior[ordinal] == root.drain.unwrap().0.order()
+                &&& prior.advanced(self.access.unwrap(), ordinal, -(available as int))
             },
             _ => self.access == prior_access,
         }
@@ -154,12 +156,18 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
     action: CohortAction, registration: (InstanceId, nat, InstanceId), selector: InstanceId,
     encoding: Encoding, previous: (u32, usize), next: (u32, usize),
     slot: u32, raw: Option<nat>, head_ns: int, backing_ns: int, root: RootEffect,
+    prior_chain: RootChain, updated: RootChain,
     tracked actors: HeldActors,
     tracked edit: CohortActorEdit<'_>, tracked returned: Option<RawActorRight>,
     tracked credit: OpenInvariantCredit, tracked enrolled: &mut EnrolledActors,
 ) -> (tracked moved: (HeldActors, CohortActorEffect))
     requires
         action.allows(encoding, previous, next),
+        prior_chain.applied(action, updated),
+        action == CohortAction::Push ==> updated.tip().0 == slot,
+        action == CohortAction::Drain ==> root.drain.unwrap().0.order() == prior_chain.available_order(),
+        prior_chain.available_order().len() == previous.0,
+        updated.available_order().len() == next.0,
         matches!(action, CohortAction::Admit | CohortAction::Drain) ==> old(enrolled).instance_id() == registration.0,
         edit.accepts(action, registration.0, encoding.capacity(), slot, raw, head_ns, backing_ns),
         actors.0.id() == registration.2 && actors.1.instance_id() == registration.2,
@@ -168,6 +176,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
             let held = actors.1.value().unwrap();
             &&& held.0.id() == registration.0 && held.0.capacity() == encoding.capacity()
             &&& registered_roster(held.0, registration.1, selector, held.1, held.2)
+            &&& records_order(held, registration.1, prior_chain.available_order())
             &&& held.1.dom().len() == previous.0
         }),
         action == CohortAction::Admit ==> root.pop.is_some()
@@ -183,12 +192,14 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
             &&& right.value().is_none()
         },
     ensures
+        action == CohortAction::Push ==> edit.access.unwrap().installed(moved.1.access.unwrap(), registration.1, slot),
         moved.0.0 == actors.0 && moved.0.1.instance_id() == registration.2,
         moved.0.1.value().is_some(),
         ({
             let held = moved.0.1.value().unwrap();
             &&& held.0.id() == registration.0 && held.0.capacity() == encoding.capacity()
             &&& registered_roster(held.0, registration.1, selector, held.1, held.2)
+            &&& records_order(held, registration.1, updated.available_order())
             &&& held.1.dom().len() == next.0
         }),
         moved.1.for_transition(action, registration.0, encoding.capacity(), registration.1, root, previous.0 as nat, edit.access),
@@ -197,6 +208,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
         moved.1.enrolled.is_none() ==> final(enrolled).value() == old(enrolled).value(),
     opens_invariants edit.namespaces()
 {
+    reveal(RootChain::applied);
     if edit.authority.is_some() {
         let tracked authority = edit.authority.tracked_unwrap();
         let tracked access = edit.access.tracked_unwrap();
@@ -210,7 +222,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
         let tracked held = storage.take(roster.value().unwrap(), &mut roster);
         let tracked applied;
         open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
-            applied = apply_cohort_actors(action, registration.1, selector, slot, root, held, &mut ledger, incoming, enrolled, access);
+            applied = apply_cohort_actors(action, registration.1, selector, slot, root, prior_chain.available_order(), updated.available_order(), held, &mut ledger, incoming, enrolled, access);
         });
         let tracked (now, effects) = applied;
         storage.put(now, &mut roster, now);
@@ -222,6 +234,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
 
 pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
     action: CohortAction, ordinal: nat, selector: InstanceId, published_slot: u32, root: RootEffect,
+    prior: Seq<u32>, order: Seq<u32>,
     tracked actors: HeadActorState, tracked ledger: &mut RosterState, tracked incoming: Option<SlotActors>,
     tracked enrolled: &mut EnrolledActors, tracked access: RosterAccess,
 ) -> (tracked applied: (HeadActorState, CohortActorEffect))
@@ -231,6 +244,15 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
         old(ledger).0.id() == actors.0.id() && old(ledger).1.instance_id() == actors.0.id(),
         access.valid() && access.id() == actors.0.id(),
         registered_roster(actors.0, ordinal, selector, actors.1, actors.2),
+        action == CohortAction::Drain ==> root.drain.unwrap().0.order() == prior,
+        records_order(actors, ordinal, prior), prior.len() == actors.1.dom().len(),
+        match action {
+            CohortAction::Push => order.len() == prior.len() + 1 && order.drop_first() == prior
+                && !prior.contains(published_slot),
+            CohortAction::Admit => prior.len() > 0 && order == prior.drop_first(),
+            CohortAction::Drain => order.len() == 0,
+            _ => false,
+        },
         incoming.is_some() == (action == CohortAction::Push),
         incoming.is_some() ==> reserved(actors.0.id(), published_slot, incoming.unwrap()),
         action == CohortAction::Admit ==> root.pop.is_some() && !actors.1.dom().is_empty()
@@ -241,9 +263,10 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
             && root.drain.unwrap().1.key().member == MemberId::Drain,
     ensures
         final(ledger).0 == old(ledger).0 && final(ledger).1.instance_id() == old(ledger).1.instance_id(),
-        applied.0.0 == actors.0, final(enrolled).instance_id() == old(enrolled).instance_id(),
+        applied.0.0 == actors.0, records_order(applied.0, ordinal, order), final(enrolled).instance_id() == old(enrolled).instance_id(),
         applied.1.enrolled == Some((old(enrolled).value(), final(enrolled).value())),
         registered_roster(applied.0.0, ordinal, selector, applied.0.1, applied.0.2),
+        action == CohortAction::Push ==> access.installed(applied.1.access.unwrap(), ordinal, published_slot),
         applied.1.describes(action, actors.0.id(), actors.0.capacity(), ordinal, root, actors.1.dom().len(), Some(access)),
         match action {
             CohortAction::Push => applied.0.1.dom().len() == actors.1.dom().len() + 1,
@@ -252,27 +275,31 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
             _ => false,
         },
 {
-    let tracked (catalog, mut parked, ticket) = actors;
+    let tracked (catalog, mut parked, ticket, ordered) = actors;
     let tracked mut access = access;
+    let tracked recorded = access.record_order(ordinal, ordered, order);
+    if action == CohortAction::Drain && prior.len() == 1 {
+        assert(prior.drop_first() =~= order);
+    }
     match action {
         CohortAction::Push => {
             let tracked (actor, idle) = incoming.tracked_unwrap();
             let tracked right = catalog.park_actor(ordinal, selector, published_slot, actor, idle, &mut parked, ticket, &mut ledger.1, &mut access);
-            ((catalog, parked, right), CohortActorEffect { member: None, direct: None, drain: None, actor: None, idle: None, access: Some(access),
+            ((catalog, parked, right, recorded), CohortActorEffect { member: None, direct: None, drain: None, actor: None, idle: None, access: Some(access),
                 enrolled: Some((enrolled.value(), enrolled.value())) })
         },
         CohortAction::Admit => {
             let member = root.pop.unwrap().1.key();
             let ghost before = enrolled.value();
             let tracked (actor, idle, right, direct) = catalog.grant_actor(ordinal, selector, member, &mut parked, ticket, &mut ledger.1, enrolled, &mut access);
-            ((catalog, parked, right), CohortActorEffect { member: Some((actor, idle)), direct: Some(direct), drain: None, actor: None, idle: None, access: Some(access),
+            ((catalog, parked, right, recorded), CohortActorEffect { member: Some((actor, idle)), direct: Some(direct), drain: None, actor: None, idle: None, access: Some(access),
                 enrolled: Some((before, enrolled.value())) })
         },
         CohortAction::Drain => {
             let member = root.drain.unwrap().1.key();
             let ghost before = enrolled.value();
             let tracked (batch, right) = catalog.grant_drain(ordinal, selector, member, parked, ticket, &mut ledger.1, enrolled, &mut access);
-            ((catalog, Map::tracked_empty(), right), CohortActorEffect { member: None, direct: None, drain: Some(batch), actor: None, idle: None, access: Some(access),
+            ((catalog, Map::tracked_empty(), right, recorded), CohortActorEffect { member: None, direct: None, drain: Some(batch), actor: None, idle: None, access: Some(access),
                 enrolled: Some((before, enrolled.value())) })
         },
         _ => proof_from_false(),

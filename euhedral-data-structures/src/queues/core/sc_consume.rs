@@ -7,6 +7,7 @@ use super::{Core, QueueWord, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 use crate::collections::vec_support::allocated_capacity;
 use crate::collections::vec_support::vec_push_reserved;
+use crate::queues::Retired;
 use crate::queues::chunk::bounded_mp_ops::BoundedMpSlot;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::bounded_mp_slot::LinkWord;
@@ -53,6 +54,7 @@ pub(in crate::queues) type BoundedMpDrainDropOutcome<T, S> = (
     Ghost<ReadBatch<T>>,
     Tracked<WindowSnap<T>>,
     Ghost<Option<EmptyFrontRead<<S as super::super::chunk::bounded_mp_slot::LinkWord>::MarkerWord>>>,
+    Tracked<Seq<Retired<T>>>,
 );
 
 impl<T> Core<T, TaggedSlot<T>> {
@@ -79,6 +81,7 @@ impl<T> Core<T, TaggedSlot<T>> {
         ensures
             final(view)@.contains(old(view)@),
             final(reader).id() == old(reader).id(),
+            0 <= old(reader)@.ticket,
             !final(reader)@.parked,
             final(reader)@.at_published_head(),
             old(reader)@.published <= final(reader)@.published,
@@ -86,6 +89,10 @@ impl<T> Core<T, TaggedSlot<T>> {
             final(view)@.contains(final(reader)@.seen),
             *read_cred is Fresh ==> out.0.is_none(),
             out.1@.ledger == access.ledger_id(),
+            out.1@.entered.head == old(reader)@.ticket,
+            final(reader)@.ticket == old(reader)@.ticket + out.1@.steps.len(),
+            out.0.is_some() ==> read_cred.within_tail(final(reader)@.ticket),
+            out.0.is_none() && read_cred.visible(old(view)@) ==> read_cred.exhausted(final(reader)@.ticket),
             out.1@.entered.head == old(reader)@.published,
             out.1@.observes(access.queue_id(), access.capacity(), 1),
             out.1@.items().len() == out.0.is_some() as nat,
@@ -94,6 +101,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             out.0 matches Some(value) ==> {
                 &&& out.2@.unwrap().occurrence().value == value
                 &&& out.1@.items()[0] == out.2@.unwrap().occurrence()
+                &&& out.2@.unwrap().removed_at(access.ledger_id(), out.1@.steps[0].before.head)
             },
             out.3@ matches Some(empty_read) ==> {
                 &&& empty_read.position == final(reader)@.ticket
@@ -122,6 +130,9 @@ impl<T> Core<T, TaggedSlot<T>> {
             access.key().life_key.index_is_mod(reader@.ticket);
             ThreadView::contains_trans(view@, after_enter, access.allocation_view());
             ThreadView::contains_trans(view@, after_enter, reader@.seen);
+            if read_cred.visible(old(view)@) {
+                read_cred.carry(view@, old(view)@);
+            }
         }
         // SAFETY: The caller holds exclusive consumer access to the stationary bounded head chunk.
         let slot = unsafe {
@@ -213,15 +224,21 @@ impl<T> Core<T, TaggedSlot<T>> {
         ensures
             final(view)@.contains(old(view)@),
             final(reader).id() == old(reader).id(),
+            0 <= old(reader)@.ticket,
             !final(reader)@.parked,
             final(reader)@.at_published_head(),
             final(view)@.contains(final(reader)@.seen),
             allocated_capacity(*final(buffer)) == allocated_capacity(*old(buffer)),
             out.0@.ledger == access.ledger_id(),
+            out.0@.entered.head == old(reader)@.ticket,
+            final(reader)@.ticket == old(reader)@.ticket + out.0@.steps.len(),
+            out.0@.steps.len() > 0 ==> read_cred.within_tail(final(reader)@.ticket),
+            out.0@.steps.len() < limit as nat && read_cred.visible(old(view)@) ==> read_cred.exhausted(final(reader)@.ticket),
             *read_cred is Fresh ==> out.0@.items().len() == 0,
             out.0@.observes(access.queue_id(), access.capacity(), limit as nat),
             final(buffer)@ == old(buffer)@ + out.0@.items().map_values(|item: Occurrence<T>| item.value),
             out.1@.map_values(|item: OwnsOccurrence<T>| item.occurrence()) == out.0@.items(),
+            out.0@.released(out.1@),
             out.0@.steps.len() < limit as nat ==> out.2@.is_some(),
             out.2@ matches Some(empty_read) ==> {
                 &&& empty_read.position == final(reader)@.ticket
@@ -248,6 +265,9 @@ impl<T> Core<T, TaggedSlot<T>> {
         proof {
             ThreadView::contains_trans(view@, after_enter, access.allocation_view());
             ThreadView::contains_trans(view@, after_enter, reader@.seen);
+            if read_cred.visible(old(view)@) {
+                read_cred.carry(view@, old(view)@);
+            }
         }
 
         let mut total: usize = 0;
@@ -268,6 +288,8 @@ impl<T> Core<T, TaggedSlot<T>> {
                 total <= limit,
                 steps.len() == total as nat,
                 owned_seq.len() == total as nat,
+                forall|i: int| 0 <= i < owned_seq.len() ==> #[trigger] owned_seq[i].removed_at(
+                    access.ledger_id(), steps[i].before.head),
                 allocated_capacity(*buffer) == allocated_capacity(*old(buffer)),
                 old(buffer)@.len() + limit <= allocated_capacity(*old(buffer)),
                 buffer@ == old(buffer)@ + steps.map_values(|r: Removal<T>| r.item().value),
@@ -278,6 +300,9 @@ impl<T> Core<T, TaggedSlot<T>> {
                 !reader@.loaned(),
                 !reader@.claimed(),
                 0 <= reader@.ticket,
+                reader@.ticket == old(reader)@.ticket + steps.len(),
+                entered.head == old(reader)@.ticket,
+                steps.len() > 0 ==> read_cred.within_tail(reader@.ticket),
                 represents(head, 2 * reader@.ticket),
                 view@.contains(old(view)@),
                 view@.contains(reader@.seen),
@@ -315,6 +340,7 @@ impl<T> Core<T, TaggedSlot<T>> {
                 stop_cert.is_none() ==> total == limit && stopped_win == cur_snap.1@ && empty_obs.is_none(),
                 stop_cert.is_some() ==> {
                     &&& total < limit
+                    &&& read_cred.visible(old(view)@) ==> read_cred.exhausted(reader@.ticket)
                     &&& cur_snap.1@.producers_advance(stopped_win)
                     &&& stopped_win.valid()
                     &&& stopped_win.queue == access.queue_id()
@@ -358,6 +384,9 @@ impl<T> Core<T, TaggedSlot<T>> {
             };
             proof {
                 ThreadView::contains_trans(view@, v_before_obs, old(view)@);
+                if read_cred.visible(old(view)@) {
+                    read_cred.carry(v_before_obs, old(view)@);
+                }
                 ThreadView::contains_trans(view@, v_before_obs, access.allocation_view());
             }
             let Some(word) = word_opt else {
@@ -396,6 +425,12 @@ impl<T> Core<T, TaggedSlot<T>> {
                 let ghost prev_owned = owned_seq;
                 steps = prev_steps.push(removal);
                 owned_seq.tracked_push(owned);
+                assert forall|i: int| 0 <= i < owned_seq.len() implies #[trigger] owned_seq[i].removed_at(
+                    access.ledger_id(), steps[i].before.head) by {
+                    if i < prev_owned.len() {
+                        assert(owned_seq[i] == prev_owned[i]);
+                    }
+                }
                 cur_snap = next_snap;
                 stopped_win = next_snap.1@;
                 assert(steps.map_values(|r: Removal<T>| r.item().value)
@@ -479,6 +514,7 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
             out.0 matches Some(value) ==> {
                 &&& out.2@.unwrap().occurrence().value == value
                 &&& out.1@.items()[0] == out.2@.unwrap().occurrence()
+                &&& out.2@.unwrap().removed_at(access.ledger_id(), out.1@.steps[0].before.head)
             },
             out.3@ matches Some(empty_read) ==> {
                 &&& empty_read.position == final(reader)@.ticket
@@ -608,6 +644,10 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
             old(reader)@.published <= final(reader)@.published,
             final(view)@.contains(final(reader)@.seen),
             out.0 as nat == out.1@.steps.len(),
+            out.1@.disposed(out.4@),
+            out.1@.entered.head == old(reader)@.ticket,
+            final(reader)@.ticket == old(reader)@.ticket + out.1@.steps.len(),
+            out.0 < limit && read_cred.visible(old(view)@) ==> read_cred.exhausted(final(reader)@.ticket),
             out.1@.ledger == access.ledger_id(),
             *read_cred is Fresh ==> out.1@.items().len() == 0 && out.0 == 0,
             out.1@.observes(access.queue_id(), access.capacity(), limit as nat),
@@ -648,6 +688,7 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
         };
         let mut total: u64 = 0;
         let ghost mut steps: Seq<Removal<T>> = Seq::empty();
+        let tracked mut retired: Seq<Retired<T>> = Seq::tracked_empty();
         let ghost mut stopped_win: Window<T> = entered;
         let tracked mut stop_cert: Option<QueueEvent> = None;
         let ghost mut empty_obs: Option<EmptyFrontRead<S::MarkerWord>> = None;
@@ -667,6 +708,11 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
                 access.key().key_valid(),
                 total <= limit,
                 steps.len() == total as nat,
+                entered.head == old(reader)@.ticket,
+                reader@.ticket == old(reader)@.ticket + steps.len(),
+                retired.len() == steps.len(),
+                forall|i: int| 0 <= i < retired.len() ==>
+                    #[trigger] retired[i].removed_at(access.ledger_id(), steps[i].before.head, steps[i].item()),
                 reader.id() == access.consumer_id(),
                 !reader@.parked,
                 !reader@.loaned(),
@@ -714,6 +760,7 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
                 },
                 stop_cert.is_some() ==> {
                     &&& total < limit
+                    &&& read_cred.visible(old(view)@) ==> read_cred.exhausted(reader@.ticket)
                     &&& if steps.len() == 0 {
                         entered.producers_advance(stopped_win)
                     } else {
@@ -757,6 +804,9 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
             };
             proof {
                 ThreadView::contains_trans(view@, v_before_obs, old(view)@);
+                if read_cred.visible(old(view)@) {
+                    read_cred.carry(v_before_obs, old(view)@);
+                }
                 ThreadView::contains_trans(view@, v_before_obs, access.allocation_view());
             }
             let Some(word) = word_opt else {
@@ -791,7 +841,17 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
                 if *read_cred is Fresh {
                     assert(false);
                 }
+                let ghost previous = retired;
+                let ghost previous_steps = steps;
                 steps = steps.push(removal);
+                retired.tracked_push(Retired::from_checkout(_owned, access.ledger_id()));
+                assert forall|i: int| 0 <= i < retired.len() implies
+                    #[trigger] retired[i].removed_at(access.ledger_id(), steps[i].before.head, steps[i].item()) by {
+                    if i < previous.len() {
+                        assert(previous[i] == retired[i]);
+                        assert(previous_steps[i] == steps[i]);
+                    }
+                }
                 cur_snap = next_snap;
                 stopped_win = next_snap.1@;
             }
@@ -825,7 +885,7 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
             }
             assert(batch.observes(access.queue_id(), access.capacity(), limit as nat));
         }
-        (total, Ghost(batch), Tracked(cur_snap), Ghost(empty_obs))
+        (total, Ghost(batch), Tracked(cur_snap), Ghost(empty_obs), Tracked(retired))
     }
 }
 

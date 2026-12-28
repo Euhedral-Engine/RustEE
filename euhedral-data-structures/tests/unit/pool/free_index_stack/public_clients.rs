@@ -139,6 +139,112 @@ pub(super) fn private_full_initial_pop_and_reuse(
     Some((Some(idx), reused, duplicate))
 }
 
+/// A return makes an immediate duplicate fail. After a checkout the same index is reusable.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(namespace): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+        -> witness: Ghost<Option<InterveningCheckout>>
+    requires idx < capacity,
+    ensures
+        out.is_some() == witness@.is_some(),
+        out.is_some() ==> {
+            let w = witness@.unwrap();
+            &&& out == Some((true, false, Some(idx), true))
+            &&& w.index() == idx
+            &&& w.is_checkout_operation()
+            &&& w.sets_exact_bit()
+            &&& w.earlier_timestamp() < w.checkout_timestamp() < w.later_timestamp()
+        },
+)]
+pub(super) fn checkout_between_accepted_returns(
+    capacity: u32,
+    idx: u32,
+) -> Option<(bool, bool, Option<u32>, bool)> {
+    proof_decl! { let tracked state; }
+    let built = {
+        proof_with! { Ghost(namespace), Tracked(initial) => Tracked(state) }
+        FreeIndexStack::new_empty(capacity)
+    };
+    if built.is_err() {
+        return {
+            proof_with! { |= Ghost(None) }
+            None
+        };
+    }
+    let stack = built.unwrap();
+    proof_decl! {
+        let tracked (mut view, startup, _, permission) = state;
+        let tracked start = startup.tracked_unwrap();
+        let tracked mut access = permission.tracked_unwrap();
+        let ghost first_in = view@;
+        let tracked mut first_receipt;
+    }
+    let first = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(first_receipt) }
+        stack.push(idx)
+    };
+    proof_decl! {
+        assert(first);
+        let ghost first_out = view@;
+        let tracked refused;
+    }
+    let duplicate = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(refused) }
+        stack.push(idx)
+    };
+    proof_decl! {
+        assert(!duplicate);
+        assert(refused.checked_out() == Some(false));
+        assert(refused.before_bits() == refused.after_bits());
+        let ghost checkout_in = view@;
+        let tracked checkout;
+    }
+    let popped = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(checkout) }
+        stack.pop()
+    };
+    proof_decl! {
+        assert(popped == Some(idx));
+        let ghost second_in = view@;
+        let tracked second_receipt;
+    }
+    let reused = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(second_receipt) }
+        stack.push(idx)
+    };
+    proof_decl! {
+        assert(reused);
+        let ghost second_out = view@;
+        stack.push_before_pop_timestamp(
+            idx, true, first_in, first_out, first_receipt, idx, checkout_in, second_in, checkout,
+        );
+        ThreadView::contains_refl(second_in);
+        stack.pop_before_push_timestamp(
+            idx, checkout_in, second_in, checkout, idx, true, second_in, second_out, second_receipt,
+        );
+        let ghost result: Option<InterveningCheckout>;
+    }
+    proof! {
+        let Ghost(w) = stack.intervening_checkout(
+            namespace, idx, first_in, first_out, second_in, second_out,
+            &mut first_receipt, &second_receipt,
+        );
+        assert(w.earlier_timestamp() == first_receipt.modification_timestamp().unwrap());
+        assert(w.later_timestamp() == second_receipt.modification_timestamp().unwrap());
+        assert(w.location() == stack.bitmap_word_location(idx));
+        assert(w.log_id() == stack.word_log_id(idx));
+        assert(w.checkout_step().op == WordOp::Checkout);
+        assert(w.checkout_step().bit == (idx & 63));
+        assert(stack.witnessed_intervening_checkout(idx, first_receipt, second_receipt, w));
+        let k = w.checkout_timestamp();
+        assert(second_receipt.word_steps().unwrap()[k] == w.checkout_step());
+        assert(second_receipt.word_history().unwrap().value(k) == w.after_bits());
+        result = Some(w);
+    }
+    proof_with! { |= Ghost(result) }
+    Some((first, duplicate, popped, reused))
+}
+
 /// Private-to-shared transition: two distinct successful returns of `idx` to one stack derive
 /// an intervening checkout of `idx` strictly between them in bitmap modification order,
 /// without caller-supplied history or distinctness assumptions. A refused in-range second return
@@ -195,6 +301,13 @@ pub(super) fn shared_intervening_checkout_from_two_returns(
     };
     proof_decl! {
         let ghost first_out = view@;
+        let tracked checkout;
+    }
+    let _popped = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut first_access), Tracked(&start) => Tracked(checkout) }
+        stack.pop()
+    };
+    proof_decl! {
         let ghost second_in = view@;
         let tracked second_receipt;
     }
@@ -208,7 +321,7 @@ pub(super) fn shared_intervening_checkout_from_two_returns(
     }
     proof! {
         if left && right {
-            ThreadView::contains_refl(first_out);
+            assert(second_in.contains(first_out));
             stack.push_before_push_timestamp(
                 idx, true, first_in, first_out, first_receipt,
                 idx, true, second_in, second_out, second_receipt,

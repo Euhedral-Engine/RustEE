@@ -128,7 +128,7 @@ impl FastHead {
             final(rosters).unbound(), final(rosters).catalog() == catalog.id(),
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
             old(rosters).access_state().advanced(final(rosters).access_state(), ordinal,
-                if actors.is_some() { catalog.capacity() as nat } else { 0nat }),
+                if actors.is_some() { catalog.capacity() as int } else { 0int }),
             initialized@.1@.bound(catalog.id(), ordinal, head.tagged.history_id(), chain.order.len()),
             head.tagged.actor_registration() == (catalog.id(), ordinal),
             head.tagged.attachment() == attachment,
@@ -144,9 +144,9 @@ impl FastHead {
             let tracked (head_init, initialized) = started;
             chain.preserve_attached(attachment, ordinal, initial_view@, head_init.point.hist().thread_view(head_init.time));
             let ghost identity = (atomic.0.loc(), head_init.identity());
-            let tracked roster = rosters.install(catalog, ordinal, identity.1, actors);
+            let tracked roster = rosters.install(catalog, ordinal, identity.1, actors, chain.order);
             range_set_properties(0nat, capacity as nat);
-            let tracked initial_actors = InitialHeadActors::new(catalog, ordinal, identity.1, roster.0, roster.1);
+            let tracked initial_actors = InitialHeadActors::new(catalog, ordinal, identity.1, roster.0, roster.1, roster.2);
             let ghost initial_roster = initial_actors;
             let tracked initial;
             let tracked unused;
@@ -507,9 +507,11 @@ impl FastHead {
                 == Some((tag(expected) & 1, replaced@.3.unwrap().generation)),
             changed ==> {
                 let mutation = replaced@.0.unwrap();
+                &&& matches!(edit, ChainEdit::Push(_)) ==> actor_edit.access.unwrap().installed(
+                    replaced@.2.access.unwrap(), self.tagged.actor_registration().1, slot)
                 &&& replaced@.2.describes(edit, self.tagged.actor_registration().0, self.capacity(),
                     self.tagged.actor_registration().1, self.tagged.history_id(), mutation.event.load_timestamp + 1,
-                    expected as u32, if replaced@.1.chain.is_some() { replaced@.1.chain.unwrap().order.len() } else { 0nat },
+                    expected as u32, if replaced@.1.chain.is_some() { replaced@.1.chain.unwrap().order } else { Seq::empty() },
                     actor_edit.access)
                 &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
                 &&& mutation.previous.element().1.word == expected
@@ -541,6 +543,7 @@ impl FastHead {
             };
         };
         proof_decl! {
+            reveal(TaggedActorEffect::committed);
             let tracked mutation = receipt.4.tracked_unwrap();
             let ghost changed_view = vs@;
             let tracked mut closed: Option<Closure> = None;

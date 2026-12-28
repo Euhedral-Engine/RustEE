@@ -231,8 +231,8 @@ impl FastHead {
             match out {
                 Ok(Some(slot)) => {
                     &&& old(access).private() ==> old(access).count(self.tagged.actor_registration().1) > 0
-                    &&& old(access).advanced(*final(access), self.tagged.actor_registration().1,
-                        (old(access).count(self.tagged.actor_registration().1) - 1) as nat)
+                    &&& old(access).advanced(*final(access), self.tagged.actor_registration().1, -1int)
+                    &&& old(access).scoped() ==> final(access).observation().prior[self.tagged.actor_registration().1][0] == slot
                     &&& outcome@.0.is_some()
                     &&& outcome@.3.is_some() && returning(self.tagged.actor_registration().0, slot, outcome@.3.unwrap())
                     &&& outcome@.1.is_none()
@@ -409,8 +409,8 @@ impl FastHead {
             changed ==> {
                 let mutation = result@.0.unwrap();
                 &&& old(access).private() ==> old(access).count(self.tagged.actor_registration().1) > 0
-                &&& old(access).advanced(*final(access), self.tagged.actor_registration().1,
-                    (old(access).count(self.tagged.actor_registration().1) - 1) as nat)
+                &&& old(access).advanced(*final(access), self.tagged.actor_registration().1, -1int)
+                &&& old(access).scoped() ==> final(access).observation().prior[self.tagged.actor_registration().1][0] == expected as u32
                 &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
                 &&& mutation.previous.element().1 == stamp.element().1
                 &&& mutation.published.element().1.word as u32 == slot
@@ -554,8 +554,8 @@ impl FastHead {
                 Ok(()) => {
                     let mutation = returned@.2.unwrap();
                     let publication = mutation.published.element().1.successor.unwrap();
-                    &&& old(access).advanced(*final(access), self.tagged.actor_registration().1,
-                        old(access).count(self.tagged.actor_registration().1) + 1)
+                    &&& old(access).advanced(*final(access), self.tagged.actor_registration().1, 1int)
+                    &&& old(access).installed(*final(access), self.tagged.actor_registration().1, slot)
                     &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
                     &&& mutation.published.element().1.word as u32 == slot
                     &&& mutation.published.element().1.successor.is_some()
@@ -686,8 +686,10 @@ impl FastHead {
                     &&& outcome@.0.is_some() ==> {
                         let chain = outcome@.0.unwrap();
                         let mutation = outcome@.3.unwrap();
+                        &&& old(access).private() ==> old(access).order(self.tagged.actor_registration().1) == chain.order
+                        &&& old(access).scoped() ==> final(access).observation().prior[self.tagged.actor_registration().1] == chain.order
                         &&& old(access).private() ==> old(access).count(self.tagged.actor_registration().1) == chain.order.len()
-                        &&& old(access).advanced(*final(access), self.tagged.actor_registration().1, 0nat)
+                        &&& old(access).advanced(*final(access), self.tagged.actor_registration().1, -(chain.order.len() as int))
                         &&& chain.valid(self.tagged.directory(), final(vs)@)
                         &&& chain.attached(self.tagged.attachment(), self.tagged.actor_registration().1, final(vs)@)
                         &&& top(chain.order) == slot

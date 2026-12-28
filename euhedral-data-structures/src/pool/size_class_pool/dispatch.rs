@@ -16,7 +16,7 @@ use super::construction::{class_link_namespace, startup_bitmap_namespace};
 use super::drain_guard::panic_default_pool;
 #[cfg(verus_keep_ghost)]
 use super::proof::{
-    PairChain, SlotPair, actors_ready, chain_values, receipts_ready, top as chain_top,
+    PairChain, PopSource, SlotPair, actors_ready, chain_values, receipts_ready, top as chain_top,
 };
 #[cfg(verus_keep_ghost)]
 use super::value_slots::SlotActors;
@@ -207,6 +207,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                     &&& (idx as nat) < self.slots()
                     &&& pub_rec.class() == class
                     &&& pub_rec.value() == value
+                    &&& old(access).ordered_push(*final(access), class as nat, idx)
                     &&& old(access).after_push(*final(access), idx as nat, pub_rec.stamp(), class as nat, value)
                 }
             },
@@ -308,13 +309,19 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             pub_rec@.slot() == idx,
             pub_rec@.class() == class,
             pub_rec@.value() == value,
+            old(access).ordered_push(*final(access), class as nat, idx),
             old(access).after_push(*final(access), idx as nat, pub_rec@.stamp(), class as nat, value),
     )]
     pub(super) fn publish(&self, class: usize, idx: u32, value: u64) {
+        let head = self.class_head(class);
         proof_decl! {
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
             self.slots.owns_in_range(idx, checkout.lease);
             let tracked written;
         }
@@ -343,13 +350,18 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 Tracked(startup.borrow_actor_census()), Tracked(held),
                 Tracked(&mut roster_access) => Ghost(pushed)
             }
-            self.lifo.push(self.class_head(class), idx);
+            self.lifo.push(head, idx);
         }
         proof_decl! {
             access.put_roster(roster_access);
             SizeClassPoolAccess::rebalance_after_push(
                 initial_access, *access, idx as nat, pub_rec.stamp(), class as nat, value,
             );
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
+            initial_access.push_order(*access, class as nat, idx, pub_rec.stamp(), value);
             ThreadView::contains_trans(view@, after_write, before_view);
             self.carry_ready(max_entries, base, before_view, view@, *startup);
         }
@@ -380,12 +392,17 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             final(view)@.contains(old(view)@),
             self.ready(max_entries, base, final(view)@, *startup),
             class >= CLASSES ==> result.is_none(),
+            receipt@.edit == if old(access).scoped() && result.is_some() {
+                Some(final(access).observation())
+            } else { None },
             old(access).private() && class < CLASSES ==>
                 (result.is_some() <==> old(access).class_count(class as nat) > 0),
             match result {
                 None => {
                     &&& *final(access) == *old(access)
                     &&& receipt@.entry.is_none()
+                    &&& receipt@.tips().is_none()
+                    &&& receipt@.removed_stamp().is_none()
                     &&& receipt@.returned.is_none()
                     &&& receipt@.rights == rights
                     &&& (old(access).private() && class < CLASSES ==>
@@ -411,6 +428,12 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                         &&& self.credit_seen(final(view)@, ret.receipt.element().1)
                         &&& ret.publication.instance_id() == self.credit_id()
                         &&& ret.publication.element().0 == e.slot()
+                        &&& old(access).ordered_pop(*final(access), class as nat, e.slot())
+                        &&& receipt@.removed(self, class as nat, old(view)@, final(view)@)
+                        &&& receipt@.tips().is_some() && receipt@.tips().unwrap().0 == e.slot()
+                        &&& receipt@.removed_stamp() == Some(e.stamp())
+                        &&& old(access).scoped() && receipt@.tagged() ==>
+                            final(access).observation().prior[class as nat][0] == e.slot()
                         &&& old(access).after_pop(*final(access), e.slot() as nat, e.stamp(), class as nat, v)
                     }
                 },
@@ -421,7 +444,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             return {
                 proof_decl! {
                     ThreadView::contains_refl(view@);
-                    let tracked empty = PopReceipt { entry: None, returned: None, rights };
+                    let tracked empty = PopReceipt { entry: None, returned: None, rights, source: None, edit: None };
+                    empty.empty_source();
                 }
                 proof_with! { |= Tracked(empty) }
                 None
@@ -431,6 +455,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
             let tracked mut roster_access = access.take_roster();
             let ghost mid_access = *access;
             let tracked popped;
@@ -453,7 +481,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                         initial_access.class_count_zero_iff_empty(class as nat);
                     }
                     self.carry_ready(max_entries, base, before_view, view@, *startup);
-                    let tracked empty = PopReceipt { entry: None, returned: None, rights };
+                    let tracked empty = PopReceipt { entry: None, returned: None, rights, source: None, edit: None };
+                    empty.empty_source();
                 }
                 proof_with! { |= Tracked(empty) }
                 None
@@ -461,6 +490,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         };
         proof_decl! {
             let ghost after_pop = view@;
+            let ghost source = PopSource { evidence: (popped.1@, popped.0.unwrap(), after_pop) };
             let tracked (custody_opt, _) = popped;
             let tracked (mut link, actor, raw) = custody_opt.tracked_unwrap();
             let tracked ticket = link.take_attachment();
@@ -475,6 +505,11 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             SizeClassPoolAccess::rebalance_after_pop(
                 initial_access, *access, idx as nat, entry.stamp(), class as nat, entry.value(),
             );
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
+            initial_access.pop_order(*access, class as nat, idx, entry.stamp(), entry.value());
             let tracked finished;
         }
         let value = {
@@ -490,9 +525,12 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.carry_ready(max_entries, base, before_view, view@, *startup);
             let tracked receipt = PopReceipt {
                 entry: Some(entry),
+                source: Some(source),
+                edit: if initial_access.scoped() { Some(access.observation()) } else { None },
                 returned: Some(returned),
                 rights: remaining,
             };
+            receipt.record_source(self, class as nat, before_view, view@);
         }
         proof_with! { |= Tracked(receipt) }
         Some(value)
@@ -526,7 +564,13 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             final(view)@.contains(old(view)@),
             self.ready(max_entries, base, final(view)@, *startup),
             receipt@.order.no_duplicates(),
+            receipt@.edit == if old(access).scoped() && receipt@.order.len() > 0 {
+                Some(final(access).observation())
+            } else { None },
+            forall|slot: nat| #[trigger] receipt@.entries.dom().contains(slot) <==>
+                slot < EMPTY_INDEX && receipt@.order.contains(slot as u32),
             receipt@.values.len() == receipt@.order.len(),
+            receipt@.delivered == receipt@.values,
             receipt@.order.len() <= self.slots(),
             receipt@.rights.valid_for(self.credit_id()),
             receipt@.rights.next_id() == rights.next_id() + receipt@.order.len(),
@@ -566,8 +610,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 proof_decl! {
                     ThreadView::contains_refl(view@);
                     let tracked empty = DrainReceipt {
+                        edit: None,
                         order: Seq::empty(),
                         values: Seq::empty(),
+                        delivered: Seq::empty(),
                         entries: Map::tracked_empty(),
                         returns: Map::tracked_empty(),
                         rights,
@@ -581,6 +627,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
             let tracked mut roster_access = access.take_roster();
             let ghost mid_access = *access;
             let tracked detached;
@@ -601,8 +651,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 access.put_roster(roster_access);
                 SizeClassPoolAccess::same_vault_parts_trans(*access, mid_access, initial_access);
                 access.eq_from_parts(initial_access);
+                initial_access.drain_empty(class as nat);
                 if initial_access.private() {
                     initial_access.class_count_zero_iff_empty(class as nat);
+                    assert(initial_access.order(class as nat) =~= Seq::<u32>::empty());
                     assert(initial_access.live_entries().remove_keys(initial_access.class_slots(class as nat))
                         =~= initial_access.live_entries());
                 }
@@ -630,6 +682,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             ThreadView::contains_refl(after_detach);
             assert(guard.next == chain_top(pairs.order));
             assert(values.len() == order.len());
+            assert forall|slot: nat| #[trigger] entries.dom().contains(slot) <==>
+                slot < EMPTY_INDEX && order.contains(slot as u32) by {}
             assert(order.len() <= self.slots());
             let tracked walked;
         }
@@ -641,7 +695,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.drain_walk(&mut guard.next, f);
         }
         proof_decl! {
-            let tracked (returns, remaining) = walked;
+            let tracked (returns, remaining, delivered) = walked;
             ThreadView::contains_trans(view@, after_detach, before_view);
             self.carry_ready(max_entries, base, before_view, view@, *startup);
             assert(receipts_ready(order, rights.next_id(), order.len() as int, returns, self.credit_id()));
@@ -665,7 +719,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 assert(order.contains(order[k]));
                 assert(returns.dom().contains((rights.next_id() + k) as nat));
             };
-            let tracked receipt = DrainReceipt { order, values, entries, returns, rights: remaining };
+            let ghost edit = if initial_access.scoped() && order.len() > 0 { Some(access.observation()) } else { None };
+            let tracked receipt = DrainReceipt { edit, order, values, delivered, entries, returns, rights: remaining };
         }
         proof_with! { |= Tracked(receipt) }
         ()
@@ -675,11 +730,24 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 #[verus_verify]
 impl<const CLASSES: usize> Default for SizeClassPool<CLASSES> {
     #[verus_spec(pool =>
-        ensures pool.slots() == Self::DEFAULT_MAX_ENTRIES,
+        ensures pool.slots() == Self::DEFAULT_MAX_ENTRIES, pool.has_default_startup(),
     )]
     fn default() -> Self {
-        proof_decl! { let tracked _construction; }
-        proof_with! { Ghost(0), Tracked(ViewSeen::new()) => Tracked(_construction) }
-        Self::new()
+        proof_decl! { let tracked built; }
+        #[allow(
+            unused_mut,
+            reason = "the default constructor stores erased startup rights"
+        )]
+        let mut pool = {
+            proof_with! { Ghost(0), Tracked(ViewSeen::new()) => Tracked(built) }
+            Self::new()
+        };
+        proof! {
+            let before = pool;
+            let initial = built;
+            *pool.default_startup.borrow_mut() = Some(built);
+            pool.preserve_default_startup(before, initial.0@, initial.1);
+        }
+        pool
     }
 }

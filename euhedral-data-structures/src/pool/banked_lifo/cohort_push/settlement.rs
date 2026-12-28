@@ -95,9 +95,11 @@ impl BankedLifo {
                 &&& settled@.retry.is_none() && settled@.raw.is_none()
                 &&& settled@.idle.is_none() && settled@.actor.is_none()
                 &&& settled@.access.is_some()
+                &&& actors.access.unwrap().installed(settled@.access.unwrap(),
+                    head.fast.tagged.actor_registration().1, settled@.comparison.roots.unwrap().1.value().tip.0)
                 &&& actors.access.unwrap().advanced(settled@.access.unwrap(),
                     head.fast.tagged.actor_registration().1,
-                    actors.access.unwrap().count(head.fast.tagged.actor_registration().1) + 1)
+                    1int)
                 &&& settled@.revision.is_none() && settled@.retainer.is_none() && settled@.handoff.is_none()
                 &&& settled@.debt.is_some() == (previous.1 != self.encoding.empty_id())
                 &&& settled@.comparison.roots.unwrap().0.value().describes(self.encoding, self.free_records.start_id(), previous)

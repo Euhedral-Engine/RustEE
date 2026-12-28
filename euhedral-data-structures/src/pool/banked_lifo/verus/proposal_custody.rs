@@ -10,7 +10,7 @@ use super::backings::{
 use super::id_model::{IdRelease, OccupationId};
 use super::inventory::{InventorySnapshot, Revision, bitmap_inventory};
 use super::refs_model::{RawRetainer, RecordDecrement};
-use super::rejected_records::{RejectedHandoff, covers_handoff};
+use super::rejected_records::{RejectedHandoff, RejectedKey, RejectedRecord, covers_handoff};
 use super::root_records::CohortCas;
 use super::slot_actors::{ParkedActors, SlotActorCatalog};
 use super::{SlotActor, UniqueKeyValueToken};
@@ -261,6 +261,24 @@ pub(in crate::pool::banked_lifo) tracked struct ProposalSample {
 }
 
 impl ProposalSample {
+    pub(in crate::pool::banked_lifo) open spec fn has_role(
+        self, index: nat, rejected: Map<RejectedKey, RejectedRecord>,
+    ) -> bool {
+        let records = self.records();
+        let occupation = OccupationId {
+            inventory: records.instance_id(), index, birth: records.value().occupations[index],
+        };
+        ||| self.installed().dom().contains(index) && self.installed()[index].occupation == occupation
+        ||| exists|key: RejectedKey| #[trigger] rejected.dom().contains(key)
+            && rejected[key].binding.occupation == occupation
+        ||| exists|actor: nat| #[trigger] self.positions().dom().contains((actor, 0nat))
+            && self.positions()[(actor, 0nat)] == occupation
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn complete(self, rejected: Map<RejectedKey, RejectedRecord>) -> bool {
+        forall|index: nat| #[trigger] self.records().value().occupied.contains(index) ==> self.has_role(index, rejected)
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn records(self) -> bitmap_inventory::samples { self.records }
 
     pub(in crate::pool::banked_lifo) closed spec fn book(self) -> InstanceId { self.book }

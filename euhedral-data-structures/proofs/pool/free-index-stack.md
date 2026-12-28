@@ -130,8 +130,11 @@ publication before push returns.
 and [dispatch checks](../../tests/unit/pool/free_index_stack/dispatch.rs)
 start strictly from the public constructors with no private internal knowledge
 and verify private empty/full pop, cross-word-boundary push/pop/reuse,
-private-to-shared transition, shared intervening-checkout derivation from two
-distinct returns, derived duplicate refusal without assuming
+a fresh return followed by immediate duplicate refusal, successful checkout
+and reuse of that index, and the private-to-shared transition. The shared
+client makes an actual checkout attempt between its two returns and derives
+the intervening history witness when both returns succeed. Further checks
+cover duplicate refusal without assuming
 `no_checkout_between` (for both adjacent timestamps and intervening same-word
 operations on another index), and distinct checkout timestamps across shared
 pops.

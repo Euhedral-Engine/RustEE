@@ -163,21 +163,21 @@ receipt for the slot it popped, and the remaining chain keeps its other pairs.
 Plain pop and drain call these proofs in place of the same operations in the
 same order.
 
-The [drain walk](../../src/pool/size_class_pool/settle.rs) repeats the drain
-step while the cursor names a pair. Every pair of the detached chain is
-read and returned once, in chain order, and each return leaves its receipt.
-The cursor names the first pair not yet returned at each loop head, and the
-proof asserts that again directly before each callback call. Code placed
-between that assertion and the call is outside what the proof can see, so the
-cursor during the callback rests on those two lines being adjacent. The callback
-is called after the slot return, with the value recorded in the pair, and
-the proof states that `call_ensures(f, (receipt@.values[k],), ())` holds for
-every index `k` of the detached chain in chain order. A call that is skipped
-leaves its entry unproven.
-Verus does not count calls of a mutable closure, so a second call of the
-callback for the same pair is not excluded by the proof; that rests on the
-single call in the source. The proof assumes the callback may be called
-with every value, which a plain closure meets.
+The [drain walk](../../src/pool/size_class_pool/settle.rs) returns one
+slot per iteration. It advances the cursor before delivering that slot's
+value. The delivery helper appends one entry to the callback history and
+establishes the callback postcondition for the delivered value. On normal
+return the history equals the detached chain's value sequence, including
+repeated values. Each entry corresponds to a separate slot and return
+receipt. Callers can use the length of `DrainReceipt::delivered` as the
+callback count.
+
+Verus checks the history updates, the values and the order. A mutable
+closure's postcondition alone cannot distinguish two identical calls.
+The [source check](../../../euhedral-hashing/tests/verus_trust/rules.rs)
+requires a single invocation inside the helper, one delivery immediately
+after each slot return, and forwarding of the original closure to the
+walk. The callback must accept every value.
 
 The unwind walk, in the same file, is what the drain guard runs when the
 callback unwinds. It starts at the first pair not yet returned and returns
@@ -246,7 +246,8 @@ withdrawal history (`value_history`):
   (`live_bound`), slot reuse, and duplicate-value draining. Calling
   `SizeClassPoolAccess::share` permanently transitions the permission into
   shared concurrent mode, where distinct withdrawals still prove distinct
-  publication stamps and exact class/value agreement.
+  publication stamps and exact class/value agreement. Those permissions can
+  be cloned without limit. They cannot return to private mode.
 
 - `SizeClassPool::MAX_ENTRIES` is a dual-mode constant equal to the open
   specification `SizeClassPool::supported_entries()`, so external callers can
@@ -260,6 +261,11 @@ withdrawal history (`value_history`):
   `recycled_refusal_bound`, and `unspent_recycled_refusal_bound`. In private
   mode, `drain_class` requires only `access.class_count(class)` return rights.
 
+`Default::default` retains the same startup permission as `new` in an
+erased field. A verified owner can take it once with
+`take_default_startup`. The pool's storage, ledger and initial view stay
+bound to that permission.
+
 [External public clients](../../tests/unit/pool/size_class_pool/public_clients.rs)
 start strictly from public constructors (`with_max_entries`, `new`, `default`)
 with only public imports from `crate::pool::size_class_pool` and prove
@@ -267,13 +273,86 @@ capacity-limit rejection (`0`, `usize::MAX`, `req > MAX_ENTRIES`),
 private round-trip across two classes (`0u64` and `u64::MAX`), invalid-class
 refusal, full-capacity refusal (`max_entries == 1`), zero-class behavior
 (`CLASSES == 0`), true 1-slot reuse after both `pop` and `drain_class`,
-duplicate-value draining, and shared concurrent distinct withdrawals across
-pops and drains.
+duplicate-value draining on the default pool, and three equal values
+withdrawn by two pops and a drain. Those three stamps are distinct and
+together equal the original three publication stamps. The caller also
+checks a second class and both final empty results. A separate client
+with three shared handles checks distinct stamps for successful concurrent
+withdrawals.
 
-Remaining gaps: multi-element LIFO ordering in private mode beyond
-single-element and duplicate-value sets, system-wide lock-free progress,
-and runtime unwind handoff into `DrainGuard::drop` remain outside the
-current Verus model.
+## Joining workers
+
+A private owner can call `start_scope` and issue any number of independent
+permissions with `fork` or `fork_many`. Each belongs to one group and one
+participant. `join` takes them back in reverse issuance order. `join_all`
+takes a map of every outstanding participant. `finish` recovers private
+access only when all participants have returned. Losing one permission
+prevents recovery. These operations erase from native builds.
+
+A participant records signed changes so it can take a value published
+by another participant. For each class, the head roster counts available
+slots at successful head updates. The vault counts deposited values and
+also records one unit per exact slot, publication stamp, class and value.
+Each count equals the owner's balance plus all outstanding changes. A
+successful push adds one, a successful pop subtracts one and a drain
+subtracts every detached occurrence. A refusal or empty result leaves
+the permission unchanged.
+
+These two counts can differ during a call. A writer deposits before the
+head update. A reader acquires the head before taking its payload. The
+permission stays with that call through completion, including normal
+callback delivery. Its class changes must agree again before the caller
+can join it. With no outstanding workers, the summed occurrence counts
+identify exactly the vault's live map, and the roster agrees with its
+class sizes. An idle drain therefore returns every remaining occurrence
+of that class once, preserving the others.
+
+The constructor clients use different worker permissions to publish
+equal values, then join before checking two positive pops and a positive
+drain. A separate writer, reader and drainer account for one publication
+across their public calls and a final idle drain. Their combined removal
+count is exactly one, with the same stamp and value.
+
+## Order within a class
+
+A successful atomic head update installs the entry above every entry
+already present. A stamp distinguishes occurrences, including equal values
+and slot reuse. Its number records when the payload entered the vault.
+Two writers can reach the head in the opposite order.
+
+The [head proof](banked-lifo.md) keeps the available slots of each class
+in stack order. Private access records this order directly. Finishing a
+worker group recovers the current order from the same head permissions.
+
+At each successful change to an available order, the participating worker
+records its identity and the orders before and after the update. The
+revision counts these changes across all classes in this group. A failed
+attempt leaves it unchanged. Each worker contributes its own edit count
+on joining. The latest revision equals the sum of those contributions
+when all workers have returned. Adjacent revisions agree on the order
+between updates. A worker can use `follow` to pass knowledge of a completed
+call to another worker without transferring any edits.
+
+A pending pop can take a newly installed tip. A push therefore proves
+that its slot was absent from the previous available order and that this
+order remains a suffix. If the slot is still available immediately after
+the push, it must be first.
+
+At a private operation, each slot in the order carries an attachment that
+agrees with its live publication in the vault. The order has no duplicates
+and its length matches the class population, so it covers the whole class.
+
+A successful private push prepends its slot. A positive pop removes the
+first slot and its exact publication. A drain receives the whole sequence
+and delivers each corresponding value in order. The other classes keep
+their orders. The constructor clients check two arbitrary values in both
+the pop and drain paths. Two workers can compare their installation
+receipts at join to identify the latest of two pushes. With handoffs,
+three equal values installed in sequence give the third stamp on the
+first pop, the second on the next pop and the first on the final drain.
+
+System-wide lock-free progress and the runtime unwind handoff into
+`DrainGuard::drop` remain outside the current Verus model.
 
 ## Drain return rights
 

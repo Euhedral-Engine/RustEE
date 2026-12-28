@@ -69,7 +69,7 @@ use super::verus::project_unreserved;
 
 impl TaggedHead {
     #[inline]
-    #[verus_verify(rlimit(30))]
+    #[verus_verify(rlimit(50))]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(proposal): Tracked<Option<RootProposal>>,
@@ -262,6 +262,8 @@ impl TaggedHead {
                 &&& prior.value().tip_describes(encoding, (self.directory(), self.capacity()), previous)
                 &&& following.value().tip_describes(encoding, (self.directory(), self.capacity()), next)
                 &&& edit.observed.is_some() ==> edit.observed.unwrap().value().tip == prior.value().tip
+                &&& action == CohortAction::Push ==> actor_edit.access.unwrap().installed(
+                    evidence@.8.access.unwrap(), self.actor_registration().1, following.value().tip.0)
                 &&& action == CohortAction::Push ==> following.value().tip.1 == Some(edit.owner.unwrap().publication())
                 &&& (action == CohortAction::Admit || action == CohortAction::Drain) ==>
                     following.value().tip == prior.value().tip
@@ -513,7 +515,7 @@ impl TaggedHead {
                             proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &mut registered,
                             proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action,
                             key, previous, next, tip.0, raw_actor, backing.constant(), backing.namespace(),
-                            effect, actors, ready_actor, actor_credit,
+                            effect, previous_chain, updated, actors, ready_actor, actor_credit,
                         );
 
                         assert(actors.1.value().unwrap().1.dom().len() == next.0);

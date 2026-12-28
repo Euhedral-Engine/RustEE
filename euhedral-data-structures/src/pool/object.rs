@@ -10,8 +10,8 @@ use super::capacity::MAX_CAPACITY;
 use super::capacity::{PoolCapacityError, validate_capacity};
 use super::pooled::Pooled;
 use super::queue_boundary::{
-    OwnsOccurrence, QueueAccess, ReadBatch, bounded_pair, clear_shared_batch, clear_single, poll,
-    refill,
+    self, Occurrence, OwnsOccurrence, QueueAccess, ReadBatch, SharedClear, clear_shared_batch,
+    clear_single, poll, refill,
 };
 #[cfg(verus_keep_ghost)]
 use super::queue_boundary::{QueueFresh, QueueRead, QueueShared};
@@ -19,13 +19,24 @@ use super::queue_boundary::{QueueFresh, QueueRead, QueueShared};
 use super::recycler::OfferReceipt;
 use super::recycler::{PoolRecycler, ReturnOwner};
 use super::return_drop::Reset;
+use crate::queues::Retired;
+#[cfg(verus_keep_ghost)]
+use crate::queues::{Checkout as QueuePass, McIdle, QueueWrite};
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::modes::tracked_swap;
+#[cfg(verus_keep_ghost)]
+use vstd::shared::Shared;
 
 #[cfg(verus_keep_ghost)]
-use super::queue_boundary::{Occurrence, SharedClear, consumer_id, producer_id};
+use super::queue_boundary::{consumer_id, producer_id};
 #[cfg(verus_keep_ghost)]
 use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim_namespace;
+#[cfg(verus_keep_ghost)]
+use crate::queues::ownership::{QueueEvent, QueueHistory, Reservation, Window};
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_power_of_two;
 #[cfg(verus_keep_ghost)]
@@ -98,6 +109,25 @@ impl<T> CheckoutBuffer<T> {
     }
 }
 
+/// Dropped buffered items and the later removals from a single consumer.
+#[allow(dead_code, reason = "disposal receipts are used only by proofs")]
+#[verifier::reject_recursive_types(T)]
+pub tracked struct SingleDisposal<T> {
+    pub ghost buffered: Seq<Occurrence<T>>,
+    pub ghost batch: ReadBatch<T>,
+    pub tracked local: Seq<Retired<T>>,
+    pub tracked queued: Seq<Retired<T>>,
+}
+
+/// A failed claim drops nothing.
+#[allow(dead_code, reason = "disposal receipts are used only by proofs")]
+#[verifier::reject_recursive_types(T)]
+pub tracked struct SharedDisposal<T> {
+    pub ghost claims: SharedClear<T>,
+    pub ghost batch: Option<ReadBatch<T>>,
+    pub tracked queued: Seq<Retired<T>>,
+}
+
 /// A checkout either serves its existing buffer or refills it from the queue.
 #[allow(dead_code, reason = "used only in proof receipts")]
 pub ghost enum Checkout<T> {
@@ -149,6 +179,7 @@ impl<T> FactoryReceipt<T> {
             hit.is_some() ==> hit == Some(value),
         ensures
             receipt.checkout == checkout, receipt.hit == hit,
+            hit.is_some() ==> Some(receipt.selected) == checkout.item,
             receipt.matches(checkout.queue, checkout.capacity, checkout.gate, value),
     {
         let ghost original = checkout;
@@ -173,8 +204,33 @@ impl<T> CheckoutReceipt<T> {
         }
     }
 
+    pub open spec fn single_progress(
+        self, read: QueueRead<'_>, limit: usize, prior: int, next: int,
+        before: Seq<nat>, after: Seq<nat>,
+    ) -> bool {
+        let positions = match self.source {
+            Checkout::Refilled(batch) => batch.positions(),
+            _ => before,
+        };
+        &&& self.item.is_some() == (positions.len() > 0)
+        &&& self.item matches Some(item) ==> item.position() == positions.last()
+        &&& after == if positions.len() > 0 { positions.drop_last() } else { positions }
+        &&& match self.source {
+            Checkout::Buffered => before.len() > 0 && next == prior,
+            Checkout::Refilled(batch) => {
+                &&& before.len() == 0
+                &&& batch.entered.head == prior
+                &&& next == prior + batch.steps.len()
+                &&& batch.steps.len() < limit ==> read.exhausted(next)
+                &&& batch.steps.len() > 0 ==> read.within_tail(next)
+            }
+            Checkout::Polled(_) => false,
+        }
+    }
+
     pub open spec fn on_ledger(self, ledger: InstanceId) -> bool {
-        match self.source {
+        &&& self.item matches Some(item) ==> item.checked_out(ledger)
+        &&& match self.source {
             Checkout::Refilled(batch) => batch.ledger == ledger,
             Checkout::Polled(Some(batch)) => batch.ledger == ledger,
             _ => true,
@@ -197,7 +253,10 @@ impl<T> CheckoutReceipt<T> {
             && (batch.is_none() ==> self.item.is_none())
             && (batch matches Some(read) ==> read.observes(queue, capacity, 1)
                 && read.items().len() == if self.item.is_some() { 1nat } else { 0nat })
-            && (self.item.is_some() ==> batch.unwrap().items()[0] == self.item.unwrap().occurrence())
+            && (self.item.is_some() ==> {
+                &&& batch.unwrap().items()[0] == self.item.unwrap().occurrence()
+                &&& batch.unwrap().steps[0].before.head == self.item.unwrap().position()
+            })
     }
 }
 
@@ -210,6 +269,33 @@ pub open spec fn popped<T>(before: Seq<T>, after: Seq<T>, result: Option<T>) -> 
 }
 
 impl<T> SinglePool<T> {
+    pub proof fn locate(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked sent: &Reservation<T>, item: Occurrence<T>,
+    ) -> (snapshot: (Window<T>, QueueEvent, QueueHistory<T>))
+        requires
+            sent.transfers(self.ledger_id(), self.queue_id(), self.queue_bound(), item),
+            self.valid(),
+        ensures
+            sent.located(snapshot, item),
+            forall|i: int| 0 <= i < self.buffered_positions().len()
+                && #[trigger] self.buffered_positions()[i] == sent.before.tail()
+                ==> self.buffered_occurrences()[i] == item,
+        opens_invariants [self.namespace()]
+    {
+        if exists|i: int| 0 <= i < self.buffered_positions().len()
+            && #[trigger] self.buffered_positions()[i] == sent.before.tail()
+            && self.buffered_occurrences()[i] != item {
+            let i = choose|i: int| 0 <= i < self.buffered_positions().len()
+                && #[trigger] self.buffered_positions()[i] == sent.before.tail()
+                && self.buffered_occurrences()[i] != item;
+            let tracked buffered = self.occurrences.borrow().tracked_borrow(i);
+            assert(buffered.checked_out(self.ledger_id()));
+            sent.matches_checkout(buffered, self.ledger_id(), self.queue_id(), self.queue_bound(),
+                item, self.buffered_occurrences()[i]);
+        }
+        self.access.locate(credit, sent, item)
+    }
+
     pub closed spec fn queue_bound(&self) -> usize {
         self.capacity
     }
@@ -224,6 +310,40 @@ impl<T> SinglePool<T> {
 
     pub closed spec fn buffered_occurrences(&self) -> Seq<Occurrence<T>> {
         self.occurrences@.map_values(|item: OwnsOccurrence<T>| item.occurrence())
+    }
+
+    proof fn refilled_positions(&self, owned: Seq<OwnsOccurrence<T>>, batch: ReadBatch<T>)
+        requires
+            batch.ledger == self.ledger_id(), batch.released(owned),
+            self.occurrences@ == (if owned.len() == 0 { owned } else { owned.drop_last() }),
+        ensures
+            forall|i: int| 0 <= i < self.occurrences@.len() ==> #[trigger] self.occurrences@[i].checked_out(self.ledger_id()),
+            self.buffered_positions() == (if batch.steps.len() > 0 { batch.positions().drop_last() } else { batch.positions() }),
+    {
+        assert forall|i: int| 0 <= i < self.occurrences@.len() implies {
+            &&& #[trigger] self.occurrences@[i].checked_out(self.ledger_id())
+            &&& self.occurrences@[i].position() == batch.steps[i].before.head
+        } by {
+            assert(owned[i] == self.occurrences@[i]);
+            assert(owned[i].removed_at(batch.ledger, batch.steps[i].before.head));
+        }
+        let expected = if batch.steps.len() > 0 { batch.positions().drop_last() } else { batch.positions() };
+        assert(self.buffered_positions().len() == expected.len());
+        assert forall|i: int| 0 <= i < expected.len() implies
+            #[trigger] self.buffered_positions()[i] == expected[i] by {
+            assert(owned[i] == self.occurrences@[i]);
+            assert(owned[i].removed_at(batch.ledger, batch.steps[i].before.head));
+            assert(expected[i] == batch.steps[i].before.head);
+        }
+        assert(self.buffered_positions() =~= expected);
+    }
+
+    pub closed spec fn read_position(&self) -> int {
+        self.consumer.bounded_ticket()
+    }
+
+    pub closed spec fn buffered_positions(&self) -> Seq<nat> {
+        self.occurrences@.map_values(|item: OwnsOccurrence<T>| item.position())
     }
 
     pub closed spec fn batch_bound(&self) -> usize {
@@ -252,6 +372,7 @@ impl<T> SinglePool<T> {
         &&& self.batch == if self.capacity < MAX_BATCH { self.capacity } else { MAX_BATCH }
         &&& self.buffer().len() <= self.batch <= allocated_capacity(self.buffer.0)
         &&& self.occurrences@.map_values(|item: OwnsOccurrence<T>| item.occurrence().value) =~= self.buffer()
+        &&& forall|i: int| 0 <= i < self.occurrences@.len() ==> #[trigger] self.occurrences@[i].checked_out(self.ledger_id())
         &&& consumer_id(self.consumer) == producer_id(self.producer.producer())
         &&& self.access.matches_producer(&self.producer.producer())
         &&& self.access.matches_consumer(&self.consumer)
@@ -261,6 +382,19 @@ impl<T> SinglePool<T> {
 }
 
 impl<T> SharedPool<T> {
+    pub proof fn locate(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked sent: &Reservation<T>, item: Occurrence<T>,
+    ) -> (snapshot: (Window<T>, QueueEvent, QueueHistory<T>))
+        requires
+            sent.transfers(self.ledger_id(), self.queue_id(), self.queue_bound(), item),
+        ensures
+            sent.located(snapshot, item),
+        opens_invariants [self.namespace()]
+    {
+        use_type_invariant(self);
+        self.access.locate(credit, sent, item)
+    }
+
     pub closed spec fn queue_bound(&self) -> usize {
         self.capacity
     }
@@ -285,6 +419,45 @@ impl<T> SharedPool<T> {
         self.producer.gate_id()
     }
 
+    pub closed spec fn permits(&self, extra: Option<&QueuePass>) -> bool {
+        self.consumer.permits_shared(extra)
+    }
+
+    pub closed spec fn reserved(&self, token: McIdle) -> bool {
+        self.consumer.reserved_consumption(token)
+    }
+
+    pub open spec fn checkout_allowed(&self, extra: Option<&QueuePass>, idle: Option<McIdle>) -> bool {
+        match idle {
+            Some(token) => self.reserved(token),
+            None => self.permits(extra),
+        }
+    }
+
+    pub open spec fn polled(&self, read: QueueRead<'_>, idle: Option<McIdle>, receipt: CheckoutReceipt<T>, next: Option<McIdle>) -> bool {
+        &&& next.is_some() == idle.is_some()
+        &&& idle matches Some(token) ==> {
+            &&& self.reserved(next.unwrap())
+            &&& receipt.source matches Checkout::Polled(Some(batch)) && batch.entered.head == token.published()
+            &&& next.unwrap().published() == token.published() + (receipt.item.is_some() as int)
+            &&& receipt.item.is_none() ==> read.exhausted(token.published())
+            &&& receipt.item matches Some(item) ==> {
+                &&& read.within_tail(token.published() + 1)
+                &&& item.position() == token.published()
+            }
+        }
+    }
+
+    pub proof fn share_consumption(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked idle: McIdle,
+    ) -> (tracked shared: Shared<QueuePass>)
+        requires self.reserved(idle),
+        ensures self.permits(Some(&shared@)),
+        opens_invariants [consumer_claim_namespace()]
+    {
+        self.consumer.share_consumption(credit, idle)
+    }
+
     #[verifier::type_invariant]
     spec fn bounded_storage(&self) -> bool {
         &&& 1 <= self.capacity <= MAX_CAPACITY
@@ -307,6 +480,8 @@ impl<T> SinglePool<T> {
         ensures
             fresh@.id() == pool.queue_credential(),
             pool.valid(), pool.queue_bound() == DEFAULT_CAPACITY,
+            pool.batch_bound() == MAX_BATCH, pool.read_position() == 0,
+            pool.buffered_positions().len() == 0,
             pool.buffer().len() == 0,
             pool.namespace() == namespace,
     )]
@@ -335,6 +510,8 @@ impl<T> SinglePool<T> {
             result.is_ok() == (1 <= requested <= MAX_CAPACITY),
             match result {
                 Ok(pool) => pool.valid() && pool.queue_bound() == rounded_slots(requested as u64)
+                    && pool.batch_bound() == (if pool.queue_bound() < MAX_BATCH { pool.queue_bound() } else { MAX_BATCH })
+                    && pool.read_position() == 0 && pool.buffered_positions().len() == 0
                     && pool.buffer().len() == 0 && pool.namespace() == namespace,
                 Err(error) => error.requested == requested,
             },
@@ -346,8 +523,14 @@ impl<T> SinglePool<T> {
                 Err(error)
             }
             Ok(capacity) => {
-                let (consumer, producer, access, _fresh) =
-                    verus_exec_expr!(bounded_pair::<T, Single>(capacity, Ghost(namespace)));
+                let (consumer, producer, access, _fresh) = {
+                    proof_with! { Ghost(false) => _ }
+                    queue_boundary::bounded_pair::<T, Single>(
+                        capacity,
+                        verus_exec_expr!(Ghost(namespace)),
+                    )
+                };
+                proof! { Single::requires_exclusive_ownership(); }
                 let batch = capacity.min(MAX_BATCH);
                 let producer = {
                     proof_with! { Ghost(namespace) }
@@ -421,12 +604,13 @@ impl<T> SinglePool<T> {
 
     /// Attempts to return an item, or hands the original item back when the return queue is full.
     #[verus_spec(result =>
-        with Tracked(shared): Tracked<&QueueShared>, Tracked(owned): Tracked<OwnsOccurrence<T>> -> sent: Tracked<OfferReceipt<T>>
-        requires self.valid(), shared.id() == self.queue_credential(), owned.occurrence().value == item,
+        with Tracked(shared): Tracked<&mut QueueWrite>, Tracked(owned): Tracked<OwnsOccurrence<T>> -> sent: Tracked<OfferReceipt<T>>
+        requires self.valid(), old(shared).id() == self.queue_credential(), old(shared).ready(), owned.occurrence().value == item,
         ensures
             producer_id(sent@.observed.producer) == self.queue_id(),
             sent@.accounts_for(self.queue_id(), self.queue_bound(), owned, result),
             sent@.observed.ledger == self.ledger_id(),
+            old(shared).offered(final(shared), self.queue_bound(), sent@.accepted),
         opens_invariants [self.namespace()]
     )]
     #[inline]
@@ -449,6 +633,8 @@ impl<T> SinglePool<T> {
             receipt@.on_ledger(old(self).ledger_id()),
             read is Fresh && old(self).buffer().len() == 0 ==> result.is_none(),
             receipt@.remaining(old(self).buffered_occurrences(), final(self).buffered_occurrences()),
+            receipt@.single_progress(read, old(self).batch_bound(), old(self).read_position(), final(self).read_position(),
+                old(self).buffered_positions(), final(self).buffered_positions()),
             final(self).valid(),
             final(self).queue_credential() == old(self).queue_credential(),
             final(self).ledger_id() == old(self).ledger_id(),
@@ -477,8 +663,10 @@ impl<T> SinglePool<T> {
             Some(item) => {
                 proof_decl! {
                     let ghost before = self.buffered_occurrences();
+                    let ghost positions = self.buffered_positions();
                     let tracked owned = self.occurrences.borrow_mut().tracked_pop();
                     assert(self.buffered_occurrences() =~= before.drop_last());
+                    assert(self.buffered_positions() =~= positions.drop_last());
                     let tracked receipt = CheckoutReceipt {
                         queue: self.queue_id(), capacity: self.queue_bound(), gate: self.gate_id(),
                         source: Checkout::Buffered, item: Some(owned),
@@ -507,6 +695,8 @@ impl<T> SinglePool<T> {
             receipt@.on_ledger(old(self).ledger_id()),
             read is Fresh && old(self).buffer().len() == 0 ==> result.is_none(),
             receipt@.remaining(old(self).buffered_occurrences(), final(self).buffered_occurrences()),
+            receipt@.single_progress(read, old(self).batch_bound(), old(self).read_position(), final(self).read_position(),
+                old(self).buffered_positions(), final(self).buffered_positions()),
             final(self).valid(),
             final(self).queue_credential() == old(self).queue_credential(),
             final(self).ledger_id() == old(self).ledger_id(),
@@ -531,18 +721,28 @@ impl<T> SinglePool<T> {
             &self.access,
             Tracked(read),
         ));
-        proof_decl! { *self.occurrences.borrow_mut() = _owned.get(); }
+        proof_decl! {
+            *self.occurrences.borrow_mut() = _owned.get();
+        }
         let result = vec_pop_reserved(&mut self.buffer.0);
         proof_decl! {
             let tracked mut item = None;
             if result.is_some() {
+                let ghost i = _owned@.len() - 1;
+                assert(0 <= i < _owned@.len());
+                assert(_owned@[i].removed_at(_batch@.ledger, _batch@.steps[i].before.head));
+                assert(_owned@[i].checked_out(self.ledger_id()));
                 item = Some(self.occurrences.borrow_mut().tracked_pop());
+                assert(item.unwrap() == _owned@.last());
+                assert(item.unwrap().checked_out(self.ledger_id()));
                 assert(self.buffered_occurrences() =~= _batch@.items().drop_last());
             }
             let tracked receipt = CheckoutReceipt {
                 queue: self.queue_id(), capacity: self.queue_bound(), gate: self.gate_id(),
                 source: Checkout::Refilled(_batch@), item,
             };
+            assert(receipt.on_ledger(self.ledger_id()));
+            self.refilled_positions(_owned@, _batch@);
         }
         proof_with! { |= Tracked(receipt) }
         result
@@ -556,6 +756,8 @@ impl<T> SinglePool<T> {
             read is Fresh && old(self).buffer().len() == 0 ==> final(self).buffer().len() == 0,
             observed@.checkout.on_ledger(old(self).ledger_id()),
             read is Fresh && old(self).buffer().len() == 0 ==> observed@.hit.is_none(),
+            observed@.checkout.single_progress(read, old(self).batch_bound(), old(self).read_position(), final(self).read_position(),
+                old(self).buffered_positions(), final(self).buffered_positions()),
             observed@.checkout.remaining(old(self).buffered_occurrences(), final(self).buffered_occurrences()),
             final(self).valid(),
             final(self).queue_id() == old(self).queue_id(),
@@ -588,12 +790,20 @@ impl<T> SinglePool<T> {
 
     /// Drops all buffered and published queued items. The pool remains usable at the same capacity.
     #[verus_spec(_ =>
-        with Tracked(read): Tracked<QueueRead<'_>> -> observed: Ghost<(Seq<Occurrence<T>>, ReadBatch<T>)>
+        with Tracked(read): Tracked<QueueRead<'_>> -> observed: Tracked<SingleDisposal<T>>
         requires read.id() == old(self).queue_credential(), old(self).valid(),
         ensures final(self).valid(),
-            observed@.0 == old(self).buffered_occurrences(),
-            observed@.1.ledger == old(self).ledger_id(),
-            observed@.1.observes(old(self).queue_id(), old(self).queue_bound(), observed@.1.steps.len() + 1),
+            observed@.buffered == old(self).buffered_occurrences(),
+            observed@.local.len() == observed@.buffered.len(),
+            forall|i: int| 0 <= i < observed@.local.len() ==>
+                (#[trigger] observed@.local[i]).removed_at(old(self).ledger_id(), old(self).buffered_positions()[i], observed@.buffered[i]),
+            observed@.batch.disposed(observed@.queued),
+            observed@.batch.entered.head == old(self).read_position(),
+            final(self).read_position() == old(self).read_position() + observed@.batch.steps.len(),
+            read.exhausted(final(self).read_position()),
+            final(self).buffered_positions().len() == 0,
+            observed@.batch.ledger == old(self).ledger_id(),
+            observed@.batch.observes(old(self).queue_id(), old(self).queue_bound(), observed@.batch.steps.len() + 1),
             final(self).buffer().len() == 0,
             final(self).buffered_occurrences().len() == 0,
             final(self).gate_id() == old(self).gate_id(),
@@ -610,16 +820,38 @@ impl<T> SinglePool<T> {
         reason = "Verus returns a proof receipt alongside unit"
     )]
     pub fn clear(&mut self) {
-        proof_decl! { let ghost buffered = self.buffered_occurrences(); }
+        proof_decl! {
+            let ghost buffered = self.buffered_occurrences();
+            let ghost positions = self.buffered_positions();
+            let ghost pending = self.occurrences@;
+            let ghost ledger = self.ledger_id();
+            assert forall|i: int| 0 <= i < pending.len() implies
+                #[trigger] pending[i].checked_out(ledger) by {
+                assert(self.occurrences@[i].checked_out(self.ledger_id()));
+            }
+        }
         clear_vec(&mut self.buffer.0);
-        proof_decl! { *self.occurrences.borrow_mut() = Seq::tracked_empty(); }
-        let _observed = verus_exec_expr!(clear_single(
+        proof_decl! {
+            let tracked mut owned = Seq::tracked_empty();
+            tracked_swap(self.occurrences.borrow_mut(), &mut owned);
+            assert(owned == pending);
+            let tracked local = Retired::buffered(owned, ledger);
+            assert forall|i: int| 0 <= i < local.len() implies
+                #[trigger] local[i].removed_at(ledger, positions[i], buffered[i]) by {
+                assert(local[i].removed_at(ledger, owned[i].position(), owned[i].occurrence()));
+            }
+        }
+        let (_observed, _retired) = verus_exec_expr!(clear_single(
             &mut self.consumer,
             &self.access,
             Tracked(read)
         ));
-        proof_decl! { let ghost receipt = (buffered, _observed@); }
-        proof_with! { |= Ghost(receipt) }
+        proof_decl! {
+            let tracked receipt = SingleDisposal {
+                buffered, batch: _observed@, local, queued: _retired.get(),
+            };
+        }
+        proof_with! { |= Tracked(receipt) }
         ()
     }
 }
@@ -629,16 +861,18 @@ impl<T> SharedPool<T> {
     /// Creates an empty pool with [`DEFAULT_CAPACITY`].
     #[verus_spec(pool =>
         with Ghost(namespace): Ghost<int> -> fresh: Tracked<QueueFresh>
-        ensures fresh@.id() == pool.queue_credential(), pool.queue_bound() == DEFAULT_CAPACITY, pool.namespace() == namespace,
+        ensures
+            pool.permits(None), fresh@.id() == pool.queue_credential(),
+            pool.queue_bound() == DEFAULT_CAPACITY, pool.namespace() == namespace,
     )]
     pub fn new() -> Self {
         proof_decl! { default_capacity_is_valid(); }
         proof_decl! { let tracked created; }
         let pool = {
-            proof_with! { Ghost(namespace) => Tracked(created) }
+            proof_with! { Ghost(namespace), Ghost(false) => Tracked(created) }
             Self::with_capacity(DEFAULT_CAPACITY)
         };
-        proof_decl! { let tracked fresh = created.tracked_unwrap(); }
+        proof_decl! { let tracked fresh = created.0.tracked_unwrap(); }
         proof_with! { |= Tracked(fresh) }
         pool.expect("DEFAULT_CAPACITY is a valid pool capacity")
     }
@@ -649,10 +883,13 @@ impl<T> SharedPool<T> {
     ///
     /// Returns [`PoolCapacityError`] if the rounded capacity falls outside the supported range.
     #[verus_spec(result =>
-        with Ghost(namespace): Ghost<int> -> created: Tracked<Option<QueueFresh>>
+        with Ghost(namespace): Ghost<int>, Ghost(reserve): Ghost<bool> -> created: Tracked<(Option<QueueFresh>, Option<McIdle>)>
         ensures
-            created@.is_some() == result.is_ok(),
-            result matches Ok(pool) ==> created@.unwrap().id() == pool.queue_credential(),
+            created@.0.is_some() == result.is_ok(),
+            created@.1.is_some() == (result.is_ok() && reserve),
+            result matches Ok(pool) ==> pool.permits(None) == !reserve,
+            result matches Ok(pool) ==> (created@.1 matches Some(idle) ==> pool.reserved(idle) && idle.published() == 0),
+            result matches Ok(pool) ==> created@.0.unwrap().id() == pool.queue_credential(),
             result.is_ok() == (1 <= requested <= MAX_CAPACITY),
             match result {
                 Ok(pool) => pool.queue_bound() == rounded_slots(requested as u64)
@@ -663,18 +900,27 @@ impl<T> SharedPool<T> {
     pub fn with_capacity(requested: usize) -> Result<Self, PoolCapacityError> {
         match validate_capacity(requested) {
             Err(error) => {
-                proof_with! { |= Tracked(None) }
+                proof_with! { |= Tracked((None, None)) }
                 Err(error)
             }
             Ok(capacity) => {
-                let (consumer, producer, access, _fresh) =
-                    verus_exec_expr!(bounded_pair::<T, Multi>(capacity, Ghost(namespace)));
+                proof_decl! {
+                    Multi::permits_shared_ownership();
+                    let tracked idle;
+                }
+                let (consumer, producer, access, _fresh) = {
+                    proof_with! { Ghost(reserve) => Tracked(idle) }
+                    queue_boundary::bounded_pair::<T, Multi>(
+                        capacity,
+                        verus_exec_expr!(Ghost(namespace)),
+                    )
+                };
                 let producer = {
                     proof_with! { Ghost(namespace) }
                     super::recycler::create_owner(producer, access.duplicate())
                 };
                 proof_decl! { let tracked fresh = _fresh.get(); }
-                proof_with! { |= Tracked(Some(fresh)) }
+                proof_with! { |= Tracked((Some(fresh), idle)) }
                 Ok(Self {
                     consumer,
                     producer,
@@ -736,12 +982,13 @@ impl<T> SharedPool<T> {
 
     /// Attempts to return an item, or hands the original item back when the pool is full.
     #[verus_spec(result =>
-        with Tracked(shared): Tracked<&QueueShared>, Tracked(owned): Tracked<OwnsOccurrence<T>> -> sent: Tracked<OfferReceipt<T>>
-        requires shared.id() == self.queue_credential(), owned.occurrence().value == item,
+        with Tracked(shared): Tracked<&mut QueueWrite>, Tracked(owned): Tracked<OwnsOccurrence<T>> -> sent: Tracked<OfferReceipt<T>>
+        requires old(shared).id() == self.queue_credential(), old(shared).ready(), owned.occurrence().value == item,
         ensures
             producer_id(sent@.observed.producer) == self.queue_id(),
             sent@.accounts_for(self.queue_id(), self.queue_bound(), owned, result),
             sent@.observed.ledger == self.ledger_id(),
+            old(shared).offered(final(shared), self.queue_bound(), sent@.accepted),
         opens_invariants [self.namespace()]
     )]
     #[inline]
@@ -761,47 +1008,57 @@ impl<T> SharedPool<T> {
     /// Checks out one recycled item with a single poll. Returns `None` at once when the pool is empty,
     /// another consumer holds the consumer lock, or the head slot is not yet published.
     #[verus_spec(result =>
-        with Tracked(read): Tracked<QueueRead<'_>> -> receipt: Tracked<CheckoutReceipt<T>>
-        requires read.id() == self.queue_credential(),
+        with Tracked(read): Tracked<QueueRead<'_>>, Tracked(extra): Tracked<Option<&QueuePass>>,
+             Tracked(idle): Tracked<Option<McIdle>> -> receipt: Tracked<(CheckoutReceipt<T>, Option<McIdle>)>
+        requires read.id() == self.queue_credential(), self.checkout_allowed(extra, idle),
         ensures
-            receipt@.on_ledger(self.ledger_id()),
+            receipt@.0.on_ledger(self.ledger_id()), self.polled(read, idle, receipt@.0, receipt@.1),
             read is Fresh ==> result.is_none(),
-            receipt@.matches(self.queue_id(), self.queue_bound(), self.gate_id(), result),
-            receipt@.shared(self.queue_id(), self.queue_bound()),
+            receipt@.0.matches(self.queue_id(), self.queue_bound(), self.gate_id(), result),
+            receipt@.0.shared(self.queue_id(), self.queue_bound()),
         opens_invariants [self.namespace(), consumer_claim_namespace()]
         no_unwind
     )]
     #[inline]
     pub fn take(&self) -> Option<T> {
         proof_decl! { use_type_invariant(self); }
-        let (item, _observed, _owned) =
-            verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read)));
+        let (item, _observed, _owned, _next_idle) = verus_exec_expr!(poll(
+            &self.consumer,
+            &self.access,
+            Tracked(read),
+            Tracked(extra),
+            Tracked(idle)
+        ));
         proof_decl! {
             let tracked receipt = CheckoutReceipt {
                 queue: self.queue_id(), capacity: self.queue_bound(), gate: self.gate_id(),
                 source: Checkout::Polled(_observed@), item: _owned.get(),
             };
         }
-        proof_with! { |= Tracked(receipt) }
+        proof_decl! { let tracked issued = (receipt, _next_idle.get()); }
+        proof_with! { |= Tracked(issued) }
         item
     }
 
     /// Checks out a recycled item or constructs a fresh item with the supplied factory.
     #[verus_spec(result =>
-        with Tracked(read): Tracked<QueueRead<'_>> -> observed: Tracked<FactoryReceipt<T>>
-        requires read.id() == self.queue_credential(), call_requires(init, ()),
+        with Tracked(read): Tracked<QueueRead<'_>>, Tracked(extra): Tracked<Option<&QueuePass>>,
+             Tracked(idle): Tracked<Option<McIdle>> -> observed: Tracked<(FactoryReceipt<T>, Option<McIdle>)>
+        requires read.id() == self.queue_credential(), self.checkout_allowed(extra, idle), call_requires(init, ()),
         ensures
-            observed@.checkout.on_ledger(self.ledger_id()),
-            read is Fresh ==> observed@.hit.is_none(),
-            observed@.matches(self.queue_id(), self.queue_bound(), self.gate_id(), result),
-            observed@.checkout.shared(self.queue_id(), self.queue_bound()),
-            observed@.hit.is_none() ==> call_ensures(init, (), result),
+            observed@.0.checkout.on_ledger(self.ledger_id()),
+            self.polled(read, idle, observed@.0.checkout, observed@.1),
+            observed@.0.hit.is_some() ==> Some(observed@.0.selected) == observed@.0.checkout.item,
+            read is Fresh ==> observed@.0.hit.is_none(),
+            observed@.0.matches(self.queue_id(), self.queue_bound(), self.gate_id(), result),
+            observed@.0.checkout.shared(self.queue_id(), self.queue_bound()),
+            observed@.0.hit.is_none() ==> call_ensures(init, (), result),
     )]
     #[inline]
     pub fn get_or_create(&self, init: impl FnOnce() -> T) -> T {
         proof_decl! { let tracked checkout; }
         let item = {
-            proof_with! { Tracked(read) => Tracked(checkout) }
+            proof_with! { Tracked(read), Tracked(extra), Tracked(idle) => Tracked(checkout) }
             self.take()
         };
         proof_decl! { let ghost hit = item; }
@@ -809,37 +1066,45 @@ impl<T> SharedPool<T> {
             Some(item) => item,
             None => init(),
         };
-        proof_decl! { let tracked receipt = FactoryReceipt::from_selection(checkout, hit, value); }
-        proof_with! { |= Tracked(receipt) }
+        proof_decl! { let tracked receipt = FactoryReceipt::from_selection(checkout.0, hit, value); }
+        proof_decl! { let tracked issued = (receipt, checkout.1); }
+        proof_with! { |= Tracked(issued) }
         value
     }
 
     /// Drops published items, or returns false without waiting if a consumer is active.
     #[verus_spec(cleared =>
-        with Tracked(read): Tracked<QueueRead<'_>> -> observed: Ghost<(SharedClear<T>, Option<ReadBatch<T>>)>
-        requires read.id() == self.queue_credential(),
+        with Tracked(read): Tracked<QueueRead<'_>>, Tracked(extra): Tracked<Option<&QueuePass>> -> observed: Tracked<SharedDisposal<T>>
+        requires read.id() == self.queue_credential(), self.permits(extra),
         ensures
-            observed@.0.queue == self.queue_id(),
-            observed@.0.attempts.len() == 1,
-            consumer_id(observed@.0.attempts[0].0) == self.queue_id(),
-            observed@.0.attempts[0].1 == cleared,
-            cleared ==> observed@.0.discarded == seq![observed@.0.attempts[0].0]
-                && observed@.0.released == seq![observed@.0.attempts[0].0],
-            !cleared ==> observed@.0.discarded.len() == 0 && observed@.0.released.len() == 0,
-            observed@.1.is_some() == cleared,
-            observed@.1 matches Some(batch) ==> batch.ledger == self.ledger_id()
+            observed@.claims.queue == self.queue_id(),
+            observed@.claims.attempts.len() == 1,
+            consumer_id(observed@.claims.attempts[0].0) == self.queue_id(),
+            observed@.claims.attempts[0].1 == cleared,
+            cleared ==> observed@.claims.discarded == seq![observed@.claims.attempts[0].0]
+                && observed@.claims.released == seq![observed@.claims.attempts[0].0],
+            !cleared ==> observed@.claims.discarded.len() == 0 && observed@.claims.released.len() == 0,
+            observed@.batch.is_some() == cleared,
+            observed@.batch matches Some(trace) ==> trace.disposed(observed@.queued),
+            !cleared ==> observed@.queued.len() == 0,
+            observed@.batch matches Some(batch) ==> batch.ledger == self.ledger_id()
                 && batch.observes(self.queue_id(), self.queue_bound(), batch.steps.len() + 1),
         opens_invariants any
     )]
     pub fn clear(&self) -> bool {
         proof_decl! { use_type_invariant(self); }
-        let (cleared, _claims, _batch) = verus_exec_expr!(clear_shared_batch(
+        let (cleared, _claims, _batch, _retired) = verus_exec_expr!(clear_shared_batch(
             &self.consumer,
             &self.access,
-            Tracked(read)
+            Tracked(read),
+            Tracked(extra)
         ));
-        proof_decl! { let ghost receipt = (_claims@, _batch@); }
-        proof_with! { |= Ghost(receipt) }
+        proof_decl! {
+            let tracked receipt = SharedDisposal {
+                claims: _claims@, batch: _batch@, queued: _retired.get(),
+            };
+        }
+        proof_with! { |= Tracked(receipt) }
         cleared
     }
 }
@@ -851,6 +1116,8 @@ impl<T> SinglePool<Box<T>> {
         requires shared.id() == self.queue_credential(), old(self).valid(),
         ensures
             checked_out@.on_ledger(old(self).ledger_id()),
+            checked_out@.single_progress(QueueRead::Shared(shared), old(self).batch_bound(), old(self).read_position(), final(self).read_position(),
+                old(self).buffered_positions(), final(self).buffered_positions()),
             checked_out@.remaining(old(self).buffered_occurrences(), final(self).buffered_occurrences()),
             final(self).valid(),
             final(self).queue_id() == old(self).queue_id(),
@@ -899,6 +1166,8 @@ impl<T> SinglePool<Box<T>> {
         requires shared.id() == self.queue_credential(), old(self).valid(), call_requires(init, ()),
         ensures
             observed@.checkout.on_ledger(old(self).ledger_id()),
+            observed@.checkout.single_progress(QueueRead::Shared(shared), old(self).batch_bound(), old(self).read_position(), final(self).read_position(),
+                old(self).buffered_positions(), final(self).buffered_positions()),
             observed@.checkout.remaining(old(self).buffered_occurrences(), final(self).buffered_occurrences()),
             final(self).valid(),
             final(self).queue_id() == old(self).queue_id(),
@@ -916,6 +1185,8 @@ impl<T> SinglePool<Box<T>> {
             guard.return_recycler().ledger_id() == old(self).ledger_id(),
             guard.return_recycler().queue_credential() == old(self).queue_credential(),
             guard.occurrence_id() == Some(observed@.selected.occurrence().id),
+            guard.custody_token() == Some(observed@.selected),
+            observed@.hit.is_some() ==> guard.custody_token() == observed@.checkout.item,
             observed@.hit.is_none() ==> call_ensures(init, (), *guard.boxed().unwrap()),
     )]
     #[inline]
@@ -952,9 +1223,9 @@ impl<T> SinglePool<Box<T>> {
 #[verus_verify]
 impl<T> SharedPool<Box<T>> {
     #[verus_spec(result =>
-        with Tracked(shared): Tracked<&QueueShared> -> checked_out: Ghost<CheckoutReceipt<Box<T>>>
+        with Tracked(shared): Tracked<&QueueShared>, Tracked(extra): Tracked<Option<&QueuePass>> -> checked_out: Ghost<CheckoutReceipt<Box<T>>>
 
-        requires shared.id() == self.queue_credential(),
+        requires shared.id() == self.queue_credential(), self.permits(extra),
         ensures
             checked_out@.on_ledger(self.ledger_id()),
 
@@ -970,11 +1241,12 @@ impl<T> SharedPool<Box<T>> {
     )]
     #[inline]
     pub(super) fn take_with_reset(&self, reset: Reset<T>) -> Option<Pooled<T>> {
-        proof_decl! { let tracked checkout; }
+        proof_decl! { let tracked polled; }
         let item = {
-            proof_with! { Tracked(QueueRead::Shared(shared)) => Tracked(checkout) }
+            proof_with! { Tracked(QueueRead::Shared(shared)), Tracked(extra), Tracked(None) => Tracked(polled) }
             self.take()
         };
+        proof_decl! { let tracked checkout = polled.0; }
         proof_decl! { let ghost checked_out = checkout; }
         let result = match item {
             Some(boxed) => {
@@ -993,8 +1265,8 @@ impl<T> SharedPool<Box<T>> {
     }
 
     #[verus_spec(guard =>
-        with Tracked(shared): Tracked<&QueueShared> -> observed: Ghost<FactoryReceipt<Box<T>>>
-        requires shared.id() == self.queue_credential(), call_requires(init, ()),
+        with Tracked(shared): Tracked<&QueueShared>, Tracked(extra): Tracked<Option<&QueuePass>> -> observed: Ghost<FactoryReceipt<Box<T>>>
+        requires shared.id() == self.queue_credential(), self.permits(extra), call_requires(init, ()),
         ensures
             observed@.checkout.on_ledger(self.ledger_id()),
 
@@ -1006,6 +1278,8 @@ impl<T> SharedPool<Box<T>> {
             guard.return_recycler().ledger_id() == self.ledger_id(),
             guard.return_recycler().queue_credential() == self.queue_credential(),
             guard.occurrence_id() == Some(observed@.selected.occurrence().id),
+            guard.custody_token() == Some(observed@.selected),
+            observed@.hit.is_some() ==> guard.custody_token() == observed@.checkout.item,
             observed@.hit.is_none() ==> call_ensures(init, (), *guard.boxed().unwrap()),
     )]
     #[inline]
@@ -1014,11 +1288,12 @@ impl<T> SharedPool<Box<T>> {
         init: impl FnOnce() -> T,
         reset: Reset<T>,
     ) -> Pooled<T> {
-        proof_decl! { let tracked checkout; }
+        proof_decl! { let tracked polled; }
         let item = {
-            proof_with! { Tracked(QueueRead::Shared(shared)) => Tracked(checkout) }
+            proof_with! { Tracked(QueueRead::Shared(shared)), Tracked(extra), Tracked(None) => Tracked(polled) }
             self.take()
         };
+        proof_decl! { let tracked checkout = polled.0; }
         proof_decl! { let ghost hit = item; }
         let boxed = match item {
             Some(boxed) => boxed,

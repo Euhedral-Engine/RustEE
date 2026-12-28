@@ -185,7 +185,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         expose_pred(key, state);
         reveal(life_inv);
         reveal(ledger_inv);
-        let tracked (((ledger_window, right_specs), (activated, (mut win_log, Ghost(items)))),
+        let tracked (((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (mut win_log, Ghost(items)))),
             (counters, life_state)) = state;
         let ghost life = Life::from_parts(life_state.0);
         life_state.1.1.agree(reader);
@@ -218,7 +218,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         let tracked snap_out = window_log_snapshot(&mut win_log, &self.win_log, cur);
 
         let tracked new_state = (
-            ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
+            ((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (win_log, Ghost(items)))),
             (counters, life_state),
         );
         expose_pred(key, new_state);
@@ -615,6 +615,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         ensures
             BoundedMpPred::inv(self.key(), out.0),
             read_cred matches Some(rc) ==> !(*rc is Fresh),
+            read_cred matches Some(rc) ==> rc.within_tail(old(reader)@.ticket + 1),
             final(reader).id() == old(reader).id(),
             !final(reader)@.parked,
             !final(reader)@.claimed(),
@@ -630,7 +631,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         expose_pred(key, (rest.0, (rest.1.0, (before_parts, rest.1.1))));
         reveal(life_inv);
         reveal(ledger_inv);
-        let tracked (((ledger_window, right_specs), (activated, (mut win_log, Ghost(items)))),
+        let tracked (((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (mut win_log, Ghost(items)))),
             (counters, (mut life_reader, mut consumer_auth))) = rest;
         let tracked mut life = life;
         let ghost before = life;
@@ -646,6 +647,9 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         let ghost msg = before.message(pos).unwrap();
         assert(before.consumed < before.end);
         if let Some(rc) = read_cred {
+            if let QueueRead::Writer(writer) = rc {
+                writer.observe(&current);
+            }
             if let QueueRead::Fresh(fresh) = *rc {
                 fresh.id_is_instance();
                 if let Some(tok) = &activated {
@@ -689,7 +693,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         ThreadView::contains_trans(after, start, rp.seen);
 
         let tracked new_state: BoundedMpState<T, S> = (
-            ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
+            ((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (win_log, Ghost(items)))),
             (counters, (life.pack(), (life_reader, consumer_auth))),
         );
         assert(after.contains(S::parts_thread_view(parts))) by {
@@ -715,6 +719,27 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         };
         assert(ledger_inv(key, new_state.0, life)) by {
             reveal(ledger_inv);
+            if let Some(frontier) = current.value() {
+                assert forall|p: int| life.consumed <= p < life.end - (frontier.pending as int) implies {
+                    &&& !(#[trigger] life.state(p) is Claimed)
+                    &&& seen_at(life.points[key.life_key.index(p)], frontier.seen, life.stamp(p))
+                } by {
+                    assert(before.marks.contains_key(p));
+                    assert(!(before.state(p) is Claimed));
+                    if p == before.consumed {
+                        assert(life.marks.contains_key(p));
+                        assert(life.message(p) == before.message(p));
+                    } else {
+                        assert(life.marks[p] == before.marks[p]);
+                    }
+                    assert(life.stamp(p) == before.stamp(p));
+                    let slot = key.life_key.index(p);
+                    key.life_key.index_is_mod(p);
+                    let prior = before.points[slot];
+                    assert(prior.loc() == life.points[slot].loc());
+                    prior.get_timestamp_loc(life.points[slot], frontier.seen);
+                }
+            }
             assert forall|p: int|
                 #![trigger items.contains_key(p)]
                 #![trigger items[p]]
@@ -839,13 +864,14 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
                 S::link_vacancy(),
             ),
             out.4@.front_published_stamp.is_none() == out.1@.blocks_read(),
+            read_cred matches Some(rc) ==> (rc.visible(start) ==> rc.exhausted(reader@.ticket)),
     {
         self.expose_fields();
         let ghost key = self.key();
         expose_pred(key, (rest.0, (rest.1.0, (before_parts, rest.1.1))));
         reveal(life_inv);
         reveal(ledger_inv);
-        let tracked (((ledger_window, right_specs), (activated, (mut win_log, Ghost(items)))),
+        let tracked (((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (mut win_log, Ghost(items)))),
             (counters, (life_reader, consumer_auth))) = rest;
         consumer_auth.agree(reader);
         let ghost pos = life.consumed;
@@ -916,6 +942,20 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         } else {
             None
         };
+        if let Some(rc) = read_cred {
+            if let QueueRead::Writer(writer) = rc {
+                writer.observe(&current);
+                if let Some(frontier) = writer.progress() {
+                    if !frontier.pending && rc.visible(start) && pos < life.end {
+                        assert(!(life.state(pos) is Claimed));
+                        assert(!cur.blocks_read());
+                        assert(empty_stamp < life.stamp(pos));
+                        slot_pt.get_timestamp_monotonic(start, frontier.seen);
+                        assert(false);
+                    }
+                }
+            }
+        }
         let ghost empty_read = EmptyFrontRead {
             position: pos,
             slot_index: slot_idx,
@@ -934,7 +974,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         let tracked stop_snap = window_log_snapshot(&mut win_log, &self.win_log, cur);
 
         let tracked new_state: BoundedMpState<T, S> = (
-            ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
+            ((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (win_log, Ghost(items)))),
             (counters, (life.pack(), (life_reader, consumer_auth))),
         );
         expose_pred(key, new_state);
@@ -1047,6 +1087,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             prev_snap matches Some(ps) ==> ps.1@.producers_advance(out.1@.before),
             out.1@.item() == occ,
             out.3.occurrence() == occ,
+            out.3.removed_at(self.ledger_id(), out.1@.before.head),
             window_snap_valid(out.2, self.key().win_log),
             out.2.1@ == out.1@.after,
             out.2.1@.head == final(reader)@.ticket as nat,
@@ -1056,7 +1097,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         expose_pred(key, (rest.0, (rest.1.0, (before_parts, rest.1.1))));
         reveal(life_inv);
         reveal(ledger_inv);
-        let tracked (((mut ledger_window, mut right_specs), (activated, (mut win_log, Ghost(items)))),
+        let tracked (((mut ledger_window, mut right_specs), (((activated, current), (Ghost(history), mut recorded)), (mut win_log, Ghost(items)))),
             ((words, (logs, meta)), (mut life_reader, mut consumer_auth))) = rest;
         let tracked mut life = life;
         consumer_auth.agree(reader);
@@ -1090,11 +1131,11 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             slots: before_win.slots.drop_first(),
             ..before_win
         };
-        let tracked (Tracked(perm), Tracked(rem_ev)) = self.ledger.remove(
+        let tracked (Tracked(perm), Tracked(rem_ev), Tracked(exit)) = self.ledger.remove(
             after_win.identities_only(), occ.id, &mut ledger_window, &mut right_specs,
         );
         let tracked rem_cert = QueueEvent::from_token(rem_ev);
-        let tracked owned_occ = OwnsOccurrence::from_permission(perm, occ.value);
+
 
         assert(full_window(key, life, items).slots =~= after_win.slots) by {
             let fw = full_window(key, life, items);
@@ -1110,8 +1151,15 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         window_log_advance(win_log, self.win_log, before_win, after_win);
         let tracked next_snap = window_log_snapshot(&mut win_log, &self.win_log, after_win);
 
-        let ghost removal = Removal { before: before_win, after: after_win, removal: rem_cert };
+        history.dequeue(before_win, after_win);
+        let ghost history = history.remove();
+        assert(recorded.dom().contains(c as nat));
+        let tracked (ticket, (archive, live)) = recorded.tracked_remove(c as nat);
+        let tracked removed = (ticket.clone(), live.tracked_unwrap());
+        recorded.tracked_insert(c as nat, (ticket, (archive, None)));
+        let ghost removal = Removal { removed, history, before: before_win, after: after_win, removal: rem_cert };
         assert(removal.transfers(self.ledger_id(), self.queue_id(), self.capacity()));
+        let tracked owned_occ = OwnsOccurrence::from_permission(perm, occ.value, removed, exit);
 
         let ghost new_rp = ReaderProgress {
             ticket: c + 1,
@@ -1134,7 +1182,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         let tracked new_meta: CounterMeta = (Ghost(epoch_source), (Ghost(grant_tail), Ghost(new_tail_cover)));
 
         let tracked new_state: BoundedMpState<T, S> = (
-            ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
+            ((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (win_log, Ghost(items)))),
             ((words, (logs, new_meta)), (life.pack(), (life_reader, consumer_auth))),
         );
         assert(life_inv(key, new_state.1.1)) by {
@@ -1151,6 +1199,27 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         };
         assert(ledger_inv(key, new_state.0, life)) by {
             reveal(ledger_inv);
+            if let Some(frontier) = current.value() {
+                assert forall|p: int| life.consumed <= p < life.end - (frontier.pending as int) implies {
+                    &&& !(#[trigger] life.state(p) is Claimed)
+                    &&& seen_at(life.points[key.life_key.index(p)], frontier.seen, life.stamp(p))
+                } by {
+                    assert(before.marks.contains_key(p));
+                    assert(!(before.state(p) is Claimed));
+                    if p == before.consumed {
+                        assert(life.marks.contains_key(p));
+                        assert(life.message(p) == before.message(p));
+                    } else {
+                        assert(life.marks[p] == before.marks[p]);
+                    }
+                    assert(life.stamp(p) == before.stamp(p));
+                    let slot = key.life_key.index(p);
+                    key.life_key.index_is_mod(p);
+                    let prior = before.points[slot];
+                    assert(prior.loc() == life.points[slot].loc());
+                    prior.get_timestamp_loc(life.points[slot], frontier.seen);
+                }
+            }
             assert(activated.is_some()) by {
                 if activated.is_none() {
                     assert(before.consumed == 0 && before.end == 0);
@@ -1284,7 +1353,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         expose_pred(key, state);
         reveal(life_inv);
         reveal(ledger_inv);
-        let tracked (((ledger_window, right_specs), (activated, (mut win_log, Ghost(items)))),
+        let tracked (((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (mut win_log, Ghost(items)))),
             (counters, (life_parts, (mut life_reader, mut consumer_auth)))) = state;
         consumer_auth.agree(reader);
         let tracked mut life = Life::unpack(life_parts, self.life_instance.clone());
@@ -1340,7 +1409,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         assert(full_window(key, life, items) == before_win);
 
         let tracked new_state: BoundedMpState<T, S> = (
-            ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
+            ((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (win_log, Ghost(items)))),
             (counters, (life.pack(), (life_reader, consumer_auth))),
         );
         assert(life_inv(key, new_state.1.1)) by {
@@ -1361,6 +1430,27 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         };
         assert(ledger_inv(key, new_state.0, life)) by {
             reveal(ledger_inv);
+            if let Some(frontier) = current.value() {
+                assert forall|p: int| life.consumed <= p < life.end - (frontier.pending as int) implies {
+                    &&& !(#[trigger] life.state(p) is Claimed)
+                    &&& seen_at(life.points[key.life_key.index(p)], frontier.seen, life.stamp(p))
+                } by {
+                    assert(before.marks.contains_key(p));
+                    assert(!(before.state(p) is Claimed));
+                    if p == before.consumed {
+                        assert(life.marks.contains_key(p));
+                        assert(life.message(p) == before.message(p));
+                    } else {
+                        assert(life.marks[p] == before.marks[p]);
+                    }
+                    assert(life.stamp(p) == before.stamp(p));
+                    let slot = key.life_key.index(p);
+                    key.life_key.index_is_mod(p);
+                    let prior = before.points[slot];
+                    assert(prior.loc() == life.points[slot].loc());
+                    prior.get_timestamp_loc(life.points[slot], frontier.seen);
+                }
+            }
             assert forall|p: int|
                 #![trigger items.contains_key(p)]
                 #![trigger items[p]]

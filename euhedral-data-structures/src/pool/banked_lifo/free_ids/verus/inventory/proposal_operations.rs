@@ -11,7 +11,7 @@ use crate::pool::banked_lifo::trusted::SlotActor;
 use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState};
 use crate::pool::banked_lifo::trusted::id_model::{IdRelease, OccupationId};
 use crate::pool::banked_lifo::trusted::proposal_custody::{
-    ProposalCustody, ProposalSample, SponsoredProposal,
+    ProposalCustody, ProposalSample, ProposalState, SponsoredProposal,
 };
 use crate::pool::banked_lifo::trusted::refs_model::{RawRetainer, RecordDecrement};
 use crate::pool::banked_lifo::trusted::rejected_records::{RejectedHandoff, covers_handoff};
@@ -20,11 +20,80 @@ use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, SlotActorCata
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::ThreadView;
 
-use super::{Inventory, InventoryChange, Revision, bitmap_inventory};
+use super::{Inventory, InventoryChange, InventorySnapshot, Revision, bitmap_inventory, covered};
 
 verus! {
 
 broadcast use group_view_history;
+
+/// Settlement only removes one sponsor. Any still-live generation must
+/// pass to the installed book or to the surviving raw holders.
+proof fn preserve_coverage(
+    before: ProposalState, book: ProposalState,
+    before_handoffs: Map<nat, RejectedHandoff>, handed: Map<nat, RejectedHandoff>,
+    snapshot: InventorySnapshot, proposal: SponsoredProposal,
+)
+    requires
+        covered(before, before_handoffs, snapshot),
+        ProposalCustody::registry(before) == ProposalCustody::registry(book),
+        ProposalCustody::registry(book).0 == proposal.occupation().inventory,
+        ProposalCustody::active(before).dom().contains(proposal.actor().key()),
+        ProposalCustody::active(before)[proposal.actor().key()].0 == proposal.occupation(),
+        ProposalCustody::active(book) == ProposalCustody::active(before).remove(proposal.actor().key()),
+        {
+            let target = proposal.occupation();
+            let installed = ProposalCustody::installed(book);
+            let live = snapshot.occupations.get(target.index) == Some(target.birth);
+            &&& installed == ProposalCustody::installed(before) || (live
+                && installed.remove(target.index) == ProposalCustody::installed(before).remove(target.index))
+            &&& handed == before_handoffs || (live
+                && handed.remove(target.index) == before_handoffs.remove(target.index))
+            &&& live ==> {
+                ||| installed.dom().contains(target.index) && installed[target.index].occupation == target
+                ||| handed.dom().contains(target.index)
+                    && handed[target.index].instance_id() == ProposalCustody::registry(book).2
+                    && handed[target.index].value().binding.occupation == target
+            }
+        },
+    ensures covered(book, handed, snapshot),
+{
+    let old_offers = ProposalCustody::active(before);
+    let old_installed = ProposalCustody::installed(before);
+    let departing = proposal.actor().key();
+    let offers = ProposalCustody::active(book);
+    let installed = ProposalCustody::installed(book);
+    let registry = ProposalCustody::registry(book);
+    assert forall|id: nat| #[trigger] snapshot.occupations.dom().contains(id) implies {
+        let live = OccupationId { inventory: registry.0, index: id, birth: snapshot.occupations[id] };
+        ||| installed.dom().contains(id) && installed[id].occupation == live
+        ||| handed.dom().contains(id) && handed[id].instance_id() == registry.2
+            && handed[id].value().binding.occupation == live
+        ||| exists|key: nat| #[trigger] offers.dom().contains(key) && offers[key].0 == live
+    } by {
+        let live = OccupationId { inventory: registry.0, index: id, birth: snapshot.occupations[id] };
+        if live != proposal.occupation() {
+            assert(snapshot.occupations.get(id) == Some(live.birth));
+            if before_handoffs != handed {
+                assert(id != proposal.occupation().index);
+                assert(before_handoffs.remove(proposal.occupation().index).get(id) == before_handoffs.get(id));
+                assert(handed.remove(proposal.occupation().index).get(id) == handed.get(id));
+            }
+            assert(before_handoffs.get(id) == handed.get(id));
+            if installed != old_installed {
+                assert(id != proposal.occupation().index);
+                assert(old_installed.remove(proposal.occupation().index).get(id) == old_installed.get(id));
+                assert(installed.remove(proposal.occupation().index).get(id) == installed.get(id));
+            }
+            assert(old_installed.get(id) == installed.get(id));
+            if exists|key: nat| #[trigger] old_offers.dom().contains(key) && old_offers[key].0 == live {
+                let key = choose|key: nat| #[trigger] old_offers.dom().contains(key) && old_offers[key].0 == live;
+                assert(key != departing);
+                assert(offers.dom().contains(key) && offers[key].0 == live);
+            }
+        }
+    }
+    assert(covered(book, handed, snapshot));
+}
 
 impl Inventory {
     pub(in crate::pool::banked_lifo) proof fn reserve(
@@ -74,9 +143,12 @@ impl Inventory {
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked authority = claims.remove(observed.key());
             let origin = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };
-            let tracked mut book = state.1.1.tracked_take();
+            let tracked mut book = state.1.0.1.tracked_take();
             let roles = ProposalCustody::installed(book);
             let tracked proposal = ProposalCustody::lodge(&mut book, backing, origin, actor, authority);
+            ProposalCustody::observe(&book, &proposal);
+            assert(ProposalCustody::active(book).dom().contains(actor.key()));
+            assert(ProposalCustody::active(book)[actor.key()].0 == origin);
             assert(!roles.dom().contains(change.index())) by {
                 if roles.dom().contains(change.index()) {
                     assert(before.occupations.get(change.index()) == Some(roles[change.index()].occupation.birth));
@@ -84,7 +156,7 @@ impl Inventory {
                 }
             }
             assert(ProposalCustody::installed_live(book, state.0.value()));
-            state.1.1 = Some(book);
+            state.1.0.1 = Some(book);
             result = (word, observed, occupation, census, proposal);
         });
         result
@@ -119,8 +191,8 @@ impl Inventory {
             let tracked (Tracked(word), Tracked(observed)) =
                 self.machine.retire(change, occupation.value(), word, occupation, census, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
-            if state.1.1.is_some() {
-                let tracked mut book = state.1.1.tracked_take();
+            if state.1.0.1.is_some() {
+                let tracked mut book = state.1.0.1.tracked_take();
                 let roles = ProposalCustody::installed(book);
                 if roles.dom().contains(retired.index) {
                     assert(roles[retired.index].names(self.id(), retired.index));
@@ -128,7 +200,10 @@ impl Inventory {
                     assert(roles[retired.index].occupation == retired);
                 }
                 ProposalCustody::retire_installed(&mut book, retired, &observed);
-                state.1.1 = Some(book);
+                if state.1.1.dom().contains(retired.index) {
+                    let tracked _retired = state.1.1.tracked_remove(retired.index);
+                }
+                state.1.0.1 = Some(book);
             }
             result = (word, observed);
         });
@@ -167,6 +242,7 @@ impl Inventory {
             observed.book() == self.proposal_registry().unwrap().2,
             observed.parked() == parked.value(), observed.projects(catalog.capacity()),
             observed.in_first_positions(backing.1.0.value().first_positions),
+            observed.complete(backing.1.0.value().rejected),
             floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), Revision::of(observed.records())),
             proposal.is_some() ==> observed.holds(*proposal.unwrap()),
         opens_invariants [self.namespace()]
@@ -178,8 +254,34 @@ impl Inventory {
                 self.machine.earlier_sample(prior.key(), prior.value(), &state.0, prior);
             }
             let tracked sample = self.machine.sample_current(&state.0);
-            let tracked proposals = state.1.1.tracked_borrow();
+            let tracked proposals = state.1.0.1.tracked_borrow();
             observed = ProposalCustody::sampled_positions(proposals, backing, catalog, parked, sample, proposal);
+            let records = sample.value();
+            let rejected = backing.1.0.value().rejected;
+            if !observed.complete(rejected) {
+                let index = choose|index: nat| #[trigger] records.occupied.contains(index)
+                    && !observed.has_role(index, rejected);
+                let occupation = OccupationId { inventory: self.id(), index, birth: records.occupations[index] };
+                assert(records.occupations.dom().contains(index));
+                let pending = ProposalCustody::active(*proposals);
+                if exists|actor: nat| #[trigger] pending.dom().contains(actor) && pending[actor].0 == occupation {
+                    let actor = choose|actor: nat| #[trigger] pending.dom().contains(actor) && pending[actor].0 == occupation;
+                    assert(observed.pending().dom().contains(actor));
+                    assert(observed.pending()[actor] == occupation);
+                    assert(observed.positions().dom().contains((actor, 0nat)));
+                    assert(false);
+                }
+                assert(state.1.1.dom().contains(occupation.index));
+                let tracked origin = state.1.1.tracked_borrow(occupation.index);
+                let key = origin.key();
+                backing.0.handoff_position(key, origin.value(), &backing.1.0, origin);
+                assert(!rejected.dom().contains(key));
+                let tracked retired = backing.0.retired_handoff(key, &backing.1.0);
+                self.machine.earlier_sample(retired.key(), retired.value(), &state.0, retired);
+                assert(occupation.birth < retired.value().revision);
+                assert(!retired.value().occupied.contains(index));
+                assert(false);
+            }
         });
         observed
     }
@@ -208,10 +310,15 @@ impl Inventory {
     {
         let tracked actor;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            let tracked mut book = state.1.1.tracked_take();
+            let tracked mut book = state.1.0.1.tracked_take();
             self.match_live_occupation(&state.0, live);
+            let before = book;
+            let before_handoffs = state.1.1;
+            let snapshot = state.0.value();
+            ProposalCustody::observe(&book, &proposal);
             actor = ProposalCustody::install(&mut book, backing, proposal, head, cas, entered, returned, state.0.value());
-            state.1.1 = Some(book);
+            preserve_coverage(before, book, before_handoffs, state.1.1, snapshot, proposal);
+            state.1.0.1 = Some(book);
         });
         actor
     }
@@ -231,9 +338,19 @@ impl Inventory {
     {
         let tracked actor;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            let tracked mut book = state.1.1.tracked_take();
+            let tracked mut book = state.1.0.1.tracked_take();
+            let before = book;
+            let before_handoffs = state.1.1;
+            let snapshot = state.0.value();
+            ProposalCustody::observe(&book, &proposal);
+            let occupation = proposal.occupation();
+            if state.0.value().occupations.get(occupation.index) == Some(occupation.birth) {
+                state.1.1.tracked_insert(occupation.index, handoff.clone());
+                assert(state.1.1.remove(occupation.index) =~= before_handoffs.remove(occupation.index));
+            }
             actor = ProposalCustody::transfer_rejected(&mut book, backing, proposal, handoff, decrement, retainer);
-            state.1.1 = Some(book);
+            preserve_coverage(before, book, before_handoffs, state.1.1, snapshot, proposal);
+            state.1.0.1 = Some(book);
         });
         actor
     }
@@ -252,9 +369,19 @@ impl Inventory {
     {
         let tracked actor;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            let tracked mut book = state.1.1.tracked_take();
+            let tracked mut book = state.1.0.1.tracked_take();
+            let before = book;
+            let before_handoffs = state.1.1;
+            let snapshot = state.0.value();
+            ProposalCustody::observe(&book, &proposal);
+            self.machine.earlier_sample(revision.key(), revision.value(), &state.0, revision);
+            let occupation = proposal.occupation();
+            assert(occupation.birth < revision.value().revision);
+            assert(!revision.value().occupied.contains(occupation.index));
+            assert(state.0.value().occupations.get(occupation.index) != Some(occupation.birth));
             actor = ProposalCustody::retire(&mut book, backing, proposal, ids, id, returned, revision, entered, finished);
-            state.1.1 = Some(book);
+            preserve_coverage(before, book, before_handoffs, state.1.1, snapshot, proposal);
+            state.1.0.1 = Some(book);
         });
         actor
     }
