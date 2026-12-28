@@ -1,6 +1,9 @@
 # How the trust is checked
 
-A Rust file in a crate that uses Verus has one of three classifications.
+The `verus_trust` source check classifies the Rust files it scans.
+It skips each member's `probes/` directory. The [probe runner](../../scripts/verus/probes.py)
+checks the [weak memory cases](../../euhedral-weak-memory/probes)
+separately, including examples that must fail verification.
 
 - `// verus: proven` marks source for the release checks. Verus checks the
   active implementations against their specifications. The separate
@@ -18,10 +21,32 @@ check the assumptions and whether each contract states the public behavior.
 
 | Label | What the check requires |
 | --- | --- |
-| proven | The generally allowed `#[verifier::...]` attributes switch nothing off (`rlimit`, `opaque`, `type_invariant`, `spinoff_prover`, `loop_isolation`, `accept_recursive_types`, `reject_recursive_types`); no `axiom` or `external...` attribute (rule "unchecked code"); no `assume` or `admit` (rule "assumption"); the general build switches are `#[cfg(verus_keep_ghost)]` and the lint-only `cfg_attr(not(doc), allow(...))` (rule "build switch"); `include!` is disallowed. Only the paired `#[cfg(test)]` and `#[path]` at the end of the file may mount its corresponding test from `tests/unit/`; the scoped attribute exceptions follow below; what only Verus compiles (a file in a `verus/` folder, or an item under the switch) is `spec` or `proof` code or inside `tokenized_state_machine!`, and a module under the switch is declared `mod name;`, never inline (rule "Verus-only code"); outside `euhedral-weak-memory/src/`, each `vstd` path is one on an exact list, written whole with no brace group or glob but `vstd::prelude::*`, and neither `struct_with_invariants` nor `atomic_with_ghost` is used, so vstd's raw invariants and sequentially consistent atomics stay out (rule "vstd name"). |
+| proven | The general `#[verifier::...]` attributes are `rlimit`, `opaque`, `type_invariant`, `spinoff_prover`, `loop_isolation`, `accept_recursive_types` and `reject_recursive_types`. The check rejects `axiom`, `external...` attributes, `assume`, `admit` and `include!`. Build switches and proof-only code follow the restrictions below. |
 | trusted | Each file's SHA-256 appears in its crate's manifest. Additional rules check specific native dispatches and trusted declarations. |
 | plain | No `verus!`, no `verifier::` attribute, no `verus_keep_ghost`, no Verus crate (`vstd` and the like). |
-| any | The label is the exact first line; a misspelled label, or the marker on another line, is refused (rule "label"). |
+| any | A label must match the first line exactly. The check rejects a misspelled or misplaced marker. |
+
+## Code included in a proven file
+
+The general build switches are `#[cfg(verus_keep_ghost)]` and the
+lint-only `cfg_attr(not(doc), allow(...))`. An ordinary unit test uses
+`#[cfg(test)]` followed by its `#[path]` at the end of its module.
+The [queue core](../../euhedral-data-structures/src/queues/core.rs)
+also mounts the [pending publication caller](../../euhedral-data-structures/tests/unit/queues/core/pending.rs)
+under `#[cfg(verus_keep_ghost)]`. The check requires that exact mount
+once and a proven label on both files. Release verification includes
+the caller even when ordinary unit tests are disabled.
+
+Verus-only source in a `verus/` folder or under the ghost switch uses
+specifications, proofs or `tokenized_state_machine!`. Modules under that
+switch must have separate files with their own labels. Scoped exceptions
+have additional checks.
+
+Outside `euhedral-weak-memory/src/`, the check permits only listed
+`vstd` paths, written in full. It allows `vstd::prelude::*` and rejects
+other globs and brace groups. It also excludes `struct_with_invariants`
+and `atomic_with_ghost` to prevent use of raw invariants and sequentially
+consistent atomics from `vstd`.
 
 ## What the retry exceptions allow
 
