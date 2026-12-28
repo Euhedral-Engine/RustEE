@@ -115,6 +115,17 @@ impl<R, E, V> Life<R, E, V> {
         ensures Self::from_parts(self.spec_pack()) == self,
     {}
 
+    /// A repeat observation returns the original snapshot along with the
+    /// same linear permissions. Only the view used for the load can change.
+    pub(in crate::queues) proof fn repack_unchanged(tracked self, before: LifeParts<R, E, V>)
+        -> (tracked parts: LifeParts<R, E, V>)
+        requires self == Self::from_parts(before),
+        ensures parts == before,
+    {
+        ((Ghost(before.0.0@), (self.next, self.tickets)),
+            ((self.reader, (self.marks, self.shelved)), ((self.records, self.links), (self.vacant, self.points))))
+    }
+
     pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: LifeParts<R, E, V>)
         ensures parts == self.spec_pack(), Self::from_parts(parts) == self,
     {
