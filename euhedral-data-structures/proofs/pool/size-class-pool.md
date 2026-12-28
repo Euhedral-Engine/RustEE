@@ -345,14 +345,18 @@ exclusive, so the available suffix at that check cannot contain the
 removed slot. This also holds after closure, when the suffix is empty.
 
 If the check sees the admission revision, the same exclusion applies to
-the suffix that admission left available. For example, a sole worker
-pops twice from a known pair and rejoins. On two successes its edits
-have revisions one and two. The first check precedes the second edit,
-so it saw revision one. The older slot was still available then. The
-first pop must therefore have taken the newer slot. Conservation gives
-the older slot to the second pop. Both return the matching stamps, even
-when the payloads agree. A later check revision leaves room for a push
-to overtake an admitted pop.
+the suffix that admission left available. Every check is bounded by the
+current revision. Once all workers return, the latest joined edit has
+that revision, so its check cannot have seen a later edit.
+
+For example, a sole worker can pop once from a known pair and rejoin.
+On success the check and admission both have revision one. The older
+slot remains on top, so the pop took the newer slot and its stamp.
+If the worker pops twice before joining, the first check precedes the
+second edit. On two successes the checks saw revisions one and two.
+Conservation gives the older slot to the second pop. These results hold
+even when the payloads agree. During overlapping operations a later
+check revision leaves room for a push to overtake an admitted pop.
 
 At a private operation, each slot in the order carries an attachment that
 agrees with its live publication in the vault. The order has no duplicates

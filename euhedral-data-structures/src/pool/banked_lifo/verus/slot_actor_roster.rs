@@ -120,6 +120,7 @@ impl RosterGroup {
             access.valid(), access.private(), access.id() == self.id(),
             access.head_count() == self.head_count(),
             self.observation().revision == self.observation().edits,
+            self.observation().checked == self.observation().revision,
             access.orders() == self.observation().orders,
             forall|head: nat| head < self.head_count() ==>
                 #[trigger] access.count(head) == self.balance()(head) as nat,

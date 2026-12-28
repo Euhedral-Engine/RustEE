@@ -1570,16 +1570,19 @@ pub(super) fn drain_delivers_the_last_successful_push_first(older: u64, newer: u
     }
 }
 
-/// Join the sole worker after two pops. The first revision check precedes
-/// the second edit, so the first pop cannot have returned the surviving slot.
+/// Join after one or two pops. A final check cannot pass the joined revision.
+/// An earlier check must precede the same worker's next edit.
 #[verus_verify]
 #[verus_spec(out =>
     with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
-    ensures out.0.is_some() && out.1.is_some() ==> out == (Some(newer), Some(older)),
+    ensures
+        stop_after_first && out.0.is_some() ==> out == (Some(newer), None),
+        out.0.is_some() && out.1.is_some() ==> out == (Some(newer), Some(older)),
 )]
 pub(super) fn scoped_pop_returns_the_last_successful_push(
     older: u64,
     newer: u64,
+    stop_after_first: bool,
 ) -> (Option<u64>, Option<u64>) {
     proof_decl! { let tracked created; }
     let pool = {
@@ -1613,7 +1616,8 @@ pub(super) fn scoped_pop_returns_the_last_successful_push(
         assert(accepted.is_ok());
         assert(empty.order(0) =~= Seq::<u32>::empty());
         let ghost slot1 = receipt.slot.unwrap() as nat;
-        let ghost stamp1 = receipt.publication.unwrap().stamp();
+        let tracked initial_entry = receipt.publication.tracked_unwrap();
+        let ghost stamp1 = initial_entry.stamp();
         let ghost before = startup;
         let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
         pool.ready_after_update(cap, base, view@, before, startup);
@@ -1645,8 +1649,45 @@ pub(super) fn scoped_pop_returns_the_last_successful_push(
     proof_decl! {
         let ghost seen = access.observation();
         let ghost item = first_receipt.entry;
-        let tracked second_receipt;
     }
+    if stop_after_first {
+        proof! {
+            let tracked group = group.join(access);
+            let tracked finished = group.finish();
+            if first.is_some() {
+                assert(seen.checked == seen.revision == 1);
+                assert(seen.prior[0] =~= seq![slot2 as u32, slot1 as u32]);
+                assert(seen.orders[0] =~= seq![slot1 as u32]);
+                assert(seen.orders[0][0] == slot1 as u32);
+                assert(seen.orders[0].contains(slot1 as u32));
+                assert(finished.order(0) =~= seq![slot1 as u32]);
+                assert(finished.class_count(0) == 1);
+                let live = finished.live_entries();
+                let actual = item.unwrap().slot() as nat;
+                if !first_receipt.tagged() { assert(!seen.orders[0].contains(item.unwrap().slot())); }
+                assert(actual != slot1);
+                let key = (0nat, Some((actual, item.unwrap().stamp(), first.unwrap())));
+                assert(tally(live, key) == -1 + if key == (0nat, Some((slot2, stamp2, newer))) { 1int } else { 0int });
+                assert(actual == slot2);
+                assert(item.unwrap().stamp() == stamp2);
+                if stamp1 == stamp2 {
+                    first_receipt.entry.tracked_borrow().agrees_with_publication(&initial_entry);
+                    assert(false);
+                }
+                assert(first == Some(newer));
+                assert(tally(live, (0, Some((slot1, stamp1, older)))) == 1);
+                assert(live.dom().contains(slot1));
+                assert(live[slot1] == (stamp1, 0nat, older));
+                assert(finished.class_slots(0).contains(slot1));
+                assert(finished.class_slots(0).remove(slot1).len() == 0);
+                assert(finished.class_slots(0).remove(slot1).is_empty());
+                assert(finished.class_slots(0) =~= set![slot1]);
+                assert(finished.ordered(0));
+            }
+        }
+        return (first, None);
+    }
+    proof_decl! { let tracked second_receipt; }
     let second = {
         proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(first_receipt.rights) => Tracked(second_receipt) }
         pool.pop(0)
@@ -1657,6 +1698,7 @@ pub(super) fn scoped_pop_returns_the_last_successful_push(
         let tracked finished = group.finish();
         if first.is_some() && second.is_some() {
             assert(seen.revision == 1 && seen2.revision == 2);
+            assert(seen2.checked == seen2.revision);
             assert(seen.prior[0] =~= seq![slot2 as u32, slot1 as u32]);
             assert(seen.orders[0] =~= seq![slot1 as u32]);
             assert(seen2.orders[0].len() == 0);

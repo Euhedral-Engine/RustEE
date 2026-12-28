@@ -528,6 +528,7 @@ tokenized_state_machine! {
                 remove group -= Some((0nat, base));
                 birds_eye let observed = pre.orders;
                 assert joined.revision == joined.edits;
+                assert joined.checked == joined.revision;
                 assert joined.orders == observed;
                 add private_order += Some(observed);
                 add private_count += Some(Map::new(Set::<nat>::range(0, pre.head_count), |k: nat| base(k) as nat));
