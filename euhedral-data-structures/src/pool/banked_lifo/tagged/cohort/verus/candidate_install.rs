@@ -115,7 +115,6 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
         },
     ensures
         BackingPred::inv(backing_key, *final(backing)),
-        action == CohortAction::Push ==> edit.access.unwrap().installed(moved.1.access.unwrap(), key.16.1, slot),
         moved.0.0 == actors.0 && moved.0.1.instance_id() == key.16.2,
         moved.0.1.value().is_some(),
         {
@@ -125,7 +124,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
             &&& records_order(held, key.16.1, updated.available_order())
             &&& held.1.dom().len() == next.0
         },
-        moved.1.for_transition(action, key.16.0, key.2, key.16.1, effect, previous.0 as nat, edit.access),
+        moved.1.for_transition(action, key.16.0, key.2, key.16.1, effect, previous.0 as nat, edit.access, slot),
         moved.2 == if action == CohortAction::Remove { Some(loan.unwrap().1.actor()) } else { None },
         loan.is_some() ==> CandidateLoan::installation_witness(loan.unwrap().1.occupation(), head, cas, entered, returned),
     opens_invariants edit.namespaces().union(
@@ -162,7 +161,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     let tracked (actors, moved) = move_cohort_actors(action, (key.16.0, key.16.1, key.16.2), key.4, cohort_encoding(key.2), previous, next,
         slot, raw, head.namespace(), backing_ns, effect, prior_chain, updated, actors, edit, ready_actor, actor_credit, &mut backing.1.1.0.1);
     BackingPred::seal_rejected_census(*backing);
-    moved.project_transition(action, key.16.0, key.2, key.16.1, effect, previous.0 as nat, prior_access);
+    moved.project_transition(action, key.16.0, key.2, key.16.1, effect, previous.0 as nat, prior_access, slot);
     let prior = before.1.1.0.1.value();
     let after = backing.1.1.0.1.value();
     if moved.enrolled.is_some() {

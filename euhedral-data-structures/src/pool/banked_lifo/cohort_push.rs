@@ -220,7 +220,8 @@ impl BankedLifo {
         proof_decl! {
             if result.is_ok() {
                 changed.8.project_transition(CohortAction::Push, self.slot_actor_id(), self.capacity(),
-                    head.fast.tagged.actor_registration().1, changed.4.unwrap(), previous.0 as nat, prior_access);
+                    head.fast.tagged.actor_registration().1, changed.4.unwrap(), previous.0 as nat, prior_access,
+                    changed.0.roots.unwrap().1.value().tip.0);
             }
             let tracked receipt = (changed.0, changed.1, changed.3, changed.5, changed.6, changed.8, changed.9);
         }

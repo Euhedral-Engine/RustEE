@@ -193,7 +193,8 @@ impl TaggedHead {
             if result.is_ok() {
                 &&& evidence@.1.is_none() && evidence@.3.is_none() && evidence@.4.is_some() && evidence@.5.is_none()
                 &&& evidence@.8.for_transition(action, self.actor_registration().0, self.capacity(),
-                    self.actor_registration().1, evidence@.4.unwrap(), previous.0 as nat, actor_edit.access)
+                    self.actor_registration().1, evidence@.4.unwrap(), previous.0 as nat, actor_edit.access,
+                    evidence@.0.roots.unwrap().1.value().tip.0)
             } else {
                 evidence@.1 == proposal && evidence@.2.is_none() && evidence@.3 == Some(edit) && evidence@.4.is_none()
                     && evidence@.5 == if push_pin.is_some() { Some(push_pin.unwrap().1) } else { None }
@@ -262,8 +263,6 @@ impl TaggedHead {
                 &&& prior.value().tip_describes(encoding, (self.directory(), self.capacity()), previous)
                 &&& following.value().tip_describes(encoding, (self.directory(), self.capacity()), next)
                 &&& edit.observed.is_some() ==> edit.observed.unwrap().value().tip == prior.value().tip
-                &&& action == CohortAction::Push ==> actor_edit.access.unwrap().installed(
-                    evidence@.8.access.unwrap(), self.actor_registration().1, following.value().tip.0)
                 &&& action == CohortAction::Push ==> following.value().tip.1 == Some(edit.owner.unwrap().publication())
                 &&& (action == CohortAction::Admit || action == CohortAction::Drain) ==>
                     following.value().tip == prior.value().tip

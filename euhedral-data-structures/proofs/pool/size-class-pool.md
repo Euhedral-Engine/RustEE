@@ -338,6 +338,22 @@ that its slot was absent from the previous available order and that this
 order remains a suffix. If the slot is still available immediately after
 the push, it must be first.
 
+For a scoped pop the tagged update identifies the previous first slot.
+A cohort pop checks the head again while it owns the removed link. The
+check records the revision in `checked` and adds no edit. A link owner is
+exclusive, so the available suffix at that check cannot contain the
+removed slot. This also holds after closure, when the suffix is empty.
+
+If the check sees the admission revision, the same exclusion applies to
+the suffix that admission left available. For example, a sole worker
+pops twice from a known pair and rejoins. On two successes its edits
+have revisions one and two. The first check precedes the second edit,
+so it saw revision one. The older slot was still available then. The
+first pop must therefore have taken the newer slot. Conservation gives
+the older slot to the second pop. Both return the matching stamps, even
+when the payloads agree. A later check revision leaves room for a push
+to overtake an admitted pop.
+
 At a private operation, each slot in the order carries an attachment that
 agrees with its live publication in the vault. The order has no duplicates
 and its length matches the class population, so it covers the whole class.
@@ -350,6 +366,12 @@ the pop and drain paths. Two workers can compare their installation
 receipts at join to identify the latest of two pushes. With handoffs,
 three equal values installed in sequence give the third stamp on the
 first pop, the second on the next pop and the first on the final drain.
+
+The [two-pop client](../../tests/unit/pool/size_class_pool/public_clients.rs)
+also starts from any ready private class holding a known pair in that
+order. Both pops succeed with the expected slots, stamps and values.
+The client places no bound on earlier calls and uses the same contract
+for a class that has already switched to cohort mode.
 
 System-wide lock-free progress and the runtime unwind handoff into
 `DrainGuard::drop` remain outside the current Verus model.

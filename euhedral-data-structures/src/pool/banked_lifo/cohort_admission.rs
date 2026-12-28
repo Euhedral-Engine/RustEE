@@ -169,7 +169,8 @@ impl BankedLifo {
         proof_decl! {
             if result.is_ok() {
                 changed.8.project_transition(CohortAction::Admit, self.slot_actor_id(), self.capacity(),
-                    head.fast.tagged.actor_registration().1, changed.4.unwrap(), prior.0 as nat, prior_access);
+                    head.fast.tagged.actor_registration().1, changed.4.unwrap(), prior.0 as nat, prior_access,
+                    changed.0.roots.unwrap().1.value().tip.0);
             }
             let tracked member = if changed.4.is_some() { changed.4.tracked_unwrap().pop } else { None };
             access.put_back(changed.8.access.tracked_unwrap());
@@ -292,7 +293,8 @@ impl BankedLifo {
         proof_decl! {
             if result.is_ok() {
                 changed.8.project_transition(CohortAction::Drain, self.slot_actor_id(), self.capacity(),
-                    head.fast.tagged.actor_registration().1, changed.4.unwrap(), prior.0 as nat, prior_access);
+                    head.fast.tagged.actor_registration().1, changed.4.unwrap(), prior.0 as nat, prior_access,
+                    changed.0.roots.unwrap().1.value().tip.0);
             }
             let tracked drain = if changed.4.is_some() { changed.4.tracked_unwrap().drain } else { None };
             access.put_back(changed.8.access.tracked_unwrap());

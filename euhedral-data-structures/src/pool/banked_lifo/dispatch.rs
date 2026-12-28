@@ -19,6 +19,7 @@ use super::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
 use super::trusted::{
     ActorPhase, BankedReady, LinkOwner, RawActorRight, RosterInvariant, SlotActor,
+    create_open_invariant_credit,
 };
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, END, FROZEN};
@@ -337,6 +338,9 @@ impl BankedLifo {
                 &&& old(access).advanced(*final(access), head.actor_ordinal(), -1int)
                 &&& old(access).scoped() && used_tagged_pop(receipt@.1@) ==>
                     final(access).observation().prior[head.actor_ordinal()][0] == result.unwrap()
+                &&& old(access).scoped() && !used_tagged_pop(receipt@.1@)
+                    && final(access).observation().revision == final(access).observation().checked ==>
+                    !final(access).observation().orders[head.actor_ordinal()].contains(result.unwrap())
                 &&& removed_tips(receipt@.1@) == (result.unwrap(), receipt@.0.unwrap().0.write.value().successor)
                 &&& self.holds_slot(result.unwrap(), receipt@.0.unwrap(),
                     ActorPhase::Returning(result.unwrap()), final(view)@)
@@ -382,13 +386,22 @@ impl BankedLifo {
         }
         let result = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(step.2.tracked_borrow()),
-            Tracked(roster), Ghost(link_ns), Tracked(access) => Tracked(outcome) }
+            Tracked(roster), Ghost(link_ns), Tracked(&mut *access) => Tracked(outcome) }
             self.pop_cohort(head)
         };
         proof_decl! {
             let ghost fallback = CohortPopFallback { word: tagged, ready: active, entered, outcome };
             let ghost popped = Popped { tagged: step, checked, fallback: Some(fallback) };
-            let tracked receipt = (outcome.custody, Ghost(popped));
+            let tracked custody = if result.is_some() && access.scoped() {
+                let tracked (mut owner, actor, raw) = outcome.custody.tracked_unwrap();
+                head.fast.tagged.inspect_removed(
+                    access, result.unwrap(), &mut owner, view@, create_open_invariant_credit(),
+                );
+                Some((owner, actor, raw))
+            } else {
+                outcome.custody
+            };
+            let tracked receipt = (custody, Ghost(popped));
         }
         proof_with! { |= Tracked(receipt) }
         result

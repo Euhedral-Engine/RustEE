@@ -3,8 +3,8 @@
 //! Checked external-style public clients for SizeClassPool starting strictly from public constructors.
 
 use crate::pool::size_class_pool::{
-    CreditRequest, LedgerKey, SizeClassPool, SizeClassPoolCapacityError, SizeClassPoolGroup,
-    class_slots_of, tally,
+    CreditRequest, LedgerKey, SizeClassPool, SizeClassPoolAccess, SizeClassPoolCapacityError,
+    SizeClassPoolGroup, SizeClassPoolInitial, class_slots_of, tally,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
@@ -1431,6 +1431,39 @@ pub(super) fn pop_returns_the_last_successful_push(
         let ghost slot2 = receipt.slot.unwrap() as nat;
         let ghost stamp2 = receipt.publication.unwrap().stamp();
         assert(access.order(0) =~= seq![slot2 as u32, slot1 as u32]);
+    }
+    proof_with! {
+        Ghost(cap), Ghost(base), Tracked(view), Tracked(startup), Tracked(access),
+        Ghost((slot1, stamp1, older)), Ghost((slot2, stamp2, newer))
+    }
+    pop_installed_pair(&pool)
+}
+
+/// Start at any installed pair, including a class that has already switched
+/// to cohort mode. Prior operation count and selector state are unrestricted.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(cap): Ghost<usize>, Ghost(base): Ghost<int>, Tracked(current): Tracked<ViewSeen>,
+        Tracked(start): Tracked<SizeClassPoolInitial>, Tracked(held): Tracked<SizeClassPoolAccess>,
+        Ghost(first_entry): Ghost<(nat, nat, u64)>, Ghost(last_entry): Ghost<(nat, nat, u64)>
+    requires
+        pool.ready(cap, base, current@, start), pool.can_issue_credit(base, start),
+        held.valid(), held.private(), held.vault_id() == pool.vault_id(),
+        held.roster_id() == pool.slot_actor_id(), held.classes() == 2, held.capacity() == pool.slots(),
+        held.ordered(0),
+        first_entry.0 < pool.slots(), last_entry.0 < pool.slots(), pool.slots() <= u32::MAX,
+        held.order(0) == seq![last_entry.0 as u32, first_entry.0 as u32],
+        held.live_entries()[first_entry.0] == (first_entry.1, 0nat, first_entry.2),
+        held.live_entries()[last_entry.0] == (last_entry.1, 0nat, last_entry.2),
+    ensures out == (Some(last_entry.2), Some(first_entry.2)),
+)]
+pub(super) fn pop_installed_pair(pool: &SizeClassPool<2>) -> (Option<u64>, Option<u64>) {
+    proof_decl! {
+        let tracked mut view = current;
+        let tracked mut startup = start;
+        let tracked mut access = held;
+        let ghost (slot1, stamp1, older) = first_entry;
+        let ghost (slot2, stamp2, newer) = last_entry;
         let ghost before = startup;
         let tracked rights = pool.issue_return_rights(base, &mut startup, 2);
         pool.ready_after_update(cap, base, view@, before, startup);
@@ -1442,6 +1475,7 @@ pub(super) fn pop_returns_the_last_successful_push(
     };
     proof_decl! {
         assert(first == Some(newer));
+        assert(first_receipt.entry.unwrap().slot() == slot2);
         assert(first_receipt.entry.unwrap().stamp() == stamp2);
         assert(access.order(0) =~= seq![slot1 as u32]);
         let tracked second_receipt;
@@ -1452,6 +1486,7 @@ pub(super) fn pop_returns_the_last_successful_push(
     };
     proof_decl! {
         assert(second == Some(older));
+        assert(second_receipt.entry.unwrap().slot() == slot1);
         assert(second_receipt.entry.unwrap().stamp() == stamp1);
         assert(access.order(0).len() == 0);
     }
@@ -1533,4 +1568,116 @@ pub(super) fn drain_delivers_the_last_successful_push_first(older: u64, newer: u
         assert(drain.delivered =~= seq![newer, older]);
         assert(access.order(0).len() == 0);
     }
+}
+
+/// Join the sole worker after two pops. The first revision check precedes
+/// the second edit, so the first pop cannot have returned the surviving slot.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    ensures out.0.is_some() && out.1.is_some() ==> out == (Some(newer), Some(older)),
+)]
+pub(super) fn scoped_pop_returns_the_last_successful_push(
+    older: u64,
+    newer: u64,
+) -> (Option<u64>, Option<u64>) {
+    proof_decl! { let tracked created; }
+    let pool = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(created) }
+        SizeClassPool::<2>::new()
+    };
+    proof_decl! {
+        let ghost cap = SizeClassPool::<2>::DEFAULT_MAX_ENTRIES;
+        let tracked (mut view, mut startup) = created;
+        pool.project_started(cap, base, view@, startup);
+        let ghost before_take = startup;
+        let tracked mut access = startup.take_access();
+        assert(access.class_slots(0) =~= Set::empty());
+        access.class_count_zero_iff_empty(0);
+        let ghost empty = access;
+        pool.ready_after_take_access(cap, base, view@, before_take, startup);
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(0, older)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        assert(empty.order(0) =~= Seq::<u32>::empty());
+        let ghost slot1 = receipt.slot.unwrap() as nat;
+        let ghost stamp1 = receipt.publication.unwrap().stamp();
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(0, newer)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        let ghost slot2 = receipt.slot.unwrap() as nat;
+        let ghost stamp2 = receipt.publication.unwrap().stamp();
+        assert(access.order(0) =~= seq![slot2 as u32, slot1 as u32]);
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 2);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked (group, mut access) = access.start_scope().fork();
+        let tracked first_receipt;
+    }
+    let first = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(first_receipt) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        let ghost seen = access.observation();
+        let ghost item = first_receipt.entry;
+        let tracked second_receipt;
+    }
+    let second = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(first_receipt.rights) => Tracked(second_receipt) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        let ghost seen2 = access.observation();
+        let tracked group = group.join(access);
+        let tracked finished = group.finish();
+        if first.is_some() && second.is_some() {
+            assert(seen.revision == 1 && seen2.revision == 2);
+            assert(seen.prior[0] =~= seq![slot2 as u32, slot1 as u32]);
+            assert(seen.orders[0] =~= seq![slot1 as u32]);
+            assert(seen2.orders[0].len() == 0);
+            assert(finished.class_count(0) == 0);
+            finished.class_count_zero_iff_empty(0);
+            let ghost live = finished.live_entries();
+            assert(tally(live, (0, Some((slot1, stamp1, older)))) == 0);
+            assert(tally(live, (0, Some((slot2, stamp2, newer)))) == 0);
+            assert(seen.checked == seen.revision);
+            if !first_receipt.tagged() { assert(!seen.orders[0].contains(item.unwrap().slot())); }
+            assert(item.unwrap().slot() == slot2 as u32);
+            assert(item.unwrap().stamp() == stamp2);
+            assert(first == Some(newer));
+            assert(second_receipt.entry.unwrap().slot() == slot1 as u32);
+            assert(second_receipt.entry.unwrap().stamp() == stamp1);
+            assert(second == Some(older));
+            let tracked mut newest = first_receipt.entry.tracked_unwrap();
+            let tracked oldest = second_receipt.entry.tracked_unwrap();
+            newest.distinct_from(&oldest);
+            assert(stamp2 != stamp1);
+        }
+    }
+    (first, second)
 }

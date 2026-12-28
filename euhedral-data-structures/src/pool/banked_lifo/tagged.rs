@@ -2,11 +2,9 @@
 //! Shared tagged-head state and construction.
 
 #[cfg(verus_keep_ghost)]
-use super::dispatch::{RosterAccess, slot_attachment};
+use super::dispatch::{OrderObservation, RosterAccess, slot_attachment};
 #[cfg(verus_keep_ghost)]
 use super::encoding::Encoding;
-#[cfg(verus_keep_ghost)]
-use super::trusted::LinkOwner;
 use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
 use super::trusted::active_chain::{RootChain, pristine};
@@ -22,6 +20,8 @@ use super::trusted::{
     Activation, ChainStorage, CohortRoots, EpochRegistration, GateModel, HeldActors, LinkDirectory,
     Published, RootChainStorage, StampLog,
 };
+#[cfg(verus_keep_ghost)]
+use super::trusted::{LinkOwner, owns_write};
 #[cfg(verus_keep_ghost)]
 use super::word::END;
 #[cfg(verus_keep_ghost)]
@@ -41,6 +41,8 @@ use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::UniqueValueToken;
 
 mod cohort;
 #[cfg(verus_keep_ghost)]
@@ -286,6 +288,89 @@ proof fn project_suffix(
         let tracked ticket = owners.tracked_borrow(slot).payload.tracked_borrow();
         attachment.identify(slot, ticket.value(), live, ticket);
         assert(false);
+    }
+}
+
+proof fn exclude_removed(
+    directory: LinkDirectory, order: Seq<u32>, shape: OwnedChain, view: ThreadView,
+    tracked owners: &Map<nat, LinkOwner>, slot: u32, tracked owner: &mut LinkOwner, returned: ThreadView,
+)
+    requires
+        *owners == shape.owners, shape.valid(directory, view),
+        order.len() <= shape.order.len(),
+        order == shape.order.skip(shape.order.len() - order.len()),
+        owns_write(directory, slot as nat, *old(owner), returned),
+    ensures !order.contains(slot), *final(owner) == *old(owner),
+{
+    if order.contains(slot) {
+        let i = choose|i: int| 0 <= i < order.len() && order[i] == slot;
+        assert(shape.order[i + shape.order.len() - order.len()] == slot);
+        assert(shape.order.contains(slot));
+        assert(owners.dom().contains(slot as nat));
+        let tracked other = owners.tracked_borrow(slot as nat);
+        assert(owns_write(directory, slot as nat, *other, view));
+        assert(owner.write.instance_id() == other.write.instance_id());
+        owner.write.unique(&other.write);
+        assert(false);
+    }
+}
+
+impl TaggedHead {
+    /// Check the available suffix against the link held after the physical removal.
+    /// A concurrent edit can change this suffix after the count reservation.
+    pub(super) proof fn inspect_removed(
+        tracked &self, tracked access: &mut RosterAccess, slot: u32,
+        tracked owner: &mut LinkOwner, returned: ThreadView, tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(), old(access).valid(), old(access).scoped(),
+            old(access).id() == self.actor_registration().0,
+            owns_write(self.directory(), slot as nat, *old(owner), returned),
+        ensures
+            *final(owner) == *old(owner),
+            old(access).same_mode(*final(access)), old(access).changes() == final(access).changes(),
+            ({
+                let checked = final(access).observation().checked;
+                let seen = old(access).observation();
+                &&& seen.revision <= checked
+                &&& final(access).observation() == (OrderObservation { checked, ..seen })
+                &&& seen.revision == checked ==> !seen.orders[self.actor_registration().1].contains(slot)
+            }),
+        opens_invariants [self.namespace()]
+    {
+        let key = self.invariant@.constant();
+        let head = key.16.1;
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
+            let tracked ((tagged, cohort), (storage, mut stored)) = contents;
+            let tracked actors = storage.take(stored.value().unwrap(), &mut stored);
+            let order = actors.3.value();
+            access.inspect_order(head, &actors.3);
+            storage.put(actors, &mut stored, actors);
+            let tracked (point, (ledger, mut links)) = tagged;
+            let tracked (root, ((mut rooted, started), records)) = cohort;
+            if links.value().is_some() {
+                let ghost chain = links.value().unwrap();
+                let view = point.hist().thread_view(last_of(point, key.1));
+                let tracked owners = self.chain_storage.borrow().take(chain, &mut links);
+                assert(chain.order.skip(0) =~= order);
+                exclude_removed(key.5, order, chain, view, &owners, slot, owner, returned);
+                self.chain_storage.borrow().put(chain, &mut links, owners);
+            } else if order.len() > 0 {
+                let ghost shape = rooted.value().unwrap();
+                let view = root.hist().thread_view(last_of(root, key.8));
+                let word = root.hist().value(last_of(root, key.8));
+                let encoding = cohort_encoding(key.2);
+                assert(word != UNINITIALIZED);
+                let pair = choose|p: (u32, usize)| encoding.valid(p.0, p.1)
+                    && #[trigger] encoding.word(p.0, p.1) == word && chain_at_pair(key, shape, records.value(), p, view);
+                assert(shape.active.is_some());
+                let tracked current = self.rooted_chain.borrow().take(shape, &mut rooted);
+                let tracked chain = &current.active.tracked_borrow().chain;
+                exclude_removed(key.5, order, *chain, view, &chain.owners, slot, owner, returned);
+                self.rooted_chain.borrow().put(shape, &mut rooted, current);
+            }
+            contents = (((point, (ledger, links)), (root, ((rooted, started), records))), (storage, stored));
+        });
     }
 }
 

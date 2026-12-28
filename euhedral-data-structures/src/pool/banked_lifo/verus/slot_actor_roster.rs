@@ -64,7 +64,7 @@ impl RosterGroup {
         ensures
             group.valid(), group.active() == 0, group.id() == source.id(),
             group.head_count() == source.head_count(),
-            group.observation() == (OrderObservation { edits: 0, revision: 0, orders: source.orders(), prior: source.orders(), author: 0 }),
+            group.observation() == (OrderObservation { edits: 0, revision: 0, checked: 0, orders: source.orders(), prior: source.orders(), author: 0 }),
             forall|head: nat| head < source.head_count() ==> #[trigger] group.balance()(head) == source.count(head),
     {
         let tracked RosterAccess { instance, private, orders, .. } = source;
@@ -212,6 +212,31 @@ impl RosterAccess {
         self.instance.order_agrees(head, self.orders(), stored.value(), stored, self.orders.tracked_borrow());
     }
 
+    pub(in crate::pool::banked_lifo) proof fn inspect_order(
+        tracked &mut self, head: nat, tracked stored: &slot_actors::orders,
+    )
+        requires
+            old(self).valid(), old(self).scoped(),
+            stored.instance_id() == old(self).id(), stored.key() == head,
+        ensures
+            old(self).same_mode(*final(self)), old(self).changes() == final(self).changes(),
+            ({
+                let checked = final(self).observation().checked;
+                let seen = old(self).observation();
+                &&& seen.revision <= checked
+                &&& final(self).observation() == (OrderObservation { checked, ..seen })
+                &&& seen.revision == checked ==> seen.orders[head] == stored.value()
+            }),
+    {
+        let tracked mut taken = None;
+        tracked_swap(&mut taken, &mut self.seen);
+        let tracked seen = taken.tracked_unwrap();
+        let tracked (_, _, Tracked(next), _) = self.instance.inspect_order(
+            head, stored.value(), seen.key(), seen.value(), stored, seen,
+        );
+        self.seen = Some(next);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn record_order(
         tracked &mut self, head: nat, tracked stored: slot_actors::orders, order: Seq<u32>,
     ) -> (tracked next: slot_actors::orders)
@@ -226,6 +251,7 @@ impl RosterAccess {
                 let observed = final(self).observation();
                 &&& prior.edits + 1 == observed.edits
                 &&& prior.revision < observed.revision
+                &&& prior.checked < observed.revision == observed.checked
                 &&& observed.author == old(self).participant()
                 &&& observed.prior.dom().contains(head)
                 &&& observed.prior[head] == stored.value()

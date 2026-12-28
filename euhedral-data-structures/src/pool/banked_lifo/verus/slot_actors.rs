@@ -39,6 +39,8 @@ verus! {
 pub ghost struct OrderObservation {
     pub edits: nat,
     pub revision: nat,
+    /// Revision at the edit or a later check made while holding the removed link.
+    pub checked: nat,
     pub orders: Map<nat, Seq<u32>>,
     pub prior: Map<nat, Seq<u32>>,
     pub author: nat,
@@ -48,7 +50,7 @@ pub type OrderLog = Map<nat, (nat, Map<nat, Seq<u32>>, Map<nat, Seq<u32>>)>;
 
 impl OrderObservation {
     pub open spec fn current(self, revision: nat, log: OrderLog) -> bool {
-        &&& self.revision <= revision
+        &&& self.revision <= self.checked <= revision
         &&& log.dom().contains(self.revision)
         &&& log[self.revision] == (self.author, self.prior, self.orders)
         &&& self.revision > 0 ==> log[(self.revision - 1) as nat].2 == self.prior
@@ -77,6 +79,7 @@ impl OrderObservation {
     /// before a cohort member removes it. A drain takes the whole suffix.
     pub open spec fn withdrawn(self, next: Self, head: nat, count: nat, author: nat) -> bool {
         &&& self.edits + 1 == next.edits
+        &&& self.checked < next.revision <= next.checked
         &&& self.revision < next.revision
         &&& next.author == author
         &&& self.revision + 1 == next.revision ==> next.prior == self.orders
@@ -88,6 +91,7 @@ impl OrderObservation {
 
     pub open spec fn installed(self, next: Self, head: nat, slot: u32, author: nat) -> bool {
         &&& self.edits + 1 == next.edits
+        &&& self.checked < next.revision <= next.checked
         &&& self.revision < next.revision
         &&& next.author == author
         &&& self.revision + 1 == next.revision ==> next.prior == self.orders
@@ -491,7 +495,7 @@ tokenized_state_machine! {
                 remove private_count -= Some(counts);
                 remove private_order -= Some(let orders);
                 update order_log = Map::empty().insert(0nat, (0nat, orders, orders));
-                add joined_order += Some(OrderObservation { edits: 0, revision: 0, orders, prior: orders, author: 0 });
+                add joined_order += Some(OrderObservation { edits: 0, revision: 0, checked: 0, orders, prior: orders, author: 0 });
                 add group += Some((0nat, |key: nat| counts[key] as int));
             }
         }
@@ -558,18 +562,39 @@ tokenized_state_machine! {
         }
 
         transition! {
+            inspect_order(head: nat, order: Seq<u32>, worker: nat, seen: OrderObservation) {
+                have orders >= [head => order];
+                remove last_seen -= [worker => seen];
+                birds_eye let r = pre.joined_order.unwrap().edits + edit_count(pre.last_seen, pre.group.unwrap().0);
+                assert seen.revision <= seen.checked <= r;
+                assert seen.revision == r ==> seen.orders.dom().contains(head) && seen.orders[head] == order;
+                add last_seen += [worker => OrderObservation { checked: r, ..seen }];
+            }
+        }
+
+        #[inductive(inspect_order)]
+        fn inspect_order_inductive(pre: Self, post: Self, head: nat, order: Seq<u32>, worker: nat, seen: OrderObservation) {
+            assert(pre.workers.dom().contains(worker));
+            assert(pre.group.is_some());
+            let v = OrderObservation { checked: pre.revision(), ..seen };
+            assert(post.last_seen =~= pre.last_seen.insert(worker, v));
+            edit_changed(pre.last_seen, worker, v, pre.group.unwrap().0);
+            assert(post.revision() == pre.revision());
+        }
+
+        transition! {
             edit_order_scoped(head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>, seen: OrderObservation) {
                 remove last_seen -= [worker => seen];
                 have workers >= [worker => balance];
                 remove orders -= [head => old_order];
                 birds_eye let before = pre.orders;
                 birds_eye let r = pre.joined_order.unwrap().edits + edit_count(pre.last_seen, pre.group.unwrap().0);
-                assert seen.revision <= r;
+                assert seen.revision <= seen.checked <= r;
                 assert seen.revision == r ==> seen.orders == before;
                 update order_log = pre.order_log.insert(r + 1, (worker, before, before.insert(head, next)));
                 add last_seen += [worker => OrderObservation {
                     prior: before, author: worker,
-                    edits: seen.edits + 1, revision: r + 1, orders: before.insert(head, next),
+                    edits: seen.edits + 1, revision: r + 1, checked: r + 1, orders: before.insert(head, next),
                 }];
                 assert before.dom().contains(head) && before[head] == old_order;
                 add orders += [head => next];
@@ -607,7 +632,7 @@ tokenized_state_machine! {
             assert(pre.group.is_some());
             let v = OrderObservation {
                 prior: pre.orders, author: worker,
-                edits: seen.edits + 1, revision: pre.revision() + 1, orders: pre.orders.insert(head, next),
+                edits: seen.edits + 1, revision: pre.revision() + 1, checked: pre.revision() + 1, orders: pre.orders.insert(head, next),
             };
             assert(post.orders =~= v.orders);
             assert(post.last_seen =~= pre.last_seen.insert(worker, v));
