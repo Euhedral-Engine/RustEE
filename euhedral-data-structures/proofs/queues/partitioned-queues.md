@@ -81,6 +81,14 @@ handle unchanged. When a caller supplies a visible multi-producer publication
 for an acquired position, the poll must return that item. A later publication
 in the same partition cannot satisfy a gap at the front.
 
+By default a multi-consumer poll can compete for each claim. At construction
+a verified caller can instead keep the exclusive rights for all partitions.
+The rights start at position zero. A clone or a fresh consumer of the same
+queue can use them only with the corresponding map. A poll with those rights
+cannot lose a claim. A miss preserves that position, a hit advances it by one,
+and unvisited rights are returned unchanged. A caller may relinquish the
+exclusive rights and use the resulting shared passes for later polls.
+
 A peek can also miss an unpublished slot or a busy consumer claim.
 A queue-wide single-consumer peek checks in order and reads again
 from the first partition that reported a value. A multi-consumer peek passes

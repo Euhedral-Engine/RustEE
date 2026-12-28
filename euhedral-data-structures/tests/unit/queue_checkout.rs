@@ -271,7 +271,7 @@ fn cloned_multi_handles_keep_origin_and_dispatch_history() {
         cloned_producer.offer(7)
     };
     let _polled = {
-        proof_with! { Tracked(&mut mp_view), Tracked(&mut cons_hist), Tracked(None) => (_, _) }
+        proof_with! { Tracked(&mut mp_view), Tracked(&mut cons_hist), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         cloned_consumer.poll()
     };
 

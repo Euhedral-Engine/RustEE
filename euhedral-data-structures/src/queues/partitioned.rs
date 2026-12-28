@@ -170,6 +170,8 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     fn clone_handle(&self) -> (cloned_handle: Self)
         ensures
             self.shares_consumers(&cloned_handle),
+            self.handles_ready() ==> cloned_handle.handles_ready(),
+            self.handles_ready() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
             self.checked_out() ==> cloned_handle.checked_out(),
             self.checked_out() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
     {
@@ -202,7 +204,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             self.expose_views();
             cloned_handle.expose_views();
             Multi::permits_shared_ownership();
-            if self.checked_out() {
+            if self.handles_ready() {
                 assert forall|i: int|
                     #![trigger cloned_handle.consumer_partitions()[i]]
                     #![trigger cloned_handle.acquired_views().dom().contains(i)]
@@ -270,6 +272,8 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedConsumer<T, Multi, S> {
     #[verus_spec(cloned_handle =>
         ensures
             self.shares_consumers(&cloned_handle),
+            self.handles_ready() ==> cloned_handle.handles_ready(),
+            self.handles_ready() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
             self.checked_out() ==> cloned_handle.checked_out(),
             self.checked_out() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
     )]
