@@ -129,10 +129,14 @@ hold the shares reserved for a reader. Each successor is the next
 generation in publication order even when the numbers have gaps.
 
 The [final owner](../../src/queues/chunk/retirement/verus/generation.rs)
-needs the live state and cursor after all reservations and resizes
-finish, with no outstanding slot loan. Its view covers the generation
-starts, slot reuse, link handoffs and remaining publications. Each
-[slot](../../src/queues/verus/growing_physical/cleanup.rs) contributes
+has the returned reader, the settled tail and the offers between them.
+Every reserved ticket in that interval needs a publication. Acquiring
+the last tail covers the installation of each successor and its incoming
+link. The claim intervals identify which chunk owns each ticket. If a
+consumer restored an item after a sink refused it, the consumer's view
+covers that later publication. The sink must return the item it received.
+
+Each [slot](../../src/queues/verus/growing_physical/cleanup.rs) contributes
 its allocation share and either the stored item or a vacancy. A link
 supplies its post-publication word and its vacant payload right. It
 never contributes an item to the scan.
@@ -143,9 +147,16 @@ after the logical consumer position occurs in exactly one recovered
 chunk, in its original generation and with its original value. Every
 item prepared for cleanup corresponds to such a publication. Distinct
 tickets remain distinct even when values compare equal. The
-[constructor case](../../tests/unit/queues/core/mp_live.rs) recovers
-one empty allocation. A [linked chunk](../../tests/unit/queues/chunk/growing_boundary.rs)
-with a pending item and a marker yields one disposal receipt for the item.
+[constructor cases](../../tests/unit/queues/core/mp_live.rs) recover
+one empty allocation and a pair of linked allocations after two offers.
+The latter case acquires the tail in the caller to establish visibility.
+It checks the original head, the successor, the null terminator and the
+value of each ticket in its own chunk. In a four-slot bounded queue,
+a fifth offer reuses the first physical slot after four removals.
+The terminal packet for that allocation contains only the fifth ticket
+and its value. A
+[linked chunk](../../tests/unit/queues/chunk/growing_boundary.rs) with
+a pending item and a marker yields one disposal receipt for the item.
 
 ## Growing single-producer cleanup
 

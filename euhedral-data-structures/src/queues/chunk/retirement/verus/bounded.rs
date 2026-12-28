@@ -161,7 +161,8 @@ proof fn settle<T, S: SlotStorage<T>>(
     let window = Window::from_parts(parts.0);
     let tracked view;
     let tracked read;
-    if let Some(e) = front {
+    if front.is_some() {
+        let tracked e = front.tracked_unwrap();
         S::spsc_parked_front_facts(slots, key.registry.unwrap(), r@.claim.unwrap(), seen@, e);
         if let Some(o) = offer {
             if e.ticket == o.record().ticket {

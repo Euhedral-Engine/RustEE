@@ -713,7 +713,10 @@ impl<N: Linked> Head<N> {
                     &&& closed@.is_some() == request.1@.is_some()
                     &&& pushed@.is_some() ==> {
                         &&& pushed@.unwrap().instance_id() == self.order_id()
-                        &&& pushed@.unwrap().element() == (epoch.value().generation, replacement.addr(), replacement@.provenance)
+                        &&& pushed@.unwrap().element() == (
+                            epoch.value().generation, replacement.addr(), replacement@.provenance,
+                            request.0@.unwrap().1.0@.cell,
+                        )
                     }
                     &&& closed@.is_some() ==> {
                         let (record, winner, (facts, chain, ready)) = closed@.unwrap();
@@ -730,6 +733,10 @@ impl<N: Linked> Head<N> {
                         &&& facts@.1.dom() =~= facts@.0.to_set()
                         &&& facts@.0.no_duplicates()
                         &&& chain_matches(chain, facts@.0, facts@.1, self.null(), ready@)
+                        &&& forall|address| #[trigger] facts@.0.to_set().contains(address) ==> {
+                            &&& record.element().fields.dom().contains(address)
+                            &&& record.element().fields[address] == chain[address].0@.cell
+                        }
                         &&& old(access).exclusive() ==> forall|address| #[trigger] facts@.0.to_set().contains(address)
                             ==> old(access).snapshot().order.linked.contains(chain[address].0@.cell)
                         &&& previous == (if facts@.0.len() == 0 { self.null() } else { facts@.1[facts@.0.last()] })
@@ -978,9 +985,11 @@ impl<N: Linked> Head<N> {
             receipt.element().pushed.contains(admission.element().1),
             receipt.element().origins.dom().contains(admission.element().1),
             receipt.element().origins[admission.element().1] == admission.element().2,
+            receipt.element().fields.dom().contains(admission.element().1),
+            receipt.element().fields[admission.element().1] == admission.element().3,
     {
-        let (generation, address, origin) = admission.element();
-        self.order.borrow().matches_seal(generation, address, origin, receipt.element(), admission, receipt);
+        let (generation, address, origin, field) = admission.element();
+        self.order.borrow().matches_seal(generation, address, origin, field, receipt.element(), admission, receipt);
     }
 
     pub(super) proof fn same_seal(tracked &self, tracked first: &Seal, tracked second: &Seal)

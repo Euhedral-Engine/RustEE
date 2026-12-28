@@ -24,15 +24,25 @@ field and visibility of both initializations. Each transfer preserves
 the allocation, field identity, and visibility needed for the next access.
 
 A checked preparation reserves the address and link together. It cannot
-reserve an address or link already in the list or in another pending offer. A caller that has recovered a node and observed
-the closing write can present that receipt to prove an immediate refusal
+reserve an address or link already in the list or in another pending offer.
+Exclusive access identifies the available addresses and fields, so the
+caller can establish preparation for a fresh pair. With shared access,
+the push guarantee begins when preparation returns its reservation.
+A caller that has recovered a node and observed the closing write can
+present that receipt to prove an immediate refusal
 without reserving it again. Preparation and receipts add no runtime checks.
 
 The [winning traversal](../../src/sync/take_all/checked.rs) holds the
 acquired permissions for every published link. Each pointer update carries
 the preceding publication as well as the new link. Native comparison uses
-addresses. The head history associates each address with the provenance of
-the submitted pointer. Each step returns that pointer once, newest first.
+addresses. The head history associates each address with the submitted
+pointer's provenance and the identity of its link field. The first close
+freezes these associations. Traversal returns each pointer once, newest
+first. The remaining nodes keep their original links. The checked
+`next_owned` operation also returns the lease for the removed node's
+link. The ordinary iterator returns only the pointer and drops the
+proof of ownership.
+
 The traversal borrows the link before changing the cursor, so an unwind in
 the caller's link accessor leaves the list valid. The caller must iterate the
 list to recover every node. Only an exhausted winning traversal can certify
@@ -64,16 +74,22 @@ The [proof clients](../../tests/unit/sync/take_all/ownership.rs) use the
 actual link of an allocated four-byte-aligned node. They cover both
 constructors, publication and removal of that exact node, refusal after
 handoff, a competing close with an outstanding push, and ordered checkout.
-The general handoff result connects the push result to the winning list
-even when a different closer took the chain.
+A two-node caller constructs a waiter with each link constructor.
+Two full permissions establish that their links name different cells.
+When the boxes have distinct addresses outside the sentinel range,
+the caller takes both submitted addresses, newest first, and recovers
+each box with its original field permission. Taking the newer node
+leaves the older field in the list. The general handoff result
+connects an accepted push to its exact link in the winning list even
+when a different closer took the chain.
 
 The verified construction uses the crate's boxed storage permission.
 The [Rust boundary](../../src/sync/take_all/raw.rs) checks alignment at
 compile time and borrows the selected field of a live node. The allocation
 contract guarantees a nonzero pointer. The storage provider must establish
-that an aligned address lies outside the reserved sentinel range. Native
-callers using other storage must keep the node stationary and live, use
-the same private field throughout, and order transfers before and after
-reuse. In particular, this proof does not establish the lifetime of a
+alignment, distinct live addresses and exclusion of reserved sentinels.
+Native callers using other storage must keep the node stationary and
+live, use the same private field throughout, and order transfers before
+and after reuse. In particular, this proof does not establish the lifetime of a
 node in an external graph pool. A weak exchange can retry indefinitely
 under interference.
