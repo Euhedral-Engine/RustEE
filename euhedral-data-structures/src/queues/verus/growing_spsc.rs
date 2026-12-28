@@ -383,7 +383,7 @@ pub(in crate::queues) open spec fn growing_life_valid<R, E, V>(
         &&& key.registry matches Some(reg)
         &&& (g > rgen ==> lf.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
         &&& if g == rgen && parts.front_republished == Some(t) {
-            stored_matches_item(parts.journal.1[t], reg, t, lf.key.cells[idx as int], rec, key.same_item)
+            stored_matches_item(parts.journal.1[t], reg, t, lf.key.cells[idx as int], rec, key.same_item, lf.message(t).unwrap().message)
         } else {
             stored_matches(parts.journal.1[t], reg, Publication {
                 ticket: t,
@@ -1306,7 +1306,7 @@ pub(in crate::queues) proof fn growing_claim_slot<R: Objective, E: Objective, V>
                 &&& key.registry matches Some(reg)
                 &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item, wl.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], reg, Publication {
                         ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,
@@ -1513,7 +1513,7 @@ pub(in crate::queues) proof fn growing_publish_slot<R: Objective, E: Objective, 
                 &&& key.registry matches Some(r)
                 &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item, wl.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], r, Publication {
                         ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,
@@ -1545,7 +1545,7 @@ pub(in crate::queues) proof fn growing_publish_slot<R: Objective, E: Objective, 
                 &&& key.registry matches Some(r)
                 &&& (g > rgen ==> lf.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], r, t, lf.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], r, t, lf.key.cells[ti as int], rec, key.same_item, lf.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], r, Publication {
                         ticket: t, cell: lf.key.cells[ti as int], message: lf.message(t).unwrap(), payload: rec,
@@ -1710,7 +1710,7 @@ pub(in crate::queues) proof fn growing_begin_grow<R: Objective, E: Objective, V>
                 &&& key.registry matches Some(reg)
                 &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item, wl.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], reg, Publication {
                         ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,
@@ -2040,7 +2040,7 @@ pub(in crate::queues) proof fn growing_link_and_advance<R: Objective, E: Objecti
                 &&& key.registry matches Some(r)
                 &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item, wl.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], r, Publication {
                         ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,

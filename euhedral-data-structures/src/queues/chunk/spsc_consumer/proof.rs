@@ -202,6 +202,9 @@ impl<T, S: SpscSlotSpec<T>> SpscTakenSlot<T, S> {
         &&& self.index as int == self.ticket % slots.len() as int
         &&& self.claim.registry() == registry
         &&& self.claim.record().ticket == self.ticket
+        &&& self.seen.contains(self.claim.record().message.message)
+        &&& self.claim.ready(view)
+        &&& reader@.seen.contains(self.claim.record().message.message)
         &&& self.claim.record().cell == slots[self.index as int].link_location()
         &&& (S::spsc_vacant(slots))(self.index, self.vacancy, self.seen)
         &&& view.contains(self.seen)
@@ -843,6 +846,8 @@ pub(in crate::queues::chunk) proof fn bounded_republish_front_ctx<R: Objective, 
             FrontMessage { stamp: release.timestamp, word, message: release.message_view }),
         Some(claim.registry()) == key.registry,
         claim.record().ticket == old(reader)@.ticket - 1,
+        old(reader)@.seen.contains(claim.record().message.message),
+        claim.ready(start),
         claim.record().cell == key.window.cells[key.index(old(reader)@.ticket - 1) as int],
         (key.same_item)(claim.record().payload, right),
     ensures

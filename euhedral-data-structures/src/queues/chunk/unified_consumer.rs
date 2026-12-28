@@ -1845,6 +1845,9 @@ impl<T> UnifiedConsumerOps<T> for TaggedSlot<T> {
                 spsc_meta = (hf.front.ticket, hf.front.index, hf.front.message.stamp, hf.front.seen, hf.front.point);
                 let tracked SpscHeldFront { phantom: _, front, word_loan: _ } = hf;
                 let tracked ParkedFrontEntry { readable, claim, .. } = front;
+                ThreadView::contains_trans(init_view, front.seen, front.message.message);
+                ThreadView::contains_trans(init_view, front.message.message, claim.record().message.message);
+                claim.ready_later(front.message.message, init_view);
                 spsc_claim_opt = Some(claim);
                 readable.into_value(self)
             } else {
@@ -1915,6 +1918,9 @@ impl<T> UnifiedConsumerOps<T> for TaggedSlot<T> {
                                 spsc_meta.2, spsc_meta.3, spsc_meta.4, r, rmeta,
                             );
                             spsc = next_spsc;
+                            let tracked claim = spsc_claim_opt.tracked_borrow();
+                            ThreadView::contains_trans(view@, init_view, claim.record().message.message);
+                            claim.ready_later(init_view, view@);
                             out_taken = UnifiedTakeTransferOut {
                                 spsc: Some(SpscTakenSlot {
                                     phantom: core::marker::PhantomData,
@@ -2057,6 +2063,8 @@ impl<T> UnifiedConsumerOps<T> for TaggedSlot<T> {
                         ThreadView::contains_trans(view@, start, init_view);
                         if mode is Spsc {
                             let tracked claim = spsc_claim_opt.tracked_unwrap();
+                            ThreadView::contains_trans(start, init_view, claim.record().message.message);
+                            claim.ready_later(init_view, start);
                             returned::expose_tagged_item(claim.record().payload);
                             Self::spsc_same_item_eq(claim.record().payload, right_rec);
                             let tracked r = reader.tracked_borrow_mut();
@@ -2631,6 +2639,9 @@ impl<T: CompactPointer> UnifiedConsumerOps<T> for PointerSlot<T> {
                 expected_raw = hf.front.message.word;
                 let tracked SpscHeldFront { phantom: _, front, word_loan: _ } = hf;
                 let tracked ParkedFrontEntry { readable, claim, .. } = front;
+                ThreadView::contains_trans(init_view, front.seen, front.message.message);
+                ThreadView::contains_trans(init_view, front.message.message, claim.record().message.message);
+                claim.ready_later(front.message.message, init_view);
                 spsc_claim_opt = Some(claim);
                 readable.into_lease_matched(self, front_pt)
             } else {
@@ -2773,6 +2784,9 @@ impl<T: CompactPointer> UnifiedConsumerOps<T> for PointerSlot<T> {
                                 r, rmeta,
                             );
                             spsc = next_spsc;
+                            let tracked claim = spsc_claim_opt.tracked_borrow();
+                            ThreadView::contains_trans(view@, init_view, claim.record().message.message);
+                            claim.ready_later(init_view, view@);
                             out_taken = UnifiedTakeTransferOut {
                                 spsc: Some(SpscTakenSlot {
                                     phantom: core::marker::PhantomData,
@@ -2915,6 +2929,8 @@ impl<T: CompactPointer> UnifiedConsumerOps<T> for PointerSlot<T> {
                         ThreadView::contains_trans(view@, start, init_view);
                         if mode is Spsc {
                             let tracked claim = spsc_claim_opt.tracked_unwrap();
+                            ThreadView::contains_trans(start, init_view, claim.record().message.message);
+                            claim.ready_later(init_view, start);
                             returned::expose_compact_item(claim.record().payload);
                             Self::spsc_same_item_eq(claim.record().payload, right_rec);
                             let tracked r = reader.tracked_borrow_mut();

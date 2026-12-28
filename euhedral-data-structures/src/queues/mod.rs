@@ -164,6 +164,7 @@ pub use queue::role_types::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt, SpscConsumeTrace,
     SpscDequeue, SpscDrainTrace, SpscEmptyFront, SpscEnqueue, SpscInspectTrace, SpscPeek,
+    SpscRollback,
 };
 #[cfg(verus_keep_ghost)]
 pub use queue::sink::{

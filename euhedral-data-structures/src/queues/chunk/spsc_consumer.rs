@@ -2458,6 +2458,10 @@ impl<T> SpscConsumerOps<T> for TaggedSlot<T> {
                         reader, rmeta,
                     );
                     spsc = next_spsc;
+                    ThreadView::contains_trans(view@, start, front_seen);
+                    ThreadView::contains_trans(view@, front_seen, front.message.message);
+                    ThreadView::contains_trans(view@, front.message.message, claim.record().message.message);
+                    claim.ready_later(front.message.message, view@);
                     out_taken = SpscTakenSlot {
                         phantom: core::marker::PhantomData,
                         vacancy: out_vac,
@@ -2535,6 +2539,7 @@ impl<T> SpscConsumerOps<T> for TaggedSlot<T> {
                     returned::expose_tagged_item(right_rec);
                     returned::expose_tagged_item(claim.record().payload);
                     Self::spsc_same_item_eq(claim.record().payload, right_rec);
+                    claim.ready_later(init_view, start);
                     if ctx.bounded.is_some() {
                         let tracked (bctx, prior_point) = ctx.bounded.tracked_unwrap();
                         let ghost bkey = shared.constant();
@@ -3018,6 +3023,10 @@ impl<T: CompactPointer> SpscConsumerOps<T> for PointerSlot<T> {
                         reader, rmeta,
                     );
                     spsc = next_spsc;
+                    ThreadView::contains_trans(view@, start, front_seen);
+                    ThreadView::contains_trans(view@, front_seen, front.message.message);
+                    ThreadView::contains_trans(view@, front.message.message, claim.record().message.message);
+                    claim.ready_later(front.message.message, view@);
                     out_taken = SpscTakenSlot {
                         phantom: core::marker::PhantomData,
                         vacancy: out_vac,
@@ -3102,6 +3111,7 @@ impl<T: CompactPointer> SpscConsumerOps<T> for PointerSlot<T> {
                     returned::expose_compact_item(right_rec);
                     returned::expose_compact_item(claim.record().payload);
                     Self::spsc_same_item_eq(claim.record().payload, right_rec);
+                    claim.ready_later(init_view, start);
                     if ctx.bounded.is_some() {
                         let tracked (bctx, prior_point) = ctx.bounded.tracked_unwrap();
                         let ghost bkey = shared.constant();

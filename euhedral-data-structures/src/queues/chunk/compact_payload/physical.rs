@@ -83,6 +83,8 @@ pub(in crate::queues) closed spec fn compact_parked_front_valid<T: CompactPointe
     &&& entry.claim.record().cell == entry.point.loc()
     &&& packed_item(entry.claim.record().payload) == entry.readable.item()
     &&& (!entry.was_republished ==> entry.claim.record().message == entry.message)
+    &&& entry.message.message.contains(entry.claim.record().message.message)
+    &&& entry.claim.ready(entry.message.message)
     &&& entry.readable.matches(&slots[entry.index as int], entry.point)
     &&& entry.readable.stamp() == entry.message.stamp
     &&& entry.readable.raw() == entry.message.word
@@ -133,6 +135,8 @@ pub(in crate::queues::chunk) proof fn prove_compact_parked_front<T: CompactPoint
         entry.claim.record().cell == entry.point.loc(),
         packed_item(entry.claim.record().payload) == entry.readable.item(),
         (!entry.was_republished ==> entry.claim.record().message == entry.message),
+        entry.message.message.contains(entry.claim.record().message.message),
+        entry.claim.ready(entry.message.message),
         entry.readable.matches(&slots[entry.index as int], entry.point),
         entry.readable.stamp() == entry.message.stamp,
         entry.readable.raw() == entry.message.word,
@@ -170,6 +174,8 @@ pub(in crate::queues::chunk) proof fn compact_parked_front_facts<T: CompactPoint
         entry.claim.record().cell == entry.point.loc(),
         packed_item(entry.claim.record().payload) == entry.readable.item(),
         (!entry.was_republished ==> entry.claim.record().message == entry.message),
+        entry.message.message.contains(entry.claim.record().message.message),
+        entry.claim.ready(entry.message.message),
         entry.readable.matches(&slots[entry.index as int], entry.point),
         entry.readable.stamp() == entry.message.stamp,
         entry.readable.raw() == entry.message.word,
@@ -881,7 +887,7 @@ impl<T: CompactPointer> CompactQuiescent<T> {
         } else {
             assert(window.rights.contains_key(t));
             let tracked stored = self.journal.1.tracked_borrow(t);
-            assert(stored.1@.ticket == t);
+            assert(stored.1.0@.ticket == t);
             stored_agrees_with(stored, &offer.publication);
         }
     }

@@ -1,11 +1,11 @@
 // verus: proven
-//! Proof receipt types (`SpscDequeue`, `SpscPeek`) for public single-consumer operations.
+//! Proof receipt types for public single-consumer operations.
 
 #[cfg(verus_keep_ghost)]
 use super::SpscEnqueue;
 use crate::queues::SpscEmptyObs;
 use crate::queues::chunk::SlotStorage;
-use crate::queues::chunk::spsc_ops_types::SpscClaimed;
+use crate::queues::chunk::spsc_ops_types::{SpscClaimed, SpscRetained};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::publication_registry::EmptyObservation;
 #[cfg(verus_keep_ghost)]
@@ -128,11 +128,17 @@ impl<T, S: SlotStorage<T>> SpscDequeue<T, S> {
         S::item(self.inner.record().payload)
     }
 
+    /// The original slot release, including when a refused transfer republished the item.
+    pub closed spec fn published_view(&self) -> ThreadView {
+        self.inner.record().message.message
+    }
+
     pub(in crate::queues) proof fn wrap(tracked inner: SpscClaimed<S>) -> (tracked receipt: Self)
         ensures
             receipt.registry() == inner.registry(),
             receipt.ticket() == inner.record().ticket,
             receipt.item() == S::item(inner.record().payload),
+            receipt.published_view() == inner.record().message.message,
     {
         Self { phantom: core::marker::PhantomData, inner }
     }
@@ -144,9 +150,53 @@ impl<T, S: SlotStorage<T>> SpscDequeue<T, S> {
             self.ticket() == enq.ticket(),
         ensures
             self.item() == enq.item(),
+            self.published_view() == enq.published_view(),
     {
         let tracked enq_inner = enq.borrow_inner();
         self.inner.agrees_with(enq_inner);
+    }
+}
+
+/// The source publication retained at the front when the destination refused it.
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub tracked struct SpscRollback<T, S: SlotStorage<T>> {
+    phantom: core::marker::PhantomData<(T, S)>,
+    tracked inner: SpscRetained<S>,
+}
+
+impl<T, S: SlotStorage<T>> SpscRollback<T, S> {
+    pub closed spec fn registry(&self) -> vstd::tokens::InstanceId { self.inner.registry() }
+    pub closed spec fn ticket(&self) -> int { self.inner.record().ticket }
+    pub closed spec fn item(&self) -> T { S::item(self.inner.record().payload) }
+    pub closed spec fn published_view(&self) -> ThreadView { self.inner.record().message.message }
+
+    pub(in crate::queues) proof fn wrap(
+        tracked inner: SpscRetained<S>,
+    ) -> (tracked receipt: Self)
+        ensures
+            receipt.registry() == inner.registry(),
+            receipt.ticket() == inner.record().ticket,
+            receipt.item() == S::item(inner.record().payload),
+            receipt.published_view() == inner.record().message.message,
+    {
+        Self { phantom: core::marker::PhantomData, inner }
+    }
+
+    /// Matches the original enqueue receipt even after the writer has been replaced.
+    pub proof fn agrees_with(tracked &self, tracked enq: &SpscEnqueue<T, S>)
+        requires self.registry() == enq.registry(), self.ticket() == enq.ticket(),
+        ensures self.item() == enq.item(), self.published_view() == enq.published_view(),
+    {
+        self.inner.agrees_with(enq.borrow_inner());
+    }
+
+    /// A later removal can use this witness directly, without the writer or its receipts.
+    pub proof fn agrees_with_dequeue(tracked &self, tracked deq: &SpscDequeue<T, S>)
+        requires self.registry() == deq.registry(), self.ticket() == deq.ticket(),
+        ensures self.item() == deq.item(), self.published_view() == deq.published_view(),
+    {
+        self.inner.agrees_with_claim(&deq.inner);
     }
 }
 
@@ -215,6 +265,7 @@ pub(in crate::queues) proof fn wrap_dequeue_map<T, S: SlotStorage<T>>(
             &&& d.registry() == reg
             &&& d.ticket() == base_ticket + i
             &&& d.item() == S::item(raw[i].record().payload)
+            &&& d.published_view() == raw[i].record().message.message
         },
     decreases len,
 {

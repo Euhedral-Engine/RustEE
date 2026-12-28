@@ -29,6 +29,7 @@ pub use multi_producer::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt,
 };
+pub use single_consumer::SpscRollback;
 #[cfg(verus_keep_ghost)]
 pub use single_consumer::{
     SpscConsumeTrace, SpscDequeue, SpscDrainTrace, SpscEmptyFront, SpscInspectTrace, SpscPeek,

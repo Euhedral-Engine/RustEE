@@ -72,7 +72,7 @@ impl<T> SinkSpec<T> for RefusingSink<T> {
     proof fn sink_ready_later(&self, _before: ThreadView, _after: ThreadView) {}
 }
 
-proof fn refusing_sink_transfer_summary<T>(
+pub(crate) proof fn refusing_sink_transfer_summary<T>(
     initial: RefusingSink<T>,
     final_sink: RefusingSink<T>,
     items: Seq<T>,
@@ -694,7 +694,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
     }
     let moved = {
         proof_with! {
-            Tracked(&mut pc_view), Tracked(None), Tracked(None) => (Tracked(pt_receipts), Ghost(_pt_trace), Tracked(pt_empty), _, _, _, _)
+            Tracked(&mut pc_view), Tracked(None), Tracked(None) => (Tracked(pt_receipts), Ghost(_pt_trace), Tracked(pt_empty), _, _, _, _, _)
         }
         pcons.drain_to(&mut dst_vec, 2)
     };
@@ -854,7 +854,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     }
     proof_decl! { let ghost before_vec_push = consumer; }
     let n_vec = {
-        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None) => (Tracked(rec_vec), Ghost(_tr_vec), Tracked(emp_vec), _, _, _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None) => (Tracked(rec_vec), Ghost(_tr_vec), Tracked(emp_vec), _, _, _, _, _) }
         consumer.drain_to(&mut vec_sink, 1)
     };
     proof! { consumer.same_handle_preserves_consumer(&before_vec_push, &queue); }
@@ -887,7 +887,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     proof_decl! { let ghost before_deque_push = consumer; }
     let n_deque = {
         proof_with! {
-            Tracked(&mut c_view), Tracked(None), Tracked(None) => (Tracked(rec_deque), Ghost(_tr_deque), Ghost(ins_deque), Tracked(emp_deque), _, _, _, _)
+            Tracked(&mut c_view), Tracked(None), Tracked(None) => (Tracked(rec_deque), Ghost(_tr_deque), Ghost(ins_deque), Tracked(emp_deque), _, _, _, _, _)
         }
         consumer.drain_to_inspect(&mut deque_sink, |_x: &u64| {}, 1)
     };
@@ -922,7 +922,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     }
     proof_decl! { let ghost before_plain_push = consumer; }
     let n_plain = {
-        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None) => (Tracked(rec_plain), Ghost(tr_plain), Tracked(emp_plain), _, _, _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None) => (Tracked(rec_plain), Ghost(tr_plain), Tracked(emp_plain), _, _, _, _, _) }
         consumer.drain_to(&mut plain_sink, 1)
     };
     proof! { consumer.same_handle_preserves_consumer(&before_plain_push, &queue); }
@@ -982,7 +982,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     }
     proof_decl! { let ghost before_prod_push = consumer; }
     let n_prod = {
-        proof_with! { Tracked(&mut joined_view), Tracked(None), Tracked(None) => (Tracked(rec_prod), Ghost(tr_prod), Tracked(emp_prod), _, _, _, _) }
+        proof_with! { Tracked(&mut joined_view), Tracked(None), Tracked(None) => (Tracked(rec_prod), Ghost(tr_prod), Tracked(emp_prod), _, _, _, _, _) }
         consumer.drain_to(&mut dst_prod, 1)
     };
     proof! { consumer.same_handle_preserves_consumer(&before_prod_push, &queue); }
@@ -1052,10 +1052,11 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
         let ghost tr_ref;
         let ghost ins_ref;
         let tracked emp_ref;
+        let tracked first_retained;
     }
     let n_ref = {
         proof_with! {
-            Tracked(&mut joined_view), Tracked(Some(&remaining)), Tracked(None) => (Tracked(rec_ref), Ghost(tr_ref), Ghost(ins_ref), Tracked(emp_ref), _, _, _, _)
+            Tracked(&mut joined_view), Tracked(Some(&remaining)), Tracked(None) => (Tracked(rec_ref), Ghost(tr_ref), Ghost(ins_ref), Tracked(emp_ref), _, _, _, _, Tracked(first_retained))
         }
         consumer.drain_to_inspect(&mut refusing_sink, |_x: &u64| {}, limit)
     };
@@ -1077,6 +1078,9 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
             assert(false);
         }
         assert(tr_ref.refused.is_some());
+        first_retained.tracked_borrow().agrees_with(&e5);
+        assert(first_retained.unwrap().ticket() == 5);
+        assert(tr_ref.refused.unwrap().1.contains(e5.published_view()));
         assert(tr_ref.refused.unwrap().1.contains(tr_ref.step_views[0].1));
         let tracked d4 = rec_ref.tracked_borrow(0);
         d4.agrees_with(&e4);
@@ -1126,9 +1130,10 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
         let tracked rec_bprod;
         let ghost tr_bprod;
         let tracked _emp_bprod;
+        let tracked retained_again;
     }
     let n_bprod = {
-        proof_with! { Tracked(&mut b_view), Tracked(None), Tracked(None) => (Tracked(rec_bprod), Ghost(tr_bprod), Tracked(_emp_bprod), _, _, _, _) }
+        proof_with! { Tracked(&mut b_view), Tracked(None), Tracked(None) => (Tracked(rec_bprod), Ghost(tr_bprod), Tracked(_emp_bprod), _, _, _, _, Tracked(retained_again)) }
         consumer.drain_to(&mut bounded_prod, 4)
     };
     proof! {
@@ -1144,6 +1149,8 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
         assert(bounded_prod.observed_full(refusal.1, refusal.2));
         assert(bounded_prod.full_observation() == Some((2int, 0int)));
         assert(consumer.spsc_front_ready() && consumer.spsc_ticket() == 5);
+        retained_again.tracked_borrow().agrees_with(&e5);
+        assert(refusal.0 == 600 && refusal.1.contains(e5.published_view()));
         ThreadView::contains_refl(b_view@);
         bounded_prod.spsc_attached_later(b_view@, b_view@);
         assert(bounded_prod.droppable(b_view@));
@@ -1161,6 +1168,9 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     proof! {
         assert(popped.is_some());
         let tracked d5 = after_ref_deq.tracked_unwrap();
+        assert(d5.ticket() == 5);
+        first_retained.tracked_borrow().agrees_with_dequeue(&d5);
+        retained_again.tracked_borrow().agrees_with_dequeue(&d5);
         d5.agrees_with(&e5);
         assert(popped == Some(600u64));
         assert(consumer.spsc_ticket() == 6);

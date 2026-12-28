@@ -158,15 +158,17 @@ with a credit budget needs enough for the smaller of that remainder and
 the call's limit. With no fixed source bound, the caller must still cover the
 limit. A destination without a finite credit budget needs no such proof.
 
-The proof checks each actual source ticket before the sink call, including
-a final refusal. A transfer with a maximum limit can therefore start with
-credit for one push for the last source item and none for an empty
-source. A refused push leaves the source count unchanged for that
-item. If the single writer has the publication receipt for that ticket,
-the proof matches the inspected value to the receipt before rollback.
-For a multi-producer source the caller also receives the publication
-observed before the push. It identifies the rolled-back position even
-when adjacent items compare equal.
+Each push starts with the release view of the source publication it
+observed. This includes the last push when the sink refuses. A refused
+item stays at the same source ticket. The returned receipt identifies
+that publication even when adjacent items compare equal.
+
+For a single-producer source, the receipt can be matched either to the
+original enqueue or to a later dequeue. It survives replacement of the
+writer and needs no borrowed budget. Before restoring the item, the
+consumer keeps a copy of the publication evidence under the view of the
+new release. On a subsequent refusal the acquire of that release covers
+the original publication and the saved evidence.
 
 A short transfer without a refusal returns the unavailable slot observation
 for the next source ticket. The multi-producer proof checks this against the

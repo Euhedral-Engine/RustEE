@@ -11,6 +11,7 @@ use crate::queues::chunk::spsc_ops_types::{SpscClaimed, SpscHeadCursor};
 use crate::queues::chunk::{Chunk, FULL, LINK};
 use crate::queues::consumer_reader::PhysicalReader;
 use crate::queues::queue::Sink;
+use crate::queues::queue::role_types::SpscRollback;
 use crate::queues::queue::sink::TransferStep;
 use crate::queues::queue_utils::SHIFT;
 use crate::queues::sp_access::QueueWord;
@@ -1234,11 +1235,13 @@ trait ScTransferSlotAttempt<T, S: SlotStorage<T>> {
         Tracked(mp_receipts): Tracked<&mut Map<int, ErasedPubReceipt<T>>>,
         Tracked(bound): Tracked<Option<&TransferBound<T, S>>>,
         Tracked(rollback): Tracked<&mut Map<(), ErasedPubReceipt<T>>>,
+        Tracked(spsc_rollback): Tracked<&mut Map<(), SpscRollback<T, S>>>,
         Ghost(orig_published): Ghost<int>,
         Ghost(crossed): Ghost<bool>,
     ) -> (res: TransferAttemptResult<T, I>)
         requires
             !old(rollback).contains_key(()),
+            !old(spsc_rollback).contains_key(()),
             bound matches Some(b) ==> b.bounds(core, orig_published),
             *old(total) <= TransferBound::steps(bound, limit),
             *old(total) < limit,
@@ -1316,6 +1319,14 @@ trait ScTransferSlotAttempt<T, S: SlotStorage<T>> {
                     bound.unwrap().recorded_item(*final(total) as int) matches Some(recorded)
                     ==> refused_item == recorded)
             ),
+            final(spsc_rollback).contains_key(()) == (core.consumer_mode() is Spsc && res.0 == 2u8),
+            final(spsc_rollback).contains_key(()) ==> {
+                let r = final(spsc_rollback)[()];
+                &&& r.registry() == core.spsc_registry_id()
+                &&& r.ticket() == orig_published + *final(total) as int
+                &&& res.1@ matches TransferStep::Refused { refused_item, refused_before, .. }
+                    && r.item() == refused_item && refused_before.contains(r.published_view())
+            },
             final(rollback).contains_key(()) == (core.consumer_mode() is LiveMp && res.0 == 2u8),
             final(rollback).contains_key(()) ==> {
                 let r = final(rollback)[()];
@@ -1387,6 +1398,8 @@ trait ScTransferSlotAttempt<T, S: SlotStorage<T>> {
                 &&& K::sink_accepted(old(sink), final(sink), item, accepted_before, accepted_after)
                 &&& (core.consumer_mode() is LiveMp ==>
                     accepted_before.contains(final(mp_receipts)[*old(total) as int].1@.4))
+                &&& (core.consumer_mode() is Spsc ==>
+                    accepted_before.contains(final(claims)[*old(total) as int].record().message.message))
                 &&& res.2@ matches Some(ins)
                     && ins.0 == *old(inspect)
                     && ins.2 == *final(inspect)
@@ -1648,10 +1661,12 @@ trait ScTransferStep<T, S: SlotStorage<T>> {
         Tracked(mp_receipts): Tracked<&mut Map<int, ErasedPubReceipt<T>>>,
         Tracked(bound): Tracked<Option<&TransferBound<T, S>>>,
         Tracked(rollback): Tracked<&mut Map<(), ErasedPubReceipt<T>>>,
+        Tracked(spsc_rollback): Tracked<&mut Map<(), SpscRollback<T, S>>>,
         Ghost(orig_published): Ghost<int>,
     ) -> (res: TransferStepResult<T, I>)
         requires
             !old(rollback).contains_key(()),
+            !old(spsc_rollback).contains_key(()),
             bound matches Some(b) ==> b.bounds(core, orig_published),
             *old(total) <= TransferBound::steps(bound, limit),
             *old(total) < limit,
@@ -1710,6 +1725,14 @@ trait ScTransferStep<T, S: SlotStorage<T>> {
                     bound.unwrap().recorded_item(*final(total) as int) matches Some(recorded)
                     ==> refused_item == recorded)
             ),
+            final(spsc_rollback).contains_key(()) == (core.consumer_mode() is Spsc && res.1@ is Refused),
+            final(spsc_rollback).contains_key(()) ==> {
+                let r = final(spsc_rollback)[()];
+                &&& r.registry() == core.spsc_registry_id()
+                &&& r.ticket() == orig_published + *final(total) as int
+                &&& res.1@ matches TransferStep::Refused { refused_item, refused_before, .. }
+                    && r.item() == refused_item && refused_before.contains(r.published_view())
+            },
             final(rollback).contains_key(()) == (core.consumer_mode() is LiveMp && res.1@ is Refused),
             final(rollback).contains_key(()) ==> {
                 let r = final(rollback)[()];
@@ -1772,6 +1795,8 @@ trait ScTransferStep<T, S: SlotStorage<T>> {
                 &&& K::sink_accepted(old(sink), final(sink), item, accepted_before, accepted_after)
                 &&& (core.consumer_mode() is LiveMp ==>
                     accepted_before.contains(final(mp_receipts)[*old(total) as int].1@.4))
+                &&& (core.consumer_mode() is Spsc ==>
+                    accepted_before.contains(final(claims)[*old(total) as int].record().message.message))
                 &&& res.2@ matches Some(ins)
                     && ins.0 == *old(inspect)
                     && ins.2 == *final(inspect)
@@ -3595,6 +3620,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Tracked<Map<int, PubReceipt<T>>>,
                 Tracked<Option<(HeadRead, StartBound)>>,
                 Tracked<Option<PubReceipt<T>>>,
+                Tracked<Option<SpscRollback<T, S>>>,
             )
         requires
             unified_consumer_active(self, *old(active), *old(reader), old(view)@, false),
@@ -3634,6 +3660,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     bound.unwrap().recorded_item(total as int) matches Some(recorded)
                     ==> item == recorded)
             ),
+            out.7@.is_some() == (self.consumer_mode() is Spsc && out.1@.refused.is_some()),
+            out.7@ matches Some(r) ==> {
+                &&& r.registry() == self.spsc_registry_id()
+                &&& r.ticket() == unified_front_ticket(self, *old(active), *old(reader)) + total as int
+                &&& out.1@.refused matches Some((item, push, _))
+                    && r.item() == item && push.contains(r.published_view())
+            },
             out.6@.is_some() == (self.consumer_mode() is LiveMp && out.1@.refused.is_some()),
             out.6@ matches Some(r) ==> {
                 &&& observations::pub_issued(r, self.mp_live_shared().constant().pub_log)
@@ -3655,6 +3688,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let c = #[trigger] out.0@[i];
                     &&& c.registry() == self.spsc_registry_id()
                     &&& c.record().ticket == orig_pub + i
+                    &&& out.1@.step_views[i].0.contains(c.record().message.message)
                 })
             },
             !(self.consumer_mode() is Spsc) ==> out.0@.dom().is_empty(),
@@ -3752,7 +3786,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost mut trace_refused: Option<(T, ThreadView, ThreadView)> = None;
             let ghost mut inspected = Seq::<(I, T, I)>::empty();
             start_transfer_inspections::<T, I>(orig_inspect);
-            // A single rollback slot, separate from the accepted dequeue receipts.
+            // A rollback records the retained publication separately from the accepted receipts.
+            let tracked mut spsc_rollback: Map<(), SpscRollback<T, S>> = Map::tracked_empty();
             let tracked mut rollback: Map<(), PubReceipt<T>> = Map::tracked_empty();
             let tracked mut empty_obs: Option<EmptyObservation> = None;
             let tracked mut head_cursor;
@@ -3843,6 +3878,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             let c = #[trigger] claims[i];
                             &&& c.registry() == self.spsc_registry_id()
                             &&& c.record().ticket == orig_pub + i
+                            &&& trace_views[i].0.contains(c.record().message.message)
                         })
                     },
                     !(mode is Spsc) ==> claims.dom().is_empty(),
@@ -3869,6 +3905,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             bound.unwrap().recorded_item(total as int) matches Some(recorded)
                             ==> item == recorded)
                     ),
+                    spsc_rollback.contains_key(()) == (mode is Spsc && trace_refused.is_some()),
+                    spsc_rollback.contains_key(()) ==> {
+                        let r = spsc_rollback[()];
+                        &&& r.registry() == self.spsc_registry_id()
+                        &&& r.ticket() == orig_pub + total as int
+                        &&& trace_refused matches Some((item, push, _))
+                            && r.item() == item && push.contains(r.published_view())
+                    },
                     rollback.contains_key(()) == (mode is LiveMp && trace_refused.is_some()),
                     rollback.contains_key(()) ==> {
                         let r = rollback[()];
@@ -3950,7 +3994,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         self, sink, inspect, &mut commit.head, &mut total, limit,
                         Tracked(&mut head_cursor), Tracked(&mut *active), Tracked(&mut *reader),
                         Tracked(&mut *view), Tracked(&mut claims), Tracked(&mut mp_receipts),
-                        Tracked(bound), Tracked(&mut rollback), Ghost(orig_pub),
+                        Tracked(bound), Tracked(&mut rollback), Tracked(&mut spsc_rollback), Ghost(orig_pub),
                     )
                 };
                 proof {
@@ -4162,6 +4206,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
         }
         proof_decl! {
+            let tracked spsc_retained = if spsc_rollback.contains_key(()) {
+                Some(spsc_rollback.tracked_remove(()))
+            } else {
+                None
+            };
             let tracked retained = if rollback.contains_key(()) {
                 Some(rollback.tracked_remove(()))
             } else {
@@ -4176,6 +4225,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(mp_receipts),
             Tracked(out_mp_head),
             Tracked(retained),
+            Tracked(spsc_retained),
         ) }
         total
     }
@@ -4459,6 +4509,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
         _mp_receipts: Tracked<&mut Map<int, ErasedPubReceipt<T>>>,
         _bound: Tracked<Option<&TransferBound<T, S>>>,
         _rollback: Tracked<&mut Map<(), ErasedPubReceipt<T>>>,
+        _spsc_rollback: Tracked<&mut Map<(), SpscRollback<T, S>>>,
         _orig_published: Ghost<int>,
     ) -> TransferStepResult<T, I> {
         core.ring_config().slots_are_power_of_two();
@@ -4471,6 +4522,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
             let tracked mp_receipts = _mp_receipts.get();
             let tracked bound = _bound.get();
             let tracked rollback = _rollback.get();
+            let tracked spsc_rollback = _spsc_rollback.get();
             let ghost orig_pub = _orig_published@;
             let ghost visible = core.consumer_mode() is LiveMp
                 && active.mp.unwrap().cursor.visible_front(core.mp_live_shared().constant(), view@);
@@ -4496,6 +4548,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
                     visible ==> core.consumer_mode() is LiveMp
                         && active.mp.unwrap().cursor.visible_front(core.mp_live_shared().constant(), view@),
                     !rollback.contains_key(()),
+                    !spsc_rollback.contains_key(()),
                     *head == start_head,
                     *total == start_total,
                     *sink == start_sink,
@@ -4651,6 +4704,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
                         &&& view@.contains(accepted_after)
                         &&& K::sink_accepted(&start_sink, sink, item, accepted_before, accepted_after)
                         &&& (mode is LiveMp ==> accepted_before.contains(mp_receipts[start_total as int].1@.4))
+                        &&& (mode is Spsc ==> accepted_before.contains(claims[start_total as int].record().message.message))
                         &&& result.2@ matches Some(ins)
                             && ins.0 == start_inspect
                             && ins.2 == *inspect
@@ -4663,6 +4717,14 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
                             bound.unwrap().recorded_item(*total as int) matches Some(recorded)
                             ==> refused_item == recorded)
                     ),
+                    spsc_rollback.contains_key(()) == (mode is Spsc && result.1@ is Refused),
+                    spsc_rollback.contains_key(()) ==> {
+                        let r = spsc_rollback[()];
+                        &&& r.registry() == core.spsc_registry_id()
+                        &&& r.ticket() == orig_pub + *total as int
+                        &&& result.1@ matches TransferStep::Refused { refused_item, refused_before, .. }
+                            && r.item() == refused_item && refused_before.contains(r.published_view())
+                    },
                     rollback.contains_key(()) == (mode is LiveMp && result.1@ is Refused),
                     rollback.contains_key(()) ==> {
                         let r = rollback[()];
@@ -4695,7 +4757,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
                         core, sink, inspect, head, total, limit,
                         Tracked(&mut *head_cursor), Tracked(&mut *active), Tracked(&mut *reader),
                         Tracked(&mut *view), Tracked(&mut *claims), Tracked(&mut *mp_receipts),
-                        Tracked(bound), Tracked(&mut *rollback), Ghost(orig_pub), Ghost(crossed),
+                        Tracked(bound), Tracked(&mut *rollback), Tracked(&mut *spsc_rollback), Ghost(orig_pub), Ghost(crossed),
                     )
                 };
                 proof {
@@ -6257,6 +6319,7 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
         _mp_receipts: Tracked<&mut Map<int, ErasedPubReceipt<T>>>,
         _bound: Tracked<Option<&TransferBound<T, S>>>,
         _rollback: Tracked<&mut Map<(), ErasedPubReceipt<T>>>,
+        _spsc_rollback: Tracked<&mut Map<(), SpscRollback<T, S>>>,
         _orig_published: Ghost<int>,
         _crossed: Ghost<bool>,
     ) -> TransferAttemptResult<T, I> {
@@ -6269,6 +6332,7 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
             let tracked mp_receipts = _mp_receipts.get();
             let tracked bound = _bound.get();
             let tracked rollback = _rollback.get();
+            let tracked spsc_rollback = _spsc_rollback.get();
             let ghost orig_pub = _orig_published@;
             let ghost crossed = _crossed@;
             let ghost cur_total = *total;
@@ -6631,6 +6695,8 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
                         match mode {
                             ConsumerMode::Spsc => {
                                 let tracked spsc_tk = taken_out.spsc.tracked_unwrap();
+                                spsc_tk.claim.ready_later(before_push, view@);
+                                ThreadView::contains_trans(before_push, spsc_tk.seen, spsc_tk.claim.record().message.message);
                                 ThreadView::contains_trans(view@, before_push, spsc_tk.seen);
                                 ThreadView::contains_trans(view@, before_push, reader.unwrap()@.seen);
                                 let tracked retire_credit = create_open_invariant_credit();
@@ -6726,11 +6792,19 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
                         assert(K::sink_refused(&orig_sink, sink, refused_item, before_push, after_push));
                         ThreadView::contains_trans(after_push, before_push, after_obs);
                         let tracked taken_out = _taken_out.get();
-                        let tracked spsc_tk_opt = taken_out.spsc;
+                        let tracked mut spsc_tk_opt = taken_out.spsc;
                         let tracked mp_tk_opt = taken_out.mp;
                         if mode is Spsc {
-                            ThreadView::contains_trans(after_push, before_push, spsc_tk_opt.unwrap().seen);
-                            ThreadView::contains_trans(after_push, before_push, reader.unwrap()@.seen);
+                            let tracked mut tk = spsc_tk_opt.tracked_take();
+                            ThreadView::contains_trans(before_push, tk.seen, tk.claim.record().message.message);
+                            tk.claim.ready_later(before_push, after_push);
+                            let tracked (claim, retained) = tk.claim.retain(spsc_reg_opt.tracked_unwrap(), &mut *view);
+                            tk.claim = claim;
+                            spsc_rollback.tracked_insert((), SpscRollback::wrap(retained));
+                            ThreadView::contains_trans(view@, after_push, before_push);
+                            ThreadView::contains_trans(view@, before_push, tk.seen);
+                            ThreadView::contains_trans(view@, before_push, reader.unwrap()@.seen);
+                            spsc_tk_opt = Some(tk);
                         } else {
                             let tracked tk = mp_tk_opt.tracked_borrow();
                             ThreadView::contains_trans(before_push, tk.meta.seen, tk.meta.receipt.1@.4);
@@ -6742,6 +6816,7 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
                             ThreadView::contains_trans(after_push, before_push, mp_cursor_opt.unwrap().reader@.floor);
                         }
                     }
+                    proof_decl! { let ghost before_restore = view@; }
                     // Nothing else touches this slot while the head stays put: return the element to it.
                     // SAFETY: The sole consumer owns the taken front slot on the same `slot` reference.
                     verus_exec_expr! { unsafe {
@@ -6763,7 +6838,7 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
                         );
                     } }
                     proof! {
-                        assert(view@.contains(after_push));
+                        ThreadView::contains_trans(view@, before_restore, after_push);
                         ThreadView::contains_trans(view@, after_push, before_push);
                         ThreadView::contains_trans(view@, before_push, after_obs);
                         ThreadView::contains_trans(view@, after_obs, iter_view);
