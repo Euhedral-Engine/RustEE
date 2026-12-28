@@ -283,7 +283,10 @@ impl<T> Pooled<T> {
     #[verus_spec(returned =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Tracked<BoxReturn<T>>
         requires self.boxed() is Some,
-        ensures receipt@.matches(self.boxed().unwrap(), self.occurrence_id().unwrap(), &self, returned, false),
+        ensures
+            receipt@.matches(self.boxed().unwrap(), self.occurrence_id().unwrap(), &self, returned, false),
+            receipt@.accepted matches Some(sent) ==>
+                self.custody_token().unwrap().precedes(self.return_recycler().ledger_id(), sent.before.tail() as int),
     )]
     #[inline]
     pub fn recycle(mut self) -> bool {
@@ -331,7 +334,10 @@ impl<T> Pooled<T> {
 
     #[verus_spec(returned =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Tracked<BoxReturn<T>>
-        ensures receipt@.matches(checked.boxed, checked.owned@.occurrence().id, self, returned, automatic),
+        ensures
+            receipt@.matches(checked.boxed, checked.owned@.occurrence().id, self, returned, automatic),
+            receipt@.accepted matches Some(sent) ==>
+                checked.owned@.precedes(self.return_recycler().ledger_id(), sent.before.tail() as int),
     )]
     #[inline]
     fn return_box(&self, checked: CheckedBox<T>, automatic: bool) -> bool {

@@ -1592,6 +1592,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             out.1 matches Some(claim) ==> {
                 &&& claim.valid(self, owned.occurrence().value, new_view)
                 &&& claim.occ == owned.occurrence()
+                &&& owned.precedes(self.ledger_id(), claim.position)
                 &&& claim.tail_word == tail_val
             },
             out.2 matches Some(returned) ==> returned == owned,
@@ -1710,6 +1711,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             let ghost before_win = full_window(key, life, items);
             let tracked occ_owned = owned_opt.tracked_take();
             let ghost occ = occ_owned.occurrence();
+            occ_owned.before_reservation(&self.ledger, &ledger_window);
             let tracked mut perm = occ_owned.into_permission();
             prove_permission_absent(&self.ledger, &ledger_window, &right_specs, &mut perm);
 

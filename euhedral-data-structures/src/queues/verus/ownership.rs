@@ -72,6 +72,7 @@ impl<T> OwnsOccurrence<T> {
         ensures
             final(self).occurrence().id == old(self).occurrence().id,
             final(self).occurrence().value == value,
+            forall|ledger: InstanceId| #[trigger] final(self).previous(ledger) == old(self).previous(ledger),
             forall|ledger: InstanceId, pos: nat, item: Occurrence<T>|
                 #[trigger] old(self).received(ledger, pos, item) ==> final(self).received(ledger, pos, item),
     {
@@ -90,8 +91,34 @@ impl<T> OwnsOccurrence<T> {
         self.origin.unwrap().0.key()
     }
 
+    /// Reusing this permission on the same queue cannot occupy an earlier
+    /// position, even after the value has been reset.
+    pub closed spec fn previous(self, ledger: InstanceId) -> Option<nat> {
+        match self.exit {
+            Some(token) if token.instance_id() == ledger => Some(token.element()),
+            _ => None,
+        }
+    }
+
+    pub open spec fn precedes(self, ledger: InstanceId, next: int) -> bool {
+        self.previous(ledger) matches Some(position) ==> position < next
+    }
+
+    pub(in crate::queues) proof fn before_reservation(
+        tracked &self, tracked ledger: &queue_ledger::Instance, tracked window: &queue_ledger::window,
+    )
+        requires window.instance_id() == ledger.id(),
+        ensures self.precedes(ledger.id(), window.value().tail() as int),
+    {
+        if self.previous(ledger.id()).is_some() {
+            let tracked exit = self.exit.tracked_borrow();
+            ledger.exited(exit.element(), window, exit);
+        }
+    }
+
     pub open spec fn removed_at(self, ledger: InstanceId, pos: nat) -> bool {
-        self.position() == pos && self.received(ledger, pos, self.occurrence())
+        self.position() == pos && self.previous(ledger) == Some(pos)
+            && self.received(ledger, pos, self.occurrence())
     }
 
     pub open spec fn checked_out(self, ledger: InstanceId) -> bool {
@@ -492,6 +519,13 @@ tokenized_state_machine! { queue_ledger {
             have commitments >= [pos => first];
             have commitments >= [pos => second];
             assert first == second;
+        }
+    }
+
+    property! {
+        exited(pos: nat) {
+            have exits >= set { pos };
+            assert pos < pre.window.head;
         }
     }
 

@@ -106,6 +106,7 @@ pub tracked struct OfferReceipt<T> {
 impl<T> OfferReceipt<T> {
     pub open spec fn accounts_for(self, queue: Loc, capacity: usize, original: OwnsOccurrence<T>, result: Result<(), T>) -> bool {
         &&& self.accepted == self.observed.transfer
+        &&& self.accepted matches Some(sent) ==> original.precedes(self.observed.ledger, sent.before.tail() as int)
         &&& self.observed.accounts_for(queue, capacity, original.occurrence(), result)
         &&& result.is_ok() == self.rejected.is_none()
         &&& result matches Err(rejected) ==> self.rejected == Some(original) && rejected == original.occurrence().value
@@ -355,6 +356,7 @@ impl<T> PoolRecycler<T> {
             closed is Some ==> closed.unwrap().id() == self.gate_id() && closed.unwrap()@,
         ensures
             receipt@.preserves(owned, result),
+            receipt@.accepted matches Some(sent) ==> owned.precedes(self.ledger_id(), sent.before.tail() as int),
             closed is Some ==> result == Err(item),
             match receipt@.attempt {
                 RecycleAttempt::NoProducer => result == Err(item) && final(view)@ == old(view)@,
@@ -407,6 +409,7 @@ impl<T> PoolRecycler<T> {
             closed is Some ==> closed.unwrap().id() == self.gate_id() && closed.unwrap()@,
         ensures
             receipt@.preserves(owned, result),
+            receipt@.accepted matches Some(sent) ==> owned.precedes(self.ledger_id(), sent.before.tail() as int),
             closed is Some ==> result == Err(item),
             match receipt@.attempt {
                 RecycleAttempt::NoProducer => false,

@@ -220,6 +220,7 @@ pub(super) fn offer<T>(
     ensures
         observed@.producer == *producer,
         accepted@ == observed@.transfer,
+        accepted@ matches Some(sent) ==> owned.precedes(_access.ledger_id(), sent.before.tail() as int),
         old(shared).offered(final(shared), _access.capacity(), accepted@),
         observed@.ledger == _access.ledger_id(),
         observed@.accounts_for(_access.id(), _access.capacity(), owned.occurrence(), result),

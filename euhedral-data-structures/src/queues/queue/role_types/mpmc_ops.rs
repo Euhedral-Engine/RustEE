@@ -68,6 +68,7 @@ impl<T> Producer<T, Multi, TaggedSlot<T>> {
             out.0.is_ok() == out.1@.is_some(),
             out.0.is_err() == out.2@.is_some(),
             out.0.is_err() == out.3@.is_some(),
+            out.1@ matches Some(res) ==> owned.precedes(access.ledger_id(), res.before.tail() as int),
             out.1@ matches Some(res) ==> res.transfers(
                 access.ledger_id(), access.queue_id(), access.capacity(), owned.occurrence(),
             ),
@@ -113,6 +114,7 @@ impl<T, S: BoundedMpSlot<T>> Producer<T, Multi, S> {
             out.0.is_ok() == out.1@.is_some(),
             out.0.is_err() == out.2@.is_some(),
             out.0.is_err() == out.3@.is_some(),
+            out.1@ matches Some(res) ==> owned.precedes(access.ledger_id(), res.before.tail() as int),
             out.1@ matches Some(res) ==> res.transfers(
                 access.ledger_id(), access.queue_id(), access.capacity(), owned.occurrence(),
             ),

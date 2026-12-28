@@ -328,6 +328,7 @@ impl QueueWord {
             out.1@ matches Some(claim) ==> {
                 &&& claim.valid(access, owned.occurrence().value, final(view)@)
                 &&& claim.occ == owned.occurrence()
+                &&& owned.precedes(access.ledger_id(), claim.position)
                 &&& claim.tail_word == tail_val
             },
             out.2@ matches Some(returned) ==> returned == owned,

@@ -360,6 +360,8 @@ pub(super) fn shared_checkout_and_factory_consume_the_two_returns_in_order(
             let tracked offered = sent.accepted.tracked_borrow();
             let history = pool.locate(create_open_invariant_credit(), offered, original);
             assert(offered.before.tail() < history.0.tail());
+            assert(offered.before.tail() > sent_b.accepted.unwrap().before.tail());
+            assert(offered.before.tail() != sent_b.accepted.unwrap().before.tail());
         } else {
             assert(result == Err(second));
             assert(sent.rejected == Some(pending));
@@ -486,6 +488,7 @@ pub(super) fn buffered_box_keeps_its_return_receipt_when_detached(
             let tracked sent = receipt.accepted.tracked_borrow();
             let ghost item = receipt.offer_observation().unwrap().original;
             assert(item.id == returned.item.unwrap().occurrence().id);
+            assert(sent.before.tail() > sent_a.accepted.unwrap().before.tail());
             let _snapshot = pool.locate(create_open_invariant_credit(), sent, item);
         } else {
             assert(receipt.accepted.is_none());

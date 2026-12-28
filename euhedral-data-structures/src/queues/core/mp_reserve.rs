@@ -61,6 +61,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             out.0 matches Some(tail_word) ==> {
                 &&& out.1@.unwrap().valid(access, owned.occurrence().value, final(view)@)
                 &&& out.1@.unwrap().occ == owned.occurrence()
+                &&& owned.precedes(access.ledger_id(), out.1@.unwrap().position)
                 &&& out.1@.unwrap().tail_word == tail_word
             },
             out.0 is None ==> {
@@ -172,6 +173,7 @@ impl<T, S: BoundedMpSlot<T>> Core<T, S> {
             out.0.is_ok() == out.1@.is_some(),
             out.0.is_err() == out.2@.is_some(),
             out.0.is_err() == out.3@.is_some(),
+            out.1@ matches Some(res) ==> owned.precedes(access.ledger_id(), res.before.tail() as int),
             out.1@ matches Some(res) ==> res.transfers(
                 access.ledger_id(), access.queue_id(), access.capacity(), owned.occurrence(),
             ),
@@ -243,6 +245,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             out.0.is_ok() == out.1@.is_some(),
             out.0.is_err() == out.2@.is_some(),
             out.0.is_err() == out.3@.is_some(),
+            out.1@ matches Some(res) ==> owned.precedes(access.ledger_id(), res.before.tail() as int),
             out.1@ matches Some(res) ==> res.transfers(
                 access.ledger_id(), access.queue_id(), access.capacity(), owned.occurrence(),
             ),
