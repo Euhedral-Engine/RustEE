@@ -4,7 +4,6 @@
 use super::{Consumer, Core, Multi, Producer, Queue, Role, SlotStorage, TaggedSlot};
 use crate::queues::BoundedMpQueueAccess;
 use crate::queues::chunk::bounded_mp_types::QueueFresh;
-#[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::McIdle;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::{BoundedHandleStart, BoundedStart, GrowingStart};
@@ -34,6 +33,7 @@ type BornHandles<T, P, C, S> = (
     Tracked<ErasedGrowingStart<T, S>>,
     Tracked<ViewSeen>,
     Tracked<ViewSeen>,
+    Tracked<Option<McIdle>>,
 );
 
 #[allow(
@@ -558,7 +558,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// Keep the growing startup evidence alongside the initial handles.
     #[inline(always)]
     #[verus_spec(out =>
-        requires Self::supported_pool_limit(max_pooled_chunks),
+        requires _reserve@ ==> C::MULTI, Self::supported_pool_limit(max_pooled_chunks),
         ensures
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),
@@ -567,7 +567,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             out.0.requested_bounded_capacity().is_none(),
             out.1.requested_bounded_capacity().is_none(),
             out.2.requested_bounded_capacity().is_none(),
-            out.0.shared_consumption(),
+            out.0.shared_consumption() == !_reserve@,
+            out.6@.is_some() == _reserve@,
+            out.6@ matches Some(idle) ==> out.0.reserved_consumption(idle)
+                && out.2.reserved_consumption(idle) && idle.published() == 0,
             out.0.starts_growing(max_pooled_chunks, out.3@),
             out.3@.identity.valid(),
             out.3@.identity.id() == out.0.arc().identity(),
@@ -595,10 +598,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     pub(in crate::queues) fn born_checked_with_handles(
         chunk_size: usize,
         max_pooled_chunks: usize,
+        _reserve: Ghost<bool>,
     ) -> BornHandles<T, P, C, S> {
-        proof_decl! { let tracked birth; let tracked produced; let tracked consumed; }
+        proof_decl! { let tracked birth; let tracked produced; let tracked consumed; let tracked idle; }
         let (queue, producer, consumer) = {
-            proof_with! { Ghost(false) => (Tracked(produced), Tracked(consumed), Tracked(birth), _) }
+            proof_with! { Ghost(_reserve@) => (Tracked(produced), Tracked(consumed), Tracked(birth), Tracked(idle)) }
             Self::with_pool_and_handles(chunk_size, max_pooled_chunks)
         };
         proof_decl! {
@@ -613,6 +617,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             verus_exec_expr! { Tracked(birth) },
             verus_exec_expr! { Tracked(produced) },
             verus_exec_expr! { Tracked(consumed) },
+            verus_exec_expr! { Tracked(idle) },
         )
     }
 

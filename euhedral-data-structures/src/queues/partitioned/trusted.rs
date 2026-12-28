@@ -14,6 +14,7 @@ use super::layout::DispatchIssuer;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::queues::MpOfferReceipt;
 use crate::queues::PartitionPoll;
+use crate::queues::consumer_claim::{Checkout, McIdle};
 use crate::queues::erased_queue_types::{IdleSize, SizeObservation};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -243,6 +244,10 @@ impl<C> CallbackHistory<C> {
 }
 
 type ObservedDrain<P> = (u64, Ghost<PartitionEvent<P>>);
+type SharedPoll<T, S> = (
+    Option<T>, Ghost<(Consumer<T, Multi, S>, Option<T>)>, Tracked<PartitionPoll<T, S>>,
+    Tracked<Option<McIdle>>,
+);
 type ObservedPoll<T, P, S> = (Option<T>, Ghost<(P, Option<T>)>, Tracked<PartitionPoll<T, S>>);
 pub(super) type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T, Result<(), T>)>);
 type QueueSample<R, Q> = (R, Ghost<(Q, R)>, Ghost<SizeObservation>);
@@ -368,12 +373,16 @@ trait PartitionOps {
         consumer: &Consumer<T, Multi, S>,
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
+        Tracked(extra): Tracked<Option<&Checkout>>,
+        Tracked(idle): Tracked<Option<McIdle>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ((result, observation, receipt): ObservedPoll<T, Consumer<T, Multi, S>, S>)
+    ) -> ((result, observation, receipt, next): SharedPoll<T, S>)
         requires
             consumer.spsc_ready() || consumer.mp_ready(),
             front matches Some(offer) ==> consumer.mp_ready() && offer.visible_to(consumer, old(view)@),
-            consumer.permits_shared(None), old(history).handles().contains(*consumer),
+            idle.is_none() ==> consumer.permits_shared(extra),
+            idle matches Some(token) ==> consumer.reserved_consumption(token),
+            old(history).handles().contains(*consumer),
         ensures
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events().push(Dispatch::Poll {
@@ -384,6 +393,13 @@ trait PartitionOps {
             receipt@.before == old(view)@,
             receipt@.after == final(view)@,
             receipt@.observed(consumer, consumer, result, front),
+            next@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& next@ matches Some(returned)
+                &&& consumer.reserved_consumption(returned)
+                &&& receipt@.read.unwrap().position() == Some(token.published())
+                &&& returned.published() == token.published() + (if result.is_some() { 1int } else { 0int })
+            },
         opens_invariants any;
 
     fn queue_size_op<T, P: Role, C: Role, S: SlotStorage<T>>(
@@ -669,12 +685,16 @@ pub(super) fn poll_multi<T, S: SlotStorage<T>>(
     consumer: &Consumer<T, Multi, S>,
     Tracked(view): Tracked<&mut ViewSeen>,
     Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
+    Tracked(extra): Tracked<Option<&Checkout>>,
+    Tracked(idle): Tracked<Option<McIdle>>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-) -> ((result, observation, receipt): ObservedPoll<T, Consumer<T, Multi, S>, S>)
+) -> ((result, observation, receipt, next): SharedPoll<T, S>)
     requires
         consumer.spsc_ready() || consumer.mp_ready(),
         front matches Some(offer) ==> consumer.mp_ready() && offer.visible_to(consumer, old(view)@),
-        consumer.permits_shared(None), old(history).handles().contains(*consumer),
+        idle.is_none() ==> consumer.permits_shared(extra),
+        idle matches Some(token) ==> consumer.reserved_consumption(token),
+        old(history).handles().contains(*consumer),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Poll {
@@ -685,8 +705,15 @@ pub(super) fn poll_multi<T, S: SlotStorage<T>>(
         receipt@.before == old(view)@,
         receipt@.after == final(view)@,
         receipt@.observed(consumer, consumer, result, front),
+        next@.is_some() == idle.is_some(),
+        idle matches Some(token) ==> {
+            &&& next@ matches Some(returned)
+            &&& consumer.reserved_consumption(returned)
+            &&& receipt@.read.unwrap().position() == Some(token.published())
+            &&& returned.published() == token.published() + (if result.is_some() { 1int } else { 0int })
+        },
 {
-    PartitionBridge::poll_multi_op(consumer, Tracked(view), Tracked(front), Tracked(history))
+    PartitionBridge::poll_multi_op(consumer, Tracked(view), Tracked(front), Tracked(extra), Tracked(idle), Tracked(history))
 }
 
 #[inline]
@@ -1027,19 +1054,22 @@ impl PartitionOps for PartitionBridge {
         consumer: &Consumer<T, Multi, S>,
         _view: Tracked<&mut ViewSeen>,
         _front: Tracked<Option<&MpOfferReceipt<T, S>>>,
+        _extra: Tracked<Option<&Checkout>>,
+        _idle: Tracked<Option<McIdle>>,
         _history: Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ObservedPoll<T, Consumer<T, Multi, S>, S> {
+    ) -> SharedPoll<T, S> {
         proof_decl! {
             let tracked view = _view.get();
             let ghost before = view@;
             let tracked read;
+            let tracked next;
             let tracked history = _history.get();
             let tracked _spsc_deq;
             let tracked _mp_deq;
             let tracked _mp_head;
         }
         let result = {
-            proof_with! { Tracked(&mut *view), Tracked(None), Tracked(None), _front => (Tracked(_spsc_deq), Tracked(_mp_deq), Tracked(_mp_head), _, Tracked(read)) }
+            proof_with! { Tracked(&mut *view), _extra, _idle, _front => (Tracked(_spsc_deq), Tracked(_mp_deq), Tracked(_mp_head), Tracked(next), Tracked(read)) }
             consumer.poll()
         };
         proof_decl! {
@@ -1059,6 +1089,7 @@ impl PartitionOps for PartitionBridge {
             result,
             verus_exec_expr! { Ghost((*consumer, result)) },
             verus_exec_expr! { Tracked(receipt) },
+            verus_exec_expr! { Tracked(next) },
         )
     }
 
