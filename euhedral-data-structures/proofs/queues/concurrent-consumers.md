@@ -95,7 +95,15 @@ A fill can publish one item while the next is still pending. The release
 for each accepted item covers the producer's view on entry. The final
 producer view covers all those releases, including the last one when a
 bounded queue takes only a prefix. A consumer can use an individual
-release without waiting for the rest of the fill.
+release without waiting for the rest of the fill. The producer can project
+any accepted fill index into a front receipt for peek, poll or drain. The
+projection identifies the position, occurrence and release even when two
+items compare equal. The fill keeps the reservation rights.
+
+A successful peek can supply the same front evidence without retaining
+any producer receipt. If the consumer keeps exclusive access, a later
+poll must remove the item at that position. With shared access another
+consumer can remove it first.
 
 The [constructor client](../../tests/unit/mpmc_consumer_client.rs) makes four
 offers, peeks at the first item and polls the first two items through different
@@ -110,6 +118,12 @@ multi-producer drain records the failed claim, an observed vacancy, or a
 matching stop item. A caller can collect visible publication receipts by
 position. While the consumer has exclusive access, these receipts rule
 out a vacancy within that prefix and identify the first stop item.
+
+When a predicate stops a drain, the consumer has acquired the release
+of the item it inspected. The stop receipt records that position, item and
+release, including for a shared drain. The item remains at the front when
+the claim ends. A caller with uninterrupted access can use the receipt to
+poll it. A vacancy or a lost claim produces no such receipt.
 
 The [paused reservation](../../tests/unit/queues/core/pending.rs) keeps
 the first grant while a peer publishes the next item. The live grant and

@@ -16,6 +16,7 @@ verus! {
 pub(in crate::queues) tracked struct McBatchState<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked idle: Option<McIdle>,
     pub(in crate::queues) tracked prefix: Option<MpPublications<T>>,
+    pub(in crate::queues) tracked stopped: Option<MpRead<T, S>>,
     pub(in crate::queues) tracked miss: Option<MpRead<T, S>>,
     pub(in crate::queues) tracked last_rel: Option<FlagReleased>,
     pub(in crate::queues) tracked mp_first_bound: Option<StartBound>,

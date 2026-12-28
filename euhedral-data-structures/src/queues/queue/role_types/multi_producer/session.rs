@@ -15,8 +15,8 @@ use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
     CycleFloorTok, CycleObserver, FullSample, HeadRead, LiveShared, ObserverShare,
-    advance_observer_with_head, authenticate_pub_unique, clone_head_read, distinct_pub_positions,
-    enter_peer_observer as live_enter_peer_observer,
+    advance_observer_with_head, authenticate_pub_unique, clone_head_read, clone_publication,
+    distinct_pub_positions, enter_peer_observer as live_enter_peer_observer,
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
     head_bound_order as live_head_bound_order, head_read_budget_upper_bound,
@@ -106,7 +106,8 @@ pub tracked struct MpConsumerHead<T, S: SlotStorage<T>> {
     pub(in crate::queues) ghost _phantom: PhantomData<(T, S)>,
 }
 
-/// Authenticated verification receipt for one `Producer<T, Multi, S>::offer` call.
+/// A single offer or one publication projected from a fill or a read. Only the complete
+/// offer carries the reservation rights required by `published_offer`.
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
 pub tracked struct MpOfferReceipt<T, S: SlotStorage<T>> {
@@ -741,6 +742,73 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         ThreadView::contains_trans(view, receipt.end_view, receipt.pub_receipt.unwrap().1@.4);
     }
 
+    /// Project one actual release into the front evidence used by poll and peek.
+    /// The fill keeps all reservation and position rights.
+    pub proof fn project_fill(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked fill: &MpFillReceipt<T, S>, idx: int, item: T,
+    ) -> (tracked front: MpOfferReceipt<T, S>)
+        requires self.published_fill_at(fill, idx, item),
+        ensures
+            self.projects_fill(&front, fill, idx, item),
+            front.item() == Some(item),
+            front.slot_position() == fill.slot_position(idx),
+            front.started_at() == fill.started_at(),
+            front.completed_at() == fill.publication_at(idx),
+            !self.published_offer(&front, item),
+        opens_invariants [self.namespace()]
+    {
+        let tracked release = clone_publication(
+            self.shared.borrow(), credit, fill.pub_receipts.tracked_borrow(idx),
+        );
+        MpOfferReceipt {
+            tail_word: fill.tail_word,
+            start_view: fill.start_view,
+            end_view: release.1@.4,
+            position: release.1@.0,
+            item: Some(release.1@.3),
+            pub_receipt: Some(release),
+            pos_tok: None,
+            start_bound: None,
+            end_read: None,
+            refusal: None,
+            _storage: PhantomData,
+        }
+    }
+
+    /// The position, generation, occurrence, value and release view all agree.
+    pub open spec fn projects_fill(
+        &self, front: &MpOfferReceipt<T, S>, fill: &MpFillReceipt<T, S>, idx: int, item: T,
+    ) -> bool {
+        &&& self.published_fill_at(fill, idx, item)
+        &&& front.slot_position() == fill.slot_position(idx)
+        &&& self.same_fill_publication(front, fill, idx)
+    }
+
+    pub closed spec fn same_fill_publication(
+        &self, front: &MpOfferReceipt<T, S>, fill: &MpFillReceipt<T, S>, idx: int,
+    ) -> bool {
+        &&& fill.pub_receipts.contains_key(idx)
+        &&& front.pub_receipt matches Some(pr)
+        &&& observations::pub_issued(pr, self.shared@.constant().pub_log)
+        &&& pr.1@ == fill.pub_receipts[idx].1@
+        &&& front.item == Some(pr.1@.3)
+        &&& front.end_view == pr.1@.4
+        &&& front.start_view == fill.start_view
+        &&& front.pos_tok.is_none()
+    }
+
+    pub proof fn visible_fill<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, front: &MpOfferReceipt<T, S>,
+        fill: &MpFillReceipt<T, S>, idx: int, item: T, view: ThreadView,
+    )
+        requires
+            self.matches_consumer(consumer),
+            self.projects_fill(front, fill, idx, item),
+            view.contains(fill.publication_at(idx)),
+        ensures front.visible_to(consumer, view),
+    {}
+
     /// A fill can release each item at a different view, even within one reservation.
     pub proof fn fill_publication(
         &self, fill: &MpFillReceipt<T, S>, idx: int, item: T,
@@ -767,6 +835,30 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             fill.pub_receipts[idx].1@.3 == item,
             view.contains(fill.pub_receipts[idx].1@.4),
     {}
+
+    /// A consumer can authenticate an acquired fill release even without
+    /// knowing beforehand whether that publication was visible.
+    pub proof fn acquired_fill_at<C: Role>(
+        tracked &self, tracked credit: OpenInvariantCredit, consumer: &Consumer<T, C, S>,
+        tracked read: &crate::queues::MpRead<T, S>, tracked fill: &MpFillReceipt<T, S>,
+        idx: int, item: T, before: ThreadView, after: ThreadView,
+    )
+        requires
+            self.matches_consumer(consumer),
+            self.published_fill_at(fill, idx, item),
+            read.issued_for(consumer, before, after),
+            read.item().is_some(),
+            read.position() == Some(fill.slot_position(idx)),
+        ensures
+            read.item() == Some(item),
+            after.contains(fill.publication_at(idx)),
+            after.contains(fill.started_at()),
+        opens_invariants [self.namespace()]
+    {
+        let tracked seen = read.publication(consumer, before, after);
+        authenticate_pub_unique(self.shared.borrow(), credit, seen, fill.pub_receipts.tracked_borrow(idx));
+        ThreadView::contains_trans(after, fill.publication_at(idx), fill.started_at());
+    }
 
     /// A successful observation acquires the publication, including the producer's earlier writes.
     pub proof fn acquired_offer<C: Role>(
@@ -2095,6 +2187,27 @@ impl<T, S: SlotStorage<T>> MpOfferReceipt<T, S> {
         &&& view.contains(pr.1@.4)
     }
 
+    pub(in crate::queues) proof fn expose_projection<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, view: ThreadView,
+    )
+        requires
+            consumer.arc().mp_attached(),
+            self.pub_receipt matches Some(pr) && {
+                &&& observations::pub_issued(pr, consumer.arc().mp_live_shared().constant().pub_log)
+                &&& pr.1@.0 == self.position
+                &&& self.item == Some(pr.1@.3)
+                &&& self.end_view == pr.1@.4
+                &&& self.start_view == self.end_view
+                &&& view.contains(pr.1@.4)
+            },
+        ensures
+            self.visible_to(consumer, view),
+            self.slot_position() == self.position,
+            self.item() == self.item,
+            self.completed_at() == self.end_view,
+            self.started_at() == self.start_view,
+    {}
+
     pub(in crate::queues) proof fn expose_visible<C: Role>(&self, consumer: &Consumer<T, C, S>, view: ThreadView)
         requires self.visible_to(consumer, view),
         ensures
@@ -2107,12 +2220,12 @@ impl<T, S: SlotStorage<T>> MpOfferReceipt<T, S> {
             },
     {}
 
-    /// Whether the offer published an item.
+    /// Whether this receipt carries a publication.
     pub closed spec fn accepted(&self) -> bool {
         self.item.is_some()
     }
 
-    /// Logical slot position of an accepted offer.
+    /// Logical slot position of the publication.
     pub closed spec fn slot_position(&self) -> int {
         self.position
     }
@@ -2122,7 +2235,7 @@ impl<T, S: SlotStorage<T>> MpOfferReceipt<T, S> {
         self.item
     }
 
-    /// Caller thread view at the start of the `offer` call.
+    /// Start of the originating operation, or the acquired release for a read.
     pub closed spec fn started_at(&self) -> ThreadView {
         self.start_view
     }

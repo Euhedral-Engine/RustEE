@@ -811,7 +811,7 @@ impl PartitionOps for PartitionBridge {
             Some(predicate) => {
                 proof_decl! { let ghost _trace; }
                 proof_with! {
-                    Tracked(view), Tracked(None) => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), _)
+                    Tracked(view), Tracked(None) => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), _, _)
                 }
                 consumer.drain_while_mut(consume, predicate, limit)
             }
@@ -820,7 +820,7 @@ impl PartitionOps for PartitionBridge {
                 let mut never_stop =
                     verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
                 proof_with! {
-                    Tracked(view), Tracked(None) => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), _)
+                    Tracked(view), Tracked(None) => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), _, _)
                 }
                 consumer.drain_while_mut(consume, &mut never_stop, limit)
             }
@@ -862,7 +862,7 @@ impl PartitionOps for PartitionBridge {
         let count = match stop.as_mut() {
             Some(predicate) => {
                 proof_with! {
-                    Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), _, _)
+                    Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), _, _, _)
                 }
                 consumer.drain_while_mut(consume, predicate, limit)
             }
@@ -870,7 +870,7 @@ impl PartitionOps for PartitionBridge {
                 let mut never_stop =
                     verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
                 proof_with! {
-                    Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), _, _)
+                    Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), _, _, _)
                 }
                 consumer.drain_while_mut(consume, &mut never_stop, limit)
             }

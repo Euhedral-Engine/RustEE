@@ -1027,6 +1027,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     Tracked(out_mp_deqs),
                     Tracked(out_mp_head),
                     Tracked(miss),
+                    _,
                 )
             }
             self.drain_while(consume, never_stop, limit)
@@ -1174,12 +1175,20 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 Tracked<Map<int, MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
                 Tracked<Option<MpRead<T, S>>>,
+                Tracked<Option<MpRead<T, S>>>,
             )
         requires
             old(self).spsc_attached_at(old(view)@) || old(self).mp_attached_at(old(view)@),
             limit == 0 || (forall |x: T| #[trigger] call_requires(consume, (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(stop, (x,))),
         ensures
+            out.6@.is_some() == (old(self).mp_attached_at(old(view)@) && out.1@.checked.len() > count as int),
+            out.6@ matches Some(read) ==> {
+                &&& read.issued_for(old(self), old(view)@, final(view)@)
+                &&& read.position() == Some(old(self).mp_consumed() + count as int)
+                &&& read.item() == Some(out.1@.checked[count as int].1)
+                &&& !read.busy() && !read.unavailable()
+            },
             out.5@.is_some() == (old(self).mp_attached_at(old(view)@) && count < limit && out.1@.checked.len() == count as int),
             out.5@ matches Some(read) ==> {
                 &&& read.issued_for(old(self), old(view)@, final(view)@)
@@ -1294,6 +1303,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let tracked out_mp_deqs;
             let tracked out_mp_head;
             let tracked miss;
+            let tracked stopped;
         }
         let count = {
             proof_with! {
@@ -1304,12 +1314,13 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     Tracked(out_mp_deqs),
                     Tracked(out_mp_head),
                     Tracked(miss),
+                    Tracked(stopped),
                 )
             }
             self.drain_while_mut(&mut consume, &mut stop, limit)
         };
         proof_with! {
-            |= (Tracked(out_receipts), Ghost(drain_trace), Tracked(out_empty), Tracked(out_mp_deqs), Tracked(out_mp_head), Tracked(miss))
+            |= (Tracked(out_receipts), Ghost(drain_trace), Tracked(out_empty), Tracked(out_mp_deqs), Tracked(out_mp_head), Tracked(miss), Tracked(stopped))
         }
         count
     }
@@ -1326,12 +1337,20 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 Tracked<Map<int, MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
                 Tracked<Option<MpRead<T, S>>>,
+                Tracked<Option<MpRead<T, S>>>,
             )
         requires
             old(self).spsc_attached_at(old(view)@) || old(self).mp_attached_at(old(view)@),
             limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
         ensures
+            out.6@.is_some() == (old(self).mp_attached_at(old(view)@) && out.1@.checked.len() > count as int),
+            out.6@ matches Some(read) ==> {
+                &&& read.issued_for(old(self), old(view)@, final(view)@)
+                &&& read.position() == Some(old(self).mp_consumed() + count as int)
+                &&& read.item() == Some(out.1@.checked[count as int].1)
+                &&& !read.busy() && !read.unavailable()
+            },
             out.5@.is_some() == (old(self).mp_attached_at(old(view)@) && count < limit && out.1@.checked.len() == count as int),
             out.5@ matches Some(read) ==> {
                 &&& read.issued_for(old(self), old(view)@, final(view)@)
@@ -1510,6 +1529,15 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             self.core.sc_drain(consume, stop, limit)
         };
         proof_decl! {
+            let tracked stopped = if !is_spsc && drain_trace.checked.len() > count as int {
+                let pos = base_pos + count as int;
+                let tracked held = active.mp.tracked_borrow().held.tracked_borrow();
+                let tracked proto = self.core.borrow_mp_protocol();
+                let tracked receipt = clone_publication(
+                    proto.shared.borrow(), create_open_invariant_credit(), &held.meta.receipt,
+                );
+                Some(MpRead::single(old(self), before, view@, pos, None, Some(receipt)))
+            } else { None };
             let tracked miss = if !is_spsc && count < limit && drain_trace.checked.len() == count as int {
                 let pos = base_pos + count as int;
                 if let Some(pubs) = prefix {
@@ -1573,7 +1601,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             };
         }
         proof_with! {
-            |= (Tracked(wrapped), Ghost(drain_trace), Tracked(wrapped_empty), Tracked(wrapped_mp_deqs), Tracked(wrapped_mp_head), Tracked(miss))
+            |= (Tracked(wrapped), Ghost(drain_trace), Tracked(wrapped_empty), Tracked(wrapped_mp_deqs), Tracked(wrapped_mp_head), Tracked(miss), Tracked(stopped))
         }
         count
     }

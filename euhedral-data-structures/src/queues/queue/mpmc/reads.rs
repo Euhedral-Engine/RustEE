@@ -9,6 +9,7 @@ use crate::queues::sp_access::verus::multi_producer::live::{clone_publication, v
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt};
 use crate::queues::{MpFillReceipt, MpLiveSession};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+use std::marker::PhantomData;
 use vstd::prelude::*;
 
 verus! {
@@ -45,7 +46,7 @@ impl<T> MpPublications<T> {
                 == visible_at(Some(&self.entries), consumer.arc().mp_live_shared().constant(), pos, view),
     {}
 
-    /// Retains a receipt without consuming the offer used for later FIFO comparisons.
+    /// Retains a receipt from an offer, a projected fill item or an acquired read.
     pub proof fn include<C: Role, S: SlotStorage<T>>(
         tracked &mut self, tracked credit: vstd::invariant::OpenInvariantCredit,
         tracked consumer: &Consumer<T, C, S>,
@@ -141,6 +142,60 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
             observations::pub_issued(*publication, consumer.arc().mp_live_shared().constant().pub_log),
     {
         self.published.tracked_borrow()
+    }
+
+    /// A mutable read updates the cursor while keeping the same queue and role.
+    pub proof fn same_consumer<C: Role>(
+        &self, prior: &Consumer<T, C, S>, next: &Consumer<T, C, S>,
+        before: ThreadView, after: ThreadView,
+    )
+        requires self.issued_for(prior, before, after), next.same_handle_as(prior),
+        ensures self.issued_for(next, before, after),
+    {
+        next.bind_same_handle(prior);
+    }
+
+    /// The release acquired by a hit, even if the producer has discarded its receipt.
+    pub closed spec fn published_view(&self) -> Option<ThreadView> {
+        if let Some(entry) = self.published { Some(entry.1@.4) } else { None }
+    }
+
+    /// Carry an acquired release through another read or a batch on this queue.
+    /// Both boundaries denote the release itself. No producer start is inferred.
+    pub proof fn project<C: Role>(
+        tracked &self, tracked credit: vstd::invariant::OpenInvariantCredit,
+        tracked consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    ) -> (tracked front: MpOfferReceipt<T, S>)
+        requires self.issued_for(consumer, before, after), self.item().is_some(),
+        ensures
+            front.visible_to(consumer, after),
+            self.position() == Some(front.slot_position()),
+            self.item() == front.item(),
+            self.published_view() == Some(front.completed_at()),
+            after.contains(front.completed_at()),
+            front.started_at() == front.completed_at(),
+        opens_invariants any
+    {
+        consumer.bind_arc();
+        let tracked proto = consumer.core.borrow_mp_protocol();
+        let tracked release = clone_publication(
+            proto.shared.borrow(), credit, self.published.tracked_borrow(),
+        );
+        let tracked front = MpOfferReceipt {
+            tail_word: proto.shared@.constant().words.tail(),
+            start_view: release.1@.4,
+            end_view: release.1@.4,
+            position: release.1@.0,
+            item: Some(release.1@.3),
+            pub_receipt: Some(release),
+            pos_tok: None,
+            start_bound: None,
+            end_read: None,
+            refusal: None,
+            _storage: PhantomData,
+        };
+        front.expose_projection(consumer, after);
+        front
     }
 
     pub closed spec fn busy(&self) -> bool { self.refused.is_some() }

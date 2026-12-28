@@ -363,7 +363,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     };
     let dw_count = {
         proof_with! {
-            Tracked(&mut c_view), Tracked(None) => (Tracked(dw_receipts), Ghost(dw_trace), Tracked(dw_empty), _, _, _)
+            Tracked(&mut c_view), Tracked(None) => (Tracked(dw_receipts), Ghost(dw_trace), Tracked(dw_empty), _, _, _, _)
         }
         consumer.drain_while(|_x: u64| {}, stop_at_30, 4)
     };
