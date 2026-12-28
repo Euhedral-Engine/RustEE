@@ -269,17 +269,48 @@ VERUS_FILES_UPDATE=1 cargo test -p euhedral-hashing --test verus_trust
 
 A changed list is reviewed with the change that caused it.
 
-**What Verus confirms.** The CI `verus` job verifies with `--release` and `--log vir`, and `scripts/verus/vir_trust.py`
-reads each crate's log: every function of a proven file was verified, none has an unchecked body, an assumption or an
-external specification, and none was compiled without being verified. It accepts what Verus's own macros write in a
-proven file: the stub `#[verus_spec]` writes beside each verified function, the token methods
-`tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`.
-For machines with one plain type parameter, a generated method must have a unique path, the expected owner
-and the exact source span of the macro call in one compiler expansion. Only the machine owns generated assumptions.
-The machine and its direct `show` and `take_step` modules own generated external bodies. Handwritten proofs inside the machine
-retain their own source spans and undergo the ordinary checks. A crate whose
-manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also
-recognizes the pinned verifier's inferred resolution records for enum moves. In the
+**Release coverage.** The CI `verus` job runs with `--release` and `--log vir`.
+Each crate with proven files and each workspace member with
+`[package.metadata.verus] verify = true` must supply a distinct log with an
+executable or proof body from one of its own proven files.
+
+`scripts/verus/vir_trust.py` compares named executable and proof definitions
+in active proven files, including mounted proof clients, with the functions
+in that log. It follows the release module tree and configuration, tokenizes
+multiline declarations and counts each invocation of a supported local
+single-arm method macro. A match needs the right source file, module, name,
+mode and source position. A trait signature ending in a semicolon supplies
+no implementation. A trait default needs a body at the trait, even if
+Verus also emits bodyless entries for implementations that inherit it.
+The standard iterator size hint can be inherited from the standard library.
+
+For an external stub produced by `#[verus_spec]`, the full path, including
+the implementation number, identifies one `_VERUS_VERIFIED_` twin.
+Its mode must match the stub and its origin must cover the same function
+or start at its specification attribute. Both direct definitions and
+these twins require a typed VIR expression for the body. A duplicate
+path, unmatched stub or missing definition fails the check. The check
+also rejects unchecked bodies, assumptions and external specifications
+outside the recognized exceptions.
+
+Generated state-machine token methods need the exact source span of a
+recognized invocation and a unique path in one compiler expansion.
+Only the machine itself owns generated assumptions. It and its direct
+`show` and `take_step` modules own generated external bodies. For machines
+without a type parameter, the log can also omit the span on a numbered
+field projection. That projection must occur once in the first implementation
+and share its index with at least two generated variant projections.
+Handwritten inductive lemmas keep their own source spans. The
+`objective_tokens!` macro can emit a `const _` in its own module.
+
+The comparison checks representation in the release log. The source scanner
+handles the Rust and Verus forms used here, including common derive methods,
+without independently expanding arbitrary macros. It does not require a body
+for each spec function, audit restrictions on associated types, or establish
+a separate solver verdict for each function. The verifier reports aggregate
+results for each crate.
+
+The audit recognizes the pinned verifier's inferred resolution records for enum moves. In the
 named pool, cleanup, and completion methods, these records must test the exact enum variant, resolve its
 matching payload and type, and use the verifier's inferred read kind for both reads.
 In `FastHead::guard_current`, the record must refer to the success payload of
