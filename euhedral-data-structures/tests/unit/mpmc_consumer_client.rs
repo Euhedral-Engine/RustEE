@@ -1086,6 +1086,82 @@ fn bounded_size_counts_a_publication_before_the_first_consumer_operation() {
     proof! { assert(rest == 0 && final_size.count() == 0); }
 }
 
+/// A peer reserves one slot after the consumer is borrowed. A later
+/// fill must leave that position to the peer and pay for its own slot.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(requires old(batch)@.len() == 3)]
+fn a_peer_reservation_reduces_the_bounded_prefix_without_spending_our_credits(
+    batch: &mut Vec<u64>,
+) {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(2 < MAX_SIZE) by (compute);
+        let tracked start;
+        let tracked checkout;
+        let ghost input = batch@;
+    }
+    let (queue, producer, consumer) = {
+        proof_with! { Ghost(true) => (_, _, Tracked(start), Tracked(checkout)) }
+        MpmcQueue::<u64>::bounded_with_handles(2)
+    };
+    let peer = producer.clone();
+    proof_decl! {
+        let tracked (session, mut budget, obs, head, startup) =
+            queue.start_live_mp_bounded_with_handles(2, start, &consumer);
+        session.bind_producer(&queue, &producer);
+        session.bind_cloned_producer(&producer, &peer);
+        let tracked right = checkout.tracked_borrow();
+        let tracked free = right.borrow_view();
+        ThreadView::join_contains(startup@, free@);
+        let tracked mut view = startup.join(free);
+        session.observer_ready_monotonic(&obs, startup@, view@);
+        session.consumer_head_ready_monotonic(&head, startup@, view@);
+        let ghost ready = view@;
+        let tracked held = session.reserve_fill_head(&queue, &producer, &consumer, right, view@);
+        assert(held.needed(obs.floor()) == 4);
+        let tracked offered;
+    }
+    let sent = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(offered) }
+        peer.offer(11u64)
+    };
+    proof_decl! {
+        session.consumer_head_ready_monotonic(&head, ready, view@);
+        if sent.is_err() {
+            session.offer_refusal_bound(create_open_invariant_credit(), &head, &budget, &offered, &obs, view@);
+            assert(false);
+        }
+        assert(sent.is_ok());
+        session.fill_window_later(&producer, &held, ready, view@);
+        let tracked mut ours = budget.split_for(&session, 4);
+        let ghost prior = view@;
+        ThreadView::contains_refl(prior);
+        let tracked fill;
+    }
+    let moved = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut ours), Tracked(&mut view), Tracked(Some(&held)) => Tracked(fill) }
+        producer.fill(batch)
+    };
+    proof! {
+        session.consumer_head_ready_monotonic(&head, prior, view@);
+        let ghost leftover = ours.remaining();
+        budget.join_for(&session, ours);
+        if moved < 3 {
+            session.fill_refusal_bound(create_open_invariant_credit(), &head, &budget, &fill, &obs, view@);
+            assert(moved > 0);
+        }
+        session.fifo_order_offer_fill(create_open_invariant_credit(), &offered, 11u64, &fill, moved as nat);
+        assert(fill.slot_position(0) > offered.slot_position());
+        if moved > 1 {
+            assert(fill.slot_position(0) < fill.slot_position(moved as int - 1));
+            assert(false);
+        }
+        assert(moved == 1 && fill.slot_position(0) == 1);
+        assert(leftover == 2 && batch@ == input.skip(1));
+        assert(fill.full_observation().is_some());
+    }
+}
+
 /// A held front leaves exactly one slot for a fill, even when the ring has padding.
 #[verus_verify(spinoff_prover)]
 #[verus_spec(requires old(batch)@.len() == 3)]
@@ -1115,7 +1191,7 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
     }
     let mut empty = Vec::<u64>::new();
     let none = {
-        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(zero) }
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view), Tracked(None) => Tracked(zero) }
         producer.fill(&mut empty)
     };
     proof_decl! {
@@ -1161,13 +1237,19 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
         session.consumer_head_ready_monotonic(&head, published, view@);
         session.observer_ready_monotonic(&obs, published, view@);
         let ghost held = view@;
+        consumer.same_handle_preserves_consumer(&first, &queue);
+        let tracked entire = session.hold_fill_head(&queue, &producer, &consumer, view@);
+        let tracked room = session.fill_after_offer(&producer, entire, &offer, 11u64, view@);
+        assert(room.needed(obs.floor()) == 2);
+        let tracked mut part = budget.split_for(&session, 2);
         let tracked fill;
     }
     let moved = {
-        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(fill) }
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut part), Tracked(&mut view), Tracked(Some(&room)) => Tracked(fill) }
         producer.fill(batch)
     };
     proof_decl! {
+        budget.join_for(&session, part);
         session.consumer_head_ready_monotonic(&head, held, view@);
         if moved < 3 {
             session.fill_refusal_bound(create_open_invariant_credit(), &head, &budget, &fill, &obs, view@);
@@ -1187,6 +1269,25 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
         assert(fill.full_observation() == Some((4int, 0int)));
         session.fill_publication(&fill, 0, input[0]);
         assert(fill.publication_at(0).contains(held));
+        let ghost filled = view@;
+        session.fill_window_later(&producer, &room, held, view@);
+        ThreadView::contains_refl(filled);
+        let tracked full = session.fill_after_fill(&producer, room, &fill, 1, view@);
+        assert(full.needed(obs.floor()) == 0);
+        let tracked mut no_room = budget.split_for(&session, 0);
+        let tracked stop;
+    }
+    let blocked = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut no_room), Tracked(&mut view), Tracked(Some(&full)) => Tracked(stop) }
+        producer.fill(batch)
+    };
+    proof_decl! {
+        assert(blocked == 0 && stop.full_observation().is_some());
+        assert(batch@ == input.skip(1) && no_room.remaining() == 0);
+        budget.join_for(&session, no_room);
+        ThreadView::contains_trans(view@, filled, held);
+        session.consumer_head_ready_monotonic(&head, filled, view@);
+        ThreadView::contains_trans(view@, filled, fill.publication_at(0));
         let ghost filled = view@;
         let tracked refused;
     }
@@ -1513,7 +1614,7 @@ fn a_multi_consumer_peeks_then_polls_each_fill_position(batch: &mut Vec<u64>) {
         let tracked fill;
     }
     let moved = {
-        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(fill) }
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view), Tracked(None) => Tracked(fill) }
         producer.fill(batch)
     };
     proof_decl! {
@@ -1662,7 +1763,7 @@ fn a_single_consumer_peeks_then_polls_each_fill_position(batch: &mut Vec<u64>) {
         let tracked fill;
     }
     let moved = {
-        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(fill) }
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view), Tracked(None) => Tracked(fill) }
         producer.fill(batch)
     };
     proof_decl! {
@@ -1828,7 +1929,7 @@ fn a_drain_acquires_each_publication_from_a_fill(batch: &mut Vec<u64>) {
         let tracked fill;
     }
     let moved = {
-        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(fill) }
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view), Tracked(None) => Tracked(fill) }
         producer.fill(batch)
     };
     proof_decl! {

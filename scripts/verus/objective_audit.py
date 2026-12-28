@@ -52,6 +52,7 @@ CORE_STORAGE_TYPES = {
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::consumer_claim::McIdle": "",
     "euhedral_data_structures::queues::sp_access::verus::consumer::IdleSize": "",
+    "euhedral_data_structures::queues::sp_access::verus::consumer::MpFillWindow": "",
     "euhedral_data_structures::queues::core::assembly::activation::BoundedStart":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::activation::GrowingDetached":

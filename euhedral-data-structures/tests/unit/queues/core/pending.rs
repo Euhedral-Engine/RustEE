@@ -56,7 +56,7 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
     // SAFETY: The multi-producer queue uses a shared reservation protocol.
     let claim = unsafe {
         proof_with! {
-            Tracked(shared), Tracked(ring), Tracked(&obs.inner), Tracked(None),
+            Tracked(shared), Tracked(ring), Tracked(&obs.inner), Tracked(None), Tracked(None),
             Tracked(&mut first_budget.inner), Tracked(&mut witness), Tracked(&mut writer)
                 => (Tracked(reservation), Tracked(bound), Tracked(tail_read), _)
         }

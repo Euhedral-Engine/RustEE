@@ -12,7 +12,7 @@ pub(in crate::queues) use consumer::{
     BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadParts, HeadRight, HeadSample,
     SizeWord, latest_position, reads_position,
 };
-pub use consumer::{IdleSize, SizeObservation};
+pub use consumer::{IdleSize, MpFillWindow, SizeObservation};
 pub(in crate::queues) use entry::{
     EntryCache, EntryParts, EntryPublication, EntryRight, EntryWrite,
 };

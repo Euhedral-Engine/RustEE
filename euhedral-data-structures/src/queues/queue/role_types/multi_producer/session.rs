@@ -3,7 +3,6 @@
 
 use super::super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::collections::vec_support::allocated_capacity;
-use crate::queues::IdleSize;
 use crate::queues::chunk::Chunk;
 use crate::queues::chunk::returned::Published;
 use crate::queues::core::assembly::activation::{BoundedHandleStart, GrowingStart};
@@ -33,6 +32,7 @@ use crate::queues::sp_access::verus::multi_producer::observations::{
 };
 use crate::queues::verus::chunk_window::RingInvariant;
 use crate::queues::verus::sp_credit::represents;
+use crate::queues::{IdleSize, MpFillWindow};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 use std::marker::PhantomData;
 use vstd::cell::CellId;
@@ -451,6 +451,153 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         idle.expose();
         idle
     }
+
+    pub closed spec fn can_limit_fill(
+        &self, producer: &Producer<T, Multi, S>, held: &MpFillWindow, view: ThreadView,
+    ) -> bool {
+        &&& producer.arc().fill_window(*held, self.shared@)
+        &&& view.contains(held.ready)
+    }
+
+    /// Borrow the exclusive reader while this and other producers can still reserve.
+    pub proof fn hold_fill_head<'a>(
+        &self, queue: &Queue<T, Multi, Single, S>, producer: &Producer<T, Multi, S>,
+        tracked consumer: &'a Consumer<T, Single, S>, view: ThreadView,
+    ) -> (tracked held: MpFillWindow<'a>)
+        requires
+            self.is_bounded(), self.matches_producer(producer),
+            queue.issued_producer(producer), queue.issued_consumer(consumer),
+            consumer.mp_attached_at(view),
+        ensures
+            self.can_limit_fill(producer, &held, view),
+            held.head_ticket() == consumer.mp_consumed(),
+            held.limit() == 2 * consumer.mp_consumed() + self.window(),
+            forall |floor: int| #[trigger] held.lower(floor) == floor,
+    {
+        queue.producer_origin(producer);
+        queue.consumer_origin(consumer);
+        let tracked (reader, active) = consumer.mp_size_head(view);
+        let tracked held = MpFillWindow {
+            reader, active, checkout: None, last: None, ready: view,
+            head: consumer.mp_consumed(), limit: 2 * consumer.mp_consumed() + self.window(),
+        };
+        ThreadView::contains_refl(view);
+        held.expose();
+        held
+    }
+
+    /// An outstanding checkout keeps the reader parked even if a peer owns another handle.
+    pub proof fn reserve_fill_head<'a>(
+        &self, queue: &Queue<T, Multi, Multi, S>, producer: &Producer<T, Multi, S>,
+        tracked consumer: &Consumer<T, Multi, S>, tracked checkout: &'a crate::queues::McIdle,
+        view: ThreadView,
+    ) -> (tracked held: MpFillWindow<'a>)
+        requires
+            Multi::MULTI, self.is_bounded(), self.matches_producer(producer),
+            queue.issued_producer(producer), queue.issued_consumer(consumer),
+            consumer.reserved_consumption(*checkout), view.contains(checkout.seen()),
+        ensures
+            self.can_limit_fill(producer, &held, view),
+            held.head_ticket() == checkout.published(),
+            held.limit() == 2 * checkout.published() + self.window(),
+            forall |floor: int| #[trigger] held.lower(floor) == floor,
+    {
+        queue.producer_origin(producer);
+        queue.consumer_origin(consumer);
+        consumer.expose_mc_protocol();
+        consumer.expose_consumption(None);
+        consumer.bind_arc();
+        (&*consumer.core).expose_consumer_mode();
+        let tracked held = MpFillWindow {
+            reader: None, active: None, checkout: Some(checkout), last: None, ready: view,
+            head: checkout.published(), limit: 2 * checkout.published() + self.window(),
+        };
+        ThreadView::contains_refl(view);
+        held.expose();
+        held
+    }
+
+    pub proof fn fill_window_later(
+        &self, producer: &Producer<T, Multi, S>, held: &MpFillWindow, before: ThreadView, after: ThreadView,
+    )
+        requires self.can_limit_fill(producer, held, before), after.contains(before),
+        ensures self.can_limit_fill(producer, held, after),
+    {
+        ThreadView::contains_trans(after, before, held.ready);
+    }
+
+    /// The completed offer authenticated an earlier tail. A fresh reservation
+    /// can only spend the portion of the held window beyond that tail.
+    pub proof fn fill_after_offer<'a>(
+        &self, producer: &Producer<T, Multi, S>, tracked held: MpFillWindow<'a>,
+        tracked receipt: &'a MpOfferReceipt<T, S>, item: T, view: ThreadView,
+    ) -> (tracked out: MpFillWindow<'a>)
+        requires
+            self.can_limit_fill(producer, &held, view),
+            self.published_offer(receipt, item), view.contains(receipt.completed_at()),
+        ensures
+            self.can_limit_fill(producer, &out, view),
+            out.head_ticket() == held.head_ticket(), out.limit() == held.limit(),
+            forall |floor: int| #[trigger] out.lower(floor) == 2 * (receipt.slot_position() + 1),
+    {
+        held.expose();
+        let tracked mut held = held;
+        let tracked last = receipt.end_read.tracked_borrow();
+        ThreadView::contains_trans(view, receipt.end_view, last.1@.0.observation().seen);
+        if let Some(rd) = held.reader {
+            ThreadView::contains_trans(view, held.ready, rd@.seen);
+        }
+        if let Some(token) = held.checkout {
+            ThreadView::contains_trans(view, held.ready, token.seen());
+        }
+        held.last = Some(last);
+        held.ready = view;
+        ThreadView::contains_refl(view);
+        held.expose();
+        held
+    }
+
+    /// The completed fill authenticated an earlier tail. A fresh reservation
+    /// can only spend the portion of the held window beyond that tail.
+    pub proof fn fill_after_fill<'a>(
+        &self, producer: &Producer<T, Multi, S>, tracked held: MpFillWindow<'a>,
+        tracked receipt: &'a MpFillReceipt<T, S>, moved: nat, view: ThreadView,
+    ) -> (tracked out: MpFillWindow<'a>)
+        requires
+            self.can_limit_fill(producer, &held, view),
+            moved > 0, self.published_fill(receipt, moved), view.contains(receipt.completed_at()),
+        ensures
+            self.can_limit_fill(producer, &out, view),
+            out.head_ticket() == held.head_ticket(), out.limit() == held.limit(),
+            forall |floor: int| #[trigger] out.lower(floor) == 2 * (receipt.slot_position(moved as int - 1) + 1),
+    {
+        held.expose();
+        let tracked mut held = held;
+        let tracked last = receipt.end_read.tracked_borrow();
+        ThreadView::contains_trans(view, receipt.end_view, last.1@.0.observation().seen);
+        if let Some(rd) = held.reader {
+            ThreadView::contains_trans(view, held.ready, rd@.seen);
+        }
+        if let Some(token) = held.checkout {
+            ThreadView::contains_trans(view, held.ready, token.seen());
+        }
+        held.last = Some(last);
+        held.ready = view;
+        ThreadView::contains_refl(view);
+        held.expose();
+        held
+    }
+
+    pub(super) proof fn open_fill_window(
+        &self, producer: &Producer<T, Multi, S>, held: &MpFillWindow,
+        observer: &MpCycleObserver, view: ThreadView,
+    )
+        requires self.can_limit_fill(producer, held, view),
+        ensures
+            producer.arc().fill_window(*held, self.shared@),
+            view.contains(held.ready),
+            observer.floor() == obs_floor(observer.inner.token),
+    {}
 
     /// The last offer publication and the remaining credits pin the producer
     /// position while the single consumer holds its cursor.
@@ -1945,6 +2092,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             receipt.completed_at() == end_view,
             receipt.full_observation().is_some() == (moved < old_items@.len()),
             (moved < old_items@.len()) ==> self.refused_fill(&receipt, observer),
+            moved > 0 ==> receipt.slot_position(moved as int - 1) == published_pos(events[moved as int - 1]),
             receipt.count() == moved as nat,
             self.published_fill(&receipt, moved as nat),
             forall |i: int| #[trigger] receipt.has_index(i) <==> 0 <= i < moved,

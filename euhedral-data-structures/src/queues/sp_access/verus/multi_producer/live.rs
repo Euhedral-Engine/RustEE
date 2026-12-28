@@ -4659,6 +4659,23 @@ pub(in crate::queues) proof fn bounded_read_window<T, S: SlotStorage<T>>(
     let ghost e = state.epochs@.tip();
     state.epochs@.positions_cover(state.epoch);
     assert(state.epochs@.positions().contains_key(e));
+    bounded_epoch_limit(key, state, e);
+}
+
+/// Each epoch is backed by the initial capacity or a real head release.
+/// The release cannot exceed the current head.
+#[verifier::spinoff_prover]
+proof fn bounded_epoch_limit<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>, e: nat,
+)
+    requires live_inv(key, *state), key.words.bounded(), state.epochs@.positions().contains_key(e),
+    ensures state.epochs@.positions()[e] <= state.consumer_auth@.head_pos + key.words.window(),
+{
+    reveal(live_inv);
+    reveal(initial_epoch_limit);
+    open_live_words(key, *state);
+    let ghost head = HeadRight::from_parts(state.head);
+    nonnegative_idle_head(key, state);
     if state.epochs@.positions()[e] > key.words.window() {
         assert(epoch_reuse_valid(key, *state));
         let h = choose |h: nat| #[trigger] head.positions().contains_key(h)
@@ -4671,6 +4688,22 @@ pub(in crate::queues) proof fn bounded_read_window<T, S: SlotStorage<T>>(
         }
     }
     assert(state.epochs@.positions()[e] <= state.consumer_auth@.head_pos + key.words.window());
+}
+
+pub(in crate::queues) proof fn bounded_epoch_sample<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked state: &LiveState<T, S>, tracked sample: &EpochRead,
+)
+    requires
+        live_inv(key, *state), key.words.bounded(),
+        observations::issued(*sample, key.epoch_reads),
+    ensures sample.1@.1 <= state.consumer_auth@.head_pos + key.words.window(),
+{
+    reveal(live_inv);
+    observations::authenticate_word(
+        &state.epoch_reads, &state.epoch_reads_inst, sample,
+        state.epoch, state.epochs@.positions(), sample.1@.0.observation().seen,
+    );
+    bounded_epoch_limit(key, state, sample.1@.0.observation().stamp);
 }
 
 #[verifier::spinoff_prover]

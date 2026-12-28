@@ -160,7 +160,7 @@ mod mp_custody;
 mod raw_chunk_retirement;
 
 #[cfg(verus_keep_ghost)]
-pub use sp_access::verus::{IdleSize, SizeObservation};
+pub use sp_access::verus::{IdleSize, MpFillWindow, SizeObservation};
 
 #[cfg(verus_keep_ghost)]
 pub use queue::role_types::{
@@ -213,6 +213,8 @@ const _: fn() = || {
     > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::consumer_claim::McIdle as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::sp_access::verus::consumer::IdleSize as AmbiguousIfObjective<_>>::check;
+    let _ =
+        <crate::queues::sp_access::verus::consumer::MpFillWindow as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::BoundedStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,

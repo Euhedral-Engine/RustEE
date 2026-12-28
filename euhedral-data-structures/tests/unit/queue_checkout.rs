@@ -340,7 +340,7 @@ fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T:
     };
     let tagged_moved = {
         proof_with! {
-            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view), Tracked(None)
             => Tracked(tagged_fill_rcpt)
         }
         tagged_p.fill(tagged_items)
@@ -390,7 +390,7 @@ fn external_unbounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T:
     };
     let ptr_moved = {
         proof_with! {
-            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view), Tracked(None)
             => Tracked(ptr_fill_rcpt)
         }
         ptr_p.fill(pointer_items)
@@ -455,7 +455,7 @@ fn external_bounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: C
     };
     let tagged_moved = {
         proof_with! {
-            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view)
+            Tracked(&tagged_session), Tracked(&tagged_obs), Tracked(&mut tagged_budget), Tracked(&mut tagged_view), Tracked(None)
             => Tracked(tagged_fill_rcpt)
         }
         tagged_p.fill(tagged_items)
@@ -493,7 +493,7 @@ fn external_bounded_mpmc_offer_and_fill_verify_for_tagged_and_pointer_slots<T: C
     };
     let ptr_moved = {
         proof_with! {
-            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view)
+            Tracked(&ptr_session), Tracked(&ptr_obs), Tracked(&mut ptr_budget), Tracked(&mut ptr_view), Tracked(None)
             => Tracked(ptr_fill_rcpt)
         }
         ptr_p.fill(pointer_items)
@@ -640,7 +640,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
         // Exercise offer->fill, fill->offer, and fill->fill FIFO ordering across producer + peer!
         let moved1 = {
             proof_with! {
-                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view), Tracked(None)
                 => Tracked(rf1)
             }
             peer.fill(batch1)
@@ -660,7 +660,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
         }
         let moved2 = {
             proof_with! {
-                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view), Tracked(None)
                 => Tracked(rf2)
             }
             peer.fill(batch2)
@@ -868,7 +868,7 @@ fn external_mpmc_pointer_cycle_renewal_and_fifo_ordering<T: CompactPointer>(
         }
         let moved = {
             proof_with! {
-                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view)
+                Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut view), Tracked(None)
                 => Tracked(rf)
             }
             peer.fill(batch)

@@ -87,7 +87,7 @@ fn unbounded_offer_and_fill_grow_across_generations_with_peer_observer<T, S: Slo
     };
     let moved = {
         proof_with! {
-            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut peer_view)
+            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut peer_view), Tracked(None)
             => Tracked(fill_receipt)
         }
         peer.fill(batch)
@@ -165,7 +165,7 @@ fn bounded_offer_and_fill_preserve_item_and_suffix_on_refusal<T, S: SlotStorage<
     }
     let moved = {
         proof_with! {
-            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view)
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view), Tracked(None)
             => Tracked(fill_receipt)
         }
         producer.fill(items)
@@ -314,7 +314,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
     // Producer B fills 4 items into a 2-slot growing queue (forcing resize into newer generations)
     // while Producer A is STILL paused holding its generation-`g` batch.
     let moved_b = unsafe {
-        proof_with! { Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&peer_obs),
+        proof_with! { Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&peer_obs), Tracked(None),
         Tracked(&mut peer_budget), Tracked(&mut witness), Tracked(&mut peer_seen)
         => (Tracked(peer_receipts), _, _, _) }
         peer.mp_fill(peer_items)

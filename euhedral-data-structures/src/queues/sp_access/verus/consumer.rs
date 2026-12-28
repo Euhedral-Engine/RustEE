@@ -135,6 +135,44 @@ impl<'a> IdleSize<'a> {
     {}
 }
 
+/// A borrowed consumer position bounds every epoch sampled during a fill.
+/// A prior reservation, when supplied, also gives a lower bound on the tail.
+pub tracked struct MpFillWindow<'a> {
+    pub(in crate::queues) tracked reader: Option<&'a PhysicalReader>,
+    pub(in crate::queues) tracked checkout: Option<&'a crate::queues::consumer_claim::McIdle>,
+    pub(in crate::queues) tracked active: Option<&'a ConsumerHeadTok>,
+    pub(in crate::queues) tracked last: Option<&'a TailRead>,
+    pub(in crate::queues) ghost ready: ThreadView,
+    pub(in crate::queues) ghost head: int,
+    pub(in crate::queues) ghost limit: int,
+}
+
+impl<'a> MpFillWindow<'a> {
+    pub closed spec fn head_ticket(&self) -> int { self.head }
+
+    pub closed spec fn limit(&self) -> int { self.limit }
+
+    pub closed spec fn lower(&self, floor: int) -> int { fill_lower(self.last, floor) }
+
+    pub open spec fn needed(&self, floor: int) -> nat { (self.limit() - self.lower(floor)) as nat }
+
+    pub(in crate::queues) proof fn expose(&self)
+        ensures
+            self.head_ticket() == self.head,
+            self.limit() == self.limit,
+            forall |floor: int| #[trigger] self.lower(floor) == fill_lower(self.last, floor),
+    {}
+}
+
+/// A reservation ends at an even counter value. Resize evidence can name
+/// the preceding odd stamp together with the later reopening write.
+pub(in crate::queues) open spec fn fill_lower(last: Option<&TailRead>, floor: int) -> int {
+    match last {
+        Some(r) => r.1@.1 + r.1@.1 % 2,
+        None => floor,
+    }
+}
+
 pub(in crate::queues) ghost struct SizeWord {
     pub(in crate::queues) point: AtomicPointsTo<i64>,
     pub(in crate::queues) read: LoadData,

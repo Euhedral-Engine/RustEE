@@ -212,7 +212,9 @@ pub(in crate::queues) type MpConsumerParkInvariant<T, S> =
 pub(in crate::queues) proof fn agree_parked_head<T, S: SlotStorage<T>>(
     tracked park: &MpConsumerParkInvariant<T, S>,
     tracked claim: &crate::queues::consumer_claim::QueueClaim,
-    tracked idle: &crate::queues::IdleSize,
+    tracked reader: Option<&PhysicalReader>,
+    tracked checkout: Option<&crate::queues::McIdle>,
+    first: int, ready: ThreadView,
     tracked receipt: Option<&crate::queues::consumer_reader::ReaderEnrollment>,
     tracked claim_credit: OpenInvariantCredit,
     tracked auth: &GhostVarAuth<ConsumerHeadState>,
@@ -221,31 +223,33 @@ pub(in crate::queues) proof fn agree_parked_head<T, S: SlotStorage<T>>(
     requires
         park.namespace() == mp_consumer_park_namespace(),
         claim.ready(), claim.initial_reader_view().is_none(),
-        idle.live(park.constant().live_key), idle.parked(),
-        idle.checkout matches Some(token) ==> {
+        reader.is_some() || checkout.is_some(),
+        checkout matches Some(token) ==> first == token.published() && ready.contains(token.seen()),
+        reader matches Some(rd) ==> !rd@.loaned() && rd@.published == first && ready.contains(rd@.seen),
+        checkout matches Some(token) ==> {
             &&& token.valid(claim.checkout_id(), claim.release_history())
             &&& receipt matches Some(entry)
             &&& entry.id() == claim.enrollment_id() && entry.parking_id().is_none()
             &&& entry@ == Some(park.constant().reader_id)
         },
-        idle.reader matches Some(reader) ==> reader.id() == park.constant().reader_id,
+        reader matches Some(reader) ==> reader.id() == park.constant().reader_id,
         auth.id() == park.constant().live_key.consumer_id,
     ensures
-        auth@.head_pos == 2 * idle.first,
-        idle.ready.contains(auth@.head_view),
+        auth@.head_pos == 2 * first,
+        ready.contains(auth@.head_view),
     opens_invariants [park.namespace(), crate::queues::consumer_claim::claim_namespace()]
 {
     open_atomic_invariant_in_proof!(credit => park.inner() => state => {
-        if idle.checkout.is_some() {
-            let tracked token = idle.checkout.tracked_unwrap();
+        if checkout.is_some() {
+            let tracked token = checkout.tracked_unwrap();
             claim.agree_idle_reader(token, receipt.tracked_unwrap(), &state.0, claim_credit);
-            ThreadView::contains_trans(idle.ready, token.seen(), state.0@.seen);
+            ThreadView::contains_trans(ready, token.seen(), state.0@.seen);
         } else {
-            state.0.agree(idle.reader.tracked_unwrap());
+            state.0.agree(reader.tracked_unwrap());
         }
         let tracked pair = state.1.tracked_borrow();
         auth.agree(&pair.0);
-        ThreadView::contains_trans(idle.ready, state.0@.seen, auth@.head_view);
+        ThreadView::contains_trans(ready, state.0@.seen, auth@.head_view);
     });
 }
 
@@ -606,6 +610,69 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ||| (self.bounded_mp_attached() && self.mc_reader_enrolled(self.bmp_reader_id()))
     }
 
+    pub(in crate::queues) open spec fn fill_window(
+        &self, held: crate::queues::MpFillWindow, shared: LiveShared<T, S>,
+    ) -> bool {
+        let key = shared.constant();
+        &&& self.mp_attached()
+        &&& self.mp_live_shared() == shared
+        &&& key.words.bounded()
+        &&& held.limit == 2 * held.head + key.words.window()
+        &&& held.last matches Some(er) ==> {
+            &&& crate::queues::sp_access::verus::multi_producer::observations::issued(*er, key.tail_reads)
+            &&& held.ready.contains(er.1@.0.observation().seen)
+        }
+        &&& held.active.is_some() || held.reader.is_some() || held.checkout.is_some()
+        &&& held.active matches Some(tok) ==> tok.id() == key.consumer_id && tok@.head_pos == 2 * held.head
+        &&& held.reader matches Some(rd) ==> {
+            &&& rd.id() == self.mp_reader_id() && !rd@.loaned() && rd@.published == held.head
+            &&& held.ready.contains(rd@.seen)
+        }
+        &&& held.checkout matches Some(token) ==> {
+            &&& self.reserved_consumption(*token) && self.mc_reader_enrolled(self.mp_reader_id())
+            &&& token.published() == held.head && held.ready.contains(token.seen())
+        }
+    }
+
+    /// The reader is borrowed for the entire operation. Authenticate the
+    /// actual epoch against this reader, including after a renewal.
+    #[verifier::spinoff_prover]
+    pub(in crate::queues) proof fn bound_fill_epoch(
+        tracked &self, tracked held: &crate::queues::MpFillWindow,
+        tracked shared: &LiveShared<T, S>,
+        tracked sample: &crate::queues::sp_access::verus::multi_producer::live::EpochRead,
+        tracked live_credit: OpenInvariantCredit, tracked park_credit: OpenInvariantCredit,
+        tracked claim_credit: OpenInvariantCredit,
+    )
+        requires
+            self.fill_window(*held, *shared),
+            crate::queues::sp_access::verus::multi_producer::observations::issued(
+                *sample, shared.constant().epoch_reads,
+            ),
+        ensures sample.1@.1 <= held.limit,
+        opens_invariants [mp_live_namespace(), mp_consumer_park_namespace(), crate::queues::consumer_claim::claim_namespace()]
+    {
+        use crate::queues::sp_access::verus::multi_producer::live::{LiveState, live_inv, bounded_epoch_sample};
+        broadcast use crate::queues::sp_access::verus::multi_producer::live::live_mp_inv_iff;
+        let tracked proto = self.borrow_mp_protocol();
+        let tracked (_, enrollment) = self.borrow_mc_lock_parts();
+        let ghost key = shared.constant();
+        open_atomic_invariant_in_proof!(live_credit => shared.objective().inner() => parts => {
+            let tracked state = LiveState::unpack(parts);
+            reveal(live_inv);
+            if let Some(tok) = held.active {
+                state.consumer_auth.agree(tok);
+            } else {
+                agree_parked_head(
+                    &proto.consumer_park, &self.mc_lock.0, held.reader, held.checkout, held.head, held.ready,
+                    enrollment, claim_credit, &state.consumer_auth, park_credit,
+                );
+            }
+            bounded_epoch_sample(key, &state, sample);
+            parts = state.pack();
+        });
+    }
+
     /// Match a recorded size sample against the current parked head. The
     /// checkout keeps the reader home. Its view excludes an older stamp.
     #[verifier::spinoff_prover]
@@ -641,7 +708,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             reveal(live_inv);
             open_live_words(key, state);
             agree_parked_head(
-                &proto.consumer_park, &self.mc_lock.0, idle, enrollment, claim_credit,
+                &proto.consumer_park, &self.mc_lock.0, idle.reader, idle.checkout, idle.first, idle.ready,
+                enrollment, claim_credit,
                 &state.consumer_auth, park_credit,
             );
             if key.words.bounded() {
