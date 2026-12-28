@@ -50,6 +50,7 @@ impl Inventory {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             state.0.value().advance_directory(change, self.capacity(), self.locations());
+            state.0.value().record_issue(self.proposal_registry(), self.capacity(), self.locations(), change);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked prior = self.machine.sample_current(&state.0);
             assert(!prior.value().occupied.contains(change.index()));
@@ -95,6 +96,7 @@ impl Inventory {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             state.0.value().advance_directory(change, self.capacity(), self.locations());
+            state.0.value().record_issue(self.proposal_registry(), self.capacity(), self.locations(), change);
             self.machine.census_at(census.key(), census.value(), &census, &state.0);
             let tracked prior = self.machine.sample_current(&state.0);
             let id = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };

@@ -135,6 +135,7 @@ impl InventorySample {
 
 pub ghost struct InventorySnapshot {
     pub revision: nat,
+    pub births: Map<nat, InventoryChange>,
     pub occupied: Set<nat>,
     pub occupations: Map<nat, nat>,
     pub claims: Map<nat, InventoryChange>,
@@ -145,7 +146,7 @@ pub ghost struct InventorySnapshot {
 impl InventorySnapshot {
     pub open spec fn initial() -> Self {
         Self {
-            revision: 0, occupied: Set::empty(), occupations: Map::empty(), claims: Map::empty(),
+            revision: 0, births: Map::empty(), occupied: Set::empty(), occupations: Map::empty(), claims: Map::empty(),
             changed_birth: None, change: None,
         }
     }
@@ -216,6 +217,7 @@ impl InventorySnapshot {
     pub open spec fn updated(self, change: InventoryChange) -> Self {
         Self {
             revision: self.revision + 1,
+            births: if change.available { self.births } else { self.births.insert(self.revision + 1, change) },
             occupied: if change.available {
                 self.occupied.remove(change.index())
             } else {
@@ -312,7 +314,7 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn current_valid(&self) -> bool {
-            self.current.valid()
+            self.current.valid() && self.current.counted()
         }
 
         #[invariant]
@@ -333,7 +335,8 @@ tokenized_state_machine! {
             forall|revision: nat| #[trigger] self.samples.dom().contains(revision) ==> {
                 &&& revision <= self.current.revision
                 &&& self.samples[revision].revision == revision
-                &&& self.samples[revision].valid()
+                &&& self.samples[revision].valid() && self.samples[revision].counted()
+                &&& self.current.includes(self.samples[revision])
                 &&& revision == self.current.revision ==> self.samples[revision] == self.current
             }
         }
@@ -453,6 +456,25 @@ tokenized_state_machine! {
                 assert(previous.revision == revision);
                 assert(revision == pre.current.revision ==> previous == pre.current);
                 assert(pre.current.carries_older_occupations(previous));
+                assert(pre.current.includes(previous));
+                assert(previous.counted());
+            }
+        }
+
+        property! {
+            counted_interval(low: nat, first: InventorySnapshot, high: nat, last: InventorySnapshot) {
+                have samples >= [low => first];
+                have samples >= [high => last];
+                require(low <= high);
+                assert(first.counted() && first.revision == low);
+                assert(last.counted() && last.revision == high);
+                assert(last.includes(first)) by {
+                    assert(pre.current.includes(first) && pre.current.includes(last));
+                    assert forall|id: nat| id <= first.revision implies
+                        #[trigger] last.births.get(id) == first.births.get(id) by {
+                        assert(pre.current.births.get(id) == first.births.get(id));
+                    }
+                };
             }
         }
 
@@ -477,6 +499,14 @@ tokenized_state_machine! {
         #[inductive(reserve)]
         fn reserve_inductive(pre: Self, post: Self, change: InventoryChange) {
             pre.current.advance_claims(change);
+            pre.current.count_change(change);
+            assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision)
+                implies post.current.includes(post.samples[revision]) by {
+                if revision != post.current.revision {
+                    assert(pre.samples.dom().contains(revision));
+                    pre.current.preserve_claims(pre.samples[revision], change);
+                }
+            }
             assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision) implies
                 post.current.carries_older_occupations(post.samples[revision]) by {
                 if revision != post.current.revision {
@@ -492,6 +522,14 @@ tokenized_state_machine! {
         #[inductive(retire)]
         fn retire_inductive(pre: Self, post: Self, change: InventoryChange, birth: nat) {
             pre.current.advance_claims(change);
+            pre.current.count_change(change);
+            assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision)
+                implies post.current.includes(post.samples[revision]) by {
+                if revision != post.current.revision {
+                    assert(pre.samples.dom().contains(revision));
+                    pre.current.preserve_claims(pre.samples[revision], change);
+                }
+            }
             assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision) implies
                 post.current.carries_older_occupations(post.samples[revision]) by {
                 if revision != post.current.revision {
@@ -550,6 +588,7 @@ impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
         let (anchors, proposals) = state.1.0;
         &&& current.instance_id() == key.0
         &&& current.value().registered_claims(key.1, key.2)
+        &&& current.value().issued_by(key.4, key.1, key.2)
         &&& current.value().change.is_some() ==>
             current.value().change.unwrap().registered(key.1, key.2)
         &&& proposals.is_some() == key.4.is_some()
@@ -858,6 +897,43 @@ impl Inventory {
             (machine.id(), machine.capacity(), locations, anchor_budget, sponsor_registry),
             (current, ((anchors, proposals), Map::tracked_empty())), namespace);
         Self { machine, invariant, genesis }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn checked_interval(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked first: &bitmap_inventory::samples,
+        tracked last: &bitmap_inventory::samples,
+    )
+        requires
+            self.valid(), first.instance_id() == self.id(), last.instance_id() == self.id(), first.key() <= last.key(),
+        ensures
+            first.value().counted() && last.value().counted() && last.value().includes(first.value()),
+            first.value().revision == first.key(), last.value().revision == last.key(),
+            last.key() <= first.key() + first.value().occupied.len() + 2 * last.value().new_claims(first.value()).len(),
+            forall|birth: nat| #[trigger] last.value().new_claims(first.value()).contains(birth) ==> {
+                let claim = last.value().births[birth];
+                &&& first.key() < birth <= last.key() && claim.valid() && !claim.available
+                &&& claim.registered(self.capacity(), self.locations())
+                &&& claim.record_sponsor.is_some() == self.proposal_registry().is_some()
+                &&& claim.record_sponsor.is_some() ==> claim.record_sponsor.unwrap().0 == self.proposal_registry().unwrap().0
+            },
+        opens_invariants [self.namespace()]
+    {
+        self.count_changes(first, last);
+        last.value().bound_changes(first.value());
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            self.machine.earlier_sample(last.key(), last.value(), &state.0, last);
+            let current = state.0.value();
+            assert forall|birth: nat| #[trigger] last.value().new_claims(first.value()).contains(birth) implies {
+                let claim = last.value().births[birth];
+                &&& first.key() < birth <= last.key() && claim.valid() && !claim.available
+                &&& claim.registered(self.capacity(), self.locations())
+                &&& claim.record_sponsor.is_some() == self.proposal_registry().is_some()
+                &&& claim.record_sponsor.is_some() ==> claim.record_sponsor.unwrap().0 == self.proposal_registry().unwrap().0
+            } by {
+                assert(current.births.get(birth) == last.value().births.get(birth));
+                assert(current.births.dom().contains(birth));
+            }
+        });
     }
 
     pub proof fn sample_current(
