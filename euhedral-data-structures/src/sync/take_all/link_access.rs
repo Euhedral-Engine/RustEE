@@ -16,6 +16,29 @@ use crate::sync::owned::OwnedPermission;
 verus! {
 
 impl<N> Link<N> {
+    pub closed spec fn has_initial_link(&self) -> bool {
+        &&& self.1@.is_some()
+        &&& self.1@.unwrap().0.id() == self.id()
+        &&& self.1@.unwrap().0.fraction() == 1real
+        &&& self.1@.unwrap().0.value().0 == ptr::null_mut::<N>()
+        &&& self.1@.unwrap().0.thread_view() == self.1@.unwrap().1@
+    }
+
+    /// Takes the default constructor's link permission once.
+    pub proof fn take_initial_link(tracked &mut self)
+        -> (tracked created: (OwnedPermission<LinkWord<N>>, ViewSeen))
+        requires old(self).has_initial_link(),
+        ensures
+            !final(self).has_initial_link(),
+            final(self).id() == old(self).id(),
+            created.0.id() == final(self).id(),
+            created.0.fraction() == 1real,
+            created.0.value().0 == ptr::null_mut::<N>(),
+            created.0.thread_view() == created.1@,
+    {
+        self.1.borrow_mut().tracked_take()
+    }
+
     /// Converts exclusive `OwnedPermission` for this link into a `LinkLease` bound to `node`.
     pub proof fn bind_lease(
         &self,
@@ -71,7 +94,7 @@ impl<N> Link<N> {
             Owned::new(LinkWord(ptr::null_mut()))
         };
         proof_with! { |= Tracked(created) }
-        Self(cell)
+        Self(cell, verus_exec_expr! { Tracked(None) })
     }
 
     #[inline]
@@ -158,13 +181,16 @@ impl<N> Link<N> {
 #[verus_verify]
 impl<N> Default for Link<N> {
     #[verus_spec(link =>
-        ensures true,
+        ensures link.has_initial_link(),
     )]
     fn default() -> Self {
-        proof_decl! {
-            let tracked _created: (OwnedPermission<LinkWord<N>>, ViewSeen);
-        }
-        proof_with! { => Tracked(_created) }
-        Self::new()
+        proof_decl! { let tracked created: (OwnedPermission<LinkWord<N>>, ViewSeen); }
+        #[allow(unused_mut, reason = "stores only the erased link permission")]
+        let mut link = {
+            proof_with! { => Tracked(created) }
+            Self::new()
+        };
+        proof! { *link.1.borrow_mut() = Some(created); }
+        link
     }
 }

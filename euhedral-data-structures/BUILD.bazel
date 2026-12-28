@@ -89,6 +89,7 @@ rust_library(
             "tests/unit/sync/lifecycle.rs",
             "tests/unit/sync/mailbox.rs",
             "tests/unit/sync/take_all.rs",
+            "tests/unit/sync/take_all/ownership.rs",
             "tests/unit/sync/waiters/registrations.rs",
             "tests/compile_fail/take_all_unaligned.md",
         ],

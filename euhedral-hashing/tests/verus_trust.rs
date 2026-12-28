@@ -410,9 +410,10 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
         ),
         ("sync/mailbox/protocol.rs", &["publish_stop"]),
         ("sync/take_all/raw.rs", &["borrow_link"]),
+        ("sync/take_all/checked.rs", &["next_owned", "push"]),
         (
-            "sync/take_all/checked.rs",
-            &["next_owned", "push", "check_handoff"],
+            "../tests/unit/sync/take_all/ownership.rs",
+            &["check_handoff"],
         ),
         (
             "sync/completion_hook/registration.rs",
