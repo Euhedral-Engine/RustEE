@@ -165,6 +165,7 @@ proof fn ticket_owner<T, S: FinalSlot<T>>(
             let e = entry(state, g);
             let life = Life::from_parts(e.life.unwrap());
             &&& (g > state.consumer_auth@.gen_stamp ==> life.consumed == e.fixed@.key.first)
+            &&& (life.live(p) && life.frozen != Some(p) ==> life.state(p) is Published)
             &&& S::items(packet).dom() == life.records.dom()
             &&& (life.records.contains_key(p) ==> S::items(packet)[p] == S::item(life.records[p].0))
         }),
