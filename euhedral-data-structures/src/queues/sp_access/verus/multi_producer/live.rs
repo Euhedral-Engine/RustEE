@@ -89,6 +89,27 @@ pub(in crate::queues) type LiveLifeParts<T, S> = LifeParts<LiveRecord<T, S>, Liv
 pub(in crate::queues) type EpochRead = TailRead;
 pub(in crate::queues) type HeadRead = TailRead;
 
+/// The tail and head loads used by a bounded producer's actual refusal.
+pub(in crate::queues) tracked struct FullSample {
+    pub(in crate::queues) tracked tail: TailRead,
+    pub(in crate::queues) tracked head: HeadRead,
+}
+
+impl FullSample {
+    pub(in crate::queues) open spec fn issued<T, S: SlotStorage<T>>(
+        self, key: LiveKey<T, S>, observer: CycleObserver, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        let distance = self.tail.1@.1 - self.head.1@.1;
+        &&& key.words.bounded()
+        &&& key.tail_read_ok(self.tail, observer)
+        &&& key.head_read_ok(self.head, observer)
+        &&& self.tail.1@.0.observation().seen.contains(before)
+        &&& after.contains(self.tail.1@.0.observation().seen)
+        &&& self.head.1@.0.observation().seen == after
+        &&& distance == key.words.window()
+    }
+}
+
 /// Immutable metadata for one chunk generation, authenticated across arbitrary resizes.
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
@@ -1810,13 +1831,26 @@ pub(in crate::queues) open spec fn tail_views_valid<T, S: SlotStorage<T>>(
     }
 }
 
+/// The bounded ring can have padding. Its initial epoch grants only the requested window.
+#[verifier::opaque]
+pub(in crate::queues) open spec fn initial_epoch_limit<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, first: int,
+) -> int {
+    let padded = first + 2 * (key.slots as int - 1);
+    if key.words.bounded() && key.words.window() < padded {
+        key.words.window() as int
+    } else {
+        first + 2 * (key.slots as int - 1)
+    }
+}
+
 pub(in crate::queues) open spec fn epoch_reuse_valid<T, S: SlotStorage<T>>(
     key: LiveKey<T, S>, state: LiveState<T, S>,
 ) -> bool {
     let epochs = state.epochs@;
     let head = HeadRight::from_parts(state.head);
     forall |e: nat| #[trigger] epochs.positions().contains_key(e) ==> {
-        epochs.positions()[e] <= state.phase_auth@.epoch_reuse_floor + 2 * (key.slots as int - 1)
+        epochs.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)
         || exists |h: nat| #[trigger] head.positions().contains_key(h)
             && epochs.positions()[e] <= head.positions()[h] + key.words.window()
             && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h))
@@ -2292,6 +2326,7 @@ pub(in crate::queues) proof fn start_live_growing<T, S: SlotStorage<T>>(
             active_gen: first_gen, active_life: life0,
         }),
 {
+    reveal(initial_epoch_limit);
     let tracked (tail_reads_inst, tail_reads_next) = empty_tickets(0);
     let tracked (epoch_reads_inst, epoch_reads_next) = empty_tickets(0);
     let tracked (head_reads_inst, head_reads_next) = empty_tickets(0);
@@ -2538,6 +2573,7 @@ pub(in crate::queues) proof fn start_live_bounded<T, S: SlotStorage<T>>(
             active_gen: first_gen, active_life: life0,
         }),
 {
+    reveal(initial_epoch_limit);
     let tracked (tail_reads_inst, tail_reads_next) = empty_tickets(0);
     let tracked (epoch_reads_inst, epoch_reads_next) = empty_tickets(0);
     let tracked (head_reads_inst, head_reads_next) = empty_tickets(0);
@@ -3430,6 +3466,7 @@ pub(in crate::queues) proof fn epoch_authorizes_next_claim<T, S: SlotStorage<T>>
         life.end - life.consumed < key.slots,
         producer_view.contains(life.next_seen()),
 {
+    reveal(initial_epoch_limit);
     reveal(live_inv);
     let g = state.ledger@.generation_at(state.tails@.tip());
     let eg = GenEntry::from_parts(state.generations[g]);
@@ -4419,6 +4456,64 @@ pub(in crate::queues) proof fn tail_read_budget_upper_bound<T, S: SlotStorage<T>
             assert(state.tails@.positions()[ts] < state.tails@.positions()[state.tails@.tip()]);
         }
         assert(tail_read.1@.1 <= state.cycle_tail.value());
+        parts = state.pack();
+    });
+}
+
+/// A held consumer head bounds all earlier reservations in the same bounded queue.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn tail_read_behind_capacity<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>,
+    tracked credit: OpenInvariantCredit,
+    tracked held: &ConsumerHeadTok,
+    tracked tail_read: &TailRead,
+)
+    requires
+        shared.constant().words.bounded(),
+        held.id() == shared.constant().consumer_id,
+        0 <= held@.head_pos,
+        observations::issued(*tail_read, shared.constant().tail_reads),
+    ensures
+        tail_read.1@.1 <= held@.head_pos + shared.constant().words.window(),
+    opens_invariants [shared.namespace()]
+{
+    reveal(initial_epoch_limit);
+    let ghost key = shared.constant();
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        reveal(live_inv);
+        let tracked state = LiveState::unpack(parts);
+        let ghost head = HeadRight::from_parts(state.head);
+        state.consumer_auth.agree(held);
+        observations::authenticate_word(
+            &state.tail_reads, &state.tail_reads_inst, tail_read,
+            state.tail, state.tails@.positions(), tail_read.1@.0.observation().seen,
+        );
+        let ghost ts = tail_read.1@.0.observation().stamp;
+        let ghost tip = state.tails@.tip();
+        state.tails@.positions_cover(state.tail);
+        assert(state.tail.hist().contains_timestamp(ts));
+        assert(ts <= tip);
+        if ts < tip {
+            assert(state.tails@.positions()[ts] < state.tails@.positions()[tip]);
+        }
+        coherence::unfrozen_below_epoch_tip(
+            state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int, tip,
+        );
+        let ghost e = state.epochs@.tip();
+        state.epochs@.positions_cover(state.epoch);
+        assert(state.epochs@.positions().contains_key(e));
+        if state.epochs@.positions()[e] > key.words.window() {
+            assert(epoch_reuse_valid(key, state));
+            let h = choose |h: nat| #[trigger] head.positions().contains_key(h)
+                && state.epochs@.positions()[e] <= head.positions()[h] + key.words.window()
+                && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h));
+            assert(head.word().hist().contains_timestamp(h));
+            assert(h <= head.tip());
+            if h < head.tip() {
+                assert(head.positions()[h] <= head.positions()[head.tip()]);
+            }
+        }
+        assert(state.epochs@.positions()[e] <= held@.head_pos + key.words.window());
         parts = state.pack();
     });
 }

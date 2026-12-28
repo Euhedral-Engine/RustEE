@@ -5,6 +5,7 @@ use super::queue::role_types::single_requires_exclusive_ownership;
 use super::queue_utils::MAX_SIZE;
 use super::{CompactPointer, PointerSpscQueue, SpscQueue};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -214,7 +215,7 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         let tracked _c_view;
         let tracked _start;
     }
-    let (queue, mut producer, _consumer) = {
+    let (queue, mut producer, consumer) = {
         proof_with! { => (Tracked(p_view), Tracked(_c_view), Tracked(_start)) }
         SpscQueue::<u64>::bounded_with_handles(3)
     };
@@ -225,22 +226,20 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         assert(producer.spsc_ticket() == 0);
     }
 
-    proof_decl! { let tracked r0; }
+    proof_decl! {
+        let tracked r0;
+        let ghost fresh = producer;
+    }
     let res0 = {
         proof_with! { Tracked(&mut p_view) => Tracked(r0) }
         producer.offer(a)
     };
     proof! {
-        match res0 {
-            Ok(()) => {
-                assert(r0.unwrap().registry() == queue.spsc_registry());
-                assert(r0.unwrap().ticket() == 0 && r0.unwrap().item() == a);
-                assert(producer.spsc_ticket() == 1);
-            }
-            Err(back) => {
-                assert(back == a && r0.is_none() && producer.spsc_ticket() == 0);
-            }
-        }
+        assert(res0.is_ok() && producer.full_observation().is_none());
+        assert(r0.unwrap().registry() == queue.spsc_registry());
+        assert(r0.unwrap().ticket() == 0 && r0.unwrap().item() == a);
+        assert(producer.spsc_ticket() == 1);
+        producer.same_handle_preserves_producer(&fresh, &queue);
     }
 
     let mut vec: Vec<u64> = Vec::new();
@@ -250,6 +249,8 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
     vec.push(d);
     proof_decl! {
         let ghost before_fill_ticket = producer.spsc_ticket();
+        let ghost first = producer;
+        let ghost before_fill = p_view@;
         let ghost original = vec@;
         let tracked fill_receipts;
     }
@@ -258,7 +259,11 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         producer.fill(&mut vec)
     };
     proof! {
-        assert(taken <= 4);
+        producer.same_handle_preserves_producer(&first, &queue);
+        queue.bounded_spsc_window(&producer, &consumer, p_view@, _c_view@, create_open_invariant_credit());
+        assert(taken == 2);
+        assert(producer.full_observation() == Some((6int, 0int)));
+        assert(producer.observed_full(before_fill, p_view@));
         assert(vec@ == original.skip(taken as int));
         assert(producer.spsc_ticket() == before_fill_ticket + taken as int);
         assert forall |i: int| 0 <= i < taken as int implies {
@@ -267,6 +272,33 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
             &&& fill_receipts[i].ticket() == before_fill_ticket + i
             &&& fill_receipts[i].item() == original[i]
         } by {};
+    }
+
+    proof_decl! {
+        let ghost filled = producer;
+        let ghost before = p_view@;
+        let tracked refused;
+    }
+    let result = {
+        proof_with! { Tracked(&mut p_view) => Tracked(refused) }
+        producer.offer(d)
+    };
+    proof! {
+        producer.same_handle_preserves_producer(&filled, &queue);
+        queue.bounded_spsc_window(&producer, &consumer, p_view@, _c_view@, create_open_invariant_credit());
+        assert(result == Err(d) && refused.is_none());
+        assert(producer.full_observation() == Some((6int, 0int)));
+        assert(producer.observed_full(before, p_view@));
+        assert(producer.spsc_ticket() == 3 && producer.requested_bounded_capacity() == Some(3u64));
+    }
+    let mut empty = Vec::<u64>::new();
+    let zero = {
+        proof_with! { Tracked(&mut p_view) => _ }
+        producer.fill(&mut empty)
+    };
+    proof! {
+        assert(zero == 0 && producer.full_observation().is_none());
+        assert(producer.spsc_ticket() == 3);
     }
 }
 

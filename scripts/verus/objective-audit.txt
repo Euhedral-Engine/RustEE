@@ -342,6 +342,7 @@ euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs Consu
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs CycleObserver objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs FreezeCustody objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs FrozenLinkHandoff objective
+euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs FullSample objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs GenEntry objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs GenFixed objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs LiveKey objective
@@ -468,6 +469,7 @@ euhedral-data-structures/src/queues/verus/publication_registry.rs ClaimedPublica
 euhedral-data-structures/src/queues/verus/publication_registry.rs EmptyObservation objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs EnqueuedPublication objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs Publication objective
+euhedral-data-structures/src/queues/verus/producer_writer.rs SpscRefusal objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterLease objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterState objective
 euhedral-data-structures/src/sync/lifecycle.rs GrantedAccess objective

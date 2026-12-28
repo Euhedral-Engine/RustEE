@@ -941,6 +941,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 && !out.2.mp_held_peek(),
             !P::MULTI ==> out.0.producer_here(&out.1) && out.1.can_use(seen.0@@) && out.1.can_release(seen.0@@) && out.1.droppable(seen.0@@),
             out.0.writer_starts_here(seen.2@, &out.1),
+            !P::MULTI && !C::MULTI ==> out.1.spsc_head_floor() == 0,
             !C::MULTI ==> out.0.consumer_here(&out.2) && out.2.can_use(seen.1@@) && out.2.can_release(seen.1@@) && out.2.droppable(seen.1@@),
             forall |view: ThreadView| #[trigger] out.0.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] out.0.producer_checkout_ready(view),

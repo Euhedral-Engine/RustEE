@@ -14,8 +14,8 @@ use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     obs_weight, retired_weight,
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
-    CycleFloorTok, CycleObserver, HeadRead, LiveShared, ObserverShare, advance_observer_with_head,
-    authenticate_pub_unique, clone_head_read, distinct_pub_positions,
+    CycleFloorTok, CycleObserver, FullSample, HeadRead, LiveShared, ObserverShare,
+    advance_observer_with_head, authenticate_pub_unique, clone_head_read, distinct_pub_positions,
     enter_peer_observer as live_enter_peer_observer,
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
@@ -23,7 +23,8 @@ use crate::queues::sp_access::verus::multi_producer::live::{
     leave_observer as live_leave_observer, publication_budget_bound,
     reclaim_observer_share as live_reclaim_observer_share,
     slide_cycle_floor_pair as live_slide_cycle_floor_pair,
-    slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_budget_upper_bound,
+    slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_behind_capacity,
+    tail_read_budget_upper_bound,
 };
 use crate::queues::sp_access::verus::multi_producer::observations::{
     self, PubPosTok, PubReceipt, StartBound, TailRead,
@@ -118,6 +119,7 @@ pub tracked struct MpOfferReceipt<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked pos_tok: Option<PubPosTok>,
     pub(in crate::queues) tracked start_bound: Option<StartBound>,
     pub(in crate::queues) tracked end_read: Option<TailRead>,
+    pub(in crate::queues) tracked refusal: Option<FullSample>,
     pub(in crate::queues) ghost _storage: PhantomData<S>,
 }
 
@@ -134,6 +136,7 @@ pub tracked struct MpFillReceipt<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked pos_toks: Map<int, PubPosTok>,
     pub(in crate::queues) tracked start_bound: Option<StartBound>,
     pub(in crate::queues) tracked end_read: Option<TailRead>,
+    pub(in crate::queues) tracked refusal: Option<FullSample>,
     pub(in crate::queues) ghost _storage: PhantomData<S>,
 }
 
@@ -418,6 +421,72 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         &&& receipt.pos_toks.contains_key(idx)
         &&& receipt.pos_toks[idx].instance_id() == key.pub_slots.id()
         &&& receipt.pos_toks[idx].element() == receipt.entries[idx].0
+    }
+
+    /// Authenticated observations at the bounded refusal, in load order.
+    pub closed spec fn refused_offer(
+        &self, receipt: &MpOfferReceipt<T, S>, observer: &MpCycleObserver,
+    ) -> bool {
+        &&& receipt.refusal matches Some(full)
+        &&& full.issued(self.shared@.constant(), observer.inner, receipt.start_view, receipt.end_view)
+        &&& (receipt.end_read matches Some(er) ==> er.1@.1 <= full.tail.1@.1)
+    }
+
+    /// The observed distance is full. A consumer may have released space since that sample.
+    pub proof fn offer_refusal_bound(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked head: &MpConsumerHead<T, S>, tracked budget: &MpCycleBudget,
+        tracked receipt: &MpOfferReceipt<T, S>, observer: &MpCycleObserver, view: ThreadView,
+    )
+        requires
+            self.consumer_head_ready(head, view),
+            self.owns_budget(budget),
+            self.refused_offer(receipt, observer),
+        ensures
+            self.is_bounded(),
+            receipt.full_observation() matches Some((tail, front)) && {
+                &&& observer.floor() <= front
+                &&& tail - front == self.window()
+                &&& tail <= head.cycle_floor()
+                    + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int)
+            },
+        opens_invariants [self.namespace()]
+    {
+        let tracked full = receipt.refusal.tracked_borrow();
+        tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, &full.tail);
+    }
+
+    /// Authenticated observations at the bounded refusal, in load order.
+    pub closed spec fn refused_fill(
+        &self, receipt: &MpFillReceipt<T, S>, observer: &MpCycleObserver,
+    ) -> bool {
+        &&& receipt.refusal matches Some(full)
+        &&& full.issued(self.shared@.constant(), observer.inner, receipt.start_view, receipt.end_view)
+        &&& (receipt.end_read matches Some(er) ==> er.1@.1 <= full.tail.1@.1)
+    }
+
+    /// The observed distance is full. A consumer may have released space since that sample.
+    pub proof fn fill_refusal_bound(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked head: &MpConsumerHead<T, S>, tracked budget: &MpCycleBudget,
+        tracked receipt: &MpFillReceipt<T, S>, observer: &MpCycleObserver, view: ThreadView,
+    )
+        requires
+            self.consumer_head_ready(head, view),
+            self.owns_budget(budget),
+            self.refused_fill(receipt, observer),
+        ensures
+            self.is_bounded(),
+            receipt.full_observation() matches Some((tail, front)) && {
+                &&& observer.floor() <= front
+                &&& tail - front == self.window()
+                &&& tail <= head.cycle_floor()
+                    + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int)
+            },
+        opens_invariants [self.namespace()]
+    {
+        let tracked full = receipt.refusal.tracked_borrow();
+        tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, &full.tail);
     }
 
     /// The invariant namespace of this live session.
@@ -1143,6 +1212,49 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, er);
     }
 
+    /// An outstanding peek keeps the bounded reader at a known head.
+    pub proof fn offer_behind_held_head(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked consumer: &Consumer<T, Single, S>, view: ThreadView,
+        tracked receipt: &MpOfferReceipt<T, S>, item: T,
+    )
+        requires
+            self.is_bounded(),
+            self.matches_consumer(consumer),
+            consumer.mp_attached_at(view),
+            consumer.mp_held_item().is_some(),
+            self.published_offer(receipt, item),
+        ensures
+            2 * receipt.slot_position() + 1 <= 2 * consumer.mp_consumed() + self.window(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked held = consumer.held_mp_head(view);
+        let tracked er = receipt.end_read.tracked_borrow();
+        tail_read_behind_capacity(self.shared.borrow(), credit, held, er);
+    }
+
+    /// An outstanding peek keeps the bounded reader at a known head.
+    pub proof fn fill_behind_held_head(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked consumer: &Consumer<T, Single, S>, view: ThreadView,
+        tracked receipt: &MpFillReceipt<T, S>, moved: nat,
+    )
+        requires
+            self.is_bounded(),
+            self.matches_consumer(consumer),
+            consumer.mp_attached_at(view),
+            consumer.mp_held_item().is_some(),
+            self.published_fill(receipt, moved),
+            moved > 0,
+        ensures
+            2 * receipt.slot_position(moved - 1) + 1 <= 2 * consumer.mp_consumed() + self.window(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked held = consumer.held_mp_head(view);
+        let tracked er = receipt.end_read.tracked_borrow();
+        tail_read_behind_capacity(self.shared.borrow(), credit, held, er);
+    }
+
     /// The final reservation of a nonempty fill fits the same cycle as its tail read.
     pub proof fn fill_position_budget_bound(
         tracked &self, tracked credit: OpenInvariantCredit,
@@ -1348,11 +1460,17 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         tracked event: Option<Published<S, Chunk<T, S>>>,
         tracked start_bound: Option<StartBound>,
         tracked end_read: Option<TailRead>,
+        tracked refusal: Option<FullSample>,
         result: Result<(), T>,
         item: T,
     ) -> (tracked receipt: MpOfferReceipt<T, S>)
         requires
             end_view.contains(start_view),
+            refusal.is_some() == result.is_err(),
+            refusal matches Some(full) ==> {
+                &&& full.issued(self.shared@.constant(), observer.inner, start_view, end_view)
+                &&& (end_read matches Some(er) ==> er.1@.1 <= full.tail.1@.1)
+            },
             self.shared@.constant().observer_ready(observer.inner, end_view),
             budget_id(budget.inner) == self.shared@.constant().cycle.id(),
             event.is_some() == result.is_ok(),
@@ -1386,6 +1504,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             receipt.accepted() == result.is_ok(),
             receipt.started_at() == start_view,
             receipt.completed_at() == end_view,
+            receipt.full_observation().is_some() == result.is_err(),
+            result.is_err() ==> self.refused_offer(&receipt, observer),
             result.is_ok() ==> {
                 &&& self.published_offer(&receipt, item)
                 &&& receipt.slot_position() == published_pos(event.unwrap())
@@ -1409,6 +1529,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
                 pos_tok: Some(pt),
                 start_bound,
                 end_read,
+                refusal,
                 _storage: PhantomData,
             }
         } else {
@@ -1422,6 +1543,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
                 pos_tok: None,
                 start_bound: None,
                 end_read: None,
+                refusal,
                 _storage: PhantomData,
             }
         }
@@ -1436,12 +1558,18 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         tracked events: Map<int, Published<S, Chunk<T, S>>>,
         tracked start_bound: Option<StartBound>,
         tracked end_read: Option<TailRead>,
+        tracked refusal: Option<FullSample>,
         old_items: Vec<T>,
         final_items: Vec<T>,
         moved: usize,
     ) -> (tracked receipt: MpFillReceipt<T, S>)
         requires
             end_view.contains(start_view),
+            refusal.is_some() == (moved < old_items@.len()),
+            refusal matches Some(full) ==> {
+                &&& full.issued(self.shared@.constant(), observer.inner, start_view, end_view)
+                &&& (end_read matches Some(er) ==> er.1@.1 <= full.tail.1@.1)
+            },
             self.shared@.constant().observer_ready(observer.inner, end_view),
             budget_id(budget.inner) == self.shared@.constant().cycle.id(),
             0 <= moved <= old_items@.len(),
@@ -1482,6 +1610,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             MpFillReceipt::<T, S>::preserves_capacity(old_items, final_items),
             receipt.started_at() == start_view,
             receipt.completed_at() == end_view,
+            receipt.full_observation().is_some() == (moved < old_items@.len()),
+            (moved < old_items@.len()) ==> self.refused_fill(&receipt, observer),
             receipt.count() == moved as nat,
             self.published_fill(&receipt, moved as nat),
             forall |i: int| #[trigger] receipt.has_index(i) <==> 0 <= i < moved,
@@ -1509,6 +1639,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             pos_toks,
             start_bound,
             end_read,
+            refusal,
             _storage: PhantomData,
         };
         assert forall |i: int| 0 <= i < moved implies
@@ -1947,6 +2078,14 @@ impl<T, S: SlotStorage<T>> MpConsumerHead<T, S> {
 }
 
 impl<T, S: SlotStorage<T>> MpOfferReceipt<T, S> {
+    /// The logical tail and head counter samples on refusal, in counter units.
+    pub closed spec fn full_observation(&self) -> Option<(int, int)> {
+        match self.refusal {
+            Some(full) => Some((full.tail.1@.1, full.head.1@.1)),
+            None => None,
+        }
+    }
+
     pub closed spec fn visible_to<C: Role>(&self, consumer: &Consumer<T, C, S>, view: ThreadView) -> bool {
         &&& consumer.arc().mp_attached()
         &&& self.pub_receipt matches Some(pr)
@@ -1995,6 +2134,14 @@ impl<T, S: SlotStorage<T>> MpOfferReceipt<T, S> {
 }
 
 impl<T, S: SlotStorage<T>> MpFillReceipt<T, S> {
+    /// The logical tail and head counter samples on refusal, in counter units.
+    pub closed spec fn full_observation(&self) -> Option<(int, int)> {
+        match self.refusal {
+            Some(full) => Some((full.tail.1@.1, full.head.1@.1)),
+            None => None,
+        }
+    }
+
     /// Number of items published by the `fill` call.
     pub closed spec fn count(&self) -> nat {
         self.count

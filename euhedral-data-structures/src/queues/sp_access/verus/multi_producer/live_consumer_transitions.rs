@@ -1021,6 +1021,150 @@ pub(in crate::queues) proof fn commit_take_slot<T, S: SlotStorage<T>>(
     finish_single_gen_live_inv(key, prior_state, *state, g, before_life, after_life);
 }
 
+/// Retiring a consumed slot preserves every recorded publication.
+#[verifier::spinoff_prover]
+proof fn retire_taken_slot_publications<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior_state: LiveState<T, S>, state: LiveState<T, S>, g: nat,
+    before_life: LiveSlots<T, S>, after_life: LiveSlots<T, S>,
+)
+    requires
+        live_inv(key, prior_state),
+        prior_state.generations.contains_key(g),
+        ({
+            let old_e = GenEntry::from_parts(prior_state.generations[g]);
+            let new_e = GenEntry::from_parts(state.generations[g]);
+            let lp = old_e.link_point@;
+            let pos = before_life.consumed;
+            let slot = before_life.key.index(pos);
+            &&& old_e.life.is_some()
+            &&& new_e.life.is_some()
+            &&& before_life == Life::from_parts(old_e.life.unwrap())
+            &&& after_life == Life::from_parts(new_e.life.unwrap())
+            &&& state == (LiveState { generations: state.generations, ..prior_state })
+            &&& state.generations =~= prior_state.generations.insert(g, (
+                (old_e.fixed, old_e.instance),
+                (((Some(after_life.spec_pack()), None), (old_e.link_point, old_e.link_word)),
+                    (old_e.successor, (old_e.consumer_start, old_e.link_handoff))),
+            ))
+            &&& after_life.valid_with_link(lp)
+            &&& before_life.loaned_word.is_none()
+            &&& after_life.loaned_word.is_none()
+            &&& after_life.key == before_life.key
+            &&& after_life.instance == before_life.instance
+            &&& after_life.consumed == pos + 1
+            &&& after_life.end == before_life.end
+            &&& after_life.frozen == before_life.frozen
+            &&& after_life.floor == before_life.floor
+            &&& after_life.points == before_life.points
+            &&& after_life.messages == before_life.messages
+            &&& after_life.records == before_life.records
+            &&& after_life.vacated == before_life.vacated.insert(slot, Vacated { ticket: pos, seen: after_life.floor })
+            &&& after_life.marks.dom() == before_life.marks.dom()
+            &&& before_life.marks.contains_key(pos)
+            &&& Some(pos) != before_life.frozen
+            &&& before_life.state(pos) is Taken
+            &&& after_life.state(pos) is Retired
+            &&& after_life.reader@.lent.is_none()
+            &&& after_life.marks[pos].id() == before_life.marks[pos].id()
+            &&& after_life.marks[pos]@.granted == before_life.marks[pos]@.granted
+            &&& forall |p: int| before_life.marks.contains_key(p) && p != pos ==>
+                #[trigger] after_life.marks[p] == before_life.marks[p]
+        }),
+    ensures pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()),
+{
+    reveal(live_inv);
+    after_life.from_parts_spec_pack();
+    let ghost pos = before_life.consumed;
+    let ghost lp = GenEntry::from_parts(prior_state.generations[g]).link_point@;
+    assert(state.generations.dom() =~= prior_state.generations.dom());
+    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
+        reveal(pub_valid);
+        assert forall |p: int| #[trigger] state.pub_table@.contains_key(p) implies {
+            let (gp, mid, it, pv) = state.pub_table@[p];
+            &&& 0 <= p
+            &&& state.pub_slots_map.value().contains_key(p)
+            &&& state.pub_slots_map.value()[p] == (gp, mid)
+            &&& state.generations.contains_key(gp)
+            &&& ({
+                let eg = GenEntry::from_parts(state.generations[gp]);
+                let p_slot = eg.fixed@.key.index(p);
+                match (eg.life, eg.retired) {
+                    (Some(lp2), None) => {
+                        let lx = Life::from_parts(lp2);
+                        &&& eg.fixed@.key.first <= p < lx.end
+                        &&& (lx.frozen matches Some(fr) ==> p < fr)
+                        &&& lx.marks.contains_key(p)
+                        &&& lx.marks[p].id() == mid
+                        &&& pv.contains(lx.marks[p]@.granted)
+                        &&& !(lx.state(p) is Claimed)
+                        &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
+                        &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
+                        &&& (lx.state(p) is Published ==> {
+                            let full = lx.with_link_word(eg.link_point@);
+                            &&& full.messages[p_slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
+                            &&& (
+                                (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
+                                || (p == lx.consumed
+                                    && (full.all_points()[p_slot].get_timestamp(lx.floor) matches Some(f)
+                                        && msg.stamp <= f))
+                            )
+                        })
+                    },
+                    (None, Some(rp)) => {
+                        let ret = RetiredLife::from_parts(rp);
+                        &&& eg.fixed@.key.first <= p < ret.frozen
+                        &&& ret.marks.contains_key(p)
+                        &&& ret.marks[p].id() == mid
+                        &&& pv.contains(ret.marks[p]@.granted)
+                    },
+                    _ => false,
+                }
+            })
+        } by {
+            assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
+            let (gp, _, _, _) = state.pub_table@[p];
+            if gp == g {
+                assert(after_life.with_link_word(lp).all_points() =~= before_life.with_link_word(lp).all_points());
+                assert(after_life.with_link_word(lp).messages =~= before_life.with_link_word(lp).messages);
+                assert(before_life.marks.contains_key(p));
+                if p != pos {
+                    assert(after_life.marks[p] == before_life.marks[p]);
+                    assert(after_life.state(p) == before_life.state(p));
+                } else {
+                    assert(after_life.state(pos) is Retired);
+                }
+            }
+        };
+        assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies {
+            let eg = GenEntry::from_parts(state.generations[gx]);
+            eg.life matches Some(lp2) ==> {
+                let lx = Life::from_parts(lp2);
+                forall |p: int| #[trigger] lx.marks.contains_key(p)
+                    && !(lx.state(p) is Claimed)
+                    && Some(p) != lx.frozen
+                    ==> state.pub_table@.contains_key(p)
+            }
+        } by {
+            assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
+            assert(prior_state.generations.contains_key(gx));
+            if gx == g {
+                assert forall |p: int| #[trigger] after_life.marks.contains_key(p)
+                    && !(after_life.state(p) is Claimed)
+                    && Some(p) != after_life.frozen
+                    implies state.pub_table@.contains_key(p) by {
+                    assert(before_life.marks.contains_key(p));
+                    if p != pos {
+                        assert(after_life.marks[p] == before_life.marks[p]);
+                    }
+                    assert(prior_state.pub_table@.contains_key(p));
+                };
+            }
+        };
+    };
+}
+
 /// Commits retiring an already-taken slot (`Taken -> Retired`) after `Sink::push` accepts,
 /// advancing `consumer_auth@.{gen_consumed, gen_vacated, gen_cover_*}` with zero runtime instructions.
 #[verifier::spinoff_prover]
@@ -1096,6 +1240,7 @@ pub(in crate::queues) proof fn commit_retire_taken_slot<T, S: SlotStorage<T>>(
         !final(consumer_tok)@.word_loaned,
         final(consumer_tok)@.word_loan_hist.is_none(),
 {
+    retire_taken_slot_publications(key, prior_state, *state, g, before_life, after_life);
     reveal(live_inv);
     after_life.from_parts_spec_pack();
     state.consumer_auth.agree(consumer_tok);
@@ -1194,92 +1339,6 @@ pub(in crate::queues) proof fn commit_retire_taken_slot<T, S: SlotStorage<T>>(
     assert(gen_intervals_valid(state.generations)) by {
         reveal(gen_intervals_valid);
         assert(gen_intervals_valid(prior_state.generations));
-    };
-    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
-        reveal(pub_valid);
-        assert forall |p: int| #[trigger] state.pub_table@.contains_key(p) implies {
-            let (gp, mid, it, pv) = state.pub_table@[p];
-            &&& 0 <= p
-            &&& state.pub_slots_map.value().contains_key(p)
-            &&& state.pub_slots_map.value()[p] == (gp, mid)
-            &&& state.generations.contains_key(gp)
-            &&& ({
-                let eg = GenEntry::from_parts(state.generations[gp]);
-                let p_slot = eg.fixed@.key.index(p);
-                match (eg.life, eg.retired) {
-                    (Some(lp2), None) => {
-                        let lx = Life::from_parts(lp2);
-                        &&& eg.fixed@.key.first <= p < lx.end
-                        &&& (lx.frozen matches Some(fr) ==> p < fr)
-                        &&& lx.marks.contains_key(p)
-                        &&& lx.marks[p].id() == mid
-                        &&& pv.contains(lx.marks[p]@.granted)
-                        &&& !(lx.state(p) is Claimed)
-                        &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
-                        &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
-                        &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
-                        &&& (lx.state(p) is Published ==> {
-                            let full = lx.with_link_word(eg.link_point@);
-                            &&& full.messages[p_slot] matches Some(msg)
-                            &&& msg.message.contains(pv)
-                            &&& (
-                                (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
-                                || (p == lx.consumed
-                                    && (full.all_points()[p_slot].get_timestamp(lx.floor) matches Some(f)
-                                        && msg.stamp <= f))
-                            )
-                        })
-                    },
-                    (None, Some(rp)) => {
-                        let ret = RetiredLife::from_parts(rp);
-                        &&& eg.fixed@.key.first <= p < ret.frozen
-                        &&& ret.marks.contains_key(p)
-                        &&& ret.marks[p].id() == mid
-                        &&& pv.contains(ret.marks[p]@.granted)
-                    },
-                    _ => false,
-                }
-            })
-        } by {
-            assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
-            let (gp, _, _, _) = state.pub_table@[p];
-            if gp == g {
-                assert(after_life.with_link_word(lp).all_points() =~= before_life.with_link_word(lp).all_points());
-                assert(after_life.with_link_word(lp).messages =~= before_life.with_link_word(lp).messages);
-                assert(before_life.marks.contains_key(p));
-                if p != pos {
-                    assert(after_life.marks[p] == before_life.marks[p]);
-                    assert(after_life.state(p) == before_life.state(p));
-                } else {
-                    assert(after_life.state(pos) is Retired);
-                }
-            }
-        };
-        assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies {
-            let eg = GenEntry::from_parts(state.generations[gx]);
-            eg.life matches Some(lp2) ==> {
-                let lx = Life::from_parts(lp2);
-                forall |p: int| #[trigger] lx.marks.contains_key(p)
-                    && !(lx.state(p) is Claimed)
-                    && Some(p) != lx.frozen
-                    ==> state.pub_table@.contains_key(p)
-            }
-        } by {
-            assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
-            assert(prior_state.generations.contains_key(gx));
-            if gx == g {
-                assert forall |p: int| #[trigger] after_life.marks.contains_key(p)
-                    && !(after_life.state(p) is Claimed)
-                    && Some(p) != after_life.frozen
-                    implies state.pub_table@.contains_key(p) by {
-                    assert(before_life.marks.contains_key(p));
-                    if p != pos {
-                        assert(after_life.marks[p] == before_life.marks[p]);
-                    }
-                    assert(prior_state.pub_table@.contains_key(p));
-                };
-            }
-        };
     };
     assert(active_gen_valid(key, *state)) by {
         let active_g = state.ledger@.generation_at(state.tails@.tip());

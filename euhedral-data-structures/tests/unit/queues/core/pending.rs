@@ -58,7 +58,7 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
         proof_with! {
             Tracked(shared), Tracked(ring), Tracked(&obs.inner), Tracked(None),
             Tracked(&mut first_budget.inner), Tracked(&mut witness), Tracked(&mut writer)
-                => (Tracked(reservation), Tracked(bound), Tracked(tail_read))
+                => (Tracked(reservation), Tracked(bound), Tracked(tail_read), _)
         }
         core.mp_reserve::<true>(INCREMENT)
     };
@@ -179,7 +179,7 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
             ThreadView::contains_trans(writer@, reserved_at, obs.inner.anchor.unwrap().1@.0.observation().seen);
         }
         let tracked earlier = session.close_offer_call(
-            &obs, &first_budget, entered, writer@, Some(event), bound, tail_read, posted, 11u64,
+            &obs, &first_budget, entered, writer@, Some(event), bound, tail_read, None, posted, 11u64,
         );
         assert(session.published_offer(&earlier, 11u64));
         assert(earlier.slot_position() == 0);

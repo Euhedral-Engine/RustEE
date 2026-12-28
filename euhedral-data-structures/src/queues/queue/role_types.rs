@@ -47,6 +47,8 @@ use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::core::assembly::activation::GrowingStart;
 use crate::queues::erased_queue_types::ErasedMpActiveFront;
 use crate::queues::role_access::RoleRight;
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::multi_producer::live::ConsumerHeadTok;
 use crate::queues::{SpscEnqueueMap, WriterLease};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -293,6 +295,43 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 #![trigger other.reserved_consumption(idle)]
                 first.reserved_consumption(idle) == other.reserved_consumption(idle),
     {}
+
+    /// With both exclusive handles, the writer can be at most one requested capacity ahead.
+    pub proof fn bounded_spsc_window(
+        tracked &self,
+        tracked producer: &Producer<T, P, S>,
+        tracked consumer: &Consumer<T, C, S>,
+        writer_view: ThreadView,
+        reader_view: ThreadView,
+        tracked credit: OpenInvariantCredit,
+    )
+        requires
+            !P::MULTI && !C::MULTI,
+            self.requested_bounded_capacity().is_some(),
+            self.issued_producer(producer),
+            self.issued_consumer(consumer),
+            producer.spsc_attached_at(writer_view),
+            consumer.spsc_attached_at(reader_view),
+            consumer.can_release(reader_view),
+        ensures
+            consumer.spsc_ticket() <= producer.spsc_ticket()
+                <= consumer.spsc_ticket() + self.requested_bounded_capacity().unwrap() as int,
+            producer.spsc_head_floor() <= 2 * consumer.spsc_ticket(),
+        opens_invariants any
+    {
+        self.bind_arc();
+        producer.bind_custody();
+        consumer.bind_custody();
+        let ghost rid = self.arc().spsc_reader_id();
+        self.arc().without_mc_excludes_mc_enrolled(rid);
+        assert(self.arc().reader_enrolled(rid));
+        assert(self.arc().writer_enrolled(self.arc().spsc_writer_id()));
+        let tracked writer = producer.writer.borrow().tracked_borrow().borrow_progress();
+        let tracked lease = consumer.reader.borrow().tracked_borrow();
+        let ghost flag = self.arc().role_fields().consumer_flag();
+        let tracked reader = lease.borrow_physical(flag.id(), consumer.carried().unwrap().stamp());
+        (&*self.core).bounded_spsc_window(writer, reader, credit);
+    }
 
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
         self.arc().bounded_capacity()
@@ -773,6 +812,11 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         self.carried_writer().unwrap().progress().writer()@.end
     }
 
+    /// The writer's last acquired head in counter units.
+    pub closed spec fn spsc_head_floor(&self) -> int {
+        self.carried_writer().unwrap().progress().writer()@.floor.position
+    }
+
     pub(in crate::queues) proof fn expose_spsc_attached(&self, view: ThreadView)
         ensures
             self.spsc_attached_at(view) <==> (
@@ -782,6 +826,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
                 && self.carries_enrolled_writer()
             ),
             self.spsc_registry() == self.arc().spsc_registry_id(),
+            self.carried_writer() matches Some(lease) ==> self.spsc_head_floor() == lease.progress().writer()@.floor.position,
             self.carried_writer() matches Some(lease) ==> self.spsc_ticket() == lease.progress().writer()@.end,
     {}
 
@@ -1799,6 +1844,21 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             },
             None => None,
         }
+    }
+
+    pub(in crate::queues) proof fn held_mp_head(
+        tracked &self, view: ThreadView,
+    ) -> (tracked head: &ConsumerHeadTok)
+        requires
+            self.mp_attached_at(view),
+            self.mp_held_item().is_some(),
+        ensures
+            head.id() == self.arc().mp_live_shared().constant().consumer_id,
+            head@.head_pos == 2 * self.mp_consumed(),
+            0 <= head@.head_pos,
+    {
+        let tracked active = self.mp_active.borrow().tracked_borrow();
+        &active.cursor.head_tok
     }
 
     pub(in crate::queues) proof fn borrow_mp_held_receipt(

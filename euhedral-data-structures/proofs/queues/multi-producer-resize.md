@@ -195,10 +195,11 @@ ticket wraps, and chunk resizes.
   `src/queues/queue/role_types/{mpmc_ops,spsc_drain}.rs`, discharging
   `src/pool/queue_boundary.rs`) closes the pool-facing bounded multi-producer
   consumer and producer bridge under the per-observation bounds in
-  `src/queues/sp_access/verus/counter_limits.rs`. Wiring the public
-  multi-producer `Consumer` operations (`poll`, `peek`, `drain`) and
-  [chunk retirement](chunk-reuse.md) onto `LiveShared<T, S>` remains open for
-  the consumer-side proof.
+  `src/queues/sp_access/verus/counter_limits.rs`. Public operations use the
+  live protocol to follow LINK and retire the old generation. The
+  [consumer proof](concurrent-consumers.md) distinguishes a busy consumer,
+  an observed vacancy, and a publication at the current position. Returning
+  the old chunk for [reuse](chunk-reuse.md) remains best effort.
 - **Renewable sliding-floor cycle budget and crate-root session lifecycle.** The
   [cycle budget machine](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
   is a proven `tokenized_state_machine!` with no `axiom fn`s and no lifetime
@@ -271,6 +272,16 @@ ticket wraps, and chunk resizes.
     (`slot_position(i) < slot_position(j)` for `i < j`), drain the entire
     input vector on normal return of an unbounded queue, and restore the exact
     unconsumed suffix with unchanged capacity on bounded refusal.
+  - On a bounded refusal the sampled tail exceeds the sampled head by
+    exactly twice the requested capacity. The tail observation precedes
+    the head observation. Another consumer can free space before the call
+    returns. A short fill records the same pair of observations after its
+    accepted prefix. An empty input produces no refusal receipt.
+  - The [bounded client](../../tests/unit/mpmc_consumer_client.rs) holds
+    the first item of a capacity-two queue through a peek. A fill accepts
+    one more item, leaves the rest in order, and the next offer returns
+    its item untouched. A poll and drain then deliver the two publications
+    in reservation order.
 - **Checked schedules and external callers.**
   - [mp_live.rs](../../tests/unit/queues/core/mp_live.rs) checks generic
     `<T, S: SlotStorage<T>>` unbounded `offer`/`fill` growth with a peer
@@ -301,5 +312,5 @@ ticket wraps, and chunk resizes.
 | Per-observation no-wrap bounds and positive replenishment across sole/pair quorum | Renewable sliding-floor `cycle_budget.rs`, `MpCycleObserver`, `MpCycleBudget::{join, join_for}`, `slide_cycle_floor_{sole,pair}` | verified across unbounded and bounded loops, including post-slide peer entry and share reclamation |
 | Allocation, pre-reopen successor split, LINK publication, resizer first-slot claim, and recycler `take` restoration | `Growing::mp_resize` (`mp_resize.rs`), `mp_freeze_shared` / `mp_install_shared` / `mp_finish_shared` (`live_ops.rs`) | verified end-to-end inside `Core::mp_reserve` |
 | Exact within-call and cross-call FIFO ordering, concurrent position distinctness, payload uniqueness, unbounded acceptance, bounded `Err(item)` and suffix/capacity preservation | `Core::{mp_offer, mp_fill}` (`mp_reserve.rs`), `Producer<T, Multi, S>::{offer, fill}` (`multi_producer.rs`), `PubLog` / `StartBound` (`live.rs`, `session.rs`) | verified for both `TaggedSlot<T>` and `PointerSlot<T>`, including external crate-root callers (`queue_checkout.rs`) |
-| `head_append_keeps`, `mp_publish_head_shared`, sole-consumer slot consumption, frozen-`LINK` crossing, and second-round bounded ring wrap | `head_cover.rs`, `live_ops.rs`, `chunk/slot_link/mp_consume.rs`, `core/assembly/mp_consume.rs`, `Consumer::mp_consume_and_publish_head` | verified end-to-end in `mp_live.rs` and `queue_checkout.rs`; wiring public `Consumer` `poll`/`peek`/`drain` and chunk retirement onto `LiveShared` remains open |
+| `head_append_keeps`, `mp_publish_head_shared`, sole-consumer slot consumption, frozen-`LINK` crossing, and second-round bounded ring wrap | `head_cover.rs`, `live_ops.rs`, `chunk/slot_link/mp_consume.rs`, `core/assembly/mp_consume.rs`, `Consumer::mp_consume_and_publish_head` | verified in `mp_live.rs` and `queue_checkout.rs`. [Public consumer clients](../../tests/unit/mpmc_consumer_client.rs) also check reads and ordered drains across LINK |
 | `std::hint::spin_loop` changes no ghost state | trusted specification, `sp_access/verus/specifications.rs` | trusted |

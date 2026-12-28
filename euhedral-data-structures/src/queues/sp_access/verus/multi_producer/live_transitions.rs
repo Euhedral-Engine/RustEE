@@ -24,9 +24,9 @@ use super::live::{
     StagedNext, active_gen_valid, all_gen_fixed_map, consumer_valid, cycle_valid,
     epoch_authorizes_next_claim, epoch_reuse_valid, gen_end, gen_entry_valid,
     gen_entry_valid_fields, gen_fixed_map, gen_frozen, gen_intervals_valid, head_carries_vacated,
-    live_inv, logs_valid, mp_entry_right_monotonic, mp_entry_right_valid, observer_valid,
-    phase_valid, pub_valid, tail_views_monotone, tail_views_monotone_at, tail_views_valid,
-    witness_id, words_valid,
+    initial_epoch_limit, live_inv, logs_valid, mp_entry_right_monotonic, mp_entry_right_valid,
+    observer_valid, phase_valid, pub_valid, tail_views_monotone, tail_views_monotone_at,
+    tail_views_valid, witness_id, words_valid,
 };
 use super::observations::{self, GenLog, StartBound, TailRead};
 use super::{MpEpochHistory, MpTailHistory, ResizeClaim, TailReservation, tail_reservation};
@@ -1029,7 +1029,7 @@ pub(in crate::queues) proof fn commit_renew<T, S: SlotStorage<T>>(
     assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations));
     assert(epoch_reuse_valid(key, *state)) by {
         assert forall |e: nat| #[trigger] epochs_after.positions().contains_key(e) implies {
-            epochs_after.positions()[e] <= state.phase_auth@.epoch_reuse_floor + 2 * (key.slots as int - 1)
+            epochs_after.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)
             || exists |h: nat| #[trigger] head.positions().contains_key(h)
                 && epochs_after.positions()[e] <= head.positions()[h] + key.words.window()
                 && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h))
@@ -2250,6 +2250,7 @@ pub(in crate::queues) proof fn commit_install<T, S: SlotStorage<T>>(
     assert(active_gen_valid(key, *state));
     assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations));
     assert(epoch_reuse_valid(key, *state)) by {
+        reveal(initial_epoch_limit);
         let head = HeadRight::from_parts(state.head);
         assert(prior_state.phase_auth@.epoch_reuse_floor <= l);
         assert forall |e: nat| #[trigger] epochs_after.positions().contains_key(e) implies {
@@ -2512,8 +2513,12 @@ proof fn preserve_link_history<T, S: SlotStorage<T>>(
     requires
         live_inv(key, prior_state),
         old_gen == prior_state.ledger@.generation_at(prior_state.tails@.tip()),
+        prior_state.staged_next.is_none(),
         state.tail == prior_state.tail,
         state.tails == prior_state.tails,
+        state.epoch == prior_state.epoch,
+        state.epochs == prior_state.epochs,
+        state.consumer_auth == prior_state.consumer_auth,
         state.ledger == prior_state.ledger,
         state.pub_table == prior_state.pub_table,
         state.pub_slots_map == prior_state.pub_slots_map,
@@ -2524,6 +2529,7 @@ proof fn preserve_link_history<T, S: SlotStorage<T>>(
         ({
             let before = GenEntry::from_parts(prior_state.generations[old_gen]);
             let after = GenEntry::from_parts(state.generations[old_gen]);
+            &&& after.consumer_start == before.consumer_start
             &&& after.life == before.life
             &&& after.retired == before.retired
             &&& after.fixed == before.fixed
@@ -2531,11 +2537,29 @@ proof fn preserve_link_history<T, S: SlotStorage<T>>(
             &&& after.successor == before.successor
         }),
     ensures
+        forall |gx: nat| gx != old_gen && #[trigger] state.generations.contains_key(gx)
+            ==> gen_entry_valid(key, state, gx),
         gen_intervals_valid(state.generations),
         pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()),
         tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations),
 {
     reveal(live_inv);
+    assert forall |gx: nat| gx != old_gen && #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
+        reveal(gen_entry_valid_fields);
+        assert(prior_state.generations.contains_key(gx));
+        assert(gen_entry_valid(key, prior_state, gx));
+        let e_gx = GenEntry::from_parts(state.generations[gx]);
+        assert(e_gx == GenEntry::from_parts(prior_state.generations[gx]));
+        if e_gx.link_handoff.is_some() {
+            let lh_gx = FrozenLinkHandoff::from_parts(e_gx.link_handoff.unwrap());
+            assert(prior_state.generations.contains_key(lh_gx.next_gen));
+            assert(state.generations.contains_key(lh_gx.next_gen));
+            assert(GenEntry::from_parts(state.generations[lh_gx.next_gen]).fixed
+                == GenEntry::from_parts(prior_state.generations[lh_gx.next_gen]).fixed);
+            assert(GenEntry::from_parts(state.generations[lh_gx.next_gen]).consumer_start
+                == GenEntry::from_parts(prior_state.generations[lh_gx.next_gen]).consumer_start);
+        }
+    };
     assert(gen_intervals_valid(state.generations)) by {
         reveal(gen_intervals_valid);
         assert forall |g1: nat, g2: nat|
@@ -2723,42 +2747,27 @@ pub(in crate::queues) proof fn commit_publish_mp_link<T, S: SlotStorage<T>>(
         assert(prior_state.generations.contains_key(c.gen_stamp));
         assert(c.gen_stamp <= old_gen);
     };
-    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
-        reveal(gen_entry_valid_fields);
-        assert(prior_state.generations.contains_key(gx));
-        assert(gen_entry_valid(key, prior_state, gx));
-        if gx == old_gen {
-            let old_life = Life::from_parts(old_entry_before.life.unwrap());
-            let full_old = old_life.with_link_word(Some(link_point));
-            assert(full_old.valid());
-            full_old.key.index_is_mod(l / 2);
-            full_old.slot_words(full_old.key.index(l / 2));
-            assert(link_word.loc() == old_meta.key.cells[old_meta.key.index(l / 2) as int]);
-            assert(GenEntry::from_parts(state.generations[old_gen]) == old_entry);
-            assert(FrozenLinkHandoff::from_parts(old_entry.link_handoff.unwrap()) == lh);
-            assert(StagedNext::from_parts(state.staged_next.unwrap()) == sn);
-            assert(!state.generations.contains_key(new_gen));
-            assert(2 * (l / 2) == l);
-            assert(prior_state.tail.hist().value((tip - 1) as nat) & RESIZING == 0);
-            assert(meta_new.born_tail_stamp == tip + 1);
-            assert(store_insert_history(
-                link_point, link_word, publication.marker(), publication.receipt().timestamp, pub_msg,
-            ));
-        } else {
-            let e_gx = GenEntry::from_parts(state.generations[gx]);
-            assert(e_gx == GenEntry::from_parts(prior_state.generations[gx]));
-            if e_gx.link_handoff.is_some() {
-                let lh_gx = FrozenLinkHandoff::from_parts(e_gx.link_handoff.unwrap());
-                assert(prior_state.generations.contains_key(lh_gx.next_gen));
-                assert(state.generations.contains_key(lh_gx.next_gen));
-                assert(GenEntry::from_parts(state.generations[lh_gx.next_gen]).fixed
-                    == GenEntry::from_parts(prior_state.generations[lh_gx.next_gen]).fixed);
-                assert(GenEntry::from_parts(state.generations[lh_gx.next_gen]).consumer_start
-                    == GenEntry::from_parts(prior_state.generations[lh_gx.next_gen]).consumer_start);
-            }
-        }
-    };
     preserve_link_history(key, prior_state, state, old_gen);
+    assert(gen_entry_valid(key, state, old_gen)) by {
+        reveal(gen_entry_valid_fields);
+        assert(gen_entry_valid(key, prior_state, old_gen));
+        let old_life = Life::from_parts(old_entry_before.life.unwrap());
+        let full_old = old_life.with_link_word(Some(link_point));
+        assert(full_old.valid());
+        full_old.key.index_is_mod(l / 2);
+        full_old.slot_words(full_old.key.index(l / 2));
+        assert(link_word.loc() == old_meta.key.cells[old_meta.key.index(l / 2) as int]);
+        assert(GenEntry::from_parts(state.generations[old_gen]) == old_entry);
+        assert(FrozenLinkHandoff::from_parts(old_entry.link_handoff.unwrap()) == lh);
+        assert(StagedNext::from_parts(state.staged_next.unwrap()) == sn);
+        assert(!state.generations.contains_key(new_gen));
+        assert(2 * (l / 2) == l);
+        assert(prior_state.tail.hist().value((tip - 1) as nat) & RESIZING == 0);
+        assert(meta_new.born_tail_stamp == tip + 1);
+        assert(store_insert_history(
+            link_point, link_word, publication.marker(), publication.receipt().timestamp, pub_msg,
+        ));
+    };
     assert(active_gen_valid(key, state));
     assert(epoch_reuse_valid(key, state));
     assert(logs_valid(key, state));
@@ -3926,13 +3935,13 @@ pub(in crate::queues) proof fn commit_head_release<T, S: SlotStorage<T>>(
     assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations));
     assert(epoch_reuse_valid(key, *state)) by {
         assert forall |e: nat| #[trigger] state.epochs@.positions().contains_key(e) implies {
-            state.epochs@.positions()[e] <= state.phase_auth@.epoch_reuse_floor + 2 * (key.slots as int - 1)
+            state.epochs@.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)
             || exists |h: nat| #[trigger] head_after.positions().contains_key(h)
                 && state.epochs@.positions()[e] <= head_after.positions()[h] + key.words.window()
                 && state.epoch.hist().thread_view(e).contains(head_after.word().hist().thread_view(h))
         } by {
             assert(epoch_reuse_valid(key, prior_state));
-            if !(state.epochs@.positions()[e] <= state.phase_auth@.epoch_reuse_floor + 2 * (key.slots as int - 1)) {
+            if !(state.epochs@.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)) {
                 let h = choose |h: nat| #[trigger] prior_head.positions().contains_key(h)
                     && state.epochs@.positions()[e] <= prior_head.positions()[h] + key.words.window()
                     && state.epoch.hist().thread_view(e).contains(prior_head.word().hist().thread_view(h));
