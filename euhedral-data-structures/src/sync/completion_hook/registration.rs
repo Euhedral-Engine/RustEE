@@ -4,10 +4,11 @@
 #[cfg(verus_keep_ghost)]
 use super::{
     CallState, Phase, ProtocolKey,
+    fired::{contents, may_publish, permitted, published_mode, writing},
     progress::{RecordedCall, callback_id, callback_set, identity, valid_callback},
 };
 use super::{
-    fired::FiredFlag,
+    fired::{Access, FireAccess, FiredFlag},
     progress::{
         Call, Entry, FirstClaim, FirstFireReceipt, MaybeRan, Offer, Pending, Placed, Progress,
         Publication, RegistrationDecision, RegistrationStart, Runs, StartedRegistration,
@@ -18,7 +19,7 @@ use super::{
 #[cfg(verus_keep_ghost)]
 use crate::sync::claim_cell::slot_occupancy::SlotSide;
 use crate::sync::claim_cell::{
-    FailedRead, RecordedSite, ReleaseOwner, ReleaseSite, ReleasedMessage,
+    ClaimCursor, FailedRead, RecordedSite, ReleaseOwner, ReleaseSite, ReleasedMessage,
 };
 use crate::sync::{ClaimCell, ClaimGuard};
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
@@ -31,6 +32,8 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
@@ -39,6 +42,7 @@ use vstd::tokens::UniqueElementToken;
 
 verus! {
 
+type SlotAccess<T> = (ViewSeen, Option<ClaimCursor<Option<Entry<T>>>>);
 type RegistrationBeginning<'a, T> = (
     Registration<'a, T>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<Submission>, Tracked<Offer<T>>, Tracked<ReleaseSite>,
     Tracked<RegistrationStart>, Tracked<Evidence>,
@@ -215,7 +219,7 @@ impl<T> Hook<T> {
     }
 
     pub closed spec fn wf(&self) -> bool {
-        self.unshared_wf() && self.fired.wf()
+        self.unshared_wf() && self.fired.wf() && self.slot.shared_access()
     }
 
     pub closed spec fn id(&self) -> InstanceId {
@@ -281,6 +285,7 @@ impl<T> Hook<T> {
         requires self.wf(),
         ensures
             self.unshared_wf(),
+            self.slot.shared_access(),
             self.fired.wf(),
             self.id() == self.fired.ledger().id(),
             self.key() == self.fired.ledger().key(),
@@ -328,7 +333,7 @@ impl<T> Hook<T> {
         };
         let slot = ClaimCell::new_with_predicate(
             None, Ghost(slot_namespace), Ghost(predicate), Ghost(Some(seed@.sites.id())), Ghost(effect),
-            Tracked(Some(occupancy)), Ghost(|item: Option<Entry<T>>| callback_id(item)),
+            Tracked(Some(occupancy)), Ghost((|item: Option<Entry<T>>| callback_id(item), false)),
         );
         let fired = FiredFlag::new(&slot, seed, Ghost(slot_namespace + 1));
         Self { fired, slot }
@@ -365,7 +370,36 @@ impl<T> Hook<T> {
         opens_invariants any
     {
         let Tracked(mut call) = self.fired.progress().open_call();
-        self.register_call(offered, runner, Tracked(&mut call))
+        let tracked mut access = (ViewSeen::new(), None, None);
+        self.register_call(offered, runner, Tracked(&mut call), Tracked(&mut access))
+    }
+
+    /// Registration on a thread with a view of the firing write runs the offered callback inline.
+    #[inline]
+    #[allow(dead_code, reason = "exposed to verified callers in Verus builds")]
+    pub fn register_after<C: FnOnce(T)>(&self, offered: T, runner: C, Tracked(view): Tracked<ViewSeen>)
+        -> ((result, decision, evidence, called, invoked, runs, offer): Registering<T>)
+        requires
+            self.wf(), self.timestamp(view@).is_some(), self.fired_initial() < self.timestamp(view@).unwrap(),
+            forall|callback: T| #[trigger] call_requires(runner, (callback,)),
+        ensures
+            result.is_ok(),
+            decision@.instance_id() == self.id(), decision@.element().1,
+            called@ == Some((offered, decision@.element().0)),
+            call_ensures(runner, (offered,), ()),
+            invoked@.is_some(),
+            invoked@.unwrap().instance_id() == self.id(),
+            invoked@.unwrap().element() == decision@.element().0,
+            invoked@.unwrap().offer.names(self.id(), decision@.element().0, offered),
+            evidence@.fired(self.id()),
+            runs@.instance_id() == self.id(), runs@.key() == decision@.element().0,
+            runs@.value() == Set::empty().insert(decision@.element().0),
+            offer@.names(self.id(), decision@.element().0, offered),
+        opens_invariants any
+    {
+        let Tracked(mut call) = self.fired.progress().open_call();
+        let tracked mut access = (view, None, None);
+        self.register_call(offered, runner, Tracked(&mut call), Tracked(&mut access))
     }
 
     #[inline]
@@ -398,15 +432,32 @@ impl<T> Hook<T> {
     {
         let Tracked(mut call) = self.fired.progress().open_call();
         let tracked initial = if previous.is_some() { previous.tracked_unwrap() } else { ViewSeen::new() };
-        self.fire_call(runner, Tracked(&mut call), Tracked(initial))
+        let tracked mut access = (None, Tracked(None), None);
+        self.fire_call(runner, Tracked(&mut call), Tracked(initial), Tracked(&mut access))
     }
 
     /// Does the one operation of a `register`: it is handed an idle right and must give it back done.
     #[inline]
-    pub(super) fn register_call<C: FnOnce(T)>(&self, offered: T, runner: C, Tracked(call): Tracked<&mut Call>)
+    pub(super) fn register_call<C: FnOnce(T)>(
+        &self, offered: T, runner: C, Tracked(call): Tracked<&mut Call>,
+        Tracked(access): Tracked<&mut Access<'_, Option<Entry<T>>>>,
+    )
         -> ((result, decision, evidence, called, invoked, runs, offer): Registering<T>)
-        requires self.unshared_wf(), self.fired.ledger().call_is(*old(call), CallState::idle()), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
+        requires self.unshared_wf(), permitted(&self.fired, &self.slot, *old(access)),  self.fired.ledger().call_is(*old(call), CallState::idle()), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
+            permitted(&self.fired, &self.slot, *final(access)),
+            self.fired.timestamp(old(access).0@).is_some()
+                && self.fired.initial() < self.fired.timestamp(old(access).0@).unwrap()
+                ==> result.is_ok() && called@ == Some((offered, decision@.element().0)),
+            final(access).1.is_some() == old(access).1.is_some(),
+            old(access).1.is_some() ==> {
+                &&& result.is_ok() == contents(*old(access)).is_none()
+                &&& called@.is_none()
+                &&& result.is_err() ==> identity(contents(*old(access))).unwrap().1 != decision@.element().0
+                &&& identity(contents(*final(access))) == if result.is_ok() {
+                    Some((offered, decision@.element().0))
+                } else { identity(contents(*old(access))) }
+            },
             self.fired.ledger().call_is(*final(call), CallState::done(runs@.key())),
             result.is_err() ==> result.unwrap_err() == offered,
             decision@.instance_id() == self.fired.ledger().id(),
@@ -435,7 +486,7 @@ impl<T> Hook<T> {
     {
         let mut order = LocalOrder::begin();
         let (decision, view, ticket, submission, Tracked(offer), site, started, Tracked(begun)) =
-            begin(&self.fired, &self.slot, &mut order, Tracked(&mut *call), Ghost(offered));
+            begin(&self.fired, &self.slot, &mut order, Tracked(&mut *call), Ghost(offered), Tracked(&mut *access));
         let entry = Entry::new(offered, submission, Tracked(offer.duplicate()));
         let progress = self.fired.progress();
         proof {
@@ -461,7 +512,7 @@ impl<T> Hook<T> {
             }
             Registration::Held(guard) => {
                 let (result, pending, _, ticket, trace, recorded, Tracked(placed), Tracked(fire_claim)) =
-                    finish(&self.fired, &self.slot, guard, entry, &mut order, view, (ticket, site));
+                    finish(&self.fired, &self.slot, guard, entry, &mut order, (view, ticket, site), Tracked(&mut *access));
                 proof {
                     if pending.is_some() { progress.submission_owner_agrees(pending.unwrap().permit()); }
                     evidence = Evidence { claim: fire_claim, occupant: placed, failed: None, attempt: None, read: None };
@@ -479,9 +530,16 @@ impl<T> Hook<T> {
     #[inline]
     pub(super) fn fire_call<C: FnOnce(T)>(
         &self, runner: C, Tracked(call): Tracked<&mut Call>, Tracked(initial): Tracked<ViewSeen>,
+        Tracked(access): Tracked<&mut FireAccess<Option<Entry<T>>>>,
     ) -> ((first, called, receipt, invoked, already, runs, publication, observed): FireResult<T>)
-        requires self.wf(), self.fired.ledger().call_is(*old(call), CallState::idle()), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
+        requires
+            self.unshared_wf(),
+            may_publish(&self.fired, &self.slot, *old(access), initial@),
+            self.fired.ledger().call_is(*old(call), CallState::idle()),
+            forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
+            published_mode(&self.fired, &self.slot, *old(access), *final(access), first),
+            old(access).2.is_some() ==> called@ == identity(old(access).2.unwrap()@.unwrap().1.unwrap().0@),
             self.fired.ledger().call_is(*final(call), CallState::done(runs@.key())),
             called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
             self.fired.ledger().published(publication@, runs@.key(), first),
@@ -508,7 +566,7 @@ impl<T> Hook<T> {
         assert(self.slot.valid(None));
         let tracked mut publisher = initial;
         let (first, pending, ticket, trace, recorded, claim, publication) = prepare_fire(
-            &self.fired, &self.slot, &mut order, Tracked(&mut *call), Tracked(&mut publisher),
+            &self.fired, &self.slot, &mut order, Tracked(&mut *call), Tracked(&mut publisher), Tracked(access),
         );
         let progress = self.fired.progress();
         proof { if pending.is_some() { progress.submission_owner_agrees(pending.unwrap().permit()); } }
@@ -524,6 +582,8 @@ impl<T> Hook<T> {
 #[allow(dead_code, reason = "exposed to verified callers in Verus builds")]
 #[verifier::reject_recursive_types(T)]
 pub struct UnsharedHook<T> {
+    #[allow(dead_code, reason = "the ordered slot state is erased")]
+    access: Tracked<SlotAccess<T>>,
     hook: Hook<T>,
     #[allow(dead_code, reason = "the unshared mode token is erased")]
     unshared: Tracked<UnsharedMode>,
@@ -532,8 +592,17 @@ pub struct UnsharedHook<T> {
 impl<T> UnsharedHook<T> {
     pub closed spec fn wf(&self) -> bool {
         &&& self.hook.unshared_wf()
+        &&& self.hook.slot.permits(self.access@.1, self.access@.0@)
         &&& !self.hook.fired.ledger().is_shared()
         &&& self.unshared@.instance_id() == self.hook.fired.ledger().id()
+    }
+
+    pub closed spec fn ordered(&self) -> bool {
+        self.access@.1.is_some()
+    }
+
+    pub closed spec fn pending(&self) -> Option<(T, nat)> {
+        identity(self.access@.1.unwrap()@.unwrap().1.unwrap().0@)
     }
 
     pub closed spec fn id(&self) -> InstanceId {
@@ -563,7 +632,15 @@ impl<T> UnsharedHook<T> {
     #[inline]
     #[allow(dead_code, reason = "exposed to verified callers in Verus builds")]
     pub const fn new(Ghost(slot_namespace): Ghost<int>) -> (fresh: Self)
-        ensures fresh.wf(),
+        ensures fresh.wf(), !fresh.ordered(),
+    {
+        Self::with_access(Ghost(slot_namespace), Ghost(false))
+    }
+
+    #[inline]
+    #[allow(dead_code, reason = "exposed to verified callers in Verus builds")]
+    pub const fn with_access(Ghost(slot_namespace): Ghost<int>, Ghost(ordered): Ghost<bool>) -> (fresh: Self)
+        ensures fresh.wf(), fresh.ordered() == ordered, ordered ==> fresh.pending().is_none(),
     {
         let (seed, Tracked(occupancy)) = Progress::seed();
         let ghost owner = seed@.id();
@@ -571,12 +648,19 @@ impl<T> UnsharedHook<T> {
         let ghost effect = |item: Option<Entry<T>>, role: Option<ReleaseOwner>| {
             item.is_some() ==> role.is_some() && role.unwrap().is_registration()
         };
-        let slot = ClaimCell::new_with_predicate(
+        #[allow(unused_mut, reason = "only the ghost cursor moves out")]
+        let mut slot = ClaimCell::new_with_predicate(
             None, Ghost(slot_namespace), Ghost(predicate), Ghost(Some(seed@.sites.id())), Ghost(effect),
-            Tracked(Some(occupancy)), Ghost(|item: Option<Entry<T>>| callback_id(item)),
+            Tracked(Some(occupancy)), Ghost((|item: Option<Entry<T>>| callback_id(item), ordered)),
         );
+        let tracked access = if ordered {
+            let tracked (view, cursor) = slot.take_initial(None);
+            (view, Some(cursor))
+        } else {
+            (ViewSeen::new(), None)
+        };
         let (fired, unshared) = FiredFlag::new_unshared(&slot, seed, Ghost(slot_namespace + 1));
-        Self { hook: Hook { fired, slot }, unshared }
+        Self { hook: Hook { fired, slot }, unshared, access: Tracked(access) }
     }
 
     /// Transitions an unshared hook into a shared [`Hook`] with zero runtime instructions.
@@ -592,10 +676,18 @@ impl<T> UnsharedHook<T> {
             hook.fired_initial() == self.fired_initial(),
             hook.fired_namespace() == self.fired_namespace(),
             hook.slot_namespace() == self.slot_namespace(),
-        opens_invariants none
+        opens_invariants [self.slot_namespace()]
         no_unwind
     {
-        let hook = self.hook;
+        #[allow(unused_mut, reason = "only the ghost cursor moves back")]
+        let mut hook = self.hook;
+        let tracked credit = create_open_invariant_credit();
+        proof {
+            let tracked (_, access) = self.access.get();
+            if access.is_some() {
+                hook.slot.share_access(credit, access.tracked_unwrap());
+            }
+        }
         let _unshared = self.unshared;
         Hook { fired: hook.fired.share(_unshared), slot: hook.slot }
     }
@@ -605,7 +697,7 @@ impl<T> UnsharedHook<T> {
     #[allow(dead_code, reason = "exposed to verified callers in Verus builds")]
     pub fn register_unshared<C: FnOnce(T)>(&self, offered: T, runner: C)
         -> ((result, decision, evidence, called, invoked, runs, offer): Registering<T>)
-        requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
+        requires self.wf(), !self.ordered(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
         ensures
             result.is_err() ==> result.unwrap_err() == offered,
             decision@.instance_id() == self.id(),
@@ -633,17 +725,41 @@ impl<T> UnsharedHook<T> {
         opens_invariants any
     {
         let Tracked(mut call) = self.hook.fired.progress().open_call();
-        self.hook.register_call(offered, runner, Tracked(&mut call))
+        let tracked mut access = (ViewSeen::new(), None, None);
+        self.hook.register_call(offered, runner, Tracked(&mut call), Tracked(&mut access))
+    }
+
+    /// While an exclusive owner retains the cursor, registration cannot lose to another claimant.
+    #[inline]
+    #[allow(dead_code, reason = "exposed to verified callers in Verus builds")]
+    pub fn register_ordered<C: FnOnce(T)>(&mut self, offered: T, runner: C)
+        -> ((result, decision, evidence, called, invoked, runs, offer): Registering<T>)
+        requires old(self).wf(), old(self).ordered(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
+        ensures
+            final(self).wf(), final(self).ordered(),
+            final(self).key() == old(self).key(), final(self).id() == old(self).id(),
+            result.is_ok() == old(self).pending().is_none(),
+            result.is_err() ==> result.unwrap_err() == offered,
+            final(self).pending() == if result.is_ok() { Some((offered, decision@.element().0)) } else { old(self).pending() },
+            decision@.instance_id() == old(self).id(), decision@.element().1 == result.is_ok(),
+            offer@.names(old(self).id(), decision@.element().0, offered),
+            result.is_err() ==> evidence@.refusal(old(self).key(), old(self).id(), decision@.element().0),
+            result.is_err() ==> old(self).pending().unwrap().1 != decision@.element().0,
+            called@.is_none(), invoked@.is_none(),
+            runs@.instance_id() == old(self).id(), runs@.key() == decision@.element().0, runs@.value().is_empty(),
+        opens_invariants any
+    {
+        let Tracked(mut call) = self.hook.fired.progress().open_call();
+        let tracked mut access = (self.access.borrow().0, Some(self.access.borrow_mut().1.tracked_take()), Some(self.unshared.borrow()));
+        let result = self.hook.register_call(offered, runner, Tracked(&mut call), Tracked(&mut access));
+        proof { *self.access.borrow_mut() = (access.0, access.1); }
+        result
     }
 
     /// Fires a freshly constructed unshared hook, proving this call wins the first publication and
     /// returning the transitioned shared [`Hook`].
     #[inline]
     #[allow(dead_code, reason = "exposed to verified callers in Verus builds")]
-    #[allow(
-        clippy::unnecessary_unwrap,
-        reason = "Option::unwrap avoids a Verus guarded enum-move assume"
-    )]
     pub fn fire_first<C: FnOnce(T)>(self, runner: C)
         -> ((hook, first, called, receipt, invoked, runs, publication, observed): FirstFireResult<T>)
         requires self.wf(), forall|callback: T| #[trigger] call_requires(runner, (callback,)),
@@ -656,6 +772,7 @@ impl<T> UnsharedHook<T> {
             hook.fired_namespace() == self.fired_namespace(),
             hook.slot_namespace() == self.slot_namespace(),
             first,
+            self.ordered() ==> called@ == self.pending(),
             called@.is_some() ==> call_ensures(runner, (called@.unwrap().0,), ()),
             hook.published(publication@, runs@.key(), true),
             hook.advances_publication(publication@, ThreadView::empty(), observed@@),
@@ -672,54 +789,27 @@ impl<T> UnsharedHook<T> {
         opens_invariants any
     {
         let mut hook = self.hook;
-        let unshared = self.unshared;
-        let (first, called, Tracked(completed), invoked, runs, write, observed) = {
-            let Tracked(mut call) = hook.fired.progress().open_call();
-            let mut order = LocalOrder::begin();
-            assert(hook.slot.valid(None));
-            let tracked mut publisher = ViewSeen::new();
-            let (claim, publication, _attempted, Tracked(failed), view, pending, recorded, first_claim) =
-                hook.fired.publish_first_and_claim(&hook.slot, &mut order, Tracked(&mut call), Tracked(&mut publisher), unshared);
-            let tracked drained;
-            #[allow(clippy::unnecessary_unwrap)]
-            let (callback, pending) = if claim.is_some() {
-                let guard = claim.unwrap();
-                let (callback, _write, Tracked(message), pending) = take_after_fire(
-                    &hook.fired, guard, &mut order, view, Ghost(ReleaseOwner::drain(pending@.element().0)),
-                    hook.fired.progress(), pending,
-                );
-                proof { drained = Some(DrainRelease { write: _write@, message }); }
-                (callback, pending)
-            } else {
-                proof { drained = None; }
-                (None, pending)
-            };
-            let ghost phase = if callback.is_some() { Phase::Invoking } else { Phase::Returning };
-            let pending = hook.fired.progress().advance(pending, Ghost(phase));
-            proof {
-                hook.fired.protocol_key_agrees();
-                if failed.is_some() {
-                    hook.slot.failure_witness_identity(failed.unwrap(), _attempted@);
-                }
-                if drained.is_some() {
-                    let release = drained.unwrap();
-                    hook.slot.release_witness_identity(release.message, release.write);
-                    assert(hook.fired.ledger().key().timestamp(release.message.element().view)
-                        == hook.fired.timestamp(release.message.element().view));
-                }
-                if callback.is_some() {
-                    hook.fired.ledger().submission_owner_agrees(callback.unwrap().permit());
-                }
+        let tracked (before, cursor) = self.access.get();
+        let tracked publisher = before.join(ViewSeen::new());
+        proof {
+            ThreadView::join_contains(before@, ThreadView::empty());
+            hook.slot.preserve_ready(cursor, before@, publisher@);
+            if hook.fired.timestamp(ThreadView::empty()).is_some() {
+                hook.fired.timestamp_monotone(ThreadView::empty(), publisher@);
             }
-            let tracked trace = FireTrace {
-                publication: publication@.value(), first: true, claim: Some(_attempted@), failed, drained,
-            };
-            let (first, called, completed, invoked, _, runs, write, observed) = finish_fire(
-                hook.fired.progress(), Tracked(&mut call), pending, true, callback, Tracked(trace),
-                recorded, first_claim, publication, Tracked(publisher), runner,
-            );
-            (first, called, completed, invoked, runs, write, observed)
-        };
+        }
+        let Tracked(mut call) = hook.fired.progress().open_call();
+        let tracked mut access = (Some(self.unshared.get()), Tracked(None), cursor);
+        let (first, called, Tracked(completed), invoked, _, runs, write, observed) =
+            hook.fire_call(runner, Tracked(&mut call), Tracked(publisher), Tracked(&mut access));
+        let tracked (_, shared, cursor) = access;
+        hook.fired.install_shared(Tracked(shared.get().tracked_unwrap()));
+        let tracked credit = create_open_invariant_credit();
+        proof {
+            if cursor.is_some() {
+                hook.slot.share_access(credit, cursor.tracked_unwrap());
+            }
+        }
         (hook, first, called, Tracked(completed.tracked_unwrap()), invoked, runs, write, observed)
     }
 }
@@ -738,14 +828,26 @@ pub(super) fn begin<'a, T>(
     order: &mut LocalOrder,
     Tracked(call): Tracked<&mut Call>,
     Ghost(offered): Ghost<T>,
+    Tracked(access): Tracked<&mut Access<'_, Option<Entry<T>>>>,
 ) -> ((decision, view, ticket, submission, offer, site, started, evidence): RegistrationBeginning<'a, T>)
     requires
         fired.ledger().call_is(*old(call), CallState::idle()),
         fired.base_wf(),
-        slot.intact(),
+        slot.intact(), permitted(fired, slot, *old(access)),
         slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
         fired.ledger().key().names(slot),
     ensures
+        final(access).1.is_some() == old(access).1.is_some(),
+        old(access).1.is_some() ==> decision is Held,
+        fired.timestamp(old(access).0@).is_some() && fired.initial() < fired.timestamp(old(access).0@).unwrap()
+            ==> decision is Run,
+        match decision {
+            Registration::Held(guard) => {
+                &&& writing(fired, slot, *final(access), guard.claim_timestamp())
+                &&& old(access).1.is_some() ==> *guard.payload_value() == contents(*old(access))
+            },
+            _ => permitted(fired, slot, *final(access)),
+        },
         fired.ledger().call_is(*final(call), CallState::busy(ticket@.element().0)),
         fired.ledger().owns(ticket@),
         fired.ledger().owns_submission(submission@),
@@ -771,8 +873,15 @@ pub(super) fn begin<'a, T>(
     no_unwind
 {
     let (ticket, submission, offer, site, started) = start_registration(fired, Tracked(call), Ghost(offered));
-    let tracked mut view = ViewSeen::new();
+    let tracked mut view = access.0;
     let (already, _, _, Tracked(fire_claim)) = fired.recheck(order, Tracked(&mut view));
+    proof {
+        fired.protocol_key_agrees();
+        slot.preserve_ready(access.1, access.0@, view@);
+        if already && access.1.is_some() {
+            fired.tracked_ledger().unshared_excludes_first_claim(access.2.tracked_unwrap(), fire_claim.tracked_borrow());
+        }
+    }
     if already {
         let ticket = fired.progress().advance(ticket, Ghost(Phase::Invoking));
         let tracked evidence = Evidence { claim: fire_claim, occupant: None, failed: None, attempt: None, read: None };
@@ -785,7 +894,7 @@ pub(super) fn begin<'a, T>(
         fired.ledger().visit_custody(entered, entered.visit);
     }
     let (claim, Ghost(attempt), Tracked(claimed_by), Tracked(failed)) =
-        slot.try_claim_visiting(order, Tracked(&mut view), Tracked(&mut ticket.visit));
+        slot.try_claim_visiting(order, Tracked(&mut view), Tracked(&mut ticket.visit), Tracked(&mut access.1), Tracked(None));
     proof { fired.ledger().visit_custody(entered, ticket.visit); }
     if let Some(guard) = claim {
         let tracked evidence = Evidence { claim: None, occupant: None, failed: None, attempt: None, read: None };
@@ -828,6 +937,7 @@ pub(super) fn install<T>(
         final(guard).active(), final(guard).ready(view@), final(guard).custody_matches(),
         final(guard).cell() == old(guard).cell(),
         final(guard).claim_view() == old(guard).claim_view(),
+        final(guard).claim_timestamp() == old(guard).claim_timestamp(),
         final(guard).cell().valid(*final(guard).payload_value()),
         progress.owns(pending@), pending@.element() == ticket@.element(),
         match result {
@@ -981,12 +1091,18 @@ pub(super) fn prepare_fire<T>(
     order: &mut LocalOrder,
     Tracked(call): Tracked<&mut Call>,
     publisher: Tracked<&mut ViewSeen>,
+    Tracked(access): Tracked<&mut FireAccess<Option<Entry<T>>>>,
 ) -> ((first, callback, pending, trace, recorded, claim, publication): PreparedFire<T>)
-    requires fired.wf(), fired.ledger().call_is(*old(call), CallState::idle()), slot.intact(), fired.ledger().key().names(slot), slot.valid(None),
+    requires
+        fired.base_wf(), fired.ledger().call_is(*old(call), CallState::idle()),
+        slot.intact(), may_publish(fired, slot, *old(access), old(publisher@)@),
+        fired.ledger().key().names(slot), slot.valid(None),
         slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
         forall|item: Option<Entry<T>>| #[trigger] slot.payload_identity(item) == callback_id(item),
         forall|operation: nat| #[trigger] slot.valid_release(None, Some(ReleaseOwner::drain(operation))),
     ensures
+        published_mode(fired, slot, *old(access), *final(access), first),
+        old(access).2.is_some() ==> callback == old(access).2.unwrap()@.unwrap().1.unwrap().0@,
         fired.ledger().call_is(*final(call), CallState::busy(pending@.element().0)),
         fired.ledger().owns(pending@),
         pending@.element().1 == if callback.is_some() { Phase::Invoking } else { Phase::Returning },
@@ -1008,7 +1124,7 @@ pub(super) fn prepare_fire<T>(
     opens_invariants [fired.namespace(), slot.namespace()]
     no_unwind
 {
-    let (already, claim, publication, _attempted, Tracked(failed), view, pending, recorded, first_claim) = fired.publish_and_claim(slot, order, Tracked(call), publisher);
+    let (already, claim, publication, _attempted, Tracked(failed), view, pending, recorded, first_claim) = fired.publish_and_claim(slot, order, Tracked(call), publisher, Tracked(access));
     let tracked drained;
     let (callback, pending) = match claim {
         Some(guard) => {
@@ -1095,12 +1211,12 @@ pub(super) fn finish<'a, T>(
     mut guard: ClaimGuard<'a, Option<Entry<T>>>,
     offered: Entry<T>,
     order: &mut LocalOrder,
-    Tracked(view): Tracked<ViewSeen>,
-    (ticket, site): (Tracked<Pending>, Tracked<ReleaseSite>),
+    (view, ticket, site): (Tracked<ViewSeen>, Tracked<Pending>, Tracked<ReleaseSite>),
+    Tracked(access): Tracked<&mut Access<'_, Option<Entry<T>>>>,
 ) -> ((result, callback, rechecked, pending, trace, recorded, placed, fire_claim): PreparedRegistration<T>)
     requires
         fired.base_wf(),
-        slot.intact(),
+        slot.intact(), writing(fired, slot, *old(access), guard.claim_timestamp()),
         fired.ledger().key().names(slot),
         guard.active(), guard.custody_matches(),
         slot.occupant_owner() == Some(fired.ledger().occupant_owner()),
@@ -1108,7 +1224,7 @@ pub(super) fn finish<'a, T>(
         ticket@.callbacks() == Set::empty().insert(offered.permit().element()),
         ticket@.ran().is_empty(),
         guard.cell() == slot,
-        guard.ready(view@),
+        guard.ready(view@@),
         slot.valid(*guard.payload_value()),
         slot.valid(Some(offered)),
         slot.valid(None),
@@ -1119,6 +1235,14 @@ pub(super) fn finish<'a, T>(
         fired.ledger().owns(ticket@),
         ticket@.element().1 == Phase::Registering,
     ensures
+        permitted(fired, slot, *final(access)),
+        final(access).1.is_some() == old(access).1.is_some(),
+        old(access).1.is_some() ==> {
+            &&& result.is_ok() == guard.payload_value().is_none()
+            &&& callback.is_none()
+            &&& result.is_err() ==> identity(*guard.payload_value()).unwrap().1 != offered.permit().element()
+            &&& contents(*final(access)) == if result.is_ok() { Some(offered) } else { *guard.payload_value() }
+        },
         result.is_err() ==> result == Err(offered),
         slot.valid(callback),
         pending@.callbacks() =~= callback_set(callback).union(if result.is_err() {
@@ -1150,10 +1274,10 @@ pub(super) fn finish<'a, T>(
     opens_invariants [fired.namespace(), slot.namespace()]
     no_unwind
 {
-    let (result, ticket, occupant) = install(&mut guard, offered, Tracked(view), fired.progress(), ticket);
+    let (result, ticket, occupant) = install(&mut guard, offered, view, fired.progress(), ticket);
     let ticket = fired.progress().advance(ticket, Ghost(Phase::Rechecking));
     let (_rechecked, claim, _unlock, _fence, _read, _retry, Tracked(failed), view, ticket, Tracked(unlocked), recorded, Tracked(fire_claim)) =
-        fired.recheck_and_retry(slot, guard, order, Tracked(view), ticket, site);
+        fired.recheck_and_retry(slot, guard, order, view, (ticket, site), Tracked(access));
     let tracked drained;
     let (callback, ticket) = match claim {
         Some(guard) => {
@@ -1349,7 +1473,7 @@ pub(super) fn finish_fire<T, C: FnOnce(T)>(
     runner: C,
 ) -> ((result, called, completed, invoked, already, runs, write, observed): FireResult<T>)
     requires
-        progress.wf(),
+        progress.base_wf(),
         progress.owns(ticket@),
         ticket@.visit@.is_some(),
         progress.call_is(*old(call), CallState::busy(ticket@.element().0)),

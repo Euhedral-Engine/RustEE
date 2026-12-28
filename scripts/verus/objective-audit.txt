@@ -2,6 +2,7 @@ euhedral-data-structures/src/atomics/atomic_double.rs FloatAddWitness objective
 euhedral-data-structures/src/atomics/atomic_double.rs FloatCallbackWitness objective
 euhedral-data-structures/src/atomics/atomic_long.rs CallbackWitness objective
 euhedral-data-structures/src/atomics/atomic_long.rs RetryAttempt objective
+euhedral-data-structures/src/atomics/atomic_long.rs WordKey objective
 euhedral-data-structures/src/atomics/thread_random/state.rs RandomStep objective
 euhedral-data-structures/src/box_lease.rs BoxLease objective
 euhedral-data-structures/src/cleanup.rs PanicDisposal objective
@@ -476,6 +477,7 @@ euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLock obj
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLockReadGuard objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLockWriteGuard objective
 euhedral-data-structures/src/sync/claim_cell.rs RawPayload objective
+euhedral-data-structures/src/sync/claim_cell/flag.rs Suspended objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ClaimSample objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseData objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseOwner objective
@@ -509,13 +511,18 @@ euhedral-data-structures/src/sync/mailbox/head.rs DropReady objective
 euhedral-data-structures/src/sync/mailbox/head.rs Ticket objective
 euhedral-data-structures/src/sync/mailbox/verus/history.rs Exchange objective
 euhedral-data-structures/src/sync/owned/verus/permission.rs OwnedPermission objective
-euhedral-data-structures/src/sync/take_all/raw.rs FreshLink objective
+euhedral-data-structures/src/sync/take_all/checked.rs HandedBack objective
+euhedral-data-structures/src/sync/take_all/head.rs FreshLink objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs EpochPublication objective
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs HeadVersion objective
 euhedral-data-structures/src/sync/take_all/verus/head_state.rs HeadFacts objective
 euhedral-data-structures/src/sync/take_all/verus/links.rs LinkBinding objective
+euhedral-data-structures/src/sync/take_all/verus/links.rs NodeLease objective
 euhedral-data-structures/src/sync/take_all/verus/order.rs SealRecord objective
 euhedral-data-structures/src/sync/take_all/verus/order.rs StackState objective
+euhedral-data-structures/src/sync/take_all/verus/permission.rs Generation objective
+euhedral-data-structures/src/sync/take_all/verus/permission.rs Snapshot objective
+euhedral-data-structures/src/sync/take_all/verus/permission.rs StackAccess objective
 euhedral-data-structures/src/sync/waiters.rs DeadlineObservation objective
 euhedral-data-structures/src/sync/waiters.rs UnparkObservation objective
 euhedral-data-structures/src/sync/waiters/attempt.rs CheckedAttempt objective

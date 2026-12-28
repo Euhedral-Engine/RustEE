@@ -398,21 +398,17 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
     let functions: &[(&str, &[&str])] = &[
         ("box_lease.rs", &["allocate"]),
         ("sync/mailbox/boxes.rs", &["dispose"]),
+        ("sync/mailbox/checked.rs", &["replace", "take", "destroy"]),
         (
-            "sync/mailbox/checked.rs",
-            &[
-                "replace",
-                "take",
-                "destroy",
-                "check_value_handoffs",
-                "check_zst_handoffs",
-            ],
+            "../tests/unit/sync/mailbox/publication.rs",
+            &["check_value_handoffs", "check_zst_handoffs"],
         ),
         ("sync/mailbox/protocol.rs", &["publish_stop"]),
         ("sync/take_all/raw.rs", &["borrow_link"]),
+        ("sync/take_all/checked.rs", &["next_owned", "push"]),
         (
-            "sync/take_all/checked.rs",
-            &["next_owned", "push", "check_handoff"],
+            "../tests/unit/sync/take_all/ownership.rs",
+            &["check_handoff"],
         ),
         (
             "sync/completion_hook/registration.rs",
@@ -2923,6 +2919,31 @@ fn teardown_only_gates_the_decreasing_loop_specification() {
                 .iter()
                 .any(|(_, problem)| problem.contains("build switch"))
         );
+    }
+}
+
+#[test]
+fn both_adder_defaults_keep_the_platform_query_and_its_fallback() {
+    for name in ["padded_long_adder", "padded_double_adder"] {
+        let path = format!("euhedral-data-structures/src/atomics/{name}.rs");
+        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let check = |body: &str| {
+            atomic_effect_problems(&path, &tokens(body))
+                .iter()
+                .any(|(_, problem)| problem.contains("platform result"))
+        };
+        assert!(!check(&source), "{path}");
+        for (before, after) in [
+            ("super::parallelism::available_stripes()", "Some(3)"),
+            ("detected.unwrap_or(1)", "detected.unwrap_or(2)"),
+            ("cursors, detected);", "cursors, Some(length));"),
+            ("Self::new()", "Self::with_length(1)"),
+        ] {
+            assert!(
+                check(&source.replace(before, after)),
+                "{path} accepted {after}"
+            );
+        }
     }
 }
 

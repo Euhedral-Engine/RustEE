@@ -47,6 +47,11 @@ mod operations;
 #[cfg(verus_keep_ghost)]
 #[path = "take_all/verus/order.rs"]
 mod order;
+#[path = "../../tests/unit/sync/take_all/ownership.rs"]
+mod ownership;
+#[cfg(verus_keep_ghost)]
+#[path = "take_all/verus/permission.rs"]
+mod permission;
 mod raw;
 
 mod types {
@@ -58,6 +63,14 @@ mod types {
     pub(super) use super::head_state::HeadInvariant;
     #[cfg(verus_keep_ghost)]
     pub(super) use super::links::{LinkBinding, LinkLease, TakenLinks};
+
+    #[cfg(verus_keep_ghost)]
+    pub(super) type InitialLink<N> = (
+        crate::sync::owned::OwnedPermission<super::LinkWord<N>>,
+        euhedral_weak_memory::thread_view::ViewSeen,
+    );
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) type InitialLink<N> = core::marker::PhantomData<fn() -> N>;
 
     #[cfg(verus_keep_ghost)]
     pub(super) type OrderInstance = super::order::StackOrder::Instance;
@@ -79,6 +92,10 @@ mod types {
     pub type SealAttempt = super::order::StackOrder::attempts;
     #[cfg(verus_keep_ghost)]
     pub type Reset = super::epoch_access::EpochAccess::reset;
+    #[cfg(verus_keep_ghost)]
+    pub use super::permission::StackAccess;
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) type StackAccess<'a> = core::marker::PhantomData<&'a ()>;
 
     #[cfg(not(verus_keep_ghost))]
     pub(super) type OrderInstance = ();
@@ -115,21 +132,25 @@ mod types {
 }
 
 #[cfg(verus_keep_ghost)]
-pub use checked::Refusal;
+pub use checked::{HandedBack, Refusal};
 #[cfg(verus_keep_ghost)]
 pub use epochs::{HeadVersion, version};
+#[cfg(verus_keep_ghost)]
+pub use head::FreshLink;
 #[cfg(verus_keep_ghost)]
 pub use head_state::{pointer_origins, sealed_address};
 #[cfg(verus_keep_ghost)]
 pub use link_word::LinkWord;
 #[cfg(verus_keep_ghost)]
-pub use links::{LinkBinding, LinkLease, next_pointer, owns_link};
+pub use links::{LinkBinding, LinkLease, NodeLease, next_pointer, owns_link};
 #[cfg(verus_keep_ghost)]
 pub use order::SealRecord;
 #[cfg(verus_keep_ghost)]
-pub use raw::FreshLink;
+pub use permission::Loans;
 #[cfg(verus_keep_ghost)]
-pub use types::{Admission, EpochPublication, HeadRead, Reset, Seal, SealAttempt, Winner};
+pub use types::{
+    Admission, EpochPublication, HeadRead, Reset, Seal, SealAttempt, StackAccess, Winner,
+};
 
 mod link_word {
     use vstd::prelude::*;
@@ -193,7 +214,11 @@ verus! {
     ///
     /// Written before publishing the node and read by the thread whose seal took the list.
     #[verifier::accept_recursive_types(N)]
-    pub struct Link<N>(Owned<LinkWord<N>>);
+    pub struct Link<N>(
+        Owned<LinkWord<N>>,
+        #[allow(dead_code, reason = "only proofs use the default link permission")]
+        Tracked<Option<types::InitialLink<N>>>,
+    );
 
     impl<N> Link<N> {
         pub closed spec fn id(&self) -> vstd::resource::Loc {
@@ -217,16 +242,7 @@ unsafe impl<N> Send for LinkWord<N> {}
 // SAFETY: Sharing the word grants neither permission.
 unsafe impl<N> Sync for LinkWord<N> {}
 
-/// A node of a [`TakeAllStack`].
-///
-/// # Safety
-///
-/// [`link`](Self::link) always returns the same link for this node alone. No other node shares it,
-/// and only the stack uses it. The pushing and sealing threads can both call `link`.
-pub unsafe trait Linked: Sized {
-    /// The node's link to the next node of the stack it is in.
-    fn link(&self) -> &Link<Self>;
-}
+pub use link_access::Linked;
 
 verus! {
 
@@ -239,6 +255,8 @@ verus! {
 pub struct TakeAllStack<N: Linked> {
     /// Null (open, empty), a node (open), or a sentinel (sealed).
     head: head::Head<N>,
+    #[allow(dead_code, reason = "only proofs use the default stack permission")]
+    initial_access: Tracked<Option<(euhedral_weak_memory::thread_view::ViewSeen, types::StackAccess<'static>)>>,
 }
 
 } // verus!

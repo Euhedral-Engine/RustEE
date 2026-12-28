@@ -57,6 +57,7 @@ pub ghost struct ReleaseData {
     pub view: ThreadView,
     pub owner: ReleaseOwner,
     pub acquired: (nat, ThreadView),
+    pub payload: vstd::resource::Loc,
 }
 
 pub ghost struct ClaimSample {
@@ -397,43 +398,63 @@ objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messag
 pub struct FlagPredicate;
 
 impl<T> InvariantPredicate<
-    (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>),
-    (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), Option<SlotToken>))),
+    (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>, vstd::resource::Loc, (ThreadView, nat)),
+    (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), (Option<SlotToken>, (super::flag::PayloadAuthority<T>, Option<super::flag::ValueAuthority<T>>))))),
 > for FlagPredicate {
     open spec fn inv(
-        key: (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>),
-        state: (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), Option<SlotToken>))),
+        key: (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>, vstd::resource::Loc, (ThreadView, nat)),
+        state: (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), (Option<SlotToken>, (super::flag::PayloadAuthority<T>, Option<super::flag::ValueAuthority<T>>))))),
     ) -> bool {
-        &&& key.0 == state.0.loc()
-        &&& key.1 == state.1.0.instance_id()
-        &&& state.1.0.value().3 == state.0.hist()
-        &&& claim_history(state.0.hist(), (state.1.0.value().0, state.1.0.value().1))
-        &&& state.0.hist().get_thread_view(state.1.0.value().0) == Some(state.1.0.value().2)
-        &&& ordered_messages(state.0.hist())
-        &&& state.1.1.0.1.is_some() == (
-            state.1.0.value().4.is_some() && state.1.0.value().4.unwrap().owner.is_registration()
+        let (point, (current, ((stored, site), (occupancy, (authority, latest))))) = state;
+        let entry = current.value();
+        let (exclusive_view, last_edit) = key.9;
+        &&& key.0 == point.loc()
+        &&& authority.id() == key.8
+        &&& last_edit <= entry.0
+        &&& latest.is_some() == (!entry.1 && last_edit < entry.0)
+        &&& latest.is_some() ==> {
+            let published = latest.unwrap();
+            &&& entry.4.is_some()
+            &&& entry.4.unwrap().payload == published.id()
+            &&& published@@ == *stored.unwrap().value().value()
+        }
+        &&& authority@.is_some() && authority@.unwrap().1.is_some() ==> {
+            let access = authority@.unwrap();
+            &&& stored.is_some()
+            &&& access.0 == entry.0
+            &&& access.1.unwrap().0@ == *stored.unwrap().value().value()
+            &&& access.1.unwrap().1.contains(stored.unwrap().thread_view())
+        }
+        &&& key.1 == current.instance_id()
+        &&& entry.3 == point.hist()
+        &&& claim_history(point.hist(), (entry.0, entry.1))
+        &&& point.hist().get_thread_view(entry.0) == Some(entry.2)
+        &&& ordered_messages(point.hist())
+        &&& site.is_some() == (
+            entry.4.is_some() && entry.4.unwrap().owner.is_registration()
         )
-        &&& state.1.1.0.1.is_some() ==> {
-            let tag = state.1.0.value().4.unwrap();
-            &&& key.4 == Some(state.1.1.0.1.unwrap().instance_id())
-            &&& state.1.1.0.1.unwrap().element() == (tag.owner.operation, Some(tag))
+        &&& site.is_some() ==> {
+            let tag = entry.4.unwrap();
+            &&& key.4 == Some(site.unwrap().instance_id())
+            &&& site.unwrap().element() == (tag.owner.operation, Some(tag))
         }
-        &&& state.1.1.1.is_some() == key.6.is_some()
-        &&& state.1.1.1.is_some() ==> if state.1.1.0.0.is_some() {
-            &&& state.1.1.1.unwrap().holds_slot(key.6.unwrap())
-            &&& state.1.1.1.unwrap().value() == (key.7)(*state.1.1.0.0.unwrap().value().value())
+        &&& occupancy.is_some() == key.6.is_some()
+        &&& occupancy.is_some() ==> if stored.is_some() {
+            &&& occupancy.unwrap().holds_slot(key.6.unwrap())
+            &&& occupancy.unwrap().value() == (key.7)(*stored.unwrap().value().value())
         } else {
-            state.1.1.1.unwrap().holds_visit(key.6.unwrap())
+            occupancy.unwrap().holds_visit(key.6.unwrap())
         }
-        &&& state.1.1.0.0.is_some() == !state.1.0.value().1
-        &&& state.1.1.0.0.is_some() ==> {
-            &&& state.1.1.0.0.unwrap().value().id() == key.2
-            &&& (key.3)(*state.1.1.0.0.unwrap().value().value())
+        &&& stored.is_some() == !entry.1
+        &&& stored.is_some() ==> {
+            &&& stored.unwrap().value().id() == key.2
+            &&& (key.3)(*stored.unwrap().value().value())
             &&& (key.5)(
-                *state.1.1.0.0.unwrap().value().value(),
-                if state.1.0.value().4.is_some() { Some(state.1.0.value().4.unwrap().owner) } else { None },
+                *stored.unwrap().value().value(),
+                if entry.4.is_some() { Some(entry.4.unwrap().owner) } else { None },
             )
-            &&& state.1.0.value().2.contains(state.1.1.0.0.unwrap().thread_view())
+            &&& entry.2.contains(stored.unwrap().thread_view())
+                || exclusive_view.contains(stored.unwrap().thread_view())
         }
     }
 }

@@ -123,9 +123,13 @@ The event binding assumes a single RC11 execution supplies both the access
 histories and event receipts. A receipt's `CellId` identifies a live atomic
 allocation period. Its timestamp identifies the write or the exact
 reads-from source in that period. Timestamps within the same period strictly
-embed modification order. A successful compare-exchange uses the existing
-fresh successor timestamp for the write and the same reads-from source as
-its read half in the graph. As with ordinary atomics, the Rust-to-RC11
+embed modification order. In the split RC11 graph, the read of a swap or
+successful compare-exchange takes its source from the existing history.
+The immediately following write carries the successor timestamp and is
+the event named by the publication receipt. A failed comparison or a load
+has a read receipt only. The [timestamp proofs](proofs/rc11/FullFence.v)
+use these distinct receipt kinds to establish strict reads-before edges.
+As with ordinary atomics, the Rust-to-RC11
 binding and the target's implementation of the orderings need manual review.
 An ordinary acquire/release specification receipt gives its recorded
 ordering and history effect. Only the event wrappers certify an occurrence.

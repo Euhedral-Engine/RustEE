@@ -2,6 +2,7 @@
 //! The most recent atomic write owns the current box, with its release view.
 
 use super::boxes::BoxLease;
+use super::head::Frontier;
 use super::history::MailboxHistory;
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo, group_view_history};
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
@@ -32,8 +33,8 @@ pub open spec fn owns<T>(lease: Option<Lease<T>>, pointer: *mut T) -> bool {
     }
 }
 
-type Key<T> = (CellId, InstanceId, Ghost<*mut T>);
-type Slot<T> = ((AtomicPointsTo<*mut T>, (MailboxHistory::tip, MailboxHistory::writes)), Option<ViewAt<Lease<T>>>);
+type Key<T> = (CellId, InstanceId, Ghost<*mut T>, Loc);
+type Slot<T> = ((AtomicPointsTo<*mut T>, (MailboxHistory::tip, MailboxHistory::writes)), (Option<ViewAt<Lease<T>>>, Frontier));
 pub type Invariant<T> = ObjectiveInvariant<Key<T>, Slot<T>, Predicate>;
 pub struct Predicate;
 
@@ -47,7 +48,7 @@ pub open spec fn indexed<T>(history: AtomicHistory<*mut T>, writes: Map<nat, Opt
 
 impl<T> InvariantPredicate<Key<T>, Slot<T>> for Predicate {
     open spec fn inv(key: Key<T>, state: Slot<T>) -> bool {
-        let ((point, (tip, writes)), slot) = state;
+        let ((point, (tip, writes)), (slot, frontier)) = state;
         let history = point.hist();
         let at = tip.value();
         let lease = if slot.is_some() { Some(slot.unwrap().value()) } else { None };
@@ -55,6 +56,8 @@ impl<T> InvariantPredicate<Key<T>, Slot<T>> for Predicate {
         &&& key.1 == tip.instance_id()
         &&& key.1 == writes.instance_id()
         &&& key.2@.addr() == 0
+        &&& key.3 == frontier.id()
+        &&& frontier@.is_some() ==> frontier@.unwrap() == (at, occupant(lease))
         &&& history.is_max_timestamp(at)
         &&& indexed(history, writes.value())
         &&& writes.value()[at] == occupant(lease)

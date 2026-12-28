@@ -166,7 +166,8 @@ tokenized_state_machine!(StackOrder {
         seal_is_current(record: SealRecord) {
             have seals >= set { record };
             assert record.generation == pre.current.generation
-                ==> pre.current.sealed == Some((record.reason, record.stamp, record.winner));
+                ==> pre.current.sealed == Some((record.reason, record.stamp, record.winner))
+                    && pre.current.pushed == record.pushed && pre.current.origins == record.origins;
         }
     }
 

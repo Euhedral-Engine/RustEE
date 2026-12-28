@@ -575,50 +575,15 @@ impl Progress {
     }
 
     #[inline]
-    pub(super) fn begin_fire(&self, Tracked(call): Tracked<&mut Call>) -> ((operation, site, permit): (Tracked<Pending>, Tracked<RecordedSite>, Tracked<PublishPermit>))
-        requires self.wf(), self.call_is(*old(call), CallState::idle()),
-        ensures
-            self.call_is(*final(call), CallState::busy(operation@.element().0)),
-            self.owns(operation@), operation@.element().1 == Phase::Publishing, operation@.callbacks().is_empty(),
-            operation@.ran().is_empty(),
-            operation@.visit@.is_some(),
-            site@.instance_id() == self.registry(), site@.element() == (operation@.element().0, None),
-            permit@.instance_id() == self.id(), permit@.element() == operation@.element().0,
-        opens_invariants [self.namespace()]
-        no_unwind
-    {
-        let tracked operation;
-        let tracked unused;
-        let tracked permit;
-        open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            proof {
-                let tracked idle = self.take_call(call);
-                let tracked visit = self.enter(&state.0.0.0, &state.0.1.0, &state.0.1.1, &mut state.1.1.1);
-                let tracked (Tracked(busy), Tracked(phase), Tracked(held), Tracked(ran), Tracked(right)) = self.instance.borrow().begin_fire(
-                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0,
-                    self.shared.borrow().tracked_borrow(),
-                );
-                *call = busy;
-                operation = Pending { phase, held, ran, visit: Tracked(visit) };
-                permit = right;
-                let tracked site = self.sites.borrow().open(&mut state.1.0.1);
-                unused = self.sites.borrow().record(site.element(), None, site);
-            }
-        });
-        (Tracked(operation), Tracked(unused), Tracked(permit))
-    }
-
-    #[inline]
-    #[allow(dead_code, reason = "used by UnsharedHook in Verus builds")]
-    pub(super) fn begin_first_fire(
+    pub(super) fn begin_fire(
         &self,
         Tracked(call): Tracked<&mut Call>,
-        Tracked(unshared): Tracked<&UnsharedMode>,
+        Tracked(unshared): Tracked<&Option<UnsharedMode>>,
     ) -> ((operation, site, permit): (Tracked<Pending>, Tracked<RecordedSite>, Tracked<PublishPermit>))
         requires
             self.base_wf(),
             self.call_is(*old(call), CallState::idle()),
-            unshared.instance_id() == self.id(),
+            if unshared.is_some() { unshared.unwrap().instance_id() == self.id() } else { self.wf() },
         ensures
             self.call_is(*final(call), CallState::busy(operation@.element().0)),
             self.owns(operation@), operation@.element().1 == Phase::Publishing, operation@.callbacks().is_empty(),
@@ -636,10 +601,18 @@ impl Progress {
             proof {
                 let tracked idle = self.take_call(call);
                 let tracked visit = self.enter(&state.0.0.0, &state.0.1.0, &state.0.1.1, &mut state.1.1.1);
-                let tracked (Tracked(busy), Tracked(phase), Tracked(held), Tracked(ran), Tracked(right)) = self.instance.borrow().begin_first_fire(
-                    &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0,
-                    unshared,
-                );
+                let tracked (Tracked(busy), Tracked(phase), Tracked(held), Tracked(ran), Tracked(right)) =
+                    if unshared.is_some() {
+                        self.instance.borrow().begin_first_fire(
+                            &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0,
+                            unshared.tracked_borrow(),
+                        )
+                    } else {
+                        self.instance.borrow().begin_fire(
+                            &mut state.0.0.0, &mut state.0.0.1, &mut state.0.1.0, idle, &mut state.1.1.0.0,
+                            self.shared.borrow().tracked_borrow(),
+                        )
+                    };
                 *call = busy;
                 operation = Pending { phase, held, ran, visit: Tracked(visit) };
                 permit = right;

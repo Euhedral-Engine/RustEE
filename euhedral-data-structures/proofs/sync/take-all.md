@@ -1,52 +1,79 @@
 # TakeAllStack
 
-An intrusive push owns its node's link until its release compare-and-exchange
-publishes that node. All public [`Link`](../../src/sync/take_all/link_access.rs),
-[`TakeAllStack`](../../src/sync/take_all/operations.rs), and [`Taken`](../../src/sync/take_all/checked.rs)
-operational methods (`Link::{new, default}`, `TakeAllStack::{new, default, reopen, sealed, push, seal}`,
-`Taken::{next_owned, Iterator::next}`) are verified directly in `proven` code. Verified callers of
-`unsafe fn push` supply the node's `LinkLease`, `ViewSeen`, and `FreshLink` reservation right via
-ghost/tracked arguments, and callers of `unsafe fn reopen` supply the epoch `Reset` and `ViewSeen`
-directly rather than conjuring them inside a trusted wrapper. A failed exchange gives the next
-observed head and leaves the link with the push. If the push discovers a seal, it restores the
-original link before handing back the node. Per-node link ownership excludes aliasing among
-in-flight offers and admitted nodes. Each push spends its reservation right on its single offer,
-so one lease cannot be offered twice.
+## Publication and close
 
-The winning acquire-release compare-and-exchange closes the stack and acquires
-all the link permissions in the admitted chain. Each intervening pointer
-update carries the view it read as well as the newly published link. The
-taken list carries a type invariant over its owned chain, borrows the node's link
-before mutating its state so unwinding in `Linked::link` leaves the list valid,
-reads each link under `no_unwind` permission access before releasing that node,
-and yields the nodes newest first via both `Iterator::next` and `next_owned`.
-The owner must iterate the list to recover its intrusive nodes.
+The [release compare-and-exchange](../../src/sync/take_all/head.rs)
+that installs a node determines its place in the list. The first successful
+acquire-release close takes the complete published chain and records the
+reason. It can win while a pusher still holds its link. A later close returns
+an empty list and the same reason. An ordered observation of the closing
+write sees that reason. A racing read can still see an open head.
 
-Every seal attempt holds an exclusive ticket. A successful exchange consumes
-that ticket, records its identity in the durable receipt, and hands the chain
-to that attempt. The receipt names the seal write, the reason, and the admitted
-sequence with pointer provenance. A later seal in the same generation returns
-an empty list and the same receipt. An ordered read that has seen the seal
-write observes that reason while the generation is current. A racing read
-can still see an open head. A refusal returns the
-original link permission and pointer value. Each list step returns the
-same pointer submitted by the pusher, with the link permission for that node.
+A [registered push](../../src/sync/take_all/operations.rs) succeeds exactly
+when its node belongs to the closed list for the same generation. If the
+close wins first, the pusher receives the reason and recovers its own node
+with the original link value. Each failed exchange retains the reservation.
+A pusher that has already written the link restores its previous value on
+refusal. The closing thread never waits for a reservation.
 
-Addresses identify the corresponding live pointers within a generation.
-The native pointer compare-and-exchange checks addresses, and head history
-preserves the provenance of the actual pointer it read.
+The [node lease](../../src/sync/take_all/verus/links.rs) carries ownership of
+the allocation. The pointer comes from that allocation. The
+[link selector](../../src/sync/take_all/link_access.rs) identifies the
+field of its stored value. Binding requires the full permission for that
+field and visibility of both initializations. Each transfer preserves
+the allocation, field identity, and visibility needed for the next access.
 
-Reopening needs an empty stack and an ordered handoff. Previous access must
-complete before the release store, and later users must acquire the new
-generation before using the head. A fresh empty stack can also reopen.
-Tracked access and reset permissions ensure that a checked operation cannot
-carry a read receipt across reopening. The reopen receipt names the actual
-release write, its view, and the successor generation.
+A checked preparation reserves the address and link together. It cannot
+reserve an address or link already in the list or in another pending offer. A caller that has recovered a node and observed
+the closing write can present that receipt to prove an immediate refusal
+without reserving it again. Preparation and receipts add no runtime checks.
 
-The reviewed Rust boundary supplies the live reference's acquired view,
-the exclusive link authority from the unsafe push contract, stable link
-identity, and cleanup of an access scope during unwind. The checked paths
-use the actual pointer operations and link cells. Each link stores a
-transparent pointer word. The word can cross threads while access to its cell
-and its pointee remains under their separate permissions. The taken list
-stays with its sealing thread.
+The [winning traversal](../../src/sync/take_all/checked.rs) holds the
+acquired permissions for every published link. Each pointer update carries
+the preceding publication as well as the new link. Native comparison uses
+addresses. The head history associates each address with the provenance of
+the submitted pointer. Each step returns that pointer once, newest first.
+The traversal borrows the link before changing the cursor, so an unwind in
+the caller's link accessor leaves the list valid. The caller must iterate the
+list to recover every node. Only an exhausted winning traversal can certify
+that it has returned the complete chain.
+
+## Ordered reuse
+
+Construction supplies the owner of the first generation and its publication
+view. Default construction retains this permission for one extraction. A
+default link likewise retains its exclusive permission. A single owner can
+track the exact list. Once the owner lends the generation, concurrent callers
+can race to publish or close. Every participating worker holds enough
+[permission](../../src/sync/take_all/verus/permission.rs) for one live
+operation and an optional pending push. The [epoch accounting](../../src/sync/take_all/verus/epoch_access.rs)
+conserves those permissions across admission, refusal, publication and exit.
+
+Checkout for reuse occurs after the earlier users finish. The owner must
+collect all loans and observe the last head write. A nonempty closed list
+also needs the winning traversal's handoff. An unused, empty stack can
+reopen directly. A failed checkout returns the unchanged owner. A successful
+checkout transfers the owner into the head invariant until the release store
+publishes a fresh empty generation. No operation can start in the interval.
+The new owner carries the release view into later accesses. A caller that
+abandons a loan or an incomplete traversal cannot use it to justify reuse.
+
+## Evidence and boundaries
+
+The [proof clients](../../tests/unit/sync/take_all/ownership.rs) use the
+actual link of an allocated four-byte-aligned node. They cover both
+constructors, publication and removal of that exact node, refusal after
+handoff, a competing close with an outstanding push, and ordered checkout.
+The general handoff result connects the push result to the winning list
+even when a different closer took the chain.
+
+The verified construction uses the crate's boxed storage permission.
+The [Rust boundary](../../src/sync/take_all/raw.rs) checks alignment at
+compile time and borrows the selected field of a live node. The allocation
+contract guarantees a nonzero pointer. The storage provider must establish
+that an aligned address lies outside the reserved sentinel range. Native
+callers using other storage must keep the node stationary and live, use
+the same private field throughout, and order transfers before and after
+reuse. In particular, this proof does not establish the lifetime of a
+node in an external graph pool. A weak exchange can retry indefinitely
+under interference.

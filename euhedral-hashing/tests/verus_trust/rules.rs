@@ -459,8 +459,8 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
         };
     }
 
-    const LOAD_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));";
-    const LOAD_FLOAT_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load_with(Ordering::Acquire, Tracked(&mut *view));";
+    const LOAD_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view), Tracked(&mut *cursors));";
+    const LOAD_FLOAT_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load_with(Ordering::Acquire, Tracked(&mut *view), Tracked(&mut *cursors));";
     if matches!(file, "atomic_long.rs" | "atomic_double.rs") {
         return atomic_callback_problems(tokens, file == "atomic_double.rs");
     }
@@ -469,13 +469,13 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
         "padded_atomic_long_array.rs" => &[(
             "fill_with",
             &[
-                "let Ghost(receipt) = self.logical_slot(idx).store(value, order, Tracked(&mut *view));",
+                "let Ghost(receipt) = self.logical_slot(idx).store(value, order, Tracked(&mut *view), Tracked(&mut *cursors));",
             ],
         )],
         "padded_atomic_double_array.rs" => &[(
             "fill_with",
             &[
-                "let Ghost(receipt) = self.logical_slot(idx).store_with(value, order, Tracked(&mut *view));",
+                "let Ghost(receipt) = self.logical_slot(idx).store_with(value, order, Tracked(&mut *view), Tracked(&mut *cursors));",
             ],
         )],
         "padded_long_adder.rs" => &[
@@ -486,7 +486,7 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
             (
                 "sum_and_reset",
                 &[
-                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap(0, Ordering::SeqCst, Tracked(&mut *view));",
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap(0, Ordering::SeqCst, Tracked(&mut *view), Tracked(&mut *cursors));",
                 ],
             ),
         ],
@@ -498,12 +498,20 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
             (
                 "sum_and_reset",
                 &[
-                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap_with(0.0, Ordering::SeqCst, Tracked(&mut *view));",
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap_with(0.0, Ordering::SeqCst, Tracked(&mut *view), Tracked(&mut *cursors));",
                 ],
             ),
         ],
         _ => return Vec::new(),
     };
+    let sized = matches!(file, "padded_long_adder.rs" | "padded_double_adder.rs");
+    let sizing = (sized && !adder_uses_reported_width(tokens)).then(|| {
+        (
+            1,
+            "atomic effects: the adder must keep the platform result and use one stripe on failure"
+                .to_owned(),
+        )
+    });
     methods
         .iter()
         .filter(|(method, effects)| {
@@ -515,23 +523,52 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
                 format!("atomic effects: {method} must use the recorded primitive sites in order"),
             )
         })
+        .chain(sizing)
         .collect()
+}
+
+/// The returned stripe count is meaningful only if the receipt keeps the actual query result.
+fn adder_uses_reported_width(tokens: &[Token]) -> bool {
+    let exact_body = |name, expected| {
+        method_bounds(tokens, name, None)
+            .is_some_and(|(_, open, _)| item_body_matches(tokens, open, expected))
+    };
+    exact_body(
+        "new",
+        "let detected = super::parallelism::available_stripes();
+         let length = detected.unwrap_or(1);
+         proof_decl! { let tracked access; }
+         let adder = {
+             proof_with! { Ghost(namespace), Ghost(padding), Ghost(ordered) => Tracked(access) }
+             Self::with_length(length)
+         };
+         proof_decl! {
+             let tracked (view, cursors) = access;
+             let tracked sized = (view, cursors, detected);
+         }
+         proof_with! { |= Tracked(sized) }
+         adder }",
+    ) && exact_body(
+        "default",
+        "proof_with! { Ghost(0), Ghost(1), Ghost(false) => _ }
+         Self::new() }",
+    )
 }
 
 fn atomic_callback_problems(tokens: &[Token], float: bool) -> Vec<(usize, String)> {
     let (load, exchange, witness) = if float {
         (
-            "let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
+            "let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view), Tracked(&mut *cursors));
              let previous = f64::from_bits(word);",
             "self.bits.compare_exchange::<WEAK>(word, next.to_bits(), Ordering::SeqCst,
-                Ordering::SeqCst, Tracked(&mut *view),)",
+                Ordering::SeqCst, Tracked(&mut *view), Tracked(&mut *cursors),)",
             "FloatCallbackWitness",
         )
     } else {
         (
-            "let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));",
+            "let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view), Tracked(&mut *cursors));",
             "self.compare_exchange::<WEAK>(previous, next, Ordering::SeqCst,
-                failure_order, Tracked(&mut *view),)",
+                failure_order, Tracked(&mut *view), Tracked(&mut *cursors),)",
             "CallbackWitness",
         )
     };
@@ -1674,7 +1711,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             } }",
         )],
         "sync/take_all/raw.rs" => &[(
-            "impl<N> Drop for Access<'_, N> {",
+            "impl<N: Linked> Drop for Access<'_, N> {",
             "#[inline(always)]
             fn drop(&mut self) {
                 self.close();

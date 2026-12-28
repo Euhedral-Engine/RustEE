@@ -14,7 +14,19 @@ Inductive path (edge : rel) : rel :=
 | through : forall a b c, path edge a b -> path edge b c -> path edge a c.
 
 Definition hb := path (fun x y => sb x y \/ sw x y).
-Definition rb (r w : E) := exists p, rf p r /\ mo p w.
+(* For split updates the read and write are separate events. If an
+   update has one event, its read cannot precede its own write. *)
+Definition rb (r w : E) := r <> w /\ exists p, rf p r /\ mo p w.
+
+Lemma split_rb (separate : forall p r q, rf p r -> ~ mo q r) r w :
+  rb r w <-> exists p, rf p r /\ mo p w.
+Proof.
+  split.
+  - intros [_ M]. exact M.
+  - intros [p [R M]]. split; [intro Eq; subst; exact (separate p w p R M)|].
+    exists p. auto.
+Qed.
+
 Definition scb (a b : E) := sb a b \/ rb a b \/ extra_scb a b.
 Definition left_end (x a : E) :=
   sc x /\ (x = a \/ (fence x /\ hb x a)).
@@ -70,43 +82,93 @@ Proof.
   exact (missed_before_fence c u f C F K CU UF).
 Qed.
 
-(* Project timestamps only within one execution and allocation period. *)
-Variable Location : Type.
-Variable write_at : E -> Location -> nat -> Prop.
+End Wake.
+
+(* EventKind in atomic_weak/full_fence.rs. An SC update records its write.
+   The execution retains the reads-from edge of its read as well. *)
+Inductive event_kind (Location : Type) :=
+| Write (cell : Location) (time : nat) (is_sc : bool)
+| FailedCas (cell : Location) (source : nat)
+| Load (cell : Location) (source : nat)
+| Fence
+| Other (is_sc : bool).
+
+Arguments Write {Location}.
+Arguments FailedCas {Location}.
+Arguments Load {Location}.
+Arguments Fence {Location}.
+Arguments Other {Location}.
+
+Section Receipts.
+Variables E Location : Type.
+Variables sb sw rf mo extra_scb psc_f : rel E.
+Variable kind : E -> event_kind Location.
+
+Definition sc_event e :=
+  match kind e with Write _ _ sc | Other sc => sc = true | _ => True end.
+Definition sc_fence e := kind e = Fence.
+Definition write_at e l t := exists sc, kind e = Write l t sc.
+Definition read_at e l t := kind e = FailedCas l t \/ kind e = Load l t.
+
+(* One execution. Locations identify allocation periods. Read timestamps
+   identify actual sources, and write timestamps embed modification order. *)
+Hypothesis acyclic : consistent_sc E sb sw rf mo extra_scb psc_f sc_event sc_fence.
+Hypothesis read_source : forall e l t,
+  read_at e l t -> exists s, rf s e /\ write_at s l t.
 Hypothesis timestamp_order : forall first second location earlier later,
   write_at first location earlier -> write_at second location later ->
   earlier < later -> mo first second.
 
-Lemma older_source_is_rb source read write location earlier later :
-  rf source read -> write_at source location earlier -> write_at write location later ->
-  earlier < later -> rb read write.
+Lemma older_source_is_rb read write location earlier later :
+  read_at read location earlier -> write_at write location later ->
+  earlier < later -> rb E rf mo read write.
 Proof.
-  intros R S W T. exists source. split; [exact R|].
-  eapply timestamp_order; eassumption.
+  intros R W T. destruct (read_source _ _ _ R) as [s [edge source]].
+  split.
+  - intro Eq. subst write. destruct W as [sc W]. destruct R as [R|R];
+      rewrite W in R; discriminate.
+  - exists s. split; [exact edge|]. eapply timestamp_order; eassumption.
 Qed.
 
-Theorem recheck_timestamp w c u f r cs rs claim publication failed unlocked seen published :
-  sc w -> sc c -> sc f -> fence f ->
-  sb w c -> sb u f -> sb f r ->
-  rf cs c -> write_at cs claim failed -> write_at u claim unlocked -> failed < unlocked ->
-  rf rs r -> write_at rs publication seen -> write_at w publication published ->
+Theorem recheck_timestamp w c u f r claim publication failed unlocked seen published :
+  kind w = Write publication published true ->
+  kind c = FailedCas claim failed ->
+  kind u = Write claim unlocked false ->
+  kind f = Fence ->
+  kind r = Load publication seen ->
+  sb w c -> sb u f -> sb f r -> failed < unlocked ->
   published <= seen.
 Proof.
-  intros W C F K WC UF FR CS FT UT LT RS ST WT.
+  intros W C U F R WC UF FR LT.
   destruct (Nat.le_gt_cases published seen) as [OK|Old]; [exact OK|].
-  exfalso. eapply (no_missed_wakeup w c u f r); try eassumption.
-  - eapply older_source_is_rb; eassumption.
-  - eapply older_source_is_rb; eassumption.
+  exfalso. apply (no_missed_wakeup E sb sw rf mo extra_scb psc_f
+    sc_event sc_fence acyclic w c u f r).
+  - unfold sc_event. rewrite W. reflexivity.
+  - unfold sc_event. rewrite C. exact I.
+  - unfold sc_event. rewrite F. exact I.
+  - exact F.
+  - exact WC.
+  - exact UF.
+  - exact FR.
+  - apply (older_source_is_rb c u claim failed unlocked); [left|exists false|]; assumption.
+  - apply (older_source_is_rb r w publication seen published); [right|exists true|]; assumption.
 Qed.
 
-Theorem retry_timestamp u f c source claim read_time unlock_time :
-  sc f -> fence f -> sc c -> sb u f -> sb f c ->
-  rf source c -> write_at source claim read_time -> write_at u claim unlock_time ->
-  unlock_time <= read_time.
+Theorem retry_timestamp u f c claim read_time unlock_time :
+  kind u = Write claim unlock_time false ->
+  kind f = Fence ->
+  kind c = FailedCas claim read_time ->
+  sb u f -> sb f c -> unlock_time <= read_time.
 Proof.
-  intros F K C UF FC R RT UT.
+  intros U F C UF FC.
   destruct (Nat.le_gt_cases unlock_time read_time) as [OK|Old]; [exact OK|].
-  exfalso. eapply (retry_after_recheck u f c); try eassumption.
-  eapply older_source_is_rb; eassumption.
+  exfalso. apply (retry_after_recheck E sb sw rf mo extra_scb psc_f
+    sc_event sc_fence acyclic u f c).
+  - unfold sc_event. rewrite F. exact I.
+  - exact F.
+  - unfold sc_event. rewrite C. exact I.
+  - exact UF.
+  - exact FC.
+  - apply (older_source_is_rb c u claim read_time unlock_time); [left|exists false|]; assumption.
 Qed.
-End Wake.
+End Receipts.
