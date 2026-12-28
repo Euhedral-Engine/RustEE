@@ -85,12 +85,12 @@ impl IdleWrite {
         }
     }
 
-    proof fn agrees(tracked self, tracked read: &ReleaseObservation)
+    proof fn agrees(tracked &self, tracked read: &ReleaseObservation)
         requires self.records(read.instance_id(), read.element().0),
         ensures read.element().1@.1.is_some(), read.element().1@.1.unwrap().0 == self.position(),
     {
         match self {
-            Self::Initial(log, entry) => log.agrees(entry.element(), read.element(), &entry, read),
+            Self::Initial(log, entry) => log.agrees(entry.element(), read.element(), entry, read),
             Self::Released(release) => release.agrees(read),
         }
     }
@@ -1115,7 +1115,7 @@ impl QueueClaim {
         proof {
             ThreadView::contains_trans(view@, joined, incoming);
             if witness.is_some() {
-                witness.tracked_unwrap().agrees(read.tracked_borrow());
+                witness.tracked_borrow().agrees(read.tracked_borrow());
             }
             if let Some(lease) = &reader {
                 assert(lease.parking_id().is_none());

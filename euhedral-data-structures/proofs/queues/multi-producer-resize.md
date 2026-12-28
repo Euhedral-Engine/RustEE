@@ -255,9 +255,11 @@ ticket wraps, and chunk resizes.
     renews the epoch, resizes (on unbounded queues), or refuses (on bounded
     queues), and claims a contiguous interval through
     [shared_claim.rs](../../src/queues/sp_access/native/shared_claim.rs).
-    `exec_allows_no_decreases_clause` is scoped exclusively to
-    `Core::mp_reserve` because competing producers can retry indefinitely; no
-    starvation-freedom or global-fullness claim is made.
+    A competing producer can win every retry. Verus checks the result
+    when the reservation loop returns. It does not require the loop to
+    terminate or the queue to remain full after a refusal. The separate
+    bounded reservation loop for the object pools has its own
+    [retry rule](../../../docs/verus/trust-checks.md).
   - `Core::mp_offer` and `Producer<T, Multi, S>::offer` publish a single item
     through [mp_publish.rs](../../src/queues/core/storage/mp_publish.rs) and
     [returned.rs](../../src/queues/chunk/slot_link/returned.rs), returning

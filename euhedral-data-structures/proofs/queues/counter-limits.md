@@ -74,11 +74,20 @@ The checked comparison establishes `T - H >= W` and a residue of `W`
 modulo `P`. If the backward distance is below `P`, then `T - H = W`.
 An observed distance above `W` retries. Refusal performs no CAS, so the
 two CAS recurrence bounds cannot establish this read-distance condition.
-The whole-queue proof still needs to bound the backward distance. The
-producer may refuse when its observations show no free slot. A consumer
-can be publishing newly freed space or can advance after the sample.
-The observations need not witness a simultaneous full state during the
-call. They do not establish when a previous head advance becomes visible.
+The [live queue protocol](../../src/queues/sp_access/verus/multi_producer/live.rs)
+uses the observer's lower bound on the sampled head and its limit on
+tail advances. These bounds exclude a backward distance of a full
+period. The [refusal path](../../src/queues/core/assembly/mp_reserve.rs)
+keeps both sampled writes and their views. The
+[public receipts](../../src/queues/queue/role_types/multi_producer/session.rs)
+therefore give the exact distance `W` on a bounded offer refusal or the
+stop that ends a short fill. This argument assumes the stated limits for
+each observation. It gives no bound on the lifetime of the queue.
+
+A producer can refuse while a consumer is publishing free space.
+The consumer may also advance after the sample. The observations do
+not establish that the queue remained full or when a head advance
+became visible to another thread.
 
 ## Storage and head visibility
 

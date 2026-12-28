@@ -1509,10 +1509,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let tracked raw_empty;
             let tracked raw_mp_rcpts;
             let tracked raw_mp_head;
-            let tracked entries = match &prefix {
-                Some(pubs) => Some(&pubs.entries),
-                None => None,
-            };
+            let tracked entries = if prefix.is_some() {
+                Some(&prefix.tracked_borrow().entries)
+            } else { None };
         }
         // SAFETY: as for `poll`.
         let count = unsafe {
@@ -1540,7 +1539,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             } else { None };
             let tracked miss = if !is_spsc && count < limit && drain_trace.checked.len() == count as int {
                 let pos = base_pos + count as int;
-                if let Some(pubs) = prefix {
+                if prefix.is_some() {
+                    let tracked pubs = prefix.tracked_borrow();
                     pubs.expose_visibility(old(self), pos, before);
                     assert(!pubs.visible(old(self), pos, before));
                 }
