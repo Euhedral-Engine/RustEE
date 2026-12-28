@@ -260,11 +260,7 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
         },
     ensures
         ({
-            let new_item = if mode is Spsc {
-                S::item(claims[iter_total as int].record().payload)
-            } else {
-                mp_receipts[iter_total as int].1@.3
-            };
+            let new_item = new_ins.1;
             let next_states = prior_states.push(new_sink);
             let next_views = prior_views.push((accepted_before, accepted_after));
             let next_items = prior_items.push(new_item);
@@ -302,11 +298,7 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
             })
         }),
 {
-    let new_item = if mode is Spsc {
-        S::item(claims[iter_total as int].record().payload)
-    } else {
-        mp_receipts[iter_total as int].1@.3
-    };
+    let new_item = new_ins.1;
     extend_sink_transferred_accepted(
         orig_sink, prev_sink, new_sink,
         prior_items, prior_states, prior_views,
