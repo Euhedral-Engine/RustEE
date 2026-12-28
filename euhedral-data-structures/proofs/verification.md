@@ -18,7 +18,8 @@ REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
 
 One release build produces two kinds of evidence. The console log gives
 the number of functions verified in each crate. The verifier's intermediate
-representation (VIR) records what happened to each function. Calling
+representation (VIR) identifies declarations, bodies and their source
+locations. The solver reports aggregate results for each crate. Calling
 `cargo-verus` directly lets the [Cargo wrapper](../../scripts/verus/route_vir.py)
 give each crate a separate log directory.
 

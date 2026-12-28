@@ -25,6 +25,8 @@ mod role_checkout;
 mod rules;
 #[path = "verus_trust/sha256.rs"]
 mod sha256;
+#[path = "verus_trust/sink_dispatch.rs"]
+mod sink_dispatch;
 #[path = "verus_trust/tokens.rs"]
 mod tokens;
 #[path = "verus_trust/workspace.rs"]

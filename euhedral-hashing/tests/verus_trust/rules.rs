@@ -3900,7 +3900,7 @@ pub(super) fn unconditional_private_module(tokens: &[Token], declaration: &str) 
     })
 }
 
-fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
+pub(super) fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
     let head = super::tokens::tokens(head);
     unconditional_item_start(tokens, &head)
         .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
