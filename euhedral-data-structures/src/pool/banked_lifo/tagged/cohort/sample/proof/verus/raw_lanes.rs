@@ -71,12 +71,12 @@ impl RawLaneSnapshot {
             sample.lanes().dom().disjoint(sample.parked().dom()),
             sample.lanes().dom().subset_of(Set::<nat>::range(0, catalog.capacity() as nat)),
     {
-        catalog.raw_lane_scope(parked, &backing.1.1.1);
+        catalog.raw_lane_scope(parked, &backing.1.1.1.0);
         BackingPred::project_rejected_census(*backing);
         backing.0.live_rejection_rows(&backing.1.0);
         if right.is_some() {
             let tracked held = right.tracked_unwrap();
-            catalog.observed_raw_lane(held.key(), held.value(), held, &backing.1.1.1);
+            catalog.observed_raw_lane(held.key(), held.value(), held, &backing.1.1.1.0);
         }
         if row.is_some() {
             let tracked held = row.tracked_unwrap();

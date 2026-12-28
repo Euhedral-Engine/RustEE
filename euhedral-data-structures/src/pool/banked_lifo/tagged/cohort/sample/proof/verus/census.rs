@@ -160,6 +160,7 @@ impl CensusSource<'_> {
             self.records.proposal_registry().unwrap().1 == backing.0.id(),
             backing.0.id() == self.debts.constant().2, backing.1.0.instance_id() == backing.0.id(),
             backing.0.catalog() == catalog.id(),
+            backing.1.1.1.1.instance_id() == backing.0.id(),
             self.history.is_some() ==> self.history.unwrap().registered(self.debts.constant().1, self.records.inventory_id()),
             self.floor.is_some() ==> self.history.is_none() && self.floor.unwrap().instance_id() == self.records.inventory_id(),
             self.proposal.is_some() ==> self.owns_proposal(*self.proposal.unwrap()),
@@ -218,10 +219,10 @@ impl CensusSource<'_> {
             memberships.projects(*records, catalog.capacity(), parked.value()), memberships.covered(),
             memberships.enrolled() == backing.1.1.0.1.value(),
             memberships.ledger() == backing.1.0.value().counted_units(),
-            memberships.members().dom().disjoint(backing.1.1.1.value().dom()),
+            memberships.members().dom().disjoint(backing.1.1.1.0.value().dom()),
             self.completed.is_some() ==> memberships.ledger().get(self.completed.unwrap().key()) == self.completed.unwrap().value(),
             self.holder.is_some() ==> memberships.holds(self.holder.unwrap())
-                && !backing.1.1.1.value().dom().contains(self.holder.unwrap().actor().key()),
+                && !backing.1.1.1.0.value().dom().contains(self.holder.unwrap().actor().key()),
     {
         let memberships = MemberCensus::read(records, catalog, backing, parked);
         if self.completed.is_some() {
@@ -236,11 +237,11 @@ impl CensusSource<'_> {
     proof fn read_pin(tracked &self, tracked backing: &BackingState, tracked pin: Option<ActivePin<'_>>)
         requires
             self.allows_pin(pin, backing.1.1.0.0.id()),
-            backing.1.1.1.instance_id() == backing.1.1.0.0.id(),
+            backing.1.1.1.0.instance_id() == backing.1.1.0.0.id(),
         ensures
             pin.is_some() ==> {
                 let unit = pin.unwrap().1;
-                backing.1.1.1.value().get(unit.raw_actor().unwrap()) == Some(RawLane::of(unit.publication.value().binding, unit.birth))
+                backing.1.1.1.0.value().get(unit.raw_actor().unwrap()) == Some(RawLane::of(unit.publication.value().binding, unit.birth))
             },
         opens_invariants (if pin.is_some() { iset![pin.unwrap().0.namespace()] } else { iset![] })
     {
@@ -259,7 +260,7 @@ impl CensusSource<'_> {
                 self.records.start_id(), self.backing.constant().1, catalog.id()),
             self.survivor.is_some() ==> self.survivor.unwrap().registered(
                 self.records.start_id(), self.backing.constant().1, catalog.id()),
-            parked.instance_id() == catalog.id(), backing.1.1.1.instance_id() == catalog.id(),
+            parked.instance_id() == catalog.id(), backing.1.1.1.0.instance_id() == catalog.id(),
         ensures
             positions.0.is_some() == (predecessors.root_outstanding(root.value()).is_some()
                 && self.sponsor.is_some() && self.sponsor.unwrap().lane(root.value()).is_some()),
@@ -274,7 +275,7 @@ impl CensusSource<'_> {
             positions.1.is_some() ==> {
                 let actor = positions.1.unwrap().actor;
                 &&& actor < catalog.capacity() && !parked.value().dom().contains(actor)
-                &&& !backing.1.1.1.value().dom().contains(actor)
+                &&& !backing.1.1.1.0.value().dom().contains(actor)
             },
     {
         let outstanding = if self.sponsor.is_some() {
@@ -284,7 +285,7 @@ impl CensusSource<'_> {
         };
         let member = if self.survivor.is_some() {
             self.survivor.tracked_borrow().project(predecessors, self.records.start_id(),
-                self.backing.constant().1, catalog, parked, &backing.1.1.1)
+                self.backing.constant().1, catalog, parked, &backing.1.1.1.0)
         } else { None };
         (outstanding, member)
     }

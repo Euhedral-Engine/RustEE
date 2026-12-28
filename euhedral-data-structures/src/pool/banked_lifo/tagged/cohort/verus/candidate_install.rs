@@ -7,11 +7,12 @@ use crate::pool::banked_lifo::references::ReferenceCount;
 use crate::pool::banked_lifo::tagged::TaggedHead;
 use crate::pool::banked_lifo::trusted::active_chain::{RootChain, RootEffect};
 use crate::pool::banked_lifo::trusted::backings::{
-    BackingKey, BackingPred, BackingState, MemberId,
+    BackingKey, BackingPred, BackingState, MemberId, RetiringRoot,
 };
 use crate::pool::banked_lifo::trusted::cohort_actors::{
     CohortActorEdit, CohortActorEffect, move_cohort_actors,
 };
+use crate::pool::banked_lifo::trusted::refs_model::ReferenceUnits;
 use crate::pool::banked_lifo::trusted::root_records::{CohortAction, CohortCas, CohortMessage};
 use crate::pool::banked_lifo::trusted::slot_actor_custody::HeldActors;
 use crate::pool::banked_lifo::trusted::slot_actors::{records_order, registered_roster};
@@ -55,10 +56,12 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     raw: Option<nat>, backing_key: BackingKey, backing_ns: int, effect: RootEffect,
     prior_chain: RootChain, updated: RootChain,
     tracked actors: HeldActors, tracked ready_actor: Option<RawActorRight>,
-    tracked actor_credit: OpenInvariantCredit,
-) -> (tracked moved: (HeldActors, CohortActorEffect, Option<SlotActor>))
+    tracked actor_credit: OpenInvariantCredit, tracked clearing: Option<SlotActor>, retired: Option<ReferenceUnits>,
+) -> (tracked moved: (HeldActors, CohortActorEffect, Option<RetiringRoot>))
     requires
         edit.actor.is_none(),
+        clearing.is_some() == (action == CohortAction::Clear),
+        clearing.is_some() ==> clearing.unwrap().instance_id() == backing_key.2 && clearing.unwrap().value().can_pay_debt(),
         BackingPred::mid_formed(*old(backing), backing_key.1),
         old(backing).0.budget() == backing_key.0 && old(backing).0.catalog() == backing_key.2,
         match action {
@@ -106,6 +109,8 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
             &&& published.is_some()
             &&& count.key() == published.unwrap().binding.key && count.backing_id() == record.backing
             &&& records.instance_id() == roots.id() && record.root.is_some()
+            &&& record.root.unwrap().0 == count.id()
+            &&& cas.roots.unwrap().1.value().identity == record.root
             &&& record.budget.is_some()
             &&& record.budget.unwrap().describes(published.unwrap(), record.root.unwrap().1, record.backing, next.0, committed)
             &&& BackingPred::well_formed(*old(backing), record.backing) && returned.contains(committed)
@@ -125,7 +130,12 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
             &&& held.1.dom().len() == next.0
         },
         moved.1.for_transition(action, key.16.0, key.2, key.16.1, effect, previous.0 as nat, edit.access, slot),
-        moved.2 == if action == CohortAction::Remove { Some(loan.unwrap().1.actor()) } else { None },
+        moved.2.is_some() == (clearing.is_some() || action == CohortAction::Remove),
+        moved.2.is_some() ==> {
+            let hold = moved.2.unwrap();
+            &&& hold.actor() == if clearing.is_some() { clearing.unwrap() } else { loan.unwrap().1.actor() }
+            &&& hold.protects(backing_key.1, retired, previous.0 as nat + 1)
+        },
         loan.is_some() ==> CandidateLoan::installation_witness(loan.unwrap().1.occupation(), head, cas, entered, returned),
     opens_invariants edit.namespaces().union(
         if loan.is_some() { iset![loan.unwrap().0.namespace(), loan.unwrap().2.namespace()] } else { iset![] })
@@ -144,7 +154,8 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
         open_atomic_invariant_in_proof!(count_credit => invariant.inner() => state => {
             let tracked lease = count.live_record(&state, live, returned, amount);
             let tracked occupation = lease.borrow_census();
-            actor = candidate.installed(inventory, census_credit, backing, occupation, head, cas, entered, returned);
+            let tracked identity = count.identify(&state, backing, live, returned, amount);
+            actor = candidate.installed(inventory, census_credit, backing, occupation, identity, head, cas, entered, returned);
         });
         Some(actor)
     } else { None };
@@ -187,7 +198,12 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     } else if action == CohortAction::Drain {
         BackingPred::enroll_entered(backing, effect.drain.unwrap().1.key());
     }
-    (actors, moved, installed)
+    let tracked sponsor = if clearing.is_some() { clearing } else { installed };
+    let tracked hold = if sponsor.is_some() {
+        Some(RetiringRoot::reserve(backing, sponsor.tracked_unwrap(), retired,
+            previous.0 as nat + 1, backing_key))
+    } else { None };
+    (actors, moved, hold)
 }
 
 } // verus!

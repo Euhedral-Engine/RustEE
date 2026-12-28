@@ -175,7 +175,7 @@ impl BankedLifo {
             }
             proof_decl! { let ghost entered = vs@; let tracked released; }
             proof! { born = Some((birth_read.0, birth_read.1, birth, entered)); }
-            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(paid.2), Tracked(None) => Tracked(released) }
+            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(paid.2), Tracked(None), Tracked(None) => Tracked(released) }
             self.release_record(debt, birth as u64 + 1);
             proof_decl! {
                 let tracked discharge_credit = create_open_invariant_credit();

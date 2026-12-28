@@ -1005,7 +1005,7 @@ impl Record {
                 }
                 open_atomic_invariant!(custody.inner() => debts => {
                     open_atomic_invariant!(invariant.inner() => reference => {
-                    let tracked (counter, (mut ledger, (writes, rejected))) = reference;
+                    let tracked (counter, (mut ledger, (writes, (rejected, account)))) = reference;
                     let ghost caller = vs@;
                     let ghost publication = held.publication.value();
                     let ghost original_units = held.token.multiset();
@@ -1014,7 +1014,7 @@ impl Record {
                     proof {
                         DebtCustody::confirm(&debts, commit);
                         commit.value().facts(commit.key(), self.key().registry);
-                        self.refs.take_state_facts((counter, (ledger, (writes, rejected))));
+                        self.refs.take_state_facts((counter, (ledger, (writes, (rejected, account)))));
                         assert(original_units.count(unit) > 0);
                         model.live_refs(original_units, held.birth, &ledger, &held.token);
                         model.current_publication(held.birth, publication, &ledger, &held.publication);
@@ -1107,8 +1107,8 @@ impl Record {
                         refresh_debt_reference(original_units, refreshed, unit, new_unit, held.birth, original_view, vs@);
                         assert(ledger.value().units.count(new_unit) > 0);
                         assert(debt_covered(debt, ledger.value().units, counter.hist().thread_view(ledger.value().region.last)));
-                        self.refs.put_state_facts((counter, (ledger, (writes, rejected))));
-                        reference = (counter, (ledger, (writes, rejected)));
+                        self.refs.put_state_facts((counter, (ledger, (writes, (rejected, account)))));
+                        reference = (counter, (ledger, (writes, (rejected, account))));
                     }
                     });
                 });

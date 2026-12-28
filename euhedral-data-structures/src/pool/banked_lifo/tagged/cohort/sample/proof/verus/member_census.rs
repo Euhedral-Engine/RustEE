@@ -140,13 +140,13 @@ impl MemberCensus {
             self.ledger() == backing.1.0.value().counted_units(),
         ensures
             self.holds(*held),
-            !backing.1.1.1.value().dom().contains(held.actor().key()),
+            !backing.1.1.1.0.value().dom().contains(held.actor().key()),
     {
         BackingPred::counts_unit(backing, held.member);
         assert(self.ledger().dom().contains(held.member.key()));
         assert(self.ledger()[held.member.key()] == held.member.value().unit().unwrap());
         catalog.enrolled_at(held.actor.key(), held.member.key(), held.actor, &backing.1.1.0.1);
-        catalog.lanes_uncounted_scope(&backing.1.1.0.1, &backing.1.1.1);
+        catalog.lanes_uncounted_scope(&backing.1.1.0.1, &backing.1.1.1.0);
     }
 
     /// `members` is exactly the enrolled actors whose ledger row, live, departing or completed and not yet settled,
@@ -181,11 +181,11 @@ impl MemberCensus {
             sample.covered(),
             sample.enrolled() == backing.1.1.0.1.value(),
             sample.ledger() == backing.1.0.value().counted_units(),
-            sample.members().dom().disjoint(backing.1.1.1.value().dom()),
+            sample.members().dom().disjoint(backing.1.1.1.0.value().dom()),
     {
         let tracked current = &backing.1.1.0.1;
         catalog.enrolled_scope(parked, current);
-        catalog.lanes_uncounted_scope(current, &backing.1.1.1);
+        catalog.lanes_uncounted_scope(current, &backing.1.1.1.0);
         let enrolled = current.value();
         let ledger = backing.1.0.value().counted_units();
         backing.0.counted_rows(&backing.1.0);

@@ -542,7 +542,7 @@ impl BankedLifo {
             proof_with! { Tracked(&mut *view), Tracked(Some(candidate)), Tracked(dependency), Tracked(member_counter),
             Ghost((available, id)), Ghost((available, proposed)), Ghost(CohortAction::Remove),
             Tracked(edit), Tracked(backing), Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()),
-            Tracked(Some((inventory, loan, candidate_count))) => Tracked(compared) }
+            Tracked(Some((inventory, loan, candidate_count))), Tracked(None) => Tracked(compared) }
             head.fast.tagged.compare_cohort(expected, replacement)
         };
         proof_decl! { let ghost after_cas = view@; let ghost pair = Some((before_cas, after_cas)); }
@@ -564,7 +564,7 @@ impl BankedLifo {
                 assert(right.value().is_some() ==> same_record_units(right.value().unwrap(), compared.2.unwrap()));
                 let tracked released;
             }
-            proof_with! { Tracked(view), Tracked(ready), Tracked(compared.2), Tracked(operation), Ghost(actor), Tracked(Some(right)) => Tracked(released) }
+            proof_with! { Tracked(view), Tracked(ready), Tracked(compared.2), Tracked(operation), Ghost(actor), Tracked(Some(right)), Tracked(compared.10.tracked_unwrap()) => Tracked(released) }
             self.release_removed_record(id, available);
             proof_decl! {
                 let ghost owner = effect.owner.unwrap();
@@ -573,7 +573,7 @@ impl BankedLifo {
                 owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), after_cas, view@);
                 let tracked result = CohortRemoval {
                     settlement,
-                    actor: compared.10, transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1, settled: released.2,
+                    actor: Some(released.3), transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1, settled: released.2,
                     comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
                     release: if released.0@.0.is_some() { Some((released.0@.0.unwrap(), released.0@.1)) } else { None },
                 };

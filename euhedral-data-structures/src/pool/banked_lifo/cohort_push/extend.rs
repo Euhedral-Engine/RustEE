@@ -322,7 +322,7 @@ impl BankedLifo {
                 let tracked released;
             }
             proof_with! { Tracked(&mut *view), Tracked(paid.support.raw), Tracked(ready.borrow_records()), Tracked(ready.borrow_epochs()),
-            Ghost(active), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
+            Ghost(active), Tracked(None), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
             self.release_record(id, 1);
             proof_decl! {
                 let tracked raw = if paid.idle.is_some() { paid.idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
@@ -384,7 +384,7 @@ impl BankedLifo {
             let tracked released;
         }
         proof_with! { Tracked(&mut *view), Tracked(settled.raw), Tracked(ready.borrow_records()), Tracked(ready.borrow_epochs()),
-        Ghost(active), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
+        Ghost(active), Tracked(None), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
         self.release_record(id, 1);
         proof_decl! {
             let tracked raw = if settled.idle.is_some() { settled.idle.tracked_unwrap() } else { released.1.tracked_unwrap() };

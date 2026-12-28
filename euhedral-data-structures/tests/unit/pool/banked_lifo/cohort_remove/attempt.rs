@@ -347,7 +347,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         let tracked released;
     }
     proof_with! { Tracked(&mut *view), Tracked(units), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(None),
-    Tracked(Some(UnitRow { release: None, departing: Some(handle) })) => Tracked(released) }
+    Tracked(Some(UnitRow { release: None, departing: Some(handle) })), Tracked(None) => Tracked(released) }
     pool.release_record(record, 1);
     proof_decl! {
         let tracked handle = released.7.tracked_unwrap().direct.tracked_unwrap();
