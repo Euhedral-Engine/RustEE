@@ -95,14 +95,14 @@ for each remaining lease and returns a drop receipt for a refused box.
 
 The [cleanup loop](../../src/queues/core/storage/reclamation.rs) starts
 at the consumer's actual cursor. The last owner supplies the cursor
-permission, one live allocation and successor word per position, and a
-view covering all initializations and the latest successor writes. Each
-iteration removes one allocation permission. It recovers the original
-box, reads its successor with Relaxed ordering and advances to that
-address. The view excludes every earlier successor write. On normal
-return the record of reads covers the entire supplied sequence in order
-and the cursor is null. Each recovered box leaves scope before the next
-iteration.
+permission, one allocation and successor word per position, the matching
+slot permissions and a view covering them. Each iteration recovers the
+original box, reads its successor with Relaxed ordering and advances to
+that address. The view excludes every earlier successor write. Before
+the box leaves scope, the loop installs the terminal permissions for
+its slots. The record of reads preserves the slot sequence, entry and
+successor locations, and the ticket and value of each pending item.
+The last read returns null. Only the loop's local pointer advances.
 
 The [two-chunk caller](../../tests/unit/queues/core/raw_chunk_retirement.rs)
 allocates both chunks, creates the consumer cursor and writes the
@@ -112,6 +112,35 @@ write and the final null read. The exclusive successor permissions
 also prove that different positions name different successor cells.
 Staging the successor is sufficient for this exclusive walk. An active
 consumer must first observe the corresponding link marker.
+
+## Unread publications across growth
+
+For a growing multi-producer queue, the
+[withdrawal proof](../../src/queues/chunk/retirement/verus/chain.rs)
+starts at the generation named by the consumer and follows each
+committed handoff to the producer's current allocation. The consumer
+supplies its share of the first allocation. Later generations still
+hold the shares reserved for a reader. Each successor is the next
+generation in publication order even when the numbers have gaps.
+
+The [final owner](../../src/queues/chunk/retirement/verus/generation.rs)
+needs the live state and cursor after all reservations and resizes
+finish, with no outstanding slot loan. Its view covers the generation
+starts, slot reuse, link handoffs and remaining publications. Each
+[slot](../../src/queues/verus/growing_physical/cleanup.rs) contributes
+its allocation share and either the stored item or a vacancy. A link
+supplies its post-publication word and its vacant payload right. It
+never contributes an item to the scan.
+
+The [caller](../../tests/unit/queues/core/raw_chunk_retirement.rs)
+connects those rights to the cleanup loop. Each publication at or
+after the logical consumer position occurs in exactly one recovered
+chunk, in its original generation and with its original value. Every
+item prepared for cleanup corresponds to such a publication. Distinct
+tickets remain distinct even when values compare equal. The
+[constructor case](../../tests/unit/queues/core/mp_live.rs) recovers
+one empty allocation. A [linked chunk](../../tests/unit/queues/chunk/growing_boundary.rs)
+with a pending item and a marker yields one disposal receipt for the item.
 
 ## Connection to automatic destruction
 
@@ -124,18 +153,21 @@ the original first chunk. The checked client scans the chunk explicitly
 and returns the empty allocation. The native `Drop for Core` calls the
 checked walk. The source audit checks that it calls the walk after
 lifecycle retirement and that no recovered box is forgotten. Rust's
-destructor dispatch and deallocation remain native. Proving a traversal
-from final ownership does not supply the terminal slot permissions to
-each chunk's destructor.
+implicit destructor calls and deallocation remain native. The walk
+establishes what each destructor receives. The in-place scan verifies
+the disposal receipts when called with those permissions. The native
+boundary still has to supply the last owner's view and recover the
+permissions from the shared queue.
 
 The caller must establish that both flags are free and their roles belong
 to the protocol. A parked compact claim also needs the flag and parking
 identities. The caller's view must cover the last writes to both flags,
 startup views where present, and the initial allocation. The proof does
 not derive those facts from the last `Arc` release and acquire fence.
-Tagged teardown accepts an unclaimed reader. Multi-role queues without
-enrolled single roles do not use this bounded protocol. Each link in a
-growing queue needs its own allocation custody.
+Bounded tagged teardown accepts an unclaimed reader. Multi-role queues
+without enrolled single roles do not use this bounded protocol. Growing
+queues with a single producer have a separate publication registry and
+handoff table.
 
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate

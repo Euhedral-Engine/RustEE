@@ -3905,7 +3905,13 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         (
             TRAVERSAL,
             "chunk = next;",
-            "std::mem::forget(_boxed); chunk = next;",
+            "std::mem::forget(recovered); chunk = next;",
+            "queue allocation traversal",
+        ),
+        (
+            TRAVERSAL,
+            "verus_exec_expr! { recovered.install_terminal(Tracked(terminal), Tracked(synchronized)) };",
+            "",
             "queue allocation traversal",
         ),
         (

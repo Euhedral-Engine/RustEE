@@ -9,7 +9,7 @@ use crate::queues::chunk::tagged_payload::physical as tagged;
 use crate::queues::chunk::{CompactPointer, EMPTY, FULL, PointerSlot, TaggedSlot};
 use crate::queues::core::assembly::activation::physical::physical_cells;
 use crate::queues::verus::bounded_physical::terminal::{
-    TerminalParts, held_cell, prepare_terminal, prepare_terminal_claimed, terminal_valid,
+    TerminalParts, held_cell, prepare_terminal, prepare_terminal_claimed, scannable, terminal_valid,
 };
 use crate::queues::verus::bounded_physical::{
     PhysicalInterval, PhysicalKey, PhysicalParts, PhysicalReader, agrees_with_window,
@@ -116,11 +116,11 @@ pub(in crate::queues::chunk) open spec fn remaining_from<R, E, V>(
 /// One scanned cell leaves the remaining cells, and with it its right or vacancy.
 pub(in crate::queues::chunk) proof fn advance_scan<R,E,V>(
     key: PhysicalKey<R,E,V>, before: TerminalParts<R,E,V>, after: TerminalParts<R,E,V>,
-    index: usize, seen: ThreadView, held: Option<int>,
+    index: usize, seen: ThreadView, held: Option<int>, link: spec_fn(V) -> bool,
 )
     requires
         remaining_from(key, before, index as int, held), index < key.window.cells.len(),
-        terminal_valid(key, before, seen, held),
+        scannable(key, before, seen, held, link),
         after.0 == before.0.remove(index), after.3 == before.3,
         before.3@.0.contains_key(index) ==> held != Some(before.3@.0[index].0),
         if before.3@.0.contains_key(index) {
@@ -157,11 +157,11 @@ pub(in crate::queues::chunk) proof fn advance_scan<R,E,V>(
 /// The held ticket's cell leaves the remaining cells; its right was never among them.
 pub(in crate::queues::chunk) proof fn advance_held<R,E,V>(
     key: PhysicalKey<R,E,V>, before: TerminalParts<R,E,V>, after: TerminalParts<R,E,V>,
-    index: usize, seen: ThreadView, held: int,
+    index: usize, seen: ThreadView, held: int, link: spec_fn(V) -> bool,
 )
     requires
         remaining_from(key, before, index as int, Some(held)), index < key.window.cells.len(),
-        terminal_valid(key, before, seen, Some(held)),
+        scannable(key, before, seen, Some(held), link),
         before.3@.0.contains_key(index), before.3@.0[index].0 == held,
         after.0 == before.0.remove(index), after.1 == before.1, after.2 == before.2, after.3 == before.3,
     ensures remaining_from(key, after, index + 1, None),

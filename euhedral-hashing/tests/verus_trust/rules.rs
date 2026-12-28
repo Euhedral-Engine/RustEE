@@ -1283,7 +1283,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     let expected_terminal_install_sites = usize::from(
         file == "queues/chunk/assembly/retirement.rs"
             || file == "queues/chunk/tagged_payload/bounded_teardown.rs"
-            || file == "queues/chunk/compact_payload/bounded_teardown.rs",
+            || file == "queues/chunk/compact_payload/bounded_teardown.rs"
+            || file == "queues/core/storage/reclamation.rs",
     );
     if terminal_install_sites != expected_terminal_install_sites {
         problems.push((
@@ -3025,7 +3026,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "reclaim_remaining",
                 "let mut chunk = unsafe { self.read_chunk() };
                  while chunk.addr() != 0 {
-                     let (_boxed, next) = unsafe { reclaim_chunk(chunk) };
+                     let (mut recovered, next) = unsafe { reclaim_chunk(chunk) };
+                     verus_exec_expr! { recovered.install_terminal(Tracked(terminal), Tracked(synchronized)) };
                      chunk = next;
                  }
                  ()",

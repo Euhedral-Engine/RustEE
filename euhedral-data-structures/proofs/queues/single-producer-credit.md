@@ -143,7 +143,8 @@ history before borrowing the same word mutably. The native rotation is
 source-audited alongside the Verus proof. The
 [exclusive cleanup loop](automatic-cleanup.md#walking-the-last-owners-chain)
 verifies each successor read under final ownership. The native boundary
-must supply the remaining allocation rights and visibility of prior writes.
+must supply the remaining allocation and slot rights and visibility of
+prior writes.
 
 At renewal, the caller establishes that the latest logical head is
 at or below the producer's exhausted tail. That bound applies at

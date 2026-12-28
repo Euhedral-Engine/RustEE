@@ -5,6 +5,10 @@
 //! across both `TaggedSlot` and `PointerSlot`.
 
 use crate::queues::chunk::mp_consume::LiveConsume;
+use crate::queues::chunk::retirement_chain::withdraw_chain;
+use crate::queues::chunk::retirement_generation::{
+    FinalSlot, complete_entry, entry, final_access, next_generation, tip,
+};
 use crate::queues::chunk::returned::{Published, publication_id, stored};
 use crate::queues::chunk::{Chunk, SlotStorage};
 use crate::queues::core::Core;
@@ -18,7 +22,8 @@ use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
     ConsumerCursor, CycleObserver, LiveLease, LiveShared, LiveWitness, advance_observer_with_head,
-    enter_peer_observer, leave_observer, mp_entry_right_monotonic, reclaim_observer_share,
+    all_gen_fixed_map, enter_peer_observer, gen_entry_valid, gen_entry_valid_fields,
+    leave_observer, live_inv, mp_entry_right_monotonic, reclaim_observer_share,
     slide_cycle_floor_sole, start_live_bounded, start_live_growing, tail_read_budget_upper_bound,
     witness_id,
 };
@@ -37,6 +42,79 @@ use vstd::prelude::*;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
+
+/// End the live invariant before the first offer. The real constructor
+/// supplies one allocation, all its slots and the consumer's cursor.
+#[verifier::spinoff_prover]
+proof fn fresh_final_owner<T, S: FinalSlot<T>>(
+    tracked shared: LiveShared<T, S>, tracked cursor: ConsumerCursor<T, S>,
+    tracked witness: LiveWitness<T, S>, tracked seen: ViewSeen,
+)
+    requires
+        !shared.constant().words.bounded(),
+        !shared.constant().cursor_only,
+        shared.constant().consumer_cursor_ready(cursor, seen@),
+        cursor.head_tok@.gen_stamp == shared.constant().first_gen,
+        cursor.head_tok@.gen_consumed == 0,
+        shared.constant().observer == witness_id(witness),
+        witness matches Some(w) && {
+            let key = shared.constant();
+            let s = w@;
+            &&& s.active_gen == key.first_gen
+            &&& s.tails.tip() == key.first_tail_stamp
+            &&& s.tail.hist().contains_timestamp(s.tails.tip())
+            &&& s.tail.hist().value(s.tails.tip()) & RESIZING == 0
+            &&& seen@.contains(s.tail.hist().thread_view(s.tails.tip()))
+            &&& seen@.contains(s.active_life.floor)
+            &&& s.active_life.end == 0 && s.active_life.consumed == 0
+            &&& s.active_life.frozen.is_none()
+        },
+    opens_invariants [shared.namespace()]
+{
+    let key = shared.constant();
+    let tracked state = shared.into_state();
+    reveal(complete_entry);
+    reveal(live_inv);
+    reveal(gen_entry_valid_fields);
+    state.auth.tracked_borrow().agree(witness.tracked_borrow());
+    state.consumer_auth.agree(&cursor.head_tok);
+    let g = key.first_gen;
+    let s = witness.unwrap()@;
+    assert(state.snapshot(key) == s);
+    assert(tip(state) == g);
+    assert(state.generations.contains_key(g));
+    assert(gen_entry_valid(key, state, g));
+    let e = entry(state, g);
+    assert(e.link_handoff.is_none());
+    observations::authenticate_gen(
+        &state.gen_log, &state.gen_log_inst, &cursor.gen_receipt,
+        all_gen_fixed_map(state.generations, state.staged_next),
+    );
+    assert(e.fixed@ == cursor.gen_receipt.1@.1);
+    assert(s.active_life.valid());
+    assert(s.active_life.loaned_word.is_none());
+    assert(s.active_life.records.dom().is_empty()) by {
+        assert forall |p: int| #[trigger] s.active_life.records.contains_key(p) implies false by {
+            assert(s.active_life.marks.contains_key(p));
+        };
+    };
+    assert forall |j: nat| #[trigger] state.generations.contains_key(j) && g <= j implies j == g by {
+        assert(gen_entry_valid(key, state, j));
+    };
+    assert(final_access(key, state, seen@));
+    let ghost prior = state;
+    let tracked (head, suffix, Ghost(order)) = withdraw_chain(key, state, cursor, seen);
+    assert(order.len() >= 1 && suffix.2@[0] == g);
+    assert(complete_entry(prior, g, (
+        suffix.0[0], suffix.1[0].0, Ghost(next_generation(prior, g)),
+    ), seen@));
+    assert(next_generation(prior, g).is_none());
+    assert(order.len() == 1);
+    assert(order[0] == *head.value());
+    assert(suffix.0[0].0.chunk_value() == e.fixed@.owner.1@.chunk_value());
+    assert(S::items(suffix.1[0].0).dom().is_empty());
+    assert(suffix.0[0].1.hist().value(suffix.0[0].2@) == std::ptr::null_mut::<Chunk<T, S>>());
+}
 }
 
 /// Unbounded multi-producer `offer` and `fill` across peer clones and chunk growth for any
@@ -486,7 +564,14 @@ fn consume_hinted_and_publish_head<T, S: LiveConsume<T>>(core: &Core<T, S>) -> T
 /// joins `extra` into `budget`, crosses the frozen `LINK` generation boundary (`g0 -> g1`),
 /// consumes slot 1 in `g1`, publishes `head_pos = 4`, and slides `cycle_floor` again (`+2 > 0`).
 #[verus_verify(spinoff_prover)]
-fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<T>>(x0: T, x1: T) {
+fn growing_live_frozen_link_crossing_and_positive_floor_slide<
+    T,
+    S: LiveConsume<T> + FinalSlot<T>,
+>(
+    x0: T,
+    x1: T,
+    finish_at_creation: bool,
+) {
     proof_decl! {
         crate::queues::verus::chunk_reuse::capacity_limit();
         let tracked start;
@@ -555,7 +640,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         let tracked (shared, mut budget, mut obs, mut floor_tok, consumer_tok, first_gen_rcpt, mut witness) =
             start_live_growing(
                 words, core.tail_chunk_loc(), 2, g0, binding@.pointer(),
-                original.chunk_value().slot_values(), ring@, 200, 100, false, false,
+                original.chunk_value().slot_values(), ring@, 200, 100, finish_at_creation, false,
                 tail, progress, epoch, epochs, head, chunk_word, ledger, take,
                 successor, successor_stamp, key, (Some(original), Ghost(original)), consumer_share.id(), life, seen,
             );
@@ -572,6 +657,11 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
         let ghost init_seen = seen@;
         let tracked ev0_opt;
         let tracked er0_opt;
+    }
+
+    if finish_at_creation {
+        proof! { fresh_final_owner(shared, cursor, witness, seen); }
+        return;
     }
 
     // Offer 0: occupies slot 0 in generation `g0`.

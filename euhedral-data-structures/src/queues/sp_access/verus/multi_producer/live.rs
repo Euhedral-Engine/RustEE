@@ -898,6 +898,17 @@ impl<T, S: SlotStorage<T>> LiveShared<T, S> {
         Self { inv: ObjectiveInvariant::new(Some(k), v, ns) }
     }
 
+    /// An exclusive owner can end the invariant and recover all physical entries.
+    /// Borrowed sessions cannot discharge this obligation.
+    pub(in crate::queues) proof fn into_state(tracked self) -> (tracked state: LiveState<T, S>)
+        ensures live_inv(self.constant(), state),
+        opens_invariants [self.namespace()]
+    {
+        use_type_invariant(&self);
+        let tracked parts = self.inv.into_inner();
+        LiveState::unpack(parts)
+    }
+
     pub(in crate::queues) proof fn objective(tracked &self)
         -> (tracked inv: &LiveOptInv<T, S>)
         ensures inv.constant() == Some(self.constant()), inv.namespace() == self.namespace(),
