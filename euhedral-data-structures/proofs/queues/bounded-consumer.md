@@ -35,6 +35,13 @@ poll pairs, the third offer wraps back to the original slot. The
 the head publication through credit renewal. The producer sees the EMPTY
 write before it reuses the cell.
 
+The compact example uses one thread view for both roles. It borrows
+each item from the claimed front and then polls that same item. At
+the third borrow the view covers the first clear's complete writer
+view and the new publication's Release. The new publication has a
+later timestamp even when the two items have the same pointer value.
+A handoff between roles must preserve the reader's view separately.
+
 The queue records each publication under the next FIFO ticket, starting
 at zero. Publishing advances both the registry and the end of the occupied
 interval by one. A successful claim removes that ticket's original record,
