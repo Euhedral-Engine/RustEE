@@ -28,6 +28,8 @@ impl<'a> WaiterGuard<'a> {
         -> (out: Tracked<RegisteredAttempt>)
         ensures
             out@.owner() == *final(self).waiters,
+            out@.join().precise(), out@.join().for_thread(final(self).current),
+            out@.join().entry() == out@.entry(), out@.join().inserted() == out@.inserted(),
             Some(out@.generation()) == final(self).generation(),
             out@.index() == index,
             out@.callback_revision() == _callback.revision(),
@@ -77,6 +79,8 @@ impl<'a> WaiterGuard<'a> {
             released@.is_some() == (old(self).registration.is_some() && old(self).registration.unwrap().removes),
             released@.is_some() ==> released@.unwrap().owner() == *old(self).waiters
                 && released@.unwrap().generation() == old(self).registration.unwrap().entry.generation()
+                && released@.unwrap().target() == old(self).registration.unwrap().entry
+                && released@.unwrap().absent()
                 && released@.unwrap().precise(),
             final(self).registration.is_none(),
             final(self).waiters == old(self).waiters,
@@ -107,6 +111,8 @@ impl Waiters {
             released@.is_some() == old(guard).registration.unwrap().removes,
             released@.is_some() ==> released@.unwrap().owner() == *old(guard).waiters
                 && released@.unwrap().generation() == old(guard).registration.unwrap().entry.generation()
+                && released@.unwrap().target() == old(guard).registration.unwrap().entry
+                && released@.unwrap().absent()
                 && released@.unwrap().precise(),
     {
         let released = guard.release_registration();

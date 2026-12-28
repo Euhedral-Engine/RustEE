@@ -13,8 +13,15 @@ mutex guard and record its final state before unlocking. Storage draining uses
 [`vec_support`](../../src/collections/vec_support.rs) while proving unique-thread
 preservation directly. Removal authority belongs
 to the registration that created it. Exact cleanup preserves unrelated entries.
-A drain releases the lock before notifying, and each native notification consumes
-one obligation for the exact removed entry. The source trust check requires one
+For each registration, the checked result identifies the requesting thread
+and the matching entry in the locked list. Only a missing thread creates an
+entry. A membership check carries the snapshot used for its decision. A
+cancellation identifies the removed entry or establishes its prior absence.
+A drain releases the lock before notifying. Each native notification consumes
+one obligation. The sequence of thread identities and registration generations
+in the calls matches the drained snapshot. Continuity between separate
+acquisitions depends on the [native lock handoff](lifecycle-locks.md).
+The source trust check requires one
 acquisition and one consuming wake operation at the public entry. Public receipt
 and observation types are re-exported from [`sync`](../../src/sync/mod.rs) under
 `#[cfg(verus_keep_ghost)]`.
@@ -33,4 +40,4 @@ unwind. The pinned verifier handles by-value predicate calls. Verified closures
 with mutable-reference captures are outside that support. The
 [registration tests](../../tests/unit/sync/waiters/registrations.rs) exercise nested
 cleanup, allocation identity, unwinding, and re-registration after a wake.
-Miri runs these cases alongside the public wake and deadline tests.
+Miri runs the nested-wait unwind case.

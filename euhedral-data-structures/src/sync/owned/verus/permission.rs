@@ -103,11 +103,14 @@ impl<T> OwnedPermission<T> {
             seen@.contains(other.thread_view()),
         ensures
             combined.id() == self.id(),
-            combined.value() == self.value(),
+            combined.value() == self.value(), combined.value() == other.value(),
             combined.fraction() == self.fraction() + other.fraction(),
             combined.thread_view() == after@,
             after@.contains(seen@),
+            after@.contains(self.thread_view()), after@.contains(other.thread_view()),
     {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+
         let tracked mut permission = self.held.into_inner(seen);
         let tracked other = other.held.into_inner(seen);
         permission.combine(other);

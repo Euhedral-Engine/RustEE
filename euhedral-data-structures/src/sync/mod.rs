@@ -21,6 +21,9 @@ pub mod claim_cell;
 pub mod completion_hook;
 pub mod lifecycle;
 pub mod mailbox;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/sync/owned/handoff.rs"]
+mod ordered_owned;
 pub mod owned;
 pub mod take_all;
 pub mod waiters;

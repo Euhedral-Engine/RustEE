@@ -20,5 +20,4 @@ ownership, and hot-scope entry/exit stubs. A value observed within one guard or 
 across released acquisitions. The [runtime tests](../../tests/unit/sync/lifecycle.rs)
 exercise native mutex acquisition and read-write guard access through the
 write and re-lock case. Other cases cover poison recovery, contention, and
-debug hot-scope checks, including inactive scopes. Miri selects native
-contention, poison recovery, and re-locking.
+debug hot-scope checks, including inactive scopes. Miri selects poison recovery by the exclusive owner.
