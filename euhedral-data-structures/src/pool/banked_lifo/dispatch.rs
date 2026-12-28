@@ -233,6 +233,35 @@ impl BankedLifo {
 }
 
 impl LifoHead {
+    pub(in crate::pool) proof fn inspect_indices(
+        tracked &self, lifo: &BankedLifo, link_ns: int, tracked access: &mut RosterAccess,
+        slot: u32, tracked held: Option<LinkOwner>, view: ThreadView, tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.uses(lifo, link_ns), old(access).valid(), old(access).private(),
+            old(access).id() == lifo.slot_actor_id(),
+            held.is_some() ==> super::trusted::owns_write(lifo.link_directory(), slot as nat, held.unwrap(), view),
+        ensures
+            *final(access) == *old(access),
+            ({
+                let order = old(access).order(self.actor_ordinal());
+                &&& order.no_duplicates()
+                &&& forall|i: int| 0 <= i < order.len() ==> #[trigger] order[i] < lifo.capacity()
+                &&& held.is_some() ==> !order.contains(slot)
+            }),
+        opens_invariants [self.cohort_namespace()]
+    {
+        self.project_cohort(lifo, link_ns);
+        self.project_cohort_namespace();
+        self.project_actor_ordinal();
+        self.project_links(lifo, link_ns);
+        let tracked _ = self.fast.tagged.inspect_removed(access, slot, held, view, credit);
+        let order = access.order(self.actor_ordinal());
+        assert forall|i: int| 0 <= i < order.len() implies #[trigger] order[i] < lifo.capacity() by {
+            assert(lifo.link_directory().dom().contains(order[i] as nat));
+        }
+    }
+
     pub(in crate::pool) proof fn project_order(
         tracked &self, lifo: &BankedLifo, link_ns: int, tracked access: &RosterAccess,
         tracked attachment: &slot_attachment::Instance, tracked live: &slot_attachment::attached,
@@ -393,11 +422,11 @@ impl BankedLifo {
             let ghost fallback = CohortPopFallback { word: tagged, ready: active, entered, outcome };
             let ghost popped = Popped { tagged: step, checked, fallback: Some(fallback) };
             let tracked custody = if result.is_some() && access.scoped() {
-                let tracked (mut owner, actor, raw) = outcome.custody.tracked_unwrap();
-                head.fast.tagged.inspect_removed(
-                    access, result.unwrap(), &mut owner, view@, create_open_invariant_credit(),
+                let tracked (owner, actor, raw) = outcome.custody.tracked_unwrap();
+                let tracked restored = head.fast.tagged.inspect_removed(
+                    access, result.unwrap(), Some(owner), view@, create_open_invariant_credit(),
                 );
-                Some((owner, actor, raw))
+                Some((restored.tracked_unwrap(), actor, raw))
             } else {
                 outcome.custody
             };

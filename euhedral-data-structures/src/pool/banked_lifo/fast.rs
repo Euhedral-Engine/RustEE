@@ -127,6 +127,7 @@ impl FastHead {
             initialized@.0@.contains(initial_view@),
             final(rosters).unbound(), final(rosters).catalog() == catalog.id(),
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
+            final(rosters).access_state().order(ordinal) == chain.order,
             old(rosters).access_state().advanced(final(rosters).access_state(), ordinal,
                 if actors.is_some() { catalog.capacity() as int } else { 0int }),
             initialized@.1@.bound(catalog.id(), ordinal, head.tagged.history_id(), chain.order.len()),

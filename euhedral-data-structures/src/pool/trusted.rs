@@ -23,7 +23,11 @@ pub(super) use free_index_bitmap::{
     bitmap_owners::Instance as FreeIndexBitmapInstance,
 };
 #[cfg(verus_keep_ghost)]
+pub(super) use vstd::shared::Shared as FreeIndexBitmapHandle;
+#[cfg(verus_keep_ghost)]
 pub(super) use vstd::tokens::InstanceId as FreeIndexBitmapCatalog;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type FreeIndexBitmapHandle<T> = T;
 #[cfg(not(verus_keep_ghost))]
 pub(super) type FreeIndexBitmapKey = ();
 #[cfg(not(verus_keep_ghost))]

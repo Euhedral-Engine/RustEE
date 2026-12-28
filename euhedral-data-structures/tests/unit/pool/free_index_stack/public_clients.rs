@@ -6,8 +6,7 @@ use crate::pool::free_index_stack::{FreeIndexPush, FreeIndexStack, InterveningCh
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
-/// Private empty stack: initial pop is None, pushing an index past word 0 makes pop return
-/// that exact index, and pushing it again reuses it while a duplicate push fails.
+/// Returns across bitmap words preserve LIFO order through reuse and duplicate refusal.
 #[verus_verify]
 #[verus_spec(out =>
     with Ghost(namespace): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
@@ -39,6 +38,11 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(first_pop.is_none());
         assert(pop_empty_receipt.removed().is_none());
     }
+    let bottom = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => _ }
+        stack.push(3)
+    };
+    proof! { assert(bottom); }
     proof_decl! { let tracked push1_receipt; }
     let pushed_first = {
         proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(push1_receipt) }
@@ -46,6 +50,7 @@ pub(super) fn private_empty_word_boundary_reuse()
     };
     proof! {
         assert(pushed_first);
+        assert(access.order()[0] == 65);
         assert(!access.checked_out(65));
         assert(!access.all_checked_out(70));
     }
@@ -77,12 +82,31 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(!duplicate);
         assert(dup_receipt.checked_out() == Some(false));
         assert(dup_receipt.before_bits() == dup_receipt.after_bits());
+        assert(access.order() =~= seq![65u32, 3u32]);
+    }
+    let top = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => _ }
+        stack.pop()
+    };
+    proof! {
+        assert(top == Some(65));
+        assert(access.order() =~= seq![3u32]);
+        assert(access.order()[0] == 3);
+    }
+    let tail = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => _ }
+        stack.pop()
+    };
+    proof! {
+        assert(tail == Some(3));
+        assert(access.order().len() == 0);
+        assert(access.checked_out(3));
+        assert(access.checked_out(65));
     }
     Some((first_pop, pushed_first, second_pop, reused, duplicate))
 }
 
-/// Private initially full stack: pop succeeds when capacity > 0 and returns None when capacity == 0,
-/// enabling exact reuse of the popped index and refusing a duplicate return.
+/// A nonempty full stack starts at zero and allows exactly one return after checkout.
 #[verus_verify]
 #[verus_spec(out =>
     with Ghost(namespace): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
@@ -90,7 +114,7 @@ pub(super) fn private_empty_word_boundary_reuse()
         out.is_some() ==> {
             let (first_pop, reused, duplicate) = out.unwrap();
             &&& first_pop.is_some() == (capacity > 0)
-            &&& first_pop.is_some() ==> first_pop.unwrap() < capacity && reused && !duplicate
+            &&& first_pop.is_some() ==> first_pop.unwrap() == 0 && reused && !duplicate
         },
 )]
 pub(super) fn private_full_initial_pop_and_reuse(
@@ -113,6 +137,7 @@ pub(super) fn private_full_initial_pop_and_reuse(
     }
     proof! {
         if capacity > 0 {
+            assert(access.order()[0] == 0);
             assert(!access.checked_out(0));
             assert(!access.all_checked_out(capacity));
         } else {

@@ -269,6 +269,9 @@ impl BankedLifo {
             head.started(self, built@.1@, owners, link_ns, head_ns, epoch_ns, full),
             final(rosters).unbound(), final(rosters).catalog() == self.slot_actor_id(),
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
+            final(rosters).access_state().order(ordinal).len() == if full { self.capacity() as nat } else { 0nat },
+            forall|i: int| 0 <= i < final(rosters).access_state().order(ordinal).len() ==>
+                #[trigger] final(rosters).access_state().order(ordinal)[i] == i,
             old(rosters).access_state().advanced(final(rosters).access_state(), ordinal,
                 if full { self.capacity() as int } else { 0int }),
             head.actor_ordinal() == ordinal,

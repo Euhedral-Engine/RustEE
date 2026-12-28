@@ -293,16 +293,29 @@ proof fn project_suffix(
 
 proof fn exclude_removed(
     directory: LinkDirectory, order: Seq<u32>, shape: OwnedChain, view: ThreadView,
-    tracked owners: &Map<nat, LinkOwner>, slot: u32, tracked owner: &mut LinkOwner, returned: ThreadView,
-)
+    tracked owners: &Map<nat, LinkOwner>, slot: u32, tracked held: Option<LinkOwner>, returned: ThreadView,
+) -> (tracked out: Option<LinkOwner>)
     requires
         *owners == shape.owners, shape.valid(directory, view),
         order.len() <= shape.order.len(),
         order == shape.order.skip(shape.order.len() - order.len()),
-        owns_write(directory, slot as nat, *old(owner), returned),
-    ensures !order.contains(slot), *final(owner) == *old(owner),
+        held.is_some() ==> owns_write(directory, slot as nat, held.unwrap(), returned),
+    ensures
+        out == held, held.is_some() ==> !order.contains(slot),
+        order.no_duplicates(),
+        forall|i: int| 0 <= i < order.len() ==> directory.dom().contains((#[trigger] order[i]) as nat),
 {
-    if order.contains(slot) {
+    let offset = shape.order.len() - order.len();
+    assert forall|i: int, j: int| 0 <= i < order.len() && 0 <= j < order.len() && i != j implies
+        #[trigger] order[i] != #[trigger] order[j] by {
+        assert(order[i] == shape.order[i + offset]);
+        assert(order[j] == shape.order[j + offset]);
+    }
+    assert forall|i: int| 0 <= i < order.len() implies directory.dom().contains((#[trigger] order[i]) as nat) by {
+        assert(order[i] == shape.order[i + offset]);
+    }
+    if held.is_some() && order.contains(slot) {
+        let tracked mut owner = held.tracked_unwrap();
         let i = choose|i: int| 0 <= i < order.len() && order[i] == slot;
         assert(shape.order[i + shape.order.len() - order.len()] == slot);
         assert(shape.order.contains(slot));
@@ -312,7 +325,9 @@ proof fn exclude_removed(
         assert(owner.write.instance_id() == other.write.instance_id());
         owner.write.unique(&other.write);
         assert(false);
+        return Some(owner);
     }
+    held
 }
 
 impl TaggedHead {
@@ -320,31 +335,43 @@ impl TaggedHead {
     /// A concurrent edit can change this suffix after the count reservation.
     pub(super) proof fn inspect_removed(
         tracked &self, tracked access: &mut RosterAccess, slot: u32,
-        tracked owner: &mut LinkOwner, returned: ThreadView, tracked credit: OpenInvariantCredit,
-    )
+        tracked held: Option<LinkOwner>, returned: ThreadView, tracked credit: OpenInvariantCredit,
+    ) -> (tracked out: Option<LinkOwner>)
         requires
-            self.wf(), old(access).valid(), old(access).scoped(),
+            self.wf(), old(access).valid(), old(access).scoped() || old(access).private(),
             old(access).id() == self.actor_registration().0,
-            owns_write(self.directory(), slot as nat, *old(owner), returned),
+            held.is_some() ==> owns_write(self.directory(), slot as nat, held.unwrap(), returned),
         ensures
-            *final(owner) == *old(owner),
+            out == held,
+            old(access).private() ==> {
+                let order = old(access).order(self.actor_registration().1);
+                &&& *final(access) == *old(access)
+                &&& order.no_duplicates()
+                &&& forall|i: int| 0 <= i < order.len() ==> self.directory().dom().contains((#[trigger] order[i]) as nat)
+                &&& held.is_some() ==> !order.contains(slot)
+            },
             old(access).same_mode(*final(access)), old(access).changes() == final(access).changes(),
-            ({
+            old(access).scoped() ==> ({
                 let checked = final(access).observation().checked;
                 let seen = old(access).observation();
                 &&& seen.revision <= checked
                 &&& final(access).observation() == (OrderObservation { checked, ..seen })
-                &&& seen.revision == checked ==> !seen.orders[self.actor_registration().1].contains(slot)
+                &&& held.is_some() && seen.revision == checked ==> !seen.orders[self.actor_registration().1].contains(slot)
             }),
         opens_invariants [self.namespace()]
     {
         let key = self.invariant@.constant();
         let head = key.16.1;
+        let tracked restored;
         open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
             let tracked ((tagged, cohort), (storage, mut stored)) = contents;
             let tracked actors = storage.take(stored.value().unwrap(), &mut stored);
             let order = actors.3.value();
-            access.inspect_order(head, &actors.3);
+            if access.scoped() {
+                access.inspect_order(head, &actors.3);
+            } else {
+                access.observe_order(head, &actors.3);
+            }
             storage.put(actors, &mut stored, actors);
             let tracked (point, (ledger, mut links)) = tagged;
             let tracked (root, ((mut rooted, started), records)) = cohort;
@@ -353,7 +380,7 @@ impl TaggedHead {
                 let view = point.hist().thread_view(last_of(point, key.1));
                 let tracked owners = self.chain_storage.borrow().take(chain, &mut links);
                 assert(chain.order.skip(0) =~= order);
-                exclude_removed(key.5, order, chain, view, &owners, slot, owner, returned);
+                restored = exclude_removed(key.5, order, chain, view, &owners, slot, held, returned);
                 self.chain_storage.borrow().put(chain, &mut links, owners);
             } else if order.len() > 0 {
                 let ghost shape = rooted.value().unwrap();
@@ -366,11 +393,14 @@ impl TaggedHead {
                 assert(shape.active.is_some());
                 let tracked current = self.rooted_chain.borrow().take(shape, &mut rooted);
                 let tracked chain = &current.active.tracked_borrow().chain;
-                exclude_removed(key.5, order, *chain, view, &chain.owners, slot, owner, returned);
+                restored = exclude_removed(key.5, order, *chain, view, &chain.owners, slot, held, returned);
                 self.rooted_chain.borrow().put(shape, &mut rooted, current);
+            } else {
+                restored = held;
             }
             contents = (((point, (ledger, links)), (root, ((rooted, started), records))), (storage, stored));
         });
+        restored
     }
 }
 

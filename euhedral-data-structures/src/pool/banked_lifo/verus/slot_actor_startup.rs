@@ -169,6 +169,7 @@ impl RosterStartup {
         ensures
             final(self).unbound(), final(self).catalog() == old(self).catalog(),
             final(self).pending() == old(self).pending().remove(ordinal),
+            final(self).access_state().order(ordinal) == initial,
             old(self).access_state().advanced(final(self).access_state(), ordinal,
                 if permits.is_some() { catalog.capacity() as int } else { 0int }),
             registered_roster(*catalog, ordinal, selector, parked.0, parked.1),
