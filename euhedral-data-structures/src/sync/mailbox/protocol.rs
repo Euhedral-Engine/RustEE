@@ -36,7 +36,7 @@ type StopRecheck<'a, S> = (
 fn publish_stop<'a, T, S>(
     mailbox: &Mailbox<T>, slot: &'a ClaimCell<S>, value: T,
 ) -> ((guard, published, publication, failure, removed, source): StopPublication<'a, T, S>)
-    requires mailbox.wf(), slot.wf(),
+    requires mailbox.wf(), mailbox.shared(), slot.wf(),
     ensures
         published@.0.instance_id() == mailbox.history_id(),
         published@.0.element().1 == Some(published@.1.id()),

@@ -398,15 +398,10 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
     let functions: &[(&str, &[&str])] = &[
         ("box_lease.rs", &["allocate"]),
         ("sync/mailbox/boxes.rs", &["dispose"]),
+        ("sync/mailbox/checked.rs", &["replace", "take", "destroy"]),
         (
-            "sync/mailbox/checked.rs",
-            &[
-                "replace",
-                "take",
-                "destroy",
-                "check_value_handoffs",
-                "check_zst_handoffs",
-            ],
+            "../tests/unit/sync/mailbox/publication.rs",
+            &["check_value_handoffs", "check_zst_handoffs"],
         ),
         ("sync/mailbox/protocol.rs", &["publish_stop"]),
         ("sync/take_all/raw.rs", &["borrow_link"]),

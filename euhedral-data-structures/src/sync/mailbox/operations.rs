@@ -8,7 +8,7 @@ use super::boxes::Disposal;
 use super::checked::Published;
 use super::checked::{self, Publication, Recheck, Taken};
 #[cfg(verus_keep_ghost)]
-use super::head::{Action, Completed};
+use super::head::{Action, Completed, Cursor};
 use super::head::{Head, Ticket};
 #[cfg(verus_keep_ghost)]
 use super::types::{ExchangeStep, Observation, ValueAuth};
@@ -34,6 +34,38 @@ verus! {
 impl<T> Mailbox<T> {
     pub closed spec fn wf(&self) -> bool {
         self.head.wf()
+    }
+
+    pub closed spec fn initial(&self) -> bool { self.head.initial() }
+
+    pub closed spec fn shared(&self) -> bool { self.head.shared() }
+
+    pub closed spec fn accepts(&self, cursor: Option<Cursor>) -> bool { self.head.accepts(cursor) }
+
+    /// Recovers the current empty write and the right to follow later writes.
+    pub proof fn take_initial(tracked &mut self) -> (tracked start: (ViewSeen, Cursor))
+        requires old(self).wf(), old(self).initial(),
+        ensures
+            final(self).wf(), !final(self).initial(),
+            final(self).history_id() == old(self).history_id(),
+            final(self).loc() == old(self).loc(), final(self).namespace() == old(self).namespace(),
+            final(self).accepts(Some(start.1)), start.1@.is_some(), start.1@.unwrap().1.is_none(),
+            final(self).sees(start.0@, start.1@.unwrap().0),
+    {
+        self.head.take_initial()
+    }
+
+    /// Releases the exact current-slot witness before allowing concurrent replacements.
+    pub proof fn share(tracked &mut self, tracked credit: OpenInvariantCredit, tracked cursor: Cursor)
+        requires old(self).wf(), old(self).accepts(Some(cursor)),
+        ensures
+            final(self).wf(), final(self).shared(),
+            final(self).accepts(None),
+            final(self).history_id() == old(self).history_id(),
+            final(self).loc() == old(self).loc(), final(self).namespace() == old(self).namespace(),
+        opens_invariants [old(self).namespace()]
+    {
+        self.head.share(credit, cursor);
     }
 
     pub closed spec fn loc(&self) -> CellId {
@@ -104,7 +136,7 @@ impl<T> Mailbox<T> {
         value: T,
         order: &mut LocalOrder,
     ) -> ((published, retired, event, thread, seen, completed): Publication<T>)
-        requires self.wf(),
+        requires self.wf(), self.shared(),
         ensures
             completed@.ticket().owner() == self.history_id(),
             completed@.action() == (Action::Swap { source: retired.0@.element(), written: published@.0.element() }),
@@ -124,7 +156,8 @@ impl<T> Mailbox<T> {
         opens_invariants any
     {
         let ticket = self.head.begin();
-        checked::replace::<T, true>(&self.head, value, order, ticket)
+        let tracked mut cursor = None;
+        checked::replace::<T, true>(&self.head, value, order, ticket, Tracked(&mut cursor))
     }
 
     #[doc(hidden)]
@@ -143,7 +176,7 @@ impl<T> Mailbox<T> {
         opens_invariants [self.namespace()]
         no_unwind
     {
-        checked::recheck(&self.head, order, prior)
+        checked::recheck(&self.head, order, prior, Tracked(None))
     }
 }
 
@@ -156,7 +189,7 @@ impl<T> Mailbox<T> {
         with Ghost(namespace): Ghost<int>
             -> view: Tracked<ViewSeen>
         ensures
-            mailbox.wf(),
+            mailbox.wf(), mailbox.initial(),
             mailbox.namespace() == namespace,
         opens_invariants none
         no_unwind
@@ -182,9 +215,14 @@ impl<T> Mailbox<T> {
         reason = "Verus attaches the publication receipts to the unit return"
     )]
     #[verus_spec(_ =>
-        with -> outcome: Tracked<(Published<T>, (Observation, Option<Disposal<T>>), ViewSeen, Completed)>
-        requires self.wf(),
+        with Tracked(cursor): Tracked<&mut Option<Cursor>> -> outcome: Tracked<(Published<T>, (Observation, Option<Disposal<T>>), ViewSeen, Completed)>
+        requires self.wf(), self.accepts(*old(cursor)),
         ensures
+            self.accepts(*final(cursor)), final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> {
+                &&& outcome@.1.0.element() == old(cursor).unwrap()@.unwrap()
+                &&& final(cursor).unwrap()@ == Some(outcome@.0.0.element())
+            },
             outcome@.3.ticket().owner() == self.history_id(),
             outcome@.3.action() == (Action::Swap { source: outcome@.1.0.element(), written: outcome@.0.0.element() }),
             outcome@.0.0.instance_id() == self.history_id(),
@@ -197,13 +235,11 @@ impl<T> Mailbox<T> {
         opens_invariants any
     )]
     pub fn replace(&self, value: T) {
-        let (_published, (_previous, _disposed), _, _, _seen, _completed) =
+        let (_published, (_previous, _disposed), _, _, _seen, _completed) = verus_exec_expr! {
             checked::replace::<T, false>(
-                &self.head,
-                value,
-                &mut LocalOrder::begin(),
-                self.head.begin(),
-            );
+                &self.head, value, &mut LocalOrder::begin(), self.head.begin(), Tracked(cursor),
+            )
+        };
         proof_decl! {
             let tracked outcome = (
                 _published.get(),
@@ -223,9 +259,14 @@ impl<T> Mailbox<T> {
         reason = "Verus attaches the publication receipts to the unit return"
     )]
     #[verus_spec(_ =>
-        with -> outcome: Tracked<(Published<T>, (Observation, Option<Disposal<T>>), Ghost<Event>, IsThread, ViewSeen, Completed)>
-        requires self.wf(),
+        with Tracked(cursor): Tracked<&mut Option<Cursor>> -> outcome: Tracked<(Published<T>, (Observation, Option<Disposal<T>>), Ghost<Event>, IsThread, ViewSeen, Completed)>
+        requires self.wf(), self.accepts(*old(cursor)),
         ensures
+            self.accepts(*final(cursor)), final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> {
+                &&& outcome@.1.0.element() == old(cursor).unwrap()@.unwrap()
+                &&& final(cursor).unwrap()@ == Some(outcome@.0.0.element())
+            },
             outcome@.5.ticket().owner() == self.history_id(),
             outcome@.5.action() == (Action::Swap { source: outcome@.1.0.element(), written: outcome@.0.0.element() }),
             outcome@.0.0.instance_id() == self.history_id(),
@@ -244,8 +285,11 @@ impl<T> Mailbox<T> {
         opens_invariants any
     )]
     pub fn replace_seq_cst(&self, value: T) {
-        let (_published, (_previous, _disposed), _event, _thread, _seen, _completed) =
-            self.replace_seq_cst_event(value, &mut LocalOrder::begin());
+        let (_published, (_previous, _disposed), _event, _thread, _seen, _completed) = verus_exec_expr! {
+            checked::replace::<T, true>(
+                &self.head, value, &mut LocalOrder::begin(), self.head.begin(), Tracked(cursor),
+            )
+        };
         proof_decl! {
             let tracked outcome = (
                 _published.get(),
@@ -263,12 +307,21 @@ impl<T> Mailbox<T> {
     /// Takes the pending value if present. Allocates nothing and avoids an atomic read-modify-write
     /// when the slot is empty.
     #[verus_spec(value =>
-        with Tracked(prior): Tracked<Option<ViewSeen>>, Ghost(floor): Ghost<Option<nat>>
+        with Tracked(prior): Tracked<Option<ViewSeen>>, Ghost(floor): Ghost<Option<nat>>, Tracked(cursor): Tracked<&mut Option<Cursor>>
             -> outcome: Tracked<(Observation, Option<ValueAuth<T>>, ViewSeen, Completed)>
         requires
-            self.wf(),
+            self.wf(), self.accepts(*old(cursor)),
             floor.is_some() ==> prior.is_some() && self.sees(prior.unwrap()@, floor.unwrap()),
         ensures
+            self.accepts(*final(cursor)), final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() && prior.is_some() && self.sees(prior.unwrap()@, old(cursor).unwrap()@.unwrap().0) ==> {
+                &&& outcome@.0.element() == old(cursor).unwrap()@.unwrap()
+                &&& final(cursor).unwrap()@ == Some((
+                    if value.is_some() { outcome@.0.element().0 + 1 } else { outcome@.0.element().0 }, None,
+                ))
+                &&& self.sees(outcome@.2@, final(cursor).unwrap()@.unwrap().0)
+                &&& value.is_none() ==> outcome@.3.action() == Action::EmptyRead(outcome@.0.element().0)
+            },
             outcome@.0.instance_id() == self.history_id(),
             outcome@.3.ticket().owner() == self.history_id(),
             match outcome@.3.action() {
@@ -288,7 +341,7 @@ impl<T> Mailbox<T> {
     )]
     pub fn take(&self) -> Option<T> {
         let (value, _source, _removed, _seen, _completed) = verus_exec_expr! {
-            checked::take(&self.head, Tracked(prior), Ghost(floor), self.head.begin())
+            checked::take(&self.head, Tracked(prior), Ghost(floor), self.head.begin(), Tracked(cursor))
         };
         proof_decl! {
             let tracked outcome = (_source.get(), _removed.get(), _seen.get(), _completed.get());
@@ -301,7 +354,7 @@ impl<T> Mailbox<T> {
     #[allow(dead_code, reason = "used by the stop protocol proof in Verus builds")]
     #[verus_spec((value, source, removed, seen, completed) =>
         requires
-            self.wf(),
+            self.wf(), self.shared(),
             _floor@.is_some() ==> _prior@.is_some() && self.sees(_prior@.unwrap()@, _floor@.unwrap()),
         ensures
             source@.instance_id() == self.history_id(),
@@ -328,9 +381,10 @@ impl<T> Mailbox<T> {
     ) -> Taken<T> {
         proof_decl! {
             let tracked outcome: (Observation, Option<ValueAuth<T>>, ViewSeen, Completed);
+            let tracked mut cursor = None;
         }
         let value = {
-            proof_with! { _prior, _floor => Tracked(outcome) }
+            proof_with! { _prior, _floor, Tracked(&mut cursor) => Tracked(outcome) }
             self.take()
         };
         proof_decl! {
@@ -347,10 +401,12 @@ impl<T> Mailbox<T> {
 
     /// Whether the slot is empty, observed with `SeqCst` ordering for Dekker re-checks.
     #[verus_spec(empty =>
-        with Tracked(prior): Tracked<Option<ViewSeen>>
+        with Tracked(prior): Tracked<Option<ViewSeen>>, Tracked(known): Tracked<Option<&Cursor>>
             -> outcome: Tracked<(Observation, Ghost<Event>, IsThread)>
-        requires self.wf(),
+        requires self.wf(), known.is_some() ==> self.accepts(Some(*known.unwrap())),
         ensures
+            known.is_some() && prior.is_some() && self.sees(prior.unwrap()@, known.unwrap()@.unwrap().0)
+                ==> outcome@.0.element() == known.unwrap()@.unwrap(),
             outcome@.0.instance_id() == self.history_id(),
             empty == outcome@.0.element().1.is_none(),
             outcome@.1@.occurred(),
@@ -362,7 +418,7 @@ impl<T> Mailbox<T> {
     )]
     pub fn is_empty_seq_cst(&self) -> bool {
         let (empty, _read, _event, _thread) = verus_exec_expr! {
-            self.is_empty_seq_cst_event(&mut LocalOrder::begin(), Tracked(prior))
+            checked::recheck(&self.head, &mut LocalOrder::begin(), Tracked(prior), Tracked(known))
         };
         proof_decl! {
             let tracked outcome = (_read.get(), _event, _thread.get());
@@ -376,7 +432,7 @@ impl<T> Mailbox<T> {
 impl<T> Default for Mailbox<T> {
     #[verus_spec(mailbox =>
         ensures
-            mailbox.wf(),
+            mailbox.wf(), mailbox.initial(),
             mailbox.namespace() == 0,
     )]
     fn default() -> Self {

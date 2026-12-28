@@ -146,6 +146,8 @@ pub use links::{LinkBinding, LinkLease, next_pointer, owns_link};
 #[cfg(verus_keep_ghost)]
 pub use order::SealRecord;
 #[cfg(verus_keep_ghost)]
+pub use permission::Loans;
+#[cfg(verus_keep_ghost)]
 pub use types::{
     Admission, EpochPublication, HeadRead, Reset, Seal, SealAttempt, StackAccess, Winner,
 };

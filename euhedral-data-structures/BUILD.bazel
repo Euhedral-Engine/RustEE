@@ -88,6 +88,7 @@ rust_library(
             "tests/unit/sync/completion_hook/publication.rs",
             "tests/unit/sync/lifecycle.rs",
             "tests/unit/sync/mailbox.rs",
+            "tests/unit/sync/mailbox/publication.rs",
             "tests/unit/sync/take_all.rs",
             "tests/unit/sync/take_all/ownership.rs",
             "tests/unit/sync/waiters/registrations.rs",

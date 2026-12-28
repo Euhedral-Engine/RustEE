@@ -52,19 +52,21 @@ pub use lifecycle::{
 };
 #[cfg(verus_keep_ghost)]
 pub use mailbox::{
-    Action as MailboxAction, Completed as MailboxCompleted, Disposal as MailboxDisposal,
-    Exchange as MailboxExchange, ExchangeStep as MailboxExchangeStep, Failure as MailboxFailure,
-    Observation as MailboxObservation, Publication as MailboxPublication,
-    Published as MailboxPublished, Recheck as MailboxRecheck, Retired as MailboxRetired,
-    Ticket as MailboxTicket, ValueAuth, ValueWitness, capture_claim, stopped_at_final_release,
+    Action as MailboxAction, Completed as MailboxCompleted, Cursor as MailboxCursor,
+    Disposal as MailboxDisposal, Exchange as MailboxExchange, ExchangeStep as MailboxExchangeStep,
+    Failure as MailboxFailure, Observation as MailboxObservation,
+    Publication as MailboxPublication, Published as MailboxPublished, Recheck as MailboxRecheck,
+    Retired as MailboxRetired, Ticket as MailboxTicket, ValueAuth, ValueWitness, capture_claim,
+    stopped_at_final_release,
 };
 #[cfg(verus_keep_ghost)]
 pub use owned::OwnedPermission;
 #[cfg(verus_keep_ghost)]
 pub use take_all::{
-    Admission, EpochPublication, FreshLink, HeadRead, HeadVersion, LinkBinding, LinkLease,
-    LinkWord, Refusal, Reset, Seal, SealAttempt, SealRecord, Winner, next_pointer, owns_link,
-    pointer_origins, sealed_address, version as head_version,
+    Admission, EpochPublication, FreshLink, HandedBack, HeadRead, HeadVersion, LinkBinding,
+    LinkLease, LinkWord, Loans as StackLoans, Refusal, Reset, Seal, SealAttempt, SealRecord,
+    StackAccess, Winner, next_pointer, owns_link, pointer_origins, sealed_address,
+    version as head_version,
 };
 #[cfg(verus_keep_ghost)]
 pub use waiters::{
