@@ -24,8 +24,9 @@ rights, per-slot attachment receipts, and private head counts. The actor
 census accounts for occupied metadata IDs at the same sampled allocator
 revision. Shared push, pop, and detach connect the tagged and cohort selector
 paths to public `FreeIndexStack::{push, pop}` and `SizeClassPool::{new, default, push, pop, drain_class}`.
-[Progress](banked-lifo-progress.md) bounds retries given a complete
-execution prefix. The free-index and size-class bitmap proofs cover
+[Progress](banked-lifo-progress.md) bounds cohort retries for a complete
+execution prefix and treats the other retry loops separately.
+The free-index and size-class bitmap proofs cover
 their own checkout and return boundaries.
 [Free-index bitmap](free-index-stack.md) | [Size-class slot ownership](size-class-pool.md)
 

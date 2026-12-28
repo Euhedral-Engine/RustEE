@@ -144,7 +144,8 @@ initial occupied records and new claims. Each retry is covered by
 a selector edit, a possible return from the starting inventory or one
 of the two changes enabled by a new claim. A duplicate refusal has
 zero publication retries. The [system bound](banked-lifo-progress.md)
-uses all concurrent calls and does not promise that every producer wins.
+relates cohort retries to returned banked operations given complete
+execution prefixes. An individual producer can lose every race.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent

@@ -171,7 +171,11 @@ can consume part of a finite prefix even after interference ends.
 * [Pinning](../../src/pool/banked_lifo/pin.rs) retries a failed
   `try_pin_record` comparison. Each failure consumes a strictly later
   count observation. Once the count stops changing, only finitely many
-  older timestamps remain. Zero is confirmed with a current sample.
+  older timestamps remain. A zero-to-zero RMW can
+  occupy a historical gap before a newer positive publication. The
+  [root validation](banked-lifo-records.md) proves that the latest
+  selector conflicts with the sampled occupation and publication.
+  Otherwise its live structural reference would exclude that zero.
   Each candidate has finitely many pins, releases and predecessor
   payments outside these comparisons. The same finite-prefix argument
   for [claim_word](../../src/pool/banked_lifo/free_ids/proof/verus/progress.rs)
@@ -189,11 +193,13 @@ can consume part of a finite prefix even after interference ends.
 * At the [size-class entry](size-class-pool.md), `reserve_with_progress`
   and `claim_from_word` charge strong comparison failures to strictly
   later count and word observations. `scan_after_miss` uses current
-  samples of all words. In a stable interval those samples match the
-  same availability state, where the outstanding reservation requires
-  a free bit. A complete miss must have seen a nonzero word and a
-  later zero on that word. Sampling the same value again cannot
-  explain the miss.
+  samples of all words. The words are sampled
+  at separate instants. If their initial values match a single legal
+  state with the reservation, one initial word was nonzero and its
+  failed claim must have seen a later zero. Otherwise no such state
+  matches. For example, a free bit can move between words during a
+  sweep so every sample reads zero. A stable bitmap rules out both
+  explanations for a complete miss.
 
 This last composition is an execution argument using the local
 proofs. It presumes that the execution continues taking stack steps
