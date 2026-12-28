@@ -67,7 +67,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_predecessor(
         !old(records).value().debts.dom().contains((draft.instance_id(), draft.key())),
         forall|at: nat| #[trigger] old(records).value().messages.dom().contains(at) ==>
             old(records).value().messages[at].identity != Some((draft.instance_id(), draft.key())),
-        draft.value().binding.key.refs.1 == draft.instance_id(),
+        draft.paired(), draft.value().binding.key.refs.1 == draft.instance_id(),
         BackingPred::well_formed(*old(registered), old(records).value().backing),
         pin.is_some() == budget.is_some() && pin.is_some() == (install.previous != FIRST_EPOCH),
         pin.is_some() ==> {

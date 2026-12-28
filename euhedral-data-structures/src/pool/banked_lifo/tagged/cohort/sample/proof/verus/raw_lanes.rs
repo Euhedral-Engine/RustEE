@@ -59,6 +59,7 @@ impl RawLaneSnapshot {
             row.is_some() ==> row.unwrap().instance_id() == backing.0.id(),
         ensures
             right.is_some() ==> sample.holds_lane(*right.unwrap()),
+            right.is_some() ==> sample.lanes().get(right.unwrap().key()) == right.unwrap().value(),
             row.is_some() ==> sample.holds_row(*row.unwrap()),
             sample.at(anchor.root(), catalog.id()),
             sample.parked() == parked.value(),

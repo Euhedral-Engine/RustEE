@@ -19,14 +19,16 @@ use super::super::super::trusted::slot_actors::RosterAccess;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::{CohortRoots, CountWrites, EpochRegistration, RefModel};
+use super::super::super::trusted::{
+    CohortRoots, CountWrites, EpochRegistration, RefModel, SlotActor,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::super::word::UNINITIALIZED;
 use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{CohortHeld, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::verus::{advance_cohort, cohort_valid, sampled_availability};
+use super::verus::{CensusAnchor, advance_cohort, cohort_valid, sampled_availability};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::last_of;
 use core::sync::atomic::Ordering;
@@ -44,7 +46,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-use census::CensusSource;
+use census::{ActivePin, CensusSource, CohortCensus};
 #[cfg(verus_keep_ghost)]
 pub(in crate::pool::banked_lifo) use proof::census;
 
@@ -103,6 +105,70 @@ impl TaggedHead {
                 read.key(), sample.stored.value(), read.value(), &sample.stored, read,
             );
         }
+    }
+
+    /// Sample the allocator after any predecessor settlement. The sampled
+    /// head is from the same instant as all of the charged positions.
+    pub(in crate::pool::banked_lifo) proof fn allocation_census(
+        tracked &self, tracked source: CensusSource<'_>, tracked earlier: &CohortRoots::messages,
+        tracked applicant: SlotActor, tracked pin: Option<ActivePin<'_>>,
+        tracked root_credit: OpenInvariantCredit, tracked debt_credit: OpenInvariantCredit,
+        tracked actor_credit: OpenInvariantCredit, tracked record_credit: OpenInvariantCredit,
+        tracked epoch_credit: OpenInvariantCredit, tracked backing_credit: OpenInvariantCredit,
+    ) -> (tracked snapshot: (CohortRoots::messages, CohortCensus, SlotActor))
+        requires
+            self.wf(),
+            earlier.instance_id() == self.record_log_id(), earlier.value().word != UNINITIALIZED,
+            source.allows_pin(pin, self.actor_registration().0),
+            pin.is_some() ==> pin.unwrap().0.namespace() != self.namespace(),
+            applicant.instance_id() == self.actor_registration().0, applicant.value().can_sponsor_record(),
+            source.registered(self.record_registry(), self.registered_epochs(), self.actor_registration().0,
+                self.capacity(), self.namespace(), self.backing_id(), self.debt_id()),
+        ensures
+            snapshot.0.instance_id() == self.record_log_id(),
+            snapshot.2 == applicant, snapshot.1.requester_free(applicant, self.capacity()),
+            earlier.key() <= snapshot.0.key(),
+            earlier.key() == snapshot.0.key() ==> earlier.value() == snapshot.0.value(),
+            snapshot.0.value().word != UNINITIALIZED,
+            snapshot.0.value().describes_debt(self.cohort_loc()),
+            {
+                let encoding = cohort_encoding(self.capacity());
+                let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
+                exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
+                    && #[trigger] encoding.word(pair.0, pair.1) == snapshot.0.value().word
+                    && snapshot.1.at(source, head, self.capacity(), pair.0, snapshot.0)
+            },
+            snapshot.1.observes_pin(pin),
+        opens_invariants iset![self.namespace()].union(source.pin_spaces(pin))
+    {
+        let tracked invariant = self.invariant.borrow();
+        let tracked roots = self.record_roots.borrow();
+        let tracked snapshot;
+        open_atomic_invariant_in_proof!(root_credit => invariant.inner() => contents => {
+            let tracked ((tagged, (point, held)), actors) = contents;
+            let key = invariant.constant();
+            let last = last_of(point, key.8);
+            let word = point.hist().value(last);
+            let tracked records = &held.1;
+            roots.recorded_message(earlier.key(), earlier.value(), records, earlier);
+            assert(point.hist().contains_timestamp(earlier.key()));
+            assert(point.hist().value(earlier.key()) != UNINITIALIZED);
+            assert(held.0.1.value().is_some());
+            assert(point.hist().is_max_timestamp(last));
+            let tracked later = roots.read_message(last, records);
+            if earlier.key() == last {
+                roots.agree_message(last, earlier.value(), later.value(), earlier, &later);
+            }
+            let tracked debt = roots.read_debt(records, &later);
+            let tracked anchor = CensusAnchor::current(key, (point, held), &later);
+            let tracked (restored, sampled, returned) = self.collect_census(
+                source, actors, (point, held), word, anchor, &debt,
+                debt_credit, actor_credit, record_credit, epoch_credit, backing_credit, Some(applicant), pin,
+            );
+            snapshot = (later, sampled, returned.tracked_unwrap());
+            contents = ((tagged, (point, held)), restored);
+        });
+        snapshot
     }
 
     pub(in crate::pool::banked_lifo) proof fn zero_requires_root_change(
@@ -516,9 +582,9 @@ impl TaggedHead {
                     }
                     let tracked census = if census.is_some() {
                         let tracked source = census.tracked_unwrap();
-                        let tracked (restored, sampled) = self.collect_census(
+                        let tracked (restored, sampled, _) = self.collect_census(
                             source, actors, (point, held), word, messages.2, &debt,
-                            debt_credit, actor_credit, record_credit, epoch_credit, census_backing_credit);
+                            debt_credit, actor_credit, record_credit, epoch_credit, census_backing_credit, None, None);
                         actors = restored;
                         Some(sampled)
                     } else { None };

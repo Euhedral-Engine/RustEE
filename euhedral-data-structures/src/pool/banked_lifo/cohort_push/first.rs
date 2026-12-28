@@ -7,6 +7,8 @@ use super::super::dispatch::SlotCustody;
 use super::super::free_ids::{CandidateLoan, FreeIds, ceil_words};
 use super::super::link::NextLink;
 #[cfg(verus_keep_ghost)]
+use super::super::tagged::census::CensusSource;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::active_chain::RootEdit;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::cohort_actors::CohortActorEdit;
@@ -21,7 +23,9 @@ use super::super::trusted::slot_actors::RosterAccess;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::startup::BankedReady;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::{ActorPhase, RosterInvariant, create_open_invariant_credit};
+use super::super::trusted::{
+    ActorPhase, CohortRoots, RosterInvariant, create_open_invariant_credit,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::word::UNINITIALIZED;
 use super::super::{BankedLifo, END, LifoHead, NO_DEBT};
@@ -142,6 +146,7 @@ impl BankedLifo {
     #[verus_spec(pushed =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(authority): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
+            Tracked(earlier): Tracked<&CohortRoots::messages>,
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Ghost(link_ns): Ghost<int>,
             Tracked(access): Tracked<&mut RosterAccess>
             -> receipt: Tracked<FirstPush>
@@ -154,6 +159,8 @@ impl BankedLifo {
             slot < self.links@.len(), *node == self.links@[slot as int],
             expected == self.encoding.word(0, self.encoding.empty_id()), expected != UNINITIALIZED,
             authority.constant() == (self.slot_actor_id(), self.capacity()),
+            earlier.instance_id() == head.fast.tagged.record_log_id(), earlier.value().word != UNINITIALIZED,
+            head.census_ready(self, *authority),
             authority.namespace() != head.cohort_namespace(), authority.namespace() != self.backing_namespace(),
             floor.is_some() ==> self.encoding.physical_bound(1) > 0
                 && floor.unwrap().instance_id() == self.free_records.inventory_id(),
@@ -190,13 +197,27 @@ impl BankedLifo {
             self.epoch_allocation_range(*ready);
             let ghost entered = view@;
             let tracked (mut owner, actor, idle) = input;
+            let tracked source = self.push_source(head, *ready, authority, None, link_ns, entered);
+            let tracked source = CensusSource { floor, raw: Some(&idle), ..source };
+            let tracked snapshot = head.fast.tagged.allocation_census(
+                source, earlier, actor, None,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+                create_open_invariant_credit(), create_open_invariant_credit(),
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
+            let ghost key = (self.slot_actor_id(), head.fast.tagged.actor_registration().1, head.fast.tagged.history_id());
+            let ghost pair = choose|pair: (u32, usize)| self.encoding.valid(pair.0, pair.1)
+                && #[trigger] self.encoding.word(pair.0, pair.1) == snapshot.0.value().word
+                && snapshot.1.at(source, key, self.capacity(), pair.0, snapshot.0);
+            let tracked current_floor = snapshot.1.record_snapshot();
+            let tracked actor = snapshot.2;
             let tracked (charge, suspended) = self.charge_push(ready, &actor, slot, idle, create_open_invariant_credit());
             let tracked records = ready.borrow_records();
             let tracked epochs = ready.borrow_epochs();
             let tracked attempt;
         }
         let proposed = {
-            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(floor), Tracked(actor) => Tracked(attempt) }
+            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(Some(current_floor)), Tracked(actor) => Tracked(attempt) }
             self.try_allocate_record(1)
         };
         proof_decl! {
@@ -205,6 +226,9 @@ impl BankedLifo {
         }
         let Some(proposed) = proposed else {
             proof_decl! {
+                if floor.is_some() {
+                    FreeIds::compose_floors(*floor.unwrap(), *current_floor, allocation.sweep.unwrap().first);
+                }
                 let tracked idle = self.resume_push(ready, charge, suspended, create_open_invariant_credit());
                 owner.point.get_timestamp_monotonic(view@, entered);
                 owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), entered, view@);

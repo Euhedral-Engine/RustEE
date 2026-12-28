@@ -911,6 +911,7 @@ impl SizeClassPoolGroup {
             access.classes() == self.classes(), access.capacity() == self.capacity(),
             matches_ledger(access.live_entries(), self.balance()),
             self.observation().revision == self.observation().edits,
+            self.observation().checked == self.observation().revision,
             forall|class: nat| #[trigger] access.order(class) == self.observation().orders[class],
             forall|c: nat| c < self.classes() ==>
                 #[trigger] access.class_count(c) == self.balance()((c, None)),
@@ -1010,6 +1011,7 @@ impl SizeClassPoolGroup {
             ({
                 let known = Self::collect(self.observation(), workers, self.active());
                 &&& known.revision == known.edits
+                &&& known.checked == known.revision
                 &&& forall|class: nat| #[trigger] access.order(class) == known.orders[class]
             }),
             forall|key: LedgerKey| #[trigger] tally(access.live_entries(), key) == self.outstanding(workers, key),

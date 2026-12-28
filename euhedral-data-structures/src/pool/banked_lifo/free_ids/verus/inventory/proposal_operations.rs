@@ -244,6 +244,7 @@ impl Inventory {
             observed.in_first_positions(backing.1.0.value().first_positions),
             observed.complete(backing.1.0.value().rejected),
             floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), Revision::of(observed.records())),
+            floor.is_some() ==> floor.unwrap().key() == floor.unwrap().value().revision,
             proposal.is_some() ==> observed.holds(*proposal.unwrap()),
         opens_invariants [self.namespace()]
     {

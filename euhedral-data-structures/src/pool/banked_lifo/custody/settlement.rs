@@ -89,7 +89,7 @@ impl BankedLifo {
                     subject: None, checked: None, exchanged: None, birth_read: None,
                     predecessor: None, decremented: None, returned: None, discharged: None,
                 };
-                    let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None);
+                    let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None, None);
                 }
                 proof_with! { |= Tracked((held, receipt, sponsor)) }
                 ()
@@ -109,11 +109,20 @@ impl BankedLifo {
         };
         proof_decl! { let ghost check = Some((checked.0@.0, checked.0@.1, before, vs@)); }
         if before == NO_DEBT as u64 {
+            proof! {
+                if commit.is_some() {
+                    self.project_record_at(id);
+                    let initial = units.publication.value().fields.debt;
+                    assert(initial.point.hist().contains_timestamp(initial.last));
+                    assert(checked.0@.1.timestamp > initial.last);
+                    assert(checked.2.is_some() && checked.2.unwrap().matches(commit.unwrap().key()));
+                }
+            }
             return {
                 proof_decl! { let ghost trace = DebtSettlement {
                     subject, checked: check, exchanged: None, birth_read: None, predecessor, decremented: None, returned: None, discharged: None,
                 };
-                    let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None);
+                    let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, checked.2, None, None);
                 }
                 proof_with! { |= Tracked((original, receipt, sponsor)) }
                 ()
@@ -199,7 +208,7 @@ impl BankedLifo {
             let ghost trace = DebtSettlement {
                 subject, checked: check, exchanged: exchange, birth_read: born, predecessor, decremented, returned, discharged,
             };
-            let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, discharged, bitmap);
+            let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, Some(paid.5), discharged, bitmap);
         }
         proof_decl! { let tracked returned = available_actor.tracked_unwrap(); }
         proof_with! { |= Tracked((updated, receipt, returned)) }

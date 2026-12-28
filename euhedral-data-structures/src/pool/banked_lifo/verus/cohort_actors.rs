@@ -84,19 +84,24 @@ impl CohortActorEffect {
         Self { member: None, direct: None, drain: None, actor: edit.actor, idle: edit.idle, access: edit.access, enrolled: None }
     }
 
+    /// The CAS forwards one effect. Open its push installation together
+    /// with the other actor changes at the comparison's caller.
     pub(in crate::pool::banked_lifo) closed spec fn for_transition(
         self, action: CohortAction, catalog: InstanceId, capacity: u32, ordinal: nat, root: RootEffect, available: nat,
-        prior_access: Option<RosterAccess>,
+        prior_access: Option<RosterAccess>, slot: u32,
     ) -> bool {
-        self.describes(action, catalog, capacity, ordinal, root, available, prior_access)
+        &&& self.describes(action, catalog, capacity, ordinal, root, available, prior_access)
+        &&& action == CohortAction::Push ==> prior_access.unwrap().installed(self.access.unwrap(), ordinal, slot)
     }
 
     pub(in crate::pool::banked_lifo) proof fn project_transition(
         self, action: CohortAction, catalog: InstanceId, capacity: u32, ordinal: nat, root: RootEffect, available: nat,
-        prior_access: Option<RosterAccess>,
+        prior_access: Option<RosterAccess>, slot: u32,
     )
-        requires self.for_transition(action, catalog, capacity, ordinal, root, available, prior_access),
-        ensures self.describes(action, catalog, capacity, ordinal, root, available, prior_access),
+        requires self.for_transition(action, catalog, capacity, ordinal, root, available, prior_access, slot),
+        ensures
+            self.describes(action, catalog, capacity, ordinal, root, available, prior_access),
+            action == CohortAction::Push ==> prior_access.unwrap().installed(self.access.unwrap(), ordinal, slot),
     {}
 
     pub(in crate::pool::banked_lifo) open spec fn describes(
@@ -192,7 +197,6 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
             &&& right.value().is_none()
         },
     ensures
-        action == CohortAction::Push ==> edit.access.unwrap().installed(moved.1.access.unwrap(), registration.1, slot),
         moved.0.0 == actors.0 && moved.0.1.instance_id() == registration.2,
         moved.0.1.value().is_some(),
         ({
@@ -202,7 +206,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
             &&& records_order(held, registration.1, updated.available_order())
             &&& held.1.dom().len() == next.0
         }),
-        moved.1.for_transition(action, registration.0, encoding.capacity(), registration.1, root, previous.0 as nat, edit.access),
+        moved.1.for_transition(action, registration.0, encoding.capacity(), registration.1, root, previous.0 as nat, edit.access, slot),
         final(enrolled).instance_id() == old(enrolled).instance_id(),
         moved.1.enrolled.is_some() ==> moved.1.enrolled == Some((old(enrolled).value(), final(enrolled).value())),
         moved.1.enrolled.is_none() ==> final(enrolled).value() == old(enrolled).value(),

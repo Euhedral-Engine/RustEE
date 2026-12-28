@@ -27,7 +27,9 @@ use super::id_model::IdRelease;
 use super::inventory::bitmap_inventory;
 use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::FieldState;
-use super::refs_model::{DebtDraft, RecordDecrement, RecordPublication, ReferenceUnits, ref_model};
+use super::refs_model::{
+    DebtAcknowledgment, DebtDraft, RecordDecrement, RecordPublication, ReferenceUnits, ref_model,
+};
 use super::slot_actors::SlotActor;
 
 mod debt_payers;
@@ -306,7 +308,7 @@ impl DebtLedger {
         &&& forall|key: DebtKey| #[trigger] self.origins.dom().contains(key)
             ==> self.origins[key].valid(key, registry)
         &&& forall|key: DebtKey| #[trigger] self.paying.dom().contains(key)
-            ==> self.origins.get(key).is_some() && self.origins[key].units == Some(self.paying[key].units)
+            ==> self.paying[key].actor.is_some() && self.origins.get(key).is_some() && self.origins[key].units == Some(self.paying[key].units)
         &&& forall|key: DebtKey| #[trigger] self.paid.dom().contains(key)
             ==> (self.origins[key].units.is_some() == (self.paying.dom().contains(key) || self.discharged.dom().contains(key)))
     }
@@ -341,11 +343,11 @@ tokenized_state_machine! {
             #[sharding(storage_map)]
             pub seals: Map<DebtKey, DebtReleaseSeal>,
             #[sharding(storage_map)]
-            pub outstanding: Map<DebtKey, Option<ReferenceUnits>>,
+            pub outstanding: Map<DebtKey, (Option<ReferenceUnits>, ref_model::unpaid)>,
             #[sharding(storage_map)]
             pub exchanges: Map<DebtKey, ref_model::exchanges>,
             #[sharding(storage_map)]
-            pub drafts: Map<DebtKey, DebtDraft>,
+            pub drafts: Map<DebtKey, ref_model::debt_drafts>,
             #[sharding(storage_map)]
             pub actors: Map<DebtKey, FirstPositionTicket>,
         }
@@ -356,7 +358,7 @@ tokenized_state_machine! {
             &&& self.actors.dom().subset_of(self.paying.dom())
             &&& forall|key: DebtKey| #[trigger] self.paying.dom().contains(key) ==> {
                 let payment = self.paying[key];
-                &&& self.actors.dom().contains(key) == payment.actor.is_some()
+                &&& payment.actor.is_some() && self.actors.dom().contains(key)
                 &&& payment.actor.is_some() ==> position_for_payment(self.actors[key], self.backing, key, payment)
             }
             &&& forall|a: DebtKey, b: DebtKey| a != b && #[trigger] self.actors.dom().contains(a)
@@ -386,17 +388,18 @@ tokenized_state_machine! {
                     (self.state.paying.dom().contains(key) || self.state.discharged.dom().contains(key)))
             &&& forall|key: DebtKey| #[trigger] self.state.paying.dom().contains(key) ==>
                 self.committed.get(key).is_some() && self.committed[key].units == Some(self.state.paying[key].units)
-            &&& self.drafts == self.state.drafts && self.drafts.dom() == self.committed.dom()
+            &&& self.drafts.dom() == self.state.drafts.dom() && self.drafts.dom() == self.committed.dom()
             &&& forall|key: DebtKey| #[trigger] self.state.drafts.dom().contains(key) ==> {
                 let draft = self.state.drafts[key];
-                (draft.instance_id(), draft.key()) == key && draft.value() == self.committed[key].candidate
+                &&& draft.paired() && draft.original == self.drafts[key]
+                &&& (draft.instance_id(), draft.key()) == key && draft.value() == self.committed[key].candidate
             }
             &&& self.exchanges.dom().subset_of(self.committed.dom())
             &&& self.outstanding.dom() == self.committed.dom().difference(self.exchanges.dom())
             &&& forall|key: DebtKey| #[trigger] self.committed.dom().contains(key)
                 ==> self.committed[key].valid(key, self.registry)
             &&& forall|key: DebtKey| #[trigger] self.outstanding.dom().contains(key)
-                ==> self.outstanding[key] == self.committed[key].units
+                ==> self.outstanding[key] == (self.committed[key].units, self.state.drafts[key].ticket)
             &&& forall|key: DebtKey| #[trigger] self.exchanges.dom().contains(key)
                 ==> paid_matches(key, self.committed[key], self.exchanges[key])
         }
@@ -421,10 +424,10 @@ tokenized_state_machine! {
             deposit(key: DebtKey, origin: DebtOrigin, units: Option<ReferenceUnits>, draft: DebtDraft) {
                 require(!pre.state.origins.dom().contains(key));
                 require(origin.valid(key, pre.registry) && origin.units == units);
-                require((draft.instance_id(), draft.key()) == key && draft.value() == origin.candidate);
+                require(draft.paired() && (draft.instance_id(), draft.key()) == key && draft.value() == origin.candidate);
                 add committed (union)= [key => origin];
-                deposit outstanding += [key => units];
-                deposit drafts += [key => draft];
+                deposit outstanding += [key => (units, draft.ticket)];
+                deposit drafts += [key => draft.original];
                 update state = DebtLedger { origins: pre.state.origins.insert(key, origin),
                     drafts: pre.state.drafts.insert(key, draft), ..pre.state };
             }
@@ -436,11 +439,14 @@ tokenized_state_machine! {
                 have committed >= [key => origin];
                 require(!pre.state.paid.dom().contains(key));
                 require(paid_matches(key, origin, exchange));
+                require(origin.units.is_some() ==> ticket.is_some());
                 require(ticket.is_some() ==> origin.units.is_some() && position_for_payment(ticket.unwrap(),
                     pre.backing, key, PayingDebt { units: origin.units.unwrap(), actor }));
                 require(ticket.is_some() ==> forall|prior: DebtKey| #[trigger] pre.state.paying.dom().contains(prior)
                     && pre.state.paying[prior].actor.is_some() ==> pre.state.paying[prior].actor.unwrap().key() != ticket.unwrap().key());
-                withdraw outstanding -= [key => origin.units];
+                withdraw outstanding -= [key => (origin.units, pre.state.drafts[key].ticket)];
+                assert(pre.state.drafts[key].ticket.instance_id() == key.0);
+                assert(pre.state.drafts[key].ticket.element() == key.1);
                 deposit exchanges += [key => exchange];
                 let added = if origin.units.is_some() {
                     Map::empty().insert(key, PayingDebt { units: origin.units.unwrap(), actor })
@@ -534,8 +540,18 @@ tokenized_state_machine! {
             draft_for(key: DebtKey, draft: DebtDraft) {
                 require(pre.state.origins.dom().contains(key));
                 require(draft == pre.state.drafts[key]);
-                guard drafts >= [key => draft];
+                guard drafts >= [key => draft.original];
                 assert((draft.instance_id(), draft.key()) == key);
+            }
+        }
+
+        property! {
+            unpaid_at(key: DebtKey) {
+                require(pre.state.origins.dom().contains(key));
+                require(!pre.state.paid.dom().contains(key));
+                let draft = pre.state.drafts[key];
+                guard outstanding >= [key => (pre.state.origins[key].units, draft.ticket)];
+                assert(draft.ticket.instance_id() == key.0 && draft.ticket.element() == key.1);
             }
         }
 
@@ -578,7 +594,7 @@ tokenized_state_machine! {
             assert(post.actors.dom().subset_of(post.paying.dom()));
             assert forall|active: DebtKey| #[trigger] post.paying.dom().contains(active) implies {
                 let payment = post.paying[active];
-                &&& post.actors.dom().contains(active) == payment.actor.is_some()
+                &&& payment.actor.is_some() && post.actors.dom().contains(active)
                 &&& payment.actor.is_some() ==> position_for_payment(post.actors[active], post.backing, active, payment)
             } by {
                 if active == key {
@@ -631,7 +647,7 @@ impl DebtCustody {
     ) -> (tracked receipt: DebtCommitted)
         requires
             Self::inv((candidate.value().binding.key.registry, old(state).0.id(), old(state).0.backing()), *old(state)),
-            candidate.value().binding.key.refs.1 == candidate.instance_id(),
+            candidate.paired(), candidate.value().binding.key.refs.1 == candidate.instance_id(),
             commit.witnessed(candidate.value()),
             predecessor.is_some() == (commit.previous != FIRST_EPOCH),
             predecessor.is_some() ==> {
@@ -657,10 +673,10 @@ impl DebtCustody {
         };
         if state.1.value().origins.dom().contains(key) {
             let tracked original = state.0.draft_for(key, state.1.value().drafts[key], &state.1);
-            candidate.unique(original);
+            candidate.original.unique(original);
             assert(false);
         }
-        state.0.deposit(key, origin, predecessor, candidate, &mut state.1, predecessor, candidate)
+        state.0.deposit(key, origin, predecessor, candidate, &mut state.1, (predecessor, candidate.ticket), candidate.original)
     }
 
     pub(in crate::pool::banked_lifo) proof fn observe(
@@ -694,6 +710,22 @@ impl DebtCustody {
         ensures paid_matches(commit.key(), commit.value(), *paid),
     {
         state.0.payment(commit.key(), commit.value(), state.1.value().paid[commit.key()], &state.1, commit)
+    }
+
+    /// Every observer of the completed exchange can recover the winning
+    /// entry, even while its payer still holds the predecessor.
+    pub(in crate::pool::banked_lifo) proof fn acknowledged(
+        tracked state: &DebtState, key: DebtKey, tracked receipt: &DebtAcknowledgment,
+    )
+        requires
+            state.0.id() == state.1.instance_id(),
+            state.1.value().origins.dom().contains(key), receipt.matches(key),
+        ensures state.1.value().paid.dom().contains(key),
+    {
+        if !state.1.value().paid.dom().contains(key) {
+            let tracked pending = state.0.unpaid_at(key, &state.1);
+            receipt.model.excludes_unpaid(key.1, &pending.1, &receipt.paid);
+        }
     }
 
     pub(in crate::pool::banked_lifo) proof fn confirm_payment(tracked state: &DebtState, tracked payment: &DebtPayment)

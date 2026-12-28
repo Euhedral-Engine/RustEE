@@ -107,7 +107,7 @@ impl BankedLifo {
             proof_decl! { let tracked result; }
             let pushed = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(roster), Tracked(input),
-                Tracked(Some(floor)), Ghost(link_ns), Tracked(access) => Tracked(result) }
+                Tracked(&initial.stored), Tracked(Some(floor)), Ghost(link_ns), Tracked(access) => Tracked(result) }
                 self.try_first_push(head, node, slot, expected)
             };
             proof_decl! {

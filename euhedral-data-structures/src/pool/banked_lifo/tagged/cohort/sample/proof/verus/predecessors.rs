@@ -14,7 +14,7 @@ use crate::pool::banked_lifo::trusted::debt_calls::{
 };
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
-use crate::pool::banked_lifo::trusted::refs_model::RecordPublication;
+use crate::pool::banked_lifo::trusted::refs_model::{DebtAcknowledgment, RecordPublication};
 use crate::pool::banked_lifo::trusted::root_records::{CohortMessage, PublicationKey, exact_debt};
 use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, SlotActorCatalog};
 
@@ -98,7 +98,8 @@ impl PredecessorCensus {
         &&& (self.catalog, self.capacity, self.parked) == (catalog, capacity, parked)
         &&& forall|key: DebtKey| #[trigger] self.ledger().paying.dom().contains(key) ==> {
             let actor = self.ledger().paying[key].actor;
-            actor.is_some() && actor.unwrap().instance_id() == catalog ==> {
+            &&& actor.is_some() && actor.unwrap().instance_id() == catalog
+            &&& {
                 let id = actor.unwrap().key();
                 &&& id < capacity && !parked.dom().contains(id)
                 &&& self.first_positions().get(id) == Some(FirstPosition {
@@ -125,6 +126,9 @@ impl PredecessorCensus {
     )
         requires self.payers_at(catalog, capacity, parked),
         ensures
+            self.ledger().paying.dom().contains(key) ==> self.ledger().paying[key].actor.is_some()
+                && self.ledger().paying[key].actor.unwrap().instance_id() == catalog,
+            self.payment_position(key).is_some() == self.live_payment(key),
             self.payment_position(key).is_some() == (self.live_payment(key)
                 && self.ledger().paying[key].actor.is_some()
                 && self.ledger().paying[key].actor.unwrap().instance_id() == catalog),
@@ -175,18 +179,31 @@ impl PredecessorCensus {
             },
     {}
 
+    /// Only a winner for this exact committed publication excludes its
+    /// unpaid predecessor. The payer may still hold the checked-out units.
+    pub(in crate::pool::banked_lifo) open spec fn confirms(
+        self, winner: Option<&DebtAcknowledgment>, sampled: CohortRoots::messages,
+    ) -> bool {
+        let current = sampled.value();
+        winner.is_some() && current.debt.is_some() && current.identity.is_some()
+            && winner.unwrap().matches(current.identity.unwrap()) ==> {
+                &&& self.ledger().paid.dom().contains(current.identity.unwrap())
+                &&& self.root_outstanding(current).is_none()
+            }
+    }
+
     pub(super) proof fn read(
         tracked anchor: &CensusAnchor, tracked records: &bitmap_inventory::samples,
         tracked debts: &DebtInvariant, tracked current: Option<&DebtCommitted>,
         tracked history: Option<(&DebtCommitted, Option<&DebtDischarged>)>,
-        tracked payment: Option<&DebtPayment>,
+        tracked payment: Option<&DebtPayment>, tracked winner: Option<&DebtAcknowledgment>,
         tracked backing: &BackingState,
         tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors, tracked credit: OpenInvariantCredit,
     ) -> (tracked snapshot: Self)
         requires
             exact_debt(if current.is_some() { Some(*current.unwrap()) } else { None },
                 anchor.root().value(), debts.constant().1),
-            parked.instance_id() == catalog.id(),
+            parked.instance_id() == catalog.id(), backing.0.catalog() == catalog.id(),
             payment.is_some() ==> payment.unwrap().instance_id() == debts.constant().1,
             backing.0.id() == debts.constant().2 && backing.1.0.instance_id() == backing.0.id(),
             history.is_some() ==> {
@@ -199,6 +216,7 @@ impl PredecessorCensus {
             snapshot.payers_at(catalog.id(), catalog.capacity(), parked.value()),
             snapshot.first_positions() == backing.1.0.value().first_positions,
             payment.is_some() ==> snapshot.holds_payment(*payment.unwrap()),
+            snapshot.confirms(winner, anchor.root()),
             history.is_some() ==> {
                 let (origin, paid) = history.unwrap();
                 &&& snapshot.ledger().origins.get(origin.key()) == Some(origin.value())
@@ -213,7 +231,11 @@ impl PredecessorCensus {
             DebtCustody::project_ledger(&state);
             DebtCustody::unparked_payers(&state, backing, catalog, parked, state.1.value().paying.dom());
             if current.is_some() {
-                DebtCustody::confirm(&state, current.tracked_unwrap());
+                let tracked commit = current.tracked_unwrap();
+                DebtCustody::confirm(&state, commit);
+                if winner.is_some() && winner.unwrap().matches(commit.key()) {
+                    DebtCustody::acknowledged(&state, commit.key(), winner.tracked_unwrap());
+                }
             }
             if payment.is_some() {
                 DebtCustody::confirm_payment(&state, payment.tracked_unwrap());

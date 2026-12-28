@@ -288,7 +288,7 @@ impl BankedLifo {
                     }
                     &&& budget.describes(candidate.value(), candidate.key(), self.backing_id(), available, final(view)@)
                     &&& draft.instance_id() == candidate.instance_id() && draft.key() == candidate.key()
-                    &&& draft.value() == candidate.value()
+                    &&& draft.paired() && draft.value() == candidate.value()
                     &&& writes.unwrap().current(fields)
                     &&& writes.unwrap().published(&record, allocated, final(view)@, next, available, epoch, NO_DEBT)
                 } else {

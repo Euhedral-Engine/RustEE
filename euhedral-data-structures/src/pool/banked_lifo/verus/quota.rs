@@ -8,6 +8,7 @@ use super::super::BankedLifo;
 use super::super::free_ids::{FreeIds, ceil_words};
 use super::super::tagged::census::{CensusSource, CohortCensus};
 use super::CohortRoots;
+use super::backings::MemberKey;
 use super::debt_calls::DebtKey;
 use super::epoch_charges::epoch_charges;
 use super::id_model::OccupationId;
@@ -320,7 +321,10 @@ pub(in crate::pool::banked_lifo) proof fn noninstalled_charges(
         forall|index: nat| #[trigger] census.records().value().occupied.contains(index)
             && !census.proposal_origin().installed().dom().contains(index) ==> {
             let positions = census.positions(capacity, census.available());
-            exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+            &&& census.charged_outside_heads(capacity, OccupationId {
+                inventory: census.records().instance_id(), index, birth: census.records().value().occupations[index],
+            })
+            &&& exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
                 && positions[payer] == (OccupationId {
                     inventory: census.records().instance_id(), index, birth: census.records().value().occupations[index],
                 })
@@ -333,7 +337,10 @@ pub(in crate::pool::banked_lifo) proof fn noninstalled_charges(
     let rejections = rejected_positions(census, source, head, capacity, census.available().len() as u32, root);
     assert forall|index: nat| #[trigger] records.value().occupied.contains(index)
         && !origin.installed().dom().contains(index) implies {
-        exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+        &&& census.charged_outside_heads(capacity, OccupationId {
+            inventory: records.instance_id(), index, birth: records.value().occupations[index],
+        })
+        &&& exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
             && positions[payer] == (OccupationId {
                 inventory: records.instance_id(), index, birth: records.value().occupations[index],
             })
@@ -346,6 +353,8 @@ pub(in crate::pool::banked_lifo) proof fn noninstalled_charges(
                 && origin.positions()[(actor, 0nat)] == occupation;
             census.proposal_charge(source, head, capacity, root, actor);
             assert(positions.dom().contains((actor, 0nat)));
+            assert(!census.parked().dom().contains(actor));
+            assert(census.charge((actor, 0nat)) == Some(occupation));
         } else {
             let key = choose|key: RejectedKey| #[trigger] census.rejected().dom().contains(key)
                 && census.rejected()[key].binding.occupation == occupation;
@@ -358,8 +367,208 @@ pub(in crate::pool::banked_lifo) proof fn noninstalled_charges(
             assert(census.raw_lanes()[actor].occupation == occupation);
             census.charge_at(capacity, census.available(), (actor, 1nat));
             assert(positions.dom().contains((actor, 1nat)));
+            assert(!census.parked().dom().contains(actor));
+            assert(census.charge((actor, 1nat)) == Some(occupation));
         }
     }
+}
+
+/// Occupations charged to open heads use the two positions of a parked
+/// actor of that head. An admission that closes a head already accounts for
+/// the record in its member row. Its unused first position can cover the
+/// predecessor until a helper takes payment.
+impl CohortCensus {
+    pub(in crate::pool::banked_lifo) open spec fn bill(
+        self, active: Map<nat, (OccupationId, Option<OccupationId>)>,
+        closing: Map<nat, OccupationId>, payer: (nat, nat),
+    ) -> Option<OccupationId> {
+        if self.parked().dom().contains(payer.0) {
+            let head = self.parked()[payer.0];
+            if !active.dom().contains(head) {
+                None
+            } else if payer.1 == 0 {
+                Some(active[head].0)
+            } else {
+                active[head].1
+            }
+        } else if payer.1 == 0 && closing.dom().contains(payer.0) {
+            Some(closing[payer.0])
+        } else {
+            self.charge(payer)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn charged_outside_heads(
+        self, capacity: u32, occupation: OccupationId,
+    ) -> bool {
+        exists|payer: (nat, nat)| {
+            &&& payer.0 < capacity && payer.1 < 2
+            &&& !self.parked().dom().contains(payer.0)
+            &&& #[trigger] self.charge(payer) == Some(occupation)
+        }
+    }
+
+    /// Support that survives replacement of the head.
+    pub(in crate::pool::banked_lifo) open spec fn retained(self, occupation: OccupationId) -> bool {
+        let counted = self.memberships().ledger();
+        let paying = self.predecessors().ledger().paying;
+        let raw = self.raw_lanes();
+        ||| exists|actor: nat| #[trigger] raw.dom().contains(actor) && raw[actor].occupation == occupation
+        ||| exists|member: MemberKey| #[trigger] counted.dom().contains(member)
+            && counted[member].occupation() == occupation
+        ||| exists|key: DebtKey| #[trigger] paying.dom().contains(key)
+            && paying[key].units.occupation() == occupation
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn charge_retained(
+        self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId), capacity: u32,
+        root: CohortRoots::messages, occupation: OccupationId,
+    )
+        requires
+            self.at(source, head, capacity, self.available().len() as u32, root),
+            self.retained(occupation), Revision::of(self.records()).has_occupation(occupation),
+        ensures self.charged_outside_heads(capacity, occupation),
+    {
+        let counted = self.memberships().ledger();
+        let raw = self.raw_lanes();
+        if exists|actor: nat| #[trigger] raw.dom().contains(actor) && raw[actor].occupation == occupation {
+            let actor = choose|actor: nat| #[trigger] raw.dom().contains(actor) && raw[actor].occupation == occupation;
+            assert(Set::<nat>::range(0, capacity as nat).contains(actor));
+            assert(!self.parked().dom().contains(actor));
+            assert(self.charge((actor, 1nat)) == Some(occupation));
+        } else if exists|member: MemberKey| #[trigger] counted.dom().contains(member)
+            && counted[member].occupation() == occupation {
+            let member = choose|member: MemberKey| #[trigger] counted.dom().contains(member)
+                && counted[member].occupation() == occupation;
+            let actor = self.project_counted(capacity, member);
+            assert(self.charge((actor, 1nat)) == Some(occupation));
+        } else {
+            let bills = self.predecessors();
+            let paying = bills.ledger().paying;
+            let key = choose|key: DebtKey| #[trigger] paying.dom().contains(key)
+                && paying[key].units.occupation() == occupation;
+            bills.project(root, self.records(), source.debts.constant());
+            bills.project_payment_position(key, head.0, capacity, self.parked());
+            paying[key].units.project_occupation();
+            assert(bills.live_payment(key));
+            let actor = paying[key].actor.unwrap().key();
+            assert(self.charge((actor, 0nat)) == Some(occupation));
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn installed_roles(
+        self, capacity: u32, structural: Option<OccupationId>,
+        active: Map<nat, (OccupationId, Option<OccupationId>)>, closing: Map<nat, OccupationId>,
+    ) -> bool {
+        &&& structural.is_some() ==> Revision::of(self.records()).has_occupation(structural.unwrap())
+        &&& forall|actor: nat| #[trigger] closing.dom().contains(actor) ==> {
+            &&& actor < capacity && !self.parked().dom().contains(actor)
+            &&& self.charge((actor, 0nat)).is_none()
+        }
+        &&& forall|head: nat| #[trigger] active.dom().contains(head) ==> {
+            &&& head != self.head().1
+            &&& exists|actor: nat| actor < capacity && #[trigger] self.parked().get(actor) == Some(head)
+        }
+        &&& forall|index: nat| #[trigger] self.proposal_origin().installed().dom().contains(index) ==> {
+            let occupation = self.proposal_origin().installed()[index].occupation;
+            ||| Some(occupation) == structural
+            ||| self.charged_outside_heads(capacity, occupation)
+            ||| exists|actor: nat| #[trigger] closing.get(actor) == Some(occupation)
+            ||| exists|head: nat| #[trigger] active.dom().contains(head)
+                && (active[head].0 == occupation || active[head].1 == Some(occupation))
+        }
+    }
+
+    proof fn bill_occupant(
+        self, capacity: u32, structural: Option<OccupationId>, occupation: OccupationId,
+        active: Map<nat, (OccupationId, Option<OccupationId>)>, closing: Map<nat, OccupationId>,
+    ) -> (payer: (nat, nat))
+        requires
+            self.installed_roles(capacity, structural, active, closing),
+            Some(occupation) != structural,
+            self.available() == super::slot_actors::members_of(self.parked(), self.head().1),
+            self.charged_outside_heads(capacity, occupation)
+                || self.proposal_origin().installed().get(occupation.index).is_some()
+                    && self.proposal_origin().installed()[occupation.index].occupation == occupation,
+        ensures
+            payer.0 < capacity && payer.1 < 2 && !self.available().contains(payer.0),
+            self.bill(active, closing, payer) == Some(occupation),
+    {
+        if self.charged_outside_heads(capacity, occupation) {
+            choose|p: (nat, nat)| p.0 < capacity && p.1 < 2
+                && !self.parked().dom().contains(p.0) && #[trigger] self.charge(p) == Some(occupation)
+        } else if exists|actor: nat| #[trigger] closing.get(actor) == Some(occupation) {
+            let actor = choose|actor: nat| #[trigger] closing.get(actor) == Some(occupation);
+            assert(closing.dom().contains(actor));
+            (actor, 0nat)
+        } else {
+            assert(self.proposal_origin().installed().dom().contains(occupation.index));
+            let head = choose|h: nat| #[trigger] active.dom().contains(h)
+                && (active[h].0 == occupation || active[h].1 == Some(occupation));
+            let actor = choose|actor: nat| actor < capacity && #[trigger] self.parked().get(actor) == Some(head);
+            assert(self.parked()[actor] == head && !self.available().contains(actor));
+            (actor, if active[head].0 == occupation { 0nat } else { 1nat })
+        }
+    }
+}
+
+/// The requesting push holds a slot outside the available roster. Its
+/// validation pin, if present, names the structural record itself.
+pub(in crate::pool::banked_lifo) proof fn record_bills(
+    tracked census: &CohortCensus, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
+    capacity: u32, root: CohortRoots::messages, requester: Option<nat>, structural: Option<OccupationId>,
+    active: Map<nat, (OccupationId, Option<OccupationId>)>, closing: Map<nat, OccupationId>,
+) -> (bills: Map<(nat, nat), OccupationId>)
+    requires
+        census.at(source, head, capacity, census.available().len() as u32, root),
+        census.installed_roles(capacity, structural, active, closing),
+        requester.is_some() ==> {
+            let actor = requester.unwrap();
+            &&& actor < capacity && !census.parked().dom().contains(actor)
+            &&& !closing.dom().contains(actor) && census.charge((actor, 0nat)).is_none()
+            &&& census.charge((actor, 1nat)).is_some() ==> census.charge((actor, 1nat)) == structural
+        },
+    ensures
+        ({
+            let excluded = if requester.is_some() { census.available().insert(requester.unwrap()) } else { census.available() };
+            let charges = record_positions(Set::<nat>::range(0, capacity as nat).difference(excluded));
+            let spare = if structural.is_some() { Some(structural.unwrap().index) } else { None };
+            &&& bills.dom().subset_of(charges)
+            &&& covers_occupations(Revision::of(census.records()), spare, bills)
+        }),
+{
+    noninstalled_charges(census, source, head, capacity, root);
+    census.project_proposals(census.proposal_book(), capacity);
+    let records = census.records();
+    let occupied = records.value().occupied;
+    let excluded = if requester.is_some() { census.available().insert(requester.unwrap()) } else { census.available() };
+    let actors = Set::<nat>::range(0, capacity as nat).difference(excluded);
+    let allowed = record_positions(actors);
+    let spare = if structural.is_some() { Some(structural.unwrap().index) } else { None };
+    let charges = Map::new(allowed.filter(|p: (nat, nat)| census.bill(active, closing, p).is_some()),
+        |p: (nat, nat)| census.bill(active, closing, p).unwrap());
+    assert forall|index: nat| #[trigger] occupied.contains(index) && Some(index) != spare implies
+        exists|p: (nat, nat)| #[trigger] charges.dom().contains(p)
+            && charges[p] == (OccupationId {
+                inventory: records.instance_id(), index, birth: records.value().occupations[index],
+            }) by {
+        let occupation = OccupationId { inventory: records.instance_id(), index, birth: records.value().occupations[index] };
+        let roles = census.proposal_origin().installed();
+        if roles.dom().contains(index) {
+            assert(census.proposal_origin().installed_at_revision());
+            assert(roles[index].occupation == occupation);
+        } else {
+            assert(census.charged_outside_heads(capacity, occupation));
+        }
+        let payer = census.bill_occupant(capacity, structural, occupation, active, closing);
+        if Some(payer.0) == requester {
+            assert(payer.1 == 0 || payer.1 == 1);
+            assert(false);
+        }
+        record_position_present(actors, payer);
+        assert(charges.dom().contains(payer));
+    }
+    charges
 }
 
 pub(in crate::pool::banked_lifo) open spec fn covers_occupations(
@@ -495,6 +704,54 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) proof fn project_quota_layout(&self, capacity: u32)
         ensures self.quota_layout(capacity) == self.quota_layout_facts(capacity),
     {
+    }
+
+    /// A full bounded scan following this census either began at a later
+    /// revision or crossed a bitmap change. Push excludes its own reserved
+    /// actor as well as the open head's roster. Removal excludes the roster.
+    pub(in crate::pool::banked_lifo) proof fn record_miss_advanced(
+        &self, tracked census: &CohortCensus, source: CensusSource<'_>,
+        head: (InstanceId, nat, InstanceId), root: CohortRoots::messages,
+        available: u32, requester: Option<nat>, structural: Option<OccupationId>,
+        active: Map<nat, (OccupationId, Option<OccupationId>)>, closing: Map<nat, OccupationId>,
+        sweep: SweepResult,
+    )
+        requires
+            self.quota_layout(self.capacity()), 0 < available <= self.capacity(),
+            source.records == &self.free_records,
+            census.at(source, head, self.capacity(), census.available().len() as u32, root),
+            census.installed_roles(self.capacity(), structural, active, closing),
+            available == census.available().len() + (if requester.is_some() { 1int } else { 0int }),
+            requester.is_some() ==> {
+                let actor = requester.unwrap();
+                &&& actor < self.capacity() && !census.parked().dom().contains(actor)
+                &&& !closing.dom().contains(actor) && census.charge((actor, 0nat)).is_none()
+                &&& census.charge((actor, 1nat)).is_some() ==> census.charge((actor, 1nat)) == structural
+            },
+            FreeIds::follows_floor(census.records(), sweep.first),
+            sweep.witnessed(self.free_records.inventory_id(), self.encoding.physical_bound(available) as nat),
+        ensures
+            census.records().key() < sweep.first.snapshot.revision
+                || sweep.later.is_some() && census.records().key() < sweep.later.unwrap().snapshot.revision,
+    {
+        if sweep.later.is_none() && census.records().key() == sweep.first.snapshot.revision {
+            let positions = record_bills(census, source, head, self.capacity(), root, requester, structural, active, closing);
+            let excluded = if requester.is_some() { census.available().insert(requester.unwrap()) } else { census.available() };
+            let spare = if structural.is_some() { Some(structural.unwrap().index) } else { None };
+            let tracked sample = census.record_snapshot();
+            let actors = Set::<nat>::range(0, self.capacity() as nat);
+            if requester.is_some() {
+                assert(!census.available().contains(requester.unwrap()));
+                assert(actors.contains(requester.unwrap()));
+            }
+            assert(excluded.len() == available);
+            let accounts = account_live_positions(sample, spare, positions);
+            self.project_quota_layout(self.capacity());
+            self.record_prefix_has_room(available, sample, excluded, spare, accounts);
+            let bound = self.encoding.physical_bound(available) as nat;
+            let vacant = choose|id: nat| id < bound && !#[trigger] sample.value().occupied.contains(id);
+            assert(sweep.first.snapshot.occupied.contains(vacant));
+        }
     }
 
     /// A stable bounded miss contradicts the quota at the same bitmap revision

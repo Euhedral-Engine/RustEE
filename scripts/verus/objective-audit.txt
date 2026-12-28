@@ -150,6 +150,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs PinLoad obje
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs PinUpdate objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs RawRecordPin objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs RefRegion objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model/mod.rs DebtDraft objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_model/mod.rs DebtAcknowledgment objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model/mod.rs CleanBirth objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model/mod.rs RawRetainer objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_model/publication.rs RecordDecrement objective

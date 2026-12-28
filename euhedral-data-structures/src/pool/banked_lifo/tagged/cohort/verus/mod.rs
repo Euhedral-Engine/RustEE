@@ -304,6 +304,22 @@ pub(in crate::pool::banked_lifo::tagged) tracked struct CensusAnchor {
 }
 
 impl CensusAnchor {
+    /// Seal a census against the current message while the same head
+    /// invariant is open, without another read of the executable head.
+    pub(in crate::pool::banked_lifo::tagged) proof fn current(
+        key: Key, state: CohortState, tracked message: &CohortRoots::messages,
+    ) -> (tracked anchor: Self)
+        requires
+            cohort_valid(key, state),
+            message.instance_id() == key.11,
+            message.key() == last_of(state.0, key.8),
+            state.1.1.value().messages.get(message.key()) == Some(message.value()),
+            message.value().word != UNINITIALIZED,
+        ensures anchor.root() == *message,
+    {
+        Self { root: *message }
+    }
+
     pub(in crate::pool::banked_lifo::tagged) closed spec fn root(self) -> CohortRoots::messages {
         self.root
     }

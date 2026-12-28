@@ -19,6 +19,12 @@ use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 #[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
+#[cfg(verus_keep_ghost)]
 use vstd::set_lib::range_set_properties;
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
@@ -28,7 +34,7 @@ mod stack;
 #[cfg(verus_keep_ghost)]
 pub use super::trusted::free_index_construction::FreeIndexStackInitial;
 #[cfg(verus_keep_ghost)]
-use super::trusted::free_index_construction::constructor_namespaces;
+use super::trusted::free_index_construction::{WordHandles, constructor_namespaces};
 
 #[cfg(verus_keep_ghost)]
 use super::trusted::free_index_bitmap as bitmap;
@@ -58,9 +64,9 @@ use super::banked_lifo::{BankedLifo, LifoHead, StorageError};
 #[cfg(verus_keep_ghost)]
 use super::trusted::history::{advance, contiguous, last_is_unique, last_of};
 use super::trusted::{
-    FreeIndexBitmapCatalog, FreeIndexBitmapDirectory as LinkDirectory, FreeIndexBitmapInstance,
-    FreeIndexBitmapKey, FreeIndexBitmapOwners as Owners, FreeIndexBitmapState,
-    FreeIndexBitmapView as ViewSeen,
+    FreeIndexBitmapCatalog, FreeIndexBitmapDirectory as LinkDirectory, FreeIndexBitmapHandle,
+    FreeIndexBitmapInstance, FreeIndexBitmapKey, FreeIndexBitmapOwners as Owners,
+    FreeIndexBitmapState, FreeIndexBitmapView as ViewSeen,
 };
 #[cfg(verus_keep_ghost)]
 pub use bitmap::access::FreeIndexAccess;
@@ -103,6 +109,65 @@ impl FreeIndexStack {
         &&& self.record_operations_ready(startup)
         &&& padded_inner(self.head).inline_visible(startup.headed)
         &&& view.contains(startup.headed)
+    }
+
+    /// Check a proposed index against both physical owners. A bit set in
+    /// the bitmap owns that link exclusively, so it cannot occur in the chain.
+    proof fn inspect_index(
+        tracked &self, tracked head: &LifoHead, namespace: int, view: ThreadView,
+        tracked access: &mut FreeIndexAccess, tracked start: &FreeIndexStackInitial, idx: u32,
+        tracked shape: OpenInvariantCredit, tracked bitmap: OpenInvariantCredit,
+        tracked exclude: OpenInvariantCredit,
+    )
+        requires
+            self.wf(namespace), *head == padded_inner(self.head),
+            old(access).bitmap_valid(), old(access).private(),
+            self.in_use.registered(old(access).bitmap_id()), old(access).roster_id() == self.slot_actor_id(),
+            self.in_use.registers_handles(start.handles),
+        ensures
+            *final(access) == *old(access),
+            old(access).order().no_duplicates(),
+            forall|i: int| 0 <= i < old(access).order().len() ==> #[trigger] old(access).order()[i] < self.slots(),
+            old(access).order().contains(idx) ==> !old(access).checked_out(idx),
+        opens_invariants [constructor_namespaces(namespace).head.0, constructor_namespaces(namespace).bitmap]
+    {
+        let original = *access;
+        let names = constructor_namespaces(namespace);
+        access.project_bitmap();
+        let tracked mut roster = access.take_roster();
+        head.inspect_indices(&self.lifo, names.links, &mut roster, idx, None, view, shape);
+        access.put_roster(roster);
+        access.eq_from_parts(original);
+        if original.order().contains(idx) && original.checked_out(idx) {
+            let pos = choose|i: int| 0 <= i < original.order().len() && original.order()[i] == idx;
+            assert(idx < self.slots());
+            let word = (idx as usize) >> 6;
+            let bit = idx & 63;
+            bitmap::word_for_index(self.slots() as nat, idx, word, bit);
+            let cell = self.in_use.words@[word as int];
+            assert(start.handles.dom().contains(word as nat));
+            let tracked handle = start.handles.tracked_borrow(word as nat);
+            let tracked invariant = handle.0.borrow();
+            assert(*invariant == cell.invariant@@);
+            assert(cell.initial().access == access.bitmap_id());
+            assert(cell.word() == word);
+            assert(cell.namespace() == names.bitmap);
+            let key = invariant.constant();
+            open_atomic_invariant_in_proof!(bitmap => invariant.inner() => state => {
+                let tracked (point, ((mut owners, right), log)) = state;
+                access.observe_bit(idx, &right);
+                assert(set_bit(right.value(), bit));
+                let last = last_of(point, key.1);
+                let message = point.hist().thread_view(last);
+                assert(owners.value().dom().contains(bit));
+                let tracked owner = handle.1.withdraw_owner(bit, &mut owners);
+                assert(owns_write(self.link_directory(), idx as nat, owner.0, message));
+                let tracked mut roster = access.take_roster();
+                head.inspect_indices(&self.lifo, names.links, &mut roster, idx, Some(owner.0), message, exclude);
+                assert(false);
+                state = (point, ((owners, right), log));
+            });
+        }
     }
 
     /// The caller can use the shared constructor receipt after acquiring its view.
@@ -723,6 +788,7 @@ impl FreeIndexStack {
         let head = padded_inner(self.head);
         &&& head.record_operations_ready(&self.lifo, startup.lifo)
         &&& head.census_ready(&self.lifo, startup.actor_census)
+        &&& self.in_use.registers_handles(startup.handles)
     }
 
     /// The physical selector and its history identify this stack.
@@ -1129,12 +1195,12 @@ impl FreeIndexStack {
         }
         let in_use = in_use.unwrap();
         proof_decl! {
-            let tracked (bitmap_instance, bitmap_private) = rights.tracked_unwrap();
+            let tracked (bitmap_instance, bitmap_private, handles) = rights.tracked_unwrap();
             let ghost head_rosters = rosters;
             let tracked (actor_census, roster_access) = lifo.activate_actor_census_with_access(rosters, ns.actor_census);
             let tracked access = FreeIndexAccess::start(bitmap_instance, bitmap_private, roster_access, capacity, full);
             let tracked startup = FreeIndexStackInitial {
-                lifo: ready, owners: original, allocated, headed: head_view,
+                lifo: ready, owners: original, allocated, headed: head_view, handles,
                 identity: padded_inner(head).selector_identity(), bitmap: access.bitmap_id(),
                 initial_actors: headed.2@, full, head_rosters, actor_census, bitmap_owners: installed,
             };
@@ -1159,9 +1225,9 @@ impl FreeIndexStack {
 
 verus! {
 
-type WordInvariant = ObjectiveInvariant<FreeIndexBitmapKey, FreeIndexBitmapState, WordPred>;
+pub(super) type WordInvariant = ObjectiveInvariant<FreeIndexBitmapKey, FreeIndexBitmapState, WordPred>;
 
-struct WordPred;
+pub(super) struct WordPred;
 
 impl InvariantPredicate<FreeIndexBitmapKey, FreeIndexBitmapState> for WordPred {
     closed spec fn inv(key: FreeIndexBitmapKey, state: FreeIndexBitmapState) -> bool {
@@ -1194,7 +1260,7 @@ impl InvariantPredicate<FreeIndexBitmapKey, FreeIndexBitmapState> for WordPred {
 struct Word {
     atomic: PAtomicWeakU64,
     #[allow(dead_code, reason = "the bitmap invariant is used only in proofs")]
-    invariant: Tracked<WordInvariant>,
+    invariant: Tracked<FreeIndexBitmapHandle<WordInvariant>>,
     #[allow(dead_code, reason = "the link custody is used only in proofs")]
     owners: Tracked<FreeIndexBitmapInstance>,
 }
@@ -1209,43 +1275,43 @@ impl Word {
     }
 
     closed spec fn initial(&self) -> WordInitialization {
-        self.invariant@.constant().6
+        self.invariant@@.constant().6
     }
 
     closed spec fn initialized(&self, full: bool) -> bool {
         let receipt = self.initial();
         &&& receipt.full == full
-        &&& receipt.first == self.invariant@.constant().1
+        &&& receipt.first == self.invariant@@.constant().1
         &&& receipt.point.loc() == self.loc()
-        &&& receipt.point.hist().is_singleton(self.invariant@.constant().1, (receipt.bits, receipt.view))
+        &&& receipt.point.hist().is_singleton(self.invariant@@.constant().1, (receipt.bits, receipt.view))
         &&& receipt.bits == initial_value(self.width(), full)
         &&& initial_owners(receipt.owners, self.directory(), self.catalog(), self.word(), self.width(), full, receipt.view)
     }
 
     closed spec fn word(&self) -> nat {
-        self.invariant@.constant().2
+        self.invariant@@.constant().2
     }
 
     closed spec fn width(&self) -> u32 {
-        self.invariant@.constant().3
+        self.invariant@@.constant().3
     }
 
     closed spec fn directory(&self) -> LinkDirectory {
-        self.invariant@.constant().4
+        self.invariant@@.constant().4
     }
 
     closed spec fn catalog(&self) -> InstanceId {
-        self.invariant@.constant().7
+        self.invariant@@.constant().7
     }
 
     closed spec fn namespace(&self) -> int {
-        self.invariant@.namespace()
+        self.invariant@@.namespace()
     }
 
     closed spec fn wf(&self) -> bool {
-        &&& self.invariant@.constant().0 == self.loc()
-        &&& self.invariant@.constant().5 == self.owners@.id()
-        &&& self.invariant@.constant().6.first == self.invariant@.constant().1
+        &&& self.invariant@@.constant().0 == self.loc()
+        &&& self.invariant@@.constant().5 == self.owners@.id()
+        &&& self.invariant@@.constant().6.first == self.invariant@@.constant().1
     }
 }
 
@@ -1285,7 +1351,8 @@ impl Word {
             assert(matches_word(owners, directory, catalog, word, width as u32, bits, initial_view@));
         }
         let tracked invariant = WordInvariant::new(key, (point, ((resident, rights), (log_inst, log_latest))), namespace);
-        (Self { atomic, invariant: Tracked(invariant), owners: Tracked(storage) }, Tracked(initial_view))
+        let tracked shared = FreeIndexBitmapHandle::new(invariant);
+        (Self { atomic, invariant: Tracked(shared), owners: Tracked(storage) }, Tracked(initial_view))
     }
 }
 
@@ -1326,12 +1393,12 @@ impl Word {
         let mask = 1u64 << bit;
         proof_decl! { let ghost mutation; let tracked logged; }
         verus_exec_expr! {{
-            open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+            open_atomic_invariant!(self.invariant.borrow().borrow().inner() => state => {
                 let tracked (mut point, ((mut owners, rights), (log_inst, mut log))) = state;
                 let ghost before = point;
                 let (_old_bits, Ghost(event)) = self.atomic.fetch_or(mask, Ordering::Release, Tracked(view), Tracked(&mut point));
                 proof {
-                    let ghost first = self.invariant@.constant().1;
+                    let ghost first = self.invariant@@.constant().1;
                     let ghost last = last_of(before, first);
                     let ghost prev_steps = log.value().2;
                     advance(before, point, first, last, _old_bits, _old_bits | mask, event);
@@ -1401,13 +1468,13 @@ impl Word {
         proof_decl! { let ghost mutation; let tracked returned; let tracked logged; }
         let old_bits = verus_exec_expr! {{
             let result;
-            open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+            open_atomic_invariant!(self.invariant.borrow().borrow().inner() => state => {
                 let tracked (mut point, ((mut owners, rights), (log_inst, mut log))) = state;
                 let ghost before = point;
                 let (old_bits, Ghost(event)) = self.atomic.fetch_and(!mask, Ordering::AcqRel, Tracked(view), Tracked(&mut point));
                 result = old_bits;
                 proof {
-                    let ghost first = self.invariant@.constant().1;
+                    let ghost first = self.invariant@@.constant().1;
                     let ghost last = last_of(before, first);
                     let ghost prev_steps = log.value().2;
                     advance(before, point, first, last, old_bits, old_bits & !mask, event);
@@ -1459,6 +1526,14 @@ pub(super) struct Bitmap {
 }
 
 impl Bitmap {
+    closed spec fn registers_handles(&self, handles: WordHandles) -> bool {
+        forall|i: nat| i < self.words@.len() ==> {
+            &&& #[trigger] handles.dom().contains(i)
+            &&& handles[i].0@ == self.words@[i as int].invariant@@
+            &&& handles[i].1 == self.words@[i as int].owners@
+        }
+    }
+
     closed spec fn registered(&self, id: InstanceId) -> bool {
         forall|i: int| 0 <= i < self.words@.len() ==> #[trigger] self.words@[i].initial().access == id
     }
@@ -1533,13 +1608,14 @@ impl Bitmap {
     #[verus_spec(result =>
     with Ghost(namespace): Ghost<int>, Ghost(directory): Ghost<LinkDirectory>, Ghost(catalog): Ghost<InstanceId>,
         Tracked(owners): Tracked<Map<nat, SlotCustody>>, Tracked(initial): Tracked<ViewSeen>
-        -> initialized: Tracked<(ViewSeen, Option<(bitmap::access::bitmap_access::Instance, Option<bitmap::access::bitmap_access::private>)>)>
+        -> initialized: Tracked<(ViewSeen, Option<(bitmap::access::bitmap_access::Instance, Option<bitmap::access::bitmap_access::private>, WordHandles)>)>
     requires words == word_count(len as nat), len == capacity,
         bitmap::pending_owners(owners, owners, directory, catalog, 0, len as nat, full, initial@),
     ensures initialized@.0@.contains(initial@),
         initialized@.1.is_some() == result.is_ok(),
         result.is_ok() ==> {
-            let (instance, private) = initialized@.1.unwrap();
+            let (instance, private, handles) = initialized@.1.unwrap();
+            &&& result.unwrap().registers_handles(handles)
             &&& private.is_some()
             &&& private.unwrap().instance_id() == instance.id()
             &&& result.unwrap().registered(instance.id())
@@ -1568,6 +1644,7 @@ impl Bitmap {
             let tracked (Tracked(instance), Tracked(rights), Tracked(private), Tracked(_shared)) =
                 bitmap::access::bitmap_access::Instance::initialize(layout);
             let tracked mut tokens = rights;
+            let tracked mut handles: WordHandles = Map::tracked_empty();
             range_set_properties(0, word_count(len as nat));
         }
         let mut word = 0;
@@ -1578,6 +1655,11 @@ impl Bitmap {
                     private.is_some(), private.unwrap().instance_id() == instance.id(),
                     private.unwrap().value() == bitmap::access::initial_words(len as nat, full),
                     tokens.instance_id() == instance.id(),
+                    forall|i: nat| i < word ==> {
+                        &&& #[trigger] handles.dom().contains(i)
+                        &&& handles[i].0@ == in_use@[i as int].invariant@@
+                        &&& handles[i].1 == in_use@[i as int].owners@
+                    },
                     forall|i: nat| word <= i < words ==> #[trigger] tokens.dom().contains(i),
                     forall|i: nat| word <= i < words ==> #[trigger] tokens[i] == initial_value(word_width(len as nat, i), full),
                     forall|i: int| 0 <= i < word ==> #[trigger] in_use@[i].initial().access == instance.id(),
@@ -1603,9 +1685,27 @@ impl Bitmap {
                     valid_bits, full, Ghost(namespace), Ghost(word as nat), Ghost((directory, catalog)),
                     Tracked((local, right)), Tracked(view),
                 );
+                let ghost prior = handles;
+                proof {
+                    let tracked handle = cell.invariant.borrow().clone();
+                    handles.tracked_insert(word as nat, (handle, cell.owners.borrow().clone()));
+                }
                 in_use.push(cell);
                 proof {
                     view = updated;
+                    assert forall|i: nat| i <= word implies {
+                        &&& #[trigger] handles.dom().contains(i)
+                        &&& handles[i].0@ == in_use@[i as int].invariant@@
+                        &&& handles[i].1 == in_use@[i as int].owners@
+                    } by {
+                        if i < word {
+                            assert(prior.dom().contains(i));
+                            assert(handles[i] == prior[i]);
+                            assert(in_use@[i as int] == before[i as int]);
+                        } else {
+                            assert(in_use@[i as int] == cell);
+                        }
+                    }
                     assert forall|i: int| 0 <= i < in_use@.len() implies {
                         let entry = #[trigger] in_use@[i];
                         &&& entry.wf() && entry.word() == i && entry.width() == word_width(len as nat, i as nat)
@@ -1626,7 +1726,7 @@ impl Bitmap {
                 word += 1;
             }
         };
-        proof_with! { |= Tracked((view, Some((instance, private)))) }
+        proof_with! { |= Tracked((view, Some((instance, private, handles)))) }
         Ok(Self {
             words: in_use,
             capacity,
@@ -1689,6 +1789,7 @@ impl FreeIndexStack {
             },
             result.is_none() ==> {
                 &&& *final(access) == *old(access)
+                &&& old(access).private() ==> old(access).order().len() == 0
                 &&& old(access).private() ==> old(access).all_checked_out(self.slots())
                 &&& receipt@.removed().is_none()
                 &&& receipt@.checked_out_before().is_none()
@@ -1725,6 +1826,11 @@ impl FreeIndexStack {
         proof_decl! {
             let tracked (step_opt, Ghost(bitmap)) = checked_out;
             if let Some(idx) = out {
+                if initial_access.private() {
+                    access.project_bitmap();
+                    self.inspect_index(head, namespace, removed_at, access, start, idx,
+                        create_open_invariant_credit(), create_open_invariant_credit(), create_open_invariant_credit());
+                }
                 initial_access.rebalance_after_checkout(mid_access, *access, idx);
             } else {
                 if initial_access.private() {
@@ -1896,6 +2002,12 @@ impl FreeIndexStack {
         self.lifo.push(head, idx);
         proof_decl! {
             access.put_roster(roster_access);
+            if initial_access.private() {
+                access.project_bitmap();
+                let ghost first = access.order()[0];
+                self.inspect_index(head, namespace, start.headed, access, start, first,
+                    create_open_invariant_credit(), create_open_invariant_credit(), create_open_invariant_credit());
+            }
             initial_access.rebalance_after_return(mid_access, *access, idx, true);
             let tracked result = FreeIndexPush { bitmap, step: step_opt, checked, publication: Some((input, publication)) };
         }

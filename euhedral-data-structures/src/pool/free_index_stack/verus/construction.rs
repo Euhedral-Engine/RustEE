@@ -10,9 +10,14 @@ use crate::pool::banked_lifo::trusted::BankedReady;
 use crate::pool::banked_lifo::trusted::{
     InitialHeadActors, LinkOwner, RosterInvariant, RosterStartup,
 };
+use crate::pool::free_index_stack::WordInvariant;
 use crate::pool::trusted::free_index_bitmap::SlotCustody;
+use crate::pool::trusted::{FreeIndexBitmapHandle, FreeIndexBitmapInstance};
 
 verus! {
+
+/// The startup receipt retains a proof handle to each physical word.
+pub(in crate::pool) type WordHandles = Map<nat, (FreeIndexBitmapHandle<WordInvariant>, FreeIndexBitmapInstance)>;
 
 pub tracked struct FreeIndexStackInitial {
     pub(in crate::pool) tracked lifo: BankedReady,
@@ -25,6 +30,7 @@ pub tracked struct FreeIndexStackInitial {
     pub(in crate::pool) ghost allocated: ThreadView,
     pub(in crate::pool) ghost headed: ThreadView,
     pub(in crate::pool) ghost bitmap: InstanceId,
+    pub(in crate::pool) tracked handles: WordHandles,
     pub(in crate::pool) ghost identity: (CellId, InstanceId),
 }
 

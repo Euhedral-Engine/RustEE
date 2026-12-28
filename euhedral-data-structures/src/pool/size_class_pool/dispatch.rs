@@ -434,6 +434,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                         &&& receipt@.removed_stamp() == Some(e.stamp())
                         &&& old(access).scoped() && receipt@.tagged() ==>
                             final(access).observation().prior[class as nat][0] == e.slot()
+                        &&& old(access).scoped() && !receipt@.tagged()
+                            && final(access).observation().revision == final(access).observation().checked ==>
+                            !final(access).observation().orders[class as nat].contains(e.slot())
                         &&& old(access).after_pop(*final(access), e.slot() as nat, e.stamp(), class as nat, v)
                     }
                 },

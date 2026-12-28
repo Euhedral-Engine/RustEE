@@ -7,11 +7,15 @@ use super::super::encoding::FIRST_EPOCH;
 use super::super::free_ids::{CandidateLoan, FreeIds, ceil_words};
 use super::super::link::NextLink;
 #[cfg(verus_keep_ghost)]
+use super::super::tagged::census::CensusSource;
+#[cfg(verus_keep_ghost)]
 use super::super::tagged::tag;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::active_chain::{EpochRegistration, RootEdit, root_epoch};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::cohort_actors::CohortActorEdit;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_refs::{EpochLifetime, RetainOrigin};
 #[cfg(verus_keep_ghost)]
@@ -276,12 +280,34 @@ impl BankedLifo {
             } else {
                 RetainOrigin::Record(paid.count.tracked_unwrap(), &paid.support, 1)
             };
+            let tracked source = self.push_source(head, *ready, authority, None, link_ns, before);
+            let tracked idle = if id == FIRST_EPOCH { Some(paid.idle.tracked_borrow()) } else { None };
+            let tracked source = CensusSource { winner: paid.payment.borrow_acknowledgment(), floor: Some(floor), raw: idle, ..source };
+            let tracked validating = if id != FIRST_EPOCH {
+                Some((paid.count.tracked_unwrap(), paid.support.raw.tracked_borrow(), Ghost(before), create_open_invariant_credit()))
+            } else { None };
+            let tracked snapshot = head.fast.tagged.allocation_census(
+                source, &paid.observed.message, paid.actor, validating,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+                create_open_invariant_credit(), create_open_invariant_credit(),
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
+            let ghost key = (self.slot_actor_id(), head.fast.tagged.actor_registration().1, head.fast.tagged.history_id());
+            let ghost pair = choose|pair: (u32, usize)| self.encoding.valid(pair.0, pair.1)
+                && #[trigger] self.encoding.word(pair.0, pair.1) == snapshot.0.value().word
+                && snapshot.1.at(source, key, self.capacity(), pair.0, snapshot.0);
+            if snapshot.0.value().identity == paid.observed.message.value().identity
+                && snapshot.0.value().publication == paid.observed.message.value().publication
+            {
+                assert(snapshot.1.predecessors().root_outstanding(snapshot.0.value()).is_none());
+            }
+            let tracked current_floor = snapshot.1.record_snapshot();
             let tracked attempt;
         }
         let proposed = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&paid.observed.message),
             Tracked(&paid.support), Tracked(paid.count), Tracked(&origin), Tracked(&mut current),
-            Tracked(paid.actor), Tracked(Some(floor)), Ghost(link_ns) => Tracked(attempt) }
+            Tracked(snapshot.2), Tracked(Some(current_floor)), Ghost(link_ns) => Tracked(attempt) }
             self.propose_extension(head, node, slot, available, id)
         };
         proof_decl! {
@@ -291,6 +317,7 @@ impl BankedLifo {
         }
         let Some(proposed) = proposed else {
             proof_decl! {
+                FreeIds::compose_floors(*floor, *current_floor, allocation.sweep.unwrap().first);
                 let ghost active = if id == FIRST_EPOCH { None } else { Some(paid.actor.key()) };
                 let tracked released;
             }

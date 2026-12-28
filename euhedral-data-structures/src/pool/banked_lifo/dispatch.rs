@@ -19,6 +19,7 @@ use super::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
 use super::trusted::{
     ActorPhase, BankedReady, LinkOwner, RawActorRight, RosterInvariant, SlotActor,
+    create_open_invariant_credit,
 };
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, END, FROZEN};
@@ -232,6 +233,35 @@ impl BankedLifo {
 }
 
 impl LifoHead {
+    pub(in crate::pool) proof fn inspect_indices(
+        tracked &self, lifo: &BankedLifo, link_ns: int, tracked access: &mut RosterAccess,
+        slot: u32, tracked held: Option<LinkOwner>, view: ThreadView, tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.uses(lifo, link_ns), old(access).valid(), old(access).private(),
+            old(access).id() == lifo.slot_actor_id(),
+            held.is_some() ==> super::trusted::owns_write(lifo.link_directory(), slot as nat, held.unwrap(), view),
+        ensures
+            *final(access) == *old(access),
+            ({
+                let order = old(access).order(self.actor_ordinal());
+                &&& order.no_duplicates()
+                &&& forall|i: int| 0 <= i < order.len() ==> #[trigger] order[i] < lifo.capacity()
+                &&& held.is_some() ==> !order.contains(slot)
+            }),
+        opens_invariants [self.cohort_namespace()]
+    {
+        self.project_cohort(lifo, link_ns);
+        self.project_cohort_namespace();
+        self.project_actor_ordinal();
+        self.project_links(lifo, link_ns);
+        let tracked _ = self.fast.tagged.inspect_removed(access, slot, held, view, credit);
+        let order = access.order(self.actor_ordinal());
+        assert forall|i: int| 0 <= i < order.len() implies #[trigger] order[i] < lifo.capacity() by {
+            assert(lifo.link_directory().dom().contains(order[i] as nat));
+        }
+    }
+
     pub(in crate::pool) proof fn project_order(
         tracked &self, lifo: &BankedLifo, link_ns: int, tracked access: &RosterAccess,
         tracked attachment: &slot_attachment::Instance, tracked live: &slot_attachment::attached,
@@ -337,6 +367,9 @@ impl BankedLifo {
                 &&& old(access).advanced(*final(access), head.actor_ordinal(), -1int)
                 &&& old(access).scoped() && used_tagged_pop(receipt@.1@) ==>
                     final(access).observation().prior[head.actor_ordinal()][0] == result.unwrap()
+                &&& old(access).scoped() && !used_tagged_pop(receipt@.1@)
+                    && final(access).observation().revision == final(access).observation().checked ==>
+                    !final(access).observation().orders[head.actor_ordinal()].contains(result.unwrap())
                 &&& removed_tips(receipt@.1@) == (result.unwrap(), receipt@.0.unwrap().0.write.value().successor)
                 &&& self.holds_slot(result.unwrap(), receipt@.0.unwrap(),
                     ActorPhase::Returning(result.unwrap()), final(view)@)
@@ -382,13 +415,22 @@ impl BankedLifo {
         }
         let result = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(step.2.tracked_borrow()),
-            Tracked(roster), Ghost(link_ns), Tracked(access) => Tracked(outcome) }
+            Tracked(roster), Ghost(link_ns), Tracked(&mut *access) => Tracked(outcome) }
             self.pop_cohort(head)
         };
         proof_decl! {
             let ghost fallback = CohortPopFallback { word: tagged, ready: active, entered, outcome };
             let ghost popped = Popped { tagged: step, checked, fallback: Some(fallback) };
-            let tracked receipt = (outcome.custody, Ghost(popped));
+            let tracked custody = if result.is_some() && access.scoped() {
+                let tracked (owner, actor, raw) = outcome.custody.tracked_unwrap();
+                let tracked restored = head.fast.tagged.inspect_removed(
+                    access, result.unwrap(), Some(owner), view@, create_open_invariant_credit(),
+                );
+                Some((restored.tracked_unwrap(), actor, raw))
+            } else {
+                outcome.custody
+            };
+            let tracked receipt = (custody, Ghost(popped));
         }
         proof_with! { |= Tracked(receipt) }
         result

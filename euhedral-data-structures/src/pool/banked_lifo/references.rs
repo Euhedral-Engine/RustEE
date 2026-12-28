@@ -109,6 +109,7 @@ pub(super) open spec fn reference_state(key: Key, state: (AtomicPointsTo<u64>, (
         &&& lease.binding() == model.value().publication.unwrap().binding
         &&& model.value().publication.unwrap().view == model.value().start_view
         &&& lease.fields().same_publication(model.value().publication.unwrap().fields)
+        &&& lease.fields().debt.last > lease.fields().first_debt ==> model.value().paid
         &&& model.value().publication.unwrap().fields.seen(model.value().start_view)
         &&& lease.epoch_identity() == model.value().publication.unwrap().epoch
         &&& lease.owns_epoch(model.value().start_view)
@@ -251,7 +252,9 @@ impl ReferenceCount {
             held.publication.value().fields.seen(held.publication.value().view),
             lease.epoch_identity() == held.publication.value().epoch, lease.owns_epoch(view),
             lease.epoch().unwrap().reset() == held.publication.value().epoch_reset,
+            lease.fields().debt.last > lease.fields().first_debt ==> reference.1.0.value().paid,
             reference.1.0.value().region.first == held.birth,
+            reference.1.0.instance_id() == self.id(),
             reference.1.0.value().publication == Some(held.publication.value()),
     {
         let tracked (_, (ledger, (_, _))) = reference;
@@ -314,6 +317,40 @@ impl ReferenceCount {
         before.get_timestamp_monotonic(entered, ledger.value().start_view);
         assert(phase.first <= event.load_timestamp <= phase.last);
         assert(before.hist().value(event.load_timestamp) != 0);
+    }
+
+    /// While the backing ledger is open, a caller's still-held pin names
+    /// exactly one raw lane of the same physical occupation.
+    pub(super) proof fn pin_in_census(
+        tracked &self, tracked backing: &BackingState, tracked held: &ReferenceUnits,
+        view: ThreadView, tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(), held.acquired(self, view, 1), held.raw_actor().is_some(),
+            self.slot_catalog().0 == backing.1.1.0.0.id(),
+            backing.1.1.1.instance_id() == self.slot_catalog().0,
+        ensures
+            backing.1.1.1.value().get(held.raw_actor().unwrap()) ==
+                Some(RawLane::of(held.publication.value().binding, held.birth)),
+        opens_invariants [self.namespace()]
+    {
+        let tracked invariant = self.proof_invariant();
+        open_atomic_invariant_in_proof!(credit => invariant.inner() => reference => {
+            let tracked ledger = &reference.1.0;
+            let tracked model = self.model.borrow();
+            let unit = held.token.multiset().choose();
+            let actor = unit.raw.unwrap();
+            assert(held.token.multiset().count(unit) > 0);
+            model.live_refs(held.token.multiset(), held.birth, ledger, &held.token);
+            model.current_publication(held.birth, held.publication.value(), ledger, &held.publication);
+            model.observe_raw_pins(ledger);
+            assert(ledger.value().raw.dom().contains(actor));
+            let singleton = set![actor];
+            project_live_raw_lanes(&backing.1.1.0.0, &backing.1.1.1, model, ledger, singleton);
+            assert(singleton.contains(actor));
+            assert(backing.1.1.1.value().get(actor)
+                == Some(RawLane::of(ledger.value().publication.unwrap().binding, ledger.value().region.first)));
+        });
     }
 
     pub(super) proof fn agree_live(
@@ -466,7 +503,7 @@ impl ReferenceCount {
         proof_decl! { let tracked created; }
         let cell = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
-            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _, _, _, _, _) =
+            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _, _, _, _, _, _, _) =
                 RefModel::Instance::start(at, view@, debt_source, catalog, writer, None, Map::tracked_empty(), Map::tracked_empty());
             let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(at, view@);
             proof {
@@ -506,7 +543,7 @@ impl ReferenceCount {
             published@.1.value().initial_references() == count,
             published@.2.instance_id() == published@.1.instance_id(),
             published@.2.key() == published@.1.key(),
-            published@.2.value() == published@.1.value(),
+            published@.2.value() == published@.1.value(), published@.2.paired(),
             published@.0.describes(published@.1.value(), published@.1.key(),
                 backing.constant().1, (count - 1) as u32, final(vs)@),
         opens_invariants [self.namespace(), backing.namespace()]
@@ -567,7 +604,7 @@ impl ReferenceCount {
                             Some(lifetime.project_allocator(event.message_view))
                         } else { None };
                         let tracked registry = lease.registration().clone();
-                        let tracked (Tracked(token), Tracked(publication), Tracked(root), Tracked(draft), Tracked(escrow)) = self.model.borrow().publish(
+                        let tracked (Tracked(token), Tracked(publication), Tracked(root), Tracked(original), Tracked(ticket), Tracked(escrow)) = self.model.borrow().publish(
                             previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
                         );
                         units_weight(RefUnit { raw: None, birth: event.timestamp, view: event.message_view }, count as nat);
@@ -592,7 +629,7 @@ impl ReferenceCount {
                             budget = RootBudget { available: Some(units), hold: None, escrow };
                         }
                         assert(budget.describes(root.value(), root.key(), backing.constant().1, (count - 1) as u32, vs@));
-                        published = (budget, root, draft);
+                        published = (budget, root, DebtDraft { original, ticket });
                         contents = (point, (state, (writes, rejected)));
                     }
                 });

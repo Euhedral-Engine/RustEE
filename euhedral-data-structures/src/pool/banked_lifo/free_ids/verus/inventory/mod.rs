@@ -450,6 +450,7 @@ tokenized_state_machine! {
             earlier_sample(revision: nat, previous: InventorySnapshot) {
                 have samples >= [revision => previous];
                 assert(revision <= pre.current.revision);
+                assert(previous.revision == revision);
                 assert(revision == pre.current.revision ==> previous == pre.current);
                 assert(pre.current.carries_older_occupations(previous));
             }
