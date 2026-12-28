@@ -3,6 +3,7 @@
 
 use super::super::UniqueElementToken;
 use super::super::epoch_refs::epoch_refs;
+use super::super::id_model::OccupationId;
 use super::super::inventory::bitmap_inventory;
 use super::super::metadata::MetadataKey;
 use super::super::pending::{MemberIssue, MemberSpent, PendingModel};
@@ -13,6 +14,7 @@ use super::super::rejected_records::{
 use super::super::slot_actors::{
     ActorPhase, DirectRight, RawActorRight, RawLane, SlotActor, SlotActorCatalog,
 };
+use super::RecordAccount;
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
     CompletedBacking, CountDebit, DebitToken, MemberHandle, MemberId, MemberKey, MemberMode,
@@ -29,6 +31,21 @@ use vstd::tokens::InstanceId;
 verus! {
 
 impl super::backings::Instance {
+    /// A removal retains the unused escrow. Conversion would require
+    /// consuming that same birth's right, even across reuse of the slot.
+    pub(in crate::pool::banked_lifo) proof fn unconverted(
+        tracked &self, tracked census: &super::backings::census, tracked right: &ref_model::escrow_rights,
+    )
+        requires census.instance_id() == self.id(),
+        ensures !census.value().conversions.dom().contains((right.instance_id(), right.key())),
+    {
+        let key = (right.instance_id(), right.key());
+        if census.value().conversions.dom().contains(key) {
+            let tracked prior = self.hold_conversion(key, census);
+            prior.0.unused_not_converted(key.1, right, &prior.1);
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn register_account(
         tracked &self, row: super::RecordAccount, tracked census: &mut super::backings::census,
         tracked mut birth: ref_model::account_births,
@@ -54,6 +71,167 @@ impl super::backings::Instance {
         }
         self.issue_account(row, birth, census, birth)
     }
+}
+
+/// Counts freeze when the last units leave. If the last decrement
+/// included a raw pin, the actor still owns that lane until its exact
+/// bitmap occupation has returned. Reuse can then install a new birth.
+pub ghost struct RawAccounts {
+    pub rows: Map<nat, RecordAccount>,
+    pub lanes: Map<nat, RawLane>,
+    pub returns: Map<Ghost<OccupationId>, bitmap_inventory::samples>,
+}
+
+impl RawAccounts {
+    pub open spec fn returned_before(self, slot: OccupationId) -> bool {
+        exists|key: Ghost<OccupationId>| #[trigger] self.returns.dom().contains(key) && key@ == slot
+    }
+
+    pub open spec fn active(self, id: nat, actor: nat) -> bool {
+        self.rows.dom().contains(id) && self.rows[id].raw.contains(actor)
+            && !self.returned_before(self.rows[id].occupation)
+    }
+
+    pub open spec fn witnessed(self, id: nat, actor: nat) -> bool {
+        &&& self.lanes.dom().contains(actor)
+        &&& self.lanes[actor].occupation == self.rows[id].occupation
+        &&& self.lanes[actor].origin == self.rows[id].publication
+    }
+
+    pub open spec fn supported(self) -> bool {
+        &&& forall|id: nat, actor: nat| #[trigger] self.active(id, actor) ==> self.witnessed(id, actor)
+        &&& forall|id: nat, other: nat, actor: nat|
+            #[trigger] self.active(id, actor) && #[trigger] self.active(other, actor) ==> id == other
+        &&& forall|key: Ghost<OccupationId>| #[trigger] self.returns.dom().contains(key)
+            ==> key@.returned_by(self.returns[key])
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn added_pin(self, next: Self, id: nat, actor: nat)
+        requires
+            self.supported(), self.returns == next.returns,
+            self.rows.remove(id) =~= next.rows.remove(id),
+            self.rows.dom().contains(id), next.rows.dom().contains(id),
+            self.rows[id].same_birth(next.rows[id]),
+            next.rows[id].raw =~= self.rows[id].raw.insert(actor),
+            !self.lanes.dom().contains(actor), next.witnessed(id, actor),
+            next.lanes =~= self.lanes.insert(actor, next.lanes[actor]),
+        ensures next.supported(),
+    {
+        assert forall|held: nat| #[trigger] next.active(id, held) implies next.witnessed(id, held)
+            && (self.active(id, held) || !self.lanes.dom().contains(held)) by {
+            if held != actor {
+                assert(self.active(id, held));
+                assert(self.witnessed(id, held));
+            }
+        }
+        self.updated(next, id);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn reduced(self, next: Self, id: nat, actor: Option<nat>)
+        requires
+            self.supported(), self.returns == next.returns,
+            self.rows.remove(id) =~= next.rows.remove(id),
+            self.rows.dom().contains(id), next.rows.dom().contains(id),
+            self.rows[id].same_birth(next.rows[id]),
+            if actor.is_some() {
+                let held = actor.unwrap();
+                &&& self.rows[id].raw.contains(held)
+                &&& self.witnessed(id, held)
+                &&& next.rows[id].raw =~= self.rows[id].raw.remove(held)
+                &&& next.lanes == self.lanes.remove(held)
+            } else {
+                self.rows[id].raw == next.rows[id].raw && self.lanes == next.lanes
+            },
+        ensures next.supported(),
+    {
+        assert forall|held: nat| #[trigger] next.active(id, held) implies next.witnessed(id, held)
+            && (self.active(id, held) || !self.lanes.dom().contains(held)) by {
+            assert(actor != Some(held));
+            assert(self.active(id, held));
+            assert(self.witnessed(id, held));
+        }
+        assert forall|held: nat| #[trigger] next.lanes.get(held) != self.lanes.get(held) implies
+            !self.lanes.dom().contains(held) || self.active(id, held)
+                || self.returned_before(self.lanes[held].occupation) by {
+            assert(actor == Some(held));
+            if !self.returned_before(self.rows[id].occupation) {
+                assert(self.active(id, held));
+            }
+        }
+        self.updated(next, id);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn updated(self, next: Self, id: nat)
+        requires
+            self.supported(), self.returns == next.returns,
+            self.rows.remove(id) =~= next.rows.remove(id),
+            forall|actor: nat| #[trigger] next.active(id, actor) ==> next.witnessed(id, actor)
+                && (self.active(id, actor) || !self.lanes.dom().contains(actor)),
+            forall|actor: nat| #[trigger] next.lanes.get(actor) != self.lanes.get(actor)
+                ==> !self.lanes.dom().contains(actor) || self.active(id, actor)
+                    || self.returned_before(self.lanes[actor].occupation),
+        ensures next.supported(),
+    {
+        assert forall|key: nat, actor: nat| #[trigger] next.active(key, actor) && key != id
+            implies self.active(key, actor) && !next.active(id, actor) && next.witnessed(key, actor) by {
+            assert(self.rows.remove(id).get(key) == next.rows.remove(id).get(key));
+            assert(self.active(key, actor));
+            assert(self.witnessed(key, actor));
+            assert(!self.active(id, actor));
+            assert(self.lanes.get(actor) == next.lanes.get(actor));
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn returned(
+        self, next: Self, actor: nat, key: Ghost<OccupationId>, sample: bitmap_inventory::samples,
+    )
+        requires
+            self.supported(), self.rows == next.rows, self.lanes.dom().contains(actor),
+            next.lanes == self.lanes.remove(actor), self.lanes[actor].occupation.returned_by(sample),
+            key@ == self.lanes[actor].occupation, next.returns == self.returns.insert(key, sample),
+        ensures next.supported(),
+    {
+        assert(next.returns.dom().contains(key));
+        assert(next.returned_before(key@));
+        assert forall|key: nat, held: nat| #[trigger] next.active(key, held)
+            implies self.active(key, held) && next.witnessed(key, held) by {
+            if self.returned_before(self.rows[key].occupation) {
+                let prior = choose|k: Ghost<OccupationId>| #[trigger] self.returns.dom().contains(k)
+                    && k@ == self.rows[key].occupation;
+                assert(next.returns.dom().contains(prior));
+                assert(false);
+            }
+            assert(self.active(key, held));
+            assert(self.witnessed(key, held));
+            assert(held != actor);
+        }
+    }
+}
+
+impl BackingPred {
+    pub open spec fn lane_accounts(state: BackingState) -> RawAccounts {
+        RawAccounts {
+            rows: state.1.1.1.1.0.value().accounts,
+            lanes: state.1.1.1.0.value(),
+            returns: state.1.1.1.1.1,
+        }
+    }
+
+    pub closed spec fn accounted_raw(accounts: RawAccounts) -> bool {
+        accounts.supported()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn raw_accounts(state: BackingState) -> (prior: RawAccounts)
+        requires Self::accounted_raw(Self::lane_accounts(state)),
+        ensures prior == Self::lane_accounts(state), prior.supported(),
+    {
+        Self::lane_accounts(state)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn restore_raw(state: BackingState)
+        requires Self::lane_accounts(state).supported(),
+        ensures Self::accounted_raw(Self::lane_accounts(state)),
+    {}
 }
 
 impl BackingPred {
@@ -118,7 +296,8 @@ impl BackingPred {
     pub open spec fn mid_base(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.0.instance_id() == registry
         &&& Self::catalog_matches(state) && Self::accounts_rejected(state)
-        &&& state.1.1.1.1.instance_id() == registry
+        &&& state.1.1.1.1.0.instance_id() == registry
+        &&& Self::accounted_raw(Self::lane_accounts(state))
         &&& state.1.0.value().editing.is_none()
         &&& forall|member: MemberKey| #[trigger] state.1.0.value().members.dom().contains(member) ==> {
             let support = state.1.0.value().members[member];
@@ -398,7 +577,8 @@ impl BackingPred {
     ) -> (tracked member: MemberHandle)
         requires
             old(state).1.0.instance_id() == old(state).0.id(),
-            old(state).1.1.1.1.instance_id() == old(state).0.id(),
+            old(state).1.1.1.1.0.instance_id() == old(state).0.id(),
+            Self::accounted_raw(Self::lane_accounts(*old(state))),
             Self::catalog_matches(*old(state)), Self::accounts_rejected(*old(state)),
             old(state).1.0.value().editing == Some(key),
             old(state).1.0.value().entering.is_none(), Self::covered(*old(state)),
@@ -486,7 +666,12 @@ impl BackingPred {
             clean.excludes_rejection(rejected);
         }
         let ghost actor = right.key();
+        let prior = Self::raw_accounts(*state);
         let tracked idle = state.1.1.0.0.finish_raw_pin(actor, lane, right, &mut state.1.1.1.0);
+        let ghost slot = Ghost(lane.occupation);
+        state.1.1.1.1.1.tracked_insert(slot, returned.clone());
+        prior.returned(Self::lane_accounts(*state), actor, slot, *returned);
+        Self::restore_raw(*state);
         let ghost after = Self::rejected_census(*state);
         assert(before.1.get(actor) == Some(lane));
         assert(before.1[actor].origin == key);
@@ -620,7 +805,7 @@ impl BackingPred {
             receipt.is_some() == right.value().is_some(),
             receipt.is_some() ==> accounts_for(receipt.unwrap(), right.key(), right.value().unwrap(), false),
             receipt.is_some() && receipt.unwrap().1.is_none() ==>
-                old(state).1.1.1.1.value().covered(CountDebit::member_only(right.key(), right.value().unwrap())),
+                old(state).1.1.1.1.0.value().covered(CountDebit::member_only(right.key(), right.value().unwrap())),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
@@ -636,7 +821,7 @@ impl BackingPred {
             evidence.tracked_insert(key, receipt.tracked_unwrap());
             assert(evidence.dom() =~= set![key]);
         }
-        state.0.settle(key, record, evidence, &mut state.1.0, &state.1.1.1.1, right, evidence)
+        state.0.settle(key, record, evidence, &mut state.1.0, &state.1.1.1.1.0, right, evidence)
     }
 
     /// Settles the row whose unit was released: a completed row ends, a departing one counts nothing.
@@ -646,7 +831,7 @@ impl BackingPred {
         requires
             Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
             row.unit().is_some(), accounts_for(receipt, row.key(), row.unit().unwrap(), row.departing.is_some()),
-            receipt.1.is_none() ==> old(state).1.1.1.1.value().covered(CountDebit::member_only(row.key(), row.unit().unwrap())),
+            receipt.1.is_none() ==> old(state).1.1.1.1.0.value().covered(CountDebit::member_only(row.key(), row.unit().unwrap())),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row), final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
@@ -663,7 +848,7 @@ impl BackingPred {
                 MemberMode::Departing(unit, charge) => (unit, charge),
                 _ => proof_from_false(),
             };
-            let tracked direct = state.0.depart(member.key(), unit, charge, receipt, &mut state.1.0, &state.1.1.1.1, member, receipt);
+            let tracked direct = state.0.depart(member.key(), unit, charge, receipt, &mut state.1.0, &state.1.1.1.1.0, member, receipt);
             SettledRow { settled: None, direct: Some(direct) }
         }
     }
@@ -683,7 +868,7 @@ impl BackingPred {
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row),
     {
-        state.0.recorded_debit(debit.element(), &state.1.1.1.1, debit);
+        state.0.recorded_debit(debit.element(), &state.1.1.1.1.0, debit);
         Self::settle_unit(state, row, (count, None))
     }
 

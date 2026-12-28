@@ -207,7 +207,7 @@ impl MetadataVacancy {
     ) -> (tracked outcome: (Self, Option<RawActorRight>))
         requires
             self.returnable(key, view, id, Self::retirement_registry(backing)),
-            sample.instance_id() == id.inventory, sample.value().valid(),
+            sample.key() == sample.value().revision, sample.instance_id() == id.inventory, sample.value().valid(),
             sample.value().changed_birth == Some(id.birth),
             sample.value().change.is_some() && sample.value().change.unwrap().available,
             sample.value().change.unwrap().index() == id.index,

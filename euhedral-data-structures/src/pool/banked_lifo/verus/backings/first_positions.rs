@@ -6,7 +6,7 @@ use vstd::prelude::*;
 use super::super::UniqueKeyValueToken;
 use super::super::debt_calls::DebtKey;
 use super::super::id_model::OccupationId;
-use super::super::refs_model::ReferenceUnits;
+use super::super::refs_model::{EscrowRight, ReferenceUnits};
 use super::super::slot_actors::SlotActor;
 use super::{BackingKey, BackingLedger, BackingPred, BackingState, backings};
 use crate::pool::banked_lifo::custody::RootRetirement;
@@ -90,6 +90,7 @@ impl backings::Instance {
 /// head has no physical record and needs no position.
 pub(in crate::pool::banked_lifo) tracked struct RetiringRoot {
     tracked ticket: Option<FirstPositionTicket>,
+    tracked escrow: Option<EscrowRight>,
     tracked idle: Option<SlotActor>,
 }
 
@@ -102,6 +103,11 @@ impl RetiringRoot {
         self, backing: InstanceId, root: Option<ReferenceUnits>, amount: nat,
     ) -> bool {
         &&& self.ticket.is_some() == root.is_some()
+        &&& self.escrow.is_some() == root.is_some()
+        &&& root.is_some() ==> {
+            &&& self.escrow.unwrap().instance_id() == root.unwrap().publication.instance_id()
+            &&& self.escrow.unwrap().key() == root.unwrap().birth
+        }
         &&& self.idle.is_some() == root.is_none()
         &&& self.ticket.is_some() ==> {
             let held = self.ticket.unwrap();
@@ -125,14 +131,19 @@ impl RetiringRoot {
         ensures hold.actor() == actor,
             forall|backing: InstanceId, amount: nat| #[trigger] hold.protects(backing, None, amount),
     {
-        Self { ticket: None, idle: Some(actor) }
+        Self { ticket: None, idle: Some(actor), escrow: None }
     }
 
     pub(in crate::pool::banked_lifo) proof fn reserve(
         tracked backing: &mut BackingState, tracked actor: SlotActor, root: Option<ReferenceUnits>,
-        amount: nat, key: BackingKey,
+        amount: nat, key: BackingKey, tracked escrow: Option<EscrowRight>,
     ) -> (tracked hold: Self)
         requires BackingPred::inv(key, *old(backing)), actor.instance_id() == key.2, actor.value().can_pay_debt(),
+            escrow.is_some() == root.is_some(),
+            root.is_some() ==> {
+                &&& escrow.unwrap().instance_id() == root.unwrap().publication.instance_id()
+                &&& escrow.unwrap().key() == root.unwrap().birth
+            },
         ensures
             hold.actor() == actor, hold.protects(key.1, root, amount),
             BackingPred::inv(key, *final(backing)), final(backing).0 == old(backing).0,
@@ -145,7 +156,7 @@ impl RetiringRoot {
                 &mut backing.1.0, occupation, FirstPositionKind::Retiring(amount), actor,
             );
             BackingPred::seal_rejected_census(*backing);
-            Self { ticket: Some(right), idle: None }
+            Self { ticket: Some(right), idle: None, escrow }
         } else {
             Self::idle(actor)
         }
@@ -167,6 +178,8 @@ impl RetiringRoot {
         requires
             BackingPred::well_formed(*old(backing), old(backing).0.id()),
             self.protects(old(backing).0.id(), Some(root), amount),
+            receipt.publication() == (root.publication.instance_id(), root.birth),
+            receipt.returned_at().is_none() ==> old(backing).1.1.1.1.0.value().covered(receipt.principal()),
             receipt.matches_position(FirstPosition {
                 actor: self.actor(), occupation: root.publication.value().binding.occupation,
                 kind: FirstPositionKind::Retiring(amount),
@@ -177,8 +190,10 @@ impl RetiringRoot {
     {
         BackingPred::project_rejected_census(*backing);
         let tracked ticket = self.ticket.tracked_unwrap();
-        let tracked restored = backing.0.collect_retirement(ticket.key(), ticket.value(), receipt,
-            &mut backing.1.0, &mut backing.1.1.1.1, ticket, receipt);
+        receipt.project_position(ticket.value());
+        let tracked pair = (receipt, self.escrow.tracked_unwrap());
+        let tracked restored = backing.0.collect_retirement(ticket.key(), ticket.value(), pair,
+            &mut backing.1.0, &mut backing.1.1.1.1.0, ticket, pair);
         BackingPred::seal_rejected_census(*backing);
         restored
     }

@@ -8,9 +8,12 @@ use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::CohortRoots;
-use crate::pool::banked_lifo::trusted::backings::{BackingState, FirstPosition, FirstPositionKind};
+use crate::pool::banked_lifo::trusted::backings::{
+    BackingPred, BackingState, CountDebit, FirstPosition, FirstPositionKind,
+};
 use crate::pool::banked_lifo::trusted::debt_calls::{
     DebtCommitted, DebtCustody, DebtDischarged, DebtInvariant, DebtKey, DebtLedger, DebtPayment,
+    DebtState,
 };
 use crate::pool::banked_lifo::trusted::id_model::OccupationId;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
@@ -22,7 +25,7 @@ verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct PredecessorCensus {
     ghost root: CohortRoots::messages,
-    ghost records: bitmap_inventory::samples,
+    ghost records: Option<bitmap_inventory::samples>,
     ghost ledger: DebtLedger,
     ghost registry: (InstanceId, InstanceId, InstanceId),
     ghost catalog: InstanceId,
@@ -36,7 +39,7 @@ impl PredecessorCensus {
 
     pub(in crate::pool::banked_lifo) closed spec fn root(self) -> CohortRoots::messages { self.root }
 
-    pub(in crate::pool::banked_lifo) closed spec fn revision(self) -> Revision { Revision::of(self.records) }
+    pub(in crate::pool::banked_lifo) closed spec fn revision(self) -> Revision { Revision::of(self.records.unwrap()) }
 
     pub(in crate::pool::banked_lifo) open spec fn occupation(self, key: DebtKey) -> Option<OccupationId> {
         let ledger = self.ledger();
@@ -157,7 +160,13 @@ impl PredecessorCensus {
         self, root: CohortRoots::messages, records: bitmap_inventory::samples,
         registry: (InstanceId, InstanceId, InstanceId),
     ) -> bool {
-        &&& self.root == root && self.records == records && self.registry == registry
+        &&& self.selected(root, registry) && self.records == Some(records)
+    }
+
+    pub(super) closed spec fn selected(
+        self, root: CohortRoots::messages, registry: (InstanceId, InstanceId, InstanceId),
+    ) -> bool {
+        &&& self.root == root && self.registry == registry
         &&& self.ledger().registered(registry.0)
         &&& root.value().debt.is_some() ==> {
             &&& root.value().identity.is_some()
@@ -192,15 +201,84 @@ impl PredecessorCensus {
             }
     }
 
+    /// Capture every actual retirement before observing the bitmap.
+    /// A survivor has a debit in the same count registry. A final
+    /// release has a receipt for the old occupation, even after reuse.
+    proof fn capture(
+        tracked state: &DebtState, tracked backing: &BackingState, keys: Set<DebtKey>,
+    ) -> (tracked receipts: Map<DebtKey, bitmap_inventory::samples>)
+        requires
+            state.0.id() == state.1.0.instance_id(), BackingPred::well_formed(*backing, state.0.backing()),
+            keys.subset_of(state.1.0.value().discharged.dom()),
+        ensures
+            forall|key: DebtKey| #[trigger] keys.contains(key) ==> {
+                let done = state.1.0.value().discharged[key];
+                if done.bitmap_receipt().is_some() {
+                    &&& receipts.get(key) == done.bitmap_receipt()
+                    &&& done.units().occupation().returned_by(receipts[key])
+                } else {
+                    backing.1.1.1.1.0.value().covered(CountDebit::predecessor(done.units()))
+                }
+            },
+        decreases keys.len(),
+    {
+        if keys.is_empty() {
+            Map::tracked_empty()
+        } else {
+            let key = keys.choose();
+            let rest = keys.remove(key);
+            let tracked mut receipts = Self::capture(state, backing, rest);
+            let tracked seal = state.0.recorded_seal(key, &state.1.0);
+            seal.account_at(backing);
+            let tracked result = seal.clone_bitmap_sample();
+            if result.is_some() {
+                receipts.tracked_insert(key, result.tracked_unwrap());
+            }
+            assert forall|id: DebtKey| #[trigger] keys.contains(id) implies {
+                let done = state.1.0.value().discharged[id];
+                if done.bitmap_receipt().is_some() {
+                    &&& receipts.get(id) == done.bitmap_receipt()
+                    &&& done.units().occupation().returned_by(receipts[id])
+                } else {
+                    backing.1.1.1.1.0.value().covered(CountDebit::predecessor(done.units()))
+                }
+            } by {
+                if id != key { assert(rest.contains(id)); }
+            }
+            receipts
+        }
+    }
+
+    /// Both samples are under the backing guard. Reading the seals first
+    /// lets the bitmap history rule out reuse of the very same birth.
+    pub(super) proof fn attach(
+        tracked self, records: bitmap_inventory::samples, winner: Option<&DebtAcknowledgment>,
+    ) -> (tracked bound: Self)
+        requires self.pending(), self.confirms(winner, self.root()),
+        ensures
+            bound.ledger() == self.ledger(), bound.root() == self.root(),
+            bound.first_positions() == self.first_positions(),
+            bound.confirms(winner, self.root()),
+            forall|registry| #[trigger] self.selected(self.root(), registry) ==> bound.at(self.root(), records, registry),
+            forall|catalog, capacity, parked| #[trigger] self.payers_at(catalog, capacity, parked)
+                ==> bound.payers_at(catalog, capacity, parked),
+            forall|held| #[trigger] self.holds_payment(held) ==> bound.holds_payment(held),
+    {
+        Self { records: Some(records), ..self }
+    }
+
+    pub(super) closed spec fn pending(self) -> bool { self.records.is_none() }
+
     pub(super) proof fn read(
-        tracked anchor: &CensusAnchor, tracked records: &bitmap_inventory::samples,
+        tracked anchor: &CensusAnchor,
         tracked debts: &DebtInvariant, tracked current: Option<&DebtCommitted>,
         tracked history: Option<(&DebtCommitted, Option<&DebtDischarged>)>,
         tracked payment: Option<&DebtPayment>, tracked winner: Option<&DebtAcknowledgment>,
         tracked backing: &BackingState,
         tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors, tracked credit: OpenInvariantCredit,
-    ) -> (tracked snapshot: Self)
+    ) -> (tracked observed: (Self, Map<DebtKey, bitmap_inventory::samples>))
         requires
+            BackingPred::well_formed(*backing, backing.0.id()),
             exact_debt(if current.is_some() { Some(*current.unwrap()) } else { None },
                 anchor.root().value(), debts.constant().1),
             parked.instance_id() == catalog.id(), backing.0.catalog() == catalog.id(),
@@ -212,24 +290,35 @@ impl PredecessorCensus {
                 &&& paid.is_some() ==> paid.unwrap().instance_id() == debts.constant().1
             },
         ensures
-            snapshot.at(anchor.root(), *records, debts.constant()),
-            snapshot.payers_at(catalog.id(), catalog.capacity(), parked.value()),
-            snapshot.first_positions() == backing.1.0.value().first_positions,
-            payment.is_some() ==> snapshot.holds_payment(*payment.unwrap()),
-            snapshot.confirms(winner, anchor.root()),
+            observed.0.selected(anchor.root(), debts.constant()),
+            observed.0.pending(), observed.0.root() == anchor.root(),
+            forall|key: DebtKey| #[trigger] observed.0.ledger().discharged.dom().contains(key) ==> {
+                let done = observed.0.ledger().discharged[key];
+                if done.bitmap_receipt().is_some() {
+                    &&& observed.1.get(key) == done.bitmap_receipt()
+                    &&& done.units().occupation().returned_by(observed.1[key])
+                } else {
+                    backing.1.1.1.1.0.value().covered(CountDebit::predecessor(done.units()))
+                }
+            },
+            observed.0.payers_at(catalog.id(), catalog.capacity(), parked.value()),
+            observed.0.first_positions() == backing.1.0.value().first_positions,
+            payment.is_some() ==> observed.0.holds_payment(*payment.unwrap()),
+            observed.0.confirms(winner, anchor.root()),
             history.is_some() ==> {
                 let (origin, paid) = history.unwrap();
-                &&& snapshot.ledger().origins.get(origin.key()) == Some(origin.value())
+                &&& observed.0.ledger().origins.get(origin.key()) == Some(origin.value())
                 &&& paid.is_some() ==>
-                    snapshot.ledger().discharged.get(paid.unwrap().key()) == Some(paid.unwrap().value())
+                    observed.0.ledger().discharged.get(paid.unwrap().key()) == Some(paid.unwrap().value())
             },
         opens_invariants [debts.namespace()]
     {
         let root = anchor.root();
         let ghost ledger;
+        let tracked receipts;
         open_atomic_invariant_in_proof!(credit => debts.inner() => state => {
             DebtCustody::project_ledger(&state);
-            DebtCustody::unparked_payers(&state, backing, catalog, parked, state.1.value().paying.dom());
+            DebtCustody::unparked_payers(&state, backing, catalog, parked, state.1.0.value().paying.dom());
             if current.is_some() {
                 let tracked commit = current.tracked_unwrap();
                 DebtCustody::confirm(&state, commit);
@@ -247,11 +336,12 @@ impl PredecessorCensus {
                     DebtCustody::confirm_discharge(&state, paid.tracked_unwrap());
                 }
             }
-            ledger = state.1.value();
+            ledger = state.1.0.value();
+            receipts = Self::capture(&state, backing, ledger.discharged.dom());
         });
-        Self { root, records: *records, ledger, registry: debts.constant(),
+        (Self { root, records: None, ledger, registry: debts.constant(),
             catalog: catalog.id(), capacity: catalog.capacity(), parked: parked.value(),
-            positions: backing.1.0.value().first_positions }
+            positions: backing.1.0.value().first_positions }, receipts)
     }
 }
 

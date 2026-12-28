@@ -13,7 +13,7 @@ use super::inventory::{InventorySnapshot, Revision, bitmap_inventory};
 use super::refs_model::{RawRetainer, RecordDecrement};
 use super::rejected_records::{RejectedHandoff, RejectedKey, RejectedRecord, covers_handoff};
 use super::root_records::CohortCas;
-use super::slot_actors::{ParkedActors, SlotActorCatalog};
+use super::slot_actors::{ParkedActors, RawLane, SlotActorCatalog};
 use super::{SlotActor, UniqueKeyValueToken};
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -302,6 +302,22 @@ impl ProposalSample {
 
     pub(in crate::pool::banked_lifo) closed spec fn accounts(self) -> Map<nat, RecordAccount> { self.accounts }
 
+    pub(in crate::pool::banked_lifo) open spec fn lane_at(
+        self, index: nat, actor: nat, lanes: Map<nat, RawLane>,
+    ) -> bool {
+        let role = self.installed()[index];
+        &&& lanes.dom().contains(actor)
+        &&& lanes[actor].occupation == role.occupation
+        &&& Some(lanes[actor].origin) == role.publication.value().identity
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn accounts_raw(self, lanes: Map<nat, RawLane>) -> bool {
+        forall|index: nat| #[trigger] self.installed().dom().contains(index) ==> {
+            let serial = self.installed()[index].identity.key();
+            forall|actor: nat| #[trigger] self.accounts()[serial].raw.contains(actor) ==> self.lane_at(index, actor, lanes)
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn installed_at_revision(self) -> bool {
         forall|index: nat| #[trigger] self.installed().dom().contains(index) ==> {
             let role = self.installed()[index];
@@ -491,10 +507,10 @@ impl ProposalCustody {
     )
         requires
             Self::wf(*state), backing.0.id() == Self::registry(*state).2,
-            backing.1.1.1.1.instance_id() == backing.0.id(), ids.subset_of(Self::installed(*state).dom()),
+            backing.1.1.1.1.0.instance_id() == backing.0.id(), ids.subset_of(Self::installed(*state).dom()),
         ensures forall|index: nat| #[trigger] ids.contains(index) ==> {
             let role = Self::installed(*state)[index];
-            let rows = backing.1.1.1.1.value().accounts;
+            let rows = backing.1.1.1.1.0.value().accounts;
             &&& rows.dom().contains(role.identity.key())
             &&& rows[role.identity.key()].occupation == role.identity.value().0
             &&& rows[role.identity.key()].publication == role.identity.value().1
@@ -504,12 +520,12 @@ impl ProposalCustody {
         if !ids.is_empty() {
             let id = ids.choose();
             let tracked held = state.0.installed_at(id, &state.1.1);
-            backing.0.account_at(held.1.key(), held.1.value(), &backing.1.1.1.1, &held.1);
+            backing.0.account_at(held.1.key(), held.1.value(), &backing.1.1.1.1.0, &held.1);
             let rest = ids.remove(id);
             Self::installed_accounts(state, backing, rest);
             assert forall|index: nat| #[trigger] ids.contains(index) implies {
                 let role = Self::installed(*state)[index];
-                let rows = backing.1.1.1.1.value().accounts;
+                let rows = backing.1.1.1.1.0.value().accounts;
                 &&& rows.dom().contains(role.identity.key())
                 &&& rows[role.identity.key()].occupation == role.identity.value().0
                 &&& rows[role.identity.key()].publication == role.identity.value().1
@@ -528,7 +544,7 @@ impl ProposalCustody {
             proposal.is_some() ==> Self::owns(*state, *proposal.unwrap()),
             backing.0.id() == Self::registry(*state).2 && backing.1.0.instance_id() == backing.0.id(),
             sample.instance_id() == Self::registry(*state).0,
-            backing.1.1.1.1.instance_id() == backing.0.id(),
+            backing.1.1.1.1.0.instance_id() == backing.0.id(),
             Self::installed_live(*state, sample.value()),
         ensures
             sampled.records() == sample,
@@ -536,7 +552,7 @@ impl ProposalCustody {
             sampled.pending() == Self::active(*state).map_values(|row: (OccupationId, (FirstPositionTicket, bitmap_inventory::proposal_claims))| row.0),
             sampled.projects(catalog.capacity()),
             sampled.installed() == Self::installed(*state),
-            sampled.accounts() == backing.1.1.1.1.value().accounts,
+            sampled.accounts() == backing.1.1.1.1.0.value().accounts,
             sampled.in_first_positions(backing.1.0.value().first_positions),
             proposal.is_some() ==> sampled.holds(*proposal.unwrap()),
     {
@@ -575,7 +591,7 @@ impl ProposalCustody {
         assert(occupations.dom() == active.dom());
         ProposalSample {
             records: sample, book: Self::id(*state), parked: parked.value(), pending: occupations, positions,
-            installed: Self::installed(*state), accounts: backing.1.1.1.1.value().accounts,
+            installed: Self::installed(*state), accounts: backing.1.1.1.1.0.value().accounts,
         }
     }
 

@@ -326,6 +326,7 @@ impl ReferenceCount {
                             zero = None;
                             clean = None;
                         }
+                        let prior_raw = BackingPred::raw_accounts(registered);
                         returned = if charged.is_some() {
                             let tracked right = charged.tracked_unwrap();
                             assert(right == old_model.raw[actor.unwrap()]);
@@ -379,6 +380,7 @@ impl ReferenceCount {
                             None
                         } else {
                             let tracked prior = account.tracked_unwrap();
+                            registered.0.current_account(prior.key(), prior.value(), &registered.1.1.1.1.0, &prior);
                             let debit = CountDebit::for_release(prior.value().publication, amount, actor, member);
                             if member.is_some() {
                                 let assigned = member.unwrap().unit().unwrap().token.multiset();
@@ -388,7 +390,7 @@ impl ReferenceCount {
                             assert(debit.amount() + (if actor.is_some() { 1nat } else { 0nat }) == amount);
                             let tracked (Tracked(changed), Tracked(issued)) = registered.0.count_changed(
                                 prior.key(), prior.value(), super::RecordAccount::of(self.id(), state.value()),
-                                debit, &mut registered.1.1.1.1, prior);
+                                debit, &mut registered.1.1.1.1.0, prior);
                             charge = Some(issued);
                             Some(changed)
                         };
@@ -410,6 +412,10 @@ impl ReferenceCount {
                             Some(DebtCountRelease::capture(paying, caller, amount, decrement))
                         } else { None };
                         evidence = (before, point, event);
+                        if word != amount {
+                            prior_raw.reduced(BackingPred::lane_accounts(registered), account.unwrap().key(), actor);
+                            BackingPred::restore_raw(registered);
+                        }
                         BackingPred::seal_rejected_census(registered);
                         contents = (point, (state, (writes, (rejected, account))));
                     }

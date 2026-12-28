@@ -58,16 +58,16 @@ impl DebtCustody {
         tracked actor: Option<SlotActor>,
     ) -> (tracked taken: (Option<PredecessorPayment>, Option<SlotActor>, ref_model::unpaid))
         requires
-            old(state).0.id() == old(state).1.instance_id() && old(state).0.id() == commit.instance_id(),
-            !old(state).1.value().paid.dom().contains(commit.key()),
+            old(state).0.id() == old(state).1.0.instance_id() && old(state).0.id() == commit.instance_id(),
+            !old(state).1.0.value().paid.dom().contains(commit.key()),
             paid_matches(commit.key(), commit.value(), paid),
             commit.value().units.is_some() ==> actor.is_some(),
             old(backing).0.id() == old(state).0.backing(), old(backing).1.0.instance_id() == old(backing).0.id(),
             BackingPred::catalog_matches(*old(backing)), BackingPred::accounts_rejected(*old(backing)),
             actor.is_some() ==> actor.unwrap().value().can_pay_debt() && actor.unwrap().instance_id() == old(backing).0.catalog(),
         ensures
-            final(state).0 == old(state).0, final(state).1.instance_id() == old(state).1.instance_id(),
-            final(state).1.value().paid.get(commit.key()) == Some(paid),
+            final(state).0 == old(state).0, final(state).1.1 == old(state).1.1, final(state).1.0.instance_id() == old(state).1.0.instance_id(),
+            final(state).1.0.value().paid.get(commit.key()) == Some(paid),
             BackingPred::catalog_matches(*final(backing)), BackingPred::accounts_rejected(*final(backing)),
             final(backing).0 == old(backing).0 && final(backing).1.1 == old(backing).1.1,
             final(backing).1.0.instance_id() == old(backing).1.0.instance_id(),
@@ -89,7 +89,7 @@ impl DebtCustody {
                 &&& payment.snapshot() == commit.value().units.unwrap() && payment.owns_original()
                 &&& payment.actor() == actor && payment.actor().is_some()
                 &&& payment.actor().unwrap().instance_id() == old(backing).0.catalog()
-                &&& final(state).1.value().paying.get(payment.key()) == Some(PayingDebt { units: payment.snapshot(), actor })
+                &&& final(state).1.0.value().paying.get(payment.key()) == Some(PayingDebt { units: payment.snapshot(), actor })
             },
     {
         let tracked (actor, returned) = if commit.value().units.is_some() { (actor, None) } else { (None, actor) };
@@ -98,7 +98,7 @@ impl DebtCustody {
         let ghost ticket;
         if actor.is_some() {
             let tracked mut sponsor = actor.tracked_unwrap();
-            Self::exclude_owned_actor(state, backing, &mut sponsor, state.1.value().paying.dom());
+            Self::exclude_owned_actor(state, backing, &mut sponsor, state.1.0.value().paying.dom());
             let occupation = commit.value().units.unwrap().occupation();
             let tracked loan = backing.0.reserve_first_position(&mut backing.1.0,
                 occupation, FirstPositionKind::Payment(commit.key()), sponsor);
@@ -110,7 +110,7 @@ impl DebtCustody {
         BackingPred::seal_rejected_census(*backing);
 
         let tracked (Tracked(mut payments), Tracked(predecessor)) =
-            state.0.withdraw(commit.key(), commit.value(), paid, ticket, &mut state.1, commit, paid, rights);
+            state.0.withdraw(commit.key(), commit.value(), paid, ticket, &mut state.1.0, commit, paid, rights);
         let tracked checkout = if commit.value().units.is_some() {
             let tracked obligation = payments.remove(commit.key());
             Some(PredecessorPayment { units: predecessor.0.tracked_unwrap(), obligation })

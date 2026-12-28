@@ -420,6 +420,27 @@ impl CohortCensus {
             && paying[key].units.occupation() == occupation
     }
 
+    pub(in crate::pool::banked_lifo) proof fn retained_by_raw(
+        self, index: nat, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
+        capacity: u32, root: CohortRoots::messages,
+    )
+        requires
+            self.at(source, head, capacity, self.available().len() as u32, root),
+            self.proposal_origin().installed().dom().contains(index),
+            !self.proposal_origin().accounts()[self.proposal_origin().installed()[index].identity.key()].raw.is_empty(),
+        ensures self.charged_outside_heads(capacity, self.proposal_origin().installed()[index].occupation),
+    {
+        let origin = self.proposal_origin();
+        let role = origin.installed()[index];
+        let actors = origin.accounts()[role.identity.key()].raw;
+        let actor = actors.choose();
+        self.project_proposals(self.proposal_book(), capacity);
+        assert(origin.installed_at_revision());
+        assert(origin.lane_at(index, actor, self.raw_lanes()));
+        assert(self.retained(role.occupation));
+        self.charge_retained(source, head, capacity, root, role.occupation);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn charge_retained(
         self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId), capacity: u32,
         root: CohortRoots::messages, occupation: OccupationId,

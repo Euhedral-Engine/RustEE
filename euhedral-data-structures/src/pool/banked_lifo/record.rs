@@ -1061,7 +1061,7 @@ impl Record {
                             if word != NO_DEBT as u64 {
                                 assert(event.load_timestamp == previous.first_debt);
                                 assert(before.hist().get(previous.first_debt) == first.point.hist().get(first.last));
-                                if debts.1.value().paid.dom().contains(commit.key()) {
+                                if debts.1.0.value().paid.dom().contains(commit.key()) {
                                     let tracked earlier = DebtCustody::payment(&debts, commit);
                                     model.predecessor_paid(earlier.key(), earlier.value(), &ledger, earlier);
                                     assert(false);

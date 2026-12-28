@@ -486,10 +486,15 @@ impl ReferenceCount {
         BackingPred::project_rejected_census(*backing);
         let census = BackingPred::rejected_census(*backing);
         let key = (self.id(), held.birth);
-        let tracked (Tracked(ordinary), Tracked(charged)) = model.escrow(unit, actor, ledger, pinned, right);
+        backing.0.unconverted(&backing.1.1.1.1.0, &right);
+        let tracked (Tracked(ordinary), Tracked(converted), Tracked(charged)) = model.escrow(unit, actor, ledger, pinned, right);
+        let tracked pair = (model.clone(), converted);
+        backing.0.record_conversion(key, pair, &mut backing.1.1.1.1.0, pair);
+        let prior_raw = BackingPred::raw_accounts(*backing);
         let tracked prior = account.tracked_unwrap();
+        backing.0.current_account(prior.key(), prior.value(), &backing.1.1.1.1.0, &prior);
         let tracked (Tracked(changed), _) = backing.0.count_changed(prior.key(), prior.value(),
-            RecordAccount::of(self.id(), ledger.value()), CountDebit::unchanged(prior.value()), &mut backing.1.1.1.1, prior);
+            RecordAccount::of(self.id(), ledger.value()), CountDebit::unchanged(prior.value()), &mut backing.1.1.1.1.0, prior);
         let tracked next_account = Some(changed);
         held.token.insert(ordinary);
         let ordinary_unit = RefUnit { raw: None, ..unit };
@@ -506,6 +511,8 @@ impl ReferenceCount {
         let lane = RawLane::of(held.publication.value().binding, held.birth);
         catalog.observed_raw_lane(actor, Some(lane), &charged, &backing.1.1.1.0);
         let tracked ready = catalog.finish_raw_pin(actor, lane, charged, &mut backing.1.1.1.0);
+        prior_raw.reduced(BackingPred::lane_accounts(*backing), prior.key(), Some(actor));
+        BackingPred::restore_raw(*backing);
         let next = BackingPred::rejected_census(*backing);
         assert(next.1.remove(actor) =~= census.1.remove(actor));
         update_rejected_lanes(census, next, key, Some(actor));
@@ -533,7 +540,7 @@ impl ReferenceCount {
         proof_decl! { let tracked created; }
         let cell = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
-            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _, _, _, _, _, _, _, _) =
+            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _, _, _, _, _, _, _, _, _) =
                 RefModel::Instance::start(at, view@, debt_source, catalog, writer, None, Map::tracked_empty(), Map::tracked_empty());
             let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(at, view@);
             proof {
@@ -661,9 +668,12 @@ impl ReferenceCount {
                         assert(budget.describes(root.value(), root.key(), backing.constant().1, (count - 1) as u32, vs@));
                         published = (budget, root, DebtDraft { original, ticket });
                         BackingPred::project_rejected_census(registered);
+                        let prior_raw = BackingPred::raw_accounts(registered);
                         let tracked account = Some(registered.0.register_account(
-                            RecordAccount::of(self.id(), state.value()), &mut registered.1.1.1.1, birth,
+                            RecordAccount::of(self.id(), state.value()), &mut registered.1.1.1.1.0, birth,
                         ));
+                        prior_raw.updated(BackingPred::lane_accounts(registered), account.unwrap().key());
+                        BackingPred::restore_raw(registered);
                         BackingPred::seal_rejected_census(registered);
                         contents = (point, (state, (writes, (rejected, account))));
                     }
@@ -885,13 +895,17 @@ impl ReferenceCount {
                         }
                         catalog.observed_raw_lane(id, None, &raw, &registered.1.1.1.0);
                         let lane = RawLane::of(state.value().publication.unwrap().binding, region.first);
+                        let prior_raw = BackingPred::raw_accounts(registered);
                         let tracked charged = catalog.start_raw_pin(id, actor.value(), lane,
                             actor, raw, &mut registered.1.1.1.0);
                         let tracked (Tracked(unit), Tracked(publication)) = model.take(region, charged, &mut state, charged);
                         let tracked prior = account.tracked_unwrap();
+                        registered.0.current_account(prior.key(), prior.value(), &registered.1.1.1.1.0, &prior);
                         let tracked (Tracked(changed), _) = registered.0.count_changed(prior.key(), prior.value(),
-                            RecordAccount::of(self.id(), state.value()), CountDebit::unchanged(prior.value()), &mut registered.1.1.1.1, prior);
+                            RecordAccount::of(self.id(), state.value()), CountDebit::unchanged(prior.value()), &mut registered.1.1.1.1.0, prior);
                         account = Some(changed);
+                        prior_raw.added_pin(BackingPred::lane_accounts(registered), prior.key(), id);
+                        BackingPred::restore_raw(registered);
                         if rejected.is_some() {
                             let tracked row = rejected.tracked_unwrap();
                             model.observe_rejected_raw(&state);

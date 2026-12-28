@@ -28,10 +28,39 @@ pub(in crate::pool::banked_lifo) tracked struct RootRetirement {
     ghost released: u64,
     ghost decrement: RecordDecrement,
     tracked returned: Option<bitmap_inventory::samples>,
+    tracked structural: Option<DebitToken>,
 }
 
 impl RootRetirement {
+    pub closed spec fn publication(self) -> (InstanceId, nat) { self.decrement.subject.0 }
+    pub closed spec fn occupation(self) -> crate::pool::banked_lifo::trusted::id_model::OccupationId {
+        self.decrement.subject.1.binding.occupation
+    }
+    pub closed spec fn returned_at(self) -> Option<bitmap_inventory::samples> { self.returned }
+    pub closed spec fn principal(self) -> CountDebit { CountDebit::structural(self.publication(), self.amount()) }
+    pub closed spec fn amount(self) -> nat { self.principal }
+
+    pub(in crate::pool::banked_lifo) proof fn returned(tracked &self)
+        -> (tracked result: &bitmap_inventory::samples)
+        requires self.returned_at().is_some(),
+        ensures *result == self.returned_at().unwrap(),
+    { self.returned.tracked_borrow() }
+
+    /// A joint release can also pay the operation's member unit. Only
+    /// its ordinary structural component covers this root's principal.
+    pub closed spec fn structural(self) -> Option<DebitToken> { self.structural }
+
+    pub open spec fn debited(self) -> bool {
+        &&& self.structural().is_some() == self.returned_at().is_none()
+        &&& self.structural().is_some() ==> {
+            let debit = self.structural().unwrap().element();
+            &&& debit.publication == self.publication()
+            &&& debit.principal >= self.amount()
+        }
+    }
+
     pub closed spec fn matches_position(self, position: FirstPosition) -> bool {
+        &&& self.debited()
         &&& position.actor == self.sponsor
         &&& position.kind == FirstPositionKind::Retiring(self.principal)
         &&& position.occupation == self.decrement.subject.1.binding.occupation
@@ -40,9 +69,19 @@ impl RootRetirement {
         &&& self.returned.is_some() ==> position.occupation.returned_by(self.returned.unwrap())
     }
 
+    pub(in crate::pool::banked_lifo) proof fn project_position(&self, position: FirstPosition)
+        requires self.matches_position(position),
+        ensures
+            self.debited(),
+            position.occupation == self.occupation(),
+            position.kind == FirstPositionKind::Retiring(self.amount()),
+            self.principal() == CountDebit::structural(self.publication(), self.amount()),
+            self.returned_at().is_some() ==> self.occupation().returned_by(self.returned_at().unwrap()),
+    {}
+
     pub(in crate::pool::banked_lifo::custody::retirement) proof fn finish(
         lifo: &BankedLifo, tracked backing: &BackingInvariant, tracked credit: OpenInvariantCredit, tracked retiring: Option<(RetiringRoot, Ghost<nat>)>,
-        tracked returned: Option<bitmap_inventory::samples>, units: ReferenceUnits,
+        tracked returned: Option<bitmap_inventory::samples>, tracked debit: Option<DebitToken>, units: ReferenceUnits,
         decrement: RecordDecrement, refs: u64, entered: ThreadView, id: usize,
     ) -> (tracked actor: Option<SlotActor>)
         requires
@@ -51,10 +90,16 @@ impl RootRetirement {
                 let (hold, amount) = retiring.unwrap();
                 &&& hold.protects(lifo.backing_id(), Some(units), amount@)
                 &&& 0 < amount@ <= refs
+                &&& returned.is_none() ==> {
+                    &&& debit.is_some() && debit.unwrap().instance_id() == lifo.backing_id()
+                    &&& debit.unwrap().element().publication == decrement.subject.0
+                    &&& debit.unwrap().element().principal >= amount@
+                }
             },
             decrement.subject == ((units.publication.instance_id(), units.birth), units.publication.value()),
             decrement.witnessed(lifo.records@[id as int].ref_count(), refs, entered),
             returned.is_some() == (decrement.before == refs),
+            returned.is_some() ==> debit.is_none(),
             returned.is_some() ==> units.publication.value().binding.occupation.returned_by(returned.unwrap()),
         ensures actor.is_some() == retiring.is_some(),
             retiring.is_some() ==> actor.unwrap() == retiring.unwrap().0.actor(),
@@ -63,11 +108,17 @@ impl RootRetirement {
         if retiring.is_some() {
             let tracked (hold, amount) = retiring.tracked_unwrap();
             let tracked receipt = Self {
-                sponsor: hold.actor(), principal: amount@, released: refs, decrement, returned,
+                sponsor: hold.actor(), principal: amount@, released: refs, decrement, returned, structural: debit,
             };
             let tracked restored;
             open_atomic_invariant_in_proof!(credit => backing.inner() => registered => {
                 BackingPred::opened(backing.constant(), &registered);
+                if receipt.returned_at().is_none() {
+                    let tracked paid = receipt.structural.tracked_borrow();
+                    registered.0.recorded_debit(paid.element(), &registered.1.1.1.1.0, paid);
+                    assert(registered.1.1.1.1.0.value().covered(receipt.principal()));
+                }
+                assert(receipt.debited());
                 restored = hold.settle(&mut registered, receipt, units, amount@);
             });
             Some(restored)
@@ -110,11 +161,11 @@ impl DebtReleaseSeal {
         requires BackingPred::well_formed(*backing, backing.0.id()), self.charged(backing.0.id()),
         ensures
             self.bitmap_sample().is_some() ==> self.done().units().occupation().returned_by(self.bitmap_sample().unwrap()),
-            self.bitmap_sample().is_none() ==> backing.1.1.1.1.value().covered(CountDebit::predecessor(self.done().units())),
+            self.bitmap_sample().is_none() ==> backing.1.1.1.1.0.value().covered(CountDebit::predecessor(self.done().units())),
     {
         if self.charge.is_some() {
             let tracked debit = self.charge.tracked_borrow();
-            backing.0.recorded_debit(debit.element(), &backing.1.1.1.1, debit);
+            backing.0.recorded_debit(debit.element(), &backing.1.1.1.1.0, debit);
         }
     }
 

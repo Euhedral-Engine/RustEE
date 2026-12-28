@@ -73,6 +73,9 @@ impl BankedLifo {
                 &&& unspent.is_none() && payment.is_none()
                 &&& hold.protects(self.backing_id(), held, amount@)
                 &&& 0 < amount@ <= refs <= amount@ + 1
+                &&& actor.is_some() ==> amount@ < refs
+                &&& row.is_some() && row.unwrap().unit().is_some()
+                    ==> amount@ + row.unwrap().unit().unwrap().token.multiset().len() <= refs
             },
             // The row of the released unit, completed or departing, settles inside this release: a row with no record
             // holds no unit, so it is inert and settles at once; otherwise a decrement that leaves
@@ -281,7 +284,7 @@ impl BankedLifo {
                     Some(done)
                 } else { settled };
                 let tracked restored = RootRetirement::finish(self, self.backing.borrow(), create_open_invariant_credit(), retiring,
-                    Some(returned.1.clone()), units, decrement, refs, entered_release, id);
+                    Some(returned.1.clone()), None, units, decrement, refs, entered_release, id);
                 let tracked result = (Ghost((Some(decrement), returned_at)), ready_right,
                     Some(returned.1), released.3, released.4, returned.2, debt_release, settled, restored);
             }
@@ -309,7 +312,7 @@ impl BankedLifo {
                 Some(done)
             } else { settled };
             let tracked restored = RootRetirement::finish(self, self.backing.borrow(), create_open_invariant_credit(), retiring,
-                None, units, decrement, refs, entered_release, id);
+                None, released.8, units, decrement, refs, entered_release, id);
             let tracked result = (Ghost((Some(decrement), None)), released.2, None, released.3, released.4, Ghost(None), debt_release, settled, restored);
         }
         proof_with! { |= Tracked(result) }

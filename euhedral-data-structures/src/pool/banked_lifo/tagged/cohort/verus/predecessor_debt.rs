@@ -3,7 +3,7 @@
 
 use crate::pool::banked_lifo::encoding::FIRST_EPOCH;
 use crate::pool::banked_lifo::references::ReferenceCount;
-use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState};
+use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState, DebtLink};
 use crate::pool::banked_lifo::trusted::debt_calls::{DebtCommitted, DebtInstall};
 use crate::pool::banked_lifo::trusted::refs_model::{
     DebtDraft, EscrowRight, ReferenceUnits, carries_raw,
@@ -54,7 +54,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_predecessor(
     tracked pin: Option<(&ReferenceCount, ReferenceUnits)>, tracked escrow: Option<EscrowRight>,
     tracked catalog: Option<&SlotActorCatalog>, install: DebtInstall, tracked debt_credit: OpenInvariantCredit,
     tracked escrow_credit: OpenInvariantCredit,
-) -> (tracked settled: (DebtCommitted, Option<RawActorRight>))
+) -> (tracked settled: (DebtCommitted, Option<RawActorRight>, DebtLink))
     requires
         old(records).instance_id() == roots.id(),
         (debts.constant().0, debts.constant().1) == (draft.value().binding.key.registry, old(records).value().debt_registry),
@@ -89,6 +89,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_predecessor(
         },
     ensures
         final(records).instance_id() == roots.id(),
+        settled.2.instance_id() == debts.constant().2, settled.2.value() == debts.constant().1,
         settled.0.key() == (draft.instance_id(), draft.key()), settled.0.instance_id() == debts.constant().1,
         settled.0.value().installed(), settled.0.value().candidate == draft.value(),
         settled.0.value().install == install, settled.0.value().view == install.finished,
@@ -118,8 +119,8 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_predecessor(
     } else {
         (None, None)
     };
-    let tracked committed = commit_predecessor(debt_credit, debts, roots, records, draft, budget, units, install);
-    (committed, idle)
+    let tracked (committed, link) = commit_predecessor(debt_credit, debts, roots, records, draft, budget, units, install);
+    (committed, idle, link)
 }
 
 } // verus!

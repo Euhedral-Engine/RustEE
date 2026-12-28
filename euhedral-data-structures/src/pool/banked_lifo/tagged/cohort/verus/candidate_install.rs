@@ -12,7 +12,7 @@ use crate::pool::banked_lifo::trusted::backings::{
 use crate::pool::banked_lifo::trusted::cohort_actors::{
     CohortActorEdit, CohortActorEffect, move_cohort_actors,
 };
-use crate::pool::banked_lifo::trusted::refs_model::ReferenceUnits;
+use crate::pool::banked_lifo::trusted::refs_model::{EscrowRight, ReferenceUnits};
 use crate::pool::banked_lifo::trusted::root_records::{CohortAction, CohortCas, CohortMessage};
 use crate::pool::banked_lifo::trusted::slot_actor_custody::HeldActors;
 use crate::pool::banked_lifo::trusted::slot_actors::{records_order, registered_roster};
@@ -56,10 +56,15 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     raw: Option<nat>, backing_key: BackingKey, backing_ns: int, effect: RootEffect,
     prior_chain: RootChain, updated: RootChain,
     tracked actors: HeldActors, tracked ready_actor: Option<RawActorRight>,
-    tracked actor_credit: OpenInvariantCredit, tracked clearing: Option<SlotActor>, retired: Option<ReferenceUnits>,
+    tracked actor_credit: OpenInvariantCredit, tracked clearing: Option<SlotActor>, retired: Option<ReferenceUnits>, tracked escrow: Option<EscrowRight>,
 ) -> (tracked moved: (HeldActors, CohortActorEffect, Option<RetiringRoot>))
     requires
         edit.actor.is_none(),
+        escrow.is_some() == retired.is_some(),
+        retired.is_some() ==> {
+            &&& escrow.unwrap().instance_id() == retired.unwrap().publication.instance_id()
+            &&& escrow.unwrap().key() == retired.unwrap().birth
+        },
         clearing.is_some() == (action == CohortAction::Clear),
         clearing.is_some() ==> clearing.unwrap().instance_id() == backing_key.2 && clearing.unwrap().value().can_pay_debt(),
         BackingPred::mid_formed(*old(backing), backing_key.1),
@@ -201,7 +206,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     let tracked sponsor = if clearing.is_some() { clearing } else { installed };
     let tracked hold = if sponsor.is_some() {
         Some(RetiringRoot::reserve(backing, sponsor.tracked_unwrap(), retired,
-            previous.0 as nat + 1, backing_key))
+            previous.0 as nat + 1, backing_key, escrow))
     } else { None };
     (actors, moved, hold)
 }

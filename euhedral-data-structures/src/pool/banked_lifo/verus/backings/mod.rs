@@ -9,7 +9,7 @@ use vstd::tokens::InstanceId;
 
 use super::epoch_refs::{EpochIdentity, epoch_refs};
 use super::id_model::OccupationId;
-use super::inventory::bitmap_inventory;
+use super::inventory::{Revision, bitmap_inventory};
 use super::metadata::MetadataKey;
 use super::pending::{MemberIssue, MemberSpent, PendingModel};
 use super::refs_model::{
@@ -36,6 +36,8 @@ euhedral_weak_memory::objective_tokens!(backings {
     rejected_handoffs,
     first_tickets,
     census,
+    debt_start,
+    debt_link,
     accounts,
     identities,
     debits
@@ -358,13 +360,114 @@ impl AccountBook {
     }
 }
 
+/// Units issued by one installed head. The physical publication starts
+/// with one ordinary reference per available slot and one for the root.
+/// A pop reserves one, a drain takes the rest. Replacing the head with
+/// a push additionally converts the winning raw pin into an ordinary unit.
+pub ghost struct RootAllocation {
+    pub publication: (InstanceId, nat),
+    pub occupation: OccupationId,
+    pub initial: nat,
+    pub available: nat,
+    pub pops: Set<MemberKey>,
+    pub drain: Option<(MemberKey, nat)>,
+}
+
+impl RootAllocation {
+    pub open spec fn drained(self) -> nat {
+        if self.drain.is_some() { self.drain.unwrap().1 } else { 0nat }
+    }
+
+    pub open spec fn valid(self) -> bool {
+        &&& self.available + self.pops.len() + self.drained() + 1 == self.initial
+        &&& forall|key: MemberKey| #[trigger] self.pops.contains(key) ==> key.member != MemberId::Drain
+        &&& self.drain.is_some() ==> self.available == 0 && self.drain.unwrap().0.member == MemberId::Drain
+            && self.drain.unwrap().1 > 0
+    }
+
+    pub open spec fn principal(self, extended: bool) -> nat {
+        self.available + if extended { 2nat } else { 1nat }
+    }
+
+    pub open spec fn start(row: RecordAccount, available: nat) -> Self {
+        Self {
+            publication: row.publication, occupation: row.occupation, initial: row.initial,
+            available, pops: Set::empty(), drain: None,
+        }
+    }
+
+    pub open spec fn after_admission(self, key: MemberKey) -> Self {
+        if key.member == MemberId::Drain {
+            Self { available: 0, drain: Some((key, self.available)), ..self }
+        } else {
+            Self { available: (self.available - 1) as nat, pops: self.pops.insert(key), ..self }
+        }
+    }
+
+    pub open spec fn recipients(self) -> Set<MemberKey> {
+        if self.drain.is_some() { self.pops.insert(self.drain.unwrap().0) } else { self.pops }
+    }
+
+    pub open spec fn owed(self, key: MemberKey) -> CountDebit {
+        let amount = if key.member == MemberId::Drain { self.drained() } else { 1nat };
+        CountDebit { publication: self.publication, principal: 0, member: Some((key, amount)) }
+    }
+
+    pub proof fn installed(row: RecordAccount, available: nat)
+        requires row.initial == available + 1,
+        ensures Self::start(row, available).valid(), Self::start(row, available).recipients().is_empty(),
+    {}
+
+    pub proof fn issue(self, key: MemberKey)
+        requires self.valid(), self.available > 0, !self.recipients().contains(key),
+        ensures
+            self.after_admission(key).valid(),
+            self.after_admission(key).recipients() == self.recipients().insert(key),
+            forall|member: MemberKey| #[trigger] self.recipients().contains(member)
+                ==> self.after_admission(key).owed(member) == self.owed(member),
+            self.after_admission(key).owed(key).member == Some((key,
+                if key.member == MemberId::Drain { self.available } else { 1nat })),
+    {
+        assert(self.drain.is_none());
+        assert(self.pops.insert(key).len() == self.pops.len() + 1);
+    }
+
+    /// Once the principal and every original assignment are paid, a
+    /// positive count can only come from raw pins. The same bound holds
+    /// for the last positive count frozen until the bitmap return.
+    pub proof fn retained_by_raw(self, row: RecordAccount, paid: PaidUnits, extended: bool)
+        requires
+            self.valid(), row.publication == self.publication, row.occupation == self.occupation,
+            row.initial == self.initial, row.escrowed ==> extended,
+            row.count > 0, row.count + paid.amount() <= row.allowance(),
+            paid.principal >= self.principal(extended),
+            forall|key: MemberKey| #[trigger] self.recipients().contains(key) ==> paid.covers(self.owed(key)),
+        ensures !row.raw.is_empty(),
+    {
+        assert(self.pops.subset_of(paid.popped)) by {
+            assert forall|key: MemberKey| self.pops.contains(key) implies #[trigger] paid.popped.contains(key) by {
+                assert(self.recipients().contains(key));
+                assert(paid.covers(self.owed(key)));
+            }
+        }
+        super::lemma_len_subset(self.pops, paid.popped);
+        if self.drain.is_some() {
+            let key = self.drain.unwrap().0;
+            assert(self.recipients().contains(key));
+            assert(paid.covers(self.owed(key)));
+        }
+        assert(paid.drained >= self.drained());
+        assert(row.raw.len() > 0);
+    }
+}
 pub ghost struct AccountBook {
     pub paid: Map<(InstanceId, nat), PaidUnits>,
     pub next_account: nat,
     pub serials: Map<(InstanceId, nat), nat>,
     pub originals: Map<(InstanceId, nat), ref_model::account_births>,
+    pub conversions: Map<(InstanceId, nat), (ref_model::Instance, ref_model::converted)>,
     pub next_retirement: nat,
-    pub retired_roots: Map<nat, RootRetirement>,
+    pub retired_roots: Map<nat, (RootRetirement, ref_model::escrow_rights)>,
     pub accounts: Map<nat, RecordAccount>,
 }
 
@@ -588,10 +691,13 @@ pub open spec fn released_for(released: ReleasedBacking, handle: MemberHandle) -
     }
 }
 
-pub type BackingState = (backings::Instance, (backings::state, ((SlotActorCatalog, EnrolledActors), (RawLaneCensus, backings::census))));
+pub type BackingState = (backings::Instance, (backings::state, ((SlotActorCatalog, EnrolledActors), (RawLaneCensus, (backings::census, Map<Ghost<OccupationId>, bitmap_inventory::samples>)))));
 pub type BackingKey = (InstanceId, InstanceId, InstanceId);
 
 pub struct BackingPred;
+
+pub type DebtStart = (backings::Instance, backings::debt_start);
+pub type DebtLink = backings::debt_link;
 
 pub type BackingInvariant = ObjectiveInvariant<BackingKey, BackingState, BackingPred>;
 
@@ -607,19 +713,22 @@ impl BackingPred {
     pub(in crate::pool::banked_lifo) proof fn initialize(
         budget: InstanceId, namespace: int, tracked catalog: SlotActorCatalog, tracked raw: RawLaneCensus,
         tracked enrolled: EnrolledActors,
-    ) -> (tracked registry: BackingInvariant)
+    ) -> (tracked created: (BackingInvariant, DebtStart))
         requires raw.instance_id() == catalog.id(), raw.value().is_empty(),
             enrolled.instance_id() == catalog.id(), enrolled.value().is_empty(),
-        ensures registry.constant().0 == budget, registry.constant().2 == catalog.id(), registry.namespace() == namespace,
+        ensures created.0.constant().0 == budget, created.0.constant().2 == catalog.id(), created.0.namespace() == namespace,
+            created.1.0.id() == created.0.constant().1, created.1.1.instance_id() == created.1.0.id(),
     {
-        let tracked (Tracked(instance), Tracked(ledger), Tracked(census), _, _, _, _, _, _, _, _, _, _, _, _, _) =
+        let tracked (Tracked(instance), Tracked(ledger), Tracked(census), Tracked(start), _, _, _, _, _, _, _, _, _, _, _, _, _, _) =
             backings::Instance::new(budget, catalog.id(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
-                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
-        let tracked state = (instance, (ledger, ((catalog, enrolled), (raw, census))));
+        let tracked right = (instance.clone(), start.tracked_unwrap());
+        let tracked state = (instance, (ledger, ((catalog, enrolled), (raw, (census, Map::tracked_empty())))));
         Self::seal_rejected_census(state);
-        ObjectiveInvariant::new((budget, id, catalog.id()), state, namespace)
+        Self::restore_raw(state);
+        (ObjectiveInvariant::new((budget, id, catalog.id()), state, namespace), right)
     }
 }
 
@@ -636,10 +745,16 @@ tokenized_state_machine! {
             pub state: BackingLedger,
             #[sharding(variable)]
             pub census: AccountBook,
+            #[sharding(option)]
+            pub debt_start: Option<()>,
+            #[sharding(persistent_option)]
+            pub debt_link: Option<InstanceId>,
             #[sharding(map)]
             pub accounts: Map<nat, RecordAccount>,
             #[sharding(storage_map)]
             pub births: Map<(InstanceId, nat), ref_model::account_births>,
+            #[sharding(storage_map)]
+            pub conversions: Map<(InstanceId, nat), (ref_model::Instance, ref_model::converted)>,
             #[sharding(persistent_map)]
             pub identities: Map<nat, (OccupationId, (InstanceId, nat))>,
             #[sharding(persistent_set)]
@@ -687,7 +802,7 @@ tokenized_state_machine! {
             #[sharding(storage_map)]
             pub first_actors: Map<nat, SlotActor>,
             #[sharding(storage_map)]
-            pub retired_roots: Map<nat, RootRetirement>,
+            pub retired_roots: Map<nat, (RootRetirement, ref_model::escrow_rights)>,
         }
 
         #[invariant]
@@ -748,12 +863,15 @@ tokenized_state_machine! {
         init! {
             new(budget: InstanceId, catalog: InstanceId) {
                 init budget = budget;
+                init debt_start = Some(());
+                init debt_link = None;
                 init catalog = catalog;
                 init accounts = Map::empty();
                 init births = Map::empty();
+                init conversions = Map::empty();
                 init identities = Map::empty();
                 init debits = Set::empty();
-                init census = AccountBook { next_account: 0, next_retirement: 0, retired_roots: Map::empty(), paid: Map::empty(), serials: Map::empty(), originals: Map::empty(), accounts: Map::empty() };
+                init census = AccountBook { next_account: 0, next_retirement: 0, retired_roots: Map::empty(), conversions: Map::empty(), paid: Map::empty(), serials: Map::empty(), originals: Map::empty(), accounts: Map::empty() };
                 init state = BackingLedger { assigned: Map::empty(), retired: Map::empty(), rights: Map::empty(), roles: Map::empty(), members: Map::empty(), departing: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, entering: None, rejected: Map::empty(),
                     rejected_origins: Map::empty(), rejected_edits: Map::empty(), retiring_raw: Map::empty(),
                     retired_rejections: Map::empty(), first_positions: Map::empty(),
@@ -780,6 +898,29 @@ tokenized_state_machine! {
                 init first_tickets = Map::empty();
                 init first_actors = Map::empty();
                 init retired_roots = Map::empty();
+            }
+        }
+
+        #[invariant]
+        pub fn one_registry(&self) -> bool {
+            self.debt_start.is_some() == self.debt_link.is_none()
+        }
+
+        transition! {
+            register_debt(registry: InstanceId) {
+                remove debt_start -= Some(());
+                add debt_link (union)= Some(registry);
+            }
+        }
+
+        #[inductive(register_debt)]
+        fn register_debt_inductive(pre: Self, post: Self, registry: InstanceId) {}
+
+        property! {
+            same_registry(a: InstanceId, b: InstanceId) {
+                have debt_link >= Some(a);
+                have debt_link >= Some(b);
+                assert(a == b);
             }
         }
 
@@ -813,12 +954,47 @@ tokenized_state_machine! {
                 assert(origin == (pre.census.accounts[id].occupation, pre.census.accounts[id].publication));
                 assert(pre.census.paid.dom().contains(origin.1));
                 assert(pre.census.accounts[id].count > 0);
+                assert(pre.census.accounts[id].escrowed ==> pre.census.conversions.dom().contains(origin.1));
                 assert(pre.census.accounts[id].count + pre.census.paid[origin.1].amount() <= pre.census.accounts[id].allowance());
             }
         }
 
         #[inductive(identify_account)]
         fn identify_account_inductive(pre: Self, post: Self, id: nat, row: RecordAccount) {}
+
+        #[invariant]
+        pub fn actual_conversions(&self) -> bool {
+            &&& self.census.conversions == self.conversions
+            &&& forall|key: (InstanceId, nat)| #[trigger] self.conversions.dom().contains(key) ==> {
+                let (model, receipt) = self.conversions[key];
+                model.id() == key.0 && receipt.instance_id() == key.0 && receipt.element() == key.1
+            }
+            &&& forall|id: nat| #[trigger] self.accounts.dom().contains(id)
+                && self.accounts[id].escrowed ==> self.conversions.dom().contains(self.accounts[id].publication)
+        }
+
+        property! {
+            hold_conversion(key: (InstanceId, nat)) {
+                require(pre.census.conversions.dom().contains(key));
+                let pair = pre.census.conversions[key];
+                guard conversions >= [key => pair];
+                assert(pair.0.id() == key.0 && pair.1.instance_id() == key.0 && pair.1.element() == key.1);
+            }
+        }
+
+        transition! {
+            record_conversion(key: (InstanceId, nat), pair: (ref_model::Instance, ref_model::converted)) {
+                require(!pre.census.conversions.dom().contains(key));
+                require(pair.0.id() == key.0 && pair.1.instance_id() == key.0 && pair.1.element() == key.1);
+                deposit conversions += [key => pair];
+                update census = AccountBook { conversions: pre.census.conversions.insert(key, pair), ..pre.census };
+            }
+        }
+
+        #[inductive(record_conversion)]
+        fn record_conversion_inductive(pre: Self, post: Self, key: (InstanceId, nat), pair: (ref_model::Instance, ref_model::converted)) {
+            assert(post.census.conversions =~= post.conversions);
+        }
 
         #[invariant]
         pub fn one_account_per_publication(&self) -> bool {
@@ -881,6 +1057,7 @@ tokenized_state_machine! {
         transition! {
             count_changed(id: nat, row: RecordAccount, next: RecordAccount, debit: CountDebit) {
                 require(debit.reflected(row, next));
+                require(next.escrowed && !row.escrowed ==> pre.census.conversions.dom().contains(row.publication));
                 require(row.same_birth(next) && row.count > 0 && next.count > 0);
                 remove accounts -= [id => row];
                 add accounts += [id => next];
@@ -1051,29 +1228,58 @@ tokenized_state_machine! {
         #[invariant]
         pub fn retired_receipts(&self) -> bool {
             &&& self.census.retired_roots == self.retired_roots
-            &&& forall|key: nat| #[trigger] self.census.retired_roots.dom().contains(key) ==>
-                key < self.census.next_retirement
+            &&& forall|key: nat| #[trigger] self.census.retired_roots.dom().contains(key) ==> {
+                let (receipt, right) = self.census.retired_roots[key];
+                &&& key < self.census.next_retirement
+                &&& receipt.debited()
+                &&& (right.instance_id(), right.key()) == receipt.publication()
+                &&& if receipt.returned_at().is_some() {
+                    receipt.occupation().returned_by(receipt.returned_at().unwrap())
+                } else { self.census.covered(receipt.principal()) }
+            }
         }
 
         transition! {
-            collect_retirement(id: nat, position: FirstPosition, receipt: RootRetirement) {
+            collect_retirement(id: nat, position: FirstPosition, pair: (RootRetirement, ref_model::escrow_rights)) {
+                let receipt = pair.0;
+                let right = pair.1;
+                require((right.instance_id(), right.key()) == receipt.publication());
+                require(receipt.returned_at().is_some()
+                    ==> receipt.occupation().returned_by(receipt.returned_at().unwrap()));
+                require(receipt.returned_at().is_none() ==> pre.census.covered(receipt.principal()));
                 require(position.kind is Retiring);
                 require(receipt.matches_position(position));
+                require(receipt.debited());
                 remove first_tickets -= [id => position];
                 withdraw first_actors -= [id => position.actor];
                 let serial = pre.census.next_retirement;
                 assert(!pre.census.retired_roots.dom().contains(serial));
-                deposit retired_roots += [serial => receipt];
+                deposit retired_roots += [serial => pair];
                 update state = BackingLedger { first_positions: pre.state.first_positions.remove(id), ..pre.state };
                 update census = AccountBook {
-                    retired_roots: pre.census.retired_roots.insert(serial, receipt),
+                    retired_roots: pre.census.retired_roots.insert(serial, pair),
                     next_retirement: serial + 1, ..pre.census
                 };
             }
         }
 
+        property! {
+            retirement_at(serial: nat) {
+                require(pre.census.retired_roots.dom().contains(serial));
+                let pair = pre.census.retired_roots[serial];
+                guard retired_roots >= [serial => pair];
+                let receipt = pair.0;
+                let right = pair.1;
+                assert(receipt.debited());
+                assert((right.instance_id(), right.key()) == receipt.publication());
+                assert(receipt.returned_at().is_some()
+                    ==> receipt.occupation().returned_by(receipt.returned_at().unwrap()));
+                assert(receipt.returned_at().is_none() ==> pre.census.covered(receipt.principal()));
+            }
+        }
+
         #[inductive(collect_retirement)]
-        fn collect_retirement_inductive(pre: Self, post: Self, id: nat, position: FirstPosition, receipt: RootRetirement) {
+        fn collect_retirement_inductive(pre: Self, post: Self, id: nat, position: FirstPosition, pair: (RootRetirement, ref_model::escrow_rights)) {
             assert(post.first_actors.dom() =~= post.first_tickets.dom());
         }
 

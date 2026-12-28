@@ -164,7 +164,7 @@ impl BankedLifo {
             let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
             let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), _, _, Tracked(parked), Tracked(enrolled), Tracked(heads), Tracked(raw_census), Tracked(private_count), _, _, _, Tracked(orders), Tracked(private_order), _, _) =
                 SlotActorCatalog::new(capacity, head_count);
-            let tracked backing = BackingPred::initialize(budget.id(), super::super::trusted::startup::backing_namespace(record_ns, epoch_ns),
+            let tracked (backing, debt_start) = BackingPred::initialize(budget.id(), super::super::trusted::startup::backing_namespace(record_ns, epoch_ns),
                 catalog.clone(), raw_census, enrolled);
             let tracked head_start = RosterStartup::new(heads, parked, private_count, catalog.clone(), orders.into_map(), private_order);
             let tracked (Tracked(epoch_ids), Tracked(epoch_unstarted), _) = IdStart::Instance::new();
@@ -215,7 +215,7 @@ impl BankedLifo {
         }
         let links = linked.unwrap();
         proof_decl! {
-            let tracked debts = DebtCustody::initialize(free_records.start_id(), backing.constant().1, debt_ns);
+            let tracked debts = DebtCustody::initialize(free_records.start_id(), backing.constant().1, debt_ns, debt_start);
         }
         let lifo = verus_exec_expr! { Self {
             encoding,
