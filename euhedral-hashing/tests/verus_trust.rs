@@ -2589,6 +2589,12 @@ fn compact_slots_borrow_only_their_existing_words() {
             "slot word access: borrow_word_for_peek",
         ),
         (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "pub(super) unsafe fn peek_payload<'a>",
+            "pub(super) fn peek_payload<'a>",
+            "compact peek requires an ordered handoff",
+        ),
+        (
             "euhedral-data-structures/src/queues/chunk/slot_link.rs",
             "&self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged)",
             "&self.atomic, core::ptr::null_mut(), Tracked(point), Tracked(view), Tracked(staged)",

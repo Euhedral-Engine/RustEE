@@ -1101,6 +1101,12 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
             problems.push((1, format!("slot word access: unexpected use of {name}")));
         }
     }
+    if path == COMPACT
+        && method_bounds(tokens, "peek_payload", None)
+            .is_none_or(|(at, _, _)| at == 0 || tokens[at - 1].text != "unsafe")
+    {
+        problems.push((1, "compact peek requires an ordered handoff".to_owned()));
+    }
     match path {
         BYTE => problems.extend(required_effects(
             tokens,
@@ -1959,7 +1965,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     "publish_slot",
                     "{ self.publish_payload(value); } verus_exec_expr! { Tracked(published) }",
                 ),
-                ("peek_slot", "self.peek_payload()"),
+                ("peek_slot", "unsafe { self.peek_payload() }"),
                 (
                     "take_slot",
                     "let value = { self.take_payload() };

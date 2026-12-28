@@ -908,7 +908,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     (&h.readable, wl)
                 };
             }
-            // SAFETY: `readable_ref`, `word_loan_ref`, and `view_ref` stay live for `'a`.
+            // SAFETY: The consumer carries prior clears and acquired this
+            // publication. The lease and word loan stay live for `'a`.
             let item = verus_exec_expr! { unsafe {
                 slot.peek_front_readable(
                     Tracked(readable_ref), Tracked(word_loan_ref), Tracked(view_ref),
