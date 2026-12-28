@@ -1212,6 +1212,7 @@ trait ScDrainSlotAttempt<T, S: SlotStorage<T>> {
                     let c = #[trigger] final(claims)[i];
                     &&& c.registry() == core.spsc_registry_id()
                     &&& c.record().ticket == orig_published + i
+                    &&& (*old(total) as int <= i ==> final(view)@.contains(c.record().message.message))
                 })
             },
             !(core.consumer_mode() is Spsc) ==> final(claims).dom().is_empty(),
@@ -1639,6 +1640,7 @@ trait ScDrainStep<T, S: SlotStorage<T>> {
                     let c = #[trigger] final(claims)[i];
                     &&& c.registry() == core.spsc_registry_id()
                     &&& c.record().ticket == orig_published + i
+                    &&& (*old(total) as int <= i ==> final(view)@.contains(c.record().message.message))
                 })
             },
             !(core.consumer_mode() is Spsc) ==> final(claims).dom().is_empty(),
@@ -3262,6 +3264,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let c = #[trigger] out.0@[i];
                     &&& c.registry() == self.spsc_registry_id()
                     &&& c.record().ticket == orig_pub + i
+                    &&& final(view)@.contains(c.record().message.message)
                 })
             },
             !(self.consumer_mode() is Spsc) ==> out.0@.dom().is_empty(),
@@ -3461,6 +3464,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             let c = #[trigger] claims[i];
                             &&& c.registry() == self.spsc_registry_id()
                             &&& c.record().ticket == orig_pub + i
+                            &&& view@.contains(c.record().message.message)
                         })
                     },
                     !(mode is Spsc) ==> claims.dom().is_empty(),
@@ -3573,6 +3577,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     )
                 };
                 proof {
+                    if mode is Spsc {
+                        assert forall |i: int| 0 <= i < total as int implies
+                            view@.contains((#[trigger] claims[i]).record().message.message) by {
+                            if i < iter_total as int {
+                                ThreadView::contains_trans(view@, iter_view, claims[i].record().message.message);
+                            }
+                        };
+                    }
                     if mode is LiveMp {
                         assert forall |i: int| 0 <= i < total as int implies
                             view@.contains((#[trigger] mp_receipts[i]).1@.4) by {
@@ -3669,6 +3681,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof_decl! {
             let tracked mut out_mp_head: Option<(HeadRead, StartBound)> = None;
+            if mode is Spsc {
+                assert forall |i: int| 0 <= i < total as int implies
+                    view@.contains((#[trigger] claims[i]).record().message.message) by {
+                    ThreadView::contains_trans(view@, before_finish, claims[i].record().message.message);
+                };
+            }
             if mode is LiveMp {
                 assert forall |i: int| 0 <= i < total as int implies
                     view@.contains((#[trigger] mp_receipts[i]).1@.4) by {
@@ -4580,6 +4598,7 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
                             let c = #[trigger] claims[i];
                             &&& c.registry() == core.spsc_registry_id()
                             &&& c.record().ticket == orig_pub + i
+                            &&& (start_total as int <= i ==> view@.contains(c.record().message.message))
                         })
                     },
                     !(mode is Spsc) ==> claims.dom().is_empty(),
@@ -6196,6 +6215,12 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
                             S::spsc_parked_front_claim_facts(
                                 iter_slots, reg.id(), reader.unwrap()@.claim.unwrap(), after_obs, hf.front,
                             );
+                            S::spsc_parked_front_facts(
+                                iter_slots, reg.id(), reader.unwrap()@.claim.unwrap(), after_obs, hf.front,
+                            );
+                            ThreadView::contains_trans(
+                                after_obs, hf.front.message.message, hf.front.claim.record().message.message,
+                            );
                             let tracked restore_credit = create_open_invariant_credit();
                             if core.configuration().bounded_mode() {
                                 S::restore_held_word_spsc(
@@ -6280,6 +6305,7 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
                             let tracked cl = take_out.spsc.tracked_unwrap();
                             assert(cl.registry() == core.spsc_registry_id());
                             assert(cl.record().ticket == orig_ticket);
+                            ThreadView::contains_trans(view@, after_obs, cl.record().message.message);
                             claims.tracked_insert(cur_total as int, cl);
                         }
                         ConsumerMode::LiveMp => {
