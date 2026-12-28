@@ -476,6 +476,7 @@ euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLock obj
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLockReadGuard objective
 euhedral-data-structures/src/sync/lifecycle/verus/specifications.rs ExRwLockWriteGuard objective
 euhedral-data-structures/src/sync/claim_cell.rs RawPayload objective
+euhedral-data-structures/src/sync/claim_cell/flag.rs Suspended objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ClaimSample objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseData objective
 euhedral-data-structures/src/sync/claim_cell/verus/ownership.rs ReleaseOwner objective

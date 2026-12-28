@@ -558,8 +558,8 @@ impl FiredFlag {
         let ghost cell = slot.cell();
         let ghost claim_view = slot.claim_view();
         let ghost owner = ReleaseOwner::registration(site.site.element());
-        let (unlock, fence, _fencing, Tracked(mut view), message, Tracked(recorded)) =
-            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost(owner), Tracked(Some(site)), visit);
+        let (unlock, fence, _fencing, Tracked(mut view), message, Tracked(recorded), _) =
+            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost(owner), Tracked(Some(site)), visit, Tracked(&mut None));
         let ghost released_at = view@;
         proof {
             if self.timestamp(claim_view).is_some() {
@@ -648,7 +648,7 @@ impl FiredFlag {
         let ghost published_view = view@;
         let ghost entered = ticket;
         proof { self.ledger().visit_custody(entered, entered.visit); }
-        let (guard, _claim, _claimer, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit));
+        let (guard, _claim, _claimer, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit), Tracked(&mut None), Tracked(None));
         proof {
             self.ledger().visit_custody(entered, ticket.visit);
             _publisher.get().agrees(_claimer.get());
@@ -736,7 +736,7 @@ impl FiredFlag {
         let ghost published_view = view@;
         let ghost entered = ticket;
         proof { self.ledger().visit_custody(entered, entered.visit); }
-        let (guard, _claim, _claimer, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit));
+        let (guard, _claim, _claimer, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit), Tracked(&mut None), Tracked(None));
         proof {
             self.ledger().visit_custody(entered, ticket.visit);
             _publisher.get().agrees(_claimer.get());
@@ -856,7 +856,7 @@ impl FiredFlag {
         let ghost retry_view = view@;
         let ghost entered = ticket;
         proof { self.ledger().visit_custody(entered, entered.visit); }
-        let (claimed, _attempt, _claiming, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit));
+        let (claimed, _attempt, _claiming, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit), Tracked(&mut None), Tracked(None));
         proof {
             self.ledger().visit_custody(entered, ticket.visit);
             _rechecking.get().agrees(_claiming.get());

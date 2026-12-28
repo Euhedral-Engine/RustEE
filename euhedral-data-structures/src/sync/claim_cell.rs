@@ -37,18 +37,24 @@ pub(super) type ReleaseRegistry = ();
 pub(super) mod ownership;
 
 mod flag;
+#[cfg(verus_keep_ghost)]
+pub use flag::{ClaimCursor, Previous as PreviousRelease, ReleaseValue};
 mod guard;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/sync/claim_cell/handoff.rs"]
+mod handoff;
 
 #[cfg(not(verus_keep_ghost))]
-use self::flag_erased::{ClaimToken, FlagInvariant, FlagRead, Instance, SharedMode, UnsharedMode};
+use self::flag_erased::{
+    ClaimToken, FlagCurrent, FlagInvariant, FlagRead, Instance, SharedMode, UnsharedMode,
+};
 #[cfg(not(verus_keep_ghost))]
 pub(super) use self::flag_erased::{FailedRead, ReleaseOwner, ReleasedMessage};
-#[cfg(not(verus_keep_ghost))]
-pub(in crate::sync) use guard::UnsharedClaimCell;
 
 #[cfg(not(verus_keep_ghost))]
 mod flag_erased {
     pub(super) type Instance = ();
+    pub(super) type FlagCurrent = ();
     pub(super) type ClaimToken = ();
     pub(super) type UnsharedMode = ();
     pub(super) type SharedMode = ();
@@ -69,6 +75,8 @@ pub use ownership::{
 
 #[cfg(verus_keep_ghost)]
 pub(super) type Instance = ownership::ClaimOwnership::Instance;
+#[cfg(verus_keep_ghost)]
+pub(super) type FlagCurrent = ownership::ClaimOwnership::current;
 #[cfg(verus_keep_ghost)]
 pub(super) type ClaimToken = ownership::ClaimOwnership::guard;
 #[cfg(verus_keep_ghost)]
@@ -95,6 +103,8 @@ pub(super) type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInv
         spec_fn(T, Option<ReleaseOwner>) -> bool,
         Option<vstd::tokens::InstanceId>,
         spec_fn(T) -> Option<nat>,
+        vstd::resource::Loc,
+        (euhedral_weak_memory::thread_view::ThreadView, nat),
     ),
     (
         euhedral_weak_memory::atomic_weak::AtomicPointsTo<bool>,
@@ -102,7 +112,7 @@ pub(super) type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInv
             ownership::ClaimOwnership::current,
             (
                 (Option<euhedral_weak_memory::thread_view::ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>),
-                Option<SlotToken>,
+                (Option<SlotToken>, (flag::PayloadAuthority<T>, Option<flag::ValueAuthority<T>>)),
             ),
         ),
     ),

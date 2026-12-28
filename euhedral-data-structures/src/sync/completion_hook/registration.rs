@@ -328,7 +328,7 @@ impl<T> Hook<T> {
         };
         let slot = ClaimCell::new_with_predicate(
             None, Ghost(slot_namespace), Ghost(predicate), Ghost(Some(seed@.sites.id())), Ghost(effect),
-            Tracked(Some(occupancy)), Ghost(|item: Option<Entry<T>>| callback_id(item)),
+            Tracked(Some(occupancy)), Ghost((|item: Option<Entry<T>>| callback_id(item), false)),
         );
         let fired = FiredFlag::new(&slot, seed, Ghost(slot_namespace + 1));
         Self { fired, slot }
@@ -573,7 +573,7 @@ impl<T> UnsharedHook<T> {
         };
         let slot = ClaimCell::new_with_predicate(
             None, Ghost(slot_namespace), Ghost(predicate), Ghost(Some(seed@.sites.id())), Ghost(effect),
-            Tracked(Some(occupancy)), Ghost(|item: Option<Entry<T>>| callback_id(item)),
+            Tracked(Some(occupancy)), Ghost((|item: Option<Entry<T>>| callback_id(item), false)),
         );
         let (fired, unshared) = FiredFlag::new_unshared(&slot, seed, Ghost(slot_namespace + 1));
         Self { hook: Hook { fired, slot }, unshared }
@@ -785,7 +785,7 @@ pub(super) fn begin<'a, T>(
         fired.ledger().visit_custody(entered, entered.visit);
     }
     let (claim, Ghost(attempt), Tracked(claimed_by), Tracked(failed)) =
-        slot.try_claim_visiting(order, Tracked(&mut view), Tracked(&mut ticket.visit));
+        slot.try_claim_visiting(order, Tracked(&mut view), Tracked(&mut ticket.visit), Tracked(&mut None), Tracked(None));
     proof { fired.ledger().visit_custody(entered, ticket.visit); }
     if let Some(guard) = claim {
         let tracked evidence = Evidence { claim: None, occupant: None, failed: None, attempt: None, read: None };

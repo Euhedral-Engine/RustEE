@@ -84,6 +84,7 @@ rust_library(
             "tests/unit/queues/spsc_producer.rs",
             "tests/unit/spsc_consumer_client.rs",
             "tests/unit/sync/claim_cell.rs",
+            "tests/unit/sync/claim_cell/handoff.rs",
             "tests/unit/sync/completion_hook.rs",
             "tests/unit/sync/completion_hook/publication.rs",
             "tests/unit/sync/lifecycle.rs",

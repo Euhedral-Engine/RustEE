@@ -35,9 +35,10 @@ pub use waiters::Waiters;
 
 #[cfg(verus_keep_ghost)]
 pub use claim_cell::{
-    ClaimAttempt, ClaimSample, ClaimSnapshot, FailedRead, FlagRead, ReleaseData, ReleaseOwner,
-    ReleaseRole, ReleasedMessage, StandaloneRelease, UnsharedClaimCell, claim_history,
-    failure_precedes_free_tip, ordered_messages, release_still_in_history,
+    ClaimAttempt, ClaimCursor, ClaimSample, ClaimSnapshot, FailedRead, FlagRead, PreviousRelease,
+    ReleaseData, ReleaseOwner, ReleaseRole, ReleaseValue, ReleasedMessage, StandaloneRelease,
+    UnsharedClaimCell, claim_history, failure_precedes_free_tip, ordered_messages,
+    release_still_in_history,
 };
 #[cfg(verus_keep_ghost)]
 pub use completion_hook::{

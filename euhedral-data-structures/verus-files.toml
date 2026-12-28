@@ -565,6 +565,7 @@ proven = [
     "tests/unit/queues/core/raw_chunk_retirement.rs",
     "tests/unit/queues/spsc_producer.rs",
     "tests/unit/spsc_consumer_client.rs",
+    "tests/unit/sync/claim_cell/handoff.rs",
     "tests/unit/sync/completion_hook/publication.rs",
     "tests/unit/sync/mailbox/publication.rs",
     "tests/unit/sync/take_all/ownership.rs",
@@ -608,13 +609,13 @@ proven = [
 "src/queues/sp_access/native/counter_limits.rs" = "f63cab803d514966bfe5af97096ee219e1fc02021f6d8e5fb499e9ec2e21ca92"
 "src/queues/sp_access/verus/specifications.rs" = "7cf57efaf1e96ddf1e38cb352709227ac7dec20ab9c268d8a2af64f550df8b7f"
 "src/queues/vec_prefix/storage.rs" = "5546bac87be312e5c55355701fa9b4fb6a2c23ced8f54614301859a3d39a25c0"
-"src/sync/claim_cell.rs" = "5933a5ee36df65445d8d4ce6088693ddce301f0f562ef6e84d96061579e15aeb"
+"src/sync/claim_cell.rs" = "40a0bae34231a5fef9ad2385441a7d0b9eff10853f4d80eb24cbf4769b862e17"
 "src/sync/completion_hook.rs" = "f77d69f46c322f3033f6c067d4745b6806e0db87a7892a10532a7ad0555b1471"
 "src/sync/lifecycle.rs" = "3649c28f555604e411d06833ca2868e48385145f913bd6886b97aee8fb6a10c9"
 "src/sync/lifecycle/verus/specifications.rs" = "3641a0ba1958b48aeef78fe3cc767f432e1236246f84e21198b7e03cb7015265"
 "src/sync/mailbox.rs" = "af5daeaeb6f1941032534af59883f96e86ca11b58685b793fd0713fa707b7e72"
 "src/sync/mailbox/boxes.rs" = "aa60d99c9307d282e888d8eceb2a1e68a9fdfad9a7983d771a2dfcb52a7c2e0e"
-"src/sync/mod.rs" = "ab93e51991a8f9fc5766cec3ca8a699df7e1480b39b2704a98695122259a4d7a"
+"src/sync/mod.rs" = "db72b4afe45d63aaa8022a2e956a6cdf4907b5f16b67ce2e7a1529204e27aeec"
 "src/sync/owned/trusted.rs" = "3887d8165b84bc8ec8340ad32a777e558d07faae3b5dac825697d1c33699093f"
 "src/sync/take_all.rs" = "4c2704492f2e8554a86a895e84f95df0d6fdba583429a8342e77e4f7a4edd195"
 "src/sync/take_all/raw.rs" = "53bd251b1fada3f229820b88a9344038a94a5c39ae69df432c03668103f65ae0"
