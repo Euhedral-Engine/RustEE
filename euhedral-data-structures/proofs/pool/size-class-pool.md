@@ -65,10 +65,13 @@ was nonzero, the zero receipt follows the sample in modification order.
 The three retry loops use the [audited partial-correctness exceptions](../../../docs/verus/trust-checks.md).
 The progress argument uses those observations and the scheduling condition
 that an executing operation takes steps. In a stable interval a word retry
-cannot keep failing and a complete fallback sweep finds a free slot. Under
-interference the retry evidence establishes other operations changing the
-count or bitmap. Verus checks the safety contracts and the evidence used by
-this argument. Applying the local evidence to a complete execution
+cannot keep failing and a complete fallback sweep finds a free slot. Each
+failed strong comparison witnesses a later count or bit observation.
+For a missed fallback sweep the proof is conditional. If its initial
+samples match one legal reserved state, some nonzero sample was followed
+by a zero on that word. Under interference the samples can all be zero
+even while every state has a free bit. In that case no reserved state
+matches the samples. Applying the local evidence to a complete execution
 uses the [banked stack progress argument](banked-lifo-progress.md).
 
 ## Construction
@@ -378,8 +381,8 @@ order. Both pops succeed with the expected slots, stamps and values.
 The client places no bound on earlier calls and uses the same contract
 for a class that has already switched to cohort mode.
 
-The [system bound](banked-lifo-progress.md) counts completed banked
-operations given complete execution prefixes. The runtime unwind
+The [system bound](banked-lifo-progress.md) relates cohort retries to
+returned banked operations given complete execution prefixes. The runtime unwind
 handoff into `DrainGuard::drop` remains outside the current Verus model.
 
 ## Drain return rights

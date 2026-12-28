@@ -94,7 +94,11 @@ records the remaining progress obligations.
 
 The raw pin attempt `BankedLifo::try_pin_record` in `pool/banked_lifo/pin.rs` also
 carries the decreases exception. Verus checks its executable body and
-partial-correctness contract. Its retry loop has no checked progress argument.
+partial-correctness contract. Each lost strong comparison advances the
+observed count timestamp. Verus checks this local retry bound and the
+conflicting selector when the pin samples zero. The
+[execution argument](../../euhedral-data-structures/proofs/pool/banked-lifo-progress.md)
+relates count changes to the finite candidate history.
 
 The metadata bitmap uses a checked `FreeIds::claim_word` retry loop. Its
 source exception covers the decreases clause and the proof-only loop
