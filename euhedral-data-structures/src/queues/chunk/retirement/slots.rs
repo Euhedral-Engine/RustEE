@@ -20,9 +20,11 @@ use crate::queues::chunk::tagged_payload::PublishedValue;
 use crate::queues::chunk::trusted_drop::{slice_iter_mut, slice_iter_mut_next};
 use crate::queues::chunk::{CompactPointer, PointerSlot, TaggedSlot};
 #[cfg(verus_keep_ghost)]
-use crate::queues::chunk::{EMPTY, FULL, LINK_ADDRESS};
+use crate::queues::chunk::{EMPTY, FULL, LINK, LINK_ADDRESS};
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::bounded_physical::terminal::{take_held, take_terminal, terminal_valid};
+use crate::queues::verus::bounded_physical::terminal::{
+    scan_bounded, scannable, take_held, take_terminal, terminal_valid,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -42,6 +44,20 @@ pub(in crate::queues::chunk) proof fn pack_tagged<T>(
         forall |t: int| #[trigger] state.1.contains_key(t)
             ==> TaggedSlot::<T>::items(packet)[t] == state.1[t].0.0.value().value(),
 {
+    scan_bounded(key, state, seen, None, |word: u8| word == LINK);
+    pack_tagged_scan(slots, key, state, seen)
+}
+
+pub(in crate::queues::chunk) proof fn pack_tagged_scan<T>(
+    slots: Seq<TaggedSlot<T>>, key: TaggedKey<T>, tracked state: TaggedParts<T>, seen: ThreadView,
+) -> (tracked packet: TaggedTerminal<T>)
+    requires tagged_key(slots, key), scannable(key, state, seen, None, |word: u8| word == LINK), remaining_from(key, state, 0, None),
+    ensures
+        TaggedSlot::<T>::suffix(slots, packet, 0, seen),
+        TaggedSlot::<T>::items(packet).dom() == state.1.dom(),
+        forall |t: int| #[trigger] state.1.contains_key(t)
+            ==> TaggedSlot::<T>::items(packet)[t] == state.1[t].0.0.value().value(),
+{
     TaggedTerminal { key, state }
 }
 
@@ -52,7 +68,7 @@ impl<T> SlotRetirement for TaggedSlot<T> {
     closed spec fn suffix(original: Seq<Self>, terminal: Self::Terminal, first: int, seen: ThreadView) -> bool {
         let key = terminal.key;
         &&& tagged_key(original, key)
-        &&& terminal_valid(key, terminal.state, seen, None)
+        &&& scannable(key, terminal.state, seen, None, |word: u8| word == LINK)
         &&& remaining_from(key, terminal.state, first, None)
     }
 
@@ -227,8 +243,8 @@ fn drop_tagged_terminal<T>(slot: &mut TaggedSlot<T>) {
     proof_decl! {
         broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
         let tracked TaggedTerminal { key, state } = terminal;
-        let tracked (rest, point, tip, result) = take_terminal(key, state, index, view@, None);
-        advance_scan(key, state, rest, index, view@, None);
+        let tracked (rest, point, tip, result) = take_terminal(key, state, index, view@, None, |word: u8| word == LINK);
+        advance_scan(key, state, rest, index, view@, None, |word: u8| word == LINK);
         let tracked readable = if result is Ok {
             let tracked full = result.tracked_unwrap();
             let ghost receipt = state.3@.0[index].1;
@@ -239,7 +255,7 @@ fn drop_tagged_terminal<T>(slot: &mut TaggedSlot<T>) {
         } else {
             let tracked empty = result.tracked_unwrap_err();
             let tracked _vacant = take_tagged_vacancy(slots, index, empty, (state.3@.1)(index), view);
-            assert(point.hist().value(tip@) == EMPTY);
+            assert(point.hist().value(tip@) == EMPTY || point.hist().value(tip@) == LINK);
             None
         };
         assert(state.0[index].0.loc() == key.window.cells[index as int]);
@@ -271,6 +287,25 @@ pub(in crate::queues::chunk) proof fn pack_compact<T: CompactPointer>(
             ==> PointerSlot::<T>::items(packet)[t] == packed_item(state.1[t].0),
         held matches Some(h) ==> PointerSlot::<T>::items(packet)[h.ticket] == h.read.value().item(),
 {
+    scan_bounded(key, state, seen, held_ticket(held), |word: *mut u8| word.addr() == LINK_ADDRESS);
+    pack_compact_scan(slots, key, state, seen, held)
+}
+
+pub(in crate::queues::chunk) proof fn pack_compact_scan<T: CompactPointer>(
+    slots: Seq<PointerSlot<T>>, key: CompactKey<T>, tracked state: CompactParts<T>, seen: ThreadView,
+    tracked held: Option<CompactHeld<T>>,
+) -> (tracked packet: CompactTerminal<T>)
+    requires
+        compact_key(slots, key), scannable(key, state, seen, held_ticket(held), |word: *mut u8| word.addr() == LINK_ADDRESS),
+        remaining_from(key, state, 0, held_ticket(held)), held_matches(slots, key, state, held, seen),
+    ensures
+        PointerSlot::<T>::suffix(slots, packet, 0, seen),
+        forall |t: int| #[trigger] PointerSlot::<T>::items(packet).contains_key(t)
+            <==> state.1.contains_key(t) || held_ticket(held) == Some(t),
+        forall |t: int| #[trigger] state.1.contains_key(t) && held_ticket(held) != Some(t)
+            ==> PointerSlot::<T>::items(packet)[t] == packed_item(state.1[t].0),
+        held matches Some(h) ==> PointerSlot::<T>::items(packet)[h.ticket] == h.read.value().item(),
+{
     CompactTerminal { key, state, held }
 }
 
@@ -282,7 +317,7 @@ impl<T: CompactPointer> SlotRetirement for PointerSlot<T> {
         let key = terminal.key;
         let held = held_ticket(terminal.held);
         &&& compact_key(original, key)
-        &&& terminal_valid(key, terminal.state, seen, held)
+        &&& scannable(key, terminal.state, seen, held, |word: *mut u8| word.addr() == LINK_ADDRESS)
         &&& remaining_from(key, terminal.state, first, held)
         &&& held_matches(original, key, terminal.state, terminal.held, seen)
     }
@@ -463,6 +498,7 @@ fn drop_compact_terminal<T: CompactPointer>(slot: &mut PointerSlot<T>) {
     proof_decl! {
         broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
         let tracked CompactTerminal { key, state, held } = terminal;
+        let ghost link = |word: *mut u8| word.addr() == LINK_ADDRESS;
         let ghost publication = state.3@.0;
         let ghost held_at = publication.contains_key(index)
             && Some(publication[index].0) == held_ticket(held);
@@ -472,8 +508,8 @@ fn drop_compact_terminal<T: CompactPointer>(slot: &mut PointerSlot<T>) {
         let tracked readable;
         let tracked rest_held;
         if held_at {
-            let tracked (left, word, stamp) = take_held(key, state, index, view@, publication[index].0);
-            advance_held(key, state, left, index, view@, publication[index].0);
+            let tracked (left, word, stamp) = take_held(key, state, index, view@, publication[index].0, link);
+            advance_held(key, state, left, index, view@, publication[index].0, link);
             rest = left;
             point = word;
             tip_stamp = stamp@;
@@ -481,8 +517,8 @@ fn drop_compact_terminal<T: CompactPointer>(slot: &mut PointerSlot<T>) {
             readable = Some(read.into_inner(view));
             rest_held = None;
         } else {
-            let tracked (left, word, stamp, result) = take_terminal(key, state, index, view@, held_ticket(held));
-            advance_scan(key, state, left, index, view@, held_ticket(held));
+            let tracked (left, word, stamp, result) = take_terminal(key, state, index, view@, held_ticket(held), link);
+            advance_scan(key, state, left, index, view@, held_ticket(held), link);
             rest = left;
             point = word;
             tip_stamp = stamp@;
@@ -501,7 +537,8 @@ fn drop_compact_terminal<T: CompactPointer>(slot: &mut PointerSlot<T>) {
                 Some(access)
             } else {
                 result.tracked_unwrap_err();
-                assert(point.hist().value(tip_stamp).addr() == 0);
+                let ghost address = point.hist().value(tip_stamp).addr();
+                assert(address == 0 || address == LINK_ADDRESS);
                 None
             };
         }

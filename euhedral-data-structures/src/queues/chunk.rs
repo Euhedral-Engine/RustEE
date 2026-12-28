@@ -53,6 +53,10 @@ use front_selection::{
 };
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use link_clear::LinkWord;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use retirement::verus::{
+    chain as retirement_chain, generation as retirement_generation,
+};
 use reuse::ring_length;
 use ring::Ring;
 pub(in crate::queues) use slot_link::mp_consume;

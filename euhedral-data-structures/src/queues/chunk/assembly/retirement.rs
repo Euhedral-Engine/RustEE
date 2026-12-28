@@ -11,8 +11,7 @@ verus! {
 
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     #[inline(always)]
-    #[allow(dead_code, reason = "terminal dispatch is composed separately")]
-    pub(in crate::queues::chunk) fn install_terminal(
+    pub(in crate::queues) fn install_terminal(
         &mut self, Tracked(state): Tracked<S::Terminal>, Tracked(view): Tracked<ViewSeen>,
     )
         requires
@@ -21,6 +20,8 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
         ensures
             final(self).terminal_ready(), final(self).slot_values() == old(self).slot_values(),
             final(self).terminal_items() == S::items(state),
+            final(self).entry_location() == old(self).entry_location(),
+            final(self).successor_location() == old(self).successor_location(),
         opens_invariants none
         no_unwind
     {

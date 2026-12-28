@@ -181,7 +181,7 @@ fn compact_terminal_recovers_the_written_item_and_spare<T: CompactPointer>(value
             |_, _: (), _| true, window, reserved, original, before, (first_stamp, first_seen@),
             first, raw, receipt, (second, Ghost((second_stamp, second_seen@))), (), seen@,
         );
-        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None);
+        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None, |_| false);
         let tracked recovered = CompactPublication::unpack_recorded(
             slots, 0, result.tracked_unwrap(), full,
             FrontMessage { stamp: receipt.timestamp, word: raw, message: receipt.message_view },
@@ -190,7 +190,7 @@ fn compact_terminal_recovers_the_written_item_and_spare<T: CompactPointer>(value
         assert(recovered.raw() == raw);
         assert(recovered.stamp() == full_tip@);
         let tracked readable = recovered.access(&occupied, full, seen);
-        let tracked (_, empty, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None);
+        let tracked (_, empty, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None, |_| false);
         missing.tracked_unwrap_err();
     }
     {
@@ -254,7 +254,7 @@ fn tagged_terminal_recovers_the_written_item_and_uninitialized_spare(value: u64)
             window, reserved, original, before, (first_stamp, first_seen@),
             first, FULL, receipt, (second, Ghost((second_stamp, second_seen@))), empty, seen@,
         );
-        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None);
+        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None, |_| false);
         let tracked recovered = PublishedValue::unpack_recorded(
             slots, 0, result.tracked_unwrap(), full,
             FrontMessage { stamp: receipt.timestamp, word: FULL, message: receipt.message_view },
@@ -263,7 +263,7 @@ fn tagged_terminal_recovers_the_written_item_and_uninitialized_spare(value: u64)
         assert(recovered.receipt().timestamp == full_tip@);
         let tracked readable = recovered.access(&occupied, full, seen);
         let ghost floor = (rest.3@.1)(1);
-        let tracked (_, empty_tag, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None);
+        let tracked (_, empty_tag, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None, |_| false);
         let tracked reclaimed = take_tagged_vacancy(slots, 1, missing.tracked_unwrap_err(), floor, seen);
         assert(reclaimed == vacant);
     }

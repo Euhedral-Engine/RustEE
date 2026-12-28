@@ -96,22 +96,36 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
         with Tracked(head): Tracked<PointsTo<*mut Chunk<T, S>>>,
             Ghost(order): Ghost<Seq<*mut Chunk<T, S>>>,
             Tracked(owned): Tracked<Map<int, (ChunkLease<T, S>, AtomicPointsTo<*mut Chunk<T, S>>, Ghost<nat>)>>,
+            Tracked(packets): Tracked<Map<int, (S::Terminal, ViewSeen)>>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> reads: Ghost<Seq<(*mut Chunk<T, S>, *mut Chunk<T, S>, LoadData, Chunk<T, S>)>>
+            -> reads: Ghost<Seq<(*mut Chunk<T, S>, *mut Chunk<T, S>, LoadData, Chunk<T, S>, Chunk<T, S>)>>
         requires
             head.id() == self.head_chunk_id(),
             *head.value() == Self::cursor_at(order, 0),
             Self::remaining_chain(order, 0, owned, old(view)@),
+            packets.dom() == owned.dom(),
+            forall |i: int| 0 <= i < order.len() ==> {
+                let recovered = #[trigger] owned[i].0.chunk_value();
+                &&& recovered.terminal_empty()
+                &&& recovered.slot_values().len() <= usize::MAX
+                &&& old(view)@.contains(packets[i].1@)
+                &&& S::suffix(recovered.slot_values(), packets[i].0, 0, packets[i].1@)
+            },
         ensures
             final(view)@.contains(old(view)@),
             reads@.len() == order.len(),
             forall |i: int| 0 <= i < order.len() ==> {
-                let (current, next, read, recovered) = #[trigger] reads@[i];
+                let (current, next, read, recovered, ready) = #[trigger] reads@[i];
                 &&& current == order[i]
                 &&& next == Self::cursor_at(order, i + 1)
                 &&& read.timestamp == owned[i].2@
                 &&& read.order == Ordering::Relaxed
                 &&& recovered == owned[i].0.chunk_value()
+                &&& ready.terminal_ready()
+                &&& ready.terminal_items() == S::items(packets[i].0)
+                &&& ready.slot_values() == recovered.slot_values()
+                &&& ready.successor_location() == recovered.successor_location()
+                &&& ready.entry_location() == recovered.entry_location()
                 &&& forall |j: int| i < j < order.len() ==>
                     recovered.successor_location() != #[trigger] owned[j].0.chunk_value().successor_location()
             },
@@ -119,9 +133,10 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
     )]
     pub(in crate::queues) unsafe fn reclaim_remaining(&self) {
         proof_decl! {
-            let ghost mut reads = Seq::<(*mut Chunk<T, S>, *mut Chunk<T, S>, LoadData, Chunk<T, S>)>::empty();
+            let ghost mut reads = Seq::<(*mut Chunk<T, S>, *mut Chunk<T, S>, LoadData, Chunk<T, S>, Chunk<T, S>)>::empty();
             let ghost mut index = 0int;
             let tracked mut links = owned;
+            let tracked mut uninstalled = packets;
             ThreadView::contains_refl(view@);
             Self::cursor_is_live(order, index, links, view@);
         }
@@ -137,14 +152,28 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
                 (chunk.addr() != 0) == (index < order.len()),
                 view@.contains(old(view)@),
                 reads.len() == index,
+                uninstalled.dom() == links.dom(),
+                forall |i: int| index <= i < order.len() ==> {
+                    let original = #[trigger] owned[i].0.chunk_value();
+                    &&& original.terminal_empty()
+                    &&& original.slot_values().len() <= usize::MAX
+                    &&& old(view)@.contains(packets[i].1@)
+                    &&& S::suffix(original.slot_values(), packets[i].0, 0, packets[i].1@)
+                },
+                forall |i: int| index <= i < order.len() ==> #[trigger] uninstalled[i] == packets[i],
                 forall |i: int| index <= i < order.len() ==> #[trigger] links[i] == owned[i],
                 forall |i: int| 0 <= i < index ==> {
-                    let (current, next, read, recovered) = #[trigger] reads[i];
+                    let (current, next, read, recovered, ready) = #[trigger] reads[i];
                     &&& current == order[i]
                     &&& next == Self::cursor_at(order, i + 1)
                     &&& read.timestamp == owned[i].2@
                     &&& read.order == Ordering::Relaxed
                     &&& recovered == owned[i].0.chunk_value()
+                    &&& ready.terminal_ready()
+                    &&& ready.terminal_items() == S::items(packets[i].0)
+                    &&& ready.slot_values() == recovered.slot_values()
+                    &&& ready.successor_location() == recovered.successor_location()
+                    &&& ready.entry_location() == recovered.entry_location()
                     &&& forall |j: int| i < j < order.len() ==>
                         recovered.successor_location() != #[trigger] owned[j].0.chunk_value().successor_location()
                 },
@@ -159,7 +188,7 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
                 Self::separate_successors(&mut word, &links);
             }
             // SAFETY: The chain transfers this allocation exactly once, with no remaining borrowers.
-            let (_boxed, next) = unsafe {
+            let (mut recovered, next) = unsafe {
                 proof_with! { Tracked(lease), Tracked(&word), Tracked(&mut *view) => Ghost(read) }
                 reclaim_chunk(chunk)
             };
@@ -169,12 +198,22 @@ impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {
                 assert(read.timestamp == stamp@);
                 assert(next == Self::cursor_at(order, index + 1));
                 assert forall |j: int| index < j < order.len() implies
-                    _boxed.successor_location() != #[trigger] owned[j].0.chunk_value().successor_location()
+                    recovered.successor_location() != #[trigger] owned[j].0.chunk_value().successor_location()
                 by {
                     assert(links[j] == previous[j]);
                     assert(word.loc() != links[j].1.loc());
                 };
-                reads = reads.push((chunk, next, read, *_boxed));
+                let ghost original = *recovered;
+                assert(uninstalled[index] == packets[index]);
+                let tracked (terminal, synchronized) = uninstalled.tracked_remove(index);
+                assert(uninstalled.dom() =~= links.dom());
+                assert(original == owned[index].0.chunk_value());
+                ThreadView::contains_trans(view@, before, old(view)@);
+                ThreadView::contains_trans(view@, old(view)@, synchronized@);
+            }
+            verus_exec_expr! { recovered.install_terminal(Tracked(terminal), Tracked(synchronized)) };
+            proof_decl! {
+                reads = reads.push((chunk, next, read, original, *recovered));
                 index = index + 1;
                 ThreadView::contains_trans(view@, before, old(view)@);
                 assert forall |i: int| index <= i < order.len() implies {
