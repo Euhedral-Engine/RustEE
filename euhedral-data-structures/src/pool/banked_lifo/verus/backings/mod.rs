@@ -13,7 +13,7 @@ use super::inventory::bitmap_inventory;
 use super::metadata::MetadataKey;
 use super::pending::{MemberIssue, MemberSpent, PendingModel};
 use super::refs_model::{
-    CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage,
+    CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage, ref_model,
 };
 use super::rejected_records::{RejectedKey, RejectedRecord};
 use super::slot_actors::{
@@ -33,7 +33,10 @@ euhedral_weak_memory::objective_tokens!(backings {
     rejected_rows,
     rejected_retirements,
     rejected_handoffs,
-    first_tickets
+    first_tickets,
+    census,
+    accounts,
+    identities
 });
 
 mod first_positions;
@@ -203,6 +206,40 @@ impl MemberSupport {
     }
 }
 
+/// One physical publication. The backing ledger mirrors its reference count
+/// while live, and remembers the final release until bitmap retirement.
+pub ghost struct RecordAccount {
+    pub occupation: OccupationId,
+    pub publication: (InstanceId, nat),
+    pub initial: nat,
+    pub count: nat,
+    pub raw: Set<nat>,
+    pub escrowed: bool,
+}
+
+impl RecordAccount {
+    pub open spec fn of(id: InstanceId, state: super::refs_model::RefState) -> Self {
+        Self {
+            occupation: state.publication.unwrap().binding.occupation,
+            publication: (id, state.region.first),
+            initial: state.birth_count, count: state.count, raw: state.raw.dom(), escrowed: state.escrowed,
+        }
+    }
+
+    pub open spec fn same_birth(self, next: Self) -> bool {
+        &&& self.occupation == next.occupation
+        &&& self.publication == next.publication
+        &&& self.initial == next.initial
+    }
+}
+
+pub ghost struct AccountBook {
+    pub next_account: nat,
+    pub serials: Map<(InstanceId, nat), nat>,
+    pub originals: Map<(InstanceId, nat), ref_model::account_births>,
+    pub accounts: Map<nat, RecordAccount>,
+}
+
 pub ghost struct BackingLedger {
     pub rights: Map<ChargeKey, epoch_refs::release_rights>,
     pub roles: Map<ChargeKey, ChargeRole>,
@@ -258,6 +295,8 @@ impl BackingLedger {
     }
 }
 
+pub type AccountRight = backings::accounts;
+pub type AccountIdentity = backings::identities;
 pub type MemberTicket = backings::members;
 pub type MemberHandle = backings::handles;
 pub type ChargeTicket = backings::charges;
@@ -417,7 +456,7 @@ pub open spec fn released_for(released: ReleasedBacking, handle: MemberHandle) -
     }
 }
 
-pub type BackingState = (backings::Instance, (backings::state, ((SlotActorCatalog, EnrolledActors), RawLaneCensus)));
+pub type BackingState = (backings::Instance, (backings::state, ((SlotActorCatalog, EnrolledActors), (RawLaneCensus, backings::census))));
 pub type BackingKey = (InstanceId, InstanceId, InstanceId);
 
 pub struct BackingPred;
@@ -441,12 +480,12 @@ impl BackingPred {
             enrolled.instance_id() == catalog.id(), enrolled.value().is_empty(),
         ensures registry.constant().0 == budget, registry.constant().2 == catalog.id(), registry.namespace() == namespace,
     {
-        let tracked (Tracked(instance), Tracked(ledger), _, _, _, _, _, _, _, _, _, _) =
+        let tracked (Tracked(instance), Tracked(ledger), Tracked(census), _, _, _, _, _, _, _, _, _, _, _, _) =
             backings::Instance::new(budget, catalog.id(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
-                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
-        let tracked state = (instance, (ledger, ((catalog, enrolled), raw)));
+        let tracked state = (instance, (ledger, ((catalog, enrolled), (raw, census))));
         Self::seal_rejected_census(state);
         ObjectiveInvariant::new((budget, id, catalog.id()), state, namespace)
     }
@@ -463,6 +502,14 @@ tokenized_state_machine! {
             pub catalog: InstanceId,
             #[sharding(variable)]
             pub state: BackingLedger,
+            #[sharding(variable)]
+            pub census: AccountBook,
+            #[sharding(map)]
+            pub accounts: Map<nat, RecordAccount>,
+            #[sharding(storage_map)]
+            pub births: Map<(InstanceId, nat), ref_model::account_births>,
+            #[sharding(persistent_map)]
+            pub identities: Map<nat, (OccupationId, (InstanceId, nat))>,
             #[sharding(map)]
             pub charges: Map<ChargeKey, ChargeRole>,
             #[sharding(set)]
@@ -566,6 +613,10 @@ tokenized_state_machine! {
             new(budget: InstanceId, catalog: InstanceId) {
                 init budget = budget;
                 init catalog = catalog;
+                init accounts = Map::empty();
+                init births = Map::empty();
+                init identities = Map::empty();
+                init census = AccountBook { next_account: 0, serials: Map::empty(), originals: Map::empty(), accounts: Map::empty() };
                 init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), departing: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, entering: None, rejected: Map::empty(),
                     rejected_origins: Map::empty(), rejected_edits: Map::empty(), retiring_raw: Map::empty(),
                     retired_rejections: Map::empty(), first_positions: Map::empty(),
@@ -592,6 +643,106 @@ tokenized_state_machine! {
                 init first_tickets = Map::empty();
                 init first_actors = Map::empty();
             }
+        }
+
+        #[invariant]
+        pub fn counted_records(&self) -> bool {
+            &&& self.accounts == self.census.accounts
+            &&& forall|serial: nat| #[trigger] self.accounts.dom().contains(serial) ==>
+                serial < self.census.next_account
+        }
+
+        #[invariant]
+        pub fn record_identities(&self) -> bool {
+            forall|id: nat| #[trigger] self.identities.dom().contains(id) ==> {
+                let row = self.census.accounts[id];
+                &&& self.census.accounts.dom().contains(id)
+                &&& self.identities[id] == (row.occupation, row.publication)
+            }
+        }
+
+        transition! {
+            identify_account(id: nat, row: RecordAccount) {
+                have accounts >= [id => row];
+                add identities (union)= [id => (row.occupation, row.publication)];
+            }
+        }
+
+        property! {
+            account_at(id: nat, origin: (OccupationId, (InstanceId, nat))) {
+                have identities >= [id => origin];
+                assert(pre.census.accounts.dom().contains(id));
+                assert(origin == (pre.census.accounts[id].occupation, pre.census.accounts[id].publication));
+            }
+        }
+
+        #[inductive(identify_account)]
+        fn identify_account_inductive(pre: Self, post: Self, id: nat, row: RecordAccount) {}
+
+        #[invariant]
+        pub fn one_account_per_publication(&self) -> bool {
+            &&& self.census.originals == self.births
+            &&& self.census.serials.dom() == self.births.dom()
+            &&& forall|key: (InstanceId, nat)| #[trigger] self.births.dom().contains(key) ==> {
+                &&& self.births[key].instance_id() == key.0
+                &&& self.births[key].element() == key.1
+            }
+            &&& forall|id: nat| #[trigger] self.accounts.dom().contains(id)
+                ==> self.census.serials.get(self.accounts[id].publication) == Some(id)
+        }
+
+        property! {
+            borrow_birth(key: (InstanceId, nat)) {
+                require(pre.census.serials.dom().contains(key));
+                let origin = pre.census.originals[key];
+                guard births >= [key => origin];
+                assert(origin.instance_id() == key.0 && origin.element() == key.1);
+            }
+        }
+
+        transition! {
+            issue_account(row: RecordAccount, origin: ref_model::account_births) {
+                require(origin.instance_id() == row.publication.0 && origin.element() == row.publication.1);
+                require(!pre.census.serials.dom().contains(row.publication));
+                deposit births += [row.publication => origin];
+                let id = pre.census.next_account;
+                require(row.count == row.initial && row.count > 0);
+                require(row.raw.is_empty() && !row.escrowed);
+                assert(!pre.census.accounts.dom().contains(id));
+                add accounts += [id => row];
+                update census = AccountBook {
+                    next_account: id + 1, accounts: pre.census.accounts.insert(id, row),
+                    serials: pre.census.serials.insert(row.publication, id),
+                    originals: pre.census.originals.insert(row.publication, origin), ..pre.census
+                };
+            }
+        }
+
+        transition! {
+            count_changed(id: nat, row: RecordAccount, next: RecordAccount) {
+                require(row.same_birth(next) && row.count > 0 && next.count > 0);
+                remove accounts -= [id => row];
+                add accounts += [id => next];
+                update census = AccountBook { accounts: pre.census.accounts.insert(id, next), ..pre.census };
+            }
+        }
+
+        property! {
+            current_account(id: nat, row: RecordAccount) {
+                have accounts >= [id => row];
+                assert(pre.census.accounts.get(id) == Some(row));
+            }
+        }
+
+        #[inductive(issue_account)]
+        fn issue_account_inductive(pre: Self, post: Self, row: RecordAccount, origin: ref_model::account_births) {
+            assert(post.census.serials.dom() =~= post.births.dom());
+        }
+
+        #[inductive(count_changed)]
+        fn count_changed_inductive(pre: Self, post: Self, id: nat, row: RecordAccount, next: RecordAccount) {
+            assert(post.accounts =~= post.census.accounts);
+            assert(pre.accounts.dom().contains(id));
         }
 
         #[invariant]

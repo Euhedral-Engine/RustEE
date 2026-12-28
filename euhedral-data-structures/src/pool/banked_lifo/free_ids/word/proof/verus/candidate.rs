@@ -4,7 +4,7 @@
 use crate::pool::banked_lifo::free_ids::FreeIds;
 use crate::pool::banked_lifo::tagged::TaggedHead;
 use crate::pool::banked_lifo::trusted::SlotActor;
-use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState};
+use crate::pool::banked_lifo::trusted::backings::{AccountIdentity, BackingPred, BackingState};
 use crate::pool::banked_lifo::trusted::id_model::{IdLease, IdRelease, OccupationId};
 use crate::pool::banked_lifo::trusted::inventory::{Inventory, bitmap_inventory};
 use crate::pool::banked_lifo::trusted::proposal_custody::SponsoredProposal;
@@ -130,10 +130,13 @@ impl CandidateLoan {
 
     pub(in crate::pool::banked_lifo) proof fn installed(
         tracked self, tracked inventory: &Inventory, tracked credit: OpenInvariantCredit, tracked backing: &mut BackingState,
-        tracked live: &bitmap_inventory::census, head: &TaggedHead, cas: CohortCas,
+        tracked live: &bitmap_inventory::census, tracked identity: AccountIdentity, head: &TaggedHead, cas: CohortCas,
         entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
+            identity.instance_id() == old(backing).0.id(),
+            identity.value().0 == self.occupation(),
+            cas.roots.is_some() && cas.roots.unwrap().1.value().identity == Some(identity.value().1),
             inventory.valid(), self.belongs_to(inventory.id(), inventory.proposal_registry()),
             BackingPred::well_formed(*old(backing), inventory.proposal_registry().unwrap().1),
             (live.instance_id(), live.key(), live.value()) == (
@@ -146,7 +149,7 @@ impl CandidateLoan {
             Self::installation_witness(self.occupation(), head, cas, entered, returned),
         opens_invariants [inventory.namespace()]
     {
-        inventory.install_proposal(credit, backing, self.proposal, live, head, cas, entered, returned)
+        inventory.install_proposal(credit, backing, self.proposal, live, identity, head, cas, entered, returned)
     }
 
     pub(in crate::pool::banked_lifo) proof fn transferred(

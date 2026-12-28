@@ -27,16 +27,43 @@ use vstd::tokens::InstanceId;
 
 verus! {
 
+impl super::backings::Instance {
+    pub(in crate::pool::banked_lifo) proof fn register_account(
+        tracked &self, row: super::RecordAccount, tracked census: &mut super::backings::census,
+        tracked mut birth: ref_model::account_births,
+    ) -> (tracked issued: super::AccountRight)
+        requires
+            old(census).instance_id() == self.id(), row.count == row.initial && row.count > 0,
+            row.raw.is_empty(), !row.escrowed,
+            birth.instance_id() == row.publication.0 && birth.element() == row.publication.1,
+        ensures
+            issued.instance_id() == self.id(), issued.key() == old(census).value().next_account,
+            issued.value() == row, final(census).instance_id() == self.id(),
+            final(census).value() == (super::AccountBook {
+                next_account: issued.key() + 1, accounts: old(census).value().accounts.insert(issued.key(), row),
+                serials: old(census).value().serials.insert(row.publication, issued.key()),
+                originals: old(census).value().originals.insert(row.publication, birth), ..old(census).value()
+            }),
+    {
+        if census.value().serials.dom().contains(row.publication) {
+            let tracked prior = self.borrow_birth(row.publication, census);
+            birth.unique(prior);
+            assert(false);
+        }
+        self.issue_account(row, birth, census, birth)
+    }
+}
+
 impl BackingPred {
     pub open spec fn catalog_matches(state: BackingState) -> bool {
-        state.1.1.0.0.id() == state.0.catalog() && state.1.1.1.instance_id() == state.0.catalog()
+        state.1.1.0.0.id() == state.0.catalog() && state.1.1.1.0.instance_id() == state.0.catalog()
             && state.1.1.0.1.instance_id() == state.0.catalog()
     }
 
     pub open spec fn rejected_census(state: BackingState) ->
         (Map<RejectedKey, RejectedRecord>, Map<nat, RawLane>)
     {
-        (state.1.0.value().rejected, state.1.1.1.value())
+        (state.1.0.value().rejected, state.1.1.1.0.value())
     }
 
     pub closed spec fn accounts_rejected(state: BackingState) -> bool {
@@ -89,6 +116,7 @@ impl BackingPred {
     pub open spec fn mid_base(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.0.instance_id() == registry
         &&& Self::catalog_matches(state) && Self::accounts_rejected(state)
+        &&& state.1.1.1.1.instance_id() == registry
         &&& state.1.0.value().editing.is_none()
         &&& forall|member: MemberKey| #[trigger] state.1.0.value().members.dom().contains(member) ==> {
             let support = state.1.0.value().members[member];
@@ -368,6 +396,7 @@ impl BackingPred {
     ) -> (tracked member: MemberHandle)
         requires
             old(state).1.0.instance_id() == old(state).0.id(),
+            old(state).1.1.1.1.instance_id() == old(state).0.id(),
             Self::catalog_matches(*old(state)), Self::accounts_rejected(*old(state)),
             old(state).1.0.value().editing == Some(key),
             old(state).1.0.value().entering.is_none(), Self::covered(*old(state)),
@@ -447,7 +476,7 @@ impl BackingPred {
         let ghost before = Self::rejected_census(*state);
         let ghost key = (clean.model.id(), clean.birth());
         let ghost lane = right.value().unwrap();
-        state.1.1.0.0.observed_raw_lane(right.key(), Some(lane), &right, &state.1.1.1);
+        state.1.1.0.0.observed_raw_lane(right.key(), Some(lane), &right, &state.1.1.1.0);
         if state.1.0.value().rejected.dom().contains(key) {
             state.0.live_rejection_has_origin(key, &state.1.0);
             let tracked rejected = state.0.borrow_rejection(key, &state.1.0);
@@ -455,7 +484,7 @@ impl BackingPred {
             clean.excludes_rejection(rejected);
         }
         let ghost actor = right.key();
-        let tracked idle = state.1.1.0.0.finish_raw_pin(actor, lane, right, &mut state.1.1.1);
+        let tracked idle = state.1.1.0.0.finish_raw_pin(actor, lane, right, &mut state.1.1.1.0);
         let ghost after = Self::rejected_census(*state);
         assert(before.1.get(actor) == Some(lane));
         assert(before.1[actor].origin == key);
@@ -474,7 +503,7 @@ impl BackingPred {
         ensures Self::rejected_census(*state).1.get(right.key()) == right.value(),
     {
         Self::project_rejected_census(*state);
-        state.1.1.0.0.observed_raw_lane(right.key(), right.value(), right, &state.1.1.1);
+        state.1.1.0.0.observed_raw_lane(right.key(), right.value(), right, &state.1.1.1.0);
     }
 
     /// Moves an enrolled actor whose member counts no unit out of the counted members.
@@ -488,7 +517,7 @@ impl BackingPred {
             Self::well_formed(*final(state), member.instance_id()), final(state).0 == old(state).0,
             direct.instance_id() == actor.instance_id() && direct.key() == actor.key(),
             direct.value() == ActorPhase::Direct(member.key()),
-            final(state).1.1.1.value() == old(state).1.1.1.value(),
+            final(state).1.1.1.0.value() == old(state).1.1.1.0.value(),
             final(state).1.1.0.1.value() == old(state).1.1.0.1.value().remove(actor.key()),
     {
         Self::project_rejected_census(*state);
@@ -746,7 +775,7 @@ impl BackingPred {
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             returning.instance_id() == actor.instance_id() && returning.key() == actor.key(),
             returning.value() == ActorPhase::Returning(slot),
-            final(state).1.1.1.value() == old(state).1.1.1.value(),
+            final(state).1.1.1.0.value() == old(state).1.1.1.0.value(),
             final(state).1.1.0.1.value() == old(state).1.1.0.1.value().remove(actor.key()),
     {
         Self::project_rejected_census(*state);

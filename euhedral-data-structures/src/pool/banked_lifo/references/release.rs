@@ -198,7 +198,7 @@ impl ReferenceCount {
             let value;
             open_atomic_invariant!(backing.inner() => registered => {
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                    let tracked (mut point, (mut state, (mut writes, mut rejected))) = contents;
+                    let tracked (mut point, (mut state, (mut writes, (mut rejected, account)))) = contents;
                     let ghost before = point;
                     let ghost caller = vs@;
                     let (word, Ghost(event)) = self.atomic.fetch_sub_wrapping(amount, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
@@ -301,7 +301,7 @@ impl ReferenceCount {
                                 let tracked row = rejected.tracked_unwrap();
                                 let tracked update = self.model.borrow().register_coverage_update(&mut state);
                                 let tracked final_right = charged.tracked_take();
-                                registered.1.1.0.0.observed_raw_lane(final_right.key(), Some(lane), &final_right, &registered.1.1.1);
+                                registered.1.1.0.0.observed_raw_lane(final_right.key(), Some(lane), &final_right, &registered.1.1.1.0);
                                 Some(registered.0.apply_coverage(&mut registered.1.0, row, update, Some(final_right)))
                             } else { None };
                             rejected = None;
@@ -320,11 +320,11 @@ impl ReferenceCount {
                             let tracked right = charged.tracked_unwrap();
                             assert(right == old_model.raw[actor.unwrap()]);
                             let tracked catalog = raw.tracked_unwrap();
-                            catalog.observed_raw_lane(actor.unwrap(), Some(lane), &right, &registered.1.1.1);
+                            catalog.observed_raw_lane(actor.unwrap(), Some(lane), &right, &registered.1.1.1.0);
                             if word == amount {
                                 Some(right)
                             } else {
-                                Some(catalog.finish_raw_pin(actor.unwrap(), lane, right, &mut registered.1.1.1))
+                                Some(catalog.finish_raw_pin(actor.unwrap(), lane, right, &mut registered.1.1.1.0))
                             }
                         } else {
                             None
@@ -354,7 +354,7 @@ impl ReferenceCount {
                         if rejected.is_some() {
                             let actors = state.value().raw_units.dom();
                             self.model.borrow().observe_rejected_raw(&state);
-                            project_live_raw_lanes(&registered.1.1.0.0, &registered.1.1.1, self.model.borrow(), &state, actors);
+                            project_live_raw_lanes(&registered.1.1.0.0, &registered.1.1.1.0, self.model.borrow(), &state, actors);
                         }
                         let cleared = if returned.is_some() && word != amount { actor } else { None };
                         let next_census = BackingPred::rejected_census(registered);
@@ -364,7 +364,6 @@ impl ReferenceCount {
                             assert(next_census.1.remove(id) =~= census.1.remove(id));
                         }
                         update_rejected_lanes(census, next_census, key, cleared);
-                        BackingPred::seal_rejected_census(registered);
                         member_release = if member.is_some() {
                             let ghost subject = ((held.publication.instance_id(), held.birth), held.publication.value());
                             let ghost zero_message = if zero.is_some() { Some(zero.unwrap().0.receipt) } else { None };
@@ -383,7 +382,15 @@ impl ReferenceCount {
                             Some(DebtCountRelease::capture(paying, caller, amount, decrement))
                         } else { None };
                         evidence = (before, point, event);
-                        contents = (point, (state, (writes, rejected)));
+                        let tracked account = if word == amount {
+                            None
+                        } else {
+                            let tracked prior = account.tracked_unwrap();
+                            Some(registered.0.count_changed(prior.key(), prior.value(), super::RecordAccount::of(self.id(), state.value()),
+                                &mut registered.1.1.1.1, prior))
+                        };
+                        BackingPred::seal_rejected_census(registered);
+                        contents = (point, (state, (writes, (rejected, account))));
                     }
                 });
             });

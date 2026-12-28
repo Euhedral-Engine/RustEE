@@ -29,7 +29,7 @@ proof fn escrow_predecessor_pin(
         units.raw_actor().is_some(), carries_raw(units.token.multiset(), units.raw_actor()),
         right.instance_id() == count.id() && right.key() == units.birth,
         (catalog.id(), catalog.capacity()) == count.slot_catalog(),
-        BackingPred::well_formed(*old(backing), count.backing_id()), old(backing).1.1.1.instance_id() == catalog.id(),
+        BackingPred::well_formed(*old(backing), count.backing_id()), old(backing).1.1.1.0.instance_id() == catalog.id(),
     ensures
         settled.0.acquired(count, returned, 1), settled.0.ordinary(),
         settled.0.birth == units.birth && settled.0.publication == units.publication,
@@ -38,8 +38,8 @@ proof fn escrow_predecessor_pin(
         BackingPred::well_formed(*final(backing), count.backing_id()),
         final(backing).0 == old(backing).0 && final(backing).1.0 == old(backing).1.0,
         final(backing).1.1.0 == old(backing).1.1.0,
-        final(backing).1.1.1.instance_id() == catalog.id(),
-        final(backing).1.1.1.value() == old(backing).1.1.1.value().remove(units.raw_actor().unwrap()),
+        final(backing).1.1.1.0.instance_id() == catalog.id(),
+        final(backing).1.1.1.0.value() == old(backing).1.1.1.0.value().remove(units.raw_actor().unwrap()),
     opens_invariants [count.namespace()]
 {
     units.forward(count, entered, returned, 1);
@@ -85,7 +85,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_predecessor(
             &&& install.previous_origin == Some(((previous.publication.instance_id(), previous.birth), previous.publication.value()))
             &&& escrow.is_some() && escrow.unwrap().instance_id() == count.id() && escrow.unwrap().key() == units.birth
             &&& catalog.is_some() && (catalog.unwrap().id(), catalog.unwrap().capacity()) == count.slot_catalog()
-            &&& old(registered).1.1.1.instance_id() == catalog.unwrap().id()
+            &&& old(registered).1.1.1.0.instance_id() == catalog.unwrap().id()
         },
     ensures
         final(records).instance_id() == roots.id(),
@@ -103,8 +103,8 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_predecessor(
             let idle = settled.1.unwrap();
             &&& idle.instance_id() == catalog.unwrap().id() && idle.key() == pin.unwrap().1.raw_actor().unwrap()
             &&& idle.value().is_none()
-            &&& final(registered).1.1.1.instance_id() == catalog.unwrap().id()
-            &&& final(registered).1.1.1.value() == old(registered).1.1.1.value().remove(idle.key())
+            &&& final(registered).1.1.1.0.instance_id() == catalog.unwrap().id()
+            &&& final(registered).1.1.1.0.value() == old(registered).1.1.1.0.value().remove(idle.key())
         } else { *final(registered) == *old(registered) },
     opens_invariants iset![debts.namespace()].union(
         if pin.is_some() { iset![pin.unwrap().0.namespace()] } else { iset![] })

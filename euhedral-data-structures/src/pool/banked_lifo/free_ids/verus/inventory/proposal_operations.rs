@@ -8,7 +8,7 @@ use vstd::prelude::*;
 use crate::pool::banked_lifo::free_ids::{CandidateLoan, FreeIds, prefix_mask_bits};
 use crate::pool::banked_lifo::tagged::TaggedHead;
 use crate::pool::banked_lifo::trusted::SlotActor;
-use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState};
+use crate::pool::banked_lifo::trusted::backings::{AccountIdentity, BackingPred, BackingState};
 use crate::pool::banked_lifo::trusted::id_model::{IdRelease, OccupationId};
 use crate::pool::banked_lifo::trusted::proposal_custody::{
     ProposalCustody, ProposalSample, ProposalState, SponsoredProposal,
@@ -229,12 +229,14 @@ impl Inventory {
         tracked floor: Option<&bitmap_inventory::samples>, tracked proposal: Option<&SponsoredProposal>,
     ) -> (tracked observed: ProposalSample)
         requires
+            backing.1.1.1.1.instance_id() == backing.0.id(),
             self.valid(), self.proposal_registry().is_some(),
             proposal.is_some() ==> self.owns_proposal(*proposal.unwrap()),
             self.proposal_registry().unwrap().0 == catalog.id(), parked.instance_id() == catalog.id(),
             backing.0.id() == self.proposal_registry().unwrap().1 && backing.1.0.instance_id() == backing.0.id(),
             floor.is_some() ==> floor.unwrap().instance_id() == self.id(),
         ensures
+            observed.accounts() == backing.1.1.1.1.value().accounts,
             observed.records().instance_id() == self.id(),
             observed.records().key() == observed.records().value().revision,
             observed.records().value().valid(),
@@ -295,10 +297,13 @@ impl Inventory {
 
     pub(in crate::pool::banked_lifo) proof fn install_proposal(
         tracked &self, tracked credit: OpenInvariantCredit, tracked backing: &mut BackingState, tracked proposal: SponsoredProposal,
-        tracked live: &bitmap_inventory::census,
+        tracked live: &bitmap_inventory::census, tracked identity: AccountIdentity,
         head: &TaggedHead, cas: CohortCas, entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
+            identity.instance_id() == old(backing).0.id(),
+            identity.value().0 == proposal.occupation(),
+            cas.roots.is_some() && cas.roots.unwrap().1.value().identity == Some(identity.value().1),
             self.valid(), self.owns_proposal(proposal),
             BackingPred::well_formed(*old(backing), self.proposal_registry().unwrap().1),
             (live.instance_id(), live.key(), live.value()) == (
@@ -317,7 +322,7 @@ impl Inventory {
             let before_handoffs = state.1.1;
             let snapshot = state.0.value();
             ProposalCustody::observe(&book, &proposal);
-            actor = ProposalCustody::install(&mut book, backing, proposal, head, cas, entered, returned, state.0.value());
+            actor = ProposalCustody::install(&mut book, backing, proposal, identity, head, cas, entered, returned, state.0.value());
             preserve_coverage(before, book, before_handoffs, state.1.1, snapshot, proposal);
             state.1.0.1 = Some(book);
         });

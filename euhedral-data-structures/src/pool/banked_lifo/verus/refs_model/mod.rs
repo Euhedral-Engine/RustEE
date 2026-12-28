@@ -34,6 +34,7 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     root_candidates,
     debt_drafts,
     unpaid,
+    account_births,
     acknowledged,
     escrow_rights,
     rejections,
@@ -281,6 +282,8 @@ tokenized_state_machine! {
             pub debt_drafts: Map<nat, RecordPublication>,
             #[sharding(set)]
             pub unpaid: Set<nat>,
+            #[sharding(set)]
+            pub account_births: Set<nat>,
             #[sharding(persistent_set)]
             pub acknowledged: Set<nat>,
             #[sharding(map)]
@@ -302,6 +305,7 @@ tokenized_state_machine! {
         #[invariant]
         pub fn payment_status(&self) -> bool {
             &&& self.unpaid.disjoint(self.acknowledged)
+            &&& forall|birth: nat| #[trigger] self.account_births.contains(birth) ==> birth <= self.state.region.first
             &&& forall|birth: nat| #[trigger] self.unpaid.contains(birth) ==> birth <= self.state.region.first
             &&& forall|birth: nat| #[trigger] self.acknowledged.contains(birth) ==> birth <= self.state.region.first
             &&& self.state.paid ==> self.acknowledged.contains(self.state.region.first)
@@ -478,6 +482,7 @@ tokenized_state_machine! {
                 init root_candidates = Map::empty();
                 init debt_drafts = Map::empty();
                 init unpaid = Set::empty();
+                init account_births = Set::empty();
                 init acknowledged = Set::empty();
                 init consumed = Map::empty();
                 init exchanges = Map::empty();
@@ -500,6 +505,7 @@ tokenized_state_machine! {
                 add root_candidates += [at => made];
                 add debt_drafts += [at => made];
                 add unpaid += set { at };
+                add account_births += set { at };
                 add escrow_rights += [at => ()];
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
@@ -1058,9 +1064,9 @@ impl ZeroReferenceCount {
             final(self).retirement_returned.is_some() == old(self).receipt.value().2.is_some(),
             pin.is_some() == old(self).rejected_birth().is_some(),
             pin.is_some() ==> old(self).idle_final_right(pin.unwrap()),
-            final(backing).1.1.1.value() == if pin.is_some() {
-                old(backing).1.1.1.value().remove(pin.unwrap().key())
-            } else { old(backing).1.1.1.value() },
+            final(backing).1.1.1.0.value() == if pin.is_some() {
+                old(backing).1.1.1.0.value().remove(pin.unwrap().key())
+            } else { old(backing).1.1.1.0.value() },
             final(self).retirement_returned.is_some() ==> {
                 let returned = final(self).retirement_returned.unwrap();
                 &&& returned.instance_id() == old(backing).0.id()
@@ -1082,9 +1088,9 @@ impl ZeroReferenceCount {
                 &mut backing.1.0, row, inventory_return);
             let lane = row.value().lane();
             let actor = pin.key();
-            backing.1.1.0.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1);
+            backing.1.1.0.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1.0);
             assert(census.1.get(actor) == Some(lane));
-            let tracked idle = backing.1.1.0.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1);
+            let tracked idle = backing.1.1.0.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1.0);
             let next = BackingPred::rejected_census(*backing);
             assert(next.0.remove(row.key()) =~= census.0.remove(row.key()));
             assert(next.1.remove(idle.key()) =~= census.1.remove(idle.key()));

@@ -106,6 +106,8 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
             &&& published.is_some()
             &&& count.key() == published.unwrap().binding.key && count.backing_id() == record.backing
             &&& records.instance_id() == roots.id() && record.root.is_some()
+            &&& record.root.unwrap().0 == count.id()
+            &&& cas.roots.unwrap().1.value().identity == record.root
             &&& record.budget.is_some()
             &&& record.budget.unwrap().describes(published.unwrap(), record.root.unwrap().1, record.backing, next.0, committed)
             &&& BackingPred::well_formed(*old(backing), record.backing) && returned.contains(committed)
@@ -144,7 +146,8 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
         open_atomic_invariant_in_proof!(count_credit => invariant.inner() => state => {
             let tracked lease = count.live_record(&state, live, returned, amount);
             let tracked occupation = lease.borrow_census();
-            actor = candidate.installed(inventory, census_credit, backing, occupation, head, cas, entered, returned);
+            let tracked identity = count.identify(&state, backing, live, returned, amount);
+            actor = candidate.installed(inventory, census_credit, backing, occupation, identity, head, cas, entered, returned);
         });
         Some(actor)
     } else { None };
