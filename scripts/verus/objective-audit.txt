@@ -2,6 +2,7 @@ euhedral-data-structures/src/atomics/atomic_double.rs FloatAddWitness objective
 euhedral-data-structures/src/atomics/atomic_double.rs FloatCallbackWitness objective
 euhedral-data-structures/src/atomics/atomic_long.rs CallbackWitness objective
 euhedral-data-structures/src/atomics/atomic_long.rs RetryAttempt objective
+euhedral-data-structures/src/atomics/atomic_long.rs WordKey objective
 euhedral-data-structures/src/atomics/thread_random/state.rs RandomStep objective
 euhedral-data-structures/src/box_lease.rs BoxLease objective
 euhedral-data-structures/src/cleanup.rs PanicDisposal objective

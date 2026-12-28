@@ -2923,6 +2923,31 @@ fn teardown_only_gates_the_decreasing_loop_specification() {
 }
 
 #[test]
+fn both_adder_defaults_keep_the_platform_query_and_its_fallback() {
+    for name in ["padded_long_adder", "padded_double_adder"] {
+        let path = format!("euhedral-data-structures/src/atomics/{name}.rs");
+        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let check = |body: &str| {
+            atomic_effect_problems(&path, &tokens(body))
+                .iter()
+                .any(|(_, problem)| problem.contains("platform result"))
+        };
+        assert!(!check(&source), "{path}");
+        for (before, after) in [
+            ("super::parallelism::available_stripes()", "Some(3)"),
+            ("detected.unwrap_or(1)", "detected.unwrap_or(2)"),
+            ("cursors, detected);", "cursors, Some(length));"),
+            ("Self::new()", "Self::with_length(1)"),
+        ] {
+            assert!(
+                check(&source.replace(before, after)),
+                "{path} accepted {after}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_tls_effect_audit_requires_one_advance_and_its_receipt() {
     let next = "fn next_u64() -> u64 {
         let (state, _receipt) = advance();

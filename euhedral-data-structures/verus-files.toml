@@ -513,6 +513,9 @@ proven = [
     "src/sync/waiters/registrations.rs",
     "src/sync/waiters/wait.rs",
     "tests/unit/atomics/closable_count.rs",
+    "tests/unit/atomics/ordered_adders.rs",
+    "tests/unit/atomics/ordered_arrays.rs",
+    "tests/unit/atomics/ordered_words.rs",
     "tests/unit/mpmc_consumer_client.rs",
     "tests/unit/partitioned_queue_client.rs",
     "tests/unit/pool/banked_lifo/cohort_detached/checkout.rs",
@@ -574,7 +577,7 @@ proven = [
 
 [trusted]
 "src/atomics/closable_count/trusted.rs" = "36db73a4f47cb5b27347fe95a439849595bd5501de5c35e2410d8d0897ddc762"
-"src/atomics/mod.rs" = "cdfcafa4c98cffa0e1061bbb2587072c4c9ed75feb0a6f13c043810edaa6f8c9"
+"src/atomics/mod.rs" = "b7685ae269fbab568d355e7e766a221fe5aee49e012c19bb48661b99fe23f68e"
 "src/atomics/parallelism.rs" = "f96f4e5d560a5179fd48a38c2d00d526ed04fdb59a8c2085e1f52d5462d4f340"
 "src/atomics/thread_random/state.rs" = "6269805c59d311ca1fbbc5605737e3ed03d549b3710dbd4dbfa41333243a4576"
 "src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
