@@ -824,6 +824,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& fcur.head_tok@.gen_consumed == ocur.head_tok@.gen_consumed
                     &&& fcur.head_tok@.head_pos == 2 * ocur.head_tok@.gen_consumed
                     &&& fcur.gen_receipt == ocur.gen_receipt
+                    &&& fcur.expected == ocur.expected
                 }
                 &&& out.2@ matches Some(hr) && {
                     &&& observations::issued(hr, key.head_reads)
@@ -874,6 +875,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked mut mp_cur_reader = None;
             let tracked mut mp_cur_entry = None;
             let tracked mut mp_cur_gen_receipt = None;
+            let tracked mut mp_expected = None;
             let tracked mp_cur_in = mp_cursor;
             if !is_mp {
                 let tracked proto = spsc_proto.tracked_unwrap();
@@ -993,7 +995,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     give: _,
                     head_chunk: _,
                     gen_receipt: cur_gr,
+                    expected,
                 } = cur;
+                mp_expected = expected;
                 mp_tok_opt = Some(head_tok);
                 mp_cur_share = cur_sh;
                 mp_cur_reader = Some(cur_rd);
@@ -1260,6 +1264,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     give: Some(give),
                     head_chunk: Some(head_chunk),
                     gen_receipt: cur_gr,
+                    expected: mp_expected,
                 });
             }
         }

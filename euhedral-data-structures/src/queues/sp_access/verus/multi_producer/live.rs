@@ -191,6 +191,16 @@ pub(in crate::queues) tracked struct ConsumerCursor<T, S: SlotStorage<T>> {
     pub tracked give: Option<SideRight>,
     pub tracked head_chunk: Option<PointsTo<*mut Chunk<T, S>>>,
     pub tracked gen_receipt: LiveGenReceipt<T, S>,
+    pub tracked expected: Option<PubReceipt<T>>,
+}
+
+impl<T, S: SlotStorage<T>> ConsumerCursor<T, S> {
+    pub(in crate::queues) open spec fn visible_front(self, key: LiveKey<T, S>, view: ThreadView) -> bool {
+        self.expected matches Some(pr)
+            && observations::pub_issued(pr, key.pub_log)
+            && pr.1@.0 == self.head_tok@.gen_consumed
+            && view.contains(pr.1@.4)
+    }
 }
 
 /// Consumer-side handoff tokens for a frozen generation, deposited directly at LINK publication.
@@ -1622,6 +1632,11 @@ pub(in crate::queues) open spec fn gen_entry_valid_fields<T, S: SlotStorage<T>>(
                 &&& pub_msg.contains(next_f.key.initial)
                 &&& pub_msg.contains(next_f.owner.1@.initialized_at())
                 &&& (next_e.consumer_start matches Some(cs) ==> pub_msg.contains(cs.thread_view()))
+                &&& next_e.life matches Some(lp) && {
+                    let next_life = Life::from_parts(lp);
+                    &&& next_life.marks.contains_key(fr)
+                    &&& next_life.marks[fr]@.granted.contains(pub_msg)
+                }
                 &&& tail.hist().thread_view(next_f.born_tail_stamp).contains(pub_msg)
                 &&& (lw.get_timestamp(tail.hist().thread_view(next_f.born_tail_stamp)) matches Some(lf)
                     && lh.publication@.receipt().timestamp <= lf)
@@ -4170,6 +4185,34 @@ pub(in crate::queues) proof fn distinct_pub_positions<T, S: SlotStorage<T>>(
         parts = state.pack();
     });
     out
+}
+
+/// Carries the same publication to the marker check without consuming the caller's receipt.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn clone_publication<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>,
+    tracked credit: OpenInvariantCredit,
+    tracked receipt: &PubReceipt<T>,
+) -> (tracked copy: PubReceipt<T>)
+    requires observations::pub_issued(*receipt, shared.constant().pub_log),
+    ensures
+        observations::pub_issued(copy, shared.constant().pub_log),
+        copy.1@ == receipt.1@,
+    opens_invariants [shared.namespace()]
+{
+    let tracked copy;
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        reveal(live_inv);
+        let tracked mut state = LiveState::unpack(parts);
+        observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, receipt, state.pub_table@);
+        let ghost (pos, generation, id, item, published) = receipt.1@;
+        copy = observations::register_pub(
+            &mut state.pub_log, &state.pub_log_inst, state.pub_table@, pos, generation, id, item, published,
+        );
+        assert(logs_valid(shared.constant(), state));
+        parts = state.pack();
+    });
+    copy
 }
 
 /// Authenticates that any two publication receipts for the same logical position agree on generation, mark, and item.
