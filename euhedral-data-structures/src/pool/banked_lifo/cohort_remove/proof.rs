@@ -181,6 +181,7 @@ impl PopUpdate {
 }
 
 pub(super) tracked struct AdmitOutcome<'a> {
+    pub tracked loss: Option<super::super::cohort_admission::AdmissionLoss>,
     pub tracked empty: Option<CohortEmptySample>,
     pub tracked removed: Option<SlotCustody>,
     pub ghost update: Option<PopUpdate>,
@@ -188,6 +189,7 @@ pub(super) tracked struct AdmitOutcome<'a> {
 }
 
 pub(super) tracked struct RetryOutcome<'a> {
+    pub tracked delay: Option<crate::pool::banked_lifo::cohort_admission::progress::Delay>,
     pub tracked removed: Option<SlotCustody>,
     pub ghost update: Option<PopUpdate>,
     pub tracked retained: Option<RetainedPop<'a>>,

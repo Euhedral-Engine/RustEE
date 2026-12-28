@@ -76,6 +76,8 @@ impl BankedLifo {
                     &&& outcome@.empty.unwrap().witnessed(self, head, old(view)@, final(view)@)
                 },
                 DetachStep::Retry => {
+                    &&& outcome@.loss.is_some()
+                    &&& head.evidence_of_change(outcome@.loss.unwrap(), old(view)@, final(view)@)
                     &&& *final(access) == *old(access)
                     &&& outcome@.empty.is_none()
                     &&& outcome@.chain.is_none()
@@ -117,7 +119,7 @@ impl BankedLifo {
             let tracked initial;
         }
         let expected = {
-            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(Some(&*access)) => Tracked(initial) }
+            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(Some(&*access)), Tracked(None) => Tracked(initial) }
             head.fast.tagged.current()
         };
         let (available, id) = self.encoding.unpack(expected);
@@ -126,7 +128,7 @@ impl BankedLifo {
                 proof_decl! {
                     assert(cohort_encoding(head.fast.tagged.capacity()).word(0, id) == expected);
                     let tracked empty = CohortEmptySample { sample: initial, id, entered, exited: view@ };
-                    let tracked outcome = DetachAttempt { empty: Some(empty), chain: None, actors: None };
+                    let tracked outcome = DetachAttempt { loss: None, empty: Some(empty), chain: None, actors: None };
                 }
                 proof_with! { |= Tracked(outcome) }
                 DetachStep::Empty
@@ -135,14 +137,17 @@ impl BankedLifo {
         // Take the availability budget as a drain pin. The admitted pops own the
         // prefix and consume at most that prefix while the cut is being installed.
         let closed = self.encoding.pack(0, id);
-        proof_decl! { let tracked claimed_receipt; }
+        proof_decl! { let ghost checked = view@; let tracked claimed_receipt; }
         let claimed = {
             proof_with! { Tracked(&mut *view), Ghost(link_ns), Ghost((available, id)), Tracked(roster), Tracked(access) => Tracked(claimed_receipt) }
             self.claim_drain(head, expected, closed)
         };
         if !claimed {
             return {
-                proof_decl! { let tracked outcome = DetachAttempt { empty: None, chain: None, actors: None }; }
+                proof_decl! {
+                    let tracked loss = head.lost_admission(&initial, &claimed_receipt.0, entered, checked, view@);
+                    let tracked outcome = DetachAttempt { loss: Some(loss), empty: None, chain: None, actors: None };
+                }
                 proof_with! { |= Tracked(outcome) }
                 DetachStep::Retry
             };
@@ -333,7 +338,7 @@ impl BankedLifo {
             let tracked returned_actors = checkout_drain_actors(
                 create_open_invariant_credit(), backing, catalog, &settled, drain_key, chain.order, actors,
             );
-            let tracked outcome = DetachAttempt {
+            let tracked outcome = DetachAttempt { loss: None,
                 empty: None,
                 chain: Some(chain),
                 actors: Some(returned_actors),

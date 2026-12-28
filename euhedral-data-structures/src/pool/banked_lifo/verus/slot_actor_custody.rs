@@ -23,23 +23,24 @@ euhedral_weak_memory::objective_tokens!(head_actor_storage { Instance, state });
 
 verus! {
 
-pub tracked enum AvailableActors {
-    Local(tracked HeadActors),
-    Pledged(tracked backings::keepers),
+/// Local custody holds the actors. A pledge instead holds the unique
+/// ticket needed to reclaim them from the selected allocation.
+pub tracked struct AvailableActors {
+    pub tracked local: Result<HeadActors, backings::keepers>,
 }
 
 impl AvailableActors {
     pub open spec fn actors(self) -> HeadActors {
-        match self {
-            Self::Local(actors) => actors,
-            Self::Pledged(ticket) => ticket.value().pledge.0,
+        match self.local {
+            Ok(actors) => actors,
+            Err(ticket) => ticket.value().pledge.0,
         }
     }
 
     pub open spec fn lease(self) -> Option<backings::keepers> {
-        match self {
-            Self::Local(_) => None,
-            Self::Pledged(ticket) => Some(ticket),
+        match self.local {
+            Ok(_) => None,
+            Err(ticket) => Some(ticket),
         }
     }
 }
@@ -249,7 +250,7 @@ impl head_actor_storage::Instance {
             initialized.0.id() == initialized.1.instance_id(),
             initialized.1.roster() == Some(roster), initialized.1.lease().is_none(), initialized.1.closure() == closure,
     {
-        let tracked layout = (roster.0, AvailableActors::Local(roster.1), roster.2, roster.3, closure);
+        let tracked layout = (roster.0, AvailableActors { local: Ok(roster.1) }, roster.2, roster.3, closure);
         let tracked (Tracked(instance), Tracked(state)) = Self::start(layout, Some(layout));
         (instance, state)
     }
@@ -273,7 +274,7 @@ impl head_actor_storage::Instance {
     {
         let tracked (catalog, holder, right, order, closure) =
             self.withdraw_roster(stored.value().unwrap(), stored);
-        let tracked actors = match holder { AvailableActors::Local(owned) => owned, _ => proof_from_false() };
+        let tracked actors = holder.local.tracked_unwrap();
         ((catalog, actors, right, order), closure)
     }
 
@@ -285,7 +286,7 @@ impl head_actor_storage::Instance {
             final(stored).instance_id() == self.id(), final(stored).roster() == Some(roster), final(stored).closure() == closure,
             final(stored).lease().is_none(),
     {
-        let tracked layout = (roster.0, AvailableActors::Local(roster.1), roster.2, roster.3, closure);
+        let tracked layout = (roster.0, AvailableActors { local: Ok(roster.1) }, roster.2, roster.3, closure);
         self.deposit_roster(layout, stored, layout);
     }
 
@@ -322,8 +323,8 @@ impl head_actor_storage::Instance {
         let tracked census = &backing.1.1.1.1.0;
         if stored.lease().is_some() {
             let tracked held = self.read(stored);
-            let tracked ticket = match &held.1 {
-                AvailableActors::Pledged(ticket) => ticket,
+            let tracked ticket = match &held.1.local {
+                Err(ticket) => ticket,
                 _ => proof_from_false(),
             };
             backing.0.selected_at(head, ticket.value(), census, ticket);
@@ -374,7 +375,7 @@ impl head_actor_storage::Instance {
             BackingPred::project_rejected_census(*backing);
             let tracked (catalog, holder, right, order, closure) =
                 self.withdraw_roster(stored.value().unwrap(), stored);
-            let tracked ticket = match holder { AvailableActors::Pledged(lease) => lease, _ => proof_from_false() };
+            let tracked ticket = holder.local.tracked_unwrap_err();
             let head = ticket.key();
             let selected = ticket.value();
             backing.0.selected_at(head, selected, &backing.1.1.1.1.0, &ticket);
@@ -423,7 +424,7 @@ impl head_actor_storage::Instance {
             let tracked ((catalog, actors, right, order), closure) = self.take(stored);
             let tracked ticket = backing.0.pledge_roster(&mut backing.1.1.1.1.0,
                 &catalog, actors, &right, selector, front.tracked_unwrap(), custodian, &closure);
-            let tracked layout = (catalog, AvailableActors::Pledged(ticket), right, order, closure);
+            let tracked layout = (catalog, AvailableActors { local: Err(ticket) }, right, order, closure);
             self.deposit_roster(layout, stored, layout);
             BackingPred::seal_rejected_census(*backing);
         }

@@ -62,6 +62,7 @@ pub(in crate::pool::banked_lifo) tracked struct CensusSource<'a> {
     pub tracked survivor: Option<MemberSurvivor<'a>>,
     pub tracked history: Option<PaymentHistory<'a>>,
     pub tracked floor: Option<&'a bitmap_inventory::samples>,
+    pub tracked previous_scan: Option<&'a bitmap_inventory::samples>,
     pub tracked completed: Option<&'a ReleaseRight>,
     pub tracked holder: Option<HeldMember<'a>>,
     pub tracked candidate: Option<&'a SlotActor>,
@@ -138,6 +139,7 @@ impl CensusSource<'_> {
         &&& self.holder.is_some() ==> self.holder.unwrap().registered(backing, catalog)
         &&& self.completed.is_some() ==> self.completed.unwrap().instance_id() == backing
         &&& self.history.is_some() ==> self.history.unwrap().registered(debts, self.records.inventory_id())
+        &&& self.previous_scan.is_some() ==> self.previous_scan.unwrap().instance_id() == self.records.inventory_id()
         &&& self.floor.is_some() ==> self.history.is_none() && self.floor.unwrap().instance_id() == self.records.inventory_id()
         &&& self.candidate.is_some() ==> self.candidate.unwrap().instance_id() == catalog
             && self.candidate.unwrap().value().can_sponsor_record()
@@ -168,6 +170,7 @@ impl CensusSource<'_> {
             backing.1.1.1.1.0.instance_id() == backing.0.id(),
             BackingPred::accounted_raw(BackingPred::lane_accounts(*backing)),
             self.history.is_some() ==> self.history.unwrap().registered(self.debts.constant().1, self.records.inventory_id()),
+            self.previous_scan.is_some() ==> self.previous_scan.unwrap().instance_id() == self.records.inventory_id(),
             self.floor.is_some() ==> self.history.is_none() && self.floor.unwrap().instance_id() == self.records.inventory_id(),
             self.proposal.is_some() ==> self.owns_proposal(*self.proposal.unwrap()),
             self.payment.is_some() ==> self.payment.unwrap().instance_id() == self.debts.constant().1,
@@ -204,6 +207,7 @@ impl CensusSource<'_> {
                 ==> backing.1.1.1.1.0.value().identifies(observed.0.installed()[index].identity),
             backing.1.1.1.1.0.value().retirements_at(Revision::of(observed.0.records())),
             PredecessorCensus::witnessed_replacements(observed.1.ledger(), backing.1.1.1.1.0.value()),
+            self.previous_scan.is_some() ==> self.previous_scan.unwrap().key() <= observed.0.records().key(),
             self.floor.is_some() ==> FreeIds::follows_floor(*self.floor.unwrap(), Revision::of(observed.0.records())),
             self.floor.is_some() ==> self.floor.unwrap().key() == self.floor.unwrap().value().revision,
             self.proposal.is_some() ==> observed.0.holds(*self.proposal.unwrap()),
@@ -224,7 +228,7 @@ impl CensusSource<'_> {
         } else { (self.floor, None) };
         let tracked (selected, receipts) = PredecessorCensus::read(anchor, self.debts, debt,
             history, self.payment, self.winner, backing, catalog, parked, debt_credit);
-        let tracked proposals = records.sample_proposals(record_credit, backing, catalog, parked, floor, self.proposal,
+        let tracked proposals = records.sample_proposals(record_credit, backing, catalog, parked, floor, self.previous_scan, self.proposal,
             selected.ledger(), &receipts);
         let tracked predecessors = selected.attach(proposals.records(), self.winner);
         if self.history.is_some() {
@@ -350,6 +354,7 @@ impl CensusSource<'_> {
             self.holder.is_some() ==> self.holder.unwrap().registered(self.backing.constant().1, head.0),
             self.completed.is_some() ==> self.completed.unwrap().instance_id() == self.backing.constant().1,
             self.history.is_some() ==> self.history.unwrap().registered(self.debts.constant().1, self.records.inventory_id()),
+            self.previous_scan.is_some() ==> self.previous_scan.unwrap().instance_id() == self.records.inventory_id(),
             self.floor.is_some() ==> self.history.is_none() && self.floor.unwrap().instance_id() == self.records.inventory_id(),
             self.candidate.is_some() ==> self.candidate.unwrap().instance_id() == head.0
                 && self.candidate.unwrap().value().can_sponsor_record(),
@@ -718,6 +723,7 @@ impl CohortCensus {
         &&& source.proposal.is_some() ==> self.holds_proposal(*source.proposal.unwrap())
         &&& source.payment.is_some() ==> self.holds_payment(*source.payment.unwrap())
         &&& self.predecessors().confirms(source.winner, root)
+        &&& source.previous_scan.is_some() ==> source.previous_scan.unwrap().key() <= self.records().key()
         &&& source.floor.is_some() ==> {
             let floor = source.floor.unwrap();
             &&& floor.key() == floor.value().revision

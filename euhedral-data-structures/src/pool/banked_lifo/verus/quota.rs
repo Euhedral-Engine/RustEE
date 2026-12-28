@@ -23,6 +23,48 @@ verus! {
 
 broadcast use range_set_properties;
 
+/// A retry keeps the selector read by the census and the exact bounds
+/// of the unsuccessful sweep. The changed endpoint pays for the attempt.
+pub(in crate::pool::banked_lifo) type MissInterval = (
+    CohortRoots::messages, bitmap_inventory::samples, bitmap_inventory::samples,
+);
+
+impl CohortCensus {
+    pub(in crate::pool::banked_lifo) open spec fn captured(
+        self, observed: MissInterval, sweep: SweepResult,
+    ) -> bool {
+        let end = if sweep.later.is_some() { sweep.later.unwrap() } else { sweep.first };
+        &&& observed.0 == self.root() && observed.1 == self.records()
+        &&& observed.2.instance_id() == observed.1.instance_id()
+        &&& observed.2.key() == end.snapshot.revision
+        &&& observed.2.value() == end.snapshot
+    }
+}
+
+impl FreeIds {
+    pub(in crate::pool::banked_lifo) proof fn retain_miss(
+        &self, tracked from: &CohortCensus, tracked observed: &CohortRoots::messages,
+        bound: usize, sweep: SweepResult, tracked inspected: &Map<nat, WordObservation>,
+    ) -> (tracked evidence: MissInterval)
+        requires
+            self.wf(), from.root() == *observed, from.records().instance_id() == self.inventory_id(),
+            0 < bound, self.missed(bound, ceil_words(bound as nat), *inspected),
+            self.completed(bound, *inspected, sweep),
+        ensures from.captured(evidence, sweep),
+    {
+        let length = ceil_words(bound as nat);
+        assert(0 < length) by (nonlinear_arith)
+            requires bound > 0, length == ceil_words(bound as nat),
+                bound == 64 * (bound as nat / 64) + bound as nat % 64;
+        let index = if sweep.later.is_some() { (length - 1) as nat } else { 0nat };
+        self.missed_word(bound, length, *inspected, index);
+        let tracked last = inspected.tracked_borrow(index);
+        let end = if sweep.later.is_some() { sweep.later.unwrap() } else { sweep.first };
+        assert(last.observed() == end);
+        (observed.clone(), from.record_snapshot().clone(), last.snapshot.clone())
+    }
+}
+
 impl CohortCensus {
     /// A sample-only RMW cannot change this identity.
     pub(in crate::pool::banked_lifo) open spec fn unchanged_since(self, earlier: CohortRoots::messages) -> bool {

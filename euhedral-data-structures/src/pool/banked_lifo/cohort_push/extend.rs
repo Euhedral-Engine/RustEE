@@ -93,11 +93,15 @@ impl BankedLifo {
         })
         &&& receipt.settlement.is_some() == receipt.allocation.claim.is_some()
         &&& receipt.link.is_some() == receipt.settlement.is_some()
+        &&& receipt.miss.is_some() == receipt.settlement.is_none()
+        &&& receipt.failed.is_some() == (receipt.settlement.is_some() && !pushed)
         &&& if receipt.settlement.is_none() {
             let bound = self.encoding.physical_bound((available + 1) as u32) as usize;
             let scan = receipt.allocation;
             &&& receipt.handoff.is_none() && receipt.revision.is_none()
             &&& !pushed && scan.sweep.is_some() && receipt.released_from == receipt.reserved
+            &&& floor.key() <= receipt.miss.unwrap().1.key()
+            &&& receipt.census.captured(receipt.miss.unwrap(), scan.sweep.unwrap())
             &&& receipt.census.retry_cause(&self.free_records, pin.sample.unwrap().message, scan.sweep.unwrap())
             &&& receipt.retry.unwrap().0 == owner
             &&& self.free_records.missed(bound, ceil_words(bound as nat), scan.inspected)
@@ -147,6 +151,8 @@ impl BankedLifo {
                     .get_value(installed.publication.unwrap().fields.slot.last) == Some(slot)
             } else {
                 let (dec, returned) = result.release.unwrap();
+                &&& receipt.failed == cas.failed
+                &&& cas.failed.unwrap().key() == cas.event.load_timestamp
                 &&& cas.failed.unwrap().value().word != expected
                 &&& cas.failed.unwrap().instance_id() == head.fast.tagged.record_log_id()
                 &&& update_fail(cas.before, cas.after, receipt.compared_from, result.compared,
@@ -338,7 +344,10 @@ impl BankedLifo {
                 let tracked raw = if paid.idle.is_some() { paid.idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
                 current.point.get_timestamp_monotonic(view@, compared_from);
                 current.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), before, view@);
+                let tracked miss = self.free_records.retain_miss(&snapshot.1, &snapshot.0,
+                    self.encoding.physical_bound((available + 1) as u32) as usize, allocation.sweep.unwrap(), attempt.4.tracked_borrow());
                 let tracked missed = ExtendedPush {
+                    miss: Some(miss), failed: None,
                     census: snapshot.1,
                     payment: paid.payment, paid: before, allocation, reserved, link: None, compared_from, settlement: None,
                     retry: Some((current, attempt.2.tracked_unwrap(), raw)), revision: None, handoff: None, released_from: compared_from,
@@ -378,6 +387,7 @@ impl BankedLifo {
         if pushed {
             proof_decl! {
                 let tracked receipt = ExtendedPush {
+                    miss: None, failed: None,
                     census: snapshot.1,
                     payment: paid.payment, paid: before, allocation, reserved, link, compared_from, settlement,
                     retry: None, revision: None, handoff: None, released_from: view@,
@@ -404,6 +414,7 @@ impl BankedLifo {
             retry.point.get_timestamp_monotonic(view@, compared_from);
             retry.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), compared_from, view@);
             let tracked receipt = ExtendedPush {
+                miss: None, failed: settled.comparison.failed,
                     census: snapshot.1,
                 payment: paid.payment, paid: before, allocation, reserved, link, compared_from, settlement,
                 retry: Some((retry, returned_actor, raw)), revision: settled.revision, handoff: settled.handoff, released_from,

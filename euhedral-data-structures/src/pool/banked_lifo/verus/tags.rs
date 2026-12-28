@@ -642,6 +642,68 @@ impl AvailabilityObservation {
     }
 }
 
+/// Every selector write is a read-modify-write, including a current
+/// sample storing the same word. A current acquire therefore sees the
+/// publication that activated the selected bank.
+#[verifier::opaque]
+pub(in crate::pool::banked_lifo) open spec fn covers_updates(
+    history: AtomicHistory<u64>, view: ThreadView,
+) -> bool {
+    forall|i: nat| #[trigger] history.contains_timestamp(i) ==> view.contains(history.thread_view(i))
+}
+
+pub(in crate::pool::banked_lifo) proof fn first_update(history: AtomicHistory<u64>, at: nat)
+    requires crate::pool::trusted::history::contiguous(history, at, at),
+    ensures covers_updates(history, history.thread_view(at)),
+{
+    reveal(covers_updates);
+    ThreadView::contains_refl(history.thread_view(at));
+}
+
+pub(in crate::pool::banked_lifo) proof fn preserve_updates(
+    before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, step: UpdateData, word: u64,
+)
+    requires
+        covers_updates(before.hist(), before.hist().thread_view(step.load_timestamp)),
+        before.hist().thread_view(step.load_timestamp) == step.load_message_view,
+        step.store_message_view.contains_strict(step.load_message_view),
+        euhedral_weak_memory::atomic_weak::store_insert_history(
+            before, after, word, step.load_timestamp + 1, step.store_message_view),
+    ensures
+        covers_updates(after.hist(), after.hist().thread_view(step.load_timestamp + 1)),
+        covers_updates(before.hist(), step.store_message_view),
+{
+    reveal(covers_updates);
+    ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+    ThreadView::contains_refl(step.store_message_view);
+    let stored = step.load_timestamp + 1;
+    assert(after.hist().thread_view(stored) == step.store_message_view);
+    assert forall|i: nat| #[trigger] before.hist().contains_timestamp(i)
+        implies step.store_message_view.contains(before.hist().thread_view(i)) by {
+        ThreadView::contains_trans(step.store_message_view, step.load_message_view, before.hist().thread_view(i));
+    }
+    assert forall|i: nat| #[trigger] after.hist().contains_timestamp(i)
+        implies step.store_message_view.contains(after.hist().thread_view(i)) by {
+        if i != stored {
+            assert(before.hist().contains_timestamp(i));
+            assert(after.hist().thread_view(i) == before.hist().thread_view(i));
+        }
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn acquire_updates(
+    history: AtomicHistory<u64>, message: ThreadView, returned: ThreadView,
+)
+    requires covers_updates(history, message), returned.contains(message),
+    ensures covers_updates(history, returned),
+{
+    reveal(covers_updates);
+    assert forall|i: nat| #[trigger] history.contains_timestamp(i)
+        implies returned.contains(history.thread_view(i)) by {
+        ThreadView::contains_trans(returned, message, history.thread_view(i));
+    }
+}
+
 pub tracked struct LatestSample {
     pub(in crate::pool::banked_lifo) tracked stamp: MarkObservation,
     pub(in crate::pool::banked_lifo) ghost before: AtomicPointsTo<u64>,

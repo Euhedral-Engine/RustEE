@@ -139,7 +139,12 @@ cover duplicate refusal without assuming
 operations on another index), and distinct checkout timestamps across shared
 pops.
 
-Remaining gaps: system-wide lock-free progress remains a separate obligation.
+The public push receipt projects its cohort retries, selector edits,
+initial occupied records and new claims. Each retry is covered by
+a selector edit, a possible return from the starting inventory or one
+of the two changes enabled by a new claim. A duplicate refusal has
+zero publication retries. The [system bound](banked-lifo-progress.md)
+uses all concurrent calls and does not promise that every producer wins.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent

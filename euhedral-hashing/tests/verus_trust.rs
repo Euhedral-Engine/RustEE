@@ -63,14 +63,14 @@ const CALLBACK_INVOCATIONS: &str =
 const EPOCH_RETRY_SHA256: &str = "bcc0b629e8bcd21f4806df2cdef9510a424074e944c6bcff5b6640a7a7669b6b";
 
 // Preserve the complete retry history and the exact successful attempt on return.
-const PUSH_RETRY_SHA256: &str = "560fe68e05a5785f57d70281916291e516db27752ee04811d1f07334dd2bd03c";
+const PUSH_RETRY_SHA256: &str = "71c67a607d4a816e757e14885ab0c638de244538e282239c5dfd298763b03403";
 
 // Preserve admission, retry, and detached fallback custody across the cohort pop loops.
-const POP_RETRY_SHA256: &str = "7f73d9cfa94b412dca265c22e66a7b10435b5dbc9a4a06669cfb5d6e3c2b0213";
+const POP_RETRY_SHA256: &str = "130644d655680875888a35c518c126ddf73ed3df4895f5aeec0d24ff73cf7e47";
 
 // Preserve cohort detach retry custody and empty/chain return handling.
 const DETACH_RETRY_SHA256: &str =
-    "a5bd46c709d715a4d7cc1b4591f00f738fc7f01e3f117d33f1186dfe5564629f";
+    "9e56c77dee29119019c721edb2dfe03fc8ad6b92028249912118dff2342cafd3";
 
 const COMPACT_POINTER_SOURCE: &str = "euhedral-data-structures/src/queues/chunk.rs";
 const COMPACT_POINTER_CONTRACT_SHA256: &str =
@@ -895,6 +895,14 @@ fn the_cohort_push_retries_with_its_reserved_slot_and_returns_all_attempts() {
         retry.replace("loop {", "loop { continue;"),
         retry.replace("self.try_push_cohort(head, node, slot)", "true"),
         retry.replace("held = attempt.retry.tracked_unwrap();", "held = input;"),
+        retry.replace(
+            "prefix = self.record_delay(head, prefix, attempt.delay.tracked_unwrap());",
+            "",
+        ),
+        retry.replace(
+            "self.record_delay(head, prefix,",
+            "self.record_delay(head, original,",
+        ),
         format!("mod other {{ {retry} }}"),
     ] {
         let problems = check_retry(path, &wrong);

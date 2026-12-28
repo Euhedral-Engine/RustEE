@@ -139,8 +139,10 @@ can come from old history. The latest head sample acquires the current
 active publication, including the preceding gate reopening. A subsequent
 observation of a closed gate for that incarnation requires a later head
 transition. A refreshed head with different parity or a terminal tag
-also requires a later head transition. The progress argument uses
-physical modification order and remains manual.
+also requires a later head transition. [Progress](banked-lifo-progress.md)
+uses the opening timestamp in the published selector message and
+the count observations on failed comparisons. Interpreting these
+observations across all active callers uses the physical execution.
 
 Deterministic tests cover rollover with a paused reader and the handoff to
 the permanent fallback. [Banked stack tests](../../tests/unit/pool/banked_lifo.rs)

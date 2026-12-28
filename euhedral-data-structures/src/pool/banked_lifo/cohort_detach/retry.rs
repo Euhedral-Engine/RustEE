@@ -61,10 +61,14 @@ impl BankedLifo {
     )]
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
     pub(in crate::pool::banked_lifo) fn detach_cohort(&self, head: &LifoHead) -> u32 {
-        proof_decl! { let ghost entered = view@; }
+        proof_decl! {
+            let ghost entered = view@;
+            let tracked mut losses = Map::tracked_empty();
+        }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 entered == old(view)@,
+                head.awaiting_admission(losses, view@),
                 view@.contains(entered),
                 self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, view@),
                 *access == *old(access),
@@ -92,6 +96,9 @@ impl BankedLifo {
                 }
                 DetachStep::Retry => {
                     proof! {
+                        head.project_cohort(self, link_ns);
+                        head.append_loss(&mut losses, attempt.loss.tracked_unwrap(), before, view@,
+                            super::super::trusted::create_open_invariant_credit());
                         self.carry_cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, before, view@);
                     }
                 }

@@ -31,9 +31,8 @@ the head roster. An empty head starts with an empty roster. Once every
 selector is registered, the shared census owns the parked-actor map.
 At each winning head operation the census and that head's roster change
 together. This fixes which actors a head excludes from a quota argument.
-Deriving the quota also needs the record occupations at the sampled
-allocator revision, with each live occupation assigned to an exact
-actor or structural role.
+The guarded quota proof reads the record occupations at the sampled
+allocator revision and assigns each to an actor or structural role.
 
 An emptiness query records the latest tagged observation from the actual
 head. If the head has entered the fallback, the query acquires its cohort
@@ -125,11 +124,11 @@ is absent from the assignment. A miss therefore carries a strictly later
 revision observed by the sweep and identifies its physical mutation.
 
 Immutable record and epoch registrations survive direct-charge withdrawal
-and return. A stable occupied sweep can only rule out allocation failure
-once the caller supplies the accounting for that exact revision. Record
-allocation assigns live proposals and payments to the first position
-and rejected records to raw holders in the second position. Installed
-records still need coverage of structural roots and retained references.
+and return. The guarded sample supplies the accounting for that
+exact revision. Record allocation assigns live proposals and payments
+to the first position and rejected records to raw holders in the second
+position. Installed records use their structural roots and retained
+references. Each counted charge is tied to the occupation's birth.
 Epoch allocation applies the
 charge assignment at its first confirmation to rule out a stable miss.
 The [epoch retry](../../src/pool/banked_lifo/epoch_allocate.rs) keeps the
@@ -164,8 +163,8 @@ carries the successful installation above the observed empty root or
 the revalidated tip, along with the preceding attempts.
 
 [Free-index push](free-index-stack.md) connects bitmap return and
-selector rollover to the retry loop. Size-class payload ownership still
-needs this handoff. System-wide progress needs an
-argument that accounts for every occupied record at a stable miss and
-for activity across retries.
+selector rollover to the retry loop. [Size-class publication](size-class-pool.md)
+connects the same loop to a payload slot and its stamp. The
+[progress argument](banked-lifo-progress.md) counts occupancy changes
+and winning selector edits across retries.
 [Startup registrations](../../src/pool/banked_lifo/verus/startup.rs)

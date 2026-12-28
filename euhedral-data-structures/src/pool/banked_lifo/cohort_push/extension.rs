@@ -19,7 +19,7 @@ use super::super::trusted::chain::owns_write;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::epoch_refs::RetainOrigin;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::inventory::bitmap_inventory;
+use super::super::trusted::inventory::{WordObservation, bitmap_inventory};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::root_records::{
     CohortAction, CohortRecords, RootProposal, registered_epoch,
@@ -52,7 +52,7 @@ impl BankedLifo {
             Tracked(owner): Tracked<&mut LinkOwner>, Tracked(actor): Tracked<SlotActor>,
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>,
             Ghost(link_ns): Ghost<int>
-        -> receipt: Tracked<(Ghost<RecordAllocation>, Option<(CandidateLoan, RootProposal, &'a ReferenceCount)>, Option<SlotActor>, Ghost<ThreadView>)>
+        -> receipt: Tracked<(Ghost<RecordAllocation>, Option<(CandidateLoan, RootProposal, &'a ReferenceCount)>, Option<SlotActor>, Ghost<ThreadView>, Option<Map<nat, WordObservation>>)>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
@@ -105,6 +105,8 @@ impl BankedLifo {
             final(owner).payload == old(owner).payload,
             origin.seen(self.backing_id(), final(view)@),
             count.is_some() ==> source.raw.unwrap().acquired(count.unwrap(), final(view)@, 1),
+            id.is_none() == receipt@.4.is_some(),
+            id.is_none() ==> receipt@.4.unwrap() == receipt@.0@.inspected,
             id.is_some() == receipt@.1.is_some(),
             receipt@.2 == if id.is_none() { Some(actor) } else { None },
             if id.is_some() {
@@ -188,7 +190,7 @@ impl BankedLifo {
             }
         }
         let Some(proposed) = proposed else {
-            proof_decl! { let tracked rejected = (Ghost(allocation), None::<(CandidateLoan, RootProposal, &'a ReferenceCount)>, attempt.2, Ghost(reserved)); }
+            proof_decl! { let tracked rejected = (Ghost(allocation), None::<(CandidateLoan, RootProposal, &'a ReferenceCount)>, attempt.2, Ghost(reserved), Some(attempt.0.inspected)); }
             return {
                 proof_with! { |= Tracked(rejected) }
                 None
@@ -259,7 +261,7 @@ impl BankedLifo {
             if previous != FIRST_EPOCH {
                 source.raw.unwrap().forward(count.unwrap(), reserved, view@, 1);
             }
-            let tracked receipt = (Ghost(allocation), Some((loan, proposal, published.4)), None::<SlotActor>, Ghost(reserved));
+            let tracked receipt = (Ghost(allocation), Some((loan, proposal, published.4)), None::<SlotActor>, Ghost(reserved), None::<Map<nat, WordObservation>>);
         }
         proof_with! { |= Tracked(receipt) }
         Some(proposed)

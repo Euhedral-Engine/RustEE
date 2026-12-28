@@ -417,6 +417,22 @@ pub tracked struct FreeIndexPush<'a> {
 }
 
 impl FreeIndexPush<'_> {
+    /// Cohort attempts that failed, selector edits, initial occupied
+    /// records and new claims in this call's observation intervals.
+    pub closed spec fn publication_delays(self) -> (nat, nat, nat, nat) {
+        if self.publication.is_some() {
+            crate::pool::banked_lifo::dispatch::publication_delays(self.publication.unwrap().1)
+        } else { (0, 0, 0, 0) }
+    }
+
+    pub(in crate::pool) proof fn identify_delays(self)
+        ensures
+            self.publication.is_some() ==> self.publication_delays() ==
+                crate::pool::banked_lifo::dispatch::publication_delays(self.publication.unwrap().1),
+            self.publication.is_none() ==> self.publication_delays() == (0nat, 0nat, 0nat, 0nat),
+    {
+    }
+
     pub(in crate::pool) proof fn project(self)
         ensures
             self.installed() == if self.publication.is_some() {

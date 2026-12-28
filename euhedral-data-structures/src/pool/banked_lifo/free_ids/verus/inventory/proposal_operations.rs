@@ -334,7 +334,8 @@ impl Inventory {
     pub(in crate::pool::banked_lifo) proof fn sample_proposals(
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked backing: &BackingState, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
-        tracked floor: Option<&bitmap_inventory::samples>, tracked proposal: Option<&SponsoredProposal>,
+        tracked floor: Option<&bitmap_inventory::samples>, tracked previous: Option<&bitmap_inventory::samples>,
+        tracked proposal: Option<&SponsoredProposal>,
         debts: DebtLedger, tracked receipts: &Map<DebtKey, bitmap_inventory::samples>,
     ) -> (tracked observed: ProposalSample)
         requires
@@ -354,6 +355,7 @@ impl Inventory {
             self.proposal_registry().unwrap().0 == catalog.id(), parked.instance_id() == catalog.id(),
             backing.0.id() == self.proposal_registry().unwrap().1 && backing.1.0.instance_id() == backing.0.id(),
             floor.is_some() ==> floor.unwrap().instance_id() == self.id(),
+            previous.is_some() ==> previous.unwrap().instance_id() == self.id(),
         ensures
             forall|key: MemberKey| #[trigger] backing.1.0.value().assigned.dom().contains(key) ==> {
                 let rows = backing.1.0.value();
@@ -385,6 +387,7 @@ impl Inventory {
             observed.parked() == parked.value(), observed.projects(catalog.capacity()),
             observed.in_first_positions(backing.1.0.value().first_positions),
             observed.complete(backing.1.0.value().rejected),
+            previous.is_some() ==> previous.unwrap().key() <= observed.records().key(),
             floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), Revision::of(observed.records())),
             floor.is_some() ==> floor.unwrap().key() == floor.unwrap().value().revision,
             proposal.is_some() ==> observed.holds(*proposal.unwrap()),
@@ -392,6 +395,10 @@ impl Inventory {
     {
         let tracked observed;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            if previous.is_some() {
+                let tracked earlier = previous.tracked_unwrap();
+                self.machine.earlier_sample(earlier.key(), earlier.value(), &state.0, earlier);
+            }
             if floor.is_some() {
                 let tracked prior = floor.tracked_unwrap();
                 self.machine.earlier_sample(prior.key(), prior.value(), &state.0, prior);

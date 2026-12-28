@@ -17,7 +17,9 @@ use vstd::tokens::InstanceId;
 use super::super::tagged::tag;
 use super::super::word::{CLOSED, COHORT, MAX_READERS};
 use super::lemma_multiset_empty_len;
-use super::tags::{FrozenObservation, TaggedMutation};
+use super::refs_history::CountObservation;
+use super::tags::{FrozenObservation, TaggedMutation, covers_updates};
+use euhedral_weak_memory::atomic_weak::AtomicHistory;
 
 verus! {
 
@@ -482,6 +484,80 @@ pub(in crate::pool::banked_lifo) tracked struct BankSwitch {
     pub ghost earlier_refusal: Option<GateRefusal>,
 }
 
+/// A release that installs a newly opened bank carries its opening
+/// timestamp. Every later selector sample acquires this floor.
+impl Reopening {
+    pub(in crate::pool::banked_lifo) open spec fn precedes(self, won: TaggedMutation) -> bool {
+        let seen = self.after.get_timestamp(won.event.store_message_view);
+        seen.is_some() && self.event.load_timestamp < seen.unwrap()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn publish_opening(
+        self, won: TaggedMutation, entered: ThreadView, opened: ThreadView, returned: ThreadView,
+    )
+        requires
+            self.during(self.after.loc(), entered, opened),
+            won.during(won.before.loc(), won.previous.instance_id(), opened, returned),
+        ensures self.precedes(won),
+    {
+        let stored = won.event.store_message_view;
+        let step = won.event.intermediate_thread_view;
+        ThreadView::contains_strict_contains(won.exited, step);
+        ThreadView::contains_trans(won.exited, step, won.entered);
+        ThreadView::contains_trans(won.exited, won.entered, opened);
+        ThreadView::contains_trans(stored, won.exited, opened);
+        ThreadView::contains_trans(stored, opened, self.exited);
+        self.after.get_timestamp_monotonic(stored, self.exited);
+    }
+}
+
+impl CountObservation {
+    pub(in crate::pool::banked_lifo) open spec fn includes_opening(
+        self, history: AtomicHistory<u64>, opened: Reopening, won: TaggedMutation,
+    ) -> bool {
+        let published = won.event.load_timestamp + 1;
+        &&& opened.after.loc() == self.point.loc() && opened.precedes(won)
+        &&& history.contains_timestamp(published)
+        &&& history.thread_view(published) == won.event.store_message_view
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn open_suffix(self, first: nat) -> bool {
+        forall|time: nat| first <= time && self.point.hist().contains_timestamp(time)
+            ==> (#[trigger] self.point.hist().value(time)) & CLOSED == 0
+    }
+
+    /// A closed input to the guard loop cannot predate the publication
+    /// that chose this gate. The initial, possibly historical head load
+    /// has no such floor. All subsequent attempts use a current sample.
+    pub(in crate::pool::banked_lifo) proof fn closed_after_activation(
+        self, history: AtomicHistory<u64>, floor: ThreadView,
+    )
+        requires
+            self.count() & CLOSED != 0,
+            self.point.hist().get(self.at()) == Some((self.count(), self.message())),
+            covers_updates(history, floor),
+            self.point.get_timestamp(floor).is_some() ==> self.point.get_timestamp(floor).unwrap() <= self.at(),
+        ensures
+            forall|opened: Reopening, won: TaggedMutation|
+                #[trigger] self.includes_opening(history, opened, won) ==> opened.event.load_timestamp < self.at()
+                    && !self.open_suffix(opened.event.load_timestamp + 1),
+    {
+        reveal(covers_updates);
+        assert(self.point.hist().contains_timestamp(self.at()));
+        assert(self.point.hist().value(self.at()) == self.count());
+        assert forall|first: nat| first <= self.at() implies !(#[trigger] self.open_suffix(first)) by {
+            if self.open_suffix(first) { assert(self.point.hist().value(self.at()) & CLOSED == 0); }
+        }
+        assert forall|opened: Reopening, won: TaggedMutation|
+            #[trigger] self.includes_opening(history, opened, won) implies opened.event.load_timestamp < self.at() by {
+            let message = won.event.store_message_view;
+            assert(floor.contains(history.thread_view(won.event.load_timestamp + 1)));
+            opened.after.get_timestamp_monotonic(floor, message);
+            opened.after.get_timestamp_loc(self.point, floor);
+        }
+    }
+}
+
 impl BankSwitch {
     /// The attempt either replaced the head word `from` or found another word there.
     pub(in crate::pool::banked_lifo) open spec fn replaced(
@@ -509,9 +585,12 @@ impl BankSwitch {
         &&& self.refused.is_some() ==> self.refused.unwrap().during(gate, invoked, returned)
     }
 
-    /// A gate that was reopened and then closed again was closed after the reopening step.
+    /// A winning installation carries the reopening. A losing attempt
+    /// closes its own generation after reopening.
     pub(in crate::pool::banked_lifo) open spec fn ordered(self) -> bool {
-        self.closed.is_some() ==> self.reopening.is_some()
+        &&& self.won.is_some() && self.reopening.is_some()
+            ==> self.reopening.unwrap().precedes(self.won.unwrap())
+        &&& self.closed.is_some() ==> self.reopening.is_some()
             && self.closed.unwrap().entered.contains(self.reopening.unwrap().exited)
             && self.closed.unwrap().generation == self.reopening.unwrap().generation
     }

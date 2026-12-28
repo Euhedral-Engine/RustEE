@@ -43,8 +43,8 @@ tokenized_state_machine! {
         }
 
         init! {
-            initialize(at: nat, view: ThreadView) {
-                init writes = Map::empty().insert(at, (0u64, view));
+            initialize(at: nat, view: ThreadView, initial: u64) {
+                init writes = Map::empty().insert(at, (initial, view));
                 init reads = Set::empty();
             }
         }
@@ -64,6 +64,13 @@ tokenized_state_machine! {
         }
 
         property! {
+            recall(message: (nat, (u64, ThreadView))) {
+                have reads >= set { message };
+                assert(pre.writes.get(message.0) == Some(message.1));
+            }
+        }
+
+        property! {
             agree(left: (nat, (u64, ThreadView)), right: (nat, (u64, ThreadView))) {
                 have reads >= set { left };
                 have reads >= set { right };
@@ -72,7 +79,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(initialize)]
-        fn initialize_inductive(post: Self, at: nat, view: ThreadView) {}
+        fn initialize_inductive(post: Self, at: nat, view: ThreadView, initial: u64) {}
 
         #[inductive(append)]
         fn append_inductive(pre: Self, post: Self, at: nat, count: u64, view: ThreadView) {}
@@ -92,6 +99,13 @@ pub tracked struct CountObservation {
     pub ghost view: ThreadView,
 }
 
+pub(in crate::pool::banked_lifo) open spec fn constant_suffix(
+    point: AtomicPointsTo<u64>, cutoff: nat, value: u64,
+) -> bool {
+    forall|at: nat| cutoff <= at && point.hist().contains_timestamp(at) ==>
+        #[trigger] point.hist().value(at) == value
+}
+
 impl CountObservation {
     pub open spec fn at(self) -> nat { self.receipt.element().0 }
 
@@ -105,6 +119,32 @@ impl CountObservation {
         &&& self.point.hist().get(self.at()) == Some((self.count(), self.message()))
         &&& self.point.get_timestamp(self.view).is_some()
         &&& self.at() <= self.point.get_timestamp(self.view).unwrap()
+    }
+
+    /// A strong count comparison that reads a different value spends a
+    /// distinct timestamp below every constant suffix, including when
+    /// the initial relaxed read came from a historical prefix.
+    pub(in crate::pool::banked_lifo) proof fn count_retry_bound(
+        self, prior: Self, initial: nat, failures: nat,
+    )
+        requires
+            self.witnessed(prior.receipt.instance_id(), prior.point.loc()),
+            self.point.hist().get(prior.at()) == Some((prior.count(), prior.message())),
+            initial + failures <= prior.at() < self.at(), prior.count() != self.count(),
+        ensures
+            initial + failures + 1 <= self.at(),
+            forall|cutoff: nat, value: u64| #[trigger] constant_suffix(self.point, cutoff, value)
+                ==> initial + failures + 1 <= cutoff,
+    {
+        assert forall|cutoff: nat, value: u64| #[trigger] constant_suffix(self.point, cutoff, value)
+            implies initial + failures + 1 <= cutoff by {
+            if cutoff <= prior.at() {
+                assert(self.point.hist().contains_timestamp(prior.at()));
+                assert(self.point.hist().contains_timestamp(self.at()));
+                assert(self.point.hist().value(prior.at()) == value);
+                assert(self.point.hist().value(self.at()) == value);
+            }
+        }
     }
 
     pub proof fn advances_on_change(

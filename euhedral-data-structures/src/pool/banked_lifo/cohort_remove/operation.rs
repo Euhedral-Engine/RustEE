@@ -125,10 +125,12 @@ impl BankedLifo {
             Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
             Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
             Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>,
-            Tracked(roster): Tracked<&RosterInvariant>, Ghost(link_ns): Ghost<int>
+            Tracked(roster): Tracked<&RosterInvariant>, Ghost(link_ns): Ghost<int>,
+            Tracked(previous_scan): Tracked<Option<&crate::pool::banked_lifo::trusted::inventory::bitmap_inventory::samples>>
             -> receipt: Tracked<CohortRemoval>
         requires
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
+            previous_scan.is_some() ==> previous_scan.unwrap().instance_id() == self.free_records.inventory_id(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
             available > 0 && self.encoding.valid(available, id),
             expected == self.encoding.word(available, id), expected != UNINITIALIZED,
@@ -236,6 +238,7 @@ impl BankedLifo {
             receipt@.comparison.is_some() == receipt@.proposed.is_some(),
             receipt@.comparison.is_some() == receipt@.allocation.claim.is_some(),
             receipt@.comparison.is_none() == receipt@.missed_words.is_some(),
+            receipt@.comparison.is_none() == receipt@.miss.is_some(),
             receipt@.missed_words.is_some() ==> receipt@.missed_words.unwrap() == receipt@.allocation.inspected,
             receipt@.comparison.is_none() ==> {
                 let scan = receipt@.allocation;
@@ -243,6 +246,8 @@ impl BankedLifo {
                 &&& receipt@.allocation_views.0.contains(old(view)@)
                 &&& final(view)@ == receipt@.allocation_views.1
                 &&& scan.sweep.is_some()
+                &&& previous_scan.is_some() ==> previous_scan.unwrap().key() <= receipt@.miss.unwrap().1.key()
+                &&& receipt@.census.captured(receipt@.miss.unwrap(), scan.sweep.unwrap())
                 &&& receipt@.census.retry_cause(&self.free_records, *observed, scan.sweep.unwrap())
                 &&& self.free_records.missed(bound, ceil_words(bound as nat), scan.inspected)
                 &&& scan.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
@@ -308,6 +313,10 @@ impl BankedLifo {
                 } else {
                     let actual = cas.before.hist().value(cas.event.load_timestamp);
                     &&& actual != expected && cas.before == cas.after
+                    &&& cas.failed.is_some()
+                    &&& cas.failed.unwrap().instance_id() == head.fast.tagged.record_log_id()
+                    &&& cas.failed.unwrap().key() == cas.event.load_timestamp
+                    &&& cas.failed.unwrap().value().word == actual
                     &&& update_fail(cas.before, cas.after, entered, finished, actual, Acquire, cas.event)
                 }
             },
@@ -442,7 +451,7 @@ impl BankedLifo {
             let tracked floor = if vacant.is_some() { Some(vacant.tracked_borrow()) } else { None };
             let tracked census = self.push_source(head, *ready, roster, None, link_ns, view@);
             assert(floor.is_some() ==> floor.unwrap().instance_id() == census.records.inventory_id());
-            let tracked census = CensusSource { winner: settlement.borrow_acknowledgment(), floor, ..census };
+            let tracked census = CensusSource { winner: settlement.borrow_acknowledgment(), floor, previous_scan, ..census };
             let tracked snapshot = head.fast.tagged.allocation_census(
                 census, observed, paying_actor, None,
                 create_open_invariant_credit(), create_open_invariant_credit(),
@@ -493,8 +502,11 @@ impl BankedLifo {
                 }
             }
             return {
-                proof_decl! { let tracked result = CohortRemoval {
-                    census: snapshot.1,
+                proof_decl! {
+                    let tracked miss = self.free_records.retain_miss(&snapshot.1, &snapshot.0,
+                        self.encoding.physical_bound(available) as usize, allocation.sweep.unwrap(), prepared.3.tracked_borrow());
+                    let tracked result = CohortRemoval {
+                    miss: Some(miss), census: snapshot.1,
                     settlement,
                     actor: prepared.5, transferred_candidate: None, retired_candidate: None, retainer: None, owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None, settled: None,
                     comparison: None, allocation, missed_words: prepared.3, allocation_views, proposed: None, compared: None, release: None,
@@ -581,7 +593,7 @@ impl BankedLifo {
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), after_cas, view@);
                 let tracked result = CohortRemoval {
-                    census: snapshot.1,
+                    miss: None, census: snapshot.1,
                     settlement,
                     actor: Some(released.3), transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1, settled: released.2,
                     comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
@@ -612,7 +624,7 @@ impl BankedLifo {
                     retainer.project(decrement, (self.slot_actor_id(), self.capacity()), (available + 1) as u64);
                 }
                 let tracked result = CohortRemoval {
-                    census: snapshot.1,
+                    miss: None, census: snapshot.1,
                     settlement,
                     actor: Some(released.4), transferred_candidate: released.3, retired_candidate: released.1, retainer: released.2@, owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, settled: None, comparison: Some(compared.0),

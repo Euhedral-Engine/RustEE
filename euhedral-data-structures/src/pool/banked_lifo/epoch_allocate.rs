@@ -116,6 +116,7 @@ impl BankedLifo {
                     &&& self.free_epochs.completed(bound, attempt@.inspected, attempt@.sweep.unwrap())
                     &&& attempt@.sweep.unwrap().witnessed(self.free_epochs.inventory_id(), bound as nat)
                     &&& floor.is_some() ==> FreeIds::follows_floor(*floor.unwrap(), attempt@.sweep.unwrap().first)
+                    &&& floor.is_some() ==> attempt@.sweep.unwrap().first.snapshot.includes(floor.unwrap().value())
                 },
             },
     )]
@@ -176,6 +177,17 @@ impl BankedLifo {
                 evidence.account(first.observed(), first.physical(), direct, bound as int);
                 self.epoch_prefix_has_room(&sample, requester, &direct, evidence.assignments());
                 assert(false);
+            }
+            // A new scan may start at the preceding scan's final
+            // revision. It cannot lose any of the claims already seen.
+            if floor.is_some() {
+                let tracked previous = floor.tracked_unwrap();
+                let ghost bound = self.epochs@.len() as usize;
+                self.free_epochs.missed_word(bound, ceil_words(bound as nat), scanned.1, 0);
+                let tracked first = scanned.1.tracked_borrow(0);
+                assert(first.observed() == sweep.first);
+                self.free_epochs.inventory().checked_interval(
+                    super::trusted::create_open_invariant_credit(), previous, &first.snapshot);
             }
             let tracked attempt = EpochAllocation {
                 started: None, charge: Some(direct), inspected: scanned.1, sweep: Some(sweep),

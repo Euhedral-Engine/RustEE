@@ -84,6 +84,42 @@ pub(in crate::pool) proof fn project_installation(
     }
 }
 
+/// The actual number of failed cohort attempts, the edits between
+/// the first and last failed selector observations, the occupations
+/// present at the first bitmap miss, and new reservations in that interval.
+pub(in crate::pool) closed spec fn publication_delays(receipt: Pushed) -> (nat, nat, nat, nat) {
+    if receipt.fallback.is_none() {
+        (0, 0, 0, 0)
+    } else {
+        let path = receipt.fallback.unwrap();
+        let (prefix, log) = path.installed.history;
+        let n = prefix.0.len();
+        let changes = if n == 0 { 0nat } else {
+            let last = prefix.0[(n - 1) as nat].1.key();
+            let first = prefix.0[0nat].0.key();
+            (super::cohort_admission::progress::edits_to(log, last)
+                - super::cohort_admission::progress::edits_to(log, first)) as nat
+        };
+        let (initial, claims) = if prefix.1.is_none() { (0nat, 0nat) } else {
+            let (first, last, _) = prefix.1.unwrap();
+            (first.value().occupied.len(), last.value().new_claims(first.value()).len())
+        };
+        (path.retries.len(), changes, initial, claims)
+    }
+}
+
+pub(in crate::pool) proof fn project_delays(
+    receipt: Pushed, lifo: &BankedLifo, head: &LifoHead, slot: u32, input: SlotCustody,
+    invoked: ThreadView, returned: ThreadView,
+)
+    requires witnessed_push(receipt, lifo, head, slot, input, invoked, returned),
+    ensures ({
+        let (attempts, edits, initial, claims) = publication_delays(receipt);
+        attempts <= edits + initial + 2 * claims
+    }),
+{
+}
+
 pub(in crate::pool) closed spec fn witnessed_push(
     receipt: Pushed, lifo: &BankedLifo, head: &LifoHead, slot: u32, input: SlotCustody,
     invoked: ThreadView, returned: ThreadView,
@@ -105,6 +141,7 @@ pub(in crate::pool) closed spec fn witnessed_push(
         &&& path.input.0.attached_to(lifo.attachment(), slot as nat, head.actor_ordinal(), path.entered)
         &&& path.input.1 == input.1 && path.input.2 == input.2
         &&& lifo.push_retries(head, slot, path.input, path.entered, path.retries, path.held, path.before)
+        &&& lifo.bounds_delays(head, path.installed.history, path.retries.len())
         &&& lifo.holds_slot(slot, path.held, ActorPhase::Reserved(slot), path.before)
         &&& path.held.0.attached_to(lifo.attachment(), slot as nat, head.actor_ordinal(), path.before)
         &&& path.held.1 == input.1

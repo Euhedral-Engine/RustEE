@@ -57,13 +57,25 @@ impl BankedLifo {
             && receipt.retry.unwrap().0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), finished)
             && receipt.retry.unwrap().1 == input.1
         &&& receipt.settlement.is_some() == receipt.allocation.claim.is_some()
+        &&& receipt.epoch_revision.is_some() == receipt.settlement.is_some()
+        &&& receipt.epoch_revision.is_some() ==> {
+            let epoch = receipt.epoch_revision.unwrap();
+            &&& epoch.instance_id() == self.free_epochs.inventory_id()
+            &&& epoch.key() == epoch.value().revision
+            &&& epoch.value().change.is_some() && !epoch.value().change.unwrap().available
+            &&& epoch.value().changed_birth == Some(epoch.key())
+        }
         &&& receipt.link.is_some() == receipt.settlement.is_some()
         &&& receipt.retired.is_some() == receipt.settlement.is_some()
+        &&& receipt.miss.is_some() == receipt.settlement.is_none()
+        &&& receipt.failed.is_some() == (receipt.settlement.is_some() && !pushed)
         &&& if receipt.settlement.is_none() {
             let bound = self.encoding.physical_bound(1) as usize;
             let scan = receipt.allocation;
             &&& receipt.handoff.is_none() && receipt.revision.is_none()
             &&& !pushed && scan.sweep.is_some() && finished == receipt.reserved
+            &&& floor.is_some() ==> floor.unwrap().key() <= receipt.miss.unwrap().1.key()
+            &&& receipt.census.captured(receipt.miss.unwrap(), scan.sweep.unwrap())
             &&& receipt.census.retry_cause(&self.free_records, earlier, scan.sweep.unwrap())
             &&& receipt.retries.len() == 0 && receipt.retry.unwrap().0 == input.0
             &&& self.free_records.missed(bound, ceil_words(bound as nat), scan.inspected)
@@ -107,6 +119,8 @@ impl BankedLifo {
                     installed.publication.unwrap().epoch.index(), receipt.before_release, receipt.compared_from)
             } else {
                 let (dec, returned) = result.release.unwrap();
+                &&& receipt.failed == cas.failed
+                &&& cas.failed.unwrap().key() == cas.event.load_timestamp
                 &&& cas.failed.unwrap().value().word != expected
                 &&& cas.failed.unwrap().instance_id() == head.fast.tagged.record_log_id()
                 &&& update_fail(cas.before, cas.after, receipt.compared_from, result.compared,
@@ -236,7 +250,11 @@ impl BankedLifo {
                 let tracked idle = self.resume_push(ready, charge, suspended, create_open_invariant_credit());
                 owner.point.get_timestamp_monotonic(view@, entered);
                 owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), entered, view@);
+                let tracked miss = self.free_records.retain_miss(&snapshot.1, &snapshot.0,
+                    self.encoding.physical_bound(1) as usize, allocation.sweep.unwrap(), &attempt.0.inspected);
                 let tracked missed = FirstPush {
+                    epoch_revision: None,
+                    miss: Some(miss), failed: None,
                     census: snapshot.1,
                     allocation, reserved, retries: Seq::empty(), last_scan: reserved, link: None, before_release: reserved, retired: None,
                     compared_from: reserved, settlement: None, handoff: None, revision: None,
@@ -314,6 +332,8 @@ impl BankedLifo {
                 Some((owner, settled.actor.tracked_unwrap(), settled.idle.tracked_unwrap()))
             };
             let tracked receipt = FirstPush {
+                epoch_revision: Some(started.0.revision),
+                miss: None, failed: settled.comparison.failed,
                     census: snapshot.1,
                 allocation, reserved, retries: started.2@, last_scan: started.1@, link, before_release, retired, compared_from, settlement, retry,
                 revision: settled.revision, handoff: settled.handoff,
