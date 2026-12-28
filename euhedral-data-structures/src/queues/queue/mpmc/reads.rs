@@ -7,7 +7,9 @@ use crate::queues::chunk::mp_consumer_window::MpVacancy;
 use crate::queues::consumer_claim::FlagRefused;
 use crate::queues::sp_access::verus::multi_producer::live::{clone_publication, visible_at};
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt};
-use crate::queues::{MpFillReceipt, MpLiveSession, SpscEmptyFront, SpscRollback};
+use crate::queues::{
+    MpDequeue, MpFillReceipt, MpLiveSession, SpscDequeue, SpscEmptyFront, SpscRollback,
+};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use std::marker::PhantomData;
 use vstd::prelude::*;
@@ -282,6 +284,43 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
     {
         self.sp_hit.tracked_borrow()
     }
+
+    /// A final acquired observation is after the last delivered item. Shared
+    /// consumers can retire intervening items while the lock is released.
+    pub open spec fn after_deliveries<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, count: u64,
+        sp: Map<int, SpscDequeue<T, S>>, mp: Map<int, MpDequeue<T, S>>,
+    ) -> bool {
+        count > 0 ==> (self.position() matches Some(pos) ==> {
+            &&& (consumer.spsc_ready() ==> sp[count as int - 1].ticket() < pos)
+            &&& (consumer.mp_ready() ==> mp[count as int - 1].position() < pos)
+        })
+    }
+
+    /// A later batch may lose its consumer claim. If it got the claim, the
+    /// actual vacant front was observed from a view including the initial view.
+    pub open spec fn spsc_stopped_during<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        &&& self.item().is_none()
+        &&& self.busy() != self.unavailable()
+        &&& self.busy() == self.position().is_none()
+        &&& if self.busy() {
+            exists |start: ThreadView| start.contains(before) && #[trigger] self.spsc_issued_for(consumer, start, after)
+        } else {
+            self.spsc_observed(consumer, before, after, None)
+        }
+    }
+
+    pub(super) proof fn expose_spsc_busy<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, start: ThreadView, after: ThreadView,
+    )
+        requires
+            self.spsc_issued_for(consumer, start, after),
+            start.contains(before),
+            self.busy(),
+        ensures self.spsc_stopped_during(consumer, before, after),
+    {}
 
     /// A failed claim observed a held flag. An empty read is an Acquire of
     /// the vacant word in the active generation at this logical head.

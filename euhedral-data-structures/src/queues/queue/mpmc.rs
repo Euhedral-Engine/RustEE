@@ -123,6 +123,11 @@ proof fn append_spsc_batch<T, S: SlotStorage<T>>(
         forall |i: int| #[trigger] final(prior).contains_key(i) <==> 0 <= i < first + items.len(),
         forall |i: int| 0 <= i < first ==> final(prior)[i] == old(prior)[i],
         forall |i: int| 0 <= i < items.len() ==> final(prior)[first + i].item() == items[i],
+        forall |i: int| first <= i < first + items.len() ==> {
+            let added = #[trigger] final(prior)[i];
+            &&& added.ticket() == base + i - first
+            &&& added.published_view() == raw[i - first].record().message.message
+        },
         forall |i: int| 0 <= i < first + items.len() ==> {
             let d = #[trigger] final(prior)[i];
             &&& d.registry() == reg
@@ -134,6 +139,16 @@ proof fn append_spsc_batch<T, S: SlotStorage<T>>(
 {
     let tracked wrapped = wrap_dequeue_map(raw, items.len() as int, reg, base);
     append_dequeue_map_increasing(prior, first, wrapped, items.len() as int, reg, base);
+    assert forall |i: int| first <= i < first + items.len() implies {
+        let added = #[trigger] prior[i];
+        &&& added.ticket() == base + i - first
+        &&& added.published_view() == raw[i - first].record().message.message
+    } by {
+        let j = i - first;
+        assert(prior[first + j] == wrapped[j]);
+        assert(wrapped[j].ticket() == base + j);
+        assert(wrapped[j].published_view() == raw[j].record().message.message);
+    };
     assert forall |i: int| 0 <= i < first + items.len() implies
         0 <= (#[trigger] prior[i]).ticket() by {
         if i < first {
@@ -205,6 +220,7 @@ proof fn append_mp_batch<T, S: SlotStorage<T>>(
         final(state).stopped == old(state).stopped,
         final(state).miss == old(state).miss,
         final(state).last_rel == old(state).last_rel,
+        final(state).mp_last_read == Some(hr),
         forall |i: int| #[trigger] final(prior).contains_key(i) <==> 0 <= i < total as int,
         forall |i: int| 0 <= i < start as int ==> final(prior)[i] == old(prior)[i],
         forall |i: int| 0 <= i < items.len() ==> final(prior)[start as int + i].item() == items[i],
@@ -265,10 +281,16 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
         Ghost(orig_view): Ghost<ThreadView>,
     ) -> (out: (bool, Ghost<Seq<T>>, Ghost<Option<T>>))
         requires
+            old(state).idle.is_some() ==> old(state).last_rel.is_none(),
             old(state).stopped.is_none(),
             old(state).miss.is_none(),
             old(state).idle.is_none() ==> consumer.permits_shared(extra),
-            old(state).idle matches Some(token) ==> consumer.mp_ready() && consumer.reserved_consumption(token),
+            old(state).idle matches Some(token) ==> {
+                &&& consumer.mp_ready() || consumer.spsc_ready()
+                &&& consumer.reserved_consumption(token)
+                &&& (consumer.spsc_ready() && *old(total) > 0 ==>
+                    old(spsc_deqs)[*old(total) as int - 1].ticket() < token.published())
+            },
             *old(total) < limit,
             old(view)@.contains(orig_view),
             forall |x: T| #[trigger] call_requires(*old(consume), (x,)),
@@ -289,6 +311,7 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                     let d = #[trigger] old(spsc_deqs)[i];
                     &&& d.registry() == consumer.spsc_registry()
                     &&& 0 <= d.ticket()
+                    &&& old(view)@.contains(d.published_view())
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < *old(total) as int ==>
                     (#[trigger] old(spsc_deqs)[i]).ticket() < (#[trigger] old(spsc_deqs)[j]).ticket())
@@ -314,36 +337,43 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
             },
         ensures
             final(state).prefix == old(state).prefix,
+            final(state).idle.is_some() ==> final(state).last_rel.is_none(),
             final(state).idle.is_some() == old(state).idle.is_some(),
             old(state).idle matches Some(token) ==> {
                 &&& consumer.reserved_consumption(final(state).idle.unwrap())
                 &&& final(state).idle.unwrap().published()
                     == token.published() + *final(total) as int - *old(total) as int
-                &&& forall |i: int| *old(total) as int <= i < *final(total) as int ==>
-                    (#[trigger] final(mp_deqs)[i]).position() == token.published() + i - *old(total) as int
+                &&& (consumer.mp_ready() ==> forall |i: int| *old(total) as int <= i < *final(total) as int ==>
+                    (#[trigger] final(mp_deqs)[i]).position() == token.published() + i - *old(total) as int)
+                &&& (consumer.spsc_ready() ==> forall |i: int| *old(total) as int <= i < *final(total) as int ==>
+                    (#[trigger] final(spsc_deqs)[i]).ticket() == token.published() + i - *old(total) as int)
             },
-            out.2@.is_some() && final(state).idle.is_some() && final(state).prefix.is_some() ==> {
+            consumer.mp_ready() && out.2@.is_some() && final(state).idle.is_some() && final(state).prefix.is_some() ==> {
                 let pos = final(state).idle.unwrap().published();
                 let pubs = final(state).prefix.unwrap();
                 pubs.visible(consumer, pos, orig_view) ==> pubs.item(pos) == out.2@
             },
-            final(state).stopped.is_some() == (consumer.mp_ready() && out.2@.is_some()),
+            final(state).stopped.is_some() == ((consumer.mp_ready() || consumer.spsc_ready()) && out.2@.is_some()),
             final(state).stopped matches Some(read) ==> {
-                &&& read.issued_for(consumer, orig_view, final(view)@)
+                &&& read.after_deliveries(consumer, *final(total), *final(spsc_deqs), *final(mp_deqs))
+                &&& (consumer.mp_ready() ==> read.issued_for(consumer, orig_view, final(view)@))
+                &&& (consumer.spsc_ready() ==> read.spsc_observed(consumer, orig_view, final(view)@, out.2@))
                 &&& read.item() == out.2@
                 &&& read.position() matches Some(pos)
                 &&& !read.busy() && !read.unavailable()
                 &&& (final(state).idle matches Some(token) ==> pos == token.published())
-                &&& (final(state).prefix matches Some(pubs) ==> pubs.visible(consumer, pos, orig_view)
-                    ==> pubs.item(pos) == out.2@)
+                &&& (consumer.mp_ready() ==> (final(state).prefix matches Some(pubs) ==> pubs.visible(consumer, pos, orig_view)
+                    ==> pubs.item(pos) == out.2@))
             },
-            final(state).miss.is_some() == (consumer.mp_ready() && !out.0 && out.2@.is_none()),
+            final(state).miss.is_some() == ((consumer.mp_ready() || consumer.spsc_ready()) && !out.0 && out.2@.is_none()),
             final(state).miss matches Some(read) ==> {
+                &&& read.after_deliveries(consumer, *final(total), *final(spsc_deqs), *final(mp_deqs))
                 &&& *final(total) < limit
-                &&& read.stopped_during(consumer, orig_view, final(view)@)
+                &&& (consumer.mp_ready() ==> read.stopped_during(consumer, orig_view, final(view)@))
+                &&& (consumer.spsc_ready() ==> read.spsc_stopped_during(consumer, orig_view, final(view)@))
                 &&& (final(state).idle matches Some(token) ==> read.position() == Some(token.published()))
-                &&& (read.position() matches Some(pos) ==> final(state).prefix matches Some(pubs)
-                    ==> !pubs.visible(consumer, pos, orig_view))
+                &&& (consumer.mp_ready() ==> (read.position() matches Some(pos) ==> final(state).prefix matches Some(pubs)
+                    ==> !pubs.visible(consumer, pos, orig_view)))
             },
             final(view)@.contains(old(view)@),
             *old(total) <= *final(total) <= limit,
@@ -382,6 +412,7 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                     let d = #[trigger] final(spsc_deqs)[i];
                     &&& d.registry() == consumer.spsc_registry()
                     &&& 0 <= d.ticket()
+                    &&& final(view)@.contains(d.published_view())
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < *final(total) as int ==>
                     (#[trigger] final(spsc_deqs)[i]).ticket() < (#[trigger] final(spsc_deqs)[j]).ticket())
@@ -1004,22 +1035,26 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             )
         requires
             idle.is_none() ==> self.permits_shared(extra),
-            idle matches Some(token) ==> self.mp_ready() && self.reserved_consumption(token),
+            idle matches Some(token) ==> (self.mp_ready() || self.spsc_ready()) && self.reserved_consumption(token),
             limit == 0 || (forall |x: T| #[trigger] call_requires(consume, (x,))),
         ensures
             out.4@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& self.reserved_consumption(out.4@.unwrap())
                 &&& out.4@.unwrap().published() == token.published() + total as int
-                &&& forall |i: int| 0 <= i < total as int ==>
-                    (#[trigger] out.1@[i]).position() == token.published() + i
+                &&& (self.mp_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.1@[i]).position() == token.published() + i)
+                &&& (self.spsc_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.0@[i]).ticket() == token.published() + i)
             },
-            out.5@.is_some() == (self.mp_ready() && total < limit),
+            out.5@.is_some() == ((self.mp_ready() || self.spsc_ready()) && total < limit),
             out.5@ matches Some(read) ==> {
-                &&& read.stopped_during(self, old(view)@, final(view)@)
+                &&& read.after_deliveries(self, total, out.0@, out.1@)
+                &&& (self.mp_ready() ==> read.stopped_during(self, old(view)@, final(view)@))
+                &&& (self.spsc_ready() ==> read.spsc_stopped_during(self, old(view)@, final(view)@))
                 &&& (out.4@ matches Some(token) ==> read.position() == Some(token.published()))
-                &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
-                    ==> !pubs.visible(self, pos, old(view)@))
+                &&& (self.mp_ready() ==> (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                    ==> !pubs.visible(self, pos, old(view)@)))
             },
             final(view)@.contains(old(view)@),
             total <= limit,
@@ -1032,6 +1067,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     let d = #[trigger] out.0@[i];
                     &&& d.registry() == self.spsc_registry()
                     &&& 0 <= d.ticket()
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1100,22 +1136,26 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             )
         requires
             idle.is_none() ==> self.permits_shared(extra),
-            idle matches Some(token) ==> self.mp_ready() && self.reserved_consumption(token),
+            idle matches Some(token) ==> (self.mp_ready() || self.spsc_ready()) && self.reserved_consumption(token),
             forall |x: T| #[trigger] call_requires(consume, (x,)),
         ensures
             out.4@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& self.reserved_consumption(out.4@.unwrap())
                 &&& out.4@.unwrap().published() == token.published() + total as int
-                &&& forall |i: int| 0 <= i < total as int ==>
-                    (#[trigger] out.1@[i]).position() == token.published() + i
+                &&& (self.mp_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.1@[i]).position() == token.published() + i)
+                &&& (self.spsc_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.0@[i]).ticket() == token.published() + i)
             },
-            out.5@.is_some() == (self.mp_ready() && total < u64::MAX),
+            out.5@.is_some() == ((self.mp_ready() || self.spsc_ready()) && total < u64::MAX),
             out.5@ matches Some(read) ==> {
-                &&& read.stopped_during(self, old(view)@, final(view)@)
+                &&& read.after_deliveries(self, total, out.0@, out.1@)
+                &&& (self.mp_ready() ==> read.stopped_during(self, old(view)@, final(view)@))
+                &&& (self.spsc_ready() ==> read.spsc_stopped_during(self, old(view)@, final(view)@))
                 &&& (out.4@ matches Some(token) ==> read.position() == Some(token.published()))
-                &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
-                    ==> !pubs.visible(self, pos, old(view)@))
+                &&& (self.mp_ready() ==> (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                    ==> !pubs.visible(self, pos, old(view)@)))
             },
             final(view)@.contains(old(view)@),
             out.3@.len() == total as int,
@@ -1127,6 +1167,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     let d = #[trigger] out.0@[i];
                     &&& d.registry() == self.spsc_registry()
                     &&& 0 <= d.ticket()
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1196,7 +1237,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             )
         requires
             idle.is_none() ==> self.permits_shared(extra),
-            idle matches Some(token) ==> self.mp_ready() && self.reserved_consumption(token),
+            idle matches Some(token) ==> (self.mp_ready() || self.spsc_ready()) && self.reserved_consumption(token),
             limit == 0 || (forall |x: T| #[trigger] call_requires(consume, (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(stop, (x,))),
         ensures
@@ -1204,30 +1245,36 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             idle matches Some(token) ==> {
                 &&& self.reserved_consumption(out.5@.unwrap())
                 &&& out.5@.unwrap().published() == token.published() + total as int
-                &&& forall |i: int| 0 <= i < total as int ==>
-                    (#[trigger] out.1@[i]).position() == token.published() + i
+                &&& (self.mp_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.1@[i]).position() == token.published() + i)
+                &&& (self.spsc_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.0@[i]).ticket() == token.published() + i)
             },
-            out.4@.is_some() && out.5@.is_some() && prefix.is_some() ==> {
+            self.mp_ready() && out.4@.is_some() && out.5@.is_some() && prefix.is_some() ==> {
                 let pos = out.5@.unwrap().published();
                 let pubs = prefix.unwrap();
                 pubs.visible(self, pos, old(view)@) ==> pubs.item(pos) == out.4@
             },
-            out.7@.is_some() == (self.mp_ready() && out.4@.is_some()),
+            out.7@.is_some() == ((self.mp_ready() || self.spsc_ready()) && out.4@.is_some()),
             out.7@ matches Some(read) ==> {
-                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.after_deliveries(self, total, out.0@, out.1@)
+                &&& (self.mp_ready() ==> read.issued_for(self, old(view)@, final(view)@))
+                &&& (self.spsc_ready() ==> read.spsc_observed(self, old(view)@, final(view)@, out.4@))
                 &&& read.item() == out.4@
                 &&& read.position() matches Some(pos)
                 &&& !read.busy() && !read.unavailable()
                 &&& (out.5@ matches Some(token) ==> pos == token.published())
-                &&& (prefix matches Some(pubs) ==> pubs.visible(self, pos, old(view)@)
-                    ==> pubs.item(pos) == out.4@)
+                &&& (self.mp_ready() ==> (prefix matches Some(pubs) ==> pubs.visible(self, pos, old(view)@)
+                    ==> pubs.item(pos) == out.4@))
             },
-            out.6@.is_some() == (self.mp_ready() && total < limit && out.4@.is_none()),
+            out.6@.is_some() == ((self.mp_ready() || self.spsc_ready()) && total < limit && out.4@.is_none()),
             out.6@ matches Some(read) ==> {
-                &&& read.stopped_during(self, old(view)@, final(view)@)
+                &&& read.after_deliveries(self, total, out.0@, out.1@)
+                &&& (self.mp_ready() ==> read.stopped_during(self, old(view)@, final(view)@))
+                &&& (self.spsc_ready() ==> read.spsc_stopped_during(self, old(view)@, final(view)@))
                 &&& (out.5@ matches Some(token) ==> read.position() == Some(token.published()))
-                &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
-                    ==> !pubs.visible(self, pos, old(view)@))
+                &&& (self.mp_ready() ==> (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                    ==> !pubs.visible(self, pos, old(view)@)))
             },
             final(view)@.contains(old(view)@),
             total <= limit,
@@ -1247,6 +1294,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     let d = #[trigger] out.0@[i];
                     &&& d.registry() == self.spsc_registry()
                     &&& 0 <= d.ticket()
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1323,7 +1371,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             )
         requires
             idle.is_none() ==> self.permits_shared(extra),
-            idle matches Some(token) ==> self.mp_ready() && self.reserved_consumption(token),
+            idle matches Some(token) ==> (self.mp_ready() || self.spsc_ready()) && self.reserved_consumption(token),
             limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
         ensures
@@ -1331,30 +1379,36 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             idle matches Some(token) ==> {
                 &&& self.reserved_consumption(out.5@.unwrap())
                 &&& out.5@.unwrap().published() == token.published() + total as int
-                &&& forall |i: int| 0 <= i < total as int ==>
-                    (#[trigger] out.1@[i]).position() == token.published() + i
+                &&& (self.mp_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.1@[i]).position() == token.published() + i)
+                &&& (self.spsc_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.0@[i]).ticket() == token.published() + i)
             },
-            out.4@.is_some() && out.5@.is_some() && prefix.is_some() ==> {
+            self.mp_ready() && out.4@.is_some() && out.5@.is_some() && prefix.is_some() ==> {
                 let pos = out.5@.unwrap().published();
                 let pubs = prefix.unwrap();
                 pubs.visible(self, pos, old(view)@) ==> pubs.item(pos) == out.4@
             },
-            out.7@.is_some() == (self.mp_ready() && out.4@.is_some()),
+            out.7@.is_some() == ((self.mp_ready() || self.spsc_ready()) && out.4@.is_some()),
             out.7@ matches Some(read) ==> {
-                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.after_deliveries(self, total, out.0@, out.1@)
+                &&& (self.mp_ready() ==> read.issued_for(self, old(view)@, final(view)@))
+                &&& (self.spsc_ready() ==> read.spsc_observed(self, old(view)@, final(view)@, out.4@))
                 &&& read.item() == out.4@
                 &&& read.position() matches Some(pos)
                 &&& !read.busy() && !read.unavailable()
                 &&& (out.5@ matches Some(token) ==> pos == token.published())
-                &&& (prefix matches Some(pubs) ==> pubs.visible(self, pos, old(view)@)
-                    ==> pubs.item(pos) == out.4@)
+                &&& (self.mp_ready() ==> (prefix matches Some(pubs) ==> pubs.visible(self, pos, old(view)@)
+                    ==> pubs.item(pos) == out.4@))
             },
-            out.6@.is_some() == (self.mp_ready() && total < limit && out.4@.is_none()),
+            out.6@.is_some() == ((self.mp_ready() || self.spsc_ready()) && total < limit && out.4@.is_none()),
             out.6@ matches Some(read) ==> {
-                &&& read.stopped_during(self, old(view)@, final(view)@)
+                &&& read.after_deliveries(self, total, out.0@, out.1@)
+                &&& (self.mp_ready() ==> read.stopped_during(self, old(view)@, final(view)@))
+                &&& (self.spsc_ready() ==> read.spsc_stopped_during(self, old(view)@, final(view)@))
                 &&& (out.5@ matches Some(token) ==> read.position() == Some(token.published()))
-                &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
-                    ==> !pubs.visible(self, pos, old(view)@))
+                &&& (self.mp_ready() ==> (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                    ==> !pubs.visible(self, pos, old(view)@)))
             },
             final(view)@.contains(old(view)@),
             *final(consume) == *old(consume),
@@ -1376,6 +1430,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     let d = #[trigger] out.0@[i];
                     &&& d.registry() == self.spsc_registry()
                     &&& 0 <= d.ticket()
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1442,36 +1497,43 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 invariant
                     idle.is_none() ==> self.permits_shared(extra),
                     batch_state.prefix == prefix,
+                    batch_state.idle.is_some() ==> batch_state.last_rel.is_none(),
                     batch_state.idle.is_some() == idle.is_some(),
                     idle matches Some(token) ==> {
-                        &&& self.mp_ready()
+                        &&& self.mp_ready() || self.spsc_ready()
                         &&& self.reserved_consumption(batch_state.idle.unwrap())
                         &&& batch_state.idle.unwrap().published() == token.published() + total as int
-                        &&& forall |i: int| 0 <= i < total as int ==>
-                            (#[trigger] mp_deqs[i]).position() == token.published() + i
+                        &&& (self.mp_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                            (#[trigger] mp_deqs[i]).position() == token.published() + i)
+                        &&& (self.spsc_ready() ==> forall |i: int| 0 <= i < total as int ==>
+                            (#[trigger] spsc_deqs[i]).ticket() == token.published() + i)
                     },
-                    stopped_item.is_some() && batch_state.idle.is_some() && prefix.is_some() ==> {
+                    self.mp_ready() && stopped_item.is_some() && batch_state.idle.is_some() && prefix.is_some() ==> {
                         let pos = batch_state.idle.unwrap().published();
                         let pubs = prefix.unwrap();
                         pubs.visible(self, pos, orig_view) ==> pubs.item(pos) == stopped_item
                     },
-                    batch_state.stopped.is_some() == (self.mp_ready() && stopped_item.is_some()),
+                    batch_state.stopped.is_some() == ((self.mp_ready() || self.spsc_ready()) && stopped_item.is_some()),
                     batch_state.stopped matches Some(read) ==> {
-                        &&& read.issued_for(self, orig_view, view@)
+                        &&& read.after_deliveries(self, total, spsc_deqs, mp_deqs)
+                        &&& (self.mp_ready() ==> read.issued_for(self, orig_view, view@))
+                        &&& (self.spsc_ready() ==> read.spsc_observed(self, orig_view, view@, stopped_item))
                         &&& read.item() == stopped_item
                         &&& read.position() matches Some(pos)
                         &&& !read.busy() && !read.unavailable()
                         &&& (batch_state.idle matches Some(token) ==> pos == token.published())
-                        &&& (prefix matches Some(pubs) ==> pubs.visible(self, pos, orig_view)
-                            ==> pubs.item(pos) == stopped_item)
+                        &&& (self.mp_ready() ==> (prefix matches Some(pubs) ==> pubs.visible(self, pos, orig_view)
+                            ==> pubs.item(pos) == stopped_item))
                     },
                     batch_state.miss matches Some(read) ==> {
+                        &&& read.after_deliveries(self, total, spsc_deqs, mp_deqs)
                         &&& total < limit
                         &&& stopped_item.is_none()
-                        &&& read.stopped_during(self, orig_view, view@)
+                        &&& (self.mp_ready() ==> read.stopped_during(self, orig_view, view@))
+                        &&& (self.spsc_ready() ==> read.spsc_stopped_during(self, orig_view, view@))
                         &&& (batch_state.idle matches Some(token) ==> read.position() == Some(token.published()))
-                        &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
-                            ==> !pubs.visible(self, pos, orig_view))
+                        &&& (self.mp_ready() ==> (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                            ==> !pubs.visible(self, pos, orig_view)))
                     },
                     total <= limit,
                     view@.contains(orig_view),
@@ -1505,6 +1567,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                             let d = #[trigger] spsc_deqs[i];
                             &&& d.registry() == self.spsc_registry()
                             &&& 0 <= d.ticket()
+                            &&& view@.contains(d.published_view())
                             &&& d.item() == items[i]
                         })
                         &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -1532,13 +1595,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         &&& batch_state.mp_last_read.is_none()
                     },
                 ensures
-                    batch_state.miss.is_some() == (self.mp_ready() && total < limit && stopped_item.is_none()),
+                    batch_state.miss.is_some() == ((self.mp_ready() || self.spsc_ready()) && total < limit && stopped_item.is_none()),
                 decreases limit - total,
             {
                 let ghost prev_view = view@;
                 let ghost prev_total = total;
                 let ghost prev_items = items;
                 let ghost prev_deqs = mp_deqs;
+                let ghost prev_spsc_deqs = spsc_deqs;
                 let ghost prev_consume = *consume;
                 let ghost prev_stop = *stop;
                 let (completed, _batch_items, _batch_stopped) = Self::drain_while_batch(
@@ -1554,7 +1618,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     ThreadView::contains_trans(view@, prev_view, orig_view);
                     items = prev_items + _batch_items@;
                     stopped_item = _batch_stopped@;
-                    if idle.is_some() {
+                    if idle.is_some() && self.spsc_ready() {
+                        let ghost token = idle.unwrap();
+                        assert forall |i: int| 0 <= i < total as int implies
+                            (#[trigger] spsc_deqs[i]).ticket() == token.published() + i by {
+                            if i < prev_total as int { assert(spsc_deqs[i] == prev_spsc_deqs[i]); }
+                        };
+                    }
+                    if idle.is_some() && self.mp_ready() {
                         let ghost token = idle.unwrap();
                         assert forall |i: int| 0 <= i < total as int implies
                             (#[trigger] mp_deqs[i]).position() == token.published() + i by {
@@ -1688,8 +1759,21 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                 if let Some(rel) = &state.last_rel {
                     ThreadView::contains_trans(view@, start_view, rel.store().message_view);
                 }
-                if consumer.mp_ready() {
-                    let tracked read = MpRead { refused: _refused, vacant: None, published: None, sp_empty: None, sp_hit: None };
+                if consumer.spsc_ready() {
+                    let tracked read = MpRead {
+                        refused: _refused, vacant: None, published: None, sp_empty: None, sp_hit: None,
+                    };
+                    read.expose(consumer, start_view, view@);
+                    read.expose_spsc_busy(consumer, orig_view, start_view, view@);
+                    assert forall |i: int| 0 <= i < prev_total as int implies
+                        view@.contains((#[trigger] spsc_deqs[i]).published_view()) by {
+                        ThreadView::contains_trans(view@, start_view, spsc_deqs[i].published_view());
+                    };
+                    state.miss = Some(read);
+                } else if consumer.mp_ready() {
+                    let tracked read = MpRead {
+                        refused: _refused, vacant: None, published: None, sp_empty: None, sp_hit: None,
+                    };
                     read.expose(consumer, start_view, view@);
                     assert(read.issued_for(consumer, start_view, view@));
                     read.expose_stop(consumer, orig_view, start_view, view@);
@@ -1724,7 +1808,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             let ghost batch_base = crate::queues::core::assembly::unified_front_ticket(
                 &*consumer.core, active, reader,
             );
-            if consumer.spsc_ready() && prev_total > 0 {
+            if consumer.spsc_ready() && prev_total > 0 && idle.is_none() {
                 let ghost pr = old_rel.unwrap();
                 let ghost old_p = pr.spsc_progress().unwrap().0;
                 assert(old_spsc_deqs[prev_total as int - 1].ticket() < old_p);
@@ -1752,6 +1836,33 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
         let done = drained >= batch;
         proof_decl! {
             let ghost after_drain = op_view@;
+            if consumer.spsc_ready() && drained < batch {
+                if drain_trace.checked.len() > drained as int {
+                    let tracked sa = active.spsc.tracked_borrow();
+                    let tracked held = sa.held.tracked_borrow();
+                    let ghost slots = crate::queues::core::assembly::spsc_active_slots(&*consumer.core, sa.cursor);
+                    let tracked registry = consumer.core.borrow_spsc_invariant().1;
+                    S::spsc_parked_front_facts(
+                        slots, registry.id(), reader.unwrap()@.claim.unwrap(), after_drain, held.front,
+                    );
+                    ThreadView::contains_trans(after_drain, held.front.seen, held.front.message.message);
+                    ThreadView::contains_trans(
+                        after_drain, held.front.message.message, held.front.claim.record().message.message,
+                    );
+                    let tracked observed = held.front.claim.observe(registry);
+                    state.stopped = Some(MpRead {
+                        refused: None, vacant: None, published: None, sp_empty: None,
+                        sp_hit: Some(SpscRollback::wrap(observed)),
+                    });
+                } else {
+                    let tracked empty = _batch_empty.tracked_unwrap();
+                    ThreadView::contains_trans(empty.observed_from(), after_lock, orig_view);
+                    state.miss = Some(MpRead {
+                        refused: None, vacant: None, published: None, sp_hit: None,
+                        sp_empty: Some(SpscEmptyFront::wrap(empty)),
+                    });
+                }
+            }
             if state.prefix.is_some() && consumer.mp_ready() {
                 state.prefix.unwrap().expose_visibility(consumer, batch_base + drained as int, orig_view);
             }
@@ -1801,17 +1912,23 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             ThreadView::contains_trans(view@, after_lock, start_view);
             ThreadView::contains_refl(view@);
             if let Some(read) = &state.stopped {
-                ThreadView::contains_trans(view@, after_drain, read.published.unwrap().1@.4);
+                if consumer.spsc_ready() {
+                    ThreadView::contains_trans(view@, after_drain, read.sp_hit.unwrap().published_view());
+                } else {
+                    ThreadView::contains_trans(view@, after_drain, read.published.unwrap().1@.4);
+                }
                 read.expose(consumer, orig_view, view@);
-                assert(read.issued_for(consumer, orig_view, view@));
             }
             if let Some(read) = &state.miss {
-                ThreadView::contains_trans(view@, after_drain, read.vacant.unwrap().observed_at());
-                read.expose(consumer, orig_view, view@);
-                assert(read.issued_for(consumer, orig_view, view@));
-                ThreadView::contains_refl(orig_view);
-                read.expose_stop(consumer, orig_view, orig_view, view@);
-                assert(read.stopped_during(consumer, orig_view, view@));
+                if consumer.spsc_ready() {
+                    ThreadView::contains_trans(view@, after_drain, read.sp_empty.unwrap().observed_from());
+                    read.expose(consumer, orig_view, view@);
+                } else {
+                    ThreadView::contains_trans(view@, after_drain, read.vacant.unwrap().observed_at());
+                    read.expose(consumer, orig_view, view@);
+                    ThreadView::contains_refl(orig_view);
+                    read.expose_stop(consumer, orig_view, orig_view, view@);
+                }
             }
             if exclusive.is_some() {
                 state.idle = Some(McIdle::after_release(exclusive.tracked_unwrap(), *view, rel));
@@ -1848,6 +1965,24 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                 };
                 append_spsc_batch(spsc_deqs, batch_claims, reg, prev_total as int, batch_base, batch_items);
                 assert(rel.spsc_progress().unwrap().0 == batch_base + drained as int);
+                if idle.is_some() {
+                    let ghost token = idle.unwrap();
+                    assert(batch_base == token.published());
+                    assert forall |i: int| prev_total as int <= i < *total as int implies
+                        (#[trigger] spsc_deqs[i]).ticket() == token.published() + i - prev_total as int by {
+                        assert(spsc_deqs[i].ticket() == batch_base + i - prev_total as int);
+                    };
+                }
+                assert forall |i: int| 0 <= i < *total as int implies
+                    view@.contains((#[trigger] spsc_deqs[i]).published_view()) by {
+                    if i < prev_total as int {
+                        ThreadView::contains_trans(view@, start_view, old_spsc_deqs[i].published_view());
+                    } else {
+                        let j = i - prev_total as int;
+                        assert(spsc_deqs[i].published_view() == batch_claims[j].record().message.message);
+                        ThreadView::contains_trans(view@, after_drain, batch_claims[j].record().message.message);
+                    }
+                };
             }
             if consumer.mp_ready() {
                 consumer.bind_mp_ready();

@@ -2337,6 +2337,107 @@ fn an_exclusive_peek_keeps_the_second_equal_publication_for_another_consumer_han
     }
 }
 
+/// The predicate sees the first item of the successor chunk. Its evidence
+/// remains usable at the next checkout after the first batch has released.
+#[verus_verify(spinoff_prover)]
+fn a_single_writer_drain_leaves_the_matching_publication_at_the_front() {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        let tracked mut view;
+        let tracked checkout;
+        let tracked first;
+        let tracked second;
+    }
+    let (_queue, mut writer, consumer) = {
+        proof_with! { Ghost(true) => (Tracked(view), _, _, Tracked(checkout)) }
+        SpmcQueue::<u64>::new_with_handles(2)
+    };
+    let one = {
+        proof_with! { Tracked(&mut view) => Tracked(first) }
+        writer.offer(5)
+    };
+    proof_decl! { let ghost published = view@; }
+    let two = {
+        proof_with! { Tracked(&mut view) => Tracked(second) }
+        writer.offer(17)
+    };
+    proof_decl! {
+        assert(one.is_ok() && two.is_ok());
+        let tracked head = first.tracked_unwrap();
+        let tracked tail = second.tracked_unwrap();
+        let ghost before = view@;
+        ThreadView::contains_trans(before, published, head.published_view());
+        let tracked deqs;
+        let ghost items;
+        let ghost stopped;
+        let tracked next;
+        let tracked miss;
+        let tracked hit;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(checkout), Tracked(None)
+                => (Tracked(deqs), _, _, Ghost(items), Ghost(stopped), Tracked(next), Tracked(miss), Tracked(hit))
+        }
+        consumer.drain_while(
+            |_x: u64| {},
+            verus_exec_expr! { |x: &u64| -> (stop: bool) ensures stop == (*x == 17) { *x == 17 } },
+            2,
+        )
+    };
+    proof_decl! {
+        let ghost after = view@;
+        if miss.is_some() {
+            let tracked stop = miss.tracked_unwrap();
+            let tracked empty = stop.spsc_empty(&consumer, before, after);
+            if count == 0 {
+                empty.excludes_visible(&head, before);
+            } else {
+                empty.excludes_visible(&tail, before);
+            }
+            assert(false);
+        }
+        if count == 2 {
+            deqs.tracked_borrow(1).agrees_with(&tail);
+            assert(items[1] == 17u64);
+            assert(false);
+        }
+        let tracked read = hit.tracked_unwrap();
+        let tracked retained = read.spsc_publication(&consumer, before, after);
+        if count == 0 {
+            retained.agrees_with(&head);
+            assert(stopped == Some(5u64));
+            assert(false);
+        }
+        assert(count == 1);
+        deqs.tracked_borrow(0).agrees_with(&head);
+        assert(items[0] == 5 && view@.contains(head.published_view()));
+        retained.agrees_with(&tail);
+        assert(stopped == Some(17u64) && retained.ticket() == 1);
+        assert(view@.contains(retained.published_view()));
+        let tracked result;
+        let tracked poll;
+    }
+    let last = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(next), Tracked(None)
+                => (Tracked(result), _, _, _, Tracked(poll))
+        }
+        consumer.poll()
+    };
+    proof! {
+        if last.is_none() {
+            let tracked empty = poll.spsc_empty(&consumer, after, view@);
+            empty.excludes_retained(retained);
+            ThreadView::contains_trans(empty.observed_from(), after, retained.published_view());
+            assert(false);
+        }
+        retained.agrees_with_dequeue(result.tracked_borrow());
+        assert(last == Some(17u64));
+    }
+}
+
 /// Exercises growing & bounded `SpmcQueue` and `PointerSpmcQueue` multi-consumer operations:
 /// `with_max_consume_batch`, `max_consume_batch`, `poll`, explicit-turbofish `peek_with::<u64>`,
 /// `drain`, `drain_while` (strictly increasing tickets + `call_ensures` + stopped front witness),
@@ -2467,6 +2568,9 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
 
     // Multi-consumer drain_while: strictly increasing tickets, call_ensures, stopped front witness.
     proof_decl! {
+        let ghost before_drain = c_view@;
+        let tracked terminal;
+        let tracked predicate;
         let tracked dw_spsc;
         let tracked _dw_mp;
         let tracked _dw_head;
@@ -2474,7 +2578,7 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
         let ghost dw_stopped;
     }
     let dw_count = {
-        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(dw_spsc), Tracked(_dw_mp), Tracked(_dw_head), Ghost(dw_items), Ghost(dw_stopped), _, _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(dw_spsc), Tracked(_dw_mp), Tracked(_dw_head), Ghost(dw_items), Ghost(dw_stopped), _, Tracked(terminal), Tracked(predicate)) }
         consumer2.drain_while(
             |_x: u64| {},
             verus_exec_expr! { |x: &u64| -> (stop: bool) ensures stop == (*x >= 30) { *x >= 30 } },
@@ -2491,30 +2595,59 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
         if dw_stopped is Some {
             let ghost si = dw_stopped->Some_0;
             assert(dw_count < 4 && si >= 30);
+            let tracked read = predicate.tracked_borrow();
+            let tracked hit = read.spsc_publication(&consumer2, before_drain, c_view@);
+            assert(hit.item() == si && c_view@.contains(hit.published_view()));
+            if dw_count > 0 {
+                assert(dw_spsc[dw_count as int - 1].ticket() < hit.ticket());
+            }
+        } else if dw_count < 4 {
+            let tracked read = terminal.tracked_borrow();
+            assert(read.busy() != read.unavailable());
+            if read.unavailable() {
+                let tracked empty = read.spsc_empty(&consumer2, before_drain, c_view@);
+                if dw_count > 0 {
+                    assert(dw_spsc[dw_count as int - 1].ticket() < empty.ticket());
+                }
+            }
         }
+        assert forall |i: int| 0 <= i < dw_count as int implies
+            c_view@.contains((#[trigger] dw_spsc[i]).published_view()) by {};
     }
 
     // Multi-consumer drain + drain_all + clear.
     proof_decl! {
+        let ghost before_dr = c_view@;
+        let tracked dr_miss;
         let tracked _dr_spsc;
         let tracked _dr_mp;
         let tracked _dr_head;
         let ghost _dr_items;
     }
     let _dr = {
-        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_dr_spsc), Tracked(_dr_mp), Tracked(_dr_head), Ghost(_dr_items), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_dr_spsc), Tracked(_dr_mp), Tracked(_dr_head), Ghost(_dr_items), _, Tracked(dr_miss)) }
         consumer.drain(|_x: u64| {}, 2)
     };
     proof_decl! {
+        if _dr < 2 {
+            assert(dr_miss.unwrap().spsc_stopped_during(&consumer, before_dr, c_view@));
+        }
+        let ghost before_da = c_view@;
+        let tracked da_miss;
         let tracked _da_spsc;
         let tracked _da_mp;
         let tracked _da_head;
         let ghost _da_items;
     }
     let _da = {
-        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_da_spsc), Tracked(_da_mp), Tracked(_da_head), Ghost(_da_items), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_da_spsc), Tracked(_da_mp), Tracked(_da_head), Ghost(_da_items), _, Tracked(da_miss)) }
         consumer.drain_all(|_x: u64| {})
     };
+    proof! {
+        if _da < u64::MAX {
+            assert(da_miss.unwrap().spsc_stopped_during(&consumer, before_da, c_view@));
+        }
+    }
     let _cleared = {
         proof_with! { Tracked(None) => (_, _) }
         consumer2.clear()
