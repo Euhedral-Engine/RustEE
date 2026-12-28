@@ -38,6 +38,7 @@ euhedral_weak_memory::objective_tokens!(bitmap_inventory {
 });
 
 use super::proposal_custody::{ProposalCustody, ProposalState};
+use super::rejected_records::RejectedHandoff;
 
 mod epoch_operations;
 mod history;
@@ -518,14 +519,34 @@ verus! {
 type AnchorBudget = (InstanceId, int, InstanceId);
 type ProposalRegistry = (InstanceId, InstanceId, InstanceId);
 type InventoryKey = (InstanceId, nat, Seq<CellId>, Option<AnchorBudget>, Option<ProposalRegistry>);
-type InventoryState = (bitmap_inventory::current, (Option<EpochAnchors>, Option<ProposalState>));
+type InventoryState = (
+    bitmap_inventory::current,
+    ((Option<EpochAnchors>, Option<ProposalState>), Map<nat, RejectedHandoff>),
+);
+
+/// The reverse direction matters at a missed scan. No occupied generation
+/// may disappear between settlement of a proposal and its final release.
+pub closed spec fn covered(
+    book: ProposalState, handed: Map<nat, RejectedHandoff>, current: InventorySnapshot,
+) -> bool {
+    let pending = ProposalCustody::active(book);
+    let installed = ProposalCustody::installed(book);
+    let registry = ProposalCustody::registry(book);
+    forall|id: nat| #[trigger] current.occupations.dom().contains(id) ==> {
+        let live = OccupationId { inventory: registry.0, index: id, birth: current.occupations[id] };
+        ||| installed.dom().contains(id) && installed[id].occupation == live
+        ||| handed.dom().contains(id) && handed[id].instance_id() == registry.2
+            && handed[id].value().binding.occupation == live
+        ||| exists|actor: nat| #[trigger] pending.dom().contains(actor) && pending[actor].0 == live
+    }
+}
 
 struct InventoryPred;
 
 impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
     open spec fn inv(key: InventoryKey, state: InventoryState) -> bool {
         let current = state.0;
-        let (anchors, proposals) = state.1;
+        let (anchors, proposals) = state.1.0;
         &&& current.instance_id() == key.0
         &&& current.value().registered_claims(key.1, key.2)
         &&& current.value().change.is_some() ==>
@@ -538,6 +559,7 @@ impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
             &&& ProposalCustody::registry(ledger) == (key.0, registration.0, registration.1)
             &&& ProposalCustody::id(ledger) == registration.2
             &&& ProposalCustody::installed_live(ledger, current.value())
+            &&& covered(ledger, state.1.1, current.value())
         }
         &&& anchors.is_some() == key.3.is_some()
         &&& anchors.is_some() ==> {
@@ -833,7 +855,7 @@ impl Inventory {
         } else { None };
         let tracked invariant = ObjectiveInvariant::new(
             (machine.id(), machine.capacity(), locations, anchor_budget, sponsor_registry),
-            (current, (anchors, proposals)), namespace);
+            (current, ((anchors, proposals), Map::tracked_empty())), namespace);
         Self { machine, invariant, genesis }
     }
 
@@ -896,7 +918,7 @@ impl Inventory {
             let tracked (Tracked(word), Tracked(observed)) = self.machine.observe(word.key(), sample, word, &state.0);
             let tracked (charges, requester) = if requester.is_some() {
                 let tracked mut direct = requester.tracked_unwrap();
-                let tracked anchors = state.1.0.tracked_borrow();
+                let tracked anchors = state.1.0.0.tracked_borrow();
                 let assignments = epoch_anchors::charge_map(anchors, &observed, &mut direct);
                 let evidence = ChargeSample {
                     revision: Revision::of(observed), word: sample, budget: direct.instance_id(),

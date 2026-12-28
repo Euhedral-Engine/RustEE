@@ -433,6 +433,7 @@ impl CohortCensus {
         &&& source.records.proposal_registry().is_some()
         &&& self.proposal_book() == source.records.proposal_registry().unwrap().2
         &&& self.proposal_positions_match(capacity)
+        &&& self.proposal_origin().complete(self.rejected())
         &&& self.proposal_origin().in_first_positions(self.predecessors().first_positions())
         &&& rejected_lanes_match(self.rejected(), self.raw_lanes())
         &&& forall|key: RejectedKey| #[trigger] self.rejected().dom().contains(key)

@@ -219,6 +219,149 @@ pub(in crate::pool::banked_lifo) proof fn live_payment_position(
     record_position_present(allowed, position);
 }
 
+/// An actor has one proposal or payment position and one raw or member position.
+/// The bitmap can already have recycled a position's old generation.
+impl CohortCensus {
+    pub(in crate::pool::banked_lifo) open spec fn charge(self, payer: (nat, nat)) -> Option<OccupationId> {
+        let first = self.predecessors().first_positions();
+        let raw = self.raw_lanes();
+        let entry = if payer.1 == 0 {
+            if first.dom().contains(payer.0) { Some(first[payer.0].occupation) } else { None }
+        } else if raw.dom().contains(payer.0) {
+            Some(raw[payer.0].occupation)
+        } else {
+            self.second_position(payer.0)
+        };
+        if entry.is_some() && Revision::of(self.records()).has_occupation(entry.unwrap()) {
+            entry
+        } else { None }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn positions(
+        self, capacity: u32, excluded: Set<nat>,
+    ) -> Map<(nat, nat), OccupationId> {
+        let actors = Set::<nat>::range(0, capacity as nat).difference(excluded);
+        let positions = record_positions(actors);
+        Map::new(positions.filter(|p: (nat, nat)| self.charge(p).is_some()),
+            |p: (nat, nat)| self.charge(p).unwrap())
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn charge_at(
+        self, capacity: u32, excluded: Set<nat>, payer: (nat, nat),
+    )
+        requires payer.0 < capacity, payer.1 < 2, !excluded.contains(payer.0),
+        ensures self.positions(capacity, excluded).get(payer) == self.charge(payer),
+    {
+        let actors = Set::<nat>::range(0, capacity as nat).difference(excluded);
+        record_position_present(actors, payer);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn member_charge(
+        self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId), capacity: u32,
+        root: CohortRoots::messages, actor: nat,
+    )
+        requires
+            self.at(source, head, capacity, self.available().len() as u32, root),
+            self.second_position(actor).is_some(),
+        ensures
+            self.positions(capacity, self.available()).get((actor, 1nat)) == self.second_position(actor),
+    {
+        self.project_second_position(capacity, actor);
+        self.charge_at(capacity, self.available(), (actor, 1nat));
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn payment_charge(
+        self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId), capacity: u32,
+        root: CohortRoots::messages, key: DebtKey,
+    )
+        requires
+            self.at(source, head, capacity, self.available().len() as u32, root),
+            self.predecessors().payment_position(key).is_some(),
+        ensures ({
+            let paid = self.predecessors().payment_position(key).unwrap();
+            self.positions(capacity, self.available()).get(paid.0) == Some(paid.1)
+        }),
+    {
+        let bills = self.predecessors();
+        bills.project(root, self.records(), source.debts.constant());
+        bills.project_payment_position(key, head.0, capacity, self.parked());
+        let paid = bills.payment_position(key).unwrap();
+        assert(bills.ledger().paying.dom().contains(key));
+        assert(bills.ledger().paying[key].units == bills.ledger().origins[key].units.unwrap());
+        self.charge_at(capacity, self.available(), paid.0);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn proposal_charge(
+        self, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId), capacity: u32,
+        root: CohortRoots::messages, actor: nat,
+    )
+        requires
+            self.at(source, head, capacity, self.available().len() as u32, root),
+            self.proposal_origin().positions().dom().contains((actor, 0nat)),
+        ensures
+            self.positions(capacity, self.available()).get((actor, 0nat))
+                == Some(self.proposal_origin().positions()[(actor, 0nat)]),
+    {
+        self.project_proposals(self.proposal_book(), capacity);
+        self.charge_at(capacity, self.available(), (actor, 0nat));
+    }
+}
+
+/// The census charges every proposal and every live rejection, including a
+/// rejection whose final raw decrement is still returning the bitmap bit.
+pub(in crate::pool::banked_lifo) proof fn noninstalled_charges(
+    tracked census: &CohortCensus, source: CensusSource<'_>, head: (InstanceId, nat, InstanceId),
+    capacity: u32, root: CohortRoots::messages,
+)
+    requires census.at(source, head, capacity, census.available().len() as u32, root),
+    ensures
+        census.positions(capacity, census.available()).dom().subset_of(
+            record_positions(Set::<nat>::range(0, capacity as nat).difference(census.available()))),
+        forall|index: nat| #[trigger] census.records().value().occupied.contains(index)
+            && !census.proposal_origin().installed().dom().contains(index) ==> {
+            let positions = census.positions(capacity, census.available());
+            exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+                && positions[payer] == (OccupationId {
+                    inventory: census.records().instance_id(), index, birth: census.records().value().occupations[index],
+                })
+        },
+{
+    census.project_proposals(census.proposal_book(), capacity);
+    let records = census.records();
+    let origin = census.proposal_origin();
+    let positions = census.positions(capacity, census.available());
+    let rejections = rejected_positions(census, source, head, capacity, census.available().len() as u32, root);
+    assert forall|index: nat| #[trigger] records.value().occupied.contains(index)
+        && !origin.installed().dom().contains(index) implies {
+        exists|payer: (nat, nat)| #[trigger] positions.dom().contains(payer)
+            && positions[payer] == (OccupationId {
+                inventory: records.instance_id(), index, birth: records.value().occupations[index],
+            })
+    } by {
+        let occupation = OccupationId { inventory: records.instance_id(), index, birth: records.value().occupations[index] };
+        assert(origin.has_role(index, census.rejected()));
+        if exists|actor: nat| #[trigger] origin.positions().dom().contains((actor, 0nat))
+            && origin.positions()[(actor, 0nat)] == occupation {
+            let actor = choose|actor: nat| #[trigger] origin.positions().dom().contains((actor, 0nat))
+                && origin.positions()[(actor, 0nat)] == occupation;
+            census.proposal_charge(source, head, capacity, root, actor);
+            assert(positions.dom().contains((actor, 0nat)));
+        } else {
+            let key = choose|key: RejectedKey| #[trigger] census.rejected().dom().contains(key)
+                && census.rejected()[key].binding.occupation == occupation;
+            assert(sampled_rejection(*census, key));
+            let actor = choose|actor: nat| #[trigger] rejections.dom().contains((actor, 1nat))
+                && census.raw_lanes().get(actor) == Some(census.rejected()[key].lane())
+                && census.rejected()[key].payers().contains(actor)
+                && rejections[(actor, 1nat)] == occupation;
+            assert(census.raw_lanes().dom().contains(actor));
+            assert(census.raw_lanes()[actor].occupation == occupation);
+            census.charge_at(capacity, census.available(), (actor, 1nat));
+            assert(positions.dom().contains((actor, 1nat)));
+        }
+    }
+}
+
 pub(in crate::pool::banked_lifo) open spec fn covers_occupations(
     sample: Revision, structural: Option<nat>, positions: Map<(nat, nat), OccupationId>,
 ) -> bool {
