@@ -53,10 +53,111 @@ fn a_cloned_bounded_consumer_can_clear_the_shared_pair() {
         let tracked receipt;
     }
     let cleared = {
-        proof_with! { Tracked(None) => (_, Tracked(receipt)) }
+        proof_with! { Tracked(None), Tracked(None), Tracked(None), Tracked(None) => (_, Tracked(receipt), _) }
         alias.clear()
     };
-    proof! { assert(receipt.backs(alias, cleared)); }
+    proof! {
+        receipt.expose(&alias, cleared);
+        if !cleared {
+            assert(receipt.refused_queue() == Some(alias.queue_id()));
+            assert(!receipt.releases().contains_key(0usize));
+            assert(!receipt.batches().contains_key(0usize));
+        }
+    }
+}
+
+/// The first consumer pauses after the claim, before reading the slot.
+/// Its clone must lose and the release leaves the publication for the next clear.
+#[verus_verify(spinoff_prover)]
+fn a_busy_clear_leaves_the_visible_item_for_the_next_consumer() {
+    proof_decl! {
+        crate::queues::Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(1 < MAX_SIZE) by (compute);
+        let tracked mut view;
+        let tracked initial;
+        let tracked offered;
+    }
+    let (_queue, mut producer, consumer) = {
+        proof_with! { Ghost(true) => (Tracked(view), _, _, Tracked(initial)) }
+        crate::queues::SpmcQueue::<u64>::bounded_with_handles(1)
+    };
+    let alias = consumer.clone();
+    let ok = {
+        proof_with! { Tracked(&mut view) => Tracked(offered) }
+        producer.offer(23u64)
+    };
+    proof_decl! {
+        assert(ok.is_ok());
+        assert(alias == consumer);
+        let ghost published = view@;
+        let tracked enq = offered.tracked_unwrap();
+    }
+    let taken = verus_exec_expr! {
+        consumer.try_take_claim(Tracked(None), Tracked(view), Tracked(initial), Tracked(None))
+    };
+    proof_decl! {
+        let tracked (acquired, Tracked(owner), _, Tracked(pass_in)) = taken;
+        let tracked mut pass = pass_in;
+        assert(acquired);
+        let tracked right = owner.tracked_unwrap();
+        let tracked loan = pass.tracked_borrow();
+        consumer.expose_consumption(Some(loan));
+        assert(alias.permits_shared(Some(loan)));
+        let tracked refused;
+    }
+    let during = {
+        proof_with! {
+            Tracked(Some(loan)), Tracked(None), Tracked(None), Tracked(Some(&right.0))
+                => (_, Tracked(refused), _)
+        }
+        alias.clear()
+    };
+    proof_decl! {
+        assert(!during);
+        refused.expose(&alias, during);
+        assert(refused.refused_queue() == Some(consumer.queue_id()));
+        assert(!refused.batches().contains_key(0usize));
+        assert(!refused.releases().contains_key(0usize));
+        let tracked mut released_at = right.1;
+        let ghost acquired_at = right.1@;
+    }
+    let release = verus_exec_expr! {
+        consumer.release_claim_right(Tracked(right), Tracked(&mut released_at), Tracked(&mut pass))
+    };
+    proof_decl! {
+        let tracked released = release.get();
+        assert(released.spsc_progress().unwrap().0 == 0);
+        let tracked idle = crate::queues::consumer_claim::McIdle::after_release(
+            pass.tracked_unwrap(), released_at, released,
+        );
+        consumer.expose_consumption(None);
+        assert(alias.reserved_consumption(idle));
+        let ghost start = released_at@;
+        ThreadView::contains_trans(start, acquired_at, published);
+        let tracked receipt;
+        let tracked next;
+    }
+    let after = {
+        proof_with! {
+            Tracked(None), Tracked(Some((idle, released_at))), Tracked(None), Tracked(None)
+                => (_, Tracked(receipt), Tracked(next))
+        }
+        alias.clear()
+    };
+    proof! {
+        assert(after);
+        receipt.expose(&alias, after);
+        let tracked prefix = receipt.batch(0usize);
+        assert(prefix.start == 0);
+        ThreadView::contains_trans(prefix.before, start, published);
+        prefix.cleared_visible_range(&alias, &producer, published, create_open_invariant_credit());
+        assert(prefix.count == 1 && prefix.end == 1);
+        let tracked item = prefix.single.tracked_borrow(0);
+        item.agrees_with(&enq);
+        assert(prefix.items[0] == 23u64 && prefix.after.contains(enq.published_view()));
+        assert(next.unwrap().0.published() == 1);
+    }
 }
 
 #[verus_verify(spinoff_prover)]

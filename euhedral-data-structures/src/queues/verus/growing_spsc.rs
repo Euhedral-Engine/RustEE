@@ -287,6 +287,7 @@ impl<R, E, V> GrowingSpscParts<R, E, V> {
             Self::from_parts(tuple).writer_meta == tuple.1.1.1.1.0.0,
             Self::from_parts(tuple).reader == tuple.1.1.1.0.0,
             Self::from_parts(tuple).reader_meta == tuple.1.1.1.1.0.1,
+            Self::from_parts(tuple).journal == tuple.1.1.1.1.1.1.0,
     {}
 }
 

@@ -122,8 +122,13 @@ Before dispatch, a clear names the destination history, its next event index
 and whether it covers one or all partitions. Recording that event consumes
 the receipt's append permission. The caller retains the drain or refusal
 evidence. An individual clear also requires membership in the history.
-The underlying multi-consumer discard and unwind dispatch remain trusted in
-[the consumer-claim boundary](../../src/queues/queue/consumer_claims/trusted.rs).
+On success, each release records the end of its own [discarded FIFO
+prefix](../../src/queues/verus/cleared.rs). On refusal,
+there are no discarded items in the returned receipt. The
+[consumer-claim boundary](../../src/queues/queue/consumer_claims/trusted.rs)
+checks the discard callback through the core drain. The native one-element
+slice, disposal of the empty guard and implicit Drop dispatch on unwind
+remain trusted.
 Single consumers hold no claim and prove `clear_single` directly through
 `Consumer::clear`.
 

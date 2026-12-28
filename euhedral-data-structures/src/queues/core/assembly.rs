@@ -766,12 +766,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         Tracked(extra): Tracked<Option<&Checkout>>,
         Tracked(start): Tracked<ViewSeen>,
         Tracked(idle): Tracked<Option<McIdle>>,
+        Tracked(peer): Tracked<crate::queues::consumer_claim::HeldClaim<'_>>,
     )
         -> ((acquired, right, refused, exclusive): McClaimAttempt)
         requires
+            peer matches Some(other) ==> other.id() == self.claim_flag() && other@.1,
             idle.is_none() ==> self.permits_shared(extra),
             idle matches Some(token) ==> self.reserved_consumption(token),
         ensures
+            peer.is_some() ==> !acquired,
             exclusive@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& acquired
@@ -806,7 +809,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let tracked mut view = start;
         padded_get(&self.mc_lock).try_take_with_at(
             Tracked(&mut view), Tracked(shared), Tracked(receipt), Tracked(idle),
-            Tracked(None),
+            Tracked(None), Tracked(peer),
         )
     }
 

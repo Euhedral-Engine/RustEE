@@ -119,6 +119,13 @@ tokenized_state_machine! { publication_tickets {
     }
 
     property! {
+        before_next(entry: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)) {
+            have issued >= set { entry };
+            assert 0 <= entry.0 < pre.next;
+        }
+    }
+
+    property! {
         empty_excludes_published(e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)) {
             have empty_views >= set { e };
             have issued >= set { p };
@@ -461,6 +468,19 @@ impl<R, V> ClaimedPublication<R, V> {
 }
 
 impl<R, V> RetainedPublication<R, V> {
+    /// An observed publication must have been issued before the registry's next unassigned ticket.
+    pub(in crate::queues) proof fn precedes(
+        tracked &self, tracked instance: &PublicationInstance, tracked registry: &PublicationRegistry, end: int,
+    )
+        requires
+            self.registry() == instance.id(),
+            registry_matches(*registry, instance.id(), end),
+        ensures 0 <= self.record().ticket < end,
+    {
+        use_type_invariant(self);
+        instance.before_next(self.ticket.element(), &registry.0, &self.ticket);
+    }
+
     pub(in crate::queues) closed spec fn registry(&self) -> InstanceId { self.ticket.instance_id() }
     pub(in crate::queues) closed spec fn record(&self) -> Publication<R, V> { self.fixed.value().value()@ }
 

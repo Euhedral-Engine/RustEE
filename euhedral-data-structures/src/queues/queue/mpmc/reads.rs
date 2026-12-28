@@ -39,6 +39,17 @@ impl<T> MpPublications<T> {
         if self.entries.contains_key(pos) { Some(self.entries[pos].1@.3) } else { None }
     }
 
+    pub(in crate::queues) proof fn carry_visibility<C: Role, S: SlotStorage<T>>(
+        &self, consumer: &Consumer<T, C, S>, pos: int, before: ThreadView, after: ThreadView,
+    )
+        requires after.contains(before),
+        ensures self.visible(consumer, pos, before) ==> self.visible(consumer, pos, after),
+    {
+        if self.visible(consumer, pos, before) {
+            ThreadView::contains_trans(after, before, self.entries[pos].1@.4);
+        }
+    }
+
     pub(in crate::queues::queue) proof fn expose_visibility<C: Role, S: SlotStorage<T>>(
         &self, consumer: &Consumer<T, C, S>, pos: int, view: ThreadView,
     )
@@ -346,7 +357,7 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
             && after.contains(entry.1@.4))
     }
 
-    pub(in crate::queues::queue) proof fn single<C: Role>(
+    pub(in crate::queues) proof fn single<C: Role>(
         consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView, pos: int,
         tracked vacant: Option<MpVacancy<T, S>>, tracked published: Option<PubReceipt<T>>,
     ) -> (tracked read: Self)

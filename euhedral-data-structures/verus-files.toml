@@ -460,6 +460,7 @@ proven = [
     "src/queues/verus/chunk_history.rs",
     "src/queues/verus/chunk_reuse.rs",
     "src/queues/verus/chunk_window.rs",
+    "src/queues/verus/cleared.rs",
     "src/queues/verus/entry_markers.rs",
     "src/queues/verus/front_history.rs",
     "src/queues/verus/front_history/poll.rs",
@@ -624,7 +625,7 @@ proven = [
 "src/queues/core/trusted_drop.rs" = "9ac8cb025fa25dafea19d3cd20620dd1546428ff6f9ab1ca6a1a8d5f44d8df58"
 "src/queues/mod.rs" = "9af51578453a80844c9ccb7d4d8cffdceb3f1f572d48b7551fff4f45743105ad"
 "src/queues/plain_queue/std_glue.rs" = "17e98610711e5e87b4b746da200035f83bc7d79491417ee67655c3b5de3afea4"
-"src/queues/queue/consumer_claims/trusted.rs" = "24ca1499e9c08114850ea7120640c10dda4abf49bde2c18d70457f2145395f56"
+"src/queues/queue/consumer_claims/trusted.rs" = "be6c15e52d31500b9799b466b3da440c64f0fdc5d1b6ac2bb10e6ec93029ecc1"
 "src/queues/queue/role_types/role_drop.rs" = "1f9ab47ccf1328584dab6e17b2a6256a5917f260dce4e7589b74eafc11d7cb72"
 "src/queues/queue/sink/trait_def.rs" = "0ca08807ad4c9da31a2b8eab8fd9a794f5054f5ccda4eb15ef21200ede410b0e"
 "src/queues/sp_access/native/counter_limits.rs" = "f63cab803d514966bfe5af97096ee219e1fc02021f6d8e5fb499e9ec2e21ca92"

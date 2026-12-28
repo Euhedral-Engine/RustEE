@@ -49,6 +49,10 @@ pub open spec fn claim_namespace() -> int { 0 }
 
 type Latest = (nat, bool, ThreadView, Option<Loc>, Option<Loc>, Option<int>);
 pub(super) type Claim = GhostVar<Latest>;
+
+/// Borrowing a claimed flag holds that consumer's place through a competing attempt.
+pub type HeldClaim<'a> = Option<&'a Claim>;
+
 /// Shared checkout borrows the Queue's token. An exclusive caller may carry
 /// the free write in it from release through the next compare-exchange.
 pub type Checkout = GhostVar<Option<(nat, ThreadView)>>;
@@ -131,6 +135,7 @@ impl McIdle {
             release.spsc_progress().is_some(),
         ensures
             idle.valid(pass.id(), release.history()),
+            idle.seen() == view@,
             idle.published() == release.spsc_progress().unwrap().0,
     {
         Self { pass, view, write: IdleWrite::Released(release) }
@@ -279,6 +284,11 @@ pub(super) closed spec fn belongs_to(right: ConsumerRight, id: Loc) -> bool {
         &&& right.1@.contains(lease.required_view())
     }
 }
+
+pub(in crate::queues) proof fn claim_identifies_reader(right: ConsumerRight, flag: Loc)
+    requires belongs_to(right, flag),
+    ensures right.0.id() == flag, right.0@.1,
+{}
 
 pub(in crate::queues) proof fn open_mc_reader(tracked right: ConsumerRight, id: Loc)
     -> (tracked out: (Claim, ViewSeen, PhysicalReader, Ghost<CellId>))
@@ -1078,9 +1088,11 @@ impl QueueClaim {
         Tracked(receipt): Tracked<Option<&ReaderEnrollment>>,
         Tracked(idle): Tracked<Option<McIdle>>,
         Tracked(prev_release): Tracked<Option<&FlagReleased>>,
+        Tracked(peer): Tracked<HeldClaim<'_>>,
     )
         -> ((acquired, right, refused, exclusive): McClaimAttempt)
         requires
+            peer matches Some(other) ==> other.id() == self.id() && other@.1,
             idle matches Some(token) ==> self.reader_role()
                 && token.valid(self.checkout_id(), self.release_history()),
             !self.writer_role(), self.ready(), self.initial_reader_view().is_none(),
@@ -1096,6 +1108,7 @@ impl QueueClaim {
                 &&& old(view)@.contains(rel.store().message_view)
             },
         ensures
+            peer.is_some() ==> !acquired,
             exclusive@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& acquired
@@ -1147,7 +1160,7 @@ impl QueueClaim {
         }
         let (acquired, Tracked(claim), _, Tracked(reader), Tracked(_writer), Tracked(refused), Tracked(read)) =
             self.try_acquire_inner(
-                Tracked(&mut *view), Tracked(None), Tracked(receipt), Tracked(shared),
+                Tracked(&mut *view), Tracked(peer), Tracked(receipt), Tracked(shared),
                 Tracked(&mut pass), Tracked(prev_release),
             );
         proof {
@@ -1210,7 +1223,7 @@ impl QueueClaim {
     {
         let tracked mut view = ViewSeen::new();
         let (acquired, right, refused, _) = self.try_take_with_at(
-            Tracked(&mut view), Tracked(shared), Tracked(receipt), Tracked(None), Tracked(None),
+            Tracked(&mut view), Tracked(shared), Tracked(receipt), Tracked(None), Tracked(None), Tracked(None),
         );
         (acquired, right, refused)
     }
@@ -2015,7 +2028,7 @@ impl QueueClaim {
 pub(super) fn try_acquire_claim_at(claim: &QueueClaim) -> bool {
     proof! { use_type_invariant(claim); }
     let (acquired, _right, _refused, _exclusive) = verus_exec_expr! {
-        claim.try_take_with_at(Tracked(view), Tracked(shared), Tracked(receipt), Tracked(idle), Tracked(prev_release))
+        claim.try_take_with_at(Tracked(view), Tracked(shared), Tracked(receipt), Tracked(idle), Tracked(prev_release), Tracked(None))
     };
     proof_with! { |= (_right, _refused, _exclusive) }
     acquired

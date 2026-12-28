@@ -205,6 +205,52 @@ fn a_single_producer_and_consumer_agree_on_the_idle_count() {
 }
 
 #[verus_verify]
+fn an_idle_single_writer_excludes_phantom_front_items() {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        let tracked writer;
+        let tracked mut view;
+        let tracked _birth;
+    }
+    let (_queue, producer, mut consumer) = {
+        proof_with! { Ghost(false) => (Tracked(writer), Tracked(view), Tracked(_birth), _) }
+        SpscQueue::<u64>::new_with_handles(2)
+    };
+    proof! { assert(producer.spsc_ticket() == 0); }
+    {
+        proof_decl! { let tracked peek; }
+        let observed = {
+            proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(peek), _, _) }
+            consumer.peek()
+        };
+        proof! {
+            if observed.is_some() {
+                peek.tracked_unwrap().before_writer(
+                    &producer, vstd::invariant::create_open_invariant_credit(), writer@,
+                );
+                assert(false);
+            }
+            assert(observed.is_none());
+        }
+    }
+    proof_decl! { let tracked polled; }
+    let value = {
+        proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(polled), _, _, _, _) }
+        consumer.poll()
+    };
+    proof! {
+        if value.is_some() {
+            polled.tracked_unwrap().before_writer(
+                &producer, vstd::invariant::create_open_invariant_credit(), writer@,
+            );
+            assert(false);
+        }
+        assert(value.is_none());
+        assert(consumer.spsc_ticket() == 0);
+    }
+}
+
+#[verus_verify]
 fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     proof_decl! {
         let tracked mut p_view;

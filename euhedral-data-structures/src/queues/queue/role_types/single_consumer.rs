@@ -125,6 +125,51 @@ pub tracked struct SpscDequeue<T, S: SlotStorage<T>> {
     tracked inner: SpscClaimed<S>,
 }
 
+impl<T, S: SlotStorage<T>> super::Producer<T, super::Single, S> {
+    /// Invariant opened when checking a receipt against this writer's next ticket.
+    pub closed spec fn spsc_slot_namespace(&self) -> int {
+        crate::queues::core::assembly::activation::bounded_slot_namespace()
+    }
+}
+
+proof fn writer_bounds_observation<T, S: SlotStorage<T>>(
+    tracked producer: &super::Producer<T, super::Single, S>, tracked claim: &SpscRetained<S>,
+    tracked credit: vstd::invariant::OpenInvariantCredit, view: ThreadView,
+)
+    requires
+        producer.spsc_attached_at(view),
+        claim.registry() == producer.spsc_registry(),
+    ensures 0 <= claim.record().ticket < producer.spsc_ticket(),
+    opens_invariants [crate::queues::core::assembly::activation::bounded_slot_namespace()]
+{
+    producer.bind_arc();
+    producer.expose_spsc_attached(view);
+    producer.bind_custody();
+    producer.bind_writer_enrollment();
+    let tracked lease = producer.writer.borrow().tracked_borrow();
+    let flag = producer.arc().role_fields().producer_flag();
+    let role = producer.custody@.unwrap();
+    lease.valid_progress(flag.id(), role.stamp());
+    (&*producer.core).authenticate_writer_and_claim(lease.borrow_progress(), Some(claim), credit);
+}
+
+proof fn writer_bounds_claim<T, S: SlotStorage<T>>(
+    tracked producer: &super::Producer<T, super::Single, S>, tracked claim: &SpscClaimed<S>,
+    tracked credit: vstd::invariant::OpenInvariantCredit, view: ThreadView,
+)
+    requires
+        producer.spsc_attached_at(view),
+        claim.registry() == producer.spsc_registry(),
+    ensures 0 <= claim.record().ticket < producer.spsc_ticket(),
+    opens_invariants [crate::queues::core::assembly::activation::bounded_slot_namespace()]
+{
+    producer.bind_arc();
+    producer.expose_spsc_attached(view);
+    let tracked (_, registry) = (&*producer.core).borrow_spsc_invariant();
+    let tracked hit = claim.observe(registry);
+    writer_bounds_observation(producer, &hit, credit, view);
+}
+
 impl<T, S: SlotStorage<T>> SpscDequeue<T, S> {
     pub closed spec fn registry(&self) -> vstd::tokens::InstanceId {
         self.inner.registry()
@@ -151,6 +196,20 @@ impl<T, S: SlotStorage<T>> SpscDequeue<T, S> {
             receipt.published_view() == inner.record().message.message,
     {
         Self { phantom: core::marker::PhantomData, inner }
+    }
+
+    /// A live exclusive writer fixes the next unissued ticket, including after a chunk change.
+    pub proof fn before_writer(
+        tracked &self, tracked producer: &super::Producer<T, super::Single, S>,
+        tracked credit: vstd::invariant::OpenInvariantCredit, view: ThreadView,
+    )
+        requires
+            producer.spsc_attached_at(view),
+            self.registry() == producer.spsc_registry(),
+        ensures 0 <= self.ticket() < producer.spsc_ticket(),
+        opens_invariants [producer.spsc_slot_namespace()]
+    {
+        writer_bounds_claim(producer, &self.inner, credit, view);
     }
 
     /// Ties a dequeued item at `ticket` to the matching [`SpscEnqueue`] publication.
@@ -191,6 +250,20 @@ impl<T, S: SlotStorage<T>> SpscRollback<T, S> {
             receipt.published_view() == inner.record().message.message,
     {
         Self { phantom: core::marker::PhantomData, inner }
+    }
+
+    /// An observed publication precedes the attached writer.
+    pub proof fn before_writer(
+        tracked &self, tracked producer: &super::Producer<T, super::Single, S>,
+        tracked credit: vstd::invariant::OpenInvariantCredit, view: ThreadView,
+    )
+        requires
+            producer.spsc_attached_at(view),
+            self.registry() == producer.spsc_registry(),
+        ensures 0 <= self.ticket() < producer.spsc_ticket(),
+        opens_invariants [producer.spsc_slot_namespace()]
+    {
+        writer_bounds_observation(producer, &self.inner, credit, view);
     }
 
     /// Matches the original enqueue receipt even after the writer has been replaced.
@@ -239,6 +312,20 @@ impl<'a, T, S: SlotStorage<T>> SpscPeek<'a, T, S> {
             receipt.item() == S::item(inner.record().payload),
     {
         Self { phantom: core::marker::PhantomData, inner }
+    }
+
+    /// A live exclusive writer fixes the next unissued ticket, including after a chunk change.
+    pub proof fn before_writer(
+        tracked &self, tracked producer: &super::Producer<T, super::Single, S>,
+        tracked credit: vstd::invariant::OpenInvariantCredit, view: ThreadView,
+    )
+        requires
+            producer.spsc_attached_at(view),
+            self.registry() == producer.spsc_registry(),
+        ensures 0 <= self.ticket() < producer.spsc_ticket(),
+        opens_invariants [producer.spsc_slot_namespace()]
+    {
+        writer_bounds_claim(producer, self.inner, credit, view);
     }
 
     /// Ties a peeked item at `ticket` to the matching [`SpscEnqueue`] publication.

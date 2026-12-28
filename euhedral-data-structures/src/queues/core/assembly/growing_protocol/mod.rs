@@ -777,7 +777,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 
     /// Authenticates an enrolled writer against the shared SPSC invariant to recover full writer invariants.
-        pub(in crate::queues) proof fn authenticate_spsc_writer(
+    pub(in crate::queues) proof fn authenticate_spsc_writer(
         tracked &self,
         tracked state: &WriterState,
         tracked credit: OpenInvariantCredit,
@@ -791,7 +791,28 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.spsc_writer_matches(*state),
         opens_invariants [bounded_slot_namespace()]
     {
-        let tracked (shared, _) = self.borrow_spsc_invariant();
+        self.authenticate_writer_and_claim(state, None, credit);
+    }
+
+    /// Read the writer and the registry's next unissued ticket from the same invariant.
+    pub(in crate::queues) proof fn authenticate_writer_and_claim(
+        tracked &self,
+        tracked state: &WriterState,
+        tracked claim: Option<&crate::queues::chunk::spsc_ops_types::SpscRetained<S>>,
+        tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.spsc_attached(),
+            claim matches Some(c) ==> c.registry() == self.spsc_registry_id(),
+            state.valid(),
+            state.writer().id() == self.spsc_writer_id(),
+            state.head() == self.head_counter().loc(),
+        ensures
+            self.spsc_writer_matches(*state),
+            claim matches Some(c) ==> 0 <= c.record().ticket < state.writer()@.end,
+        opens_invariants [bounded_slot_namespace()]
+    {
+        let tracked (shared, registry) = self.borrow_spsc_invariant();
         let tracked writer = state.borrow_writer();
         open_atomic_invariant_in_proof!(credit => shared.objective().inner() => spsc => {
             if self.configuration().bounded_mode() {
@@ -800,10 +821,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 crate::queues::verus::bounded_physical::physical_parts_valid(shared.constant(), live.0);
                 crate::queues::verus::bounded_spsc::Window::packed_tickets(live.0.0);
                 live.1.0.agree(writer);
+                if let Some(c) = claim {
+                    c.precedes(registry, &live.1.1.1.0, writer@.end);
+                }
             } else {
                 let tracked tuple = crate::queues::verus::growing_spsc::spsc_borrow_growing(&spsc, shared.spsc_key());
                 crate::queues::verus::growing_spsc::GrowingSpscParts::<S::Record, S::Vacancy, S::MarkerWord>::packed_fields(*tuple);
                 tuple.1.1.1.0.1.agree(writer);
+                if let Some(c) = claim {
+                    c.precedes(registry, &tuple.1.1.1.1.1.1.0.0, writer@.end);
+                }
             }
         });
     }
