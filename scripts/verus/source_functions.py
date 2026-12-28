@@ -130,6 +130,37 @@ def function_end(tokens, ends, at, stop):
     return end
 
 
+def positional_prefix(tokens, ends, start, body):
+    """A trailing optional group can supply arguments inside existing calls and signatures."""
+    stop = ends[start]
+    repeat = next((i for i in range(start + 1, stop) if tokens[i : i + 2] == ["$", "("]), stop)
+    if repeat == stop:
+        return stop, False
+    if tokens[repeat + 2] != "," or ends[repeat + 1] != stop - 2 or tokens[stop - 1] != "?":
+        raise ValueError("unsupported function macro repetition")
+
+    # An optional fragment may change the proof arguments, never the set of items to audit.
+    for field in meta_arguments(["("] + tokens[repeat + 3 : stop - 2] + [")"]):
+        if not re.fullmatch(r"\$ \w+ : ident(?: : \$ \w+ : ty)?", " ".join(field)):
+            raise ValueError("unsupported optional function macro parameter")
+    parents = []
+    for at in range(body + 1, ends[body]):
+        if parents and at == ends[parents[-1]]:
+            parents.pop()
+        elif at in ends:
+            parents.append(at)
+        if tokens[at : at + 2] != ["$", "("]:
+            continue
+        end = ends[at + 1]
+        if tokens[end + 1] != "?" or not parents or tokens[parents[-1]] != "(":
+            raise ValueError("optional item in function macro")
+        if any(tokens[left - 1] in ("cfg", "cfg_attr", "derive") for left in parents):
+            raise ValueError("optional item in function macro")
+        if any(token in ("fn", "#", ";", "{", "!") for token in tokens[at + 2 : end]):
+            raise ValueError("unsupported optional function macro expansion")
+    return repeat, True
+
+
 def template(tokens, ends, at):
     """Read a local single-arm item macro with positional arguments."""
     start = at + 1
@@ -138,12 +169,13 @@ def template(tokens, ends, at):
     body = ends[start] + 3
     if tokens[body - 2 : body + 1] != ["=", ">", "{"] or tokens[ends[body] + 1 : ends[at]] not in ([], [";"]):
         raise ValueError("unsupported function-generating macro")
+    end, optional = positional_prefix(tokens, ends, start, body)
     names = []
-    for param in meta_arguments(tokens[start : ends[start] + 1]):
+    for param in meta_arguments(tokens[start:end] + [")"]):
         if len(param) != 4 or param[0] != "$" or param[2] != ":":
             raise ValueError("unsupported function macro parameter")
         names.append(param[1])
-    return names, body
+    return names, optional, body
 
 
 def source_functions(text, module, machines):
@@ -226,8 +258,9 @@ def source_functions(text, module, machines):
             if tokens[at : at + 2] == ["macro_rules", "!"]:
                 end = ends[at + 3]
                 if "fn" in tokens[at + 4 : end]:
-                    names, body = template(tokens, ends, at + 3)
-                    templates[tokens[at + 2].removeprefix("r#")] = (names, body)
+                    entry = template(tokens, ends, at + 3)
+                    templates[tokens[at + 2].removeprefix("r#")] = entry
+                    _, _, body = entry
                     pending.discard(at + 2)
                     # A definition alone emits nothing. Check the body once per invocation.
                     pending.difference_update(candidates(body + 1, ends[body]))
@@ -253,8 +286,12 @@ def source_functions(text, module, machines):
                 name, opening = macro
                 end = ends[opening]
                 if name in templates:
-                    names, body = templates[name]
+                    names, optional, body = templates[name]
                     args = meta_arguments(tokens[opening : end + 1])
+                    # Only the required prefix can name a method. Generic type arguments in
+                    # the optional suffix can contain commas. Rust checks the suffix syntax.
+                    if optional:
+                        args = args[: len(names)]
                     bindings = dict(zip(names, args, strict=True))
                     pending.discard(opening - 2)
                     pending.update(candidates(body + 1, ends[body]))

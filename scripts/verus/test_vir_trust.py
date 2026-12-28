@@ -202,6 +202,43 @@ methods!(Multi);"""
             with self.subTest(changed=changed):
                 self.assertTrue(self.check(source, changed + second))
 
+    def test_optional_ghost_arguments_preserve_both_method_bodies(self):
+        source = """macro_rules! methods {
+    ($ty:ty $(, $arg:ident : $right:ty, $next:ident)?) => {
+        impl $ty {
+            #[verus_spec(with Tracked(view): Tracked<View> $(, Tracked($arg): Tracked<$right>)?)]
+            fn drain(&self) { use_view(view $(, $next)?); }
+        }
+    };
+}
+methods!(Single);
+methods!(Multi, held: Option<Map<int, Idle>>, after);"""
+        stub = function("c::t%m::impl&%4::drain", self.MODULE, True, span="5:13: 5:28 (#7)")
+        twin = function(
+            "c::t%m::impl&%4::_VERUS_VERIFIED_drain", self.MODULE,
+            span="5:13: 5:28 (#7)", body=block("5:29: 5:60 (#7)")
+        )
+        first = stub + twin
+        second = first.replace("impl&%4", "impl&%5").replace("#7", "#8")
+        self.assertEqual(self.check(source, first + second), [])
+        for changed in (first, second, stub + second, twin + second, first + second.replace("#8", "#7")):
+            with self.subTest(changed=changed):
+                self.assertTrue(self.check(source, changed))
+
+    def test_optional_item_generation_stops_the_audit(self):
+        source = """fn anchor() {}
+macro_rules! methods {
+    ($ty:ty $(, $arg:ident)?) => { impl $ty { $(fn $arg(&self) {})? } };
+}
+methods!(Single);
+methods!(Multi, drain);"""
+        anchor = function("c::t%m::anchor", self.MODULE, body=block("1:13: 1:15 (#0)"))
+        with self.assertRaisesRegex(ValueError, "optional item"):
+            self.check(source, anchor)
+        for change in (source.replace("$arg:ident", "$arg:item"), source.replace(")?", ")*")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.check(change, anchor)
+
     def test_a_split_signature_keeps_the_implementation_block_at_its_original_span(self):
         source = "fn anchor() {}\n#[verus_spec()]\nfn work() {}"
         anchor = function("c::t%m::anchor", self.MODULE, body=block("1:13: 1:15 (#0)"))
