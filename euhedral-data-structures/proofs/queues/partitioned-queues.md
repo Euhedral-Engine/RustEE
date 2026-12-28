@@ -59,8 +59,13 @@ observers, and cycle budgets in `PartitionedMpAccess` (paired with
 two counter units per in-range offer and leaving all budgets untouched on
 out-of-bounds offers. Multi-consumer peeks forward the caller's `FnOnce`
 callback directly via `Consumer::peek_with` and `Consumer::peek_with_inner`,
-preserving non-`Copy` callbacks unchanged across empty partitions and proving
-`call_ensures` on any returned result.
+preserving non-`Copy` callbacks unchanged across misses. The callback runs on
+the actual item at the winning position. Each visit records the publication and
+release view on a hit, or distinguishes an unavailable front from a refused
+claim on a miss. An exclusive checkout rules out a refused claim. It keeps
+each acquired position unchanged and returns untouched rights for the remaining
+partitions. Without that checkout, another consumer can take the observed item
+before the next call.
 
 Each drain visit consumes only the available FIFO prefix of that partition.
 An unpublished front item, a matching stop item, or a busy multi-consumer

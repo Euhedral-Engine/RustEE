@@ -322,7 +322,7 @@ fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
     // Explicit single-type-arg turbofish peek_partition_with::<u64> and peek_with::<u64>.
     let look_part = verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } };
     let peeked_part = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         consumer.peek_partition_with::<u64>(0, look_part)
     };
     proof! {
@@ -335,7 +335,7 @@ fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
 
     let look_any = verus_exec_expr! { |x: &u64| -> (res: bool) ensures res == (*x >= 0) { true } };
     let peeked_any = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         consumer2.peek_with::<bool>(look_any)
     };
     proof! {
@@ -443,7 +443,7 @@ fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         ptr_p.offer_to(1, p1)
     };
     let _pk = {
-        proof_with! { Tracked(&mut ptr_ch) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut ptr_ch), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         ptr_c.peek_with::<bool>(|_x: &T| true)
     };
     let _cl = {
@@ -822,7 +822,7 @@ fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
     };
     let look = verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } };
     let peeked = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         consumer2.peek_with::<u64>(look)
     };
     proof! {
@@ -834,7 +834,7 @@ fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         }
     }
     let _pk1 = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut c_hist), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         consumer.peek_partition_with::<u64>(1, |x: &u64| *x)
     };
     proof_decl! {
@@ -916,7 +916,7 @@ fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         ptr_p.offer(p1)
     };
     let _ppk = {
-        proof_with! { Tracked(&mut ptr_ch) => _ }
+        proof_with! { Tracked(&mut poll_view), Tracked(&mut ptr_ch), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         ptr_c.peek_with::<bool>(|_x: &T| true)
     };
     let _ppoll = {
@@ -1120,12 +1120,35 @@ fn a_reserved_alias_takes_the_visible_publication_then_shares_the_claim() {
         assert(sent == Ok(()) && enq.ticket() == 0);
         assert(enq.registry() == handle.spsc_registry());
         let ghost seen = view@;
+        let tracked peek_receipt;
+        let tracked held;
+    }
+    let look = verus_exec_expr! { |x: &u64| -> (r: u64) ensures r == *x { *x } };
+    let front = {
+        proof_with! {
+            Tracked(&mut view), Tracked(&mut history), Tracked(None), Tracked(None), Tracked(rights)
+                => (_, Tracked(peek_receipt), Tracked(held))
+        }
+        alias.peek_partition_with::<u64>(0, look)
+    };
+    proof_decl! {
+        let tracked peek = peek_receipt.tracked_unwrap();
+        let tracked acquired = peek.read.tracked_borrow();
+        assert(acquired.position() == Some(0int) && !acquired.busy());
+        if front.is_none() {
+            acquired.spsc_empty(&handle, seen, view@).excludes_visible(&enq, seen);
+        }
+        let tracked publication = acquired.spsc_publication(&handle, seen, view@);
+        publication.agrees_with(&enq);
+        assert(front == Some(73u64) && held.unwrap()[0].published() == 0);
+        assert(view@.contains(enq.published_view()));
+        let ghost seen = view@;
         let tracked receipt;
         let tracked next;
     }
     let item = {
         proof_with! {
-            Tracked(&mut view), Tracked(&mut history), Tracked(None), Tracked(None), Tracked(rights)
+            Tracked(&mut view), Tracked(&mut history), Tracked(None), Tracked(None), Tracked(held)
                 => (_, Tracked(receipt), Tracked(next))
         }
         alias.poll_partition(0)
@@ -1140,6 +1163,7 @@ fn a_reserved_alias_takes_the_visible_publication_then_shares_the_claim() {
             empty.excludes_visible(&enq, visit.before);
         }
         visit.spsc.tracked_borrow().agrees_with(&enq);
+        publication.agrees_with_dequeue(visit.spsc.tracked_borrow());
         assert(item == Some(73u64) && view@.contains(enq.published_view()));
         assert(next.unwrap()[0].published() == 1);
     }
@@ -1153,6 +1177,21 @@ fn a_reserved_alias_takes_the_visible_publication_then_shares_the_claim() {
         let tracked mut passes = Map::tracked_empty();
         passes.tracked_insert(0, pass.borrow());
         assert(original.poll_access(None, Some(&passes)));
+        let tracked shared_read;
+    }
+    let identity = verus_exec_expr! { |x: &u64| -> (r: u64) ensures r == *x { *x } };
+    let observed = {
+        proof_with! {
+            Tracked(&mut view), Tracked(&mut consume), Tracked(None), Tracked(Some(&passes)), Tracked(None)
+                => (_, Tracked(shared_read), _)
+        }
+        original.peek_partition_with::<u64>(0, identity)
+    };
+    proof_decl! {
+        let ghost sample = shared_read.unwrap().read.unwrap();
+        assert(sample.item() == observed);
+        assert(observed.is_none() == (sample.busy() || sample.unavailable()));
+        assert(sample.busy() == sample.position().is_none());
         let tracked released;
     }
     let shared = {
@@ -1222,15 +1261,52 @@ fn a_reserved_clone_returns_the_successor_head_only_for_the_winning_partition() 
         let tracked mut visible = Map::tracked_empty();
         visible.tracked_insert(1, offer);
         assert(alias.visible_entries(Some(&visible), view@));
+        let ghost published = view@;
+        let ghost initial = rights.unwrap();
+        let ghost lookups;
+        let tracked peeks;
+        let tracked held;
+    }
+    let look = verus_exec_expr! { |x: &u64| -> (r: bool) ensures r == (*x == 91) { *x == 91 } };
+    let found = {
+        proof_with! {
+            Tracked(&mut view), Tracked(&mut consume), Tracked(Some(&visible)), Tracked(None), Tracked(rights)
+                => (Ghost(lookups), Tracked(peeks), Tracked(held))
+        }
+        alias.peek_with::<bool>(look)
+    };
+    proof_decl! {
+        let tracked mut peeks = peeks;
+        let tracked first = peeks.tracked_borrow(0).0.read.tracked_borrow();
+        assert(first.position() == Some(0int) && !first.busy());
+        if first.item().is_some() {
+            let tracked session = mp.sessions.tracked_borrow(0);
+            let tracked head = heads.heads.tracked_borrow(0);
+            session.consumer_head_ready_monotonic(head, start, published);
+            session.read_position_budget_bound(
+                create_open_invariant_credit(), &handles[0], head, mp.budgets.tracked_borrow(0),
+                first, published, peeks[0].1@,
+            );
+        }
+        assert(first.unavailable() && lookups.0.len() >= 2);
+        assert(peeks[1].0.item == Some(91u64));
+        assert(found == Some(true) && lookups.0.len() == 2);
+        assert(held.unwrap()[0].published() == 0 && held.unwrap()[1].published() == 0);
+        assert(held.unwrap()[2] == initial[2]);
+        let tracked (winner, Ghost(after)) = peeks.tracked_remove(1);
+        let tracked projected = winner.read.tracked_unwrap().into_projection(&handles[1], winner.before, after);
+        let tracked mut carried = Map::tracked_empty();
+        carried.tracked_insert(1, projected);
+        assert(alias.visible_entries(Some(&carried), view@));
+        ThreadView::contains_trans(view@, published, start);
         let ghost visits;
         let tracked reads;
         let tracked next;
         let ghost published = view@;
-        let ghost initial = rights.unwrap();
     }
     let item = {
         proof_with! {
-            Tracked(&mut view), Tracked(&mut consume), Tracked(Some(&visible)), Tracked(None), Tracked(rights)
+            Tracked(&mut view), Tracked(&mut consume), Tracked(Some(&carried)), Tracked(None), Tracked(held)
                 => (Ghost(visits), Tracked(reads), Tracked(next))
         }
         alias.poll()

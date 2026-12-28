@@ -13,6 +13,7 @@ use super::targeted::entry;
 use super::trusted::Dispatch;
 use super::trusted::{DispatchHistory, clear_single, peek_multi, peek_multi_once, peek_single};
 use super::{Consumer, Multi, Role, Single, SlotStorage};
+use crate::queues::consumer_claim::{Checkout, McIdle};
 use crate::queues::{MpOfferReceipt, PartitionPeek};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
@@ -145,11 +146,18 @@ type ScanResult<'a, T, P, S> = (
     Option<&'a T>, Ghost<ScanObservation<P, T>>,
     Tracked<Map<int, PeekVisit<T, S>>>, Tracked<Option<PartitionPeek<T, S>>>,
 );
-type CallbackResult<P, F, R> = (Option<R>, Ghost<ExactCallbackObservation<P, F, R>>);
+type PeekAccess<'a, 'b> = (Option<&'a Map<int, &'b Checkout>>, Option<Map<int, McIdle>>);
+type CallbackResult<T, S, P, F, R> = (
+    Option<R>, Ghost<ExactCallbackObservation<P, F, R>>,
+    Tracked<Option<PartitionPeek<T, S>>>, Tracked<Option<Map<int, McIdle>>>,
+);
 type LookupResult<T, P, S> = (
     Option<usize>, Ghost<Seq<Lookup<P>>>, Tracked<Map<int, PeekVisit<T, S>>>,
 );
-type CallbackLookupResult<R, P, F> = (Option<R>, Ghost<(Seq<Lookup<P>>, F)>);
+type CallbackLookupResult<T, S, R, P, F> = (
+    Option<R>, Ghost<(Seq<Lookup<P>>, F)>,
+    Tracked<Map<int, PeekVisit<T, S>>>, Tracked<Option<Map<int, McIdle>>>,
+);
 type SingleHistory<T, S> = DispatchHistory<Consumer<T, Single, S>, T>;
 type MultiHistory<T, S> = DispatchHistory<Consumer<T, Multi, S>, T>;
 type ClearedPartitions<P> = ((), Ghost<Seq<P>>);
@@ -804,19 +812,83 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
 }
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
+    pub open spec fn shared_peek(
+        &self, i: int, hit: bool, before: ThreadView, after: ThreadView,
+        front: Option<&MpOfferReceipt<T, S>>, receipt: Option<PartitionPeek<T, S>>,
+        idle: Option<Map<int, McIdle>>, next: Option<Map<int, McIdle>>,
+        extra: Option<&Map<int, &Checkout>>,
+    ) -> bool {
+        &&& self.poll_access(next, extra)
+        &&& next.is_some() == idle.is_some()
+        &&& after.contains(before)
+        &&& if 0 <= i < self.consumer_partitions().len() {
+            &&& receipt matches Some(visit)
+            &&& visit.before == before
+            &&& visit.item.is_some() == hit
+            &&& visit.observed(&self.consumer_partitions()[i], after, front)
+            &&& (idle matches Some(rights) ==> {
+                &&& visit.read.unwrap().position() == Some(rights[i].published())
+                &&& next.unwrap()[i].published() == rights[i].published()
+                &&& forall |j: int| 0 <= j < self.consumer_partitions().len() && j != i ==>
+                    #[trigger] next.unwrap()[j] == rights[j]
+            })
+        } else {
+            &&& receipt.is_none() && !hit
+            &&& next == idle && after == before
+        }
+    }
+
+    pub open spec fn shared_peek_prefix(
+        &self, lookups: Seq<Lookup<Consumer<T, Multi, S>>>, before: ThreadView, after: ThreadView,
+        fronts: Option<&Map<int, MpOfferReceipt<T, S>>>, visits: Map<int, PeekVisit<T, S>>,
+        idle: Option<Map<int, McIdle>>, next: Option<Map<int, McIdle>>,
+        extra: Option<&Map<int, &Checkout>>,
+    ) -> bool {
+        &&& self.poll_access(next, extra)
+        &&& next.is_some() == idle.is_some()
+        &&& after.contains(before)
+        &&& (lookups.len() > 0 ==> visits[lookups.len()-1].1@ == after)
+        &&& (idle matches Some(rights) ==> {
+            &&& forall |j: int| lookups.len() <= j < self.consumer_partitions().len() ==>
+                #[trigger] next.unwrap()[j] == rights[j]
+        })
+        &&& forall |i: int| #[trigger] visits.contains_key(i) == (0 <= i < lookups.len())
+        &&& forall |i: int| 0 <= i < lookups.len() ==> {
+            let visit = (#[trigger] visits[i]).0;
+            &&& visit.before == if i > 0 { visits[i-1].1@ } else { before }
+            &&& visit.before.contains(before)
+            &&& after.contains(visits[i].1@)
+            &&& visit.item.is_some() == lookups[i].2
+            &&& visit.observed(&self.consumer_partitions()[i], visits[i].1@, entry(fronts, i))
+            &&& (idle matches Some(rights) ==> {
+                &&& visit.read.unwrap().position() == Some(rights[i].published())
+                &&& next.unwrap()[i].published() == rights[i].published()
+            })
+        }
+    }
+
     #[inline]
     fn look_selected<R, F: FnOnce(&T) -> R>(
         &self,
         partition: usize,
         look: F,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
+        Tracked(access): Tracked<PeekAccess<'_, '_>>,
         Tracked(history): Tracked<&mut MultiHistory<T, S>>,
-    ) -> ((value, observation): CallbackResult<Consumer<T, Multi, S>, F, R>)
+    ) -> ((value, observation, receipt, next): CallbackResult<T, S, Consumer<T, Multi, S>, F, R>)
         requires
-            self.checked_out(),
+            partition < self.consumer_partitions().len()
+                ==> self.visible_entry(partition as int, front, old(view)@),
+            self.poll_access(access.1, access.0),
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             partition < self.consumer_partitions().len() ==>
                 forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
+            self.shared_peek(partition as int, value.is_some(), old(view)@, final(view)@,
+                front, receipt@, access.1, next@, access.0),
+            value matches Some(r) ==> (exists|v: &T| Some(*v) == receipt@.unwrap().item
+                && #[trigger] call_ensures(look, (v,), r)),
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
@@ -839,24 +911,32 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             Multi::permits_shared_ownership();
             self.consumer_view();
         }
+        let tracked (extra, idle) = access;
         if partition >= self.consumers.len() {
-            return (None, Ghost(None));
+            proof { ThreadView::contains_refl(view@); }
+            return (None, Ghost(None), Tracked(None), Tracked(idle));
         }
         proof {
             assert(self.consumers@[partition as int] == self.consumer_partitions()[partition as int]);
             assert(self.consumer_partitions().contains(self.consumers@[partition as int]));
         }
         let ghost before = history.events();
-        let (value, Ghost(observed)) = peek_multi(&self.consumers[partition], look, Tracked(&mut *history));
+        let tracked pass = if extra.is_some() {
+            Some(*extra.tracked_unwrap().tracked_borrow(partition as int))
+        } else { None };
+        let tracked mut rights = idle;
+        let tracked token = if rights.is_some() {
+            Some(rights.tracked_borrow_mut().tracked_remove(partition as int))
+        } else { None };
+        let (value, Ghost(observed), Tracked(receipt), Tracked(returned)) = peek_multi(
+            &self.consumers[partition], look, Tracked(&mut *view), Tracked(front),
+            Tracked(pass), Tracked(token), Tracked(&mut *history),
+        );
         proof {
-            let read = choose|read: Option<T>|
-                history.events() == #[trigger] before.push(Dispatch::Peek {
-                    peek_handle: observed.0,
-                    peek_result: read,
-                })
-                && read.is_some() == value.is_some()
-                && (value matches Some(r) ==> read matches Some(item)
-                    && (exists|v: &T| *v == item && #[trigger] call_ensures(look, (v,), r)));
+            if rights.is_some() {
+                rights.tracked_borrow_mut().tracked_insert(partition as int, returned.tracked_unwrap());
+            }
+            let read = receipt.item;
             assert(history.events().skip(before.len() as int)
                 =~= seq![Dispatch::Peek { peek_handle: observed.0, peek_result: read }]);
             if value is Some {
@@ -866,20 +946,29 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 assert(call_ensures(look, (w,), r));
             }
         }
-        (value, Ghost(Some(observed)))
+        (value, Ghost(Some(observed)), Tracked(Some(receipt)), Tracked(rights))
     }
 
     #[inline]
     fn find_with<R, F: FnOnce(&T) -> R>(
         &self,
         look: F,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(fronts): Tracked<Option<&Map<int, MpOfferReceipt<T, S>>>>,
+        Tracked(extra): Tracked<Option<&Map<int, &Checkout>>>,
+        Tracked(idle): Tracked<Option<Map<int, McIdle>>>,
         Tracked(history): Tracked<&mut MultiHistory<T, S>>,
-    ) -> ((value, observation): CallbackLookupResult<R, Consumer<T, Multi, S>, F>)
+    ) -> ((value, observation, visits, next): CallbackLookupResult<T, S, R, Consumer<T, Multi, S>, F>)
         requires
-            self.checked_out(),
+            self.visible_entries(fronts, old(view)@),
+            self.poll_access(idle, extra),
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
+            self.shared_peek_prefix(observation@.0, old(view)@, final(view)@,
+                fronts, visits@, idle, next@, extra),
+            value matches Some(r) ==> (exists|v: &T| Some(*v) == visits@[observation@.0.len()-1].0.item
+                && #[trigger] call_ensures(look, (v,), r)),
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
@@ -891,8 +980,12 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         proof {
             Multi::permits_shared_ownership();
             self.consumer_view();
+            self.shared_consumers();
             assert(self.consumers@ =~= self.consumer_partitions());
         }
+        proof { ThreadView::contains_refl(view@); }
+        let tracked mut visits = Map::<int, PeekVisit<T, S>>::tracked_empty();
+        let tracked mut rights = idle;
         let ghost configured = self.consumer_partitions();
         let ghost initial = history.events();
         let ghost mut lookups = Seq::<Lookup<Consumer<T, Multi, S>>>::empty();
@@ -911,7 +1004,11 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 IteratorSpec::remaining(&iter) == configured.skip(lookups.len() as int).as_ref(),
                 self.consumer_partitions() == configured,
                 self.consumers@ == configured,
-                forall |i: int| 0 <= i < configured.len() ==> (#[trigger] configured[i]).permits_shared(None),
+                self.visible_entries(fronts, old(view)@),
+                self.shared_peek_prefix(lookups, old(view)@, view@, fronts, visits, idle, rights, extra),
+                lookups.len() == 0 ==> view@ == old(view)@,
+                self.live_consumers() == configured,
+                Multi::MULTI,
                 callback == Some(look),
                 forall|value: &T| #[trigger] call_requires(look, (value,)),
                 forall|i: int| 0 <= i < lookups.len() ==>
@@ -938,21 +1035,37 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                     =~= configured.skip(lookups.len() as int + 1).as_ref());
             }
             let ghost before = history.events();
-            let (value, Ghost(observed)) = peek_multi_once(
-                consumer,
-                &mut callback,
-                Tracked(&mut *history),
+            let ghost start = view@;
+            let tracked front = if entry(fronts, index as int).is_some() {
+                let tracked offer = fronts.tracked_unwrap().tracked_borrow(index as int);
+                offer.visible_later(consumer, old(view)@, start);
+                Some(offer)
+            } else { None };
+            let tracked pass = if extra.is_some() {
+                Some(*extra.tracked_unwrap().tracked_borrow(index as int))
+            } else { None };
+            let tracked token = if rights.is_some() {
+                Some(rights.tracked_borrow_mut().tracked_remove(index as int))
+            } else { None };
+            let (value, Ghost(observed), Tracked(receipt), Tracked(returned)) = peek_multi_once(
+                consumer, &mut callback, Tracked(&mut *view), Tracked(front),
+                Tracked(pass), Tracked(token), Tracked(&mut *history),
             );
             proof {
+                if rights.is_some() {
+                    rights.tracked_borrow_mut().tracked_insert(index as int, returned.tracked_unwrap());
+                }
+                let read = receipt.item;
+                let ghost prior = visits;
+                visits.tracked_insert(index as int, (receipt, Ghost(view@)));
+                ThreadView::contains_refl(view@);
+                ThreadView::contains_trans(view@, start, old(view)@);
+                assert forall |i: int| 0 <= i < index implies
+                    view@.contains(#[trigger] visits[i].1@) by {
+                    ThreadView::contains_trans(view@, start, prior[i].1@);
+                }
                 lookups = lookups.push((index, observed.0, value.is_some()));
-                let read = choose|read: Option<T>|
-                    history.events() == #[trigger] before.push(Dispatch::Peek {
-                        peek_handle: observed.0,
-                        peek_result: read,
-                    })
-                    && read.is_some() == value.is_some()
-                    && (value matches Some(r) ==> read matches Some(item)
-                        && (exists|v: &T| *v == item && #[trigger] call_ensures(look, (v,), r)));
+                assert(self.shared_peek_prefix(lookups, old(view)@, view@, fronts, visits, idle, rights, extra));
                 let added = seq![Dispatch::Peek { peek_handle: observed.0, peek_result: read }];
                 assert(history.events() =~= before + added);
                 peek_append_frame(initial, before, added);
@@ -970,10 +1083,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 }
             }
             if value.is_some() {
-                return (value, Ghost((lookups, observed.1)));
+                return (value, Ghost((lookups, observed.1)), Tracked(visits), Tracked(rights));
             }
         }
-        (None, Ghost((lookups, look)))
+        (None, Ghost((lookups, look)), Tracked(visits), Tracked(rights))
     }
 }
 
@@ -1081,20 +1194,30 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     /// Runs `look` on the partition's front item if it can claim the consumer and the item is available.
     #[verus_spec(value =>
-        with Tracked(history): Tracked<&mut MultiHistory<T, S>>
-        -> observation: Ghost<CallbackObservation<Consumer<T, Multi, S>, R>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(history): Tracked<&mut MultiHistory<T, S>>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
+            Tracked(extra): Tracked<Option<&Map<int, &Checkout>>>,
+            Tracked(idle): Tracked<Option<Map<int, McIdle>>>
+        -> out: (Ghost<CallbackObservation<Consumer<T, Multi, S>, R>>,
+            Tracked<Option<PartitionPeek<T, S>>>, Tracked<Option<Map<int, McIdle>>>)
         requires
-            self.checked_out(),
+            partition < self.consumer_partitions().len()
+                ==> self.visible_entry(partition as int, front, old(view)@),
+            self.poll_access(idle, extra),
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             partition < self.consumer_partitions().len() ==>
                 forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
+            self.shared_peek(partition as int, value.is_some(), old(view)@, final(view)@,
+                front, out.1@, idle, out.2@, extra),
+            value matches Some(r) ==> (exists|v: &T| Some(*v) == out.1@.unwrap().item
+                && #[trigger] call_ensures(look, (v,), r)),
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
-            callback_effect(observation@, final(history).events().skip(old(history).events().len() as int)),
-            selected_consumer(self.consumer_partitions(), partition, lookup_consumer(observation@)),
-            observed_callback(observation@, look, value),
+            callback_effect(out.0@, final(history).events().skip(old(history).events().len() as int)),
+            selected_consumer(self.consumer_partitions(), partition, lookup_consumer(out.0@)),
+            observed_callback(out.0@, look, value),
             value matches Some(r) ==> (exists|v: &T| #[trigger] call_ensures(look, (v,), r)),
         opens_invariants any
     )]
@@ -1104,40 +1227,62 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         partition: usize,
         look: impl FnOnce(&T) -> R,
     ) -> Option<R> {
-        let (value, _observation) =
-            verus_exec_expr!(self.look_selected(partition, look, Tracked(history)));
+        let (value, _observation, _receipts, _next) = verus_exec_expr!(self.look_selected(
+            partition,
+            look,
+            Tracked(view),
+            Tracked(front),
+            Tracked((extra, idle)),
+            Tracked(history)
+        ));
         proof_decl! {
             let ghost observation = erase_callback(_observation@);
         }
-        proof_with! { |= Ghost(observation) }
+        proof_with! { |= (Ghost(observation), _receipts, _next) }
         value
     }
 
     /// Scans partitions and runs `look` on the first available front item it can claim.
     #[verus_spec(value =>
-        with Tracked(history): Tracked<&mut MultiHistory<T, S>>
-        -> observation: Ghost<(Seq<Lookup<Consumer<T, Multi, S>>>, CallbackIdentity)>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(history): Tracked<&mut MultiHistory<T, S>>,
+            Tracked(fronts): Tracked<Option<&Map<int, MpOfferReceipt<T, S>>>>,
+            Tracked(extra): Tracked<Option<&Map<int, &Checkout>>>,
+            Tracked(idle): Tracked<Option<Map<int, McIdle>>>
+        -> out: (Ghost<(Seq<Lookup<Consumer<T, Multi, S>>>, CallbackIdentity)>,
+            Tracked<Map<int, PeekVisit<T, S>>>, Tracked<Option<Map<int, McIdle>>>)
         requires
-            self.checked_out(),
+            self.visible_entries(fronts, old(view)@),
+            self.poll_access(idle, extra),
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
+            self.shared_peek_prefix(out.0@.0, old(view)@, final(view)@,
+                fronts, out.1@, idle, out.2@, extra),
+            value matches Some(r) ==> (exists|v: &T| Some(*v) == out.1@[out.0@.0.len()-1].0.item
+                && #[trigger] call_ensures(look, (v,), r)),
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
-            lookup_effects(observation@.0, final(history).events().skip(old(history).events().len() as int)),
-            first_match(self.consumer_partitions(), observation@.0, value.is_some()),
-            observation@.1 == callback_identity(look),
+            lookup_effects(out.0@.0, final(history).events().skip(old(history).events().len() as int)),
+            first_match(self.consumer_partitions(), out.0@.0, value.is_some()),
+            out.0@.1 == callback_identity(look),
             value matches Some(r) ==> (exists|v: &T| #[trigger] call_ensures(look, (v,), r)),
         opens_invariants any
     )]
     #[inline]
     pub fn peek_with<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
-        let (value, _observation) = verus_exec_expr!(self.find_with(look, Tracked(history)));
+        let (value, _observation, _receipts, _next) = verus_exec_expr!(self.find_with(
+            look,
+            Tracked(view),
+            Tracked(fronts),
+            Tracked(extra),
+            Tracked(idle),
+            Tracked(history)
+        ));
         proof_decl! {
             let ghost observation = (_observation@.0, callback_identity(_observation@.1));
         }
-        proof_with! { |= Ghost(observation) }
+        proof_with! { |= (Ghost(observation), _receipts, _next) }
         value
     }
 

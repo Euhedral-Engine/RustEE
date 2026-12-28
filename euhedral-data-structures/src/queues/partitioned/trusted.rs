@@ -251,11 +251,12 @@ type SharedPoll<T, S> = (
 type ObservedPoll<T, P, S> = (Option<T>, Ghost<(P, Option<T>)>, Tracked<PartitionPoll<T, S>>);
 pub(super) type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T, Result<(), T>)>);
 type QueueSample<R, Q> = (R, Ghost<(Q, R)>, Ghost<SizeObservation>);
-type ObservedPeek<T, P> = (Option<T>, Ghost<P>);
 type BorrowedPeek<'a, T, P, S> = (
     Option<&'a T>, Ghost<(P, Option<T>)>, Tracked<PartitionPeek<T, S>>,
 );
-type CallbackPeek<R, F, P> = ObservedPeek<R, (P, F, Option<R>)>;
+type CallbackPeek<T, S, R, F, P> = (
+    Option<R>, Ghost<(P, F, Option<R>)>, Tracked<PartitionPeek<T, S>>, Tracked<Option<McIdle>>,
+);
 type ObservedClear<P> = (bool, Ghost<P>);
 
 struct PartitionBridge;
@@ -497,45 +498,75 @@ trait PartitionOps {
     fn peek_multi_op<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
         consumer: &Consumer<T, Multi, S>,
         look: F,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
+        Tracked(extra): Tracked<Option<&Checkout>>,
+        Tracked(idle): Tracked<Option<McIdle>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
+    ) -> ((value, observation, receipt, next): CallbackPeek<T, S, R, F, Consumer<T, Multi, S>>)
         requires
-            consumer.permits_shared(None),
+            consumer.spsc_ready() || consumer.mp_ready(),
+            idle matches Some(token) ==> consumer.reserved_consumption(token),
+            idle.is_none() ==> consumer.permits_shared(extra),
+            front matches Some(offer) ==> consumer.mp_ready() && offer.visible_to(consumer, old(view)@),
             old(history).handles().contains(*consumer),
             forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
             final(history).matches(old(history).identity(), old(history).handles()),
-            exists|read: Option<T>|
-                final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek {
-                    peek_handle: *consumer,
-                    peek_result: read,
-                })
-                && read.is_some() == value.is_some()
-                && (value matches Some(r) ==> read matches Some(item)
-                    && (exists|v: &T| *v == item && #[trigger] call_ensures(look, (v,), r))),
+            final(history).events() == old(history).events().push(Dispatch::Peek {
+                peek_handle: *consumer,
+                peek_result: receipt@.item,
+            }),
+            receipt@.before == old(view)@,
+            receipt@.observed(consumer, final(view)@, front),
+            receipt@.item.is_some() == value.is_some(),
+            value matches Some(r) ==> (exists|v: &T| Some(*v) == receipt@.item
+                && #[trigger] call_ensures(look, (v,), r)),
+            next@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& next@ matches Some(returned)
+                &&& consumer.reserved_consumption(returned)
+                &&& returned.published() == token.published()
+                &&& receipt@.read.unwrap().position() == Some(token.published())
+            },
             observation@ == (*consumer, look, value),
         opens_invariants any;
 
     fn peek_multi_once_op<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
         consumer: &Consumer<T, Multi, S>,
         look: &mut Option<F>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
+        Tracked(extra): Tracked<Option<&Checkout>>,
+        Tracked(idle): Tracked<Option<McIdle>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
+    ) -> ((value, observation, receipt, next): CallbackPeek<T, S, R, F, Consumer<T, Multi, S>>)
         requires
-            consumer.permits_shared(None),
+            consumer.spsc_ready() || consumer.mp_ready(),
+            idle matches Some(token) ==> consumer.reserved_consumption(token),
+            idle.is_none() ==> consumer.permits_shared(extra),
+            front matches Some(offer) ==> consumer.mp_ready() && offer.visible_to(consumer, old(view)@),
             old(look).is_some(),
             old(history).handles().contains(*consumer),
             forall|value: &T| #[trigger] call_requires(old(look).unwrap(), (value,)),
         ensures
             final(history).matches(old(history).identity(), old(history).handles()),
-            exists|read: Option<T>|
-                final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek {
-                    peek_handle: *consumer,
-                    peek_result: read,
-                })
-                && read.is_some() == value.is_some()
-                && (value matches Some(r) ==> read matches Some(item)
-                    && (exists|v: &T| *v == item && #[trigger] call_ensures(old(look).unwrap(), (v,), r))),
+            final(history).events() == old(history).events().push(Dispatch::Peek {
+                peek_handle: *consumer,
+                peek_result: receipt@.item,
+            }),
+            receipt@.before == old(view)@,
+            receipt@.observed(consumer, final(view)@, front),
+            receipt@.item.is_some() == value.is_some(),
+            value matches Some(r) ==> (exists|v: &T| Some(*v) == receipt@.item
+                && #[trigger] call_ensures(old(look).unwrap(), (v,), r)),
+            next@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& next@ matches Some(returned)
+                &&& consumer.reserved_consumption(returned)
+                &&& returned.published() == token.published()
+                &&& receipt@.read.unwrap().position() == Some(token.published())
+            },
             observation@ == (*consumer, old(look).unwrap(), value),
             value.is_some() ==> final(look).is_none(),
             value.is_none() ==> *final(look) == *old(look),
@@ -826,53 +857,87 @@ pub(super) fn peek_single<'a, T, S: SlotStorage<T>>(
 pub(super) fn peek_multi<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
     consumer: &Consumer<T, Multi, S>,
     look: F,
+    Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
+    Tracked(extra): Tracked<Option<&Checkout>>,
+    Tracked(idle): Tracked<Option<McIdle>>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
+) -> ((value, observation, receipt, next): CallbackPeek<T, S, R, F, Consumer<T, Multi, S>>)
     requires
-        consumer.permits_shared(None),
+        consumer.spsc_ready() || consumer.mp_ready(),
+        idle matches Some(token) ==> consumer.reserved_consumption(token),
+        idle.is_none() ==> consumer.permits_shared(extra),
+        front matches Some(offer) ==> consumer.mp_ready() && offer.visible_to(consumer, old(view)@),
         old(history).handles().contains(*consumer),
         forall|value: &T| #[trigger] call_requires(look, (value,)),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
-        exists|read: Option<T>|
-            final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek {
-                peek_handle: *consumer,
-                peek_result: read,
-            })
-            && read.is_some() == value.is_some()
-            && (value matches Some(r) ==> read matches Some(item)
-                && (exists|v: &T| *v == item && #[trigger] call_ensures(look, (v,), r))),
+        final(history).events() == old(history).events().push(Dispatch::Peek {
+            peek_handle: *consumer,
+            peek_result: receipt@.item,
+        }),
+        receipt@.before == old(view)@,
+        receipt@.observed(consumer, final(view)@, front),
+        receipt@.item.is_some() == value.is_some(),
+        value matches Some(r) ==> (exists|v: &T| Some(*v) == receipt@.item
+            && #[trigger] call_ensures(look, (v,), r)),
+        next@.is_some() == idle.is_some(),
+        idle matches Some(token) ==> {
+            &&& next@ matches Some(returned)
+            &&& consumer.reserved_consumption(returned)
+            &&& returned.published() == token.published()
+            &&& receipt@.read.unwrap().position() == Some(token.published())
+        },
         observation@ == (*consumer, look, value),
 {
-    PartitionBridge::peek_multi_op(consumer, look, Tracked(history))
+    PartitionBridge::peek_multi_op(
+        consumer, look, Tracked(view), Tracked(front), Tracked(extra), Tracked(idle), Tracked(history),
+    )
 }
 
 #[inline]
 pub(super) fn peek_multi_once<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
     consumer: &Consumer<T, Multi, S>,
     look: &mut Option<F>,
+    Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
+    Tracked(extra): Tracked<Option<&Checkout>>,
+    Tracked(idle): Tracked<Option<McIdle>>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
+) -> ((value, observation, receipt, next): CallbackPeek<T, S, R, F, Consumer<T, Multi, S>>)
     requires
-        consumer.permits_shared(None),
+        consumer.spsc_ready() || consumer.mp_ready(),
+        idle matches Some(token) ==> consumer.reserved_consumption(token),
+        idle.is_none() ==> consumer.permits_shared(extra),
+        front matches Some(offer) ==> consumer.mp_ready() && offer.visible_to(consumer, old(view)@),
         old(look).is_some(),
         old(history).handles().contains(*consumer),
         forall|value: &T| #[trigger] call_requires(old(look).unwrap(), (value,)),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
-        exists|read: Option<T>|
-            final(history).events() == #[trigger] old(history).events().push(Dispatch::Peek {
-                peek_handle: *consumer,
-                peek_result: read,
-            })
-            && read.is_some() == value.is_some()
-            && (value matches Some(r) ==> read matches Some(item)
-                && (exists|v: &T| *v == item && #[trigger] call_ensures(old(look).unwrap(), (v,), r))),
+        final(history).events() == old(history).events().push(Dispatch::Peek {
+            peek_handle: *consumer,
+            peek_result: receipt@.item,
+        }),
+        receipt@.before == old(view)@,
+        receipt@.observed(consumer, final(view)@, front),
+        receipt@.item.is_some() == value.is_some(),
+        value matches Some(r) ==> (exists|v: &T| Some(*v) == receipt@.item
+            && #[trigger] call_ensures(old(look).unwrap(), (v,), r)),
+        next@.is_some() == idle.is_some(),
+        idle matches Some(token) ==> {
+            &&& next@ matches Some(returned)
+            &&& consumer.reserved_consumption(returned)
+            &&& returned.published() == token.published()
+            &&& receipt@.read.unwrap().position() == Some(token.published())
+        },
         observation@ == (*consumer, old(look).unwrap(), value),
         value.is_some() ==> final(look).is_none(),
         value.is_none() ==> *final(look) == *old(look),
 {
-    PartitionBridge::peek_multi_once_op(consumer, look, Tracked(history))
+    PartitionBridge::peek_multi_once_op(
+        consumer, look, Tracked(view), Tracked(front), Tracked(extra), Tracked(idle), Tracked(history),
+    )
 }
 
 #[inline]
@@ -1202,19 +1267,32 @@ impl PartitionOps for PartitionBridge {
     fn peek_multi_op<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
         consumer: &Consumer<T, Multi, S>,
         look: F,
+        _view: Tracked<&mut ViewSeen>,
+        _front: Tracked<Option<&MpOfferReceipt<T, S>>>,
+        _extra: Tracked<Option<&Checkout>>,
+        _idle: Tracked<Option<McIdle>>,
         _history: Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> CallbackPeek<R, F, Consumer<T, Multi, S>> {
+    ) -> CallbackPeek<T, S, R, F, Consumer<T, Multi, S>> {
         proof_decl! {
             let ghost supplied = look;
-            let tracked mut view = ViewSeen::new();
+            Multi::permits_shared_ownership();
+            let tracked view = _view.get();
+            let ghost before = view@;
+            let tracked next;
+            let tracked sample;
             let tracked history = _history.get();
             let ghost read;
         }
         let value = {
-            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(read), _, _) }
+            proof_with! {
+                Tracked(&mut *view), _extra, _idle, _front => (Ghost(read), Tracked(next), Tracked(sample))
+            }
             consumer.peek_with(look)
         };
-        proof! {
+        proof_decl! {
+            let tracked receipt = PartitionPeek {
+                before, item: read, spsc: None, empty: None, read: Some(sample),
+            };
             history.append(Dispatch::Peek {
                 peek_handle: *consumer,
                 peek_result: read,
@@ -1229,6 +1307,8 @@ impl PartitionOps for PartitionBridge {
         (
             value,
             verus_exec_expr! { Ghost((*consumer, supplied, value)) },
+            verus_exec_expr! { Tracked(receipt) },
+            verus_exec_expr! { Tracked(next) },
         )
     }
 
@@ -1236,17 +1316,27 @@ impl PartitionOps for PartitionBridge {
     fn peek_multi_once_op<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
         consumer: &Consumer<T, Multi, S>,
         look: &mut Option<F>,
+        _view: Tracked<&mut ViewSeen>,
+        _front: Tracked<Option<&MpOfferReceipt<T, S>>>,
+        _extra: Tracked<Option<&Checkout>>,
+        _idle: Tracked<Option<McIdle>>,
         _history: Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> CallbackPeek<R, F, Consumer<T, Multi, S>> {
+    ) -> CallbackPeek<T, S, R, F, Consumer<T, Multi, S>> {
         proof_decl! {
             let ghost supplied = look.unwrap();
-            let tracked mut view = ViewSeen::new();
+            Multi::permits_shared_ownership();
+            let tracked view = _view.get();
+            let ghost before = view@;
+            let tracked next;
+            let tracked sample;
             let tracked history = _history.get();
             let ghost read;
         }
         let callback = look.take().unwrap();
         let outcome = {
-            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(read), _, _) }
+            proof_with! {
+                Tracked(&mut *view), _extra, _idle, _front => (Ghost(read), Tracked(next), Tracked(sample))
+            }
             consumer.peek_with_inner(callback)
         };
         let value = if outcome.is_ok() {
@@ -1255,7 +1345,10 @@ impl PartitionOps for PartitionBridge {
             *look = outcome.err();
             None
         };
-        proof! {
+        proof_decl! {
+            let tracked receipt = PartitionPeek {
+                before, item: read, spsc: None, empty: None, read: Some(sample),
+            };
             history.append(Dispatch::Peek {
                 peek_handle: *consumer,
                 peek_result: read,
@@ -1270,6 +1363,8 @@ impl PartitionOps for PartitionBridge {
         (
             value,
             verus_exec_expr! { Ghost((*consumer, supplied, value)) },
+            verus_exec_expr! { Tracked(receipt) },
+            verus_exec_expr! { Tracked(next) },
         )
     }
 
