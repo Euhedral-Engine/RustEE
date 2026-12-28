@@ -313,10 +313,29 @@ drain. A separate writer, reader and drainer account for one publication
 across their public calls and a final idle drain. Their combined removal
 count is exactly one, with the same stamp and value.
 
-Remaining gaps: multi-element LIFO ordering in private mode beyond
-single-element and duplicate-value sets, system-wide lock-free progress,
-and runtime unwind handoff into `DrainGuard::drop` remain outside the
-current Verus model.
+## Order within a class
+
+A successful atomic head update installs the entry above every entry
+already present. A stamp distinguishes occurrences, including equal values
+and slot reuse. Its number records when the payload entered the vault.
+Two writers can reach the head in the opposite order.
+
+The [head proof](banked-lifo.md) keeps the available slots of each class
+in stack order. Private access records this order directly. Finishing a
+worker group recovers the current order from the same head permissions.
+At a private operation, each slot in the order carries an attachment that
+agrees with its live publication in the vault. The order has no duplicates
+and its length matches the class population, so it covers the whole class.
+
+A successful private push prepends its slot. A positive pop removes the
+first slot and its exact publication. A drain receives the whole sequence
+and delivers each corresponding value in order. The other classes keep
+their orders. The constructor clients check two arbitrary values in both
+the pop and drain paths. After joining workers the clients check the
+stamps of two pops and a drain against the recovered order.
+
+System-wide lock-free progress and the runtime unwind handoff into
+`DrainGuard::drop` remain outside the current Verus model.
 
 ## Drain return rights
 

@@ -703,6 +703,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.slots.slot_actor_id() == self.slot_actor_id(),
             self.head_at(class).uses(&self.lifo, class_link_namespace(base)),
             self.head_at(class).actor_ordinal() == class,
+            self.head_at(class).cohort_namespace() == base + 8,
+            self.vault@.history_id() == self.vault_id(),
             self.head_at(class).record_operations_ready(&self.lifo, startup.banked()),
             self.head_at(class).census_ready(&self.lifo, startup.actor_census()),
             self.head_at(class).inline_visible(startup.head_view(class)),

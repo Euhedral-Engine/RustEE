@@ -22,6 +22,7 @@ use crate::pool::banked_lifo::dispatch::{
     Balance, OwnedChain, RosterAccess, RosterGroup, SlotAttachment, add, adjust, slot_attachment,
     successor as chain_successor, total, total_changed, total_prefix,
 };
+use crate::pool::banked_lifo::{BankedLifo, LifoHead};
 
 euhedral_weak_memory::objective_tokens!(value_history {
     Instance,
@@ -303,6 +304,13 @@ tokenized_state_machine! {
             record_valid(r: (nat, nat, nat, u64)) {
                 have records >= set { r };
                 assert(r.1 < pre.capacity && r.2 < pre.classes);
+            }
+        }
+
+        property! {
+            current_live(known: LiveEntries) {
+                have private_live >= Some(known);
+                assert(pre.live == known);
             }
         }
 
@@ -1149,6 +1157,82 @@ impl SizeClassPoolAccess {
         &&& self.same_worker(other)
     }
 
+    pub closed spec fn order(self, class: nat) -> Seq<u32> {
+        self.roster.order(class)
+    }
+
+    pub open spec fn ordered(self, class: nat) -> bool {
+        let order = self.order(class);
+        &&& order.len() == self.class_count(class)
+        &&& order.no_duplicates()
+        &&& forall|slot: nat| #[trigger] self.class_slots(class).contains(slot)
+            <==> slot < EMPTY_INDEX && order.contains(slot as u32)
+    }
+
+    pub open spec fn ordered_push(self, next: Self, class: nat, slot: u32) -> bool {
+        self.private() ==> {
+            &&& self.ordered(class) && next.ordered(class)
+            &&& next.order(class) == seq![slot] + self.order(class)
+            &&& forall|c: nat| c != class ==> #[trigger] next.order(c) == self.order(c)
+        }
+    }
+
+    pub open spec fn ordered_pop(self, next: Self, class: nat, slot: u32) -> bool {
+        self.private() ==> {
+            &&& self.ordered(class) && next.ordered(class)
+            &&& self.order(class) == seq![slot] + next.order(class)
+            &&& forall|c: nat| c != class ==> #[trigger] next.order(c) == self.order(c)
+        }
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn push_order(
+        self, next: Self, class: nat, slot: u32, stamp: nat, value: u64,
+    )
+        requires
+            self.after_push(next, slot as nat, stamp, class, value),
+            self.private() ==> self.ordered(class) && next.ordered(class),
+            self.roster_state().advanced(next.roster_state(), class, 1int),
+        ensures self.ordered_push(next, class, slot),
+    {
+        if self.private() {
+            assert(next.class_slots(class).contains(slot as nat));
+            assert(!self.class_slots(class).contains(slot as nat));
+            let prior = self.order(class);
+            let order = next.order(class);
+            assert(order.contains(slot));
+            let i = choose|i: int| 0 <= i < order.len() && order[i] == slot;
+            if i > 0 {
+                assert(prior[i - 1] == slot);
+                assert(prior.contains(slot));
+            }
+            assert(order =~= seq![slot] + prior);
+        }
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn pop_order(
+        self, next: Self, class: nat, slot: u32, stamp: nat, value: u64,
+    )
+        requires
+            self.after_pop(next, slot as nat, stamp, class, value),
+            self.private() ==> self.ordered(class) && next.ordered(class),
+            self.roster_state().advanced(next.roster_state(), class, -1int),
+        ensures self.ordered_pop(next, class, slot),
+    {
+        if self.private() {
+            assert(self.class_slots(class).contains(slot as nat));
+            assert(!next.class_slots(class).contains(slot as nat));
+            let order = self.order(class);
+            let remaining = next.order(class);
+            assert(order.contains(slot));
+            let i = choose|i: int| 0 <= i < order.len() && order[i] == slot;
+            if i > 0 {
+                assert(remaining[i - 1] == slot);
+                assert(remaining.contains(slot));
+            }
+            assert(order =~= seq![slot] + remaining);
+        }
+    }
+
     pub open spec fn after_push(
         self, next: Self, slot: nat, stamp: nat, class: nat, value: u64,
     ) -> bool {
@@ -1178,6 +1262,9 @@ impl SizeClassPoolAccess {
         &&& self.drained(next, class, order.len(), entries)
         &&& self.same_pool(next)
         &&& self.private() ==> {
+            &&& order == self.order(class)
+            &&& next.order(class).len() == 0
+            &&& forall|c: nat| c != class ==> #[trigger] next.order(c) == self.order(c)
             &&& order.len() == self.class_count(class)
             &&& forall|k: int| 0 <= k < order.len() ==> {
                 let slot = (#[trigger] order[k]) as nat;
@@ -1475,6 +1562,7 @@ impl SizeClassPoolAccess {
             forall|slot: nat| #[trigger] dom.contains(slot) <==> slot < EMPTY_INDEX && order.contains(slot as u32),
             forall|at: int| 0 <= at < order.len() ==> (#[trigger] order[at]) < EMPTY_INDEX,
             before.private() ==> before.roster_state().count(class) == order.len(),
+            before.private() ==> before.roster_state().order(class) == order,
             before.roster_state().advanced(after.roster_state(), class, -(order.len() as int)),
             before.private() ==> {
                 &&& forall|at: int| 0 <= at < order.len() ==> {
@@ -1584,7 +1672,80 @@ pub(in crate::pool::size_class_pool) tracked struct ValueVault {
     tracked invariant: VaultInvariant,
 }
 
+impl SizeClassPoolAccess {
+    proof fn order_covers_class(self, class: nat)
+        requires
+            self.valid(), self.private(), class < self.classes(),
+            self.order(class).no_duplicates(),
+            self.order(class).len() == self.class_count(class),
+            forall|i: int| 0 <= i < self.order(class).len() ==> {
+                let slot = (#[trigger] self.order(class)[i]) as nat;
+                slot < EMPTY_INDEX && self.class_slots(class).contains(slot)
+            },
+        ensures self.ordered(class),
+    {
+        let source = self.order(class);
+        let slots = Seq::new(source.len(), |i: int| source[i] as nat);
+        assert forall|i: int, j: int| 0 <= i < slots.len() && 0 <= j < slots.len() && i != j implies
+            #[trigger] slots[i] != #[trigger] slots[j] by {
+            assert(source[i] != source[j]);
+        }
+        slots.unique_seq_to_set();
+        assert forall|slot: nat| #[trigger] slots.to_set().contains(slot) implies
+            self.class_slots(class).contains(slot) by {
+            let i = choose|i: int| 0 <= i < slots.len() && slots[i] == slot;
+            assert(source[i] as nat == slot);
+        }
+        subset_same_len_eq(slots.to_set(), self.class_slots(class));
+        assert forall|slot: nat| #[trigger] self.class_slots(class).contains(slot)
+            <==> slot < EMPTY_INDEX && source.contains(slot as u32) by {
+            if self.class_slots(class).contains(slot) {
+                let i = choose|i: int| 0 <= i < slots.len() && slots[i] == slot;
+                assert(source[i] as nat == slot);
+            } else if slot < EMPTY_INDEX && source.contains(slot as u32) {
+                let i = choose|i: int| 0 <= i < source.len() && source[i] == slot as u32;
+                assert(slots[i] == slot);
+                assert(slots.contains(slot));
+            }
+        }
+    }
+}
+
 impl ValueVault {
+    pub(in crate::pool::size_class_pool) proof fn project_order(
+        tracked &self, tracked head: &LifoHead, lifo: &BankedLifo, link_ns: int,
+        tracked access: &SizeClassPoolAccess, tracked vault_credit: OpenInvariantCredit,
+        tracked head_credit: OpenInvariantCredit,
+    )
+        requires
+            head.uses(lifo, link_ns), lifo.attachment() == Some(self.attachment_id()),
+            self.namespace() != head.cohort_namespace(),
+            access.vault_id() == self.history_id(), access.roster_id() == lifo.slot_actor_id(),
+            access.valid(), head.actor_ordinal() < access.classes(), access.capacity() <= EMPTY_INDEX,
+        ensures access.private() ==> access.ordered(head.actor_ordinal()),
+        opens_invariants [self.namespace(), head.cohort_namespace()]
+    {
+        if access.private() {
+            let class = head.actor_ordinal();
+            let order = access.order(class);
+            open_atomic_invariant_in_proof!(vault_credit => self.invariant.inner() => state => {
+                let tracked token = access.private.tracked_borrow();
+                state.1.0.0.current_live(token.value(), &state.1.0.1.1, token);
+                head.project_order(lifo, link_ns, &access.roster, &state.0.0, &state.0.1, head_credit);
+                assert forall|i: int| 0 <= i < order.len() implies {
+                    let slot = (#[trigger] order[i]) as nat;
+                    slot < EMPTY_INDEX && access.class_slots(class).contains(slot)
+                } by {
+                    let slot = order[i] as nat;
+                    assert(state.0.1.value().dom().contains(slot));
+                    assert(state.1.0.1.1.value().dom().contains(slot));
+                }
+            });
+            access.order_covers_class(class);
+        }
+    }
+
+
     pub(in crate::pool::size_class_pool) closed spec fn attachment_id(self) -> InstanceId {
         self.invariant.constant().0
     }

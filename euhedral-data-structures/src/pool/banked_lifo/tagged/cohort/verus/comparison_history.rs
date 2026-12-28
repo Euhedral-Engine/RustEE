@@ -11,7 +11,7 @@ use crate::pool::banked_lifo::tagged::{Contents, TagPred};
 use crate::pool::banked_lifo::trusted::root_records::{
     CohortCas, CohortRecords, exact_debt, registered_epoch, registered_publication,
 };
-use crate::pool::banked_lifo::trusted::slot_actors::registered_roster;
+use crate::pool::banked_lifo::trusted::slot_actors::{records_order, registered_roster};
 use crate::pool::banked_lifo::trusted::{CohortRoots, EpochRegistration};
 use crate::pool::banked_lifo::word::UNINITIALIZED;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, store_insert_history};
@@ -35,6 +35,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn preserve_selector(
             let actors = after.1.1.value().unwrap();
             &&& actors.0.id() == key.16.0 && actors.0.capacity() == key.2
             &&& registered_roster(actors.0, key.16.1, key.4, actors.1, actors.2)
+            &&& records_order(actors, key.16.1, after.0.1.1.0.0.value().unwrap().available_order())
             &&& actors.1.dom().len() == after.0.1.1.0.0.value().unwrap().unreserved()
         },
     ensures TagPred::inv(key, after),

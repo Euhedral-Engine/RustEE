@@ -144,9 +144,9 @@ impl FastHead {
             let tracked (head_init, initialized) = started;
             chain.preserve_attached(attachment, ordinal, initial_view@, head_init.point.hist().thread_view(head_init.time));
             let ghost identity = (atomic.0.loc(), head_init.identity());
-            let tracked roster = rosters.install(catalog, ordinal, identity.1, actors);
+            let tracked roster = rosters.install(catalog, ordinal, identity.1, actors, chain.order);
             range_set_properties(0nat, capacity as nat);
-            let tracked initial_actors = InitialHeadActors::new(catalog, ordinal, identity.1, roster.0, roster.1);
+            let tracked initial_actors = InitialHeadActors::new(catalog, ordinal, identity.1, roster.0, roster.1, roster.2);
             let ghost initial_roster = initial_actors;
             let tracked initial;
             let tracked unused;
@@ -509,7 +509,7 @@ impl FastHead {
                 let mutation = replaced@.0.unwrap();
                 &&& replaced@.2.describes(edit, self.tagged.actor_registration().0, self.capacity(),
                     self.tagged.actor_registration().1, self.tagged.history_id(), mutation.event.load_timestamp + 1,
-                    expected as u32, if replaced@.1.chain.is_some() { replaced@.1.chain.unwrap().order.len() } else { 0nat },
+                    expected as u32, if replaced@.1.chain.is_some() { replaced@.1.chain.unwrap().order } else { Seq::empty() },
                     actor_edit.access)
                 &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
                 &&& mutation.previous.element().1.word == expected

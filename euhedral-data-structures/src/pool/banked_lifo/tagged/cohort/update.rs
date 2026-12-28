@@ -69,7 +69,7 @@ use super::verus::project_unreserved;
 
 impl TaggedHead {
     #[inline]
-    #[verus_verify(rlimit(30))]
+    #[verus_verify(rlimit(50))]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(proposal): Tracked<Option<RootProposal>>,
@@ -513,7 +513,7 @@ impl TaggedHead {
                             proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &mut registered,
                             proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action,
                             key, previous, next, tip.0, raw_actor, backing.constant(), backing.namespace(),
-                            effect, actors, ready_actor, actor_credit,
+                            effect, previous_chain, updated, actors, ready_actor, actor_credit,
                         );
 
                         assert(actors.1.value().unwrap().1.dom().len() == next.0);

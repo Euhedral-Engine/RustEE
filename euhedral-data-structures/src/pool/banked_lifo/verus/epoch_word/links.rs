@@ -160,6 +160,7 @@ impl EpochPrefix {
         ensures
             result.0.valid(directory, view),
             result.0.order() == self.order().drop_first(),
+            result.0.links.entries() == self.links.entries().drop_first(),
             result.0.links.owners == self.links.owners.remove(self.front() as nat),
             result.0.terminal() == self.terminal(),
             forall|slot: u32| #[trigger] result.0.order().contains(slot) ==> self.order().contains(slot),
@@ -204,7 +205,9 @@ impl EpochPrefix {
             assert(tail[at] == order[at + 1]);
             assert(order[at + 1] != order[0]);
         }
-        (Self { links: OwnedChain { owners: links, order: tail }, terminal: self.terminal() }, owner)
+        let tracked remaining = OwnedChain { owners: links, order: tail };
+        self.links.retains_tail(remaining);
+        (Self { links: remaining, terminal: self.terminal() }, owner)
     }
 }
 
@@ -280,6 +283,29 @@ impl EpochLinks {
 
     pub(in crate::pool::banked_lifo) open spec fn front(self) -> u32 {
         if self.whole.is_some() { top(self.whole.unwrap().order) } else { self.prefix.unwrap().front() }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn pending_entries(self, cut: u32) -> Seq<(u32, Option<nat>)> {
+        if self.whole.is_some() {
+            self.whole.unwrap().entries().take(self.pending(cut))
+        } else { self.prefix.unwrap().links.entries() }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn drain_entries(self, cut: u32) -> Seq<(u32, Option<nat>)> {
+        if self.whole.is_some() {
+            self.whole.unwrap().entries().skip(self.pending(cut))
+        } else if self.suffix.is_some() {
+            self.suffix.unwrap().entries()
+        } else { Seq::empty() }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn drain_order(self, cut: u32) -> Seq<u32> {
+        if self.whole.is_some() {
+            let order = self.whole.unwrap().order;
+            order.skip(order.len() - cut)
+        } else if self.suffix.is_some() {
+            self.suffix.unwrap().order
+        } else { Seq::empty() }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn pending(self, cut: u32) -> int {
@@ -361,6 +387,9 @@ impl EpochLinks {
         requires self.valid(binding), self.installed().is_none(), binding.cut > 0,
         ensures
             installed.valid(binding),
+            installed.drain_order(binding.cut) == self.drain_order(binding.cut),
+            installed.pending_entries(binding.cut) == self.pending_entries(binding.cut),
+            installed.drain_entries(binding.cut) == self.drain_entries(binding.cut),
             installed.front() == self.front(), installed.pending(binding.cut) == self.pending(binding.cut),
             installed.installed().is_some(), installed.suffix_custody().is_some(),
             installed.installed().unwrap().timestamp == at,
@@ -372,6 +401,7 @@ impl EpochLinks {
         let tracked (prefix, suffix) = EpochPrefix::split_last(
             chain, binding.cut as nat, binding.directory, binding.origin,
         );
+        assert(suffix.order =~= self.drain_order(binding.cut));
         assert(suffix.order[0] == chain.order[(chain.order.len() - binding.cut) as int]);
         assert forall|at: int| 0 <= at < prefix.order().len() implies {
             let slot = (#[trigger] prefix.order()[at]) as nat;
@@ -387,6 +417,21 @@ impl EpochLinks {
             assert(suffix.order[at] == chain.order[split + at]);
             assert(suffix.order.contains(suffix.order[at]));
             assert(suffix.owners.dom().contains(suffix.order[at] as nat));
+        }
+        assert(prefix.links.entries() =~= self.pending_entries(binding.cut)) by {
+            assert forall|i: int| 0 <= i < prefix.order().len() implies
+                #[trigger] prefix.links.entries()[i] == chain.entries()[i] by {
+                assert(prefix.order()[i] == chain.order[i]);
+                assert(prefix.owner(prefix.order()[i] as nat) == chain.owners[chain.order[i] as nat]);
+            }
+        }
+        assert(suffix.entries() =~= self.drain_entries(binding.cut)) by {
+            assert forall|i: int| 0 <= i < suffix.order.len() implies
+                #[trigger] suffix.entries()[i] == chain.entries()[i + prefix.order().len()] by {
+                assert(suffix.order[i] == chain.order[i + prefix.order().len()]);
+                assert(suffix.order.contains(suffix.order[i]));
+                assert(suffix.owners.dom().contains(suffix.order[i] as nat));
+            }
         }
         let witness = SuffixWitness { identity: binding.identity, slot: prefix.terminal(), timestamp: at };
         Self { whole: None, prefix: Some(prefix), suffix: Some(suffix), witness: Some(witness) }
@@ -436,6 +481,10 @@ impl EpochLinks {
         ensures
             result.0.valid(binding),
             result.0.pending(binding.cut) == self.pending(binding.cut) - 1,
+            result.0.drain_order(binding.cut) == self.drain_order(binding.cut),
+            result.0.drain_entries(binding.cut) == self.drain_entries(binding.cut),
+            result.0.pending_entries(binding.cut) == self.pending_entries(binding.cut).drop_first(),
+            self.pending_entries(binding.cut)[0] == (self.front(), result.1.stamp()),
             result.0.installed() == self.installed(),
             result.0.suffix_custody() == self.suffix_custody(),
             result.0.front() == read.receipt.element().1,
@@ -454,6 +503,10 @@ impl EpochLinks {
             let ghost prior = chain;
             let tracked (next, taken) = chain.pop(directory, origin);
             OwnedChain::attached_after_pop(prior, next, taken, binding.attachment, binding.ordinal, origin);
+            assert(next.order.skip(next.order.len() - binding.cut) =~= prior.order.skip(prior.order.len() - binding.cut));
+            let split = prior.order.len() - binding.cut;
+            assert(next.entries().take(split - 1) =~= prior.entries().take(split).drop_first());
+            assert(next.entries().skip(split - 1) =~= prior.entries().skip(split));
             self.whole = Some(next);
             owner = taken;
         } else {
@@ -484,6 +537,9 @@ impl EpochLinks {
             result.0.pending(binding.cut) == self.pending(binding.cut),
             result.0.front() == self.front(), result.0.installed() == self.installed(),
             self.suffix_custody() == Some(result.1), result.0.suffix_custody().is_none(),
+            result.1.order == self.drain_order(binding.cut),
+            result.1.entries() == self.drain_entries(binding.cut),
+            result.0.pending_entries(binding.cut) == self.pending_entries(binding.cut),
             result.1.valid(binding.directory, binding.origin),
             result.1.attached(binding.attachment, binding.ordinal, binding.origin),
             result.1.order.len() == binding.cut, top(result.1.order) == self.installed().unwrap().slot,

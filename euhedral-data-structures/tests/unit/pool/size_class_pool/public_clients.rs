@@ -619,6 +619,8 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let ghost before = startup;
         let tracked rights = pool.issue_return_rights(base, &mut startup, 5);
         pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost installed = access.order(0);
+        let ghost publications = access.live_entries();
         let ghost before_first = access.class_slots(0);
         let tracked first_receipt;
     }
@@ -629,6 +631,9 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
     proof_decl! {
         assert(first == Some(value));
         let ghost first_slot = first_receipt.entry.unwrap().slot() as nat;
+        assert(installed.len() == 3);
+        assert(installed[0] == first_slot as u32);
+        assert(first_receipt.entry.unwrap().stamp() == publications[first_slot].0);
         assert(before_first.contains(first_slot));
         assert(access.class_slots(0) =~= before_first.remove(first_slot));
         assert(access.class_count(0) == 2);
@@ -642,6 +647,8 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
     proof_decl! {
         assert(second == Some(value));
         let ghost second_slot = second_receipt.entry.unwrap().slot() as nat;
+        assert(installed[1] == second_slot as u32);
+        assert(second_receipt.entry.unwrap().stamp() == publications[second_slot].0);
         assert(before_second.contains(second_slot));
         assert(access.class_slots(0) =~= before_second.remove(second_slot));
         assert(access.class_count(0) == 1);
@@ -656,6 +663,8 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
     proof_decl! {
         assert(drain.order.len() == 1);
         let ghost final_slot = drain.order[0] as nat;
+        assert(installed[2] == final_slot as u32);
+        assert(drain.entries[final_slot].stamp() == publications[final_slot].0);
         assert(remaining.dom().contains(final_slot));
         assert(remaining[final_slot].1 == 0);
         assert(remaining[final_slot].2 == value);
@@ -1164,4 +1173,169 @@ pub(super) fn private_one_slot_reuse_after_pop_and_drain(
         pool.pop(0)
     };
     Some((p1, pop1, p2, inv_push, p3, pop3))
+}
+
+/// Last installed value and its exact stamp come out first, including equal values.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    ensures out == (Some(newer), Some(older)),
+)]
+pub(super) fn pop_returns_the_last_successful_push(
+    older: u64,
+    newer: u64,
+) -> (Option<u64>, Option<u64>) {
+    proof_decl! { let tracked created; }
+    let pool = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(created) }
+        SizeClassPool::<2>::new()
+    };
+    proof_decl! {
+        let ghost cap = SizeClassPool::<2>::DEFAULT_MAX_ENTRIES;
+        let tracked (mut view, mut startup) = created;
+        pool.project_started(cap, base, view@, startup);
+        let ghost before_take = startup;
+        let tracked mut access = startup.take_access();
+        assert(access.class_slots(0) =~= Set::empty());
+        access.class_count_zero_iff_empty(0);
+        let ghost empty = access;
+        pool.ready_after_take_access(cap, base, view@, before_take, startup);
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(0, older)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        assert(empty.order(0) =~= Seq::<u32>::empty());
+        let ghost slot1 = receipt.slot.unwrap() as nat;
+        let ghost stamp1 = receipt.publication.unwrap().stamp();
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(0, newer)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        let ghost slot2 = receipt.slot.unwrap() as nat;
+        let ghost stamp2 = receipt.publication.unwrap().stamp();
+        assert(access.order(0) =~= seq![slot2 as u32, slot1 as u32]);
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 2);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked first_receipt;
+    }
+    let first = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(first_receipt) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        assert(first == Some(newer));
+        assert(first_receipt.entry.unwrap().stamp() == stamp2);
+        assert(access.order(0) =~= seq![slot1 as u32]);
+        let tracked second_receipt;
+    }
+    let second = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(first_receipt.rights) => Tracked(second_receipt) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        assert(second == Some(older));
+        assert(second_receipt.entry.unwrap().stamp() == stamp1);
+        assert(access.order(0).len() == 0);
+    }
+    (first, second)
+}
+
+/// A private drain sends both exact publications to the callback in stack order.
+#[verus_verify]
+#[verus_spec(
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+)]
+pub(super) fn drain_delivers_the_last_successful_push_first(older: u64, newer: u64) {
+    proof_decl! { let tracked created; }
+    let pool = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(created) }
+        SizeClassPool::<2>::new()
+    };
+    proof_decl! {
+        let ghost cap = SizeClassPool::<2>::DEFAULT_MAX_ENTRIES;
+        let tracked (mut view, mut startup) = created;
+        pool.project_started(cap, base, view@, startup);
+        let ghost before_take = startup;
+        let tracked mut access = startup.take_access();
+        assert(access.class_slots(0) =~= Set::empty());
+        access.class_count_zero_iff_empty(0);
+        let ghost empty = access;
+        pool.ready_after_take_access(cap, base, view@, before_take, startup);
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(0, older)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        assert(empty.order(0) =~= Seq::<u32>::empty());
+        let ghost slot1 = receipt.slot.unwrap() as nat;
+        let ghost stamp1 = receipt.publication.unwrap().stamp();
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(0, newer)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        let ghost slot2 = receipt.slot.unwrap() as nat;
+        let ghost stamp2 = receipt.publication.unwrap().stamp();
+        assert(access.order(0) =~= seq![slot2 as u32, slot1 as u32]);
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 2);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked drain;
+    }
+    let sink = verus_exec_expr! { |_v: u64| {} };
+    {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(drain) }
+        pool.drain_class(0, sink);
+    }
+    proof_decl! {
+        assert(drain.order =~= seq![slot2 as u32, slot1 as u32]);
+        assert(drain.entries[slot2].stamp() == stamp2);
+        assert(drain.entries[slot1].stamp() == stamp1);
+        assert(drain.values[0] == newer && drain.values[1] == older);
+        assert(drain.delivered =~= seq![newer, older]);
+        assert(access.order(0).len() == 0);
+    }
 }

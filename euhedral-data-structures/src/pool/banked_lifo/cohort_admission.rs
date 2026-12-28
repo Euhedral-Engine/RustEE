@@ -234,6 +234,7 @@ impl BankedLifo {
                     &&& entitlement.epoch() == epoch.identity
                     &&& entitlement.domain() == epoch.domain && entitlement.instance() == epoch.pending
                     &&& entitlement.cut() == prior.0
+                    &&& old(access).private() ==> entitlement.order() == old(access).order(head.fast.tagged.actor_registration().1)
                     &&& held.instance_id() == self.backing_id()
                     &&& held.key() == (MemberKey { epoch: epoch.identity, pending: epoch.pending, member: MemberId::Drain })
                     &&& matches_admission(held, previous.value(), finished, prior.0 as u64)

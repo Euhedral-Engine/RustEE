@@ -26,6 +26,8 @@ use super::{BankedLifo, LifoHead};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use proof::{CohortDetachFallback, CohortPopFallback, CohortPublication, checkout_detached_actors};
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -212,6 +214,36 @@ impl BankedLifo {
 }
 
 impl LifoHead {
+    pub(in crate::pool) proof fn project_order(
+        tracked &self, lifo: &BankedLifo, link_ns: int, tracked access: &RosterAccess,
+        tracked attachment: &slot_attachment::Instance, tracked live: &slot_attachment::attached,
+        tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.uses(lifo, link_ns), lifo.attachment() == Some(attachment.id()),
+            live.instance_id() == attachment.id(),
+            access.valid(), access.private(), access.id() == lifo.slot_actor_id(),
+        ensures
+            ({
+                let head = self.actor_ordinal();
+                let order = access.order(head);
+                &&& order.no_duplicates()
+                &&& order.len() == access.count(head)
+                &&& forall|i: int| 0 <= i < order.len() ==> {
+                    let slot = (#[trigger] order[i]) as nat;
+                    &&& live.value().dom().contains(slot)
+                    &&& live.value()[slot].1 == head
+                }
+            }),
+        opens_invariants [self.cohort_namespace()]
+    {
+        self.project_cohort(lifo, link_ns);
+        self.project_cohort_namespace();
+        self.project_actor_ordinal();
+        self.fast.tagged.project_order(access, attachment, live, credit);
+    }
+
+
     pub(in crate::pool) closed spec fn installed_successor(&self, step: TaggedStep, owner: LinkOwner) -> bool {
         step.0.is_some() && step.0.unwrap().published.element().1.word as u32 == owner.write.value().successor
     }
@@ -425,6 +457,7 @@ impl BankedLifo {
                 &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == 0
             } else {
                 let chain = receipt@.0.unwrap();
+                &&& old(access).private() ==> old(access).order(head.actor_ordinal()) == chain.order
                 &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == chain.order.len()
                 &&& old(access).advanced(*final(access), head.actor_ordinal(), -(chain.order.len() as int))
                 &&& chain.order.len() > 0 && chain.order.len() <= self.capacity()

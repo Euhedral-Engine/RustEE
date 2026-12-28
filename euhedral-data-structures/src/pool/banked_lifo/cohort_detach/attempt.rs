@@ -82,6 +82,7 @@ impl BankedLifo {
                     &&& outcome@.actors.is_none()
                 },
                 DetachStep::Detached(first) => {
+                    &&& old(access).private() ==> old(access).order(head.fast.tagged.actor_registration().1) == outcome@.chain.unwrap().order
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == outcome@.chain.unwrap().order.len()
                     &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -(outcome@.chain.unwrap().order.len() as int))
                     &&& outcome@.empty.is_none()

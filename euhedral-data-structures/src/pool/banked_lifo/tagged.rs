@@ -2,7 +2,11 @@
 //! Shared tagged-head state and construction.
 
 #[cfg(verus_keep_ghost)]
+use super::dispatch::{RosterAccess, slot_attachment};
+#[cfg(verus_keep_ghost)]
 use super::encoding::Encoding;
+#[cfg(verus_keep_ghost)]
+use super::trusted::LinkOwner;
 use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
 use super::trusted::active_chain::{RootChain, pristine};
@@ -31,6 +35,10 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
@@ -42,10 +50,12 @@ pub(super) use cohort::census;
 mod selector;
 
 #[cfg(verus_keep_ghost)]
-use cohort::verus::{cohort_record_history, cohort_valid, observed_message};
+use cohort::verus::{chain_at_pair, cohort_record_history, cohort_valid, observed_message};
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::{InitialHeadActors, head_actor_storage, registered_roster};
+use super::trusted::slot_actors::{
+    InitialHeadActors, head_actor_storage, records_order, registered_roster,
+};
 
 verus! {
 
@@ -140,6 +150,8 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& held_actors.1.value().is_some()
         &&& actors.0.id() == key.16.0 && actors.0.capacity() == key.2
         &&& registered_roster(actors.0, key.16.1, key.4, actors.1, actors.2)
+        &&& records_order(actors, key.16.1, if stored.value().is_some() { stored.value().unwrap().order }
+            else { cohort.1.0.0.value().unwrap().available_order() })
         &&& actors.1.dom().len() == if stored.value().is_some() { stored.value().unwrap().order.len() }
             else { cohort.1.0.0.value().unwrap().unreserved() }
         &&& stored.value().is_some() == cohort.1.0.1.value().is_none()
@@ -228,6 +240,112 @@ pub(super) open spec fn valid_step(ids: BankIds, old: u64, new: u64, input: Opti
 
 pub(super) open spec fn in_range(word: u64, capacity: u32) -> bool {
     (word as u32) < capacity || word as u32 == END
+}
+
+proof fn project_suffix(
+    order: Seq<u32>, shape: OwnedChain, view: ThreadView, head: nat,
+    tracked owners: &Map<nat, LinkOwner>, tracked attachment: &slot_attachment::Instance,
+    tracked live: &slot_attachment::attached,
+)
+    requires
+        *owners == shape.owners, shape.order.no_duplicates(),
+        forall|at: int| 0 <= at < shape.order.len() ==> (#[trigger] shape.order[at]) < END,
+        shape.attached(Some(attachment.id()), head, view),
+        forall|slot: nat| #[trigger] owners.dom().contains(slot) <==> slot < END && shape.order.contains(slot as u32),
+        live.instance_id() == attachment.id(),
+        order.len() <= shape.order.len(),
+        order == shape.order.skip(shape.order.len() - order.len()),
+    ensures
+        order.no_duplicates(),
+        forall|i: int| 0 <= i < order.len() ==> {
+            let slot = (#[trigger] order[i]) as nat;
+            &&& live.value().dom().contains(slot)
+            &&& live.value()[slot].1 == head
+        },
+{
+    let offset = shape.order.len() - order.len();
+    assert forall|i: int, j: int| 0 <= i < order.len() && 0 <= j < order.len() && i != j implies
+        #[trigger] order[i] != #[trigger] order[j] by {
+        assert(order[i] == shape.order[i + offset]);
+        assert(order[j] == shape.order[j + offset]);
+    }
+    if !(forall|i: int| 0 <= i < order.len() ==> {
+        let slot = (#[trigger] order[i]) as nat;
+        &&& live.value().dom().contains(slot)
+        &&& live.value()[slot].1 == head
+    }) {
+        let i = choose|i: int| 0 <= i < order.len() && {
+            let slot = (#[trigger] order[i]) as nat;
+            !live.value().dom().contains(slot) || live.value()[slot].1 != head
+        };
+        let slot = order[i] as nat;
+        assert(order[i] == shape.order[i + offset]);
+        assert(shape.order.contains(order[i]));
+        assert(slot < END && owners.dom().contains(slot));
+        assert(shape.owners[slot].attached_to(Some(attachment.id()), slot, head, view));
+        let tracked ticket = owners.tracked_borrow(slot).payload.tracked_borrow();
+        attachment.identify(slot, ticket.value(), live, ticket);
+        assert(false);
+    }
+}
+
+impl TaggedHead {
+    pub(super) proof fn project_order(
+        tracked &self, tracked access: &RosterAccess, tracked attachment: &slot_attachment::Instance,
+        tracked live: &slot_attachment::attached, tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(), access.valid(), access.private(), access.id() == self.actor_registration().0,
+            self.attachment() == Some(attachment.id()), live.instance_id() == attachment.id(),
+        ensures
+            ({
+                let head = self.actor_registration().1;
+                let order = access.order(head);
+                &&& order.no_duplicates()
+                &&& order.len() == access.count(head)
+                &&& forall|i: int| 0 <= i < order.len() ==> {
+                    let slot = (#[trigger] order[i]) as nat;
+                    &&& live.value().dom().contains(slot)
+                    &&& live.value()[slot].1 == head
+                }
+            }),
+        opens_invariants [self.namespace()]
+    {
+        let key = self.invariant@.constant();
+        let head = key.16.1;
+        let order = access.order(head);
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
+            let tracked ((tagged, cohort), (storage, mut stored)) = contents;
+            let tracked actors = storage.take(stored.value().unwrap(), &mut stored);
+            access.observe_order(head, &actors.3);
+            access.observe_count(head, &actors.2);
+            storage.put(actors, &mut stored, actors);
+            let tracked (point, (ledger, mut links)) = tagged;
+            let tracked (root, ((mut rooted, started), records)) = cohort;
+            if links.value().is_some() {
+                let ghost chain = links.value().unwrap();
+                let view = point.hist().thread_view(last_of(point, key.1));
+                let tracked owners = self.chain_storage.borrow().take(chain, &mut links);
+                assert(chain.order.skip(0) =~= order);
+                project_suffix(order, chain, view, head, &owners, attachment, live);
+                self.chain_storage.borrow().put(chain, &mut links, owners);
+            } else if order.len() > 0 {
+                let ghost shape = rooted.value().unwrap();
+                let view = root.hist().thread_view(last_of(root, key.8));
+                let word = root.hist().value(last_of(root, key.8));
+                let encoding = cohort_encoding(key.2);
+                assert(word != UNINITIALIZED);
+                let pair = choose|p: (u32, usize)| encoding.valid(p.0, p.1)
+                    && #[trigger] encoding.word(p.0, p.1) == word && chain_at_pair(key, shape, records.value(), p, view);
+                assert(shape.active.is_some());
+                let tracked current = self.rooted_chain.borrow().take(shape, &mut rooted);
+                let tracked chain = &current.active.tracked_borrow().chain;
+                project_suffix(order, *chain, view, head, &chain.owners, attachment, live);
+                self.rooted_chain.borrow().put(shape, &mut rooted, current);
+            }
+            contents = (((point, (ledger, links)), (root, ((rooted, started), records))), (storage, stored));
+        });
+    }
 }
 
 impl TaggedHead {
@@ -387,6 +505,7 @@ impl TaggedHead {
             init.matches(atomic, capacity),
             init.chain.attached(attachment, ordinal, init.point.hist().thread_view(init.time)),
             actors.bound(actor_catalog, ordinal, init.identity(), init.chain.order.len()), actors.capacity() == capacity,
+            actors.order() == init.chain.order,
             forall|slot: nat| #[trigger] init.directory.dom().contains(slot) ==> slot < capacity,
             inline.registered(pending), pristine(pending), inline.identity.birth.is_none(), pending.covered(backing),
             inline.domain == (init.directory, capacity),

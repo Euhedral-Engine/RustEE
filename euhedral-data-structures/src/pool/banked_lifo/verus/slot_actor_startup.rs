@@ -5,7 +5,7 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::slot_actor_roster::{
-    HeadActorState, RosterAccess, RosterInvariant, RosterPred, registered_roster,
+    HeadActorState, RosterAccess, RosterInvariant, RosterPred, records_order, registered_roster,
 };
 use super::slot_actors::{
     ActorPhase, HeadActors, HeadRoster, HeadRosterValue, ParkedActors, RawActorRight, SlotActor,
@@ -34,7 +34,10 @@ impl InitialHeadActors {
         &&& self.state.0.id() == catalog
         &&& registered_roster(self.state.0, ordinal, selector, self.state.1, self.state.2)
         &&& self.state.1.dom().len() == size
+        &&& records_order(self.state, ordinal, self.order())
     }
+
+    pub(in crate::pool) closed spec fn order(self) -> Seq<u32> { self.state.3.value() }
 
     pub(in crate::pool) closed spec fn members(self) -> Set<nat> { self.state.1.dom() }
 
@@ -55,12 +58,14 @@ impl InitialHeadActors {
 
     pub(in crate::pool::banked_lifo) proof fn new(
         tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
-        tracked actors: HeadActors, tracked ticket: HeadRoster,
+        tracked actors: HeadActors, tracked ticket: HeadRoster, tracked order: slot_actors::orders,
     ) -> (tracked initial: Self)
         requires registered_roster(*catalog, ordinal, selector, actors, ticket),
-        ensures initial.bound(catalog.id(), ordinal, selector, actors.dom().len()), initial.capacity() == catalog.capacity(), initial.members() == actors.dom(),
+            order.instance_id() == catalog.id(), order.key() == ordinal,
+        ensures initial.order() == order.value(),
+            initial.bound(catalog.id(), ordinal, selector, actors.dom().len()), initial.capacity() == catalog.capacity(), initial.members() == actors.dom(),
     {
-        Self { state: (catalog.clone(), actors, ticket) }
+        Self { state: (catalog.clone(), actors, ticket, order) }
     }
 
     pub(in crate::pool::banked_lifo) proof fn into_state(tracked self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat)
@@ -69,7 +74,7 @@ impl InitialHeadActors {
         ensures
             state.0.id() == catalog, state.0.capacity() == self.capacity(),
             registered_roster(state.0, ordinal, selector, state.1, state.2),
-            state.1.dom().len() == size,
+            state.1.dom().len() == size, records_order(state, ordinal, self.order()),
     {
         self.state
     }
@@ -77,6 +82,7 @@ impl InitialHeadActors {
 
 pub(in crate::pool) tracked struct RosterStartup {
     tracked heads: HeadPermitMap,
+    tracked orders: Map<nat, slot_actors::orders>,
     tracked census: ParkedActors,
     tracked access: RosterAccess,
 }
@@ -92,9 +98,12 @@ impl RosterStartup {
 
     pub(in crate::pool) closed spec fn unbound(self) -> bool {
         &&& self.census.instance_id() == self.catalog()
+        &&& self.orders.dom() == self.pending()
         &&& self.access.valid() && self.access.private() && self.access.id() == self.catalog()
         &&& forall|ordinal: nat| #[trigger] self.pending().contains(ordinal) ==> {
             &&& self.heads.map()[ordinal] == HeadRosterValue::unbound()
+            &&& self.orders[ordinal].instance_id() == self.catalog()
+            &&& self.orders[ordinal].key() == ordinal && self.orders[ordinal].value().len() == 0
             &&& self.access.counts().dom().contains(ordinal)
             &&& self.access.count(ordinal) == 0
         }
@@ -103,9 +112,17 @@ impl RosterStartup {
     pub(in crate::pool::banked_lifo) proof fn new(
         tracked heads: HeadPermitMap, tracked census: ParkedActors,
         tracked private_count: Option<slot_actors::private_count>, tracked catalog: SlotActorCatalog,
+        tracked orders: Map<nat, slot_actors::orders>,
+        tracked private_order: Option<slot_actors::private_order>,
     ) -> (tracked startup: Self)
         requires
             heads.instance_id() == catalog.id(), census.instance_id() == catalog.id(),
+            orders.dom() == heads.dom(), private_order.is_some(),
+            private_order.unwrap().instance_id() == catalog.id(),
+            forall|ordinal: nat| #[trigger] orders.dom().contains(ordinal) ==> {
+                &&& orders[ordinal].instance_id() == catalog.id()
+                &&& orders[ordinal].key() == ordinal && orders[ordinal].value().len() == 0
+            },
             heads.map() == Map::new(Set::<nat>::range(0, catalog.head_count()), |_ordinal: nat| HeadRosterValue::unbound()),
             census.value() == Map::<nat, nat>::empty(),
             private_count.is_some(),
@@ -120,50 +137,58 @@ impl RosterStartup {
             startup.access_state().head_count() == catalog.head_count(),
             forall|ordinal: nat| ordinal < catalog.head_count() ==> #[trigger] startup.access_state().count(ordinal) == 0,
     {
-        let tracked access = RosterAccess::start(catalog, private_count);
-        Self { heads, census, access }
+        let tracked access = RosterAccess::start(catalog, private_count, private_order);
+        Self { heads, census, access, orders }
     }
 
     pub(in crate::pool::banked_lifo) proof fn bind(
         tracked &mut self, tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
-    ) -> (tracked right: HeadRoster)
+    ) -> (tracked result: (HeadRoster, slot_actors::orders))
         requires old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
         ensures
             final(self).unbound(), final(self).catalog() == old(self).catalog(),
             final(self).pending() == old(self).pending().remove(ordinal), final(self).parked() == old(self).parked(),
             final(self).access_state() == old(self).access_state(),
-            right.instance_id() == catalog.id() && right.key() == ordinal,
-            right.value() == HeadRosterValue::bound(selector, Set::empty()),
+            result.0.instance_id() == catalog.id() && result.0.key() == ordinal,
+            result.1.instance_id() == catalog.id() && result.1.key() == ordinal,
+            result.1.value().len() == 0,
+            result.0.value() == HeadRosterValue::bound(selector, Set::empty()),
     {
         let tracked right = self.heads.remove(ordinal);
-        catalog.bind_head(ordinal, selector, right)
+        (catalog.bind_head(ordinal, selector, right), self.orders.tracked_remove(ordinal))
     }
 
     pub(in crate::pool::banked_lifo) proof fn install(
         tracked &mut self, tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
-        tracked permits: Option<SlotActorPermits>,
-    ) -> (tracked parked: (HeadActors, HeadRoster))
+        tracked permits: Option<SlotActorPermits>, initial: Seq<u32>,
+    ) -> (tracked parked: (HeadActors, HeadRoster, slot_actors::orders))
         requires
             old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
             permits.is_some() ==> fresh_permits(*catalog, permits.unwrap()),
+            initial.len() == if permits.is_some() { catalog.capacity() as nat } else { 0nat },
         ensures
             final(self).unbound(), final(self).catalog() == old(self).catalog(),
             final(self).pending() == old(self).pending().remove(ordinal),
             old(self).access_state().advanced(final(self).access_state(), ordinal,
                 if permits.is_some() { catalog.capacity() as int } else { 0int }),
             registered_roster(*catalog, ordinal, selector, parked.0, parked.1),
+            parked.2.instance_id() == catalog.id(), parked.2.key() == ordinal, parked.2.value() == initial,
             parked.0.dom() == if permits.is_some() { Set::<nat>::range(0, catalog.capacity() as nat) }
                 else { Set::<nat>::empty() },
     {
-        let tracked ticket = self.bind(catalog, ordinal, selector);
+        let tracked (ticket, order) = self.bind(catalog, ordinal, selector);
+        let tracked recorded = self.access.record_order(ordinal, order, initial);
+        if initial.len() == 1 {
+            assert(initial.drop_first() =~= order.value());
+        }
         if permits.is_some() {
             let tracked (actors, rights) = permits.tracked_unwrap();
             let tracked res = catalog.park_initial_actors(ordinal, selector, actors.into_map(), rights.into_map(), ticket, &mut self.census, &mut self.access);
             vstd::set_lib::range_set_properties(0nat, catalog.capacity() as nat);
-            res
+            (res.0, res.1, recorded)
         } else {
             assert(self.access.counts().insert(ordinal, 0nat) =~= self.access.counts());
-            (Map::tracked_empty(), ticket)
+            (Map::tracked_empty(), ticket, recorded)
         }
     }
 

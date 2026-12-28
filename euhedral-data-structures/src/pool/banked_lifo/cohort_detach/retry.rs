@@ -46,6 +46,7 @@ impl BankedLifo {
                 &&& outcome@.empty.unwrap().witnessed(self, head, old(view)@, final(view)@)
             } else {
                 let chain = outcome@.chain.unwrap();
+                &&& old(access).private() ==> old(access).order(head.fast.tagged.actor_registration().1) == chain.order
                 &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == chain.order.len()
                 &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -(chain.order.len() as int))
                 &&& chain.order.len() > 0

@@ -24,7 +24,9 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     private_count,
     shared_access,
     group,
-    workers
+    workers,
+    orders,
+    private_order
 });
 
 verus! {
@@ -203,6 +205,10 @@ tokenized_state_machine! {
             pub group: Option<(nat, Balance<nat>)>,
             #[sharding(map)]
             pub workers: Map<nat, Balance<nat>>,
+            #[sharding(map)]
+            pub orders: Map<nat, Seq<u32>>,
+            #[sharding(option)]
+            pub private_order: Option<Map<nat, Seq<u32>>>,
         }
 
         #[invariant]
@@ -275,6 +281,12 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn private_order_matches(&self) -> bool {
+            &&& self.private_order.is_some() == self.private_count.is_some()
+            &&& self.private_order.is_some() ==> self.private_order.unwrap() == self.orders
+        }
+
+        #[invariant]
         pub fn access_mode(&self) -> bool {
             &&& self.private_count.is_some() == (!self.shared_access.dom().contains(()) && self.group.is_none())
             &&& self.group.is_some() ==> !self.shared_access.dom().contains(())
@@ -318,6 +330,8 @@ tokenized_state_machine! {
                 init shared_access = Map::empty();
                 init group = None;
                 init workers = Map::empty();
+                init orders = Map::new(Set::<nat>::range(0, head_count), |_head: nat| Seq::empty());
+                init private_order = Some(Map::new(Set::<nat>::range(0, head_count), |_head: nat| Seq::empty()));
             }
         }
 
@@ -338,6 +352,7 @@ tokenized_state_machine! {
         transition! {
             share_access(counts: Map<nat, nat>) {
                 remove private_count -= Some(counts);
+                remove private_order -= Some(let orders);
                 add shared_access (union)= [() => ()];
             }
         }
@@ -345,6 +360,7 @@ tokenized_state_machine! {
         transition! {
             start_scope(counts: Map<nat, nat>) {
                 remove private_count -= Some(counts);
+                remove private_order -= Some(let orders);
                 add group += Some((0nat, |key: nat| counts[key] as int));
             }
         }
@@ -368,8 +384,57 @@ tokenized_state_machine! {
         transition! {
             finish_scope(base: Balance<nat>) {
                 remove group -= Some((0nat, base));
+                birds_eye let observed = pre.orders;
+                add private_order += Some(observed);
                 add private_count += Some(Map::new(Set::<nat>::range(0, pre.head_count), |k: nat| base(k) as nat));
             }
+        }
+
+        transition! {
+            edit_order_private(head: nat, old_order: Seq<u32>, next: Seq<u32>, known: Map<nat, Seq<u32>>) {
+                remove orders -= [head => old_order];
+                remove private_order -= Some(known);
+                assert(known.dom().contains(head) && known[head] == old_order);
+                add orders += [head => next];
+                add private_order += Some(known.insert(head, next));
+            }
+        }
+
+        transition! {
+            edit_order_shared(head: nat, old_order: Seq<u32>, next: Seq<u32>) {
+                have shared_access >= [() => ()];
+                remove orders -= [head => old_order];
+                add orders += [head => next];
+            }
+        }
+
+        transition! {
+            edit_order_scoped(head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>) {
+                have workers >= [worker => balance];
+                remove orders -= [head => old_order];
+                add orders += [head => next];
+            }
+        }
+
+        property! {
+            order_agrees(head: nat, known: Map<nat, Seq<u32>>, order: Seq<u32>) {
+                have orders >= [head => order];
+                have private_order >= Some(known);
+                assert(known.dom().contains(head) && known[head] == order);
+            }
+        }
+
+        #[inductive(edit_order_private)]
+        fn edit_order_private_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>, known: Map<nat, Seq<u32>>) {
+            assert(post.orders =~= known.insert(head, next));
+        }
+
+        #[inductive(edit_order_shared)]
+        fn edit_order_shared_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>) {}
+
+        #[inductive(edit_order_scoped)]
+        fn edit_order_scoped_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>) {
+            assert(!pre.workers.dom().is_empty());
         }
 
         #[inductive(start_scope)]
@@ -1305,7 +1370,7 @@ impl slot_actors::Instance {
 
 pub(in crate::pool::banked_lifo) use super::slot_actor_custody::head_actor_storage;
 pub(in crate::pool::banked_lifo) use super::slot_actor_roster::{
-    HeadActorState, RosterState, actors_accounted, registered_roster,
+    HeadActorState, RosterState, actors_accounted, records_order, registered_roster,
 };
 pub(in crate::pool) use super::slot_actor_roster::{RosterAccess, RosterGroup, RosterInvariant};
 pub(in crate::pool::banked_lifo) use super::slot_actor_startup::fresh_permits;

@@ -207,6 +207,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                     &&& (idx as nat) < self.slots()
                     &&& pub_rec.class() == class
                     &&& pub_rec.value() == value
+                    &&& old(access).ordered_push(*final(access), class as nat, idx)
                     &&& old(access).after_push(*final(access), idx as nat, pub_rec.stamp(), class as nat, value)
                 }
             },
@@ -308,13 +309,19 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             pub_rec@.slot() == idx,
             pub_rec@.class() == class,
             pub_rec@.value() == value,
+            old(access).ordered_push(*final(access), class as nat, idx),
             old(access).after_push(*final(access), idx as nat, pub_rec@.stamp(), class as nat, value),
     )]
     pub(super) fn publish(&self, class: usize, idx: u32, value: u64) {
+        let head = self.class_head(class);
         proof_decl! {
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
             self.slots.owns_in_range(idx, checkout.lease);
             let tracked written;
         }
@@ -343,13 +350,18 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 Tracked(startup.borrow_actor_census()), Tracked(held),
                 Tracked(&mut roster_access) => Ghost(pushed)
             }
-            self.lifo.push(self.class_head(class), idx);
+            self.lifo.push(head, idx);
         }
         proof_decl! {
             access.put_roster(roster_access);
             SizeClassPoolAccess::rebalance_after_push(
                 initial_access, *access, idx as nat, pub_rec.stamp(), class as nat, value,
             );
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
+            initial_access.push_order(*access, class as nat, idx, pub_rec.stamp(), value);
             ThreadView::contains_trans(view@, after_write, before_view);
             self.carry_ready(max_entries, base, before_view, view@, *startup);
         }
@@ -411,6 +423,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                         &&& self.credit_seen(final(view)@, ret.receipt.element().1)
                         &&& ret.publication.instance_id() == self.credit_id()
                         &&& ret.publication.element().0 == e.slot()
+                        &&& old(access).ordered_pop(*final(access), class as nat, e.slot())
                         &&& old(access).after_pop(*final(access), e.slot() as nat, e.stamp(), class as nat, v)
                     }
                 },
@@ -431,6 +444,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
             let tracked mut roster_access = access.take_roster();
             let ghost mid_access = *access;
             let tracked popped;
@@ -475,6 +492,11 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             SizeClassPoolAccess::rebalance_after_pop(
                 initial_access, *access, idx as nat, entry.stamp(), class as nat, entry.value(),
             );
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
+            initial_access.pop_order(*access, class as nat, idx, entry.stamp(), entry.value());
             let tracked finished;
         }
         let value = {
@@ -585,6 +607,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
+            self.vault.borrow().project_order(
+                head, &self.lifo, class_link_namespace(base), &*access,
+                create_open_invariant_credit(), create_open_invariant_credit(),
+            );
             let tracked mut roster_access = access.take_roster();
             let ghost mid_access = *access;
             let tracked detached;
@@ -608,6 +634,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 initial_access.drain_empty(class as nat);
                 if initial_access.private() {
                     initial_access.class_count_zero_iff_empty(class as nat);
+                    assert(initial_access.order(class as nat) =~= Seq::<u32>::empty());
                     assert(initial_access.live_entries().remove_keys(initial_access.class_slots(class as nat))
                         =~= initial_access.live_entries());
                 }

@@ -683,6 +683,7 @@ impl FastHead {
                     &&& outcome@.0.is_some() ==> {
                         let chain = outcome@.0.unwrap();
                         let mutation = outcome@.3.unwrap();
+                        &&& old(access).private() ==> old(access).order(self.tagged.actor_registration().1) == chain.order
                         &&& old(access).private() ==> old(access).count(self.tagged.actor_registration().1) == chain.order.len()
                         &&& old(access).advanced(*final(access), self.tagged.actor_registration().1, -(chain.order.len() as int))
                         &&& chain.valid(self.tagged.directory(), final(vs)@)
