@@ -90,9 +90,15 @@ and unvisited rights are returned unchanged. A caller may relinquish the
 exclusive rights and use the resulting shared passes for later polls.
 
 A peek can also miss an unpublished slot or a busy consumer claim.
-A queue-wide single-consumer peek checks in order and reads again
-from the first partition that reported a value. A multi-consumer peek passes
-the supplied callback forward unchanged across misses. Queue-wide drains,
+A single consumer joins the caller's view with its checkout view at each
+visited partition. A queue-wide peek checks the partitions in order and
+borrows the first available item a second time. Both reads observe the
+same position and value. The cursor stays at that position, and the
+checkout view covers the publication. A later poll can use the retained
+single-writer ticket or the multi-producer release from that read even
+after the producer's receipt is gone.
+
+A multi-consumer peek passes the supplied callback forward unchanged across misses. Queue-wide drains,
 polls and peeks can move to another partition after a miss while preserving
 FIFO in each partition.
 

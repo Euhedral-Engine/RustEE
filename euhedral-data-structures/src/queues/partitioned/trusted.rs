@@ -13,9 +13,9 @@ use super::drains::callbacks_ready;
 use super::layout::DispatchIssuer;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::queues::MpOfferReceipt;
-use crate::queues::PartitionPoll;
 use crate::queues::consumer_claim::{Checkout, McIdle};
 use crate::queues::erased_queue_types::{IdleSize, SizeObservation};
+use crate::queues::{PartitionPeek, PartitionPoll};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -252,7 +252,9 @@ type ObservedPoll<T, P, S> = (Option<T>, Ghost<(P, Option<T>)>, Tracked<Partitio
 pub(super) type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T, Result<(), T>)>);
 type QueueSample<R, Q> = (R, Ghost<(Q, R)>, Ghost<SizeObservation>);
 type ObservedPeek<T, P> = (Option<T>, Ghost<P>);
-type BorrowedPeek<'a, T, P> = ObservedPeek<&'a T, (P, Option<T>)>;
+type BorrowedPeek<'a, T, P, S> = (
+    Option<&'a T>, Ghost<(P, Option<T>)>, Tracked<PartitionPeek<T, S>>,
+);
 type CallbackPeek<R, F, P> = ObservedPeek<R, (P, F, Option<R>)>;
 type ObservedClear<P> = (bool, Ghost<P>);
 
@@ -453,10 +455,13 @@ trait PartitionOps {
         consumer: &'a mut Consumer<T, Single, S>,
         canonical: Ghost<Consumer<T, Single, S>>,
         Tracked(view): Tracked<&'a mut ViewSeen>,
+        Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ((value, observation): BorrowedPeek<'a, T, Consumer<T, Single, S>>)
+    ) -> ((value, observation, receipt): BorrowedPeek<'a, T, Consumer<T, Single, S>, S>)
         requires
             old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+            front matches Some(offer) ==> old(consumer).mp_attached_at(old(view)@)
+                && offer.visible_to(old(consumer), old(view)@),
             old(consumer).same_handle_as(&canonical@),
             old(history).handles().contains(canonical@),
         ensures
@@ -468,6 +473,10 @@ trait PartitionOps {
             observation@.0 == canonical@,
             observation@.1.is_some() == value.is_some(),
             value is Some ==> observation@.1.unwrap() == *value.unwrap(),
+            receipt@.before == old(view)@,
+            receipt@.item == observation@.1,
+            receipt@.observed(old(consumer), final(view)@, front),
+            receipt@.retained(old(consumer), final(consumer)),
             final(consumer).same_handle_as(old(consumer)),
             final(consumer).same_handle_as(&canonical@),
             final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
@@ -772,10 +781,13 @@ pub(super) fn peek_single<'a, T, S: SlotStorage<T>>(
     consumer: &'a mut Consumer<T, Single, S>,
     canonical: Ghost<Consumer<T, Single, S>>,
     Tracked(view): Tracked<&'a mut ViewSeen>,
+    Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-) -> ((value, observation): BorrowedPeek<'a, T, Consumer<T, Single, S>>)
+) -> ((value, observation, receipt): BorrowedPeek<'a, T, Consumer<T, Single, S>, S>)
     requires
         old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+        front matches Some(offer) ==> old(consumer).mp_attached_at(old(view)@)
+            && offer.visible_to(old(consumer), old(view)@),
         old(consumer).same_handle_as(&canonical@),
         old(history).handles().contains(canonical@),
     ensures
@@ -787,6 +799,10 @@ pub(super) fn peek_single<'a, T, S: SlotStorage<T>>(
         observation@.0 == canonical@,
         observation@.1.is_some() == value.is_some(),
         value is Some ==> observation@.1.unwrap() == *value.unwrap(),
+        receipt@.before == old(view)@,
+        receipt@.item == observation@.1,
+        receipt@.observed(old(consumer), final(view)@, front),
+        receipt@.retained(old(consumer), final(consumer)),
         final(consumer).same_handle_as(old(consumer)),
         final(consumer).same_handle_as(&canonical@),
         final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
@@ -803,7 +819,7 @@ pub(super) fn peek_single<'a, T, S: SlotStorage<T>>(
             &&& final(consumer).mp_held_peek() == value.is_some()
         },
 {
-    PartitionBridge::peek_single_op(consumer, canonical, Tracked(view), Tracked(history))
+    PartitionBridge::peek_single_op(consumer, canonical, Tracked(view), Tracked(front), Tracked(history))
 }
 
 #[inline]
@@ -1140,17 +1156,21 @@ impl PartitionOps for PartitionBridge {
         consumer: &'a mut Consumer<T, Single, S>,
         _canonical: Ghost<Consumer<T, Single, S>>,
         _view: Tracked<&'a mut ViewSeen>,
+        _front: Tracked<Option<&MpOfferReceipt<T, S>>>,
         _history: Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> BorrowedPeek<'a, T, Consumer<T, Single, S>> {
+    ) -> BorrowedPeek<'a, T, Consumer<T, Single, S>, S> {
         proof_decl! {
             broadcast use consumer_same_handle_trans;
+            Single::requires_exclusive_ownership();
             let tracked view: &'a mut ViewSeen = _view.get();
             let tracked history = _history.get();
-            let tracked _pk;
+            let ghost before = view@;
+            let tracked read;
+            let tracked pk;
             let tracked _empty;
         }
         let value = {
-            proof_with! { Tracked(view), Tracked(None) => (Tracked(_pk), Tracked(_empty), _) }
+            proof_with! { Tracked(&mut *view), _front => (Tracked(pk), Tracked(_empty), Tracked(read)) }
             consumer.peek()
         };
         proof_decl! {
@@ -1158,12 +1178,24 @@ impl PartitionOps for PartitionBridge {
                 Some(item) => Some(*item),
                 None => None,
             };
+            let tracked spsc = if pk.is_some() {
+                Some(pk.tracked_unwrap().into_observation())
+            } else {
+                None
+            };
+            let tracked receipt = PartitionPeek {
+                before, item: observed, spsc, empty: _empty, read,
+            };
             history.append(Dispatch::Peek {
                 peek_handle: _canonical@,
                 peek_result: observed,
             });
         }
-        (value, verus_exec_expr! { Ghost((_canonical@, observed)) })
+        (
+            value,
+            verus_exec_expr! { Ghost((_canonical@, observed)) },
+            verus_exec_expr! { Tracked(receipt) },
+        )
     }
 
     #[inline(always)]

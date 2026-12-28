@@ -8,11 +8,15 @@ use super::drains::PartitionedConsumer;
 #[cfg(verus_keep_ghost)]
 use super::drains::current;
 #[cfg(verus_keep_ghost)]
+use super::targeted::entry;
+#[cfg(verus_keep_ghost)]
 use super::trusted::Dispatch;
 use super::trusted::{DispatchHistory, clear_single, peek_multi, peek_multi_once, peek_single};
 use super::{Consumer, Multi, Role, Single, SlotStorage};
+use crate::queues::{MpOfferReceipt, PartitionPeek};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
@@ -133,10 +137,18 @@ pub type CallbackIdentity = int;
 #[allow(dead_code, reason = "used in erased proof specifications")]
 pub type CallbackObservation<P, R> = Option<(P, CallbackIdentity, Option<R>)>;
 type ExactCallbackObservation<P, F, R> = Option<(P, F, Option<R>)>;
-type ReadResult<'a, T, P> = (Option<&'a T>, Ghost<ReadObservation<P, T>>);
-type ScanResult<'a, T, P> = (Option<&'a T>, Ghost<ScanObservation<P, T>>);
+type PeekVisit<T, S> = (PartitionPeek<T, S>, Ghost<ThreadView>);
+type ReadResult<'a, T, P, S> = (
+    Option<&'a T>, Ghost<ReadObservation<P, T>>, Tracked<Option<PartitionPeek<T, S>>>,
+);
+type ScanResult<'a, T, P, S> = (
+    Option<&'a T>, Ghost<ScanObservation<P, T>>,
+    Tracked<Map<int, PeekVisit<T, S>>>, Tracked<Option<PartitionPeek<T, S>>>,
+);
 type CallbackResult<P, F, R> = (Option<R>, Ghost<ExactCallbackObservation<P, F, R>>);
-type LookupResult<R, P> = (Option<R>, Ghost<Seq<Lookup<P>>>);
+type LookupResult<T, P, S> = (
+    Option<usize>, Ghost<Seq<Lookup<P>>>, Tracked<Map<int, PeekVisit<T, S>>>,
+);
 type CallbackLookupResult<R, P, F> = (Option<R>, Ghost<(Seq<Lookup<P>>, F)>);
 type SingleHistory<T, S> = DispatchHistory<Consumer<T, Single, S>, T>;
 type MultiHistory<T, S> = DispatchHistory<Consumer<T, Multi, S>, T>;
@@ -282,6 +294,151 @@ spec fn erase_callback<P, F, R>(
 }
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
+    /// Preserves the queue identity needed to reuse a read after the live cursor changes.
+    pub proof fn same_partition_consumer(&self, prior: &Self, i: int)
+        requires
+            self.checked_out(),
+            prior.checked_out(),
+            self.consumer_partitions() == prior.consumer_partitions(),
+            0 <= i < self.consumer_partitions().len(),
+        ensures
+            self.live_consumers()[i].same_handle_as(&prior.live_consumers()[i]),
+    {
+        Single::requires_exclusive_ownership();
+        self.consumer_view();
+        prior.consumer_view();
+        let canonical = &self.consumer_partitions()[i];
+        prior.live_consumers()[i].same_handle_sym(canonical);
+        self.live_consumers()[i].same_handle_trans(canonical, &prior.live_consumers()[i]);
+    }
+
+    pub open spec fn peeked_partition(
+        &self, next: &Self, i: int, item: Option<T>, before: ThreadView,
+        front: Option<&MpOfferReceipt<T, S>>, receipt: Option<PartitionPeek<T, S>>,
+    ) -> bool {
+        &&& next.checkout_view().contains(self.checkout_view())
+        &&& next.live_consumers().len() == self.live_consumers().len() == self.consumer_partitions().len()
+        &&& forall |j: int| 0 <= j < self.live_consumers().len() && j != i ==>
+            #[trigger] next.live_consumers()[j] == self.live_consumers()[j]
+        &&& if 0 <= i < self.live_consumers().len() {
+            &&& receipt matches Some(visit)
+            &&& visit.before.contains(before)
+            &&& visit.before.contains(self.checkout_view())
+            &&& visit.item == item
+            &&& visit.observed(&self.live_consumers()[i], next.checkout_view(), front)
+            &&& visit.retained(&self.live_consumers()[i], &next.live_consumers()[i])
+            &&& (self.live_consumers()[i].spsc_attached_at(visit.before)
+                ==> next.live_consumers()[i].spsc_attached_at(next.checkout_view()))
+            &&& (self.live_consumers()[i].mp_attached_at(visit.before)
+                ==> next.live_consumers()[i].mp_attached_at(next.checkout_view()))
+        } else {
+            &&& receipt.is_none()
+            &&& self.checkout_view() == next.checkout_view()
+        }
+    }
+
+    pub open spec fn peeked_prefix(
+        &self, next: &Self, lookups: Seq<Lookup<Consumer<T, Single, S>>>, before: ThreadView,
+        fronts: Option<&Map<int, MpOfferReceipt<T, S>>>, visits: Map<int, PeekVisit<T, S>>,
+    ) -> bool {
+        &&& next.checkout_view().contains(self.checkout_view())
+        &&& next.live_consumers().len() == self.live_consumers().len() == self.consumer_partitions().len()
+        &&& forall |j: int| lookups.len() <= j < self.live_consumers().len() ==>
+            #[trigger] next.live_consumers()[j] == self.live_consumers()[j]
+        &&& forall |i: int| #[trigger] visits.contains_key(i) == (0 <= i < lookups.len())
+        &&& forall |i: int| 0 <= i < lookups.len() ==> {
+            let visit = (#[trigger] visits[i]).0;
+            &&& visit.before.contains(before)
+            &&& visit.before.contains(self.checkout_view())
+            &&& (i > 0 ==> visit.before.contains(visits[i-1].1@))
+            &&& next.checkout_view().contains(visits[i].1@)
+            &&& visit.item.is_some() == lookups[i].2
+            &&& visit.observed(&self.live_consumers()[i], visits[i].1@, entry(fronts, i))
+            &&& visit.retained(&self.live_consumers()[i], &next.live_consumers()[i])
+        }
+    }
+
+    /// The first successful lookup parks the front. The second read borrows that same item.
+    pub open spec fn revisited(
+        &self, next: &Self, i: int, item: Option<T>, first: PeekVisit<T, S>,
+        borrowed: PartitionPeek<T, S>,
+    ) -> bool {
+        &&& item.is_some() && first.0.item == item && borrowed.item == item
+        &&& borrowed.before.contains(first.1@)
+        &&& next.checkout_view().contains(borrowed.before)
+        &&& borrowed.empty.is_none()
+        &&& (first.0.spsc matches Some(pk) ==> {
+            &&& next.live_consumers()[i].spsc_attached_at(next.checkout_view())
+            &&& borrowed.read.is_none()
+            &&& borrowed.spsc matches Some(again)
+            &&& again.registry() == pk.registry() && again.ticket() == pk.ticket()
+            &&& item == Some(again.item())
+            &&& next.checkout_view().contains(again.published_view())
+        })
+        &&& (first.0.read matches Some(read) ==> {
+            &&& next.live_consumers()[i].mp_attached_at(next.checkout_view())
+            &&& borrowed.spsc.is_none()
+            &&& borrowed.read matches Some(again)
+            &&& again.issued_for(&self.live_consumers()[i], borrowed.before, next.checkout_view())
+            &&& again.position() == read.position() && again.item() == item
+            &&& !again.busy() && !again.unavailable()
+        })
+    }
+
+    // Establish the frame before lending the winner to the caller.
+    proof fn repeat_winner(
+        &self, held: &Self, i: int, lookups: Seq<Lookup<Consumer<T, Single, S>>>,
+        before: ThreadView, fronts: Option<&Map<int, MpOfferReceipt<T, S>>>,
+        visits: Map<int, PeekVisit<T, S>>,
+    )
+        requires
+            0 <= i < self.consumer_partitions().len(),
+            self.checked_out(),
+            held.checked_out(),
+            self.consumer_partitions() == held.consumer_partitions(),
+            i + 1 == lookups.len(),
+            lookups[i].2,
+            self.peeked_prefix(held, lookups, before, fronts, visits),
+            visits[i].1@ == held.checkout_view(),
+            self.live_consumers()[i].spsc_attached_at(visits[i].0.before)
+                ==> held.live_consumers()[i].spsc_attached_at(held.checkout_view()),
+            self.live_consumers()[i].mp_attached_at(visits[i].0.before)
+                ==> held.live_consumers()[i].mp_attached_at(held.checkout_view()),
+        ensures
+            forall |next: &Self, item: Option<T>, receipt: Option<PartitionPeek<T, S>>|
+                #[trigger] held.peeked_partition(next, i, item, held.checkout_view(), None, receipt)
+                ==> self.peeked_prefix(next, lookups, before, fronts, visits)
+                    && self.revisited(next, i, item, visits[i], receipt.unwrap()),
+    {
+        Single::requires_exclusive_ownership();
+        held.same_partition_consumer(self, i);
+        let first = &visits[i].0;
+        let parked = &held.live_consumers()[i];
+        assert forall |next: &Self, item: Option<T>, receipt: Option<PartitionPeek<T, S>>|
+            #[trigger] held.peeked_partition(next, i, item, held.checkout_view(), None, receipt)
+            implies self.peeked_prefix(next, lookups, before, fronts, visits)
+                && self.revisited(next, i, item, visits[i], receipt.unwrap()) by {
+            let read = receipt.unwrap();
+            if self.live_consumers()[i].spsc_attached_at(first.before) {
+                parked.spsc_attached_later(held.checkout_view(), read.before);
+            }
+            if self.live_consumers()[i].mp_attached_at(first.before) {
+                parked.mp_attached_later(held.checkout_view(), read.before);
+                let original = &self.live_consumers()[i];
+                parked.same_handle_sym(original);
+                read.read.unwrap().same_consumer(parked, original, read.before, next.checkout_view());
+            }
+            assert(first.item == item);
+            assert(self.revisited(next, i, item, visits[i], read));
+            assert(first.retained(&self.live_consumers()[i], &next.live_consumers()[i]));
+            ThreadView::contains_trans(next.checkout_view(), held.checkout_view(), self.checkout_view());
+            assert forall |j: int| 0 <= j < lookups.len() implies
+                next.checkout_view().contains(#[trigger] visits[j].1@) by {
+                ThreadView::contains_trans(next.checkout_view(), held.checkout_view(), visits[j].1@);
+            }
+        }
+    }
+
     spec fn partition_held_peek(&self, index: int) -> bool {
         &&& 0 <= index < self.consumers@.len()
         &&& (
@@ -296,12 +453,18 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     fn peek_selected<'a>(
         &'a mut self,
         partition: usize,
+        Tracked(view): Tracked<&ViewSeen>,
+        Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>,
         Tracked(history): Tracked<&mut SingleHistory<T, S>>,
-    ) -> ((value, observation): ReadResult<'a, T, Consumer<T, Single, S>>)
+    ) -> ((value, observation, receipt): ReadResult<'a, T, Consumer<T, Single, S>, S>)
         requires
+            partition < old(self).consumer_partitions().len()
+                ==> old(self).visible_entry(partition as int, front, view@),
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
         ensures
+            old(self).peeked_partition(final(self), partition as int,
+                match value { Some(v) => Some(*v), None => None }, view@, front, receipt@),
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(self).checkout_view().contains(old(self).checkout_view()),
@@ -327,28 +490,46 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         }
         if partition >= self.consumers.len() {
             proof { ThreadView::contains_refl(self._views.1@@); }
-            return (None, Ghost(None));
+            return (None, Ghost(None), Tracked(None));
         }
         let ghost canonical = self._initial@[partition as int];
         proof { assert(self.consumer_partitions().contains(canonical)); }
-        let (value, Ghost(observation)) = peek_single(
+        proof {
+            let tracked active = self._views.1.borrow_mut();
+            *active = active.join(*view);
+            if let Some(offer) = front {
+                offer.visible_later(&self.consumers@[partition as int], view@, active@);
+            }
+        }
+        let (value, Ghost(observation), Tracked(receipt)) = peek_single(
             &mut self.consumers[partition],
             Ghost(canonical),
             Tracked(self._views.1.borrow_mut()),
+            Tracked(front),
             Tracked(&mut *history),
         );
-        (value, Ghost(Some(observation)))
+        (value, Ghost(Some(observation)), Tracked(Some(receipt)))
     }
 
     #[inline]
     fn peek_in_order<'a>(
         &'a mut self,
+        Tracked(view): Tracked<&ViewSeen>,
+        Tracked(fronts): Tracked<Option<&Map<int, MpOfferReceipt<T, S>>>>,
         Tracked(history): Tracked<&mut SingleHistory<T, S>>,
-    ) -> ((value, observation): ScanResult<'a, T, Consumer<T, Single, S>>)
+    ) -> ((value, observation, visits, borrowed): ScanResult<'a, T, Consumer<T, Single, S>, S>)
         requires
+            old(self).visible_entries(fronts, view@),
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
         ensures
+            old(self).peeked_prefix(final(self), observation@.0, view@, fronts, visits@),
+            value.is_some() == observation@.1.is_some(),
+            borrowed@.is_some() == value.is_some(),
+            value matches Some(v) ==> {
+                let i = observation@.0.len() - 1;
+                old(self).revisited(final(self), i, Some(*v), visits@[i], borrowed@.unwrap())
+            },
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(self).checkout_view().contains(old(self).checkout_view()),
@@ -366,7 +547,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             final(self).consumer_partitions() == old(self).consumer_partitions(),
     {
         let ghost initial = history.events();
-        let (found, Ghost(lookups)) = self.find_front(Tracked(&mut *history));
+        proof { Single::requires_exclusive_ownership(); }
+        let (found, Ghost(lookups), Tracked(visits)) = self.find_front(
+            Tracked(view), Tracked(fronts), Tracked(&mut *history),
+        );
         let ghost scanned = history.events();
         let Some(index) = found else {
             proof {
@@ -375,27 +559,43 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 assert(suffix =~= suffix.take(lookups.len() as int)
                     + peek_effect(None::<(Consumer<T, Single, S>, Option<T>)>));
             }
-            return (None, Ghost((lookups, None)));
+            return (None, Ghost((lookups, None)), Tracked(visits), Tracked(None));
         };
-        let (value, Ghost(observed)) = self.peek_selected(index, Tracked(&mut *history));
+        proof { old(self).repeat_winner(self, index as int, lookups, view@, fronts, visits); }
+        let tracked seen = self.borrow_checkout_view();
+        let (value, Ghost(observed), Tracked(borrowed)) = self.peek_selected(
+            index, Tracked(&seen), Tracked(None), Tracked(&mut *history),
+        );
         proof {
             peek_append_frame(initial, scanned, peek_effect(observed));
             let suffix = history.events().skip(initial.len() as int);
             assert(suffix.take(lookups.len() as int) =~= scanned.skip(initial.len() as int));
             assert(suffix =~= suffix.take(lookups.len() as int) + peek_effect(observed));
         }
-        (value, Ghost((lookups, observed)))
+        (value, Ghost((lookups, observed)), Tracked(visits), Tracked(borrowed))
     }
 
     #[inline]
     fn find_front(
         &mut self,
+        Tracked(view): Tracked<&ViewSeen>,
+        Tracked(fronts): Tracked<Option<&Map<int, MpOfferReceipt<T, S>>>>,
         Tracked(history): Tracked<&mut SingleHistory<T, S>>,
-    ) -> ((found, lookups): LookupResult<usize, Consumer<T, Single, S>>)
+    ) -> ((found, lookups, visits): LookupResult<T, Consumer<T, Single, S>, S>)
         requires
+            old(self).visible_entries(fronts, view@),
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
         ensures
+            old(self).peeked_prefix(final(self), lookups@, view@, fronts, visits@),
+            found matches Some(i) ==> {
+                let visit = visits@[i as int].0;
+                let prior = &old(self).live_consumers()[i as int];
+                let next = &final(self).live_consumers()[i as int];
+                &&& visits@[i as int].1@ == final(self).checkout_view()
+                &&& (prior.spsc_attached_at(visit.before) ==> next.spsc_attached_at(final(self).checkout_view()))
+                &&& (prior.mp_attached_at(visit.before) ==> next.mp_attached_at(final(self).checkout_view()))
+            },
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(self).checkout_view().contains(old(self).checkout_view()),
@@ -408,6 +608,8 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 && final(self).partition_held_peek(found.unwrap() as int),
             final(self).consumer_partitions() == old(self).consumer_partitions(),
     {
+        hide(PartitionPeek::observed);
+        let tracked mut visits = Map::<int, PeekVisit<T, S>>::tracked_empty();
         proof {
             Single::requires_exclusive_ownership();
             self.consumer_view();
@@ -424,6 +626,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         while index < len
             invariant
                 self.checked_out(),
+                old(self).visible_entries(fronts, view@),
+                old(self).peeked_prefix(self, lookups, view@, fronts, visits),
+                index > 0 ==> visits[index-1].1@ == self.checkout_view(),
                 orig_view == old(self).checkout_view(),
                 self.checkout_view().contains(orig_view),
                 configured.len() == len,
@@ -442,12 +647,29 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                     (#[trigger] lookups[i]) == (i as usize, configured[i], false),
             decreases len - index,
         {
+            proof { Single::requires_exclusive_ownership(); }
             let ghost iter_view = self.checkout_view();
             let available = {
                 let ghost before = history.events();
-                let (value, Ghost(observed)) = self.peek_selected(index, Tracked(&mut *history));
+                let tracked front = if entry(fronts, index as int).is_some() {
+                    self.live_consumers()[index as int].mp_attached_later(orig_view, iter_view);
+                    Some(fronts.tracked_unwrap().tracked_borrow(index as int))
+                } else {
+                    None
+                };
+                let (value, Ghost(observed), Tracked(receipt)) = self.peek_selected(
+                    index, Tracked(view), Tracked(front), Tracked(&mut *history),
+                );
                 let available = value.is_some();
                 proof {
+                    let ghost prior = visits;
+                    visits.tracked_insert(index as int, (receipt.tracked_unwrap(), Ghost(self.checkout_view())));
+                    ThreadView::contains_refl(self.checkout_view());
+                    ThreadView::contains_trans(visits[index as int].0.before, iter_view, orig_view);
+                    assert forall |i: int| 0 <= i < index implies
+                        self.checkout_view().contains(#[trigger] visits[i].1@) by {
+                        ThreadView::contains_trans(self.checkout_view(), iter_view, prior[i].1@);
+                    }
                     lookups = lookups.push((index, observed.unwrap().0, available));
                     peek_append_frame(initial, before, peek_effect(observed));
                     let actions = history.events().skip(initial.len() as int);
@@ -460,11 +682,11 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             proof { ThreadView::contains_trans(self.checkout_view(), iter_view, orig_view); }
             if available {
                 proof { assert(history.matches(old(history).identity(), old(history).handles())); }
-                return (Some(index), Ghost(lookups));
+                return (Some(index), Ghost(lookups), Tracked(visits));
             }
             index += 1;
         }
-        (None, Ghost(lookups))
+        (None, Ghost(lookups), Tracked(visits))
     }
 
     #[inline]
@@ -784,53 +1006,73 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
 
     /// Borrows the partition's first item if it has been published.
     #[verus_spec(value =>
-        with Tracked(history): Tracked<&mut SingleHistory<T, S>>
-        -> observation: Ghost<ReadObservation<Consumer<T, Single, S>, T>>
+        with Tracked(view): Tracked<&ViewSeen>, Tracked(history): Tracked<&mut SingleHistory<T, S>>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
+        -> out: (Ghost<ReadObservation<Consumer<T, Single, S>, T>>, Tracked<Option<PartitionPeek<T, S>>>)
         requires
+            partition < old(self).consumer_partitions().len()
+                ==> old(self).visible_entry(partition as int, front, view@),
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
         ensures
+            old(self).peeked_partition(final(self), partition as int,
+                match value { Some(v) => Some(*v), None => None }, view@, front, out.1@),
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(history).matches(old(history).identity(), old(history).handles()),
-            final(history).events() == old(history).events() + peek_effect(observation@),
-            selected_consumer(old(self).consumer_partitions(), partition, peek_consumer(observation@)),
-            peek_observed(value, observation@),
+            final(history).events() == old(history).events() + peek_effect(out.0@),
+            selected_consumer(old(self).consumer_partitions(), partition, peek_consumer(out.0@)),
+            peek_observed(value, out.0@),
             final(self).consumer_partitions() == old(self).consumer_partitions(),
         opens_invariants any
     )]
     #[inline]
     pub fn peek_partition(&mut self, partition: usize) -> Option<&T> {
-        let (value, _observation) =
-            verus_exec_expr!(self.peek_selected(partition, Tracked(history)));
-        proof_with! { |= _observation }
+        let (value, _observation, _receipt) = verus_exec_expr!(self.peek_selected(
+            partition,
+            Tracked(view),
+            Tracked(front),
+            Tracked(history)
+        ));
+        proof_with! { |= (_observation, _receipt) }
         value
     }
 
     /// Borrows the published front item of the first partition that exposes one during the scan.
     #[verus_spec(value =>
-        with Tracked(history): Tracked<&mut SingleHistory<T, S>>
-        -> observation: Ghost<ScanObservation<Consumer<T, Single, S>, T>>
+        with Tracked(view): Tracked<&ViewSeen>, Tracked(history): Tracked<&mut SingleHistory<T, S>>,
+            Tracked(fronts): Tracked<Option<&Map<int, MpOfferReceipt<T, S>>>>
+        -> out: (Ghost<ScanObservation<Consumer<T, Single, S>, T>>,
+            Tracked<Map<int, PeekVisit<T, S>>>, Tracked<Option<PartitionPeek<T, S>>>)
         requires
+            old(self).visible_entries(fronts, view@),
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
         ensures
+            old(self).peeked_prefix(final(self), out.0@.0, view@, fronts, out.1@),
+            value.is_some() == out.0@.1.is_some(),
+            out.2@.is_some() == value.is_some(),
+            value matches Some(v) ==> {
+                let i = out.0@.0.len() - 1;
+                old(self).revisited(final(self), i, Some(*v), out.1@[i], out.2@.unwrap())
+            },
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(history).matches(old(history).identity(), old(history).handles()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
-            read_scan_effect(observation@.0, observation@.1, final(history).events().skip(old(history).events().len() as int)),
-            first_match(old(self).consumer_partitions(), observation@.0, observation@.1.is_some()),
-            observation@.1 is Some ==> observation@.1.unwrap().0 == observation@.0.last().1,
-            peek_observed(value, observation@.1),
+            read_scan_effect(out.0@.0, out.0@.1, final(history).events().skip(old(history).events().len() as int)),
+            first_match(old(self).consumer_partitions(), out.0@.0, out.0@.1.is_some()),
+            out.0@.1 is Some ==> out.0@.1.unwrap().0 == out.0@.0.last().1,
+            peek_observed(value, out.0@.1),
             final(self).consumer_partitions() == old(self).consumer_partitions(),
         opens_invariants any
     )]
     #[inline]
     pub fn peek(&mut self) -> Option<&T> {
-        let (value, _observation) = verus_exec_expr!(self.peek_in_order(Tracked(history)));
-        proof_with! { |= _observation }
+        let (value, _observation, _visits, _borrowed) =
+            verus_exec_expr!(self.peek_in_order(Tracked(view), Tracked(fronts), Tracked(history)));
+        proof_with! { |= (_observation, _visits, _borrowed) }
         value
     }
 }

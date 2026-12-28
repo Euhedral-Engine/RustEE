@@ -474,6 +474,7 @@ euhedral-data-structures/src/queues/verus/publication_registry.rs EmptyObservati
 euhedral-data-structures/src/queues/verus/publication_registry.rs EnqueuedPublication objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs Publication objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs RetainedPublication objective
+euhedral-data-structures/src/queues/verus/partitioned.rs PartitionPeek objective
 euhedral-data-structures/src/queues/verus/partitioned.rs PartitionPoll objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs SpscRefusal objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterLease objective

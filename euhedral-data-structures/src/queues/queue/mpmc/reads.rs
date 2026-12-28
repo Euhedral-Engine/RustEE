@@ -187,8 +187,41 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
         let tracked release = clone_publication(
             proto.shared.borrow(), credit, self.published.tracked_borrow(),
         );
+        Self::project_release(consumer, after, release)
+    }
+
+    /// Give the next operation this read's publication, without borrowing the queue again.
+    pub proof fn into_projection<C: Role>(
+        tracked self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    ) -> (tracked front: MpOfferReceipt<T, S>)
+        requires self.issued_for(consumer, before, after), self.item().is_some(),
+        ensures
+            front.visible_to(consumer, after),
+            self.position() == Some(front.slot_position()),
+            self.item() == front.item(),
+            self.published_view() == Some(front.completed_at()),
+            after.contains(front.completed_at()),
+            front.started_at() == front.completed_at(),
+    {
+        Self::project_release(consumer, after, self.published.tracked_unwrap())
+    }
+
+    proof fn project_release<C: Role>(
+        consumer: &Consumer<T, C, S>, after: ThreadView, tracked release: PubReceipt<T>,
+    ) -> (tracked front: MpOfferReceipt<T, S>)
+        requires
+            consumer.arc().mp_attached(),
+            observations::pub_issued(release, consumer.arc().mp_live_shared().constant().pub_log),
+            after.contains(release.1@.4),
+        ensures
+            front.visible_to(consumer, after),
+            front.slot_position() == release.1@.0,
+            front.item() == Some(release.1@.3),
+            front.completed_at() == release.1@.4,
+            front.started_at() == front.completed_at(),
+    {
         let tracked front = MpOfferReceipt {
-            tail_word: proto.shared@.constant().words.tail(),
+            tail_word: consumer.arc().mp_live_shared().constant().words.tail(),
             start_view: release.1@.4,
             end_view: release.1@.4,
             position: release.1@.0,

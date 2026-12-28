@@ -217,6 +217,7 @@ impl<T, S: SlotStorage<T>> SpscRollback<T, S> {
 pub tracked struct SpscPeek<'a, T, S: SlotStorage<T>> {
     phantom: core::marker::PhantomData<T>,
     tracked inner: &'a SpscClaimed<S>,
+    tracked observed: SpscRollback<T, S>,
 }
 
 impl<'a, T, S: SlotStorage<T>> SpscPeek<'a, T, S> {
@@ -232,13 +233,33 @@ impl<'a, T, S: SlotStorage<T>> SpscPeek<'a, T, S> {
         S::item(self.inner.record().payload)
     }
 
-    pub(in crate::queues) proof fn wrap(tracked inner: &'a SpscClaimed<S>) -> (tracked receipt: Self)
+    pub closed spec fn observation(&self) -> SpscRollback<T, S> {
+        self.observed
+    }
+
+    /// Keeps the publication witness after the borrowed front has been released.
+    pub proof fn into_observation(tracked self) -> (tracked out: SpscRollback<T, S>)
+        ensures out == self.observation(),
+    {
+        self.observed
+    }
+
+    pub(in crate::queues) proof fn wrap(
+        tracked inner: &'a SpscClaimed<S>,
+        tracked registry: &crate::queues::verus::publication_registry::PublicationInstance,
+    ) -> (tracked receipt: Self)
+        requires inner.registry() == registry.id(),
         ensures
             receipt.registry() == inner.registry(),
             receipt.ticket() == inner.record().ticket,
             receipt.item() == S::item(inner.record().payload),
+            receipt.observation().registry() == receipt.registry(),
+            receipt.observation().ticket() == receipt.ticket(),
+            receipt.observation().item() == receipt.item(),
+            receipt.observation().published_view() == inner.record().message.message,
     {
-        Self { phantom: core::marker::PhantomData, inner }
+        let tracked observed = SpscRollback::wrap(inner.observe(registry));
+        Self { phantom: core::marker::PhantomData, inner, observed }
     }
 
     /// Ties a peeked item at `ticket` to the matching [`SpscEnqueue`] publication.

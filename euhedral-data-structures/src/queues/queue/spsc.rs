@@ -238,6 +238,8 @@ proof fn prepare_single_front<T, S: SlotStorage<T>>(
             &&& out.1@.published == lease.physical()@.published
             &&& out.1@.published == spsc_front_ticket(out.1)
             &&& out.3.spsc matches Some(sa) && {
+                &&& (spsc_opt.is_some() && spsc_opt.unwrap().held.is_some()
+                    ==> sa.held.unwrap().front == spsc_opt.unwrap().held.unwrap().front)
                 &&& sa.held.is_some() == match spsc_opt {
                     Some(active) => active.held.is_some(),
                     None => lease.physical()@.front_parked
@@ -262,6 +264,8 @@ proof fn prepare_single_front<T, S: SlotStorage<T>>(
                     Some(active) => active.cursor.head_tok@.gen_consumed,
                     None => lease.physical()@.published,
                 }
+                &&& (mp_opt.is_some() && mp_opt.unwrap().held.is_some()
+                    ==> ma.held.unwrap().meta == mp_opt.unwrap().held.unwrap().meta)
                 &&& ma.held.is_some() == match mp_opt {
                     Some(active) => active.held.is_some(),
                     None => lease.physical()@.front_parked,
@@ -694,6 +698,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& final(self).spsc_attached_at(final(view)@)
                 &&& final(self).spsc_ticket() == old(self).spsc_ticket()
                 &&& (old(self).spsc_held_peek() ==> result.is_some())
+                &&& (old(self).spsc_held_item() is Some
+                    ==> result.is_some() && final(self).spsc_held_item() == old(self).spsc_held_item())
                 &&& (old(self).spsc_front_ready() ==> result.is_some())
                 &&& final(self).spsc_held_peek() == result.is_some()
                 &&& final(self).spsc_front_ready() == result.is_some()
@@ -704,6 +710,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     &&& pk.registry() == old(self).spsc_registry()
                     &&& pk.ticket() == old(self).spsc_ticket()
                     &&& *r == pk.item()
+                    &&& pk.observation().registry() == pk.registry()
+                    &&& pk.observation().ticket() == pk.ticket()
+                    &&& pk.observation().item() == *r
+                    &&& final(view)@.contains(pk.observation().published_view())
                     &&& final(self).spsc_held_item() == Some(*r)
                 })
                 &&& (result.is_none() ==> {
@@ -719,6 +729,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& final(self).mp_cursor_active()
                 &&& final(self).mp_consumed() == old(self).mp_consumed()
                 &&& (old(self).mp_held_peek() ==> result.is_some())
+                &&& (old(self).mp_held_item() is Some
+                    ==> final(self).mp_held_item() == old(self).mp_held_item())
                 &&& final(self).mp_held_peek() == result.is_some()
                 &&& out.0@.is_none()
                 &&& out.1@.is_none()
@@ -878,7 +890,13 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     S::spsc_parked_front_claim_facts(
                         cur_slots, registry.id(), phys_val@.claim.unwrap(), view_ref@, held_ref.front,
                     );
-                    out_receipt = Some(SpscPeek::wrap(&held_ref.front.claim));
+                    S::spsc_parked_front_facts(
+                        cur_slots, registry.id(), phys_val@.claim.unwrap(), view_ref@, held_ref.front,
+                    );
+                    ThreadView::contains_trans(
+                        view_ref@, held_ref.front.message.message, held_ref.front.claim.record().message.message,
+                    );
+                    out_receipt = Some(SpscPeek::wrap(&held_ref.front.claim, registry));
                     let tracked wl: Option<&'a AtomicPointsTo<S::MarkerWord>> = match &held_ref.word_loan {
                         Some(w) => if w.bounded.is_some() {
                             Some(w.bounded.tracked_borrow().borrow_point())
