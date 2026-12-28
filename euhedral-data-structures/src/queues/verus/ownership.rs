@@ -812,12 +812,12 @@ impl QueueWrite {
     {
         use_type_invariant(&self);
         let tracked QueueWrite { instance, writer, activated, view: _ } = self;
-        match writer {
-            Some(mut sole) => {
-                let tracked permit = instance.relinquish(&activated, &mut sole);
-                QueueShared { instance, activated: permit }
-            }
-            None => QueueShared { instance, activated },
+        if writer.is_some() {
+            let tracked mut sole = writer.tracked_unwrap();
+            let tracked permit = instance.relinquish(&activated, &mut sole);
+            QueueShared { instance, activated: permit }
+        } else {
+            QueueShared { instance, activated }
         }
     }
 
@@ -932,17 +932,14 @@ impl QueueWrite {
         tracked_swap(self, &mut prior);
         use_type_invariant(&prior);
         let tracked QueueWrite { instance, activated, writer, view: _ } = prior;
-        let tracked next_writer;
-        match writer {
-            Some(mut token) => {
-                instance.advance(next, &mut token, current);
-                next_writer = Some(token);
-            }
-            None => {
-                instance.release(&activated, current);
-                next_writer = None;
-            }
-        }
+        let tracked next_writer = if writer.is_some() {
+            let tracked mut token = writer.tracked_unwrap();
+            instance.advance(next, &mut token, current);
+            Some(token)
+        } else {
+            instance.release(&activated, current);
+            None
+        };
         *self = Self { instance, activated, writer: next_writer, view };
     }
 }
