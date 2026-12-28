@@ -5,7 +5,7 @@ pub(in crate::queues) mod sealed {
     #[cfg(verus_keep_ghost)]
     use super::super::compact_payload::ParkingReceipt;
     use super::super::link_clear::{LinkClearance, LinkPublisher};
-    use super::super::retirement::sealed::SlotRetirement;
+    use super::super::retirement::sealed::{SlotDrop, SlotRetirement};
     #[cfg(verus_keep_ghost)]
     use crate::queues::consumer_reader::ReaderLease;
     #[cfg(verus_keep_ghost)]
@@ -196,7 +196,7 @@ pub(in crate::queues) mod sealed {
     }
 
     #[allow(private_bounds, reason = "the slot selection adapter is internal to the sealed queue protocol")]
-    pub trait Sealed: Sized + SlotRetirement + LinkClearance + LinkPublisher + super::super::front_selection::FrontSelection {
+    pub trait Sealed: Sized + SlotRetirement + SlotDrop + LinkClearance + LinkPublisher + super::super::front_selection::FrontSelection {
         type Initialization;
         type BoundedProtocol: FrontStorage<Self>;
 
