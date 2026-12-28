@@ -1662,11 +1662,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
                 "fn drop(&mut self) {
                     Self::retire_arc_adoption(self);
-                    let mut chunk = unsafe { self.consumer.read_chunk() };
-                    while !chunk.is_null() {
-                        let (_boxed, next) = unsafe { crate::queues::chunk::raw_owner::reclaim_chunk(chunk) };
-                        chunk = next;
-                    }
+                    unsafe { self.consumer.reclaim_remaining() };
                 } }",
             ),
             (
@@ -3015,6 +3011,22 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             }
         }
     }
+    if file == "queues/core/storage/reclamation.rs" {
+        let native = native_queue_ring_tokens(path, tokens);
+        problems.extend(required_effects(
+            &native,
+            &[(
+                "reclaim_remaining",
+                "let mut chunk = unsafe { self.read_chunk() };
+                 while chunk.addr() != 0 {
+                     let (_boxed, next) = unsafe { reclaim_chunk(chunk) };
+                     chunk = next;
+                 }
+                 ()",
+            )],
+            "queue allocation traversal",
+        ));
+    }
     if file == "queues/chunk/raw_owner.rs" {
         problems.extend(required_effects(
             tokens,
@@ -3900,7 +3912,7 @@ pub(super) fn unconditional_private_module(tokens: &[Token], declaration: &str) 
     })
 }
 
-fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
+pub(super) fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
     let head = super::tokens::tokens(head);
     unconditional_item_start(tokens, &head)
         .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
@@ -4965,6 +4977,13 @@ fn chunk_teardown_loop_start(path: &str, tokens: &[Token], start: usize) -> Opti
             &["destroy"],
             &["decreases", "snapshot", ".", "end", "(", ")", "-", "ticket"],
             &[")", ")", "]", "while", "at", "!", "=", "tail", "{"],
+        ),
+        "euhedral-data-structures/src/queues/core/storage/reclamation.rs" => (
+            &["reclaim_remaining"],
+            &["decreases", "order", ".", "len", "(", ")", "-", "index"],
+            &[
+                ")", ")", "]", "while", "chunk", ".", "addr", "(", ")", "!", "=", "0", "{",
+            ],
         ),
         "euhedral-data-structures/src/queues/chunk/retirement/slots.rs" => (
             &["drop_tagged_slice", "drop_compact_slice"],

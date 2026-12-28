@@ -100,14 +100,8 @@ impl Drop for ConsumerLock<'_> {
 impl<T, S: SlotStorage<T>> Drop for Core<T, S> {
     fn drop(&mut self) {
         Self::retire_arc_adoption(self);
-        // The chain starts at the head chunk. Each chunk contains its own destructor panics.
-        // SAFETY: this is the last queue owner and teardown holds exclusive access.
-        let mut chunk = unsafe { self.consumer.read_chunk() };
-        while !chunk.is_null() {
-            // SAFETY: Every allocation in the remaining chain belongs to this exclusive destructor.
-            let (_boxed, next) = unsafe { crate::queues::chunk::raw_owner::reclaim_chunk(chunk) };
-            chunk = next;
-        }
+        // SAFETY: The last queue owner has the consumer cursor and the remaining allocations.
+        unsafe { self.consumer.reclaim_remaining() };
     }
 }
 
