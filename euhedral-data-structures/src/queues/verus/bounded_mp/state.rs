@@ -717,11 +717,14 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             &&& slot_points[i].loc() == life_key.cells[i as int]
             &&& crate::queues::verus::front_history::front_history(slot_points[i], empties[i], life_key.empty, None)
             &&& seen_at(slot_points[i], life_key.initial, empties[i])
+            &&& slot_points[i].covers_messages(empties[i], life_key.initial)
         } by {
             assert(i < slots.len());
             assert(slot_points[i].loc() == slots[i as int].link_location());
             assert(slot_points[i].hist().is_singleton(empties[i], (S::link_vacancy(), slot_points[i].hist().thread_view(empties[i]))));
             assert(slot_points[i].get_timestamp(init_slots_seen@) matches Some(s) && empties[i] <= s);
+            slot_points[i].covers_initial(empties[i], S::link_vacancy(),
+                slot_points[i].hist().thread_view(empties[i]), life_key.initial);
         };
 
         let tracked mut life = Life::begin(
@@ -741,9 +744,11 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         assert forall|i: usize| i < slots.len() implies
             seen_at(#[trigger] life.points[i], words_seen@, life.empties[i])
             && words_seen@.contains(life.vacated[i].seen)
+            && life.points[i].covers_messages(life.empties[i], words_seen@)
         by {
             life.slot_words(i);
             life.points[i].get_timestamp_monotonic(words_seen@, init_slots_seen@);
+            life.points[i].covers_later(life.empties[i], init_slots_seen@, words_seen@);
             assert(life.vacated[i].seen == init_slots_seen@);
         };
 
@@ -770,6 +775,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
                 &&& crate::queues::verus::front_history::front_history(life.points[i], life.empties[i], life.key.empty, life.messages[i])
                 &&& seen_at(life.points[i], life.floor, life.empties[i])
                 &&& life.floor.contains(life.points[i].hist().thread_view(life.empties[i]))
+                &&& life.points[i].covers_messages(life.empties[i], life.floor)
                 &&& life.vacated.contains_key(i) ==> life.floor.contains(life.vacated[i].seen)
             } by {
                 orig_life.slot_words(i);

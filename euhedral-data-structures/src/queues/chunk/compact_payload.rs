@@ -301,6 +301,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             Tracked(point): Tracked<&'a AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&'a ViewSeen>
         requires readable.matches(self, *point),
             sees_latest(*point, view@, readable.stamp()),
+            point.covers_messages(readable.stamp(), view@),
             view@.contains(readable.required_view()),
         ensures *value == readable.item(),
         opens_invariants none

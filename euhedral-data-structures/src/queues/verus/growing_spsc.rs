@@ -1067,6 +1067,7 @@ pub(in crate::queues) proof fn prepare_growing_spsc<R: Objective, E: Objective, 
             &&& front_history(points[i], empties[i], vacancy, None)
             &&& seen_at(points[i], initial, empties[i])
             &&& initial.contains(points[i].hist().thread_view(empties[i]))
+            &&& points[i].covers_messages(empties[i], initial)
         },
     ensures
         growing_spsc_valid(out.0@, out.1),

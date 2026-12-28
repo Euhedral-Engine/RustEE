@@ -66,6 +66,7 @@ spec fn ready<T>(
     &&& tags[i].hist().get_value(stamps[i]) == Some(EMPTY)
     &&& sees_latest(tags[i], seen, stamps[i])
     &&& seen.contains(tags[i].hist().thread_view(stamps[i]))
+    &&& tags[i].covers_messages(stamps[i], seen)
 }
 
 /// Join each retired payload with its own EMPTY history, leaving the LINK cell out.
@@ -164,6 +165,7 @@ pub(in crate::queues::chunk) proof fn read_tagged_link<T>(
         assert(points[i].hist().is_max_timestamp(life.empties[i]));
         ThreadView::contains_trans(seen@, start, life.floor);
         life.points[i].get_timestamp_monotonic(seen@, life.floor);
+        life.points[i].covers_later(life.empties[i], life.floor, seen@);
         assert(sees_latest(points[i], seen@, life.empties[i]));
         ThreadView::contains_trans(seen@, start, life.points[i].hist().thread_view(life.empties[i]));
     };

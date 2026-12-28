@@ -33,6 +33,33 @@ parks the existing `ViewAt` owner in an objective invariant before
 the consumer activates it with an acquire. Its separate release
 receipt ties restoration to the exact original publication.
 
+## Ordering a compact peek
+
+A peek reads the pointer word in place. The
+[front history](../../src/queues/verus/front_history.rs) records the last
+vacancy and at most one later publication. The consumer has the vacancy
+view before its acquire. If the acquire reads the publication, it adds
+that release to the earlier messages. The history check is repeated for
+a retained front. While the returned reference is live, Rust keeps the
+loan of the word permission live. Clearing or overwriting that word
+requires the permission back.
+
+A relaxed clear records the consumer's complete view after the store.
+The [bounded slots](../../src/queues/verus/bounded_physical.rs) keep
+that view with the vacancy. A [growing chunk](../../src/queues/verus/growing_physical/life.rs)
+includes it in the reader's view. A LINK crossing acquires the marker,
+clears it and returns the histories of all vacant slots with the
+predecessor. A later checkout retains those histories. Disposal ends
+that chunk's use.
+
+The [native borrow](../../../euhedral-weak-memory/PROOFS.md) relies on
+Rust's ordering of the actual handoffs. The verifier checks the message
+history and the transfer of the full post-clear view at the handoff.
+The stored message of a relaxed clear can be smaller than that view.
+It cannot establish the complete order of native writes by itself.
+
+## Storage dispatch
+
 The [slot storage trait](../../src/queues/chunk.rs) carries the verified
 slot-level contracts directly on `SlotStorage<T>`, backed by the sealed
 `SlotSpec<T>` and `SlotOps<T>` implementations for `TaggedSlot<T>` and

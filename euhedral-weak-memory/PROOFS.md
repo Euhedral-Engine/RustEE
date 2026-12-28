@@ -83,6 +83,26 @@ that equal addresses belong to the same allocation.
 The history authority represents its value type through a proof-only marker.
 It can be shared with a native invariant even if that type is a raw pointer.
 Sharing the authority transfers no access to the pointee.
+
+A compact peek also reads the pointer word through a plain shared
+reference. Its [loan rule](src/atomic_weak/pointer/peek.rs) requires
+the history authority for the entire borrow and visibility of every
+message through the last publication. A check of the last timestamp
+and its message alone would admit an earlier unordered release.
+The [reuse example](probes/cases/atomic_weak/pointer/ordered_pointer_reuse_PASS.rs)
+orders a clear and a second publication with the same owner. The
+[missing history case](probes/cases/atomic_weak/pointer/latest_publication_alone_FAIL.rs)
+has the latest publication and lacks the history evidence. The
+[live loan case](probes/cases/atomic_weak/pointer/live_peek_excludes_word_reuse_FAIL.rs)
+requires the compiler to reject a clear before the final use of the reference.
+
+The native borrow requires every earlier write to happen before the
+plain read and every later write to happen after the reference expires.
+A relaxed clear can publish less than the writer's complete view.
+The caller must carry that complete view across handoffs and lend
+the exclusive word permission until the borrow ends. The history
+check alone cannot supply the writer's complete view.
+
 Exclusive teardown reads through the real `AtomicPtr::get_mut`, consumes that
 cell's history authority, and returns its last pointer and observed message
 view. Rust's exclusive handoff orders the earlier accesses before that read.

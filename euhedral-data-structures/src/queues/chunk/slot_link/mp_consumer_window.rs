@@ -50,7 +50,7 @@ use crate::queues::verus::bounded_mp::{
     BoundedMpAccess, BoundedMpKey, BoundedMpOptPred, BoundedMpPred, BoundedMpState, WindowSnap,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::front_history::{FrontMessage, classify_acquire};
+use crate::queues::verus::front_history::{FrontMessage, classify_acquire, visible_front};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_physical::life::{Hold, Life, seen_at};
 #[cfg(verus_keep_ghost)]
@@ -304,6 +304,7 @@ pub(in crate::queues) open spec fn mp_held_entry_valid<T, S: SlotStorage<T>>(
     &&& (!S::spsc_needs_word_loan() || need_loan ==> S::front_readable_valid(slot, held.readable, held.word_loan, view))
     &&& sees_latest(h.point, h.seen, h.msg.stamp)
     &&& h.seen.contains(h.msg.message)
+    &&& h.point.covers_messages(h.msg.stamp, h.seen)
     &&& h.seen.contains(cursor.reader@.floor)
     &&& view.contains(h.seen)
     &&& view.contains(cursor.reader@.floor)
@@ -1521,6 +1522,10 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                     ThreadView::contains_trans(after@, before, old_meta.seen);
                     ThreadView::contains_trans(after@, before, cursor.reader@.floor);
                     ThreadView::contains_trans(after@, old_meta.seen, old_meta.msg.message);
+                    visible_front(
+                        pt_val, full_before.empties[slot_idx], full_before.key.empty, cur_msg,
+                        full_before.floor, after@,
+                    );
                     S::front_readable_rebind_point(slot, slots, slot_idx, oh.readable, old_meta.rec, pt_val, cur_msg);
                     let tracked new_meta = MpHeldMeta {
                         point: pt_val,
@@ -1618,6 +1623,10 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                             &mut cursor.reader, lp, load, before, after@, word,
                         );
                         let ghost msg = before_life.message(consumed).unwrap();
+                        visible_front(
+                            pt_val, full_before.empties[slot_idx], full_before.key.empty, msg,
+                            full_before.floor, after@,
+                        );
                         let ghost lent_life = life;
                         entry.life = Some(life.pack());
                         let tracked ep = entry.pack();

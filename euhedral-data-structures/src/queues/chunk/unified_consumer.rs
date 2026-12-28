@@ -504,6 +504,7 @@ pub(in crate::queues) trait UnifiedConsumerWindow<
                 &&& msg@.word == word
                 &&& after@.contains(msg@.message)
                 &&& sees_latest(pt@, after@, msg@.stamp)
+                &&& pt@.covers_messages(msg@.stamp, after@)
                 &&& wl.is_some() == (for_peek && S::spsc_needs_word_loan())
                 &&& (wl matches Some(wpt) ==> wpt == pt@)
                 &&& forall |readable: S::FrontReadable|

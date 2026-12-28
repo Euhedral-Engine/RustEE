@@ -54,6 +54,8 @@ use crate::queues::verus::chunk_window::{RingInvariant, SideRight};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::entry_markers::{self, MarkerOptInv};
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::front_history::visible_front;
+#[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_physical::life::Hold;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_physical::loan::{self, Released};
@@ -284,6 +286,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_decl! {
                 follow_receipt = followed;
                 tag.get_timestamp_monotonic(view@, before);
+                tag.covers_later(followed.link_receipt().timestamp, before, view@);
             }
             // SAFETY: The selected slot belongs to this Core's exact current allocation.
             let slot = unsafe { self.slot_at(chunk, head) };
@@ -337,6 +340,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             assert(before_return.contains(after_reset));
             next_word.get_timestamp_monotonic(before_return, after_reset);
             tag.get_timestamp_monotonic(before_return, before_reset);
+            ThreadView::contains_trans(before_return, after_reset, before_reset);
+            tag.covers_later(tag_clear.timestamp, before_reset, before_return);
             own_entry.word().get_timestamp_monotonic(before_return, before);
             let ghost index = self.slot_index(head) as usize;
             assert(sees_latest(tag_value, before_return, tag_clear.timestamp));
@@ -492,6 +497,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 old_slots, obs.old_idx, obs.handoff, link_vac, *view,
             );
             assert(tag.hist().get(obs.meta.link_stamp) == Some((obs.meta.link_word, obs.meta.link_view)));
+            ThreadView::contains_refl(before);
+            visible_front(
+                tag, obs.handoff.empties[obs.old_idx], S::link_vacancy(), obs.handoff.message,
+                before, before,
+            );
             publication.prove_recorded_by(tag);
             let tracked link = acquired_link(
                 &publication, tag, obs.meta.link_word, obs.before, obs.after, obs.load,
@@ -520,6 +530,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_decl! {
                 follow_receipt = followed;
                 tag.get_timestamp_monotonic(view@, before);
+                tag.covers_later(followed.link_receipt().timestamp, before, view@);
                 assert(sees_latest(tag, view@, followed.link_receipt().timestamp));
             }
             // SAFETY: The selected slot belongs to this Core's exact current allocation.
@@ -597,6 +608,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             );
             next_word.get_timestamp_monotonic(before_return, after_reset);
             tag.get_timestamp_monotonic(before_return, before_reset);
+            ThreadView::contains_trans(before_return, after_reset, before_reset);
+            tag.covers_later(tag_clear.timestamp, before_reset, before_return);
             assert(sees_latest(tag, before_return, tag_clear.timestamp));
             assert(sees_latest(next_word, before_return, reset.timestamp));
             let tracked now = *view;
@@ -915,6 +928,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     old_slots, obs.old_idx, obs.handoff, link_vac, *view,
                 );
                 assert(tg.hist().get(obs.meta.link_stamp) == Some((obs.meta.link_word, obs.meta.link_view)));
+                ThreadView::contains_refl(before);
+                visible_front(
+                    tg, obs.handoff.empties[obs.old_idx], S::link_vacancy(), obs.handoff.message,
+                    before, before,
+                );
                 publication.prove_recorded_by(tg);
                 let tracked link = acquired_link(
                     &publication, tg, obs.meta.link_word, obs.before, obs.after, obs.load,
@@ -1047,6 +1065,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             proof_decl! {
                 let ghost after_follow = view@;
                 tag.get_timestamp_monotonic(after_follow, before);
+                tag.covers_later(link_load.timestamp, before, after_follow);
                 ThreadView::contains_trans(after_follow, before, link_load.message_view);
             }
             // SAFETY: The selected slot belongs to this Core's exact current allocation.
@@ -1176,6 +1195,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             };
             next_word.get_timestamp_monotonic(before_return, after_reset);
             tag.get_timestamp_monotonic(before_return, before_reset);
+            ThreadView::contains_trans(before_return, after_reset, before_reset);
+            tag.covers_later(tag_clear.timestamp, before_reset, before_return);
             assert(sees_latest(tag, before_return, tag_clear.timestamp));
             assert(sees_latest(next_word, before_return, reset.timestamp));
             let tracked now = *view;
