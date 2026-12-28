@@ -152,8 +152,9 @@ one empty allocation and a pair of linked allocations after two offers.
 The latter case acquires the tail in the caller to establish visibility.
 It checks the original head, the successor, the null terminator and the
 value of each ticket in its own chunk. In a four-slot bounded queue,
-a fifth offer reuses the first physical slot after four removals. Only
-the fifth ticket reaches the scan. A
+a fifth offer reuses the first physical slot after four removals.
+The terminal packet for that allocation contains only the fifth ticket
+and its value. A
 [linked chunk](../../tests/unit/queues/chunk/growing_boundary.rs) with
 a pending item and a marker yields one disposal receipt for the item.
 
