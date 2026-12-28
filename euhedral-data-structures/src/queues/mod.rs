@@ -142,9 +142,11 @@ pub use partitioned::{
     PartitionedSpscQueue,
 };
 #[cfg(verus_keep_ghost)]
-pub use partitioned::{PartitionPoll, PartitionedMpAccess, PartitionedMpHeads};
+pub use partitioned::{PartitionPeek, PartitionPoll, PartitionedMpAccess, PartitionedMpHeads};
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type MpOfferReceipt<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type PartitionPeek<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type PartitionPoll<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
 #[cfg(verus_keep_ghost)]
