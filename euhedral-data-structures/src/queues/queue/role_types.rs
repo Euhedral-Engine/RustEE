@@ -21,8 +21,10 @@ pub(in crate::queues) use multi_producer::MpSinkAttachment;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use multi_producer::session::MpSinkAttachment as RawMpSinkAttachment;
 #[cfg(verus_keep_ghost)]
+pub(in crate::queues) use multi_producer::session::wrap_mp_dequeue_map;
+#[cfg(verus_keep_ghost)]
 pub(in crate::queues::queue) use multi_producer::session::{
-    append_mp_dequeue_map, head_bound_order_in_core, wrap_mp_dequeue_map,
+    append_mp_dequeue_map, head_bound_order_in_core,
 };
 #[cfg(verus_keep_ghost)]
 pub use multi_producer::{
@@ -30,6 +32,8 @@ pub use multi_producer::{
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt,
 };
 pub use single_consumer::SpscRollback;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use single_consumer::wrap_dequeue_map;
 #[cfg(verus_keep_ghost)]
 pub use single_consumer::{
     SpscConsumeTrace, SpscDequeue, SpscDrainTrace, SpscEmptyFront, SpscInspectTrace, SpscPeek,
@@ -1279,6 +1283,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(super) proof fn bind_arc(&self)
         ensures
             self.arc() == self.core,
+            self.queue_id() == self.arc().claim_flag(),
             self.requested_bounded_capacity() == self.arc().bounded_capacity(),
     {}
 
@@ -1320,12 +1325,16 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         Tracked(extra): Tracked<Option<&Checkout>>,
         Tracked(start): Tracked<ViewSeen>,
         Tracked(idle): Tracked<Option<McIdle>>,
+        Tracked(peer): Tracked<crate::queues::consumer_claim::HeldClaim<'_>>,
     )
         -> ((acquired, right, refused, exclusive): McClaimAttempt)
         requires
+            peer matches Some(other) ==> other.id() == self.queue_id() && other@.1,
             idle.is_none() ==> self.permits_shared(extra),
             idle matches Some(token) ==> self.reserved_consumption(token),
         ensures
+            peer.is_some() ==> !acquired,
+            acquired ==> right@.unwrap().0.id() == self.queue_id() && right@.unwrap().0@.1,
             exclusive@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& acquired
@@ -1348,7 +1357,13 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         opens_invariants [claim_namespace()]
         no_unwind
     {
-        self.core.try_take_claim(Tracked(extra), Tracked(start), Tracked(idle))
+        let result = self.core.try_take_claim(Tracked(extra), Tracked(start), Tracked(idle), Tracked(peer));
+        proof {
+            if result.0 {
+                crate::queues::consumer_claim::claim_identifies_reader(result.1@.unwrap(), self.queue_id());
+            }
+        }
+        result
     }
 
     /// Releases the multi-consumer claim taken from this queue.

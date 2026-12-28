@@ -193,7 +193,7 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
         }
         let ghost before = current@;
         let (acquired, Tracked(right_opt), Tracked(_refused), Tracked(mut exclusive)) = self.try_take_claim(
-            Tracked(extra), Tracked(*current), Tracked(idle),
+            Tracked(extra), Tracked(*current), Tracked(idle), Tracked(None),
         );
         if !acquired {
             proof { ThreadView::contains_refl(before); }
@@ -283,7 +283,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             access.expose_key();
         }
         let (acquired, Tracked(right_opt), Tracked(_refused), Tracked(mut exclusive)) = self.try_take_claim(
-            Tracked(extra), Tracked(ViewSeen::new()), Tracked(None),
+            Tracked(extra), Tracked(ViewSeen::new()), Tracked(None), Tracked(None),
         );
         if !acquired {
             return (None, Ghost(None), Tracked(None), Ghost(None), Tracked(None));
@@ -340,7 +340,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             access.expose_key();
         }
         let (acquired, Tracked(right_opt), Tracked(_refused), _) = self.try_take_claim(
-            Tracked(extra), Tracked(ViewSeen::new()), Tracked(None),
+            Tracked(extra), Tracked(ViewSeen::new()), Tracked(None), Tracked(None),
         );
         if !acquired {
             return (false, Ghost(None), Ghost(None), Tracked(Seq::tracked_empty()));

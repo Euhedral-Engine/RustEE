@@ -49,7 +49,7 @@ fn newly_issued_consumers_use_the_same_reservation_and_shared_pass() {
         assert(later.permits_shared(Some(pass)));
     }
     let _cleared = {
-        proof_with! { Tracked(Some(pass)) => (_, _) }
+        proof_with! { Tracked(Some(pass)), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         later.clear()
     };
 }
@@ -71,7 +71,7 @@ fn bounded_handles_share_access_with_later_consumers() {
         assert(later.permits_shared(None));
     }
     let _cleared = {
-        proof_with! { Tracked(None) => (_, _) }
+        proof_with! { Tracked(None), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         later.clear()
     };
 }
@@ -2159,11 +2159,13 @@ fn a_bounded_single_writer_fills_the_last_slot_before_the_first_checkout() {
         producer.same_handle_preserves_producer(&prior, &queue);
         let tracked reserved = checkout.tracked_borrow();
         let tracked free = reserved.borrow_view();
+        let ghost offered_at = writer@;
         ThreadView::join_contains(writer@, free@);
         let tracked mut view = writer.join(free);
         producer.spsc_attached_later(writer@, view@);
         let tracked full = queue.spmc_idle_size(&producer, &alias, reserved, view@);
         let ghost sample;
+        let ghost measured = view@;
     }
     let size = {
         proof_with! { Tracked(&mut view), Tracked(Some(&full)) => Ghost(sample) }
@@ -2171,7 +2173,47 @@ fn a_bounded_single_writer_fills_the_last_slot_before_the_first_checkout() {
     };
     proof! {
         assert(size == 1 && sample.is_bounded() && sample.positions(full));
+        ThreadView::contains_trans(view@, measured, offered_at);
     }
+    proof_decl! {
+        let ghost ready = view@;
+        producer.spsc_attached_later(measured, ready);
+        let tracked receipt;
+        let tracked returned;
+    }
+    let cleared = {
+        proof_with! {
+            Tracked(None), Tracked(Some((checkout.tracked_unwrap(), view))), Tracked(None), Tracked(None)
+                => (_, Tracked(receipt), Tracked(returned))
+        }
+        alias.clear()
+    };
+    proof_decl! {
+        assert(cleared);
+        receipt.expose(&alias, cleared);
+        let tracked prefix = receipt.batch(0usize);
+        assert(prefix.start == 0);
+        assert(producer.spsc_ticket() == 1);
+        assert(producer.enqueued_ticket(0) matches Some(e)
+            && e.item() == 42u64 && offered_at.contains(e.published_view()));
+        ThreadView::contains_trans(ready, offered_at, producer.enqueued_ticket(0).unwrap().published_view());
+        prefix.cleared_visible_range(&alias, &producer, ready, create_open_invariant_credit());
+        assert(prefix.count == 1 && prefix.end == 1);
+        assert(prefix.items[0] == 42u64);
+        assert(prefix.empty.unwrap().ticket() == 1);
+        assert(receipt.releases()[0usize].spsc_progress().unwrap().0 == 1);
+        let tracked (next, mut resumed) = returned.tracked_unwrap();
+        assert(next.published() == 1 && resumed@.contains(ready));
+        producer.spsc_attached_later(ready, resumed@);
+        assert(next.seen() == resumed@);
+        ThreadView::contains_refl(resumed@);
+        let tracked empty = queue.spmc_idle_size(&producer, &alias, &next, resumed@);
+    }
+    let is_empty = {
+        proof_with! { Tracked(&mut resumed), Tracked(Some(&empty)) => _ }
+        alias.is_empty()
+    };
+    proof! { assert(is_empty); }
 }
 
 /// A parked multi-consumer head stays fixed while the single writer
@@ -2209,18 +2251,23 @@ fn a_reserved_reader_counts_single_producer_publications_across_a_link() {
         producer.spsc_attached_later(start, view@);
         let ghost offered = view@;
         let ghost prior = producer;
+        let tracked fills;
     }
     let count = {
-        proof_with! { Tracked(&mut view) => _ }
+        proof_with! { Tracked(&mut view) => Tracked(fills) }
         producer.fill(&mut batch)
     };
     proof_decl! {
         assert(count == 2);
+        assert(fills[0int].ticket() == 0 && fills[0int].item() == 11u64);
+        assert(fills[1int].ticket() == 1 && fills[1int].item() == 22u64);
         producer.same_handle_preserves_producer(&prior, &queue);
         ThreadView::contains_trans(view@, offered, start);
         ThreadView::contains_trans(view@, start, free@);
         let tracked idle = queue.spmc_idle_size(&producer, &consumer, reserved, view@);
         let ghost sample;
+        let ghost offered_at = view@;
+        let ghost measured = offered_at;
     }
     let size = {
         proof_with! { Tracked(&mut view), Tracked(Some(&idle)) => Ghost(sample) }
@@ -2229,6 +2276,49 @@ fn a_reserved_reader_counts_single_producer_publications_across_a_link() {
     proof! {
         assert(size == 2 && sample.head_word() == 0 && sample.tail_word() == 4);
     }
+    proof_decl! {
+        let ghost ready = view@;
+        producer.spsc_attached_later(measured, ready);
+        let tracked receipt;
+        let tracked returned;
+    }
+    let cleared = {
+        proof_with! {
+            Tracked(None), Tracked(Some((checkout.tracked_unwrap(), view))), Tracked(None), Tracked(None)
+                => (_, Tracked(receipt), Tracked(returned))
+        }
+        consumer.clear()
+    };
+    proof_decl! {
+        assert(cleared);
+        receipt.expose(&consumer, cleared);
+        let tracked prefix = receipt.batch(0usize);
+        assert(prefix.start == 0);
+        assert(producer.spsc_ticket() == 2);
+        assert(producer.enqueued_ticket(0) matches Some(e)
+            && e.item() == 11u64 && offered_at.contains(e.published_view()));
+        ThreadView::contains_trans(ready, offered_at, producer.enqueued_ticket(0).unwrap().published_view());
+        assert(producer.enqueued_ticket(1) matches Some(e)
+            && e.item() == 22u64 && offered_at.contains(e.published_view()));
+        ThreadView::contains_trans(ready, offered_at, producer.enqueued_ticket(1).unwrap().published_view());
+        prefix.cleared_visible_range(&consumer, &producer, ready, create_open_invariant_credit());
+        assert(prefix.count == 2 && prefix.end == 2);
+        assert(prefix.items[0] == 11u64);
+        assert(prefix.items[1] == 22u64);
+        assert(prefix.empty.unwrap().ticket() == 2);
+        assert(receipt.releases()[0usize].spsc_progress().unwrap().0 == 2);
+        let tracked (next, mut resumed) = returned.tracked_unwrap();
+        assert(next.published() == 2 && resumed@.contains(ready));
+        producer.spsc_attached_later(ready, resumed@);
+        assert(next.seen() == resumed@);
+        ThreadView::contains_refl(resumed@);
+        let tracked empty = queue.spmc_idle_size(&producer, &consumer, &next, resumed@);
+    }
+    let is_empty = {
+        proof_with! { Tracked(&mut resumed), Tracked(Some(&empty)) => _ }
+        consumer.is_empty()
+    };
+    proof! { assert(is_empty); }
 }
 
 /// Equal values in the first chunk and its successor identify distinct releases.
@@ -2335,6 +2425,28 @@ fn an_exclusive_peek_keeps_the_second_equal_publication_for_another_consumer_han
         assert(view@.contains(hit.published_view()));
         assert(end.unwrap().published() == 2);
     }
+    proof_decl! {
+        let ghost after_last = view@;
+        let tracked final_peek;
+        let tracked unchanged;
+    }
+    let exhausted = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(end), Tracked(None)
+            => (_, Tracked(unchanged), Tracked(final_peek))
+        }
+        alias.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (v: u64) ensures v == *x { *x } })
+    };
+    proof! {
+        assert(final_peek.position() == Some(2int));
+        if exhausted.is_some() {
+            let tracked extra = final_peek.spsc_publication(&alias, after_last, view@);
+            extra.before_writer(&writer, create_open_invariant_credit(), before);
+            assert(false);
+        }
+        assert(exhausted.is_none());
+        assert(unchanged.unwrap().published() == 2);
+    }
 }
 
 /// The predicate sees the first item of the successor chunk. Its evidence
@@ -2435,6 +2547,168 @@ fn a_single_writer_drain_leaves_the_matching_publication_at_the_front() {
         }
         retained.agrees_with_dequeue(result.tracked_borrow());
         assert(last == Some(17u64));
+    }
+}
+
+/// The first drain starts with the consumer's own view. A hit must acquire
+/// the original release. A miss leaves the same item for the joined retry.
+#[verus_verify(spinoff_prover)]
+fn a_single_writer_drain_acquires_the_publication_or_preserves_it_for_retry() {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        let tracked mut producer_view;
+        let tracked mut consumer_view;
+        let tracked idle;
+        let tracked sent;
+    }
+    let (_queue, mut producer, consumer) = {
+        proof_with! { Ghost(true) => (Tracked(producer_view), Tracked(consumer_view), _, Tracked(idle)) }
+        SpmcQueue::<u64>::new_with_handles(2)
+    };
+    let accepted = {
+        proof_with! { Tracked(&mut producer_view) => Tracked(sent) }
+        producer.offer(39)
+    };
+    proof_decl! {
+        assert(accepted.is_ok());
+        let tracked publication = sent.tracked_unwrap();
+        assert(publication.ticket() == 0);
+        let ghost before = consumer_view@;
+        let tracked first;
+        let ghost observed;
+        let tracked next;
+        let tracked stop;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut consumer_view), Tracked(None), Tracked(idle), Tracked(None)
+                => (Tracked(first), _, _, Ghost(observed), Tracked(next), Tracked(stop))
+        }
+        consumer.drain(|_x: u64| {}, 1)
+    };
+    if count == 1 {
+        proof! {
+            let tracked item = first.tracked_borrow(0);
+            item.agrees_with(&publication);
+            assert(observed[0] == 39 && next.unwrap().published() == 1);
+            assert(consumer_view@.contains(publication.published_view()));
+        }
+        return;
+    }
+    proof_decl! {
+        assert(count == 0 && next.unwrap().published() == 0);
+        let tracked miss = stop.tracked_unwrap();
+        let tracked empty = miss.spsc_empty(&consumer, before, consumer_view@);
+        empty.excludes_visible(&publication, before);
+        assert(!before.contains(publication.published_view()));
+        ThreadView::join_contains(consumer_view@, producer_view@);
+        let tracked mut joined = consumer_view.join(producer_view);
+        let ghost ready = joined@;
+        ThreadView::contains_trans(ready, producer_view@, publication.published_view());
+        let tracked delivered;
+        let ghost items;
+        let tracked last;
+        let tracked halted;
+    }
+    let retried = {
+        proof_with! {
+            Tracked(&mut joined), Tracked(None), Tracked(next), Tracked(None)
+                => (Tracked(delivered), _, _, Ghost(items), Tracked(last), Tracked(halted))
+        }
+        consumer.drain(|_x: u64| {}, 1)
+    };
+    proof! {
+        if retried == 0 {
+            let tracked miss = halted.tracked_unwrap();
+            miss.spsc_empty(&consumer, ready, joined@).excludes_visible(&publication, ready);
+            assert(false);
+        }
+        delivered.tracked_borrow(0).agrees_with(&publication);
+        assert(count + retried == 1 && items[0] == 39);
+        assert(last.unwrap().published() == 1);
+    }
+}
+
+/// The cap belongs to the queue that supplies both handles. Once a
+/// producer checks out at the initial ticket, a two-item drain needs
+/// two consecutive claims to remove both visible items.
+#[verus_verify(spinoff_prover)]
+fn a_one_item_claim_cap_preserves_the_single_writers_visible_prefix() {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        let tracked idle;
+        let tracked mut view = ViewSeen::new();
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (_, Tracked(idle)) }
+        SpmcQueue::<u64>::new(2)
+    }
+    .with_max_consume_batch(1);
+    let consumer = queue.consumer();
+    proof! {
+        assert(consumer.max_consume_batch_spec() == 1);
+        queue.consumer_reservation(&consumer, idle.unwrap());
+    }
+    let attempt = {
+        proof_with! { Tracked(&mut view), Tracked(None) }
+        queue.try_producer()
+    };
+    if attempt.is_some() {
+        let mut writer = attempt.unwrap();
+        proof_decl! {
+            writer.attach_spsc_from_queue(&queue, view@);
+            let ghost start = writer.spsc_ticket();
+            let tracked first;
+            let tracked second;
+        }
+        let one = {
+            proof_with! { Tracked(&mut view) => Tracked(first) }
+            writer.offer(8)
+        };
+        proof_decl! { let ghost published = view@; }
+        let two = {
+            proof_with! { Tracked(&mut view) => Tracked(second) }
+            writer.offer(31)
+        };
+        proof_decl! {
+            assert(one.is_ok() && two.is_ok());
+            let tracked a = first.tracked_unwrap();
+            let tracked b = second.tracked_unwrap();
+            assert(a.ticket() == start && b.ticket() == start + 1);
+            let ghost ready = view@;
+            ThreadView::contains_trans(ready, published, a.published_view());
+            let tracked delivered;
+            let ghost items;
+            let tracked after;
+            let tracked stop;
+        }
+        let count = {
+            proof_with! {
+                Tracked(&mut view), Tracked(None), Tracked(idle), Tracked(None)
+                    => (Tracked(delivered), _, _, Ghost(items), Tracked(after), Tracked(stop))
+            }
+            consumer.drain(|_x: u64| {}, 2)
+        };
+        proof! {
+            assert(after.unwrap().published() == count as int);
+            if start == 0 {
+                if count < 2 {
+                    let tracked miss = stop.tracked_unwrap();
+                    let tracked empty = miss.spsc_empty(&consumer, ready, view@);
+                    if count == 0 {
+                        empty.excludes_visible(&a, ready);
+                    } else {
+                        empty.excludes_visible(&b, ready);
+                    }
+                    assert(false);
+                }
+                delivered.tracked_borrow(0).agrees_with(&a);
+                delivered.tracked_borrow(1).agrees_with(&b);
+                assert(count == 2 && items[0] == 8 && items[1] == 31);
+            }
+        }
     }
 }
 
@@ -2649,7 +2923,7 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
         }
     }
     let _cleared = {
-        proof_with! { Tracked(None) => (_, _) }
+        proof_with! { Tracked(None), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         consumer2.clear()
     };
 
@@ -2706,14 +2980,15 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
         pcons.drain_all(|_x: T| {})
     };
     let _pclr = {
-        proof_with! { Tracked(None) => (_, _) }
+        proof_with! { Tracked(None), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         pcons.clear()
     };
 }
 
-/// Two batches cross the successor link. The matching item stays at the head.
+/// A conditional drain retains its matching front. Clearing the same four visible
+/// tickets under one claim crosses each link and returns the checkout at ticket four.
 #[verus_verify(spinoff_prover)]
-fn a_reserved_drain_returns_the_visible_prefix_before_the_matching_ticket() {
+fn a_reserved_drain_returns_the_visible_prefix_before_the_matching_ticket(discard: bool) {
     proof_decl! {
         Multi::permits_shared_ownership();
         assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
@@ -2802,6 +3077,88 @@ fn a_reserved_drain_returns_the_visible_prefix_before_the_matching_ticket() {
         let tracked next;
         let tracked miss;
         let tracked hit;
+    }
+    if discard {
+        proof_decl! {
+            let tracked receipt;
+            let tracked returned;
+        }
+        let cleared = {
+            proof_with! {
+                Tracked(None), Tracked(Some((initial_idle.tracked_unwrap(), view))), Tracked(Some(&pubs)), Tracked(None)
+                    => (_, Tracked(receipt), Tracked(returned))
+            }
+            consumer.clear()
+        };
+        proof_decl! {
+            assert(cleared);
+            receipt.expose(&consumer, cleared);
+            assert(receipt.releases().contains_key(0usize));
+            assert(!receipt.releases().contains_key(1usize) && receipt.refused_queue().is_none());
+            assert(receipt.release_queue(0usize) == consumer.queue_id());
+            assert(receipt.acquired_at(0usize) < receipt.releases()[0usize].stamp());
+            let tracked batch = receipt.batch(0usize);
+            assert(batch.start == 0 && batch.before.contains(before));
+            let tracked release = batch.head.tracked_borrow();
+            session.bind_head_observation(&consumer, release);
+            session.head_position_budget_bound(create_open_invariant_credit(), &head, &budget, release, before);
+            assert(batch.end <= 4);
+            if batch.count < 4 {
+                assert(0 <= batch.end < 4);
+                assert(pubs.visible(&consumer, batch.end, before));
+                assert(false);
+            }
+            assert(batch.count == 4 && batch.end == 4);
+            assert(batch.vacant.unwrap().unavailable() && batch.vacant.unwrap().position() == Some(4int));
+            assert(receipt.releases()[0usize].spsc_progress().unwrap().0 == 4);
+            assert(receipt.release_view(0usize).contains(batch.after));
+            let tracked d0 = batch.multi.tracked_borrow(0);
+            session.bind_dequeue(&consumer, d0);
+            session.dequeued_matches_offer(create_open_invariant_credit(), d0, &r0, 11u64);
+            assert(d0.position() == 0 && batch.items[0] == 11u64);
+            assert(batch.after.contains(d0.published_view()));
+            let tracked d1 = batch.multi.tracked_borrow(1);
+            session.bind_dequeue(&consumer, d1);
+            session.dequeued_matches_offer(create_open_invariant_credit(), d1, &r1, 22u64);
+            assert(d1.position() == 1 && batch.items[1] == 22u64);
+            assert(batch.after.contains(d1.published_view()));
+            let tracked d2 = batch.multi.tracked_borrow(2);
+            session.bind_dequeue(&consumer, d2);
+            session.dequeued_matches_offer(create_open_invariant_credit(), d2, &r2, 33u64);
+            assert(d2.position() == 2 && batch.items[2] == 33u64);
+            assert(batch.after.contains(d2.published_view()));
+            let tracked d3 = batch.multi.tracked_borrow(3);
+            session.bind_dequeue(&consumer, d3);
+            session.dequeued_matches_offer(create_open_invariant_credit(), d3, &r3, 44u64);
+            assert(d3.position() == 3 && batch.items[3] == 44u64);
+            assert(batch.after.contains(d3.published_view()));
+            assert(!batch.multi.contains_key(4));
+            let tracked (idle, mut after) = returned.tracked_unwrap();
+            assert(idle.published() == 4 && after@.contains(batch.after));
+            session.consumer_head_ready_monotonic(&head, before, after@);
+            let ghost emptied = after@;
+            let tracked observation;
+            let tracked final_idle;
+            let tracked read;
+        }
+        let again = {
+            proof_with! {
+                Tracked(&mut after), Tracked(None), Tracked(Some(idle)), Tracked(None)
+                    => (_, _, Tracked(observation), Tracked(final_idle), Tracked(read))
+            }
+            consumer.poll()
+        };
+        proof! {
+            if again.is_some() {
+                let tracked read_head = observation.tracked_unwrap();
+                session.bind_head_observation(&consumer, &read_head);
+                session.head_position_budget_bound(create_open_invariant_credit(), &head, &budget, &read_head, emptied);
+                assert(false);
+            }
+            assert(again.is_none() && final_idle.unwrap().published() == 4);
+            assert(!read.busy() && read.unavailable() && read.position() == Some(4int));
+        }
+        return;
     }
     let count = {
         proof_with! {
@@ -3113,7 +3470,7 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
         consumer2.drain_all(|_x: u64| {})
     };
     let _clr = {
-        proof_with! { Tracked(Some(pass)) => (_, _) }
+        proof_with! { Tracked(Some(pass)), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         consumer.clear()
     };
 
@@ -3179,7 +3536,7 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
         pc.drain_all(|_x: T| {})
     };
     let _pclr = {
-        proof_with! { Tracked(None) => (_, _) }
+        proof_with! { Tracked(None), Tracked(None), Tracked(None), Tracked(None) => (_, _, _) }
         pc.clear()
     };
 }

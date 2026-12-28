@@ -10,8 +10,8 @@ makes it available to the next successful consumer.
 A regular operation releases its claim when its guard drops, or explicitly
 through `finish_consumer_lock_with_right` on normal return. A partition clear
 transfers the right into its acquired prefix. It acquires the full prefix before
-discarding any items and releases precisely the acquired claims on refusal or
-unwind. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
+discarding any items. On refusal, it releases precisely the acquired claims.
+Unwinding relies on the native guard's destructor. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
 verifies `discard_claimed` directly over `Core::sc_drain` across SPSC, live
 multi-producer, and bounded multi-producer protocols while keeping only the
 one-element slice and empty-guard disposal helpers trusted.
@@ -25,6 +25,28 @@ the timestamp of that claim. The store publishes a view covering the
 one acquired with the claim. On refusal these stores cover exactly
 the acquired prefix. On success they cover every queue.
 
+When clear succeeds, each claimed queue has one
+[discarded prefix](../../src/queues/verus/cleared.rs).
+Its first ticket is the head at acquisition. Its end is the head returned
+by the release. The discard callback receives exactly the items in that
+interval, in ticket order. Each dequeue identifies the publication of that
+item, even when two tickets carry equal values. A drain shorter than
+`u64::MAX` records an observation of an unpublished slot at the next ticket. The consumer
+cannot skip that slot and reach a later publication.
+
+A [checked caller](../../tests/unit/mpmc_consumer_client.rs) follows a
+reserved clear across a link. For a stationary single producer, the
+producer's next ticket bounds every discarded ticket. When the whole
+remaining interval fits in one drain and its publications are visible
+at entry, the discarded interval reaches that bound. For multiple
+producers, a visible publication at the stopping ticket rules out a
+short drain. A reservation alone leaves that slot unavailable.
+
+A [competing clear](../../tests/unit/queues/core/mp_custody.rs) on a
+second handle fails while the first consumer holds the claim. The
+refusal carries no discard. Once the first consumer releases its
+claim without reading, the next clear gets the original item.
+
 The [checked release](../../src/queues/consumer_claim.rs) consumes the
 claim's right. Both `discard_claimed` and the multi-consumer handle methods in
 [mpmc.rs](../../src/queues/queue/mpmc.rs) (`poll`, `peek_with`, `drain`,
@@ -35,12 +57,11 @@ empty guard, the unique-owner `Arc::get_mut` batch setter in
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs), and the native Drop
 hooks during unwinding remain trusted.
 
-A shared clear receipt is a tracked value that may be dropped. A body that
-takes the claim, loses it, and then returns a second refusal in its place
-still verifies, because nothing makes the claim itself owed back. The receipt
-shows that the clear it came from really drained, or was really refused after
-releasing exactly the claims taken before the refusal. It does not show that the
-claim of a refused attempt was never taken and lost.
+The shared proof accounts for the attempts in the returned receipt.
+Verus allows a tracked value to be dropped. A second attempt could
+supply a refusal after an unreported earlier attempt lost its claim.
+The shared receipt alone cannot rule out that extra attempt. A caller
+that retains the exclusive permission gets it back on every normal return.
 
 A multi-consumer clear drains the available FIFO prefix of each claimed
 queue. A single consumer repeats its drain until one takes no items.
@@ -65,8 +86,9 @@ implicit Drop execution during unwinding remain trusted in
 A growing multi-producer queue can issue a [linear permission](../../src/queues/consumer_claim.rs)
 at construction. It names the consumer flag's free write and the head recorded
 at that write. While a caller holds the permission, every multi-consumer handle,
-including a clone, needs it to win a claim. Clear requires the shared
-permission. A caller can give up the linear permission once
+including a clone, needs it to win a claim. An individual clear can use
+the permission and returns it at the end of the discarded prefix.
+A caller can give up the linear permission once
 to let every handle share access. Queues constructed for sharing start with
 that access.
 
@@ -121,6 +143,14 @@ multi-producer drain records the failed claim, an observed vacancy, or a
 matching stop item. A caller can collect visible publication receipts by
 position. While the consumer has exclusive access, these receipts rule
 out a vacancy within that prefix and identify the first stop item.
+
+The [single-writer caller](../../tests/unit/mpmc_consumer_client.rs) starts
+a drain with the consumer's own view. A hit returns the offered item and
+acquires its publication. A miss leaves the head in place. After joining
+the producer's view, the retry must take that item. A separate caller
+sets the claim limit to one before issuing handles. If the writer checks
+out at ticket zero, one drain takes the two visible items in order across
+that limit. The contract for acquiring the single producer permits refusal.
 
 When a predicate stops a drain, the consumer has acquired the release
 of the item it inspected. The stop receipt records that position, item and
