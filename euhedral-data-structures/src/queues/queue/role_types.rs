@@ -36,6 +36,8 @@ pub use single_consumer::{
 #[cfg(verus_keep_ghost)]
 pub use single_producer::SpscEnqueue;
 
+#[cfg(verus_keep_ghost)]
+use super::sink::TransferBound;
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::chunk::ReceiverFront;
 use crate::queues::chunk::spsc_ops_types::SpscActiveFront as ErasedSpscActiveFront;
@@ -604,6 +606,45 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         &&& right.matches(&self.arc().role_fields().consumer_flag())
     }
 
+}
+
+impl<T, S: SlotStorage<T>> Queue<T, Single, Single, S> {
+    /// Borrowing the single writer holds the source tail fixed through the transfer.
+    pub proof fn spsc_transfer_bound<'a>(
+        &self,
+        tracked writer: &'a Producer<T, Single, S>,
+        source: &Consumer<T, Single, S>,
+        writer_view: ThreadView,
+    ) -> (tracked bound: TransferBound<'a, T, S>)
+        requires
+            self.issued_producer(writer),
+            self.issued_consumer(source),
+            writer.spsc_attached_at(writer_view),
+        ensures
+            bound.matches_source(source),
+            bound.available() == (writer.spsc_ticket() - source.spsc_ticket()) as nat,
+            forall |i: int| #[trigger] bound.recorded_item(i)
+                == TransferBound::published_by(writer, source.spsc_ticket() + i),
+    {
+        Single::requires_exclusive_ownership();
+        writer.bind_custody();
+        writer.expose_spsc_attached(writer_view);
+        let tracked lease = writer.writer.borrow().tracked_borrow();
+        let ghost flag = writer.arc().role_fields().producer_flag();
+        let ghost role = writer.custody@.unwrap();
+        lease.valid_progress(flag.id(), role.stamp());
+        assert(writer.arc().writer_enrolled(writer.arc().spsc_writer_id()));
+        let tracked state = lease.borrow_progress();
+        let tracked bound = TransferBound {
+            recorder: Some((writer.enqueues.borrow(), Ghost(writer.spsc_registry()))),
+            writer: Some(state), cycle: None,
+            first: source.spsc_ticket(), end: state.writer()@.end,
+        };
+        bound.expose_source(source);
+        bound.expose_recorder(writer);
+        bound.expose_available();
+        bound
+    }
 }
 
 impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {

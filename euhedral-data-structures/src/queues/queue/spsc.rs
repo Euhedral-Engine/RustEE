@@ -10,7 +10,9 @@ use super::role_types::{
     SpscInspectTrace, SpscPeek,
 };
 #[cfg(verus_keep_ghost)]
-use super::sink::{SinkSpec, TransferTrace, sink_transferred, sink_transferred_from};
+use super::sink::{
+    SinkSpec, TransferBound, TransferTrace, sink_transferred, sink_transferred_from,
+};
 use super::{Consumer, Single, Sink, SlotStorage};
 #[cfg(verus_keep_ghost)]
 use super::{MpPublications, MpRead};
@@ -1811,18 +1813,21 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     /// Stops at an unavailable front item or a sink refusal. A refused item stays at the front.
     #[inline]
     #[verus_spec(count =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(bound): Tracked<Option<&TransferBound<T, S>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Ghost<TransferTrace<T, K>>,
                 Tracked<Option<SpscEmptyFront>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
+                Tracked<Option<MpRead<T, S>>>,
             )
         requires
             old(self).spsc_attached_at(old(view)@) || old(self).mp_attached_at(old(view)@),
             old(sink).sink_ready(old(view)@),
-            super::sink::sink_has_budget(old(sink), limit as nat),
+            bound matches Some(b) ==> b.matches_source(old(self)),
+            super::sink::sink_has_budget(old(sink), TransferBound::steps(bound, limit)),
         ensures
             final(self).same_handle_as(old(self)),
             final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
@@ -1831,7 +1836,23 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             final(self).carries_enrolled_reader(),
             final(view)@.contains(old(view)@),
             final(sink).sink_ready(final(view)@),
-            super::sink::sink_has_budget(final(sink), (limit - count) as nat),
+            out.1@.refused.is_some() ==> count < TransferBound::steps(bound, limit),
+            old(self).spsc_attached_at(old(view)@) && bound.is_some() ==> (
+                out.1@.refused matches Some((item, _, _)) ==> (
+                    bound.unwrap().recorded_item(count as int) matches Some(recorded)
+                    ==> item == recorded)
+            ),
+            out.5@.is_some() == (old(self).mp_attached_at(old(view)@) && out.1@.refused.is_some()),
+            out.5@ matches Some(read) ==> {
+                &&& read.issued_for(old(self), old(view)@, final(view)@)
+                &&& read.position() == Some(old(self).mp_consumed() + count as int)
+                &&& read.item() == Some(out.1@.refused.unwrap().0)
+                &&& !read.busy() && !read.unavailable()
+                &&& read.published_view() matches Some(release)
+                &&& out.1@.refused.unwrap().1.contains(release)
+            },
+            count <= TransferBound::steps(bound, limit),
+            super::sink::sink_has_budget(final(sink), (TransferBound::steps(bound, limit) - count) as nat),
             count <= limit,
             forall |i: int| 0 <= i < count as int ==>
                 final(view)@.contains((#[trigger] out.1@.step_views[i]).1),
@@ -1916,22 +1937,24 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let tracked out_empty;
             let tracked out_mp_deqs;
             let tracked out_mp_head;
+            let tracked rollback;
         }
         let count = {
             proof_with! {
-                Tracked(view) => (
+                Tracked(view), Tracked(bound) => (
                     Tracked(out_receipts),
                     Ghost(out_trace),
                     Ghost(_ins_trace),
                     Tracked(out_empty),
                     Tracked(out_mp_deqs),
                     Tracked(out_mp_head),
+                    Tracked(rollback),
                 )
             }
             self.drain_to_inspect(sink, |_| {}, limit)
         };
         proof_with! {
-            |= (Tracked(out_receipts), Ghost(out_trace), Tracked(out_empty), Tracked(out_mp_deqs), Tracked(out_mp_head))
+            |= (Tracked(out_receipts), Ghost(out_trace), Tracked(out_empty), Tracked(out_mp_deqs), Tracked(out_mp_head), Tracked(rollback))
         }
         count
     }
@@ -1941,7 +1964,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     #[inline]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(count =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(bound): Tracked<Option<&TransferBound<T, S>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Ghost<TransferTrace<T, K>>,
@@ -1949,11 +1973,13 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 Tracked<Option<SpscEmptyFront>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
+                Tracked<Option<MpRead<T, S>>>,
             )
         requires
             old(self).spsc_attached_at(old(view)@) || old(self).mp_attached_at(old(view)@),
             old(sink).sink_ready(old(view)@),
-            super::sink::sink_has_budget(old(sink), limit as nat),
+            bound matches Some(b) ==> b.matches_source(old(self)),
+            super::sink::sink_has_budget(old(sink), TransferBound::steps(bound, limit)),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(inspect, (x,))),
         ensures
             final(self).same_handle_as(old(self)),
@@ -1963,7 +1989,23 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             final(self).carries_enrolled_reader(),
             final(view)@.contains(old(view)@),
             final(sink).sink_ready(final(view)@),
-            super::sink::sink_has_budget(final(sink), (limit - count) as nat),
+            out.1@.refused.is_some() ==> count < TransferBound::steps(bound, limit),
+            old(self).spsc_attached_at(old(view)@) && bound.is_some() ==> (
+                out.1@.refused matches Some((item, _, _)) ==> (
+                    bound.unwrap().recorded_item(count as int) matches Some(recorded)
+                    ==> item == recorded)
+            ),
+            out.6@.is_some() == (old(self).mp_attached_at(old(view)@) && out.1@.refused.is_some()),
+            out.6@ matches Some(read) ==> {
+                &&& read.issued_for(old(self), old(view)@, final(view)@)
+                &&& read.position() == Some(old(self).mp_consumed() + count as int)
+                &&& read.item() == Some(out.1@.refused.unwrap().0)
+                &&& !read.busy() && !read.unavailable()
+                &&& read.published_view() matches Some(release)
+                &&& out.1@.refused.unwrap().1.contains(release)
+            },
+            count <= TransferBound::steps(bound, limit),
+            super::sink::sink_has_budget(final(sink), (TransferBound::steps(bound, limit) - count) as nat),
             count <= limit,
             forall |i: int| 0 <= i < count as int ==>
                 final(view)@.contains((#[trigger] out.1@.step_views[i]).1),
@@ -2063,6 +2105,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         limit: u64,
     ) -> u64 {
         proof_decl! {
+            if bound.is_some() {
+                let tracked b = bound.tracked_unwrap();
+                b.expose_source(self);
+            }
             use_type_invariant(&*self);
             self.bind_arc();
             self.bind_custody();
@@ -2111,11 +2157,12 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let tracked raw_empty;
             let tracked raw_mp_rcpts;
             let tracked raw_mp_head;
+            let tracked raw_rollback;
         }
         // SAFETY: as for `poll`.
         let count = unsafe {
             proof_with! {
-                Tracked(&mut active), Tracked(&mut reader_opt), Tracked(&mut *view)
+                Tracked(&mut active), Tracked(&mut reader_opt), Tracked(&mut *view), Tracked(bound)
                 => (
                     Tracked(raw_claims),
                     Ghost(trace),
@@ -2123,11 +2170,15 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     Tracked(raw_empty),
                     Tracked(raw_mp_rcpts),
                     Tracked(raw_mp_head),
+                    Tracked(raw_rollback),
                 )
             }
             self.core.sc_transfer(sink, &mut inspect, limit)
         };
         proof_decl! {
+            let tracked rollback = if raw_rollback.is_some() {
+                Some(MpRead::single(old(self), before, view@, base_pos + count as int, None, raw_rollback))
+            } else { None };
             let tracked out_phys = reader_opt.tracked_unwrap();
             if !is_spsc {
                 ThreadView::contains_trans(view@, before, out_phys@.seen);
@@ -2172,14 +2223,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 assert(wrapped_items =~= raw_items);
                 assert(sink_transferred(*old(sink), *sink, wrapped_items, trace));
             }
-            assert forall |i: int| 0 <= i < ins_trace.inspected.len() implies {
-                let ins = #[trigger] ins_trace.inspected[i];
-                call_ensures(ins.0, (&ins.1,), ())
-            } by {
-                let ghost ins = ins_trace.inspected[i];
-                let ghost v = choose |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ());
-                assert(v == &ins.1);
-            };
             let tracked wrapped_empty = if raw_empty.is_some() {
                 Some(SpscEmptyFront::wrap(raw_empty.tracked_unwrap()))
             } else {
@@ -2200,6 +2243,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 Tracked(wrapped_empty),
                 Tracked(wrapped_mp_deqs),
                 Tracked(wrapped_mp_head),
+                Tracked(rollback),
             )
         }
         count

@@ -249,6 +249,7 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
         ensures
             read.issued_for(consumer, before, after), !read.busy(), read.position() == Some(pos),
             read.unavailable() == vacant.is_some(),
+            read.published_view() == if let Some(pr) = published { Some(pr.1@.4) } else { None },
             read.item() == if let Some(pr) = published { Some(pr.1@.3) } else { None },
     {
         Self { refused: None, vacant, published }

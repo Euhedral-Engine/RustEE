@@ -146,6 +146,25 @@ the slot on normal acceptance. The cursor proof checks
 that a rollback of the tentative advance restores the ticket and preserves
 the completed count.
 
+The [source bound](../../src/queues/queue/sink/spec.rs) limits how
+many pushes a transfer can attempt. Borrowing the single writer fixes
+the end position. For a multi-producer source the caller can borrow
+the floor and retain producer credits. All other outstanding credits
+count toward the possible end, including a peer's unused share. A destination
+with a credit budget needs enough for the smaller of that remainder and
+the call's limit. With no fixed source bound, the caller must still cover the
+limit. A destination without a finite credit budget needs no such proof.
+
+The proof checks each actual source ticket before the sink call, including
+a final refusal. A transfer with a maximum limit can therefore start with
+credit for one push for the last source item and none for an empty
+source. A refused push leaves the source count unchanged for that
+item. If the single writer has the publication receipt for that ticket,
+the proof matches the inspected value to the receipt before rollback.
+For a multi-producer source the caller also receives the publication
+observed before the push. It identifies the rolled-back position even
+when adjacent items compare equal.
+
 A slot Acquire determines whether the current item is available. The
 consumer leaves a published front queued on `peek` or `peek_with` and
 removes it on `poll`. A drain takes the published prefix up to its limit.

@@ -732,6 +732,7 @@ euhedral-data-structures/src/queues/queue/role_types/single_consumer.rs SpscInsp
 euhedral-data-structures/src/queues/queue/role_types/single_consumer.rs SpscPeek objective
 euhedral-data-structures/src/queues/queue/sink.rs TransferStep objective
 euhedral-data-structures/src/queues/queue/sink.rs TransferTrace objective
+euhedral-data-structures/src/queues/queue/sink/spec.rs TransferBound objective
 euhedral-data-structures/src/queues/sp_access/native/spsc_words/consumer.rs BoundedHeadShell objective
 euhedral-data-structures/src/queues/sp_access/native/spsc_words/consumer.rs GrowingHeadShell objective
 euhedral-data-structures/src/queues/sp_access/native/spsc_words/consumer.rs SpscHeadCtx objective

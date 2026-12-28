@@ -7,7 +7,7 @@ mod trait_def;
 
 #[cfg(verus_keep_ghost)]
 pub use spec::{
-    mp_producer_transfer_published_views, mp_producer_transfer_publishes,
+    TransferBound, mp_producer_transfer_published_views, mp_producer_transfer_publishes,
     plain_queue_transfer_appends, producer_transfer_advances, producer_transfer_published_views,
     vec_deque_transfer_appends, vec_transfer_appends,
 };

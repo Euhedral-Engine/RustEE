@@ -52,7 +52,7 @@ use crate::queues::queue::sink::{SinkSpec, TransferTrace, sink_transferred};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
     ConsumerCursor as MpConsumerCursor, ConsumerHeadState, ConsumerHeadTok, HeadRead, LiveOptInv,
-    clone_publication, mp_entry_right_monotonic, visible_at,
+    clone_publication, mp_entry_right_monotonic, publication_budget_bound, visible_at,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt, StartBound};
@@ -80,6 +80,7 @@ use vstd::invariant::create_open_invariant_credit;
 use vstd::resource::frac_opt::Frac;
 
 use crate::queues::chunk::live_window_types::PubReceipt as ErasedPubReceipt;
+use crate::queues::erased_queue_types::TransferBound;
 
 verus! {
 
@@ -190,7 +191,6 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
     prior_items: Seq<T>,
     prior_states: Seq<K>,
     prior_views: Seq<(ThreadView, ThreadView)>,
-    prior_inspected: Seq<(I, T, I)>,
     new_ins: (I, T, I),
     iter_total: u64,
     total: u64,
@@ -207,7 +207,6 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
         total as int == iter_total as int + 1,
         prior_items.len() == iter_total as int,
         prior_views.len() == iter_total as int,
-        prior_inspected.len() == iter_total as int,
         after_view.contains(iter_view),
         after_view.contains(accepted_after),
         forall |i: int| 0 <= i < iter_total as int ==> iter_view.contains((#[trigger] prior_views[i]).1),
@@ -246,18 +245,6 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
             mp_receipts[iter_total as int].1@.3
         }),
         exists |v: &T| *v == new_ins.1 && #[trigger] call_ensures(orig_inspect, (v,), ()),
-        forall |i: int| 0 <= i < prior_inspected.len() ==> {
-            let ins = #[trigger] prior_inspected[i];
-            &&& ins.0 == if i == 0 { orig_inspect } else { prior_inspected[i - 1].2 }
-            &&& ins.0 == orig_inspect
-            &&& ins.2 == orig_inspect
-            &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
-            &&& (i < iter_total as int ==> ins.1 == (if mode is Spsc {
-                S::item(prior_claims[i].record().payload)
-            } else {
-                prior_mp_receipts[i].1@.3
-            }))
-        },
     ensures
         ({
             let new_item = if mode is Spsc {
@@ -268,7 +255,6 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
             let next_states = prior_states.push(new_sink);
             let next_views = prior_views.push((accepted_before, accepted_after));
             let next_items = prior_items.push(new_item);
-            let inspected = prior_inspected.push(new_ins);
             &&& sink_transferred(
                 orig_sink,
                 new_sink,
@@ -286,20 +272,6 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
                     mp_receipts[i].1@.3
                 }
             ))
-            &&& inspected.len() == total as int
-            &&& inspected[inspected.len() - 1].2 == orig_inspect
-            &&& (forall |i: int| 0 <= i < inspected.len() ==> {
-                let ins = #[trigger] inspected[i];
-                &&& ins.0 == if i == 0 { orig_inspect } else { inspected[i - 1].2 }
-                &&& ins.0 == orig_inspect
-                &&& ins.2 == orig_inspect
-                &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
-                &&& (i < total as int ==> ins.1 == (if mode is Spsc {
-                    S::item(claims[i].record().payload)
-                } else {
-                    mp_receipts[i].1@.3
-                }))
-            })
         }),
 {
     let new_item = if mode is Spsc {
@@ -337,10 +309,6 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
             }
         }
     };
-    extend_inspected_trace::<T, S, I>(
-        mode, orig_inspect, prior_inspected, new_ins,
-        iter_total, total, prior_claims, claims, prior_mp_receipts, mp_receipts, None,
-    );
 }
 
 #[cfg(verus_keep_ghost)]
@@ -400,106 +368,137 @@ proof fn sc_transfer_post_views_proof<T, S: SlotStorage<T>>(
 }
 
 #[cfg(verus_keep_ghost)]
-proof fn extend_inspected_trace<T, S: SlotStorage<T>, I: FnMut(&T)>(
-    mode: ConsumerMode,
-    orig_inspect: I,
-    prior_inspected: Seq<(I, T, I)>,
-    new_ins: (I, T, I),
-    iter_total: u64,
-    total: u64,
-    prior_claims: Map<int, SpscClaimed<S>>,
-    claims: Map<int, SpscClaimed<S>>,
-    prior_mp_receipts: Map<int, PubReceipt<T>>,
-    mp_receipts: Map<int, PubReceipt<T>>,
-    trace_refused: Option<(T, ThreadView, ThreadView)>,
+#[verifier::opaque]
+spec fn transfer_inspections<T, I: FnMut(&T)>(
+    inspect: I,
+    inspected: Seq<(I, T, I)>,
+    items: Seq<T>,
+    refused: Option<(T, ThreadView, ThreadView)>,
+) -> bool {
+    &&& inspected.len() == items.len() + if refused.is_some() { 1int } else { 0int }
+    &&& forall |i: int| 0 <= i < inspected.len() ==> {
+        let ins = #[trigger] inspected[i];
+        &&& ins.0 == if i == 0 { inspect } else { inspected[i - 1].2 }
+        &&& ins.0 == inspect
+        &&& ins.2 == inspect
+        &&& (i < items.len() ==> ins.1 == items[i])
+        &&& (i == items.len() ==> (refused matches Some((ri, _, _)) && ins.1 == ri))
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+proof fn start_transfer_inspections<T, I: FnMut(&T)>(inspect: I)
+    ensures transfer_inspections::<T, I>(inspect, Seq::empty(), Seq::empty(), None),
+{
+    reveal(transfer_inspections);
+}
+
+#[cfg(verus_keep_ghost)]
+#[verifier::spinoff_prover]
+proof fn extend_inspected_trace<T, I: FnMut(&T)>(
+    inspect: I,
+    prior: Seq<(I, T, I)>,
+    next: (I, T, I),
+    items: Seq<T>,
+    refused: Option<(T, ThreadView, ThreadView)>,
 )
     requires
-        prior_inspected.len() == iter_total as int,
-        new_ins.0 == orig_inspect,
-        new_ins.2 == orig_inspect,
-        exists |v: &T| *v == new_ins.1 && #[trigger] call_ensures(orig_inspect, (v,), ()),
-        forall |i: int| 0 <= i < prior_inspected.len() ==> {
-            let ins = #[trigger] prior_inspected[i];
-            &&& ins.0 == if i == 0 { orig_inspect } else { prior_inspected[i - 1].2 }
-            &&& ins.0 == orig_inspect
-            &&& ins.2 == orig_inspect
-            &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
-            &&& (i < iter_total as int ==> ins.1 == (if mode is Spsc {
-                S::item(prior_claims[i].record().payload)
-            } else {
-                prior_mp_receipts[i].1@.3
-            }))
+        transfer_inspections(inspect, prior, items, None),
+        forall |i: int| 0 <= i < prior.len() ==> {
+            let ins = #[trigger] prior[i];
+            call_ensures(ins.0, (&ins.1,), ())
         },
-        mode is Spsc ==> (forall |i: int| 0 <= i < iter_total as int ==> claims[i] == prior_claims[i]),
-        !(mode is Spsc) ==> (forall |i: int| 0 <= i < iter_total as int ==> mp_receipts[i] == prior_mp_receipts[i]),
-        match trace_refused {
-            None => {
-                &&& total as int == iter_total as int + 1
-                &&& new_ins.1 == (if mode is Spsc {
-                    S::item(claims[iter_total as int].record().payload)
-                } else {
-                    mp_receipts[iter_total as int].1@.3
-                })
-            }
-            Some((ri, _, _)) => {
-                &&& total == iter_total
-                &&& new_ins.1 == ri
-            }
-        },
+        next.0 == inspect,
+        next.2 == inspect,
+        exists |v: &T| *v == next.1 && #[trigger] call_ensures(inspect, (v,), ()),
+        refused matches Some((item, _, _)) ==> item == next.1,
     ensures
+        transfer_inspections(
+            inspect, prior.push(next), if refused.is_some() { items } else { items.push(next.1) }, refused,
+        ),
         ({
-            let inspected = prior_inspected.push(new_ins);
-            &&& inspected.len() == total as int + (if trace_refused.is_some() { 1int } else { 0int })
-            &&& inspected[inspected.len() - 1].2 == orig_inspect
-            &&& forall |i: int| 0 <= i < inspected.len() ==> {
+            let inspected = prior.push(next);
+            forall |i: int| 0 <= i < inspected.len() ==> {
                 let ins = #[trigger] inspected[i];
-                &&& ins.0 == if i == 0 { orig_inspect } else { inspected[i - 1].2 }
-                &&& ins.0 == orig_inspect
-                &&& ins.2 == orig_inspect
-                &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
-                &&& (i < total as int ==> ins.1 == (if mode is Spsc {
-                    S::item(claims[i].record().payload)
-                } else {
-                    mp_receipts[i].1@.3
-                }))
-                &&& (i == total as int ==> (trace_refused matches Some((ri, _, _)) && ins.1 == ri))
+                call_ensures(ins.0, (&ins.1,), ())
             }
         }),
 {
-    let inspected = prior_inspected.push(new_ins);
+    reveal(transfer_inspections);
+    let inspected = prior.push(next);
+    let accepted = if refused.is_some() { items } else { items.push(next.1) };
     assert forall |i: int| 0 <= i < inspected.len() implies ({
         let ins = #[trigger] inspected[i];
-        &&& ins.0 == if i == 0 { orig_inspect } else { inspected[i - 1].2 }
-        &&& ins.0 == orig_inspect
-        &&& ins.2 == orig_inspect
-        &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
+        &&& ins.0 == if i == 0 { inspect } else { inspected[i - 1].2 }
+        &&& ins.0 == inspect
+        &&& ins.2 == inspect
+        &&& call_ensures(ins.0, (&ins.1,), ())
+        &&& (i < accepted.len() ==> ins.1 == accepted[i])
+        &&& (i == accepted.len() ==> (refused matches Some((ri, _, _)) && ins.1 == ri))
+    }) by {
+        if i > 0 {
+            assert(inspected[i - 1] == prior[i - 1]);
+        }
+        if i < prior.len() {
+            assert(inspected[i] == prior[i]);
+            assert(accepted[i] == items[i]);
+        } else {
+            assert(i == prior.len());
+            assert(inspected[i] == next);
+            let v = choose |v: &T| *v == next.1 && #[trigger] call_ensures(inspect, (v,), ());
+            assert(v == &inspected[i].1);
+        }
+    };
+}
+
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) open spec fn inspected_prefix<T, S: SlotStorage<T>, I: FnMut(&T)>(
+    mode: ConsumerMode,
+    total: u64,
+    inspect: I,
+    inspected: Seq<(I, T, I)>,
+    refused: Option<(T, ThreadView, ThreadView)>,
+    claims: Map<int, SpscClaimed<S>>,
+    receipts: Map<int, PubReceipt<T>>,
+) -> bool {
+    forall |i: int| 0 <= i < inspected.len() ==> {
+        let ins = #[trigger] inspected[i];
+        &&& ins.0 == if i == 0 { inspect } else { inspected[i - 1].2 }
+        &&& ins.0 == inspect
+        &&& ins.2 == inspect
         &&& (i < total as int ==> ins.1 == (if mode is Spsc {
             S::item(claims[i].record().payload)
         } else {
-            mp_receipts[i].1@.3
+            receipts[i].1@.3
         }))
-        &&& (i == total as int ==> (trace_refused matches Some((ri, _, _)) && ins.1 == ri))
-    }) by {
-        if i < iter_total as int {
-            assert(inspected[i] == prior_inspected[i]);
-            if i > 0 {
-                assert(inspected[i - 1] == prior_inspected[i - 1]);
-            }
-            if mode is Spsc {
-                assert(claims[i] == prior_claims[i]);
-            } else {
-                assert(mp_receipts[i] == prior_mp_receipts[i]);
-            }
-        } else {
-            assert(i == iter_total as int);
-            assert(inspected[i] == new_ins);
-            if i > 0 {
-                assert(inspected[i - 1] == prior_inspected[i - 1]);
-            }
-            let ghost v = choose |v: &T| *v == new_ins.1 && #[trigger] call_ensures(orig_inspect, (v,), ());
-            assert(*v == inspected[i].1 && call_ensures(inspected[i].0, (v,), ()));
-        }
-    };
+        &&& (i == total as int ==> (refused matches Some((ri, _, _)) && ins.1 == ri))
+    }
+}
+
+// Match the accepted inspection prefix against the authenticated dequeue
+// records once. The optional final inspection belongs to the refused item.
+#[cfg(verus_keep_ghost)]
+#[verifier::spinoff_prover]
+proof fn finish_transfer_inspections<T, S: SlotStorage<T>, I: FnMut(&T)>(
+    mode: ConsumerMode,
+    total: u64,
+    inspect: I,
+    inspected: Seq<(I, T, I)>,
+    items: Seq<T>,
+    refused: Option<(T, ThreadView, ThreadView)>,
+    claims: Map<int, SpscClaimed<S>>,
+    receipts: Map<int, PubReceipt<T>>,
+)
+    requires
+        transfer_inspections(inspect, inspected, items, refused),
+        items =~= Seq::new(total as nat, |i: int|
+            if mode is Spsc { S::item(claims[i].record().payload) } else { receipts[i].1@.3 }
+        ),
+    ensures
+        inspected.len() == total as int + (if refused.is_some() { 1int } else { 0int }),
+        inspected_prefix::<T, S, I>(mode, total, inspect, inspected, refused, claims, receipts),
+{
+    reveal(transfer_inspections);
 }
 
 #[cfg(verus_keep_ghost)]
@@ -1217,10 +1216,15 @@ trait ScTransferSlotAttempt<T, S: SlotStorage<T>> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(claims): Tracked<&mut Map<int, SpscClaimed<S>>>,
         Tracked(mp_receipts): Tracked<&mut Map<int, ErasedPubReceipt<T>>>,
+        Tracked(bound): Tracked<Option<&TransferBound<T, S>>>,
+        Tracked(rollback): Tracked<&mut Map<(), ErasedPubReceipt<T>>>,
         Ghost(orig_published): Ghost<int>,
         Ghost(crossed): Ghost<bool>,
     ) -> (res: TransferAttemptResult<T, I>)
         requires
+            !old(rollback).contains_key(()),
+            bound matches Some(b) ==> b.bounds(core, orig_published),
+            *old(total) <= TransferBound::steps(bound, limit),
             *old(total) < limit,
             0 <= orig_published,
             0 <= core.slot_index(*old(head)) < core.ring_layout().slots(),
@@ -1255,7 +1259,7 @@ trait ScTransferSlotAttempt<T, S: SlotStorage<T>> {
                 ))
             },
             old(sink).sink_ready(old(view)@),
-            crate::queues::queue::sink::sink_has_budget(old(sink), (limit - *old(total)) as nat),
+            crate::queues::queue::sink::sink_has_budget(old(sink), (TransferBound::steps(bound, limit) - *old(total)) as nat),
             forall |x: &T| #[trigger] call_requires(*old(inspect), (x,)),
             core.consumer_mode() is Spsc ==> {
                 &&& (forall |i: int| #[trigger] old(claims).contains_key(i) <==> 0 <= i < *old(total) as int)
@@ -1277,6 +1281,21 @@ trait ScTransferSlotAttempt<T, S: SlotStorage<T>> {
             },
             !(core.consumer_mode() is LiveMp) ==> old(mp_receipts).dom().is_empty(),
         ensures
+            res.0 == 2u8 ==> *final(total) < TransferBound::steps(bound, limit),
+            core.consumer_mode() is Spsc && bound.is_some() ==> (
+                res.1@ matches TransferStep::Refused { refused_item, .. } ==> (
+                    bound.unwrap().recorded_item(*final(total) as int) matches Some(recorded)
+                    ==> refused_item == recorded)
+            ),
+            final(rollback).contains_key(()) == (core.consumer_mode() is LiveMp && res.0 == 2u8),
+            final(rollback).contains_key(()) ==> {
+                let r = final(rollback)[()];
+                &&& observations::pub_issued(r, core.mp_live_shared().constant().pub_log)
+                &&& r.1@.0 == orig_published + *final(total) as int
+                &&& res.1@ matches TransferStep::Refused { refused_item, refused_before, .. }
+                    && r.1@.3 == refused_item && refused_before.contains(r.1@.4)
+            },
+            *final(total) <= TransferBound::steps(bound, limit),
             final(view)@.contains(old(view)@),
             final(head_cursor).valid(),
             final(head_cursor).at(*final(head)),
@@ -1296,7 +1315,7 @@ trait ScTransferSlotAttempt<T, S: SlotStorage<T>> {
                     <= 2 * (orig_published + *final(total) as int)
             },
             final(sink).sink_ready(final(view)@),
-            crate::queues::queue::sink::sink_has_budget(final(sink), (limit - *final(total)) as nat),
+            crate::queues::queue::sink::sink_has_budget(final(sink), (TransferBound::steps(bound, limit) - *final(total)) as nat),
             forall |x: &T| #[trigger] call_requires(*final(inspect), (x,)),
             res.0 == 0u8 || res.0 == 1u8 || res.0 == 2u8 || res.0 == 3u8,
             crossed ==> res.0 != 0u8,
@@ -1596,9 +1615,14 @@ trait ScTransferStep<T, S: SlotStorage<T>> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(claims): Tracked<&mut Map<int, SpscClaimed<S>>>,
         Tracked(mp_receipts): Tracked<&mut Map<int, ErasedPubReceipt<T>>>,
+        Tracked(bound): Tracked<Option<&TransferBound<T, S>>>,
+        Tracked(rollback): Tracked<&mut Map<(), ErasedPubReceipt<T>>>,
         Ghost(orig_published): Ghost<int>,
     ) -> (res: TransferStepResult<T, I>)
         requires
+            !old(rollback).contains_key(()),
+            bound matches Some(b) ==> b.bounds(core, orig_published),
+            *old(total) <= TransferBound::steps(bound, limit),
             *old(total) < limit,
             0 <= orig_published,
             unified_consumer_active(core, *old(active), *old(reader), old(view)@, false),
@@ -1617,7 +1641,7 @@ trait ScTransferStep<T, S: SlotStorage<T>> {
                 2 * orig_published <= old(active).mp.unwrap().cursor.head_tok@.head_pos
                     <= 2 * (orig_published + *old(total) as int),
             old(sink).sink_ready(old(view)@),
-            crate::queues::queue::sink::sink_has_budget(old(sink), (limit - *old(total)) as nat),
+            crate::queues::queue::sink::sink_has_budget(old(sink), (TransferBound::steps(bound, limit) - *old(total)) as nat),
             forall |x: &T| #[trigger] call_requires(*old(inspect), (x,)),
             core.consumer_mode() is Spsc ==> {
                 &&& (forall |i: int| #[trigger] old(claims).contains_key(i) <==> 0 <= i < *old(total) as int)
@@ -1639,6 +1663,21 @@ trait ScTransferStep<T, S: SlotStorage<T>> {
             },
             !(core.consumer_mode() is LiveMp) ==> old(mp_receipts).dom().is_empty(),
         ensures
+            res.1@ is Refused ==> *final(total) < TransferBound::steps(bound, limit),
+            core.consumer_mode() is Spsc && bound.is_some() ==> (
+                res.1@ matches TransferStep::Refused { refused_item, .. } ==> (
+                    bound.unwrap().recorded_item(*final(total) as int) matches Some(recorded)
+                    ==> refused_item == recorded)
+            ),
+            final(rollback).contains_key(()) == (core.consumer_mode() is LiveMp && res.1@ is Refused),
+            final(rollback).contains_key(()) ==> {
+                let r = final(rollback)[()];
+                &&& observations::pub_issued(r, core.mp_live_shared().constant().pub_log)
+                &&& r.1@.0 == orig_published + *final(total) as int
+                &&& res.1@ matches TransferStep::Refused { refused_item, refused_before, .. }
+                    && r.1@.3 == refused_item && refused_before.contains(r.1@.4)
+            },
+            *final(total) <= TransferBound::steps(bound, limit),
             final(view)@.contains(old(view)@),
             final(head_cursor).valid(),
             final(head_cursor).at(*final(head)),
@@ -1658,7 +1697,7 @@ trait ScTransferStep<T, S: SlotStorage<T>> {
                     <= 2 * (orig_published + *final(total) as int)
             },
             final(sink).sink_ready(final(view)@),
-            crate::queues::queue::sink::sink_has_budget(final(sink), (limit - *final(total)) as nat),
+            crate::queues::queue::sink::sink_has_budget(final(sink), (TransferBound::steps(bound, limit) - *final(total)) as nat),
             forall |x: &T| #[trigger] call_requires(*final(inspect), (x,)),
             res.0 == (res.1@ is Accepted),
             res.0 ==> *final(total) == *old(total) + 1
@@ -3502,7 +3541,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[verus_spec(total =>
         with Tracked(active): Tracked<&mut UnifiedActiveFront<T, S>>,
             Tracked(reader): Tracked<&mut Option<PhysicalReader>>,
-            Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(bound): Tracked<Option<&TransferBound<T, S>>>
             -> out: (
                 Tracked<Map<int, SpscClaimed<S>>>,
                 Ghost<TransferTrace<T, K>>,
@@ -3510,6 +3550,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Tracked<Option<EmptyObservation>>,
                 Tracked<Map<int, PubReceipt<T>>>,
                 Tracked<Option<(HeadRead, StartBound)>>,
+                Tracked<Option<PubReceipt<T>>>,
             )
         requires
             unified_consumer_active(self, *old(active), *old(reader), old(view)@, false),
@@ -3520,7 +3561,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 old(active).mp.unwrap().cursor.head_tok@.head_pos
                     == 2 * old(active).mp.unwrap().cursor.head_tok@.gen_consumed,
             old(sink).sink_ready(old(view)@),
-            crate::queues::queue::sink::sink_has_budget(old(sink), limit as nat),
+            bound matches Some(b) ==> b.bounds(self, unified_front_ticket(self, *old(active), *old(reader))),
+            crate::queues::queue::sink::sink_has_budget(old(sink), TransferBound::steps(bound, limit)),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(inspect), (x,))),
         ensures
             final(view)@.contains(old(view)@),
@@ -3529,7 +3571,21 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             unified_front_ticket(self, *final(active), *final(reader))
                 == unified_front_ticket(self, *old(active), *old(reader)) + total as int,
             final(sink).sink_ready(final(view)@),
-            crate::queues::queue::sink::sink_has_budget(final(sink), (limit - total) as nat),
+            out.1@.refused.is_some() ==> total < TransferBound::steps(bound, limit),
+            self.consumer_mode() is Spsc && bound.is_some() ==> (
+                out.1@.refused matches Some((item, _, _)) ==> (
+                    bound.unwrap().recorded_item(total as int) matches Some(recorded)
+                    ==> item == recorded)
+            ),
+            out.6@.is_some() == (self.consumer_mode() is LiveMp && out.1@.refused.is_some()),
+            out.6@ matches Some(r) ==> {
+                &&& observations::pub_issued(r, self.mp_live_shared().constant().pub_log)
+                &&& r.1@.0 == unified_front_ticket(self, *old(active), *old(reader)) + total as int
+                &&& out.1@.refused matches Some((item, push, _))
+                    && r.1@.3 == item && push.contains(r.1@.4) && final(view)@.contains(r.1@.4)
+            },
+            total <= TransferBound::steps(bound, limit),
+            crate::queues::queue::sink::sink_has_budget(final(sink), (TransferBound::steps(bound, limit) - total) as nat),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(*final(inspect), (x,))),
             *final(inspect) == *old(inspect),
             self.consumer_mode() is Spsc ==> {
@@ -3606,18 +3662,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             (limit > 0 && unified_front_ready(self, *old(active), *old(reader)))
                 ==> (total > 0 || out.1@.refused.is_some()),
             out.2@.inspected.len() == total as int + (if out.1@.refused.is_some() { 1int } else { 0int }),
+            inspected_prefix::<T, S, I>(
+                self.consumer_mode(), total, *old(inspect), out.2@.inspected,
+                out.1@.refused, out.0@, out.4@,
+            ),
             forall |i: int| 0 <= i < out.2@.inspected.len() ==> {
                 let ins = #[trigger] out.2@.inspected[i];
-                &&& ins.0 == if i == 0 { *old(inspect) } else { out.2@.inspected[i - 1].2 }
-                &&& ins.0 == *old(inspect)
-                &&& ins.2 == *old(inspect)
-                &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
-                &&& (i < total as int ==> ins.1 == (if self.consumer_mode() is Spsc {
-                    S::item(out.0@[i].record().payload)
-                } else {
-                    out.4@[i].1@.3
-                }))
-                &&& (i == total as int ==> (out.1@.refused matches Some((ri, _, _)) && ins.1 == ri))
+                call_ensures(ins.0, (&ins.1,), ())
             },
         opens_invariants any
     )]
@@ -3643,6 +3694,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost mut trace_items = Seq::<T>::empty();
             let ghost mut trace_refused: Option<(T, ThreadView, ThreadView)> = None;
             let ghost mut inspected = Seq::<(I, T, I)>::empty();
+            start_transfer_inspections::<T, I>(orig_inspect);
+            // A single rollback slot, separate from the accepted dequeue receipts.
+            let tracked mut rollback: Map<(), PubReceipt<T>> = Map::tracked_empty();
             let tracked mut empty_obs: Option<EmptyObservation> = None;
             let tracked mut head_cursor;
             let ghost _head_sample;
@@ -3684,7 +3738,6 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 invariant_except_break
                     trace_refused.is_none(),
                     empty_obs.is_none(),
-                    inspected.len() == total as int,
                     total == 0 ==> unified_front_ready(self, *active, *reader) == orig_front_ready,
                     sink_transferred(
                         orig_sink,
@@ -3723,7 +3776,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             <= 2 * (orig_pub + total as int)
                     },
                     sink.sink_ready(view@),
-                    crate::queues::queue::sink::sink_has_budget(sink, (limit - total) as nat),
+                    bound matches Some(b) ==> b.bounds(self, orig_pub),
+                    total <= TransferBound::steps(bound, limit),
+                    crate::queues::queue::sink::sink_has_budget(sink, (TransferBound::steps(bound, limit) - total) as nat),
                     limit == 0 || (forall |x: &T| #[trigger] call_requires(*inspect, (x,))),
                     mode is Spsc ==> {
                         &&& (forall |i: int| #[trigger] claims.contains_key(i) <==> 0 <= i < total as int)
@@ -3749,24 +3804,28 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     trace_views.len() == total as int,
                     forall |i: int| 0 <= i < total as int ==>
                         view@.contains((#[trigger] trace_views[i]).1),
+                    trace_refused.is_some() ==> total < TransferBound::steps(bound, limit),
+                    mode is Spsc && bound.is_some() ==> (
+                        trace_refused matches Some((item, _, _)) ==> (
+                            bound.unwrap().recorded_item(total as int) matches Some(recorded)
+                            ==> item == recorded)
+                    ),
+                    rollback.contains_key(()) == (mode is LiveMp && trace_refused.is_some()),
+                    rollback.contains_key(()) ==> {
+                        let r = rollback[()];
+                        &&& observations::pub_issued(r, self.mp_live_shared().constant().pub_log)
+                        &&& r.1@.0 == orig_pub + total as int
+                        &&& trace_refused matches Some((item, push, _))
+                            && r.1@.3 == item && push.contains(r.1@.4) && view@.contains(r.1@.4)
+                    },
                     trace_refused matches Some((_, _, rv1)) ==> view@.contains(rv1),
                     trace_refused.is_some() ==> total < limit
                         && (mode is Spsc ==> reader.unwrap()@.republished),
-                    inspected.len() == total as int + (if trace_refused.is_some() { 1int } else { 0int }),
                     *inspect == orig_inspect,
-                    *inspect == if inspected.len() == 0 { orig_inspect } else { inspected[inspected.len() - 1].2 },
+                    transfer_inspections(orig_inspect, inspected, trace_items, trace_refused),
                     forall |i: int| 0 <= i < inspected.len() ==> {
                         let ins = #[trigger] inspected[i];
-                        &&& ins.0 == if i == 0 { orig_inspect } else { inspected[i - 1].2 }
-                        &&& ins.0 == orig_inspect
-                        &&& ins.2 == orig_inspect
-                        &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
-                        &&& (i < total as int ==> ins.1 == (if mode is Spsc {
-                            S::item(claims[i].record().payload)
-                        } else {
-                            mp_receipts[i].1@.3
-                        }))
-                        &&& (i == total as int ==> (trace_refused matches Some((ri, _, _)) && ins.1 == ri))
+                        call_ensures(ins.0, (&ins.1,), ())
                     },
                     empty_obs matches Some(e) ==> {
                         &&& mode is Spsc
@@ -3806,7 +3865,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         self, sink, inspect, &mut commit.head, &mut total, limit,
                         Tracked(&mut head_cursor), Tracked(&mut *active), Tracked(&mut *reader),
                         Tracked(&mut *view), Tracked(&mut claims), Tracked(&mut mp_receipts),
-                        Ghost(orig_pub),
+                        Tracked(bound), Tracked(&mut rollback), Ghost(orig_pub),
                     )
                 };
                 proof {
@@ -3839,10 +3898,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             };
                             sc_transfer_step_accepted_proof::<T, S, K, I>(
                                 mode, orig_sink, prev_sink, *sink, orig_inspect,
-                                prior_items, prior_states, prior_views, prior_inspected,
+                                prior_items, prior_states, prior_views,
                                 _step_ins@.unwrap(), iter_total, total,
                                 prior_claims, claims, prior_mp_receipts, mp_receipts,
                                 accepted_before, accepted_after, iter_view, view@,
+                            );
+                            extend_inspected_trace(
+                                orig_inspect, prior_inspected, _step_ins@.unwrap(), prior_items, None,
                             );
                             trace_states = prior_states.push(*sink);
                             trace_views = prior_views.push((accepted_before, accepted_after));
@@ -3860,9 +3922,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                                 refused_item, refused_before, refused_after,
                             );
                             trace_refused = Some((refused_item, refused_before, refused_after));
-                            extend_inspected_trace::<T, S, I>(
-                                mode, orig_inspect, prior_inspected, _step_ins@.unwrap(),
-                                iter_total, total, prior_claims, claims, prior_mp_receipts, mp_receipts, trace_refused,
+                            if rollback.contains_key(()) {
+                                let tracked r = rollback.tracked_borrow(());
+                                ThreadView::contains_trans(refused_after, refused_before, r.1@.4);
+                                ThreadView::contains_trans(view@, refused_after, r.1@.4);
+                            }
+                            extend_inspected_trace(
+                                orig_inspect, prior_inspected, _step_ins@.unwrap(), prior_items, trace_refused,
                             );
                             inspected = prior_inspected.push(_step_ins@.unwrap());
                         }
@@ -3928,9 +3994,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     ThreadView::contains_trans(view@, before_finish, mp_receipts[i].1@.4);
                 };
             }
+            if rollback.contains_key(()) {
+                let tracked r = rollback.tracked_borrow(());
+                ThreadView::contains_trans(view@, before_finish, r.1@.4);
+            }
             sc_transfer_post_views_proof::<T, S>(
                 mode, total, orig_view, before_finish, view@,
                 trace_items, trace_views, trace_refused, empty_obs, claims, mp_receipts,
+            );
+            finish_transfer_inspections::<T, S, I>(
+                mode, total, orig_inspect, inspected, trace_items, trace_refused, claims, mp_receipts,
             );
             sink.sink_ready_later(before_finish, view@);
             match mode {
@@ -3993,6 +4066,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 }
             }
         }
+        proof_decl! {
+            let tracked retained = if rollback.contains_key(()) {
+                Some(rollback.tracked_remove(()))
+            } else {
+                None
+            };
+        }
         proof_with! { |= (
             Tracked(claims),
             Ghost(TransferTrace { states: trace_states, step_views: trace_views, refused: trace_refused }),
@@ -4000,6 +4080,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(empty_obs),
             Tracked(mp_receipts),
             Tracked(out_mp_head),
+            Tracked(retained),
         ) }
         total
     }
@@ -4281,6 +4362,8 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
         _view: Tracked<&mut ViewSeen>,
         _claims: Tracked<&mut Map<int, SpscClaimed<S>>>,
         _mp_receipts: Tracked<&mut Map<int, ErasedPubReceipt<T>>>,
+        _bound: Tracked<Option<&TransferBound<T, S>>>,
+        _rollback: Tracked<&mut Map<(), ErasedPubReceipt<T>>>,
         _orig_published: Ghost<int>,
     ) -> TransferStepResult<T, I> {
         core.ring_config().slots_are_power_of_two();
@@ -4291,6 +4374,8 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
             let tracked view = _view.get();
             let tracked claims = _claims.get();
             let tracked mp_receipts = _mp_receipts.get();
+            let tracked bound = _bound.get();
+            let tracked rollback = _rollback.get();
             let ghost orig_pub = _orig_published@;
             let ghost start_view = view@;
             let ghost start_head = *head;
@@ -4311,6 +4396,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
         verus_exec_expr! {
             loop
                 invariant_except_break
+                    !rollback.contains_key(()),
                     *head == start_head,
                     *total == start_total,
                     *sink == start_sink,
@@ -4334,7 +4420,9 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
                             <= 2 * (orig_pub + *total as int)
                     },
                     sink.sink_ready(view@),
-                    crate::queues::queue::sink::sink_has_budget(sink, (limit - *total) as nat),
+                    *total <= TransferBound::steps(bound, limit),
+                    bound matches Some(b) ==> b.bounds(core, orig_pub),
+                    crate::queues::queue::sink::sink_has_budget(sink, (TransferBound::steps(bound, limit) - *total) as nat),
                     unified_front_ready(core, *active, *reader) == start_front_ready,
                     crossed ==> {
                         &&& !core.configuration().bounded_mode()
@@ -4398,7 +4486,9 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
                             <= 2 * (orig_pub + *total as int)
                     },
                     sink.sink_ready(view@),
-                    crate::queues::queue::sink::sink_has_budget(sink, (limit - *total) as nat),
+                    *total <= TransferBound::steps(bound, limit),
+                    bound matches Some(b) ==> b.bounds(core, orig_pub),
+                    crate::queues::queue::sink::sink_has_budget(sink, (TransferBound::steps(bound, limit) - *total) as nat),
                     forall |x: &T| #[trigger] call_requires(*inspect, (x,)),
                     result.0 == (result.1@ is Accepted),
                     result.0 ==> *total == start_total + 1
@@ -4458,6 +4548,20 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
                             && ins.2 == ins.0
                             && ins.1 == item
                     },
+                    result.1@ is Refused ==> *total < TransferBound::steps(bound, limit),
+                    mode is Spsc && bound.is_some() ==> (
+                        result.1@ matches TransferStep::Refused { refused_item, .. } ==> (
+                            bound.unwrap().recorded_item(*total as int) matches Some(recorded)
+                            ==> refused_item == recorded)
+                    ),
+                    rollback.contains_key(()) == (mode is LiveMp && result.1@ is Refused),
+                    rollback.contains_key(()) ==> {
+                        let r = rollback[()];
+                        &&& observations::pub_issued(r, core.mp_live_shared().constant().pub_log)
+                        &&& r.1@.0 == orig_pub + *total as int
+                        &&& result.1@ matches TransferStep::Refused { refused_item, refused_before, .. }
+                            && r.1@.3 == refused_item && refused_before.contains(r.1@.4)
+                    },
                     result.1@ matches TransferStep::Refused { refused_item, refused_before, refused_after } ==> {
                         &&& result.3@.is_none()
                         &&& (mode is Spsc ==> reader.unwrap()@.republished)
@@ -4481,7 +4585,7 @@ impl<T, S: SlotStorage<T>> ScTransferStep<T, S> for Core<T, S> {
                         core, sink, inspect, head, total, limit,
                         Tracked(&mut *head_cursor), Tracked(&mut *active), Tracked(&mut *reader),
                         Tracked(&mut *view), Tracked(&mut *claims), Tracked(&mut *mp_receipts),
-                        Ghost(orig_pub), Ghost(crossed),
+                        Tracked(bound), Tracked(&mut *rollback), Ghost(orig_pub), Ghost(crossed),
                     )
                 };
                 proof {
@@ -6030,6 +6134,8 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
         _view: Tracked<&mut ViewSeen>,
         _claims: Tracked<&mut Map<int, SpscClaimed<S>>>,
         _mp_receipts: Tracked<&mut Map<int, ErasedPubReceipt<T>>>,
+        _bound: Tracked<Option<&TransferBound<T, S>>>,
+        _rollback: Tracked<&mut Map<(), ErasedPubReceipt<T>>>,
         _orig_published: Ghost<int>,
         _crossed: Ghost<bool>,
     ) -> TransferAttemptResult<T, I> {
@@ -6040,6 +6146,8 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
             let tracked view = _view.get();
             let tracked claims = _claims.get();
             let tracked mp_receipts = _mp_receipts.get();
+            let tracked bound = _bound.get();
+            let tracked rollback = _rollback.get();
             let ghost orig_pub = _orig_published@;
             let ghost crossed = _crossed@;
             let ghost cur_total = *total;
@@ -6207,6 +6315,27 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
                             assert(false);
                         }
                     }
+                    if bound.is_some() {
+                        let tracked b = bound.tracked_unwrap();
+                        let tracked credit = create_open_invariant_credit();
+                        match mode {
+                            ConsumerMode::Spsc => {
+                                let tracked r = reader.tracked_borrow();
+                                assert(r@.ticket == orig_pub + *total as int + 1);
+                                core.claimed_before_writer(*b.writer.tracked_borrow(), r, credit);
+                            },
+                            ConsumerMode::LiveMp => {
+                                let tracked (floor, budget) = b.cycle.tracked_borrow();
+                                let tracked proto = core.borrow_mp_protocol();
+                                let tracked pub_read = &mp_h.tracked_borrow().meta.receipt;
+                                publication_budget_bound(proto.shared.borrow(), credit, *floor, *budget, pub_read);
+                                assert(pub_read.1@.0 == orig_pub + *total as int);
+                            },
+                            ConsumerMode::BoundedMp => { assert(false); },
+                        }
+                        b.permits_push(_limit, *total);
+                    }
+                    assert(*total < TransferBound::steps(bound, _limit));
                     let ghost ins_before = *inspect;
                     let ghost peeked_item: T;
                     let ghost ins_witness: &T;
@@ -6224,6 +6353,9 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
                                 S::spsc_parked_front_claim_facts(
                                     iter_slots, reg.id(), reader.unwrap()@.claim.unwrap(), view_ref@, hf.front,
                                 );
+                                if bound.is_some() {
+                                    bound.tracked_unwrap().check_recorded_item(&hf.front.claim, *total as int);
+                                }
                                 let tracked wl: Option<&AtomicPointsTo<S::MarkerWord>> = match &hf.word_loan {
                                     Some(w) => if w.bounded.is_some() {
                                         Some(w.bounded.tracked_borrow().borrow_point())
@@ -6479,6 +6611,12 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
                             ThreadView::contains_trans(after_push, before_push, spsc_tk_opt.unwrap().seen);
                             ThreadView::contains_trans(after_push, before_push, reader.unwrap()@.seen);
                         } else {
+                            let tracked tk = mp_tk_opt.tracked_borrow();
+                            ThreadView::contains_trans(before_push, tk.meta.seen, tk.meta.receipt.1@.4);
+                            let tracked proto = core.borrow_mp_protocol();
+                            rollback.tracked_insert((), clone_publication(
+                                proto.shared.borrow(), create_open_invariant_credit(), &tk.meta.receipt,
+                            ));
                             ThreadView::contains_trans(after_push, before_push, mp_tk_opt.unwrap().meta.seen);
                             ThreadView::contains_trans(after_push, before_push, mp_cursor_opt.unwrap().reader@.floor);
                         }

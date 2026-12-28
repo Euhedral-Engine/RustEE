@@ -853,6 +853,35 @@ proof fn chain_first_monotone<R: Objective, E: Objective, V>(
     }
 }
 
+/// A loaned item precedes the idle writer, including across a chain of chunks.
+pub(in crate::queues) proof fn claimed_before_writer<R: Objective, E: Objective, V>(
+    key: GrowingSpscKey<R, V>, parts: GrowingSpscParts<R, E, V>,
+)
+    requires
+        growing_spsc_valid(key, parts),
+        !parts.writer@.reserved,
+        parts.reader@.claimed(),
+    ensures parts.reader@.ticket <= parts.writer@.end,
+{
+    let rgen = parts.reader_meta@.generation;
+    let wgen = parts.writer_meta@.generation;
+    let rl = life_of(parts, rgen);
+    let wl = life_of(parts, wgen);
+    assert(growing_life_valid(key, parts, rgen));
+    assert(growing_life_valid(key, parts, wgen));
+    assert(parts.reader@.loaned());
+    assert(rl.hold() is Loaned);
+    assert(rl.state(rl.consumed) is Loaned);
+    if rgen < wgen {
+        let next = (rgen + 1) as nat;
+        assert(rl.frozen == Some(life_of(parts, next).key.first));
+        assert(rl.state(rl.frozen.unwrap()) is Linked);
+        assert(rl.consumed < rl.frozen.unwrap());
+        chain_first_monotone(key, parts, next, wgen);
+        assert(life_of(parts, next).key.first <= wl.key.first);
+    }
+}
+
 /// Orders `LINK` release views monotonically along the live chain of linked chunks.
 pub(in crate::queues) proof fn chain_link_views_monotone<R: Objective, E: Objective, V>(
     key: GrowingSpscKey<R, V>, parts: GrowingSpscParts<R, E, V>, lo: nat, hi: nat,
