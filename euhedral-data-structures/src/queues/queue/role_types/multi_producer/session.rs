@@ -19,8 +19,8 @@ use crate::queues::sp_access::verus::multi_producer::live::{
     enter_peer_observer as live_enter_peer_observer,
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
-    head_bound_order as live_head_bound_order, leave_observer as live_leave_observer,
-    reclaim_observer_share as live_reclaim_observer_share,
+    head_bound_order as live_head_bound_order, head_read_budget_upper_bound,
+    leave_observer as live_leave_observer, reclaim_observer_share as live_reclaim_observer_share,
     slide_cycle_floor_pair as live_slide_cycle_floor_pair,
     slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_budget_upper_bound,
 };
@@ -1081,6 +1081,27 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     {
         let tracked er = receipt.end_read.tracked_borrow();
         tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, er);
+    }
+
+    /// Bounds a head observation by the positions already reserved by producers.
+    pub proof fn head_position_budget_bound(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked head: &MpConsumerHead<T, S>,
+        tracked budget: &MpCycleBudget,
+        tracked observed: &MpHeadObservation,
+        view: ThreadView,
+    )
+        requires
+            self.consumer_head_ready(head, view),
+            self.owns_budget(budget),
+            self.head_observation_valid(observed),
+        ensures
+            observed.position() <= head.cycle_floor()
+                + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int),
+        opens_invariants [self.namespace()]
+    {
+        head_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, &observed.inner);
     }
 
     /// Advances a ready observer witness to any later thread view.

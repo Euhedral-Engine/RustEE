@@ -75,6 +75,118 @@ fn bounded_handles_share_access_with_later_consumers() {
     };
 }
 
+/// Keeping every producer credit rules out a ready slot on a fresh queue.
+#[verus_verify(spinoff_prover)]
+fn a_fresh_idle_poll_observes_the_vacant_first_slot() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        let tracked start;
+        let tracked idle;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(idle)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let consumer = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&consumer, idle.unwrap());
+        let tracked (session, budget, _obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_consumer(&queue, &consumer);
+        let ghost before = view@;
+        let tracked observed;
+        let tracked next;
+        let tracked read;
+    }
+    let item = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(idle), Tracked(None)
+                => (_, _, Tracked(observed), Tracked(next), Tracked(read))
+        }
+        consumer.poll()
+    };
+    proof! {
+        if item.is_some() {
+            let tracked release = observed.tracked_unwrap();
+            session.bind_head_observation(&consumer, &release);
+            session.head_position_budget_bound(create_open_invariant_credit(), &head, &budget, &release, before);
+            assert(false);
+        }
+        assert(item.is_none());
+        assert(next.unwrap().published() == 0);
+        assert(read.issued_for(&consumer, before, view@));
+        assert(read.position() == Some(0int));
+        assert(!read.busy() && read.unavailable());
+    }
+}
+
+/// An overlapping consumer may win the item or hold the claim while we read.
+#[verus_verify(spinoff_prover)]
+fn shared_reads_account_for_the_claim_and_the_observed_position() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+    }
+    let queue = {
+        proof_with! { Ghost(false) => (Tracked(start), _) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        let tracked (session, mut budget, obs, _head, mut view) =
+            queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let tracked offer;
+    }
+    let sent = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(offer) }
+        producer.offer(77u64)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        ThreadView::contains_refl(view@);
+        session.visible_offer(&consumer, &offer, 77u64, view@);
+        let ghost before = view@;
+        let tracked peek;
+    }
+    let seen = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(Some(&offer))
+                => (_, _, Tracked(peek))
+        }
+        consumer.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (y: u64) ensures y == *x { *x } })
+    };
+    proof_decl! {
+        assert(!(peek.busy() && peek.unavailable()));
+        assert(peek.issued_for(&consumer, before, view@));
+        assert(seen.is_none() == (peek.busy() || peek.unavailable()));
+        assert(peek.position() == Some(offer.slot_position()) ==> seen == Some(77u64));
+        session.visible_offer(&consumer, &offer, 77u64, view@);
+        let ghost after_peek = view@;
+        let tracked polled;
+        let tracked removed;
+    }
+    let taken = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(Some(&offer))
+                => (_, Tracked(removed), _, _, Tracked(polled))
+        }
+        consumer.poll()
+    };
+    proof! {
+        assert(!(polled.busy() && polled.unavailable()));
+        assert(taken.is_some() ==> polled.position() == Some(removed.unwrap().position()));
+        assert(polled.issued_for(&consumer, after_peek, view@));
+        assert(taken.is_none() == (polled.busy() || polled.unavailable()));
+        assert(polled.position() == Some(offer.slot_position()) ==> taken == Some(77u64));
+    }
+}
+
 /// Exercises growing & bounded `SpmcQueue` and `PointerSpmcQueue` multi-consumer operations:
 /// `with_max_consume_batch`, `max_consume_batch`, `poll`, explicit-turbofish `peek_with::<u64>`,
 /// `drain`, `drain_while` (strictly increasing tickets + `call_ensures` + stopped front witness),
@@ -152,7 +264,7 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
 
     // Non-blocking poll on consumer #1: if Some, ticket >= 0 and agrees with e0 when ticket == 0.
     let polled = {
-        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(d_poll_spsc), Tracked(_d_poll_mp), Tracked(_d_poll_head), _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(d_poll_spsc), Tracked(_d_poll_mp), Tracked(_d_poll_head), _, _) }
         consumer.poll()
     };
     proof! {
@@ -169,7 +281,7 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
     // Explicit single-type-arg turbofish peek_with::<u64> on cloned consumer #2.
     proof_decl! { let ghost peek_obs; }
     let peeked = {
-        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(peek_obs), _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(peek_obs), _, _) }
         consumer2
             .peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } })
     };
@@ -280,7 +392,7 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
     };
     proof_decl! { let tracked mut pc_view = pc_view.join(pp_view); let ghost _pobs; }
     let _ppeek = {
-        proof_with! { Tracked(&mut pc_view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(_pobs), _) }
+        proof_with! { Tracked(&mut pc_view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(_pobs), _, _) }
         pcons.peek_with::<bool>(verus_exec_expr! { |_x: &T| -> (res: bool) ensures res { true } })
     };
     let _pdr = {
@@ -382,7 +494,7 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
     let first = {
         proof_with! {
             Tracked(&mut view), Tracked(None), Tracked(initial_idle), Tracked(Some(&r0))
-                => (Ghost(first_seen), Tracked(peek_idle))
+                => (Ghost(first_seen), Tracked(peek_idle), _)
         }
         consumer
             .peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } })
@@ -406,7 +518,7 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
     let c0 = {
         proof_with! {
             Tracked(&mut view), Tracked(None), Tracked(peek_idle), Tracked(Some(&r0))
-                => (Tracked(_p_spsc), Tracked(p_deq_opt), Tracked(p_head_opt), Tracked(first_idle))
+                => (Tracked(_p_spsc), Tracked(p_deq_opt), Tracked(p_head_opt), Tracked(first_idle), _)
         }
         consumer.poll()
     };
@@ -447,7 +559,7 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
     let second = {
         proof_with! {
             Tracked(&mut view), Tracked(None), Tracked(first_idle), Tracked(Some(&r1))
-                => (_, Tracked(second_receipt), _, Tracked(second_idle))
+                => (_, Tracked(second_receipt), _, Tracked(second_idle), _)
         }
         consumer2.poll()
     };
@@ -514,7 +626,7 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
     // Explicit turbofish peek_with::<u64>, drain, drain_all, clear on MpmcQueue.
     proof_decl! { let ghost mp_peek_obs; }
     let mp_peeked = {
-        proof_with! { Tracked(&mut view), Tracked(Some(pass)), Tracked(None), Tracked(None) => (Ghost(mp_peek_obs), _) }
+        proof_with! { Tracked(&mut view), Tracked(Some(pass)), Tracked(None), Tracked(None) => (Ghost(mp_peek_obs), _, _) }
         consumer
             .peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } })
     };
@@ -559,7 +671,7 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
         bp.offer(77u64)
     };
     let _bpolled = {
-        proof_with! { Tracked(&mut bview), Tracked(None), Tracked(None), Tracked(None) => (_, _, _, _) }
+        proof_with! { Tracked(&mut bview), Tracked(None), Tracked(None), Tracked(None) => (_, _, _, _, _) }
         bc.poll()
     };
 
@@ -586,11 +698,11 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
         pp.offer(p1)
     };
     let _ppk = {
-        proof_with! { Tracked(&mut pview), Tracked(None), Tracked(None), Tracked(None) => (Ghost(_pp_obs), _) }
+        proof_with! { Tracked(&mut pview), Tracked(None), Tracked(None), Tracked(None) => (Ghost(_pp_obs), _, _) }
         pc.peek_with::<bool>(verus_exec_expr! { |_x: &T| -> (res: bool) ensures res { true } })
     };
     let _ppoll = {
-        proof_with! { Tracked(&mut pview), Tracked(None), Tracked(None), Tracked(None) => (_, _, _, _) }
+        proof_with! { Tracked(&mut pview), Tracked(None), Tracked(None), Tracked(None) => (_, _, _, _, _) }
         pc.poll()
     };
     let _pda = {
@@ -852,7 +964,7 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
         let tracked _dst_poll_head;
     }
     let dst_item = {
-        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_dst_poll_spsc), Tracked(dst_poll_mp), Tracked(_dst_poll_head), _) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_dst_poll_spsc), Tracked(dst_poll_mp), Tracked(_dst_poll_head), _, _) }
         dst_cons.poll()
     };
     proof! {

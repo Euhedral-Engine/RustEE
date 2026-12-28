@@ -741,6 +741,14 @@ trait ScPollSlotAttempt<T, S: SlotStorage<T>> {
                 && old(active).mp.unwrap().cursor.visible_front(core.mp_live_shared().constant(), old(view)@)
                 ==> res.0 == 1u8 || (res.0 == 0u8
                     && final(active).mp.unwrap().cursor.visible_front(core.mp_live_shared().constant(), final(view)@)),
+            core.consumer_mode() is LiveMp && res.0 == 2u8 ==> {
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(core.mp_live_shared().constant())
+                &&& read.position() == orig_pub
+                &&& read.observed_from() == old(view)@
+                &&& read.observed_at() == final(view)@
+            },
             (res.0 == 1u8) == res.1.is_some(),
             res.0 == 0u8 ==> {
                 &&& !core.configuration().bounded_mode()
@@ -910,6 +918,14 @@ trait ScPeekWithAttempt<T, S: SlotStorage<T>> {
                     && observations::pub_issued(h.meta.receipt, key.pub_log)
                     && h.meta.receipt.1@.0 == orig_pub
                     && h.meta.receipt.1@.3 == h.meta.item)
+            },
+            core.consumer_mode() is LiveMp && (res.0 matches Some(Err(_))) ==> {
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(core.mp_live_shared().constant())
+                &&& read.position() == orig_pub
+                &&& read.observed_from() == old(view)@
+                &&& read.observed_at() == final(view)@
             },
             res.0.is_none() == res.1.is_some(),
             core.consumer_mode() is Spsc ==> {
@@ -1959,6 +1975,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     == 2 * old(active).mp.unwrap().cursor.head_tok@.gen_consumed,
             self.consumer_mode() is BoundedMp ==> old(reader).unwrap()@.at_published_head(),
         ensures
+            self.consumer_mode() is LiveMp && result.is_none() ==> {
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(self.mp_live_shared().constant())
+                &&& read.position() == old(active).mp.unwrap().cursor.head_tok@.gen_consumed
+                &&& read.observed_from().contains(old(view)@)
+                &&& read.observed_at() == final(view)@
+            },
             self.consumer_mode() is LiveMp && old(active).mp.unwrap().cursor.visible_front(
                 self.mp_live_shared().constant(), old(view)@,
             ) ==> result.is_some(),
@@ -2153,6 +2177,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     view@.contains(after_load),
                     view@.contains(orig_view),
                 ensures
+                    mode is LiveMp && !_took ==> {
+                        let cursor = active.mp.unwrap().cursor;
+                        &&& cursor.vacancy matches Some(read)
+                        &&& read.observed(self.mp_live_shared().constant())
+                        &&& read.position() == orig_pub
+                        &&& read.observed_from().contains(orig_view)
+                        &&& read.observed_at() == view@
+                    },
                     visible ==> _took,
                     view@.contains(orig_view),
                     unified_consumer_active(self, *active, *reader, view@, false),
@@ -2277,7 +2309,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             active.mp.tracked_take();
                         mp_cursor_after_take = Some(cursor);
                         let tracked MpConsumerCursor {
-                            head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _,
+                            head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _, vacancy: _,
                         } = cursor;
                         mp_tok_opt = Some(head_tok);
                         mp_cursor_rest = Some((share, mp_rd, entry, give, head_chunk, gen_receipt));
@@ -2325,7 +2357,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         let tracked (share, mp_rd, entry, give, head_chunk, gen_receipt) =
                             mp_cursor_rest.tracked_unwrap();
                         let tracked new_cur = MpConsumerCursor {
-                            head_tok: mp_tok_opt.tracked_unwrap(), expected: None,
+                            head_tok: mp_tok_opt.tracked_unwrap(), expected: None, vacancy: None,
                             share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
                         };
                         mp_cursor_after_head_commit(
@@ -2634,6 +2666,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.consumer_mode() is BoundedMp ==> old(reader).unwrap()@.at_published_head(),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            self.consumer_mode() is LiveMp && result.is_err() ==> {
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(self.mp_live_shared().constant())
+                &&& read.position() == old(active).mp.unwrap().cursor.head_tok@.gen_consumed
+                &&& read.observed_from().contains(old(view)@)
+                &&& read.observed_at() == final(view)@
+            },
             self.consumer_mode() is LiveMp && old(active).mp.unwrap().cursor.visible_front(
                 self.mp_live_shared().constant(), old(view)@,
             ) ==> result.is_ok(),
@@ -2791,6 +2831,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     view@.contains(orig_view),
                     forall |x: &T| #[trigger] call_requires(orig_look, (x,)),
                 ensures
+                    mode is LiveMp && result.is_err() ==> {
+                        let cursor = active.mp.unwrap().cursor;
+                        &&& cursor.vacancy matches Some(read)
+                        &&& read.observed(self.mp_live_shared().constant())
+                        &&& read.position() == orig_pub
+                        &&& read.observed_from().contains(orig_view)
+                        &&& read.observed_at() == view@
+                    },
                     visible ==> result.is_ok(),
                     view@.contains(orig_view),
                     unified_consumer_active(self, *active, *reader, view@, false),
@@ -3254,7 +3302,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     mp_cursor_before_finish = Some(cursor);
                     mp_held_saved = held;
                     let tracked MpConsumerCursor {
-                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _,
+                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _, vacancy: _,
                     } = cursor;
                     mp_tok_opt = Some(head_tok);
                     mp_cursor_rest = Some((share, mp_rd, entry, give, head_chunk, gen_receipt));
@@ -3316,7 +3364,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let tracked (share, mp_rd, entry, give, head_chunk, gen_receipt) =
                         mp_cursor_rest.tracked_unwrap();
                     let tracked new_cur = MpConsumerCursor {
-                        head_tok: mp_tok_opt.tracked_unwrap(), expected: None,
+                        head_tok: mp_tok_opt.tracked_unwrap(), expected: None, vacancy: None,
                         share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
                     };
                     mp_cursor_after_head_commit(
@@ -3740,7 +3788,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     mp_cursor_before_finish = Some(cursor);
                     mp_held_saved = held;
                     let tracked MpConsumerCursor {
-                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _,
+                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _, vacancy: _,
                     } = cursor;
                     mp_tok_opt = Some(head_tok);
                     mp_cursor_rest = Some((share, mp_rd, entry, give, head_chunk, gen_receipt));
@@ -3807,7 +3855,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let tracked (share, mp_rd, entry, give, head_chunk, gen_receipt) =
                         mp_cursor_rest.tracked_unwrap();
                     let tracked new_cur = MpConsumerCursor {
-                        head_tok: mp_tok_opt.tracked_unwrap(), expected: None,
+                        head_tok: mp_tok_opt.tracked_unwrap(), expected: None, vacancy: None,
                         share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
                     };
                     mp_cursor_after_head_commit(

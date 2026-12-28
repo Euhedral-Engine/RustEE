@@ -153,3 +153,11 @@ rights must acquire the consumer and read the first slot as vacant. It
 returns the permission at position zero. [The bounded client](../../tests/unit/queues/core/mp_custody.rs)
 checks the slot observation as well as the returned permission. The normal
 shared pair permits every consumer to attempt a claim.
+
+A multi-producer read returns evidence for one observation. A failed claim
+records the held flag read by the compare-and-exchange. A vacant front
+records the Acquire load of the slot word in the generation covering the
+consumer's position. A hit carries the slot's publication receipt. The
+same position in a visible offer identifies its item. Retaining every
+producer credit on a fresh queue bounds the consumer head at zero, so a
+poll with the idle permission must observe a vacant first slot.

@@ -1,9 +1,14 @@
 // verus: proven
 //! Multi-producer and multi-consumer handle operations.
 
+#[cfg(verus_keep_ghost)]
+mod reads;
+
 use super::{Consumer, Multi, Queue, Role, SlotStorage};
 use crate::queues::core::consumer_lock;
 use crate::queues::core::trusted_drop::set_unique_core_max_consume_batch;
+#[cfg(verus_keep_ghost)]
+pub use reads::MpRead;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -366,12 +371,24 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 Tracked<Option<MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
                 Tracked<Option<McIdle>>,
+                Tracked<MpRead<T, S>>,
             )
         requires
             idle matches Some(token) ==> self.reserved_consumption(token),
             idle.is_none() ==> self.permits_shared(extra),
             front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
         ensures
+            self.mp_ready() ==> {
+                let read = out.4@;
+                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.item() == result
+                &&& read.busy() == read.position().is_none()
+                &&& !(read.busy() && read.unavailable())
+                &&& result.is_none() == (read.busy() || read.unavailable())
+                &&& (idle matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (front matches Some(offer) ==> read.position() == Some(offer.slot_position())
+                    ==> result.is_some() && result == offer.item())
+            },
             out.3@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& out.3@ matches Some(next)
@@ -401,6 +418,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     &&& out.1@ matches Some(deq)
                     &&& deq.matches_consumer(self)
                     &&& 0 <= deq.position()
+                    &&& out.4@.position() == Some(deq.position())
                     &&& deq.item() == v
                     &&& out.2@ matches Some(obs)
                     &&& obs.matches_consumer(self)
@@ -424,6 +442,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             let tracked mut exclusive;
             let tracked mut next = None;
             let tracked right_opt;
+            let tracked mut vacant = None;
+            let tracked mut published = None;
             let tracked _refused;
             let tracked mut out_spsc: Option<SpscDequeue<T, S>> = None;
             let tracked mut out_mp: Option<MpDequeue<T, S>> = None;
@@ -481,6 +501,18 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         );
                     }
                 }
+                if self.mp_ready() {
+                    if item.is_some() {
+                        let tracked proto = self.core.borrow_mp_protocol();
+                        published = Some(clone_publication(
+                            proto.shared.borrow(), create_open_invariant_credit(), raw_mp.tracked_borrow(),
+                        ));
+                    } else {
+                        let tracked read = active.mp.tracked_borrow_mut().cursor.vacancy.tracked_take();
+                        ThreadView::contains_trans(read.observed_from(), after_lock, orig_view);
+                        vacant = Some(read);
+                    }
+                }
                 ThreadView::contains_trans(after_poll, after_lock, claim@.2);
                 let tracked p1 = create_open_invariant_credit();
                 let tracked p2 = create_open_invariant_credit();
@@ -519,7 +551,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         } else {
             None
         };
-        proof_with! { |= (Tracked(out_spsc), Tracked(out_mp), Tracked(out_head), Tracked(next)) }
+        proof_decl! {
+            let tracked read = MpRead { refused: _refused, vacant, published };
+            read.expose(self, orig_view, view@);
+        }
+        proof_with! { |= (Tracked(out_spsc), Tracked(out_mp), Tracked(out_head), Tracked(next), Tracked(read)) }
         item
     }
 
@@ -531,13 +567,24 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             Tracked(extra): Tracked<Option<&Checkout>>,
             Tracked(idle): Tracked<Option<McIdle>>,
             Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
-            -> out: (Ghost<Option<T>>, Tracked<Option<McIdle>>)
+            -> out: (Ghost<Option<T>>, Tracked<Option<McIdle>>, Tracked<MpRead<T, S>>)
         requires
             idle matches Some(token) ==> self.reserved_consumption(token),
             idle.is_none() ==> self.permits_shared(extra),
             front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            self.mp_ready() ==> {
+                let read = out.2@;
+                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.item() == out.0@
+                &&& read.busy() == read.position().is_none()
+                &&& !(read.busy() && read.unavailable())
+                &&& out.0@.is_none() == (read.busy() || read.unavailable())
+                &&& (idle matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (front matches Some(offer) ==> read.position() == Some(offer.slot_position())
+                    ==> out.0@.is_some() && out.0@ == offer.item())
+            },
             out.1@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& out.1@ matches Some(next)
@@ -570,6 +617,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             let tracked mut exclusive;
             let tracked mut next = None;
             let tracked right_opt;
+            let tracked mut vacant = None;
+            let tracked mut published = None;
             let tracked _refused;
             let ghost mut obs: Option<T> = None;
         }
@@ -621,6 +670,18 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         );
                     }
                 }
+                if self.mp_ready() {
+                    if outcome.is_ok() {
+                        let tracked proto = self.core.borrow_mp_protocol();
+                        published = Some(clone_publication(
+                            proto.shared.borrow(), create_open_invariant_credit(), &active.mp.tracked_borrow().held.tracked_borrow().meta.receipt,
+                        ));
+                    } else {
+                        let tracked read = active.mp.tracked_borrow_mut().cursor.vacancy.tracked_take();
+                        ThreadView::contains_trans(read.observed_from(), after_lock, orig_view);
+                        vacant = Some(read);
+                    }
+                }
                 ThreadView::contains_trans(after_peek, after_lock, claim@.2);
                 if (&*self.core).consumer_mode() is LiveMp {
                     ThreadView::contains_trans(after_peek, after_lock, reader.unwrap()@.seen);
@@ -652,7 +713,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         } else {
             Err(look)
         };
-        proof_with! { |= (Ghost(obs), Tracked(next)) }
+        proof_decl! {
+            let tracked read = MpRead { refused: _refused, vacant, published };
+            read.expose(self, orig_view, view@);
+        }
+        proof_with! { |= (Ghost(obs), Tracked(next), Tracked(read)) }
         outcome
     }
 
@@ -664,13 +729,24 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             Tracked(extra): Tracked<Option<&Checkout>>,
             Tracked(idle): Tracked<Option<McIdle>>,
             Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
-            -> out: (Ghost<Option<T>>, Tracked<Option<McIdle>>)
+            -> out: (Ghost<Option<T>>, Tracked<Option<McIdle>>, Tracked<MpRead<T, S>>)
         requires
             idle matches Some(token) ==> self.reserved_consumption(token),
             idle.is_none() ==> self.permits_shared(extra),
             front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            self.mp_ready() ==> {
+                let read = out.2@;
+                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.item() == out.0@
+                &&& read.busy() == read.position().is_none()
+                &&& !(read.busy() && read.unavailable())
+                &&& out.0@.is_none() == (read.busy() || read.unavailable())
+                &&& (idle matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (front matches Some(offer) ==> read.position() == Some(offer.slot_position())
+                    ==> out.0@.is_some() && out.0@ == offer.item())
+            },
             out.1@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& out.1@ matches Some(next)
@@ -692,9 +768,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             let ghost orig_look = look;
             let ghost obs;
             let tracked next;
+            let tracked read;
         }
         let outcome = {
-            proof_with! { Tracked(view), Tracked(extra), Tracked(idle), Tracked(front) => (Ghost(obs), Tracked(next)) }
+            proof_with! { Tracked(view), Tracked(extra), Tracked(idle), Tracked(front) => (Ghost(obs), Tracked(next), Tracked(read)) }
             self.peek_with_inner(look)
         };
         proof_decl! {
@@ -709,7 +786,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 assert(*w == obs.unwrap() && call_ensures(orig_look, (w,), r));
             }
         }
-        proof_with! { |= (Ghost(obs), Tracked(next)) }
+        proof_with! { |= (Ghost(obs), Tracked(next), Tracked(read)) }
         result
     }
 

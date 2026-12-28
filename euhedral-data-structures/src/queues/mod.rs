@@ -130,6 +130,8 @@ pub use partitioned::{
 pub use partitioned::{PartitionedMpAccess, PartitionedMpHeads};
 pub use plain_queue::PlainQueue;
 #[cfg(verus_keep_ghost)]
+pub use queue::MpRead;
+#[cfg(verus_keep_ghost)]
 pub use queue::consumer_claims::ClearReceipt;
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/actual_arc_role_control.rs"]

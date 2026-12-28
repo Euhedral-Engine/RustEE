@@ -542,7 +542,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<T, S: LiveConsume<
                 successor, successor_stamp, key, (Some(original), Ghost(original)), consumer_share.id(), life, seen,
             );
         let tracked mut cursor = ConsumerCursor {
-            expected: None,
+            expected: None, vacancy: None,
             head_tok: consumer_tok,
             share: Some(consumer_share),
             reader,
@@ -1027,7 +1027,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<T, S: LiveConsum
                 key, (None, Ghost(original)), consumer_share.id(), life, seen,
             );
         let tracked mut cursor = ConsumerCursor {
-            expected: None,
+            expected: None, vacancy: None,
             head_tok: consumer_tok,
             share: Some(consumer_share),
             reader,

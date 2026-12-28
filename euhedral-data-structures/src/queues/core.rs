@@ -156,8 +156,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     )
                 ))
             }),
+            acquired == out.1@.is_none(),
             !acquired ==> (out.1@ matches Some(refusal)
-                && refusal.flag() == self.claim_flag() && refusal.cell() == self.claim_cell()),
+                && refusal.flag() == self.claim_flag() && refusal.cell() == self.claim_cell()
+                && refusal.attempted(old(view)@, final(view)@)),
         opens_invariants [claim_namespace()]
         no_unwind
     )]

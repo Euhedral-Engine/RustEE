@@ -27,6 +27,7 @@ use super::observations::{
 };
 use super::{MpQueueWords, ResizeClaim, ResizeSample, TailReservation};
 use crate::queues::chunk::front_selection::{FrontWord, Marker};
+use crate::queues::chunk::mp_consumer_window::MpVacancy;
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::returned::Payload;
 use crate::queues::chunk::successor::verus::{LinkPublication, StagedLink};
@@ -192,6 +193,7 @@ pub(in crate::queues) tracked struct ConsumerCursor<T, S: SlotStorage<T>> {
     pub tracked head_chunk: Option<PointsTo<*mut Chunk<T, S>>>,
     pub tracked gen_receipt: LiveGenReceipt<T, S>,
     pub tracked expected: Option<PubReceipt<T>>,
+    pub tracked vacancy: Option<MpVacancy<T, S>>,
 }
 
 impl<T, S: SlotStorage<T>> ConsumerCursor<T, S> {
@@ -2762,6 +2764,38 @@ pub(in crate::queues) proof fn observer_period_bounds<T, S: SlotStorage<T>>(
     }
 }
 
+/// Every recorded head is covered by a winning producer position.
+proof fn head_at_most_tail<T, S: SlotStorage<T>>(key: LiveKey<T, S>, state: LiveState<T, S>, head_stamp: nat)
+    requires
+        live_inv(key, state),
+        HeadRight::from_parts(state.head).positions().contains_key(head_stamp),
+    ensures
+        HeadRight::from_parts(state.head).positions()[head_stamp] <= state.tails@.positions()[state.tails@.tip()],
+{
+    reveal(live_inv);
+    let ghost head = HeadRight::from_parts(state.head);
+    state.tails@.positions_cover(state.tail);
+    head_covered_live_at(
+        state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int, head, head_stamp,
+    );
+    let covering = choose |t: nat| #![trigger state.tails@.positions()[t]]
+        head.positions()[head_stamp] <= state.tails@.positions()[t]
+        && view_covers_tail(
+            state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int,
+            head.word().hist().thread_view(head_stamp), t,
+        );
+    head_cover::view_covers_tail_seen(
+        state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int,
+        head.word().hist().thread_view(head_stamp), covering,
+    );
+    assert(state.tail.hist().contains_timestamp(covering));
+    assert(covering <= state.tails@.tip());
+    if covering < state.tails@.tip() {
+        assert(state.tails@.positions()[covering] < state.tails@.positions()[state.tails@.tip()]);
+    }
+    assert(head.positions()[head_stamp] <= state.tails@.positions()[state.tails@.tip()]);
+}
+
 /// Bounded refusal backward distance: `head_pos - tail_pos < TICKET_PERIOD - window`.
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn observer_bounded_refusal_bound<T, S: SlotStorage<T>>(
@@ -2787,26 +2821,7 @@ pub(in crate::queues) proof fn observer_bounded_refusal_bound<T, S: SlotStorage<
     let ghost floor = obs_floor(obs.token);
     let ghost w = obs_weight(obs.token);
     state.cycle_inst.observer_above_floor(id, floor, w, &state.cycle_tail, &state.cycle_floor, &state.cycle_active_seq, &obs.token);
-    state.tails@.positions_cover(state.tail);
-    head_covered_live_at(
-        state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int, head, head_stamp,
-    );
-    let covering = choose |t: nat| #![trigger state.tails@.positions()[t]]
-        head.positions()[head_stamp] <= state.tails@.positions()[t]
-        && view_covers_tail(
-            state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int,
-            head.word().hist().thread_view(head_stamp), t,
-        );
-    head_cover::view_covers_tail_seen(
-        state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int,
-        head.word().hist().thread_view(head_stamp), covering,
-    );
-    assert(state.tail.hist().contains_timestamp(covering));
-    assert(covering <= state.tails@.tip());
-    if covering < state.tails@.tip() {
-        assert(state.tails@.positions()[covering] < state.tails@.positions()[state.tails@.tip()]);
-    }
-    assert(head.positions()[head_stamp] <= state.tails@.positions()[state.tails@.tip()]);
+    head_at_most_tail(key, *state, head_stamp);
 }
 
 /// Spawn a peer observer from any active observer (at any `floor >= 0`, including post-slide `floor > 0`),
@@ -4282,6 +4297,43 @@ pub(in crate::queues) proof fn tail_read_budget_upper_bound<T, S: SlotStorage<T>
             assert(state.tails@.positions()[ts] < state.tails@.positions()[state.tails@.tip()]);
         }
         assert(tail_read.1@.1 <= state.cycle_tail.value());
+        parts = state.pack();
+    });
+}
+
+/// The outstanding budget also bounds every observation of the consumer head.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn head_read_budget_upper_bound<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>,
+    tracked credit: OpenInvariantCredit,
+    tracked floor_tok: &CycleFloorTok,
+    tracked budget: &CycleBudgetTok,
+    tracked head_read: &HeadRead,
+)
+    requires
+        floor_tok.id() == shared.constant().cycle_floor_id,
+        budget.instance_id() == shared.constant().cycle.id(),
+        observations::issued(*head_read, shared.constant().head_reads),
+    ensures
+        head_read.1@.1 <= floor_tok@
+            + (TICKET_PERIOD - 1 - shared.constant().words.window() - budget.count() as int),
+    opens_invariants [shared.namespace()]
+{
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        reveal(live_inv);
+        reveal(head_bounds_valid);
+        let tracked state = LiveState::unpack(parts);
+        state.cycle_floor_auth.agree(floor_tok);
+        state.cycle_inst.budget_tail_upper_bound(
+            budget.count(), &state.cycle_tail, &state.cycle_floor, budget,
+        );
+        let ghost head = HeadRight::from_parts(state.head);
+        observations::authenticate_word(
+            &state.head_reads, &state.head_reads_inst, head_read,
+            head.word(), head.positions(), head_read.1@.0.observation().seen,
+        );
+        head_at_most_tail(shared.constant(), state, head_read.1@.0.observation().stamp);
+        assert(head_read.1@.1 <= state.cycle_tail.value());
         parts = state.pack();
     });
 }

@@ -995,7 +995,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     give: _,
                     head_chunk: _,
                     gen_receipt: cur_gr,
-                    expected,
+                    expected, vacancy: _,
                 } = cur;
                 mp_expected = expected;
                 mp_tok_opt = Some(head_tok);
@@ -1264,7 +1264,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     give: Some(give),
                     head_chunk: Some(head_chunk),
                     gen_receipt: cur_gr,
-                    expected: mp_expected,
+                    expected: mp_expected, vacancy: None,
                 });
             }
         }

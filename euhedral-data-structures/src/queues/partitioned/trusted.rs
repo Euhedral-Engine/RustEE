@@ -928,7 +928,7 @@ impl PartitionOps for PartitionBridge {
             let tracked _mp_head;
         }
         let result = {
-            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deq), Tracked(_mp_deq), Tracked(_mp_head), _) }
+            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deq), Tracked(_mp_deq), Tracked(_mp_head), _, _) }
             consumer.poll()
         };
         proof! {
@@ -1008,7 +1008,7 @@ impl PartitionOps for PartitionBridge {
             let ghost read;
         }
         let value = {
-            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(read), _) }
+            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(read), _, _) }
             consumer.peek_with(look)
         };
         proof! {
@@ -1043,7 +1043,7 @@ impl PartitionOps for PartitionBridge {
         }
         let callback = look.take().unwrap();
         let outcome = {
-            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(read), _) }
+            proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(read), _, _) }
             consumer.peek_with_inner(callback)
         };
         let value = if outcome.is_ok() {

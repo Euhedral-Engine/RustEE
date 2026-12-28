@@ -1084,7 +1084,9 @@ impl QueueClaim {
                     )
                 )
             ),
-            !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()),
+            acquired == refused@.is_none(),
+            !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()
+                && refusal.attempted(old(view)@, final(view)@)),
         opens_invariants [self.namespace()]
         no_unwind
     {
@@ -1965,8 +1967,10 @@ impl QueueClaim {
                 )
             ))
         }),
+        acquired == out.1@.is_none(),
         !acquired ==> (out.1@ matches Some(refusal)
-            && refusal.flag() == claim.id() && refusal.cell() == claim.loc()),
+            && refusal.flag() == claim.id() && refusal.cell() == claim.loc()
+            && refusal.attempted(old(view)@, final(view)@)),
     opens_invariants [claim.namespace()]
     no_unwind
 )]

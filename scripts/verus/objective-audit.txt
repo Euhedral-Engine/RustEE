@@ -268,6 +268,7 @@ euhedral-data-structures/src/queues/chunk/bounded_consume/receipt/types.rs Tagge
 euhedral-data-structures/src/queues/chunk/bounded_consume/receipt/types.rs TaggedPollEvidence objective
 euhedral-data-structures/src/queues/chunk/bounded_offer.rs BoundedWrite objective
 euhedral-data-structures/src/queues/chunk/raw_owner.rs ChunkLease contains-negative
+euhedral-data-structures/src/queues/chunk/slot_link/mp_consumer_window.rs MpVacancy objective
 euhedral-data-structures/src/queues/consumer_claim.rs IdleWrite objective
 euhedral-data-structures/src/queues/consumer_claim.rs McIdle contains-negative
 euhedral-data-structures/src/queues/consumer_claim/receipt.rs FlagRefused objective
@@ -300,6 +301,7 @@ euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs DrainHis
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs PrefixDrain objective
 euhedral-data-structures/src/queues/queue/consumer_claims.rs ClearReceipt objective
+euhedral-data-structures/src/queues/queue/mpmc/reads.rs MpRead objective
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Claim contains-negative
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Progress objective
 euhedral-data-structures/src/queues/queue/role_types/multi_producer/session.rs MpConsumerHead objective

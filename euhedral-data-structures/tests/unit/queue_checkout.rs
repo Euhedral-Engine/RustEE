@@ -591,7 +591,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
     // Consume via public `Consumer::poll()` and replenish cycle budget when an item is returned.
     let c1 = {
         proof_with! {
-            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt), _)
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt), _, _)
         }
         consumer.poll()
     };
@@ -689,7 +689,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
         }
         let c2 = {
             proof_with! {
-                Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_c2_spsc), Tracked(c2_deq_opt), Tracked(head_obs2_opt), _)
+                Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_c2_spsc), Tracked(c2_deq_opt), Tracked(head_obs2_opt), _, _)
             }
             consumer.poll()
         };
@@ -825,7 +825,7 @@ fn external_mpmc_pointer_cycle_renewal_and_fifo_ordering<T: CompactPointer>(
     }
     let c1 = {
         proof_with! {
-            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt), _)
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt), _, _)
         }
         consumer.poll()
     };
