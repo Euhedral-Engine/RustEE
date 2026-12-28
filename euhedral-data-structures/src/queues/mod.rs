@@ -118,7 +118,7 @@ pub(in crate::queues) mod erased_queue_types {
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 pub use consumer_claim::{
-    Checkout, FlagRefused, FlagReleased, claim_namespace as consumer_claim_namespace,
+    Checkout, FlagRefused, FlagReleased, McIdle, claim_namespace as consumer_claim_namespace,
 };
 pub use partitioned::{
     Dispatch, DispatchHistory, PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue,
@@ -199,6 +199,7 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
         crate::queues::chunk::Chunk<u64, crate::queues::chunk::TaggedSlot<u64>>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::consumer_claim::McIdle as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::BoundedStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,

@@ -737,6 +737,10 @@ trait ScPollSlotAttempt<T, S: SlotStorage<T>> {
             crossed ==> res.0 != 0u8,
             core.consumer_mode() is BoundedMp ==> res.0 != 0u8,
             unified_front_ready(core, *old(active), *old(reader)) ==> res.0 == 1u8,
+            core.consumer_mode() is LiveMp
+                && old(active).mp.unwrap().cursor.visible_front(core.mp_live_shared().constant(), old(view)@)
+                ==> res.0 == 1u8 || (res.0 == 0u8
+                    && final(active).mp.unwrap().cursor.visible_front(core.mp_live_shared().constant(), final(view)@)),
             (res.0 == 1u8) == res.1.is_some(),
             res.0 == 0u8 ==> {
                 &&& !core.configuration().bounded_mode()
@@ -894,6 +898,19 @@ trait ScPeekWithAttempt<T, S: SlotStorage<T>> {
             unified_front_ticket(core, *final(active), *final(reader)) == orig_pub,
             crossed ==> res.0.is_some(),
             core.consumer_mode() is BoundedMp ==> res.0.is_some(),
+            core.consumer_mode() is LiveMp ==> {
+                let cur = old(active).mp.unwrap().cursor;
+                let key = core.mp_live_shared().constant();
+                &&& (cur.visible_front(key, old(view)@) ==>
+                    (res.0 matches Some(Ok(_))) || (res.0.is_none()
+                        && final(active).mp.unwrap().cursor.visible_front(key, final(view)@)))
+                &&& (res.0 matches Some(Ok(_)) ==> final(active).mp.unwrap().held matches Some(h)
+                    && res.2@ == Some(h.meta.item)
+                    && h.meta.pos == orig_pub
+                    && observations::pub_issued(h.meta.receipt, key.pub_log)
+                    && h.meta.receipt.1@.0 == orig_pub
+                    && h.meta.receipt.1@.3 == h.meta.item)
+            },
             res.0.is_none() == res.1.is_some(),
             core.consumer_mode() is Spsc ==> {
                 let fr = final(reader).unwrap();
@@ -1942,6 +1959,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     == 2 * old(active).mp.unwrap().cursor.head_tok@.gen_consumed,
             self.consumer_mode() is BoundedMp ==> old(reader).unwrap()@.at_published_head(),
         ensures
+            self.consumer_mode() is LiveMp && old(active).mp.unwrap().cursor.visible_front(
+                self.mp_live_shared().constant(), old(view)@,
+            ) ==> result.is_some(),
             final(view)@.contains(old(view)@),
             unified_consumer_active(self, *final(active), *final(reader), final(view)@, false),
             !unified_held_some(self, *final(active)),
@@ -2031,6 +2051,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             } else {
                 None
             };
+            let ghost visible = mode is LiveMp
+                && active.mp.unwrap().cursor.visible_front(self.mp_live_shared().constant(), view@);
             let ghost orig_view = view@;
             let ghost orig_pub = unified_front_ticket(self, *active, *reader);
             let ghost orig_reader = *reader;
@@ -2061,6 +2083,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         };
         proof_decl! {
             let ghost after_load = view@;
+            if visible {
+                ThreadView::contains_trans(after_load, orig_view, active.mp.unwrap().cursor.expected.unwrap().1@.4);
+            }
             unified_consumer_active_later(self, *active, *reader, orig_view, after_load, false);
             if mode is BoundedMp {
                 ThreadView::contains_trans(after_load, orig_view, reader.unwrap()@.seen);
@@ -2081,6 +2106,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         verus_exec_expr! {
             loop
                 invariant_except_break
+                    visible ==> mode is LiveMp,
+                    visible ==> active.mp.unwrap().cursor.visible_front(self.mp_live_shared().constant(), view@),
                     unified_consumer_active(self, *active, *reader, view@, false),
                     unified_front_ticket(self, *active, *reader) == orig_pub,
                     out_claim.is_none(),
@@ -2126,6 +2153,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     view@.contains(after_load),
                     view@.contains(orig_view),
                 ensures
+                    visible ==> _took,
                     view@.contains(orig_view),
                     unified_consumer_active(self, *active, *reader, view@, false),
                     !unified_held_some(self, *active),
@@ -2249,7 +2277,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             active.mp.tracked_take();
                         mp_cursor_after_take = Some(cursor);
                         let tracked MpConsumerCursor {
-                            head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
+                            head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _,
                         } = cursor;
                         mp_tok_opt = Some(head_tok);
                         mp_cursor_rest = Some((share, mp_rd, entry, give, head_chunk, gen_receipt));
@@ -2297,7 +2325,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         let tracked (share, mp_rd, entry, give, head_chunk, gen_receipt) =
                             mp_cursor_rest.tracked_unwrap();
                         let tracked new_cur = MpConsumerCursor {
-                            head_tok: mp_tok_opt.tracked_unwrap(),
+                            head_tok: mp_tok_opt.tracked_unwrap(), expected: None,
                             share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
                         };
                         mp_cursor_after_head_commit(
@@ -2606,6 +2634,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.consumer_mode() is BoundedMp ==> old(reader).unwrap()@.at_published_head(),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            self.consumer_mode() is LiveMp && old(active).mp.unwrap().cursor.visible_front(
+                self.mp_live_shared().constant(), old(view)@,
+            ) ==> result.is_ok(),
             final(view)@.contains(old(view)@),
             unified_consumer_active(self, *final(active), *final(reader), final(view)@, false),
             unified_front_ticket(self, *final(active), *final(reader))
@@ -2633,6 +2664,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& fr@.at_published_head()
                 &&& final(active).bmp_held.is_none()
             },
+            self.consumer_mode() is LiveMp && result.is_ok() ==> {
+                let front = final(active).mp.unwrap();
+                &&& front.held matches Some(h)
+                &&& observed@ == Some(h.meta.item)
+                &&& h.meta.pos == front.cursor.head_tok@.gen_consumed
+                &&& observations::pub_issued(h.meta.receipt, self.mp_live_shared().constant().pub_log)
+                &&& h.meta.receipt.1@.0 == h.meta.pos
+                &&& h.meta.receipt.1@.3 == h.meta.item
+            },
             observed@.is_some() == result.is_ok(),
             result matches Ok(r) ==> observed@ matches Some(item)
                 && (exists |v: &T| *v == item && #[trigger] call_ensures(look, (v,), r)),
@@ -2653,6 +2693,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             } else {
                 None
             };
+            let ghost visible = mode is LiveMp
+                && active.mp.unwrap().cursor.visible_front(self.mp_live_shared().constant(), view@);
             let ghost orig_view = view@;
             let ghost orig_pub = unified_front_ticket(self, *active, *reader);
             let ghost orig_reader = *reader;
@@ -2683,6 +2725,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         };
         proof_decl! {
             let ghost after_load = view@;
+            if visible {
+                ThreadView::contains_trans(after_load, orig_view, active.mp.unwrap().cursor.expected.unwrap().1@.4);
+            }
             unified_consumer_active_later(self, *active, *reader, orig_view, after_load, false);
             if mode is BoundedMp {
                 ThreadView::contains_trans(after_load, orig_view, reader.unwrap()@.seen);
@@ -2700,6 +2745,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         verus_exec_expr! {
             loop
                 invariant_except_break
+                    visible ==> mode is LiveMp,
+                    visible ==> active.mp.unwrap().cursor.visible_front(self.mp_live_shared().constant(), view@),
                     unified_consumer_active(self, *active, *reader, view@, false),
                     unified_front_ticket(self, *active, *reader) == orig_pub,
                     cur_look == orig_look,
@@ -2744,6 +2791,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     view@.contains(orig_view),
                     forall |x: &T| #[trigger] call_requires(orig_look, (x,)),
                 ensures
+                    visible ==> result.is_ok(),
                     view@.contains(orig_view),
                     unified_consumer_active(self, *active, *reader, view@, false),
                     unified_front_ticket(self, *active, *reader) == orig_pub,
@@ -2767,6 +2815,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         &&& fr@.ticket == orig_pub
                         &&& fr@.at_published_head()
                         &&& active.bmp_held.is_none()
+                    },
+                    self.consumer_mode() is LiveMp && result.is_ok() ==> {
+                        let front = active.mp.unwrap();
+                        &&& front.held matches Some(h)
+                        &&& out_obs == Some(h.meta.item)
+                        &&& h.meta.pos == front.cursor.head_tok@.gen_consumed
+                        &&& observations::pub_issued(h.meta.receipt, self.mp_live_shared().constant().pub_log)
+                        &&& h.meta.receipt.1@.0 == h.meta.pos
+                        &&& h.meta.receipt.1@.3 == h.meta.item
                     },
                     out_obs.is_some() == result.is_ok(),
                     result matches Ok(r) ==> out_obs matches Some(item)
@@ -3197,7 +3254,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     mp_cursor_before_finish = Some(cursor);
                     mp_held_saved = held;
                     let tracked MpConsumerCursor {
-                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
+                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _,
                     } = cursor;
                     mp_tok_opt = Some(head_tok);
                     mp_cursor_rest = Some((share, mp_rd, entry, give, head_chunk, gen_receipt));
@@ -3259,7 +3316,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let tracked (share, mp_rd, entry, give, head_chunk, gen_receipt) =
                         mp_cursor_rest.tracked_unwrap();
                     let tracked new_cur = MpConsumerCursor {
-                        head_tok: mp_tok_opt.tracked_unwrap(),
+                        head_tok: mp_tok_opt.tracked_unwrap(), expected: None,
                         share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
                     };
                     mp_cursor_after_head_commit(
@@ -3683,7 +3740,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     mp_cursor_before_finish = Some(cursor);
                     mp_held_saved = held;
                     let tracked MpConsumerCursor {
-                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
+                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _,
                     } = cursor;
                     mp_tok_opt = Some(head_tok);
                     mp_cursor_rest = Some((share, mp_rd, entry, give, head_chunk, gen_receipt));
@@ -3742,13 +3799,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         cursor: cursor_out,
                         held: held_out,
                     });
+                    assert(unified_front_ticket(self, *active, *reader) == orig_pub + total as int);
+                    assert(unified_consumer_active(self, *active, *reader, view@, false));
                 }
                 ConsumerMode::LiveMp => {
                     let tracked hr = head_read_opt.tracked_unwrap();
                     let tracked (share, mp_rd, entry, give, head_chunk, gen_receipt) =
                         mp_cursor_rest.tracked_unwrap();
                     let tracked new_cur = MpConsumerCursor {
-                        head_tok: mp_tok_opt.tracked_unwrap(),
+                        head_tok: mp_tok_opt.tracked_unwrap(), expected: None,
                         share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
                     };
                     mp_cursor_after_head_commit(
@@ -3761,6 +3820,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         held: mp_held_saved,
                     });
                     out_mp_head = Some((hr, head_bound.tracked_unwrap()));
+                    assert(unified_front_ticket(self, *active, *reader) == orig_pub + total as int);
+                    assert(unified_consumer_active(self, *active, *reader, view@, false));
                 }
                 ConsumerMode::BoundedMp => {
                     assert(false);
@@ -4622,6 +4683,9 @@ impl<T, S: SlotStorage<T>> ScPollSlotAttempt<T, S> for Core<T, S> {
                         });
                     } else {
                         let tracked fcur = out_mp_cursor.tracked_unwrap();
+                        if fcur.expected.is_some() && iter_view.contains(fcur.expected.unwrap().1@.4) {
+                            ThreadView::contains_trans(view@, iter_view, fcur.expected.unwrap().1@.4);
+                        }
                         active.mp = Some(MpActiveFront {
                             cursor: fcur,
                             held: None,
@@ -5087,6 +5151,9 @@ impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
                         });
                     } else {
                         let tracked fcur = out_mp_cursor.tracked_unwrap();
+                        if fcur.expected.is_some() && iter_view.contains(fcur.expected.unwrap().1@.4) {
+                            ThreadView::contains_trans(view@, iter_view, fcur.expected.unwrap().1@.4);
+                        }
                         active.mp = Some(MpActiveFront {
                             cursor: fcur,
                             held: None,

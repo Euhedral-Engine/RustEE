@@ -726,7 +726,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
     // 3. Checkout via Queue::new + try_consumer + attach_spsc_from_queue.
     proof_decl! { let tracked _gbirth; }
     let gqueue = {
-        proof_with! { => Tracked(_gbirth) }
+        proof_with! { Ghost(false) => (Tracked(_gbirth), _) }
         SpscQueue::<u64>::new(2)
     };
     proof_decl! { let tracked mut v = ViewSeen::new(); }

@@ -933,6 +933,7 @@ pub(in crate::queues::core) proof fn prepare_mp_growing_protocol<T, S: SlotStora
         give: Some(give),
         head_chunk: Some(front),
         gen_receipt: first_gen_receipt,
+        expected: None,
     };
     assert(mp_consumer_active(live_key, head_chunk_id, cursor, None, seen@, false));
     let tracked (consumer_park, phys_reader, cover) =
@@ -1134,6 +1135,7 @@ pub(in crate::queues::core) proof fn prepare_mp_bounded_protocol<T, S: SlotStora
         give: None,
         head_chunk: None,
         gen_receipt: first_gen_receipt,
+        expected: None,
     };
     assert(mp_consumer_active(live_key, head_chunk_id, cursor, None, seen@, false));
     let tracked (consumer_park, phys_reader, cover) =

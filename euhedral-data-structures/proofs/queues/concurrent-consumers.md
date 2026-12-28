@@ -35,7 +35,7 @@ empty guard, the unique-owner `Arc::get_mut` batch setter in
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs), and the native Drop
 hooks during unwinding remain trusted.
 
-A receipt is a tracked value, and a tracked value may be dropped. A body that
+A shared clear receipt is a tracked value that may be dropped. A body that
 takes the claim, loses it, and then returns a second refusal in its place
 still verifies, because nothing makes the claim itself owed back. The receipt
 shows that the clear it came from really drained, or was really refused after
@@ -59,6 +59,36 @@ across SPSC, MPSC, SPMC, and MPMC queues (both bounded and growing, and both
 `TaggedSlot<T>` and `PointerSlot<T>`). Exclusive `Core::drop` teardown and
 implicit Drop execution during unwinding remain trusted in
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs).
+
+## An idle consumer and a published front
+
+A growing multi-producer queue can issue a [linear permission](../../src/queues/consumer_claim.rs)
+at construction. It names the consumer flag's free write and the head recorded
+at that write. While a caller holds the permission, every multi-consumer handle,
+including a clone, needs it to win a claim. Clear and shared drain need the
+shared permission instead. A caller can give up the linear permission once
+to let every handle share access. Queues constructed for sharing start with
+that access.
+
+The claim's compare-and-exchange acquires the lease at the recorded head.
+A successful poll returns the permission at the next position. Peek and
+an empty poll return it at the same position. The permission controls
+consumption only. Producers can still race to reserve positions.
+
+A reservation orders the offers at the atomic update that wins the ticket.
+It leaves the front unavailable until the producer publishes the item. A
+consumer whose view covers the front offer's publication can use that
+[receipt](../../src/queues/queue/role_types/multi_producer/session.rs) to
+identify the exact item. If the slot is at a chunk boundary, the successor
+grant already covers publication of LINK. Seeing the successor item therefore
+also makes the link visible. Seeing LINK alone allows the consumer to reach
+the successor and find an empty slot without advancing its logical head.
+
+The [constructor client](../../tests/unit/mpmc_consumer_client.rs) makes four
+offers, peeks at the first item and polls the first two items through different
+handles. The argument uses the returned positions, the caller's accumulated
+view and the linear permission. It then offers another item and shares
+consumption before draining.
 
 ## Single-consumer head
 
@@ -116,3 +146,10 @@ multi-producer, and stationary bounded multi-producer protocols. Implicit Drop
 of `ConsumerLock`, `HeadCommit`, `BoundedHeadCommit`, and `Core` during unwind
 or final destruction lives in the pinned trusted module
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs).
+
+The bounded multi-producer pair can reserve the same permission at
+construction. A fresh read right excludes prior offers. A poll with both
+rights must acquire the consumer and read the first slot as vacant. It
+returns the permission at position zero. [The bounded client](../../tests/unit/queues/core/mp_custody.rs)
+checks the slot observation as well as the returned permission. The normal
+shared pair permits every consumer to attempt a claim.

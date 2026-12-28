@@ -271,7 +271,7 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
         &&& self.live_consumers_ready()
         &&& forall|i: int| #![trigger handles[i]] #![trigger views.dom().contains(i)] 0 <= i < handles.len() ==>
             views.dom().contains(i) && self.checkout_view().contains(views[i]@)
-                && (C::MULTI ==> handles[i].shared_handle())
+                && (C::MULTI ==> handles[i].shared_handle() && handles[i].permits_shared(None))
                 && (!C::MULTI ==> handles[i].droppable(views[i]@))
     }
 }
@@ -355,6 +355,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         &&& forall|i: int| 0 <= i < self.queues@.len() ==> {
             &&& (#[trigger] self.queues@[i]).producer_checkout_ready(ThreadView::empty())
             &&& self.queues@[i].consumer_checkout_ready(ThreadView::empty())
+            &&& self.queues@[i].shared_consumption()
             &&& self.queues@[i].requested_bounded_capacity().is_none()
             &&& (!P::MULTI ==> self.queues@[i].spsc_ready())
             &&& (P::MULTI ==> self.queues@[i].mp_ready())
@@ -391,6 +392,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 forall|i: int| 0 <= i < queues@.len() ==> {
                     &&& (#[trigger] queues@[i]).producer_checkout_ready(ThreadView::empty())
                     &&& queues@[i].consumer_checkout_ready(ThreadView::empty())
+                    &&& queues@[i].shared_consumption()
                     &&& queues@[i].requested_bounded_capacity().is_none()
                     &&& (!P::MULTI ==> queues@[i].spsc_ready())
                     &&& (P::MULTI ==> queues@[i].mp_ready())
@@ -482,6 +484,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 forall|i: int| 0 <= i < queues@.len() ==> {
                     &&& (#[trigger] queues@[i]).producer_checkout_ready(ThreadView::empty())
                     &&& queues@[i].consumer_checkout_ready(ThreadView::empty())
+                    &&& queues@[i].shared_consumption()
                     &&& queues@[i].requested_bounded_capacity().is_none()
                     &&& (!P::MULTI ==> queues@[i].spsc_ready())
                     &&& (P::MULTI ==> queues@[i].mp_ready())
@@ -793,8 +796,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 }
             };
             assert forall|i: int| 0 <= i < result.consumer_partitions().len() && C::MULTI implies
-                (#[trigger] result.consumer_partitions()[i]).shared_handle() by {
-                configured[i].consumer_origin(&result.consumer_partitions()[i]);
+                (#[trigger] result.consumer_partitions()[i]).shared_handle()
+                    && result.consumer_partitions()[i].permits_shared(None) by {
+                configured[i].issued_consumer_shared(&result.consumer_partitions()[i]);
             }
             if configured.no_duplicates() {
                 assert forall|i: int, j: int| 0 <= i < j < result.consumer_partitions().len() implies

@@ -12,11 +12,14 @@ use super::role_types::single_consumer::{
 };
 #[cfg(verus_keep_ghost)]
 use super::role_types::{
-    MpDequeue, MpHeadObservation, append_mp_dequeue_map, head_bound_order_in_core,
+    MpDequeue, MpHeadObservation, MpOfferReceipt, append_mp_dequeue_map, head_bound_order_in_core,
     wrap_mp_dequeue_map,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::consumer_claim::FlagReleased;
+use crate::queues::chunk::spsc_ops_types::SpscClaimed;
+use crate::queues::consumer_claim::Checkout;
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_claim::{FlagReleased, McIdle};
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::{BoundedHandleStart, GrowingStart};
 #[cfg(verus_keep_ghost)]
@@ -25,7 +28,9 @@ use crate::queues::erased_queue_types::{
     ErasedMcBatchState, ErasedMpDequeueMap, ErasedSpscDequeueMap,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::multi_producer::live::HeadRead;
+use crate::queues::sp_access::verus::multi_producer::live::{
+    HeadRead, authenticate_pub_unique, clone_publication,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::observations::{self, StartBound};
 #[cfg(verus_keep_ghost)]
@@ -37,6 +42,8 @@ use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -76,6 +83,68 @@ spec fn mp_batch_head_inv<T, S: SlotStorage<T>>(
     })
 }
 
+/// Join one claim's deliveries to earlier claims, retaining ticket and payload identity.
+#[cfg(verus_keep_ghost)]
+proof fn append_spsc_batch<T, S: SlotStorage<T>>(
+    tracked prior: &mut Map<int, SpscDequeue<T, S>>,
+    tracked raw: Map<int, SpscClaimed<S>>,
+    reg: InstanceId,
+    first: int,
+    base: int,
+    items: Seq<T>,
+)
+    requires
+        0 <= base,
+        0 <= first,
+        forall |i: int| #[trigger] old(prior).contains_key(i) <==> 0 <= i < first,
+        forall |i: int| 0 <= i < first ==> {
+            let d = #[trigger] old(prior)[i];
+            &&& d.registry() == reg
+            &&& 0 <= d.ticket()
+        },
+        forall |i: int, j: int| 0 <= i < j < first ==>
+            (#[trigger] old(prior)[i]).ticket() < (#[trigger] old(prior)[j]).ticket(),
+        first > 0 ==> old(prior)[first - 1].ticket() < base,
+        forall |i: int| #[trigger] raw.contains_key(i) <==> 0 <= i < items.len(),
+        forall |i: int| 0 <= i < items.len() ==> {
+            let c = #[trigger] raw[i];
+            &&& c.registry() == reg
+            &&& c.record().ticket == base + i
+            &&& S::item(c.record().payload) == items[i]
+        },
+    ensures
+        forall |i: int| #[trigger] final(prior).contains_key(i) <==> 0 <= i < first + items.len(),
+        forall |i: int| 0 <= i < first ==> final(prior)[i] == old(prior)[i],
+        forall |i: int| 0 <= i < items.len() ==> final(prior)[first + i].item() == items[i],
+        forall |i: int| 0 <= i < first + items.len() ==> {
+            let d = #[trigger] final(prior)[i];
+            &&& d.registry() == reg
+            &&& 0 <= d.ticket()
+        },
+        forall |i: int, j: int| 0 <= i < j < first + items.len() ==>
+            (#[trigger] final(prior)[i]).ticket() < (#[trigger] final(prior)[j]).ticket(),
+        first + items.len() > 0 ==> final(prior)[first + items.len() - 1].ticket() < base + items.len(),
+{
+    let tracked wrapped = wrap_dequeue_map(raw, items.len() as int, reg, base);
+    append_dequeue_map_increasing(prior, first, wrapped, items.len() as int, reg, base);
+    assert forall |i: int| 0 <= i < first + items.len() implies
+        0 <= (#[trigger] prior[i]).ticket() by {
+        if i < first {
+            assert(prior[i] == old(prior)[i]);
+        } else {
+            assert(prior[i] == wrapped[i - first]);
+        }
+    };
+    assert forall |i: int| 0 <= i < items.len() implies
+        prior[first + i].item() == items[i] by {
+        assert(prior[first + i] == wrapped[i]);
+        assert(S::item(raw[i].record().payload) == items[i]);
+    };
+    if items.len() != 0 {
+        assert(prior[first + items.len() - 1] == wrapped[items.len() - 1]);
+    }
+}
+
 /// Per-batch multi-consumer drain step kept in a `verus!` trait so `drain_while` carries no
 /// non-standard loop attributes in native builds.
 trait McDrainBatch<T, S: SlotStorage<T>> {
@@ -93,9 +162,11 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
         Tracked(spsc_deqs): Tracked<&mut ErasedSpscDequeueMap<T, S>>,
         Tracked(mp_deqs): Tracked<&mut ErasedMpDequeueMap<T, S>>,
         Tracked(state): Tracked<&mut ErasedMcBatchState>,
+        Tracked(extra): Tracked<Option<&Checkout>>,
         Ghost(orig_view): Ghost<ThreadView>,
     ) -> (out: (bool, Ghost<Seq<T>>, Ghost<Option<T>>))
         requires
+            consumer.permits_shared(extra),
             *old(total) < limit,
             old(view)@.contains(orig_view),
             forall |x: T| #[trigger] call_requires(*old(consume), (x,)),
@@ -149,7 +220,7 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
             forall |i: int| 0 <= i < out.1@.len() ==> {
                 let item = #[trigger] out.1@[i];
                 &&& call_ensures(*old(consume), (item,), ())
-                &&& (exists |v: &T| *v == item && #[trigger] call_ensures(*old(stop), (v,), false))
+                &&& call_ensures(*old(stop), (&item,), false)
             },
             out.2@ matches Some(stopped_item) ==> {
                 &&& !out.0
@@ -225,6 +296,9 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
             self.spsc_ready() ==> out.spsc_registry() == self.spsc_registry(),
             out.mp_ready() == self.mp_ready(),
             out.has_shared_checkout() == self.has_shared_checkout(),
+            out.shared_consumption() == self.shared_consumption(),
+            forall |idle: McIdle| #[trigger] out.reserved_consumption(idle)
+                == self.reserved_consumption(idle),
             forall |view: ThreadView| #[trigger] out.consumer_checkout_ready(view)
                 == self.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] out.producer_checkout_ready(view)
@@ -283,13 +357,32 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Returns `None` if the front item is unavailable or another consumer is active.
     #[inline]
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
             -> out: (
                 Tracked<Option<SpscDequeue<T, S>>>,
                 Tracked<Option<MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
+                Tracked<Option<McIdle>>,
             )
+        requires
+            idle matches Some(token) ==> self.reserved_consumption(token),
+            idle.is_none() ==> self.permits_shared(extra),
+            front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
         ensures
+            out.3@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& out.3@ matches Some(next)
+                &&& self.reserved_consumption(next)
+                &&& next.published() == token.published() + (if result.is_some() { 1int } else { 0int })
+                &&& (front matches Some(offer) ==> offer.slot_position() == token.published() ==> {
+                    &&& result.is_some()
+                    &&& result == offer.item()
+                    &&& out.1@.unwrap().position() == offer.slot_position()
+                })
+            },
             final(view)@.contains(old(view)@),
             self.spsc_ready() ==> (result.is_some() == out.0@.is_some()),
             !self.spsc_ready() ==> out.0@.is_none(),
@@ -327,6 +420,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             self.expose_ready_flags();
             (&*self.core).expose_consumer_mode();
             let ghost orig_view = view@;
+            self.expose_consumption(extra);
+            let tracked mut exclusive;
+            let tracked mut next = None;
             let tracked right_opt;
             let tracked _refused;
             let tracked mut out_spsc: Option<SpscDequeue<T, S>> = None;
@@ -334,7 +430,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             let tracked mut out_head: Option<MpHeadObservation> = None;
         }
         let acquired = {
-            proof_with! { Tracked(&mut *view), Tracked(None) => (Tracked(right_opt), Tracked(_refused)) }
+            proof_with! { Tracked(&mut *view), Tracked(extra), Tracked(idle), Tracked(None) => (Tracked(right_opt), Tracked(_refused), Tracked(exclusive)) }
             self.core.try_acquire_consumer_lock_at()
         };
         let item = if acquired {
@@ -348,6 +444,19 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let tracked (claim, mut op_view, Ghost(head_id), mut active, mut reader) =
                     (&*self.core).unpark_mc_active(right, c1, c2, c3, c4);
                 let ghost after_lock = op_view@;
+                let ghost orig_head = right.2.unwrap().physical()@.published;
+                if let Some(offer) = front {
+                    offer.expose_visible(self, orig_view);
+                    let tracked proto = self.core.borrow_mp_protocol();
+                    let tracked pr = clone_publication(
+                        proto.shared.borrow(), create_open_invariant_credit(), offer.pub_receipt.tracked_borrow(),
+                    );
+                    ThreadView::contains_trans(after_lock, orig_view, pr.1@.4);
+                    active.mp.tracked_borrow_mut().cursor.expected = Some(pr);
+                    if offer.slot_position() == orig_head {
+                        assert(active.mp.unwrap().cursor.visible_front(self.arc().mp_live_shared().constant(), after_lock));
+                    }
+                }
                 let tracked raw_claim;
                 let tracked _raw_empty;
                 let tracked raw_mp;
@@ -363,6 +472,15 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             };
             proof_decl! {
                 let ghost after_poll = op_view@;
+                if let Some(offer) = front {
+                    if offer.slot_position() == orig_head {
+                        let tracked proto = self.core.borrow_mp_protocol();
+                        authenticate_pub_unique(
+                            proto.shared.borrow(), create_open_invariant_credit(),
+                            raw_mp.tracked_borrow(), offer.pub_receipt.tracked_borrow(),
+                        );
+                    }
+                }
                 ThreadView::contains_trans(after_poll, after_lock, claim@.2);
                 let tracked p1 = create_open_invariant_credit();
                 let tracked p2 = create_open_invariant_credit();
@@ -374,10 +492,15 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let tracked _released;
             }
             {
-                proof_with! { Tracked(returned), Tracked(&mut *view) => Tracked(_released) }
+                proof_with! { Tracked(returned), Tracked(&mut *view), Tracked(&mut exclusive) => Tracked(_released) }
                 consumer_lock::finish_consumer_lock_with_right(lock);
             }
             proof_decl! {
+                if exclusive.is_some() {
+                    next = Some(McIdle::after_release(exclusive.tracked_unwrap(), *view, _released));
+                    assert(self.reserved_consumption(next.unwrap()));
+                    assert(next.unwrap().published() == orig_head + (if item.is_some() { 1int } else { 0int }));
+                }
                 ThreadView::contains_trans(view@, op_view@, after_poll);
                 ThreadView::contains_trans(view@, after_poll, after_lock);
                 ThreadView::contains_trans(view@, after_lock, orig_view);
@@ -396,7 +519,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         } else {
             None
         };
-        proof_with! { |= (Tracked(out_spsc), Tracked(out_mp), Tracked(out_head)) }
+        proof_with! { |= (Tracked(out_spsc), Tracked(out_mp), Tracked(out_head), Tracked(next)) }
         item
     }
 
@@ -404,14 +527,30 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// the front item is unavailable or another consumer is active.
     #[inline(always)]
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>
-            -> observed: Ghost<Option<T>>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
+            -> out: (Ghost<Option<T>>, Tracked<Option<McIdle>>)
         requires
+            idle matches Some(token) ==> self.reserved_consumption(token),
+            idle.is_none() ==> self.permits_shared(extra),
+            front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            out.1@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& out.1@ matches Some(next)
+                &&& self.reserved_consumption(next)
+                &&& next.published() == token.published()
+                &&& (front matches Some(offer) ==> offer.slot_position() == token.published() ==> {
+                    &&& out.0@.is_some()
+                    &&& out.0@ == offer.item()
+                })
+            },
             final(view)@.contains(old(view)@),
-            observed@.is_some() == result.is_ok(),
-            result matches Ok(r) ==> observed@ matches Some(item)
+            out.0@.is_some() == result.is_ok(),
+            result matches Ok(r) ==> out.0@ matches Some(item)
                 && (exists |v: &T| *v == item && #[trigger] call_ensures(look, (v,), r)),
             result matches Err(back) ==> back == look,
         opens_invariants any
@@ -424,14 +563,18 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             Multi::permits_shared_ownership();
             self.bind_arc();
             self.expose_mc_protocol();
+            self.expose_ready_flags();
             (&*self.core).expose_consumer_mode();
             let ghost orig_view = view@;
+            self.expose_consumption(extra);
+            let tracked mut exclusive;
+            let tracked mut next = None;
             let tracked right_opt;
             let tracked _refused;
             let ghost mut obs: Option<T> = None;
         }
         let acquired = {
-            proof_with! { Tracked(&mut *view), Tracked(None) => (Tracked(right_opt), Tracked(_refused)) }
+            proof_with! { Tracked(&mut *view), Tracked(extra), Tracked(idle), Tracked(None) => (Tracked(right_opt), Tracked(_refused), Tracked(exclusive)) }
             self.core.try_acquire_consumer_lock_at()
         };
         let outcome = if acquired {
@@ -445,6 +588,19 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let tracked (claim, mut op_view, Ghost(head_id), mut active, mut reader) =
                     (&*self.core).unpark_mc_active(right, c1, c2, c3, c4);
                 let ghost after_lock = op_view@;
+                let ghost orig_head = right.2.unwrap().physical()@.published;
+                if let Some(offer) = front {
+                    offer.expose_visible(self, orig_view);
+                    let tracked proto = self.core.borrow_mp_protocol();
+                    let tracked pr = clone_publication(
+                        proto.shared.borrow(), create_open_invariant_credit(), offer.pub_receipt.tracked_borrow(),
+                    );
+                    ThreadView::contains_trans(after_lock, orig_view, pr.1@.4);
+                    active.mp.tracked_borrow_mut().cursor.expected = Some(pr);
+                    if offer.slot_position() == orig_head {
+                        assert(active.mp.unwrap().cursor.visible_front(self.arc().mp_live_shared().constant(), after_lock));
+                    }
+                }
             }
             // SAFETY: `lock` keeps this caller the sole active consumer until released below.
             let outcome = unsafe {
@@ -456,6 +612,15 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             };
             proof_decl! {
                 let ghost after_peek = op_view@;
+                if let Some(offer) = front {
+                    if offer.slot_position() == orig_head {
+                        let tracked proto = self.core.borrow_mp_protocol();
+                        authenticate_pub_unique(
+                            proto.shared.borrow(), create_open_invariant_credit(),
+                            &active.mp.tracked_borrow().held.tracked_borrow().meta.receipt, offer.pub_receipt.tracked_borrow(),
+                        );
+                    }
+                }
                 ThreadView::contains_trans(after_peek, after_lock, claim@.2);
                 if (&*self.core).consumer_mode() is LiveMp {
                     ThreadView::contains_trans(after_peek, after_lock, reader.unwrap()@.seen);
@@ -470,10 +635,15 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let tracked _released;
             }
             {
-                proof_with! { Tracked(returned), Tracked(&mut *view) => Tracked(_released) }
+                proof_with! { Tracked(returned), Tracked(&mut *view), Tracked(&mut exclusive) => Tracked(_released) }
                 consumer_lock::finish_consumer_lock_with_right(lock);
             }
             proof_decl! {
+                if exclusive.is_some() {
+                    next = Some(McIdle::after_release(exclusive.tracked_unwrap(), *view, _released));
+                    assert(self.reserved_consumption(next.unwrap()));
+                    assert(next.unwrap().published() == orig_head);
+                }
                 ThreadView::contains_trans(view@, op_view@, after_peek);
                 ThreadView::contains_trans(view@, after_peek, after_lock);
                 ThreadView::contains_trans(view@, after_lock, orig_view);
@@ -482,7 +652,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         } else {
             Err(look)
         };
-        proof_with! { |= Ghost(obs) }
+        proof_with! { |= (Ghost(obs), Tracked(next)) }
         outcome
     }
 
@@ -490,14 +660,30 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Returns `None` if the front item is unavailable or another consumer is active.
     #[inline]
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>
-            -> observed: Ghost<Option<T>>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
+            -> out: (Ghost<Option<T>>, Tracked<Option<McIdle>>)
         requires
+            idle matches Some(token) ==> self.reserved_consumption(token),
+            idle.is_none() ==> self.permits_shared(extra),
+            front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            out.1@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& out.1@ matches Some(next)
+                &&& self.reserved_consumption(next)
+                &&& next.published() == token.published()
+                &&& (front matches Some(offer) ==> offer.slot_position() == token.published() ==> {
+                    &&& out.0@.is_some()
+                    &&& out.0@ == offer.item()
+                })
+            },
             final(view)@.contains(old(view)@),
-            observed@.is_some() == result.is_some(),
-            result matches Some(r) ==> observed@ matches Some(item)
+            out.0@.is_some() == result.is_some(),
+            result matches Some(r) ==> out.0@ matches Some(item)
                 && (exists |v: &T| *v == item && #[trigger] call_ensures(look, (v,), r)),
         opens_invariants any
     )]
@@ -505,9 +691,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         proof_decl! {
             let ghost orig_look = look;
             let ghost obs;
+            let tracked next;
         }
         let outcome = {
-            proof_with! { Tracked(view) => Ghost(obs) }
+            proof_with! { Tracked(view), Tracked(extra), Tracked(idle), Tracked(front) => (Ghost(obs), Tracked(next)) }
             self.peek_with_inner(look)
         };
         proof_decl! {
@@ -522,7 +709,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 assert(*w == obs.unwrap() && call_ensures(orig_look, (w,), r));
             }
         }
-        proof_with! { |= Ghost(obs) }
+        proof_with! { |= (Ghost(obs), Tracked(next)) }
         result
     }
 
@@ -531,7 +718,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Publishes progress at chunk crossings and when each batch ends.
     #[inline]
     #[verus_spec(total =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(extra): Tracked<Option<&Checkout>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
@@ -539,6 +726,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 Ghost<Seq<T>>,
             )
         requires
+            self.permits_shared(extra),
             limit == 0 || (forall |x: T| #[trigger] call_requires(consume, (x,))),
         ensures
             final(view)@.contains(old(view)@),
@@ -593,7 +781,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         let never_stop = verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
         let total = {
             proof_with! {
-                Tracked(view) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items), Ghost(_stopped))
+                Tracked(view), Tracked(extra) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items), Ghost(_stopped))
             }
             self.drain_while(consume, never_stop, limit)
         };
@@ -604,7 +792,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// [`drain`](Self::drain) without a limit.
     #[inline]
     #[verus_spec(total =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(extra): Tracked<Option<&Checkout>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
@@ -612,6 +800,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 Ghost<Seq<T>>,
             )
         requires
+            self.permits_shared(extra),
             forall |x: T| #[trigger] call_requires(consume, (x,)),
         ensures
             final(view)@.contains(old(view)@),
@@ -663,7 +852,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         }
         let total = {
             proof_with! {
-                Tracked(view) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items))
+                Tracked(view), Tracked(extra) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items))
             }
             self.drain(consume, u64::MAX)
         };
@@ -675,7 +864,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// leaving it queued.
     #[inline]
     #[verus_spec(total =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(extra): Tracked<Option<&Checkout>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
@@ -684,6 +873,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 Ghost<Option<T>>,
             )
         requires
+            self.permits_shared(extra),
             limit == 0 || (forall |x: T| #[trigger] call_requires(consume, (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(stop, (x,))),
         ensures
@@ -750,7 +940,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         }
         let total = {
             proof_with! {
-                Tracked(view) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item))
+                Tracked(view), Tracked(extra) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item))
             }
             self.drain_while_mut(&mut consume, &mut stop, limit)
         };
@@ -762,7 +952,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     #[inline(always)]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(total =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(extra): Tracked<Option<&Checkout>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
@@ -771,6 +961,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 Ghost<Option<T>>,
             )
         requires
+            self.permits_shared(extra),
             limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
         ensures
@@ -851,6 +1042,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 invariant_except_break
                     stopped_item.is_none(),
                 invariant
+                    self.permits_shared(extra),
                     total <= limit,
                     view@.contains(orig_view),
                     *consume == orig_consume,
@@ -921,6 +1113,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     Tracked(&mut spsc_deqs),
                     Tracked(&mut mp_deqs),
                     Tracked(&mut batch_state),
+                    Tracked(extra),
                     Ghost(orig_view),
                 );
                 proof {
@@ -944,8 +1137,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                             assert(items[i] == bi);
                             assert(prev_consume == orig_consume && prev_stop == orig_stop);
                             assert(call_ensures(prev_consume, (bi,), ()));
-                            let ghost v = choose |v: &T| *v == bi && #[trigger] call_ensures(prev_stop, (v,), false);
-                            assert(v == &bi);
+                            assert(call_ensures(prev_stop, (&bi,), false));
                             assert(call_ensures(orig_stop, (&items[i],), false));
                         }
                     };
@@ -1006,6 +1198,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
         _spsc_deqs: Tracked<&mut ErasedSpscDequeueMap<T, S>>,
         _mp_deqs: Tracked<&mut ErasedMpDequeueMap<T, S>>,
         _state: Tracked<&mut ErasedMcBatchState>,
+        _extra: Tracked<Option<&Checkout>>,
         _orig_view: Ghost<ThreadView>,
     ) -> (bool, Ghost<Seq<T>>, Ghost<Option<T>>) {
         proof_decl! {
@@ -1013,6 +1206,8 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             let tracked spsc_deqs = _spsc_deqs.get();
             let tracked mp_deqs = _mp_deqs.get();
             let tracked state = _state.get();
+            let tracked extra = _extra.get();
+            consumer.expose_consumption(extra);
             let ghost orig_view = _orig_view@;
             let ghost start_view = view@;
             let ghost prev_total = *total;
@@ -1029,11 +1224,12 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                 Some(rel) => Some(rel),
                 None => None,
             };
+            let tracked mut exclusive;
             let tracked right_opt;
             let tracked _refused;
         }
         let acquired = {
-            proof_with! { Tracked(&mut *view), Tracked(prev_rel_ref) => (Tracked(right_opt), Tracked(_refused)) }
+            proof_with! { Tracked(&mut *view), Tracked(extra), Tracked(None), Tracked(prev_rel_ref) => (Tracked(right_opt), Tracked(_refused), Tracked(exclusive)) }
             consumer.core.try_acquire_consumer_lock_at()
         };
         if !acquired {
@@ -1106,7 +1302,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             let tracked rel;
         }
         {
-            proof_with! { Tracked(returned), Tracked(&mut *view) => Tracked(rel) }
+            proof_with! { Tracked(returned), Tracked(&mut *view), Tracked(&mut exclusive) => Tracked(rel) }
             consumer_lock::finish_consumer_lock_with_right(lock);
         }
         proof_decl! {
@@ -1119,14 +1315,15 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             assert forall |i: int| 0 <= i < batch_items.len() implies {
                 let item = #[trigger] batch_items[i];
                 &&& call_ensures(orig_consume, (item,), ())
-                &&& (exists |v: &T| *v == item && #[trigger] call_ensures(orig_stop, (v,), false))
+                &&& call_ensures(orig_stop, (&item,), false)
             } by {
                 let ghost d = drain_trace.deliveries[i];
                 let ghost c = drain_trace.checked[i];
                 assert(batch_items[i] == d.1 && c.1 == d.1 && !c.2);
                 assert(d.0 == orig_consume && c.0 == orig_stop);
                 let ghost v = choose |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), false);
-                assert(*v == batch_items[i] && call_ensures(orig_stop, (v,), false));
+                assert(v == &batch_items[i]);
+                assert(call_ensures(orig_stop, (&batch_items[i],), false));
             };
             let ghost batch_stopped: Option<T> = if drain_trace.checked.len() == drained as int + 1 {
                 Some(drain_trace.checked[drained as int].1)
@@ -1136,34 +1333,12 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             if consumer.spsc_ready() {
                 consumer.bind_spsc_ready();
                 let ghost reg = consumer.spsc_registry();
-                let tracked wrapped = wrap_dequeue_map(batch_claims, drained as int, reg, batch_base);
-                append_dequeue_map_increasing(
-                    spsc_deqs, prev_total as int, wrapped, drained as int, reg, batch_base,
-                );
-                assert forall |i: int| 0 <= i < *total as int implies
-                    0 <= (#[trigger] spsc_deqs[i]).ticket() by {
-                    if i < prev_total as int {
-                        assert(spsc_deqs[i] == old_spsc_deqs[i]);
-                    } else {
-                        let j = i - prev_total as int;
-                        assert(spsc_deqs[prev_total as int + j] == wrapped[j]);
-                    }
+                assert forall |i: int| 0 <= i < batch_items.len() implies
+                    S::item((#[trigger] batch_claims[i]).record().payload) == batch_items[i] by {
+                    assert(batch_items[i] == drain_trace.deliveries[i].1);
                 };
-                assert forall |i: int| 0 <= i < drained as int implies
-                    spsc_deqs[prev_total as int + i].item() == batch_items[i] by {
-                    assert(spsc_deqs[prev_total as int + i] == wrapped[i]);
-                    assert(drain_trace.deliveries[i].1 == batch_items[i]);
-                };
-                if *total > 0 {
-                    if drained > 0 {
-                        assert(spsc_deqs[*total as int - 1] == wrapped[drained as int - 1]);
-                        assert(spsc_deqs[*total as int - 1].ticket() == batch_base + drained as int - 1);
-                    } else {
-                        assert(spsc_deqs[*total as int - 1] == old_spsc_deqs[prev_total as int - 1]);
-                        assert(spsc_deqs[*total as int - 1].ticket() < batch_base);
-                    }
-                    assert(rel.spsc_progress().unwrap().0 == batch_base + drained as int);
-                }
+                append_spsc_batch(spsc_deqs, batch_claims, reg, prev_total as int, batch_base, batch_items);
+                assert(rel.spsc_progress().unwrap().0 == batch_base + drained as int);
             }
             if consumer.mp_ready() {
                 consumer.bind_mp_ready();

@@ -153,7 +153,7 @@ fn handles_issued_later_report_the_original_bound() {
 fn unbounded_queues_and_handles_report_the_sentinel<T, P: Role, C: Role, S: SlotStorage<T>>() {
     proof_decl! { let tracked start; }
     let queue = {
-        proof_with! { => Tracked(start) }
+        proof_with! { Ghost(false) => (Tracked(start), _) }
         Queue::<T, P, C, S>::new(3)
     };
     proof! { assert(queue.starts_growing(0, start)); }
@@ -179,7 +179,7 @@ fn unbounded_queues_and_handles_report_the_sentinel<T, P: Role, C: Role, S: Slot
     proof! { lemma_pow2_pos((usize::BITS - 1) as nat); }
     proof_decl! { let tracked start; }
     let pooled = {
-        proof_with! { => Tracked(start) }
+        proof_with! { Ghost(false) => (Tracked(start), _) }
         Queue::<T, P, C, S>::with_pool(3, 1)
     };
     proof! { assert(pooled.starts_growing(1, start)); }
@@ -591,7 +591,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
     // Consume via public `Consumer::poll()` and replenish cycle budget when an item is returned.
     let c1 = {
         proof_with! {
-            Tracked(&mut view) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt))
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt), _)
         }
         consumer.poll()
     };
@@ -689,7 +689,7 @@ fn external_mpmc_tagged_cycle_renewal_peer_quorum_and_fifo_ordering(
         }
         let c2 = {
             proof_with! {
-                Tracked(&mut view) => (Tracked(_c2_spsc), Tracked(c2_deq_opt), Tracked(head_obs2_opt))
+                Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_c2_spsc), Tracked(c2_deq_opt), Tracked(head_obs2_opt), _)
             }
             consumer.poll()
         };
@@ -825,7 +825,7 @@ fn external_mpmc_pointer_cycle_renewal_and_fifo_ordering<T: CompactPointer>(
     }
     let c1 = {
         proof_with! {
-            Tracked(&mut view) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt))
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_c1_spsc), Tracked(c1_deq_opt), Tracked(head_obs1_opt), _)
         }
         consumer.poll()
     };

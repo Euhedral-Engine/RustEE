@@ -1110,6 +1110,7 @@ proof fn commit_freeze_gen_entries<T, S: SlotStorage<T>>(
         life.key == old_life.key,
         life.instance == old_life.instance,
         life.frozen == Some(l / 2),
+        GenEntry::from_parts(state.generations[g_old]).fixed@.key.first < l / 2,
         forall |p: int| #[trigger] life.marks.contains_key(p) && p != l / 2 ==>
             old_life.marks.contains_key(p) && life.marks[p] == old_life.marks[p],
     ensures
@@ -1187,6 +1188,19 @@ proof fn commit_freeze_gen_entries<T, S: SlotStorage<T>>(
             let next_after = GenEntry::from_parts(state.generations[lh.next_gen]);
             assert(next_after.fixed == next_before.fixed);
             assert(next_after.consumer_start == next_before.consumer_start);
+            // Freezing adds the terminal mark strictly after the first grant.
+            if lh.next_gen == g_old {
+                let first = next_before.fixed@.key.first;
+                assert(first < l / 2);
+                assert(old_life.marks.contains_key(first));
+                assert(life.marks.contains_key(first)) by {
+                    let full = life.with_link_word(Some(link_point));
+                    assert(full.valid());
+                    assert(full.key.first == first);
+                    assert(first < full.end);
+                };
+                assert(life.marks[first] == old_life.marks[first]);
+            }
             let next_f = next_before.fixed@;
             assert(prior_tail.hist().contains_timestamp(next_f.born_tail_stamp));
             assert(next_f.born_tail_stamp != write_stamp);
@@ -1501,6 +1515,7 @@ proof fn commit_freeze_words_and_phase<T, S: SlotStorage<T>>(
         state.phase_auth@.link_published.is_none(),
         state.phase_auth@.epoch_reuse_floor == 2 * meta.key.first,
     ensures
+        meta.key.first < l / 2,
         words_valid(key, state),
         phase_valid(key, state),
         consumer_valid(key, state),
@@ -1547,7 +1562,7 @@ proof fn commit_freeze_words_and_phase<T, S: SlotStorage<T>>(
             }
         };
     };
-    assert(phase_valid(key, state)) by {
+    assert(phase_valid(key, state) && meta.key.first < l / 2) by {
         state.epoch.get_timestamp_monotonic(store_view, seen);
         state.epoch.get_timestamp_monotonic(seen, before);
         assert(state.epoch.get_timestamp(store_view) matches Some(ef) && epoch_stamp <= ef);
@@ -2910,6 +2925,12 @@ proof fn commit_finish_gen_entry_old<T, S: SlotStorage<T>>(
         GenEntry::from_parts(state.generations[g_new]).fixed
             == StagedNext::from_parts(prior_state.staged_next.unwrap()).fixed,
         GenEntry::from_parts(state.generations[g_new]).fixed@.born_tail_stamp == write_stamp,
+        GenEntry::from_parts(state.generations[g_new]).life matches Some(lp) && {
+            let life = Life::from_parts(lp);
+            &&& life.marks.contains_key(l / 2)
+            &&& life.marks[l / 2]@.granted.contains(link_msg_view)
+        },
+        GenEntry::from_parts(state.generations[g_new]).fixed@.key.first == l / 2,
         GenEntry::from_parts(state.generations[g_new]).consumer_start
             == StagedNext::from_parts(prior_state.staged_next.unwrap()).consumer_start,
         state.staged_next.is_none(),
@@ -3144,6 +3165,7 @@ proof fn commit_finish_gen_entries<T, S: SlotStorage<T>>(
                 before, seen_view, store_view, installed_view, life_new, meta_new, succ_new, consumer_start_new,
             );
         } else {
+            ThreadView::contains_trans(seen_view, before, link_msg_view);
             commit_finish_gen_entry_old(
                 key, prior_state, state, gx, g_old, g_new, l, next_val, tail_stamp, write_stamp,
                 before, store_view, link_msg_view,

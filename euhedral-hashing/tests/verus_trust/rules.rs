@@ -823,11 +823,12 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
         "queue_boundary.rs" => &[
             (
                 "bounded_pair",
-                "proof {
+                "proof! {
                     assert(MAX_CAPACITY < MAX_SIZE) by (compute);
                 }
-                let (consumer, producer, shared, fresh) =
-                    Queue::<T, Multi, C>::bounded_mp_pair(capacity, Ghost(namespace));
+                let (consumer, producer, shared, fresh) = {
+                    Queue::<T, Multi, C>::bounded_mp_pair(capacity, namespace)
+                };
                 (consumer, producer, QueueAccess { shared }, fresh)",
             ),
             (
@@ -859,8 +860,10 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             ),
             (
                 "poll",
-                "let (item, observed, owned, Ghost(empty_read)) = consumer.poll_bounded_tagged(
-                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                "let tracked mut current = ViewSeen::new();
+                let (item, observed, owned, Ghost(empty_read), _) = consumer.poll_bounded_tagged(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(None),
+                    Tracked(&mut current), Tracked(None),
                 );
                 proof {
                     if let Some(witness) = empty_read {
@@ -882,7 +885,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             (
                 "clear_shared_batch",
                 "let (cleared, batch, Ghost(empty_read)) = consumer.clear_bounded_single(
-                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(None),
                 );
                 let ghost observed = SharedClear {
                     queue: consumer_id(*consumer),

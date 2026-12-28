@@ -562,6 +562,7 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     #[verus_spec(handle => ensures
         handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
         handle.max_consume_batch_spec() == self.max_consume_batch_spec(),
+        self.shared_consumption() ==> handle.permits_shared(None),
         self.issued_consumer(&handle),
         handle.shared_handle(),
         self.spsc_ready() ==> handle.spsc_ready() && handle.spsc_registry() == self.spsc_registry(),
@@ -570,6 +571,8 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     pub fn consumer(&self) -> Consumer<T, Multi, S> {
         let handle = self.issue_consumer();
         proof! {
+            multi_permits_shared_ownership();
+            self.issued_consumer_shared(&handle);
             if self.spsc_ready() {
                 handle.bind_spsc_ready_from_queue(self);
             }

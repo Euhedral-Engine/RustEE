@@ -19,6 +19,8 @@ use super::super::unified_consumer::MpObserveStep;
 #[cfg(verus_keep_ghost)]
 use super::super::{EMPTY, FULL, LINK};
 #[cfg(verus_keep_ghost)]
+use super::mp_consume::open_pub_hint_facts;
+#[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::PhysicalReader;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::RESIZING;
@@ -581,6 +583,11 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                     &&& lf.reader@ == cursor.reader@
                 }
                 &&& entry.link_word matches Some(lw) && lw.loc() == slot.link_location()
+                &&& (cursor.visible_front(key, before) ==> {
+                    &&& entry.link_handoff matches Some(parts)
+                    &&& entry.link_word.unwrap().get_timestamp(before) matches Some(f)
+                        && FrozenLinkHandoff::from_parts(parts).publication@.receipt().timestamp <= f
+                })
                 &&& !key.words.bounded()
             } else if ctx.kind == 1u8 {
                 let state = ctx.state;
@@ -615,6 +622,11 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                 &&& life.consumed == consumed
                 &&& life.points.contains_key(slot_idx)
                 &&& life.points[slot_idx].loc() == slot.link_location()
+                &&& (held.is_none() && cursor.visible_front(key, before) ==> {
+                    &&& life.messages[slot_idx] matches Some(msg)
+                    &&& S::is_payload_word(msg.word)
+                    &&& life.points[slot_idx].get_timestamp(before) matches Some(f) && msg.stamp <= f
+                })
                 &&& S::accepts(meta.key, slots)
                 &&& (held matches Some(h) ==> {
                     let pt = life.points[slot_idx];
@@ -629,6 +641,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                 &&& ctx.kind == 2u8
                 &&& ctx.entry.is_none()
                 &&& ctx.life.is_none()
+                &&& !cursor.visible_front(key, before)
                 &&& ctx.sn_parts matches Some(sn_parts) && {
                     let sn = StagedNext::from_parts(sn_parts);
                     let life = Life::from_parts(sn.life);
@@ -698,6 +711,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                 &&& out_held.is_none()
                 &&& out_link matches Some(ret)
                 &&& old_cursor.head_tok@.gen_stamp < new_cursor.head_tok@.gen_stamp
+                &&& new_cursor.expected == old_cursor.expected
                 &&& new_cursor.head_tok.id() == key.consumer_id
                 &&& new_cursor.head_tok@.head_tip == old_cursor.head_tok@.head_tip
                 &&& new_cursor.head_tok@.head_pos == old_cursor.head_tok@.head_pos
@@ -734,6 +748,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                 &&& out_held.is_none()
                 &&& out_link.is_none()
                 &&& new_cursor == old_cursor
+                &&& !old_cursor.visible_front(key, before)
                 &&& mp_cursor_borrowed_any(key, new_cursor, share, None, after)
             }
         }
@@ -1152,6 +1167,9 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
         let ghost meta = cursor.gen_receipt.1@.1;
         let ghost slot_idx = meta.key.index(consumed);
         open_mp_consumer_gen(key, &state, cursor);
+        if held.is_none() && cursor.visible_front(key, before) {
+            open_pub_hint_facts(key, &state, cursor, cursor.expected.tracked_borrow(), before);
+        }
         if state.generations.contains_key(g) {
             let tracked mut entry = GenEntry::unpack(state.generations.tracked_remove(g));
             let ghost before_life = Life::from_parts(entry.life.unwrap());
@@ -1210,6 +1228,13 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                     }
                 };
                 assert(life.points[slot_idx] == full.points[slot_idx]);
+                if held.is_none() && cursor.visible_front(key, before) {
+                    S::accepts_implies_spsc_key(meta.key, slots);
+                    assert(full.marks.contains_key(consumed));
+                    assert(full.state(consumed) is Published);
+                    assert(full.live(consumed));
+                    assert((meta.key.full)(full.message(consumed).unwrap().word));
+                }
                 if let Some(h) = held {
                     S::accepts_implies_spsc_key(meta.key, slots);
                     assert(full.marks.contains_key(consumed) && full.state(consumed) is Loaned);
@@ -1455,6 +1480,17 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                     MpObserveStep { reobserved: None, lent: None, link: None },
                 )
             } else if word == S::link_vacancy() {
+                if cursor.visible_front(key, before) {
+                    reveal(live_inv);
+                    reveal(gen_entry_valid_fields);
+                    let ghost e = GenEntry::from_parts(prior_state.generations[g]);
+                    let ghost link = FrozenLinkHandoff::from_parts(e.link_handoff.unwrap()).publication@;
+                    assert(pt_val == e.link_word.unwrap());
+                    assert(load.timestamp == link.receipt().timestamp);
+                    assert(word == link.marker());
+                    S::word_classified(word);
+                    assert(false);
+                }
                 mp_cursor_borrowed_any_later(key, *cursor, share, None, before, after@);
                 (
                     state.pack(),
@@ -1578,6 +1614,13 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                         S::link_vacancy(), before_life.messages[slot_idx], word, load,
                     );
                     if word == S::link_vacancy() {
+                        if cursor.visible_front(key, before) {
+                            let ghost msg = before_life.messages[slot_idx].unwrap();
+                            assert(before_life.empties[slot_idx] < msg.stamp <= load.timestamp);
+                            assert(word == msg.word);
+                            S::word_classified(word);
+                            assert(false);
+                        }
                         entry.life = Some(life.pack());
                         state.generations.tracked_insert(g, entry.pack());
                         preserve_repacked_gen(key, prior_state, state, g);
