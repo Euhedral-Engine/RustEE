@@ -194,8 +194,9 @@ ticket wraps, and chunk resizes.
   `src/queues/core/{mp_reserve,sc_consume}.rs`,
   `src/queues/queue/role_types/{mpmc_ops,spsc_drain}.rs`, discharging
   `src/pool/queue_boundary.rs`) closes the pool-facing bounded multi-producer
-  consumer and producer bridge under the per-observation bounds in
-  `src/queues/sp_access/verus/counter_limits.rs`. Public operations use the
+  consumer and producer bridge under the per-observation bounds in the
+  [trusted wrappers](../../src/queues/sp_access/native/counter_limits.rs).
+  Public operations use the
   live protocol to follow LINK and retire the old generation. The
   [consumer proof](concurrent-consumers.md) distinguishes a busy consumer,
   an observed vacancy, and a publication at the current position. Returning
