@@ -320,6 +320,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         &&& read.follows_vacancy_floor(seen)
         &&& read.point == point
         &&& (key.payload)(read.word)
+        &&& claim.ready(claim.record().message.message)
         &&& read.publication == Some(claim.record().message)
         &&& read.ticket == claim.record().ticket
         &&& physical::records(slots, index, claim.record().payload, read.point, read.publication.unwrap())
@@ -661,6 +662,7 @@ impl<T: CompactPointer> RestoredCompactFront<T> {
         };
         assert(key.window.cells[idx as int] == slots[idx as int].ptr.loc());
         read.point.covers_later(msg.stamp, read.after, view);
+        ThreadView::contains_refl(msg.message);
         physical::prove_compact_parked_front(
             slots, protocol.registry_id(), reader@.claim.unwrap(), view, entry,
         );

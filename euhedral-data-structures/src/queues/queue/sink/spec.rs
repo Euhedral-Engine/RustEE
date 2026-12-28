@@ -2,13 +2,168 @@
 //! `SinkSpec` implementations for standard collections, `PlainQueue`, and queue producers.
 
 use super::{SinkSpec, TransferTrace, sink_transferred, sink_transferred_from};
+use crate::queues::chunk::spsc_ops_types::SpscClaimed;
 use crate::queues::plain_queue::PlainQueue;
-use crate::queues::queue::{Multi, Producer, Single, SlotStorage};
+use crate::queues::queue::{Consumer, Core, Multi, Producer, Single, SlotStorage};
+use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
+    CycleBudgetTok, budget_count, budget_id,
+};
+use crate::queues::sp_access::verus::multi_producer::live::CycleFloorTok;
+use crate::queues::verus::sp_credit::TICKET_PERIOD;
+use crate::queues::{SpscEnqueueMap, WriterState};
 use euhedral_weak_memory::thread_view::ThreadView;
 use std::collections::VecDeque;
 use vstd::prelude::*;
 
 verus! {
+
+/// Borrowed source rights limit how far the tail can advance during a transfer.
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub tracked struct TransferBound<'a, T, S: SlotStorage<T>> {
+    pub(in crate::queues) tracked recorder: Option<(&'a SpscEnqueueMap<T, S>, Ghost<vstd::tokens::InstanceId>)>,
+    pub(in crate::queues) tracked writer: Option<&'a WriterState>,
+    pub(in crate::queues) tracked cycle: Option<(&'a CycleFloorTok, &'a CycleBudgetTok)>,
+    pub(in crate::queues) ghost first: int,
+    pub(in crate::queues) ghost end: int,
+}
+
+impl<'a, T, S: SlotStorage<T>> TransferBound<'a, T, S> {
+    pub(in crate::queues) open spec fn bounds(
+        self, core: &Core<T, S>, start: int,
+    ) -> bool {
+        &&& self.first == start
+        &&& if core.spsc_attached() {
+            &&& self.recorder matches Some((_, registry))
+            &&& registry@ == core.spsc_registry_id()
+            &&& self.writer matches Some(state)
+            &&& state.valid()
+            &&& state.writer().id() == core.spsc_writer_id()
+            &&& self.end == state.writer()@.end
+        } else {
+            let key = core.mp_live_shared().constant();
+            &&& core.mp_attached()
+            &&& self.cycle matches Some((head, budget))
+            &&& head.id() == key.cycle_floor_id
+            &&& budget_id(*budget) == key.cycle.id()
+            &&& self.end == (head@ + TICKET_PERIOD - 1 - key.words.window() - budget_count(*budget) as int) / 2
+        }
+    }
+
+    /// The source and starting ticket for which these rights were borrowed.
+    pub closed spec fn matches_source(self, source: &Consumer<T, Single, S>) -> bool {
+        self.bounds(&*source.arc(), if source.arc().spsc_attached() {
+            source.spsc_ticket()
+        } else {
+            source.mp_consumed()
+        })
+    }
+
+    pub(in crate::queues) proof fn expose_source(self, source: &Consumer<T, Single, S>)
+        ensures self.matches_source(source) == self.bounds(&*source.arc(), if source.arc().spsc_attached() {
+            source.spsc_ticket()
+        } else {
+            source.mp_consumed()
+        }),
+    {}
+
+    /// Peeking does not spend any of the source tickets reserved for transfer.
+    pub proof fn after_mp_peek(
+        self, prior: &Consumer<T, Single, S>, tracked source: &Consumer<T, Single, S>, view: ThreadView,
+    )
+        requires
+            self.matches_source(prior),
+            source.same_handle_as(prior),
+            source.mp_attached_at(view),
+            source.mp_consumed() == prior.mp_consumed(),
+        ensures self.matches_source(source),
+    {
+        source.bind_arc();
+        source.expose_mp_attached(view);
+        source.bind_same_handle(prior);
+        (&*source.core).expose_consumer_mode();
+    }
+
+    /// The borrowed writer may have published this ticket itself. A writer
+    /// checked out later need not have a receipt for an earlier publication.
+    pub closed spec fn recorded_item(self, offset: int) -> Option<T> {
+        match self.recorder {
+            Some((entries, registry)) => {
+                let ticket = self.first + offset;
+                let offer = entries[ticket];
+                if entries.contains_key(ticket) && offer.registry() == registry@ && offer.ticket() == ticket {
+                    Some(offer.item())
+                } else {
+                    None
+                }
+            },
+            None => None,
+        }
+    }
+
+    /// Match both the registry and the ticket when projecting a writer's receipt.
+    pub open spec fn published_by(producer: &Producer<T, Single, S>, ticket: int) -> Option<T> {
+        match producer.enqueued_ticket(ticket) {
+            Some(offer) if offer.registry() == producer.spsc_registry() && offer.ticket() == ticket =>
+                Some(offer.item()),
+            _ => None,
+        }
+    }
+
+    pub(in crate::queues::queue) proof fn expose_recorder(self, producer: &Producer<T, Single, S>)
+        requires
+            self.recorder matches Some((entries, registry))
+                && *entries == producer.enqueues@ && registry@ == producer.spsc_registry(),
+        ensures
+            forall |i: int| #[trigger] self.recorded_item(i) == Self::published_by(producer, self.first + i),
+    {
+        producer.bind_custody();
+        assert forall |i: int| #[trigger] self.recorded_item(i) == Self::published_by(producer, self.first + i) by {
+            let ticket = self.first + i;
+            assert(producer.enqueued_ticket(ticket) == if producer.enqueues@.contains_key(ticket) {
+                Some(producer.enqueues@[ticket])
+            } else {
+                None
+            });
+        };
+    }
+
+    /// Check the item while the claimed slot is still in the consumer's custody.
+    pub(in crate::queues) proof fn check_recorded_item(
+        tracked &self, tracked claim: &SpscClaimed<S>, offset: int,
+    )
+        requires
+            self.recorder matches Some((_, registry)) && registry@ == claim.registry(),
+            claim.record().ticket == self.first + offset,
+        ensures
+            self.recorded_item(offset) matches Some(item) ==> item == S::item(claim.record().payload),
+    {
+        if self.recorded_item(offset).is_some() {
+            let tracked entries = self.recorder.tracked_borrow().0;
+            let tracked offer = entries.tracked_borrow(self.first + offset);
+            claim.agrees_with(offer.borrow_inner());
+        }
+    }
+
+    /// Maximum number of sink calls, including a final refused push.
+    pub closed spec fn available(self) -> nat { (self.end - self.first) as nat }
+
+    pub open spec fn steps(source: Option<&Self>, limit: u64) -> nat {
+        match source {
+            Some(bound) if bound.available() < limit => bound.available(),
+            _ => limit as nat,
+        }
+    }
+
+    pub(in crate::queues) proof fn expose_available(self)
+        ensures self.available() == (self.end - self.first) as nat,
+    {}
+
+    pub(in crate::queues) proof fn permits_push(self, limit: u64, taken: u64)
+        requires taken < limit, self.first + (taken as int) < self.end,
+        ensures taken < self.available(),
+    {}
+}
 
 impl<T> SinkSpec<T> for Vec<T> {
     open spec fn sink_ready(&self, _view: ThreadView) -> bool {
@@ -125,8 +280,11 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Single, S> {
         _old_view: ThreadView,
         new_view: ThreadView,
     ) -> bool {
+        &&& new_self.full_observation().is_none()
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
+        &&& (old_self.requested_bounded_capacity().is_some() ==>
+            old_self.spsc_head_floor() <= new_self.spsc_head_floor())
         &&& new_self.spsc_registry() == old_self.spsc_registry()
         &&& new_self.spsc_ticket() == old_self.spsc_ticket() + 1
         &&& (forall |t: int| t != old_self.spsc_ticket() ==>
@@ -143,12 +301,20 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Single, S> {
         old_self: &Self,
         new_self: &Self,
         _item: T,
-        _old_view: ThreadView,
-        _new_view: ThreadView,
+        old_view: ThreadView,
+        new_view: ThreadView,
     ) -> bool {
         &&& old_self.requested_bounded_capacity().is_some()
+        &&& new_self.observed_full(old_view, new_view)
+        &&& new_self.full_observation() matches Some((tail, head)) && {
+            &&& head == new_self.spsc_head_floor()
+            &&& tail == 2 * new_self.spsc_ticket()
+            &&& tail - head == 2 * old_self.requested_bounded_capacity().unwrap() as int
+        }
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
+        &&& (old_self.requested_bounded_capacity().is_some() ==>
+            old_self.spsc_head_floor() <= new_self.spsc_head_floor())
         &&& new_self.spsc_registry() == old_self.spsc_registry()
         &&& new_self.spsc_ticket() == old_self.spsc_ticket()
         &&& (forall |t: int| #[trigger] new_self.enqueued_ticket(t)
@@ -186,6 +352,7 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Multi, S> {
     ) -> bool {
         &&& old_self.mp_sink_attached()
         &&& new_self.mp_sink_attached()
+        &&& new_self.mp_sink_refusal().is_none()
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
         &&& new_self.mp_sink_session() == old_self.mp_sink_session()
@@ -208,12 +375,18 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Multi, S> {
         old_self: &Self,
         new_self: &Self,
         _item: T,
-        _old_view: ThreadView,
-        _new_view: ThreadView,
+        old_view: ThreadView,
+        new_view: ThreadView,
     ) -> bool {
         &&& old_self.mp_sink_attached()
         &&& new_self.mp_sink_attached()
         &&& old_self.mp_sink_session().is_bounded()
+        &&& new_self.mp_sink_refusal() matches Some(r) && {
+            &&& old_self.mp_sink_session().refused_offer(&r, &old_self.mp_sink_observer())
+            &&& !r.accepted() && r.item().is_none() && r.full_observation().is_some()
+            &&& r.started_at() == old_view
+            &&& r.completed_at() == new_view
+        }
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
         &&& new_self.mp_sink_session() == old_self.mp_sink_session()
@@ -389,6 +562,7 @@ pub proof fn producer_transfer_advances<T, S: SlotStorage<T>>(
     ensures
         final_sink.same_handle_as(&initial),
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        initial.requested_bounded_capacity().is_some() ==> initial.spsc_head_floor() <= final_sink.spsc_head_floor(),
         final_sink.spsc_registry() == initial.spsc_registry(),
         final_sink.spsc_ticket() == initial.spsc_ticket() + items.len(),
         forall |t: int| !(initial.spsc_ticket() <= t < initial.spsc_ticket() + items.len()) ==>
@@ -420,8 +594,18 @@ pub proof fn producer_transfer_published_views<T, S: SlotStorage<T>>(
         forall |i: int| 0 <= i < items.len() ==>
             final_view.contains((#[trigger] trace.step_views[i]).1),
     ensures
+        trace.refused matches Some((_, before, after)) ==> {
+            &&& final_sink.observed_full(before, after)
+            &&& final_sink.full_observation() matches Some((tail, head))
+            &&& head == final_sink.spsc_head_floor()
+            &&& tail == 2 * final_sink.spsc_ticket()
+            &&& initial.requested_bounded_capacity() matches Some(capacity)
+            &&& tail - head == 2 * capacity as int
+        },
+        trace.refused.is_none() && items.len() > 0 ==> final_sink.full_observation().is_none(),
         final_sink.same_handle_as(&initial),
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        initial.requested_bounded_capacity().is_some() ==> initial.spsc_head_floor() <= final_sink.spsc_head_floor(),
         final_sink.spsc_registry() == initial.spsc_registry(),
         final_sink.spsc_ticket() == initial.spsc_ticket() + items.len(),
         forall |t: int| !(initial.spsc_ticket() <= t < initial.spsc_ticket() + items.len()) ==>
@@ -436,6 +620,13 @@ pub proof fn producer_transfer_published_views<T, S: SlotStorage<T>>(
         },
 {
     producer_transfer_advances_trace(initial, final_sink, items, trace);
+    if items.len() > 0 {
+        let last = (items.len() - 1) as int;
+        let step = trace.step_views[last];
+        assert(Producer::<T, Single, S>::sink_accepted(
+            &trace.states[last], &trace.states[last + 1], items[last], step.0, step.1,
+        ));
+    }
     assert forall |i: int| 0 <= i < items.len() implies {
         let enq_opt = #[trigger] final_sink.enqueued_ticket(initial.spsc_ticket() + i);
         &&& enq_opt matches Some(enq)
@@ -459,6 +650,7 @@ proof fn producer_transfer_advances_trace<T, S: SlotStorage<T>>(
     ensures
         final_sink.same_handle_as(&initial),
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        initial.requested_bounded_capacity().is_some() ==> initial.spsc_head_floor() <= final_sink.spsc_head_floor(),
         final_sink.spsc_registry() == initial.spsc_registry(),
         final_sink.spsc_ticket() == initial.spsc_ticket() + items.len(),
         forall |t: int| !(initial.spsc_ticket() <= t < initial.spsc_ticket() + items.len()) ==>
@@ -564,6 +756,15 @@ pub proof fn mp_producer_transfer_published_views<T, S: SlotStorage<T>>(
         forall |i: int| 0 <= i < items.len() ==>
             final_view.contains((#[trigger] trace.step_views[i]).1),
     ensures
+        !initial.mp_sink_session().is_bounded() ==> trace.refused.is_none(),
+        trace.refused matches Some((_, before, after)) ==> {
+            &&& final_sink.mp_sink_refusal() matches Some(r)
+            &&& initial.mp_sink_session().refused_offer(&r, &initial.mp_sink_observer())
+            &&& !r.accepted() && r.item().is_none() && r.full_observation().is_some()
+            &&& r.started_at() == before
+            &&& r.completed_at() == after
+        },
+        trace.refused.is_none() && items.len() > 0 ==> final_sink.mp_sink_refusal().is_none(),
         final_sink.mp_sink_attached(),
         final_sink.same_handle_as(&initial),
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
@@ -586,6 +787,13 @@ pub proof fn mp_producer_transfer_published_views<T, S: SlotStorage<T>>(
         },
 {
     mp_producer_transfer_publishes_trace(initial, final_sink, items, trace);
+    if items.len() > 0 {
+        let last = (items.len() - 1) as int;
+        let step = trace.step_views[last];
+        assert(Producer::<T, Multi, S>::sink_accepted(
+            &trace.states[last], &trace.states[last + 1], items[last], step.0, step.1,
+        ));
+    }
     assert forall |i: int| 0 <= i < items.len() implies {
         let r_opt = #[trigger] final_sink.mp_sink_receipt_at(initial.mp_sink_count() as int + i);
         &&& r_opt matches Some(r)

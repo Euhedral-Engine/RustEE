@@ -804,3 +804,124 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         }
     }
 }
+
+/// Replacing the writer drops its local receipt map. The source slot still
+/// identifies the second of two equal occurrences after successive refusals.
+#[verus_verify(spinoff_prover)]
+fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value: u64) {
+    proof_decl! {
+        single_requires_exclusive_ownership();
+        let tracked mut writer_view;
+        let tracked reader_view;
+    }
+    let (queue, mut writer, mut source) = {
+        proof_with! { => (Tracked(writer_view), Tracked(reader_view), _) }
+        SpscQueue::<u64>::new_with_handles(2)
+    };
+    let mut values = Vec::new();
+    values.push(value);
+    values.push(value);
+    proof_decl! { let tracked offers; }
+    let offered = {
+        proof_with! { Tracked(&mut writer_view) => Tracked(offers) }
+        writer.fill(&mut values)
+    };
+    proof_decl! {
+        assert(offered == 2);
+        let ghost published = writer_view@;
+    }
+    {
+        proof_with! { Tracked(&mut writer_view) => (_, _) }
+        writer.release_claim();
+    }
+    proof_decl! { let ghost released = writer_view@; }
+    let replacement = {
+        proof_with! { Tracked(&mut writer_view), Tracked(None) }
+        queue.try_producer()
+    };
+    if let Some(next) = replacement.as_ref() {
+        proof! {
+            next.attach_spsc_from_queue(&queue, writer_view@);
+            assert(next.spsc_registry() == source.spsc_registry());
+            assert(next.enqueued_ticket(1).is_none());
+        }
+    }
+    let mut sink = crate::spsc_consumer_client::RefusingSink::<u64> {
+        max_accept: 1,
+        accepted: Vec::new(),
+        refusals: 0,
+    };
+    proof_decl! {
+        ThreadView::join_contains(reader_view@, writer_view@);
+        let tracked mut view = reader_view.join(writer_view);
+        source.spsc_attached_later(reader_view@, view@);
+        ThreadView::contains_trans(view@, writer_view@, released);
+        ThreadView::contains_trans(view@, released, published);
+        ThreadView::contains_trans(view@, published, offers[0].published_view());
+        ThreadView::contains_trans(view@, published, offers[1].published_view());
+        let ghost entry = view@;
+        let ghost initial = sink;
+        let tracked claims;
+        let ghost trace;
+        let tracked empty;
+        let tracked retained;
+    }
+    let first = {
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None)
+        => (Tracked(claims), Ghost(trace), Tracked(empty), _, _, _, _, Tracked(retained)) }
+        source.drain_to(&mut sink, u64::MAX)
+    };
+    proof_decl! {
+        let ghost items = Seq::new(first as nat, |i: int| claims[i].item());
+        crate::spsc_consumer_client::refusing_sink_transfer_summary(initial, sink, items, trace);
+        if first == 0 {
+            assert(trace.refused.is_none());
+            empty.tracked_borrow().excludes_visible(offers.tracked_borrow(0), entry);
+            assert(false);
+        }
+        assert(first == 1);
+        if trace.refused.is_none() {
+            empty.tracked_borrow().excludes_visible(offers.tracked_borrow(1), entry);
+            assert(false);
+        }
+        claims.tracked_borrow(0).agrees_with(offers.tracked_borrow(0));
+        assert(claims[0].ticket() == 0);
+        assert(source.spsc_front_ready());
+        let tracked front = retained.tracked_unwrap();
+        front.agrees_with(offers.tracked_borrow(1));
+        assert(front.ticket() == 1 && front.item() == value);
+        assert(trace.refused.unwrap().1.contains(front.published_view()));
+        let ghost full = sink;
+        let tracked next_claims;
+        let ghost next_trace;
+        let ghost inspected;
+        let tracked again;
+    }
+    let second = {
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None)
+        => (Tracked(next_claims), Ghost(next_trace), Ghost(inspected), _, _, _, _, _, Tracked(again)) }
+        source.drain_to_inspect(&mut sink, |_x: &u64| {}, u64::MAX)
+    };
+    proof_decl! {
+        let ghost items = Seq::new(second as nat, |i: int| next_claims[i].item());
+        crate::spsc_consumer_client::refusing_sink_transfer_summary(full, sink, items, next_trace);
+        assert(second == 0 && sink.refusals == 2);
+        assert(source.spsc_front_ready() && source.spsc_ticket() == 1);
+        assert(inspected.inspected.len() == 1);
+        let tracked deq;
+    }
+    let popped = {
+        proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(deq), _, _, _, _) }
+        source.poll()
+    };
+    proof! {
+        let tracked claim = deq.tracked_unwrap();
+        assert(claim.ticket() == 1 && source.spsc_ticket() == 2);
+        front.agrees_with_dequeue(&claim);
+        again.tracked_borrow().agrees_with_dequeue(&claim);
+        assert(popped == Some(value));
+        assert(inspected.inspected[0].1 == value);
+        assert(next_trace.refused.unwrap().0 == value);
+        assert(next_trace.refused.unwrap().1.contains(front.published_view()));
+    }
+}

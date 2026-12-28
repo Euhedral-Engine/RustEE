@@ -244,6 +244,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             !old(self).mp_sink_session().is_bounded() ==> result.is_ok(),
             match result {
                 Ok(()) => {
+                    &&& final(self).mp_sink_refusal().is_none()
                     &&& final(self).mp_sink_budget() == (old(self).mp_sink_budget() - 2) as nat
                     &&& final(self).mp_sink_count() == old(self).mp_sink_count() + 1
                     &&& (forall |i: int| i != old(self).mp_sink_count() as int ==>
@@ -259,6 +260,12 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
                 Err(back) => {
                     &&& back == item
                     &&& old(self).mp_sink_session().is_bounded()
+                    &&& final(self).mp_sink_refusal() matches Some(r) && {
+                        &&& old(self).mp_sink_session().refused_offer(&r, &old(self).mp_sink_observer())
+                        &&& !r.accepted() && r.item().is_none() && r.full_observation().is_some()
+                        &&& r.started_at() == old(view)@
+                        &&& r.completed_at() == final(view)@
+                    }
                     &&& final(self).mp_sink_budget() == old(self).mp_sink_budget()
                     &&& final(self).mp_sink_count() == old(self).mp_sink_count()
                     &&& (forall |i: int| #[trigger] final(self).mp_sink_receipt_at(i)
@@ -276,6 +283,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
                 observer,
                 mut budget,
                 mut receipts,
+                refusal: _,
                 count,
             } = att;
             assert(self.arc() == orig_self.arc());
@@ -287,10 +295,12 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             self.offer(item)
         };
         proof_decl! {
+            let tracked mut refusal = None;
             let ghost next_count = if result.is_ok() {
                 receipts.tracked_insert(count as int, receipt);
                 count + 1
             } else {
+                refusal = Some(receipt);
                 count
             };
             *self.mp_sink.borrow_mut() = Some(MpSinkAttachment {
@@ -298,6 +308,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
                 observer,
                 budget,
                 receipts,
+                refusal,
                 count: next_count,
             });
             self.bind_same_handle(&orig_self);
@@ -379,6 +390,55 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         }
     }
 
+    /// Receipt from the last sink push, when that push was refused.
+    pub closed spec fn mp_sink_refusal(&self) -> Option<MpOfferReceipt<T, S>> {
+        self.mp_sink@.unwrap().refusal
+    }
+
+    /// Compare two ordered pushes even when other producers reserved slots between them.
+    pub proof fn mp_sink_order(
+        tracked &self, tracked credit: vstd::invariant::OpenInvariantCredit, i: int, j: int, view: ThreadView,
+    )
+        requires
+            self.mp_sink_ready(view),
+            0 <= i < j < self.mp_sink_count(),
+            self.mp_sink_receipt_at(j).unwrap().started_at().contains(self.mp_sink_receipt_at(i).unwrap().completed_at()),
+        ensures
+            self.mp_sink_receipt_at(i).unwrap().slot_position() < self.mp_sink_receipt_at(j).unwrap().slot_position(),
+        opens_invariants [self.mp_sink_session().namespace()]
+    {
+        let tracked first = self.borrow_mp_sink_receipt(i);
+        let tracked second = self.borrow_mp_sink_receipt(j);
+        self.mp_sink.borrow().tracked_borrow().session.fifo_order_offer_offer(
+            credit, first, first.item().unwrap(), second, second.item().unwrap(),
+        );
+    }
+
+    /// Bound the actual refusal sample using the retained producer credits.
+    pub proof fn mp_sink_refusal_bound(
+        tracked &self, tracked credit: vstd::invariant::OpenInvariantCredit,
+        tracked head: &MpConsumerHead<T, S>, view: ThreadView,
+    )
+        requires
+            self.mp_sink_ready(view),
+            self.mp_sink_session().consumer_head_ready(head, view),
+            self.mp_sink_refusal() matches Some(r)
+                && self.mp_sink_session().refused_offer(&r, &self.mp_sink_observer()),
+        ensures
+            self.mp_sink_refusal().unwrap().full_observation() matches Some((tail, front)) && {
+                &&& self.mp_sink_observer().floor() <= front
+                &&& tail - front == self.mp_sink_session().window()
+                &&& tail <= head.cycle_floor()
+                    + (MP_TICKET_PERIOD - 1 - self.mp_sink_session().window() - self.mp_sink_budget() as int)
+            },
+        opens_invariants [self.mp_sink_session().namespace()]
+    {
+        let tracked att = self.mp_sink.borrow().tracked_borrow();
+        att.session.offer_refusal_bound(
+            credit, head, &att.budget, att.refusal.tracked_borrow(), &att.observer, view,
+        );
+    }
+
     pub closed spec fn mp_sink_owns_budget(&self) -> bool {
         self.mp_sink@ matches Some(att) && att.session.owns_budget(&att.budget)
     }
@@ -440,6 +500,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             final(self).mp_sink_observer() == observer,
             final(self).mp_sink_budget() == budget.remaining(),
             final(self).mp_sink_count() == 0,
+            final(self).mp_sink_refusal().is_none(),
     {
         let ghost orig = *self;
         *self.mp_sink.borrow_mut() = Some(MpSinkAttachment {
@@ -447,6 +508,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             observer,
             budget,
             receipts: Map::tracked_empty(),
+            refusal: None,
             count: 0,
         });
         session.matches_producer_by_arc(&orig, self);
@@ -483,6 +545,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             observer,
             budget,
             receipts,
+            refusal: _,
             count: _,
         } = self.mp_sink.borrow_mut().tracked_take();
         if session.matches_producer(&orig) {

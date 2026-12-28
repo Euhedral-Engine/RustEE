@@ -8,6 +8,7 @@ use crate::queues::chunk::returned::Published;
 use crate::queues::core::assembly::activation::{BoundedHandleStart, GrowingStart};
 use crate::queues::core::assembly::mp_protocol::{MpStartBundle, mp_live_namespace};
 use crate::queues::core::assembly::mp_reserve::{published_item, published_on_tail, published_pos};
+use crate::queues::queue::sink::TransferBound;
 use crate::queues::queue_utils::MAX_SIZE;
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     CycleBudgetTok, budget_count, budget_id, budget_join, budget_split, obs_floor, obs_id,
@@ -66,6 +67,7 @@ pub(in crate::queues) tracked struct MpSinkAttachment<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked observer: MpCycleObserver,
     pub(in crate::queues) tracked budget: MpCycleBudget,
     pub(in crate::queues) tracked receipts: Map<int, MpOfferReceipt<T, S>>,
+    pub(in crate::queues) tracked refusal: Option<MpOfferReceipt<T, S>>,
     pub(in crate::queues) ghost count: nat,
 }
 
@@ -356,6 +358,37 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     ) -> bool {
         &&& head.floor.id() == self.shared@.constant().cycle_floor_id
         &&& view.contains(self.shared@.constant().base)
+    }
+
+    /// Other producers may spend all credits outside this borrow before the next push.
+    pub proof fn mp_transfer_bound<'a>(
+        &self,
+        tracked source: &Consumer<T, Single, S>,
+        tracked head: &'a MpConsumerHead<T, S>,
+        tracked budget: &'a MpCycleBudget,
+        view: ThreadView,
+    ) -> (tracked bound: TransferBound<'a, T, S>)
+        requires
+            self.matches_consumer(source),
+            self.consumer_head_ready(head, view),
+            self.owns_budget(budget),
+        ensures
+            bound.matches_source(source),
+            bound.available() == (
+                (head.cycle_floor() + MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int) / 2
+                    - source.mp_consumed()
+            ) as nat,
+    {
+        source.bind_arc();
+        (&*source.core).expose_consumer_mode();
+        let tracked bound = TransferBound {
+            recorder: None, writer: None, cycle: Some((&head.floor, &budget.inner)),
+            first: source.mp_consumed(),
+            end: (head.cycle_floor() + MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int) / 2,
+        };
+        bound.expose_source(source);
+        bound.expose_available();
+        bound
     }
 
     /// Whether an offer receipt authentically published `item` on this session's queue.
