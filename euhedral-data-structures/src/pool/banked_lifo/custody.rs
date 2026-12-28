@@ -1173,7 +1173,7 @@ impl BankedLifo {
             published@.2.value().view == final(vs)@,
             published@.3.instance_id() == published@.2.instance_id(),
             published@.3.key() == published@.2.key(),
-            published@.3.value() == published@.2.value(),
+            published@.3.value() == published@.2.value(), published@.3.paired(),
             published@.0.describes(published@.2.value(), published@.2.key(), self.backing_id(), available, final(vs)@),
             published@.2.value().epoch == origin.identity(),
             published@.2.value().epoch_reset == origin.reset(),

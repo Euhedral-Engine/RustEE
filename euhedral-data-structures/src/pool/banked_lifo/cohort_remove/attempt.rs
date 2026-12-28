@@ -296,7 +296,7 @@ impl BankedLifo {
             let removed = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&following),
                 Tracked((ticket, handle)), Tracked(None), Tracked(counter), Tracked(commit),
-                Ghost(None), Tracked(actor), Ghost(link_ns) => Tracked(removal) }
+                Ghost(None), Tracked(actor), Tracked(roster), Ghost(link_ns) => Tracked(removal) }
                 self.remove_pinned(head, claimed_word, available - 1, id, epoch_id)
             };
             if let Some(top) = removed {
@@ -672,7 +672,7 @@ impl BankedLifo {
         let removed = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&sample_val.message),
             Tracked(pop), Tracked(raw_units_opt), Tracked(counter), Tracked(commit),
-            Ghost(raw_actor), Tracked(actor), Ghost(link_ns) => Tracked(removal) }
+            Ghost(raw_actor), Tracked(actor), Tracked(roster), Ghost(link_ns) => Tracked(removal) }
             self.remove_pinned(head, expected, available, id, epoch_id)
         };
         if let Some(top) = removed {

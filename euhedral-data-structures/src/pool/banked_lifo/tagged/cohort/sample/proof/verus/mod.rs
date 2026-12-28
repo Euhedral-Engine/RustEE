@@ -20,7 +20,7 @@ use crate::pool::banked_lifo::tagged::{CohortHeld, CohortState, TaggedHead, coho
 use crate::pool::banked_lifo::trusted::debt_calls::DebtCommitted;
 use crate::pool::banked_lifo::trusted::root_records::exact_debt;
 use crate::pool::banked_lifo::trusted::slot_actor_roster::registered_roster;
-use crate::pool::banked_lifo::trusted::{CohortRoots, HeldActors};
+use crate::pool::banked_lifo::trusted::{CohortRoots, HeldActors, SlotActor};
 use crate::pool::banked_lifo::word::UNINITIALIZED;
 use crate::pool::trusted::history::{contiguous, last_of};
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
@@ -28,7 +28,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
-use census::{CensusSource, CohortCensus};
+use census::{ActivePin, CensusSource, CohortCensus};
 
 verus! {
 
@@ -89,9 +89,14 @@ impl TaggedHead {
         tracked debt_credit: OpenInvariantCredit, tracked actor_credit: OpenInvariantCredit,
         tracked record_credit: OpenInvariantCredit, tracked epoch_credit: OpenInvariantCredit,
         tracked backing_credit: OpenInvariantCredit,
-    ) -> (tracked sampled: (HeldActors, CohortCensus))
+        tracked applicant: Option<SlotActor>, tracked pin: Option<ActivePin<'_>>,
+    ) -> (tracked sampled: (HeldActors, CohortCensus, Option<SlotActor>))
         requires
             self.wf(),
+            source.allows_pin(pin, self.actor_registration().0),
+            pin.is_some() ==> pin.unwrap().0.namespace() != self.namespace(),
+            applicant.is_some() ==> applicant.unwrap().instance_id() == self.actor_registration().0
+                && applicant.unwrap().value().can_sponsor_record(),
             source.registered(self.record_registry(), self.registered_epochs(), self.actor_registration().0,
                 self.capacity(), self.namespace(), self.backing_id(), self.debt_id()),
             cohort_valid(self.invariant@.constant(), state),
@@ -107,6 +112,7 @@ impl TaggedHead {
             },
             exact_debt(*debt, anchor.root().value(), self.debt_id()),
         ensures
+            sampled.2 == applicant, applicant.is_some() ==> sampled.1.requester_free(applicant.unwrap(), self.capacity()),
             sampled.0.0 == actors.0 && sampled.0.1.instance_id() == actors.1.instance_id(),
             sampled.0.1.value() == actors.1.value(),
             {
@@ -116,7 +122,8 @@ impl TaggedHead {
                     && #[trigger] encoding.word(pair.0, pair.1) == word
                     && sampled.1.at(source, head, self.capacity(), pair.0, anchor.root())
             },
-        opens_invariants source.namespaces()
+            sampled.1.observes_pin(pin),
+        opens_invariants source.pin_spaces(pin)
     {
         let pair = sampled_availability(self.invariant@.constant(), state, word, anchor.root().key());
         let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
@@ -124,9 +131,9 @@ impl TaggedHead {
         let tracked available = storage.take(roster.value().unwrap(), &mut roster);
         let tracked commit = if debt.is_some() { Some(debt.tracked_borrow()) } else { None };
         let tracked census = source.sample(&available, head, self.capacity(), pair.0, anchor,
-            commit, debt_credit, actor_credit, record_credit, epoch_credit, backing_credit);
+            commit, debt_credit, actor_credit, record_credit, epoch_credit, backing_credit, applicant, pin);
         storage.put(available, &mut roster, available);
-        ((storage, roster), census)
+        ((storage, roster), census.0, census.1)
     }
 }
 

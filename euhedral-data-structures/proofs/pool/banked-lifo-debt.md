@@ -26,6 +26,25 @@ An exchange for the permanent inline record carries no counted
 predecessor to release.
 [Debt settlement](../../src/pool/banked_lifo/custody/settlement.rs)
 
+## Observing a winner
+
+Each publication creates one unpaid ticket for its reference counter and
+birth. The commitment holds that ticket until a helper exchanges the
+predecessor for `NO_DEBT`. The winning exchange consumes the ticket and
+acknowledges the same birth. A losing exchange or a relaxed read of the
+later empty value can recover the acknowledgment. An initially empty
+word carries no evidence of an exchange.
+[Reference history](../../src/pool/banked_lifo/verus/refs_model/mod.rs)
+
+A push or removal can use this receipt when sampling the record bitmap
+before proposing a replacement. If the root still names the same
+publication, the committed references have left the outstanding debt.
+The winner may still be paused before the decrement. Its actor holds
+the payment position in the backing registry until the checkout ends.
+A reused index has a different birth and the earlier acknowledgment
+cannot settle its debt.
+[Allocation census](../../src/pool/banked_lifo/tagged/cohort/sample.rs)
+
 ## Evidence carried by Clear and Remove
 
 The receipt starts at the operation's incoming view. A counted record's

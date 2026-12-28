@@ -68,11 +68,12 @@ impl DebtCustody {
         requires
             backing.0.id() == state.0.backing(), backing.1.0.instance_id() == backing.0.id(),
             state.0.id() == state.1.instance_id(), parked.instance_id() == catalog.id(),
+            backing.0.catalog() == catalog.id(),
             keys.subset_of(state.1.value().paying.dom()),
         ensures forall|key: DebtKey| #[trigger] keys.contains(key) ==> {
             let actor = state.1.value().paying[key].actor;
-            actor.is_some() && actor.unwrap().instance_id() == catalog.id()
-                ==> {
+            &&& actor.is_some() && actor.unwrap().instance_id() == catalog.id()
+            &&& {
                     let id = actor.unwrap().key();
                     &&& id < catalog.capacity() && !parked.value().dom().contains(id)
                     &&& backing.1.0.value().first_positions.get(id) == Some(FirstPosition {
@@ -86,7 +87,9 @@ impl DebtCustody {
         if !keys.is_empty() {
             let key = keys.choose();
             let actor = state.1.value().paying[key].actor;
-            if actor.is_some() && actor.unwrap().instance_id() == catalog.id() {
+            Self::project_ledger(state);
+            assert(actor.is_some());
+            {
                 let tracked payer = Self::payer(state, backing, key);
                 catalog.payer_unparked(payer.key(), payer.value(), payer, parked);
             }

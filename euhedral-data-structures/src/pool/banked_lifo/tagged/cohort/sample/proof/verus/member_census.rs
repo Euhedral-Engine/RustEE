@@ -257,6 +257,29 @@ impl CohortCensus {
         self.memberships().second_position(actor)
     }
 
+    /// A row keeps its place through transfer, departure and release.
+    pub(in crate::pool::banked_lifo) proof fn project_counted(self, capacity: u32, key: MemberKey) -> (actor: nat)
+        requires
+            self.memberships().projects(self.records(), capacity, self.parked()),
+            self.memberships().covered(), self.members_lane_free(),
+            self.memberships().ledger().dom().contains(key),
+        ensures
+            self.memberships().enrolled().get(actor) == Some(key),
+            actor < capacity && !self.parked().dom().contains(actor),
+            self.second_position(actor) == if Revision::of(self.records()).has_occupation(self.memberships().ledger()[key].occupation()) {
+                Some(self.memberships().ledger()[key].occupation())
+            } else { None },
+            self.second_position(actor).is_some() ==> !self.raw_lanes().dom().contains(actor),
+    {
+        let sample = self.memberships();
+        let enrolled = sample.enrolled();
+        assert(sample.ledger().dom().contains(key));
+        let actor = choose|actor: nat| #[trigger] enrolled.dom().contains(actor) && enrolled[actor] == key;
+        assert(sample.members.dom().contains(actor) == sample.live_record(actor).is_some());
+        reveal(CohortCensus::members_lane_free);
+        actor
+    }
+
     /// A completed Remove or Drain still occupies an enrolled actor's second position
     /// whenever the sampled bitmap contains that exact occupation.
     pub(in crate::pool::banked_lifo) proof fn project_completed(
@@ -275,13 +298,7 @@ impl CohortCensus {
             } else { None },
             self.second_position(actor).is_some() ==> !self.raw_lanes().dom().contains(actor),
     {
-        let sample = self.memberships();
-        let enrolled = sample.enrolled();
-        assert(sample.ledger().dom().contains(right.key()));
-        let actor = choose|actor: nat| #[trigger] enrolled.dom().contains(actor) && enrolled[actor] == right.key();
-        assert(sample.members.dom().contains(actor) == sample.live_record(actor).is_some());
-        reveal(CohortCensus::members_lane_free);
-        actor
+        self.project_counted(capacity, right.key())
     }
 
     /// A running holder's counted position exists exactly while its record occupation is live.

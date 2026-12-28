@@ -346,7 +346,7 @@ impl CohortRecords {
             let (right, budget, draft) = proposal.unwrap();
             &&& budget.describes(right.value(), right.key(), backing, next.0, view)
             &&& draft.instance_id() == right.instance_id() && draft.key() == right.key()
-            &&& draft.value() == right.value()
+            &&& draft.paired() && draft.value() == right.value()
             &&& right.value().fields.debt.point.hist().get_value(right.value().fields.debt.last) ==
                 Some(if action == CohortAction::Push && previous.1 != encoding.empty_id() {
                     previous.1 as u64

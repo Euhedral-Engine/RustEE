@@ -75,7 +75,7 @@ impl BankedLifo {
             head.project_cohort_namespace();
             head.project_record_operations(self, *ready);
             self.record_allocation_range(*ready);
-            let tracked source = self.push_source(head, *ready, roster, actor, link_ns, view@);
+            let tracked source = self.push_source(head, *ready, roster, Some(actor), link_ns, view@);
             let tracked sampled;
         }
         let word = {

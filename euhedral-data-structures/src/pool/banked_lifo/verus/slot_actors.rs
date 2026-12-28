@@ -1065,6 +1065,14 @@ tokenized_state_machine! {
         }
 
         property! {
+            requester_unenrolled(actor: nat, phase: ActorPhase) {
+                have actors >= [actor => phase];
+                require(phase.can_pin());
+                assert(!pre.enrolled.dom().contains(actor));
+            }
+        }
+
+        property! {
             payer_unparked(actor: nat, phase: ActorPhase) {
                 have actors >= [actor => phase];
                 require(phase.can_pay_debt());

@@ -6,7 +6,7 @@ use crate::pool::banked_lifo::trusted::debt_calls::{
     DebtCommitted, DebtDischarged, DebtKey, DebtSettlement,
 };
 use crate::pool::banked_lifo::trusted::inventory::{Revision, bitmap_inventory};
-use crate::pool::banked_lifo::trusted::refs_model::RecordPublication;
+use crate::pool::banked_lifo::trusted::refs_model::{DebtAcknowledgment, RecordPublication};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;
 
@@ -19,6 +19,7 @@ pub(in crate::pool::banked_lifo) tracked struct DebtSettlementReceipt {
     ghost started: ThreadView,
     ghost finished: ThreadView,
     tracked discharged: Option<DebtDischarged>,
+    tracked acknowledgment: Option<DebtAcknowledgment>,
     tracked returned: Option<bitmap_inventory::samples>,
 }
 
@@ -33,6 +34,17 @@ impl DebtSettlementReceipt {
 
     pub closed spec fn returned(self) -> Option<bitmap_inventory::samples> { self.returned }
 
+    pub(in crate::pool::banked_lifo) closed spec fn acknowledgment(self) -> Option<DebtAcknowledgment> { self.acknowledgment }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow_acknowledgment(tracked &self)
+        -> (tracked receipt: Option<&DebtAcknowledgment>)
+        ensures
+            receipt.is_some() == self.acknowledgment().is_some(),
+            receipt.is_some() ==> *receipt.unwrap() == self.acknowledgment().unwrap(),
+    {
+        if self.acknowledgment.is_some() { Some(self.acknowledgment.tracked_borrow()) } else { None }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn for_head(
         self, lifo: &BankedLifo, id: usize, subject: Option<(DebtKey, RecordPublication)>,
         commit: Option<&DebtCommitted>, started: ThreadView, finished: ThreadView,
@@ -40,6 +52,8 @@ impl DebtSettlementReceipt {
         &&& self.started() == started
         &&& finished.contains(self.finished())
         &&& self.trace().witnessed(lifo, id, subject, commit, started, self.finished())
+        &&& commit.is_some() ==> self.acknowledgment().is_some()
+            && self.acknowledgment().unwrap().matches(commit.unwrap().key())
         &&& self.discharged() == self.trace().discharged
         &&& self.exact_return(lifo)
     }
@@ -88,7 +102,7 @@ impl DebtSettlementReceipt {
 
     pub(super) proof fn issue(
         lifo: &BankedLifo, trace: DebtSettlement, started: ThreadView, finished: ThreadView,
-        tracked discharged: Option<DebtDischarged>, tracked returned: Option<bitmap_inventory::samples>,
+        tracked acknowledgment: Option<DebtAcknowledgment>, tracked discharged: Option<DebtDischarged>, tracked returned: Option<bitmap_inventory::samples>,
     ) -> (tracked receipt: Self)
         requires
             discharged == trace.discharged,
@@ -104,7 +118,7 @@ impl DebtSettlementReceipt {
                     trace.decremented.unwrap().1, trace.returned, finished)
             },
         ensures
-            receipt.trace() == trace,
+            receipt.trace() == trace, receipt.acknowledgment() == acknowledgment,
             receipt.started() == started,
             receipt.finished() == finished,
             receipt.discharged() == discharged,
@@ -116,7 +130,7 @@ impl DebtSettlementReceipt {
             let (entered, decrement) = trace.decremented.unwrap();
             paid.value().project_bitmap(lifo, paid.key(), units, entered, decrement, trace.returned, finished);
         }
-        Self { trace, started, finished, discharged, returned }
+        Self { trace, started, finished, acknowledgment, discharged, returned }
     }
 }
 
