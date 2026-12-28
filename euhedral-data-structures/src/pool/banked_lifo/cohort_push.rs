@@ -161,6 +161,8 @@ impl BankedLifo {
                     &&& receipt@.1.is_none() && receipt@.2.is_none() && receipt@.3.is_none()
                     &&& receipt@.5.actor.is_none() && receipt@.5.idle.is_none()
                     &&& receipt@.5.access.is_some()
+                    &&& actors.access.unwrap().installed(receipt@.5.access.unwrap(),
+                        tagged.actor_registration().1, changed.value().tip.0)
                     &&& actors.access.unwrap().advanced(receipt@.5.access.unwrap(),
                         tagged.actor_registration().1,
                         1int)

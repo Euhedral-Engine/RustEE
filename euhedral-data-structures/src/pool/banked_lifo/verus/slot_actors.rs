@@ -26,10 +26,98 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     group,
     workers,
     orders,
-    private_order
+    private_order,
+    last_seen,
+    joined_order
 });
 
 verus! {
+
+/// Last authenticated order seen by a participant in a scoped exchange.
+/// The revision counts commits to the available orders, across all classes.
+/// Each participant counts only its own operations, including across handoffs.
+pub ghost struct OrderObservation {
+    pub edits: nat,
+    pub revision: nat,
+    pub orders: Map<nat, Seq<u32>>,
+    pub prior: Map<nat, Seq<u32>>,
+    pub author: nat,
+}
+
+pub type OrderLog = Map<nat, (nat, Map<nat, Seq<u32>>, Map<nat, Seq<u32>>)>;
+
+impl OrderObservation {
+    pub open spec fn current(self, revision: nat, log: OrderLog) -> bool {
+        &&& self.revision <= revision
+        &&& log.dom().contains(self.revision)
+        &&& log[self.revision] == (self.author, self.prior, self.orders)
+        &&& self.revision > 0 ==> log[(self.revision - 1) as nat].2 == self.prior
+    }
+
+    pub open spec fn compatible(self, other: Self) -> bool {
+        &&& self.revision == other.revision ==> self.author == other.author && self.orders == other.orders
+        &&& self.revision + 1 == other.revision ==> self.orders == other.prior
+        &&& other.revision + 1 == self.revision ==> other.orders == self.prior
+    }
+
+    pub open spec fn fork(self) -> Self {
+        Self { edits: 0, ..self }
+    }
+
+    pub open spec fn join(self, other: Self) -> Self {
+        let latest = if self.revision > other.revision { self } else { other };
+        Self { edits: self.edits + other.edits, ..latest }
+    }
+
+    pub open spec fn after(self, other: Self) -> Self {
+        Self { edits: self.edits, ..other }
+    }
+
+    pub open spec fn installed(self, next: Self, head: nat, slot: u32, author: nat) -> bool {
+        &&& self.edits + 1 == next.edits
+        &&& self.revision < next.revision
+        &&& next.author == author
+        &&& self.revision + 1 == next.revision ==> next.prior == self.orders
+        &&& !next.prior[head].contains(slot)
+        &&& next.orders == next.prior.insert(head, next.orders[head])
+        &&& next.orders[head].len() == next.prior[head].len() + 1
+        &&& next.orders[head].drop_first() == next.prior[head]
+    }
+}
+
+pub open spec fn edit_count(views: Map<nat, OrderObservation>, n: nat) -> nat
+    decreases n,
+{
+    if n == 0 { 0 } else {
+        let i = (n - 1) as nat;
+        edit_count(views, i) + views[i].edits
+    }
+}
+
+proof fn edit_prefix(a: Map<nat, OrderObservation>, b: Map<nat, OrderObservation>, n: nat)
+    requires forall|i: nat| i < n ==> #[trigger] a[i] == b[i],
+    ensures edit_count(a, n) == edit_count(b, n),
+    decreases n,
+{
+    if n > 0 {
+        let i = (n - 1) as nat;
+        assert(a[i] == b[i]);
+        edit_prefix(a, b, i);
+    }
+}
+
+proof fn edit_changed(a: Map<nat, OrderObservation>, i: nat, v: OrderObservation, n: nat)
+    requires i < n,
+    ensures edit_count(a.insert(i, v), n) + a[i].edits == edit_count(a, n) + v.edits,
+    decreases n,
+{
+    let last = (n - 1) as nat;
+    if last == i {
+        edit_prefix(a, a.insert(i, v), last);
+    } else {
+        edit_changed(a, i, v, last);
+    }
+}
 
 pub type Balance<K> = spec_fn(K) -> int;
 
@@ -209,6 +297,12 @@ tokenized_state_machine! {
             pub orders: Map<nat, Seq<u32>>,
             #[sharding(option)]
             pub private_order: Option<Map<nat, Seq<u32>>>,
+            #[sharding(map)]
+            pub last_seen: Map<nat, OrderObservation>,
+            #[sharding(option)]
+            pub joined_order: Option<OrderObservation>,
+            #[sharding(not_tokenized)]
+            pub order_log: OrderLog,
         }
 
         #[invariant]
@@ -280,6 +374,25 @@ tokenized_state_machine! {
             }
         }
 
+        pub open spec fn revision(self) -> nat {
+            self.joined_order.unwrap().edits + edit_count(self.last_seen, self.group.unwrap().0)
+        }
+
+        #[invariant]
+        pub fn observations(&self) -> bool {
+            &&& self.joined_order.is_some() == self.group.is_some()
+            &&& self.last_seen.dom() == self.workers.dom()
+            &&& self.group.is_some() ==> {
+                &&& self.joined_order.unwrap().revision == self.revision() || exists|i: nat|
+                    #[trigger] self.last_seen.dom().contains(i) && self.last_seen[i].revision == self.revision()
+                &&& self.order_log.dom().contains(self.revision())
+                &&& self.order_log[self.revision()].2 == self.orders
+                &&& self.joined_order.unwrap().current(self.revision(), self.order_log)
+                &&& forall|i: nat| #[trigger] self.last_seen.dom().contains(i)
+                    ==> self.last_seen[i].current(self.revision(), self.order_log)
+            }
+        }
+
         #[invariant]
         pub fn private_order_matches(&self) -> bool {
             &&& self.private_order.is_some() == self.private_count.is_some()
@@ -330,6 +443,9 @@ tokenized_state_machine! {
                 init shared_access = Map::empty();
                 init group = None;
                 init workers = Map::empty();
+                init last_seen = Map::empty();
+                init joined_order = None;
+                init order_log = Map::empty();
                 init orders = Map::new(Set::<nat>::range(0, head_count), |_head: nat| Seq::empty());
                 init private_order = Some(Map::new(Set::<nat>::range(0, head_count), |_head: nat| Seq::empty()));
             }
@@ -361,20 +477,28 @@ tokenized_state_machine! {
             start_scope(counts: Map<nat, nat>) {
                 remove private_count -= Some(counts);
                 remove private_order -= Some(let orders);
+                update order_log = Map::empty().insert(0nat, (0nat, orders, orders));
+                add joined_order += Some(OrderObservation { edits: 0, revision: 0, orders, prior: orders, author: 0 });
                 add group += Some((0nat, |key: nat| counts[key] as int));
             }
         }
 
         transition! {
-            fork_scope(n: nat, base: Balance<nat>) {
+            fork_scope(n: nat, base: Balance<nat>, joined: OrderObservation) {
+                have joined_order >= Some(joined);
                 remove group -= Some((n, base));
                 add group += Some((n + 1, base));
                 add workers += [n => |key: nat| 0int];
+                add last_seen += [n => joined.fork()];
             }
         }
 
         transition! {
-            join_scope(n: nat, base: Balance<nat>, delta: Balance<nat>) {
+            join_scope(n: nat, base: Balance<nat>, delta: Balance<nat>, joined: OrderObservation, seen: OrderObservation) {
+                remove last_seen -= [n => seen];
+                remove joined_order -= Some(joined);
+                assert joined.compatible(seen);
+                add joined_order += Some(joined.join(seen));
                 remove group -= Some((n + 1, base));
                 remove workers -= [n => delta];
                 add group += Some((n, add(base, delta)));
@@ -382,9 +506,12 @@ tokenized_state_machine! {
         }
 
         transition! {
-            finish_scope(base: Balance<nat>) {
+            finish_scope(base: Balance<nat>, joined: OrderObservation) {
+                remove joined_order -= Some(joined);
                 remove group -= Some((0nat, base));
                 birds_eye let observed = pre.orders;
+                assert joined.revision == joined.edits;
+                assert joined.orders == observed;
                 add private_order += Some(observed);
                 add private_count += Some(Map::new(Set::<nat>::range(0, pre.head_count), |k: nat| base(k) as nat));
             }
@@ -409,9 +536,29 @@ tokenized_state_machine! {
         }
 
         transition! {
-            edit_order_scoped(head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>) {
+            follow_order(i: nat, observed: OrderObservation, j: nat, newer: OrderObservation) {
+                require i != j && observed.revision <= newer.revision;
+                remove last_seen -= [i => observed];
+                have last_seen >= [j => newer];
+                add last_seen += [i => observed.after(newer)];
+            }
+        }
+
+        transition! {
+            edit_order_scoped(head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>, seen: OrderObservation) {
+                remove last_seen -= [worker => seen];
                 have workers >= [worker => balance];
                 remove orders -= [head => old_order];
+                birds_eye let before = pre.orders;
+                birds_eye let r = pre.joined_order.unwrap().edits + edit_count(pre.last_seen, pre.group.unwrap().0);
+                assert seen.revision <= r;
+                assert seen.revision == r ==> seen.orders == before;
+                update order_log = pre.order_log.insert(r + 1, (worker, before, before.insert(head, next)));
+                add last_seen += [worker => OrderObservation {
+                    prior: before, author: worker,
+                    edits: seen.edits + 1, revision: r + 1, orders: before.insert(head, next),
+                }];
+                assert before.dom().contains(head) && before[head] == old_order;
                 add orders += [head => next];
             }
         }
@@ -432,9 +579,28 @@ tokenized_state_machine! {
         #[inductive(edit_order_shared)]
         fn edit_order_shared_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>) {}
 
+        #[inductive(follow_order)]
+        fn follow_order_inductive(pre: Self, post: Self, i: nat, observed: OrderObservation, j: nat, newer: OrderObservation) {
+            assert(pre.workers.dom().contains(i));
+            assert(pre.group.is_some());
+            assert(post.last_seen =~= pre.last_seen.insert(i, observed.after(newer)));
+            edit_changed(pre.last_seen, i, observed.after(newer), pre.group.unwrap().0);
+            assert(post.revision() == pre.revision());
+        }
+
         #[inductive(edit_order_scoped)]
-        fn edit_order_scoped_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>) {
+        fn edit_order_scoped_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>, seen: OrderObservation) {
             assert(!pre.workers.dom().is_empty());
+            assert(pre.group.is_some());
+            let v = OrderObservation {
+                prior: pre.orders, author: worker,
+                edits: seen.edits + 1, revision: pre.revision() + 1, orders: pre.orders.insert(head, next),
+            };
+            assert(post.orders =~= v.orders);
+            assert(post.last_seen =~= pre.last_seen.insert(worker, v));
+            edit_changed(pre.last_seen, worker, v, pre.group.unwrap().0);
+            assert(post.revision() == pre.revision() + 1);
+            assert(post.last_seen.dom().contains(worker));
         }
 
         #[inductive(start_scope)]
@@ -447,8 +613,15 @@ tokenized_state_machine! {
         }
 
         #[inductive(fork_scope)]
-        fn fork_scope_inductive(pre: Self, post: Self, n: nat, base: Balance<nat>) {
+        fn fork_scope_inductive(pre: Self, post: Self, n: nat, base: Balance<nat>, joined: OrderObservation) {
+            edit_prefix(pre.last_seen, post.last_seen, n);
+            assert(post.revision() == pre.revision());
             assert(post.workers.dom() =~= Set::<nat>::range(0, n + 1));
+            if joined.revision != pre.revision() {
+                let i = choose|i: nat| #[trigger] pre.last_seen.dom().contains(i) && pre.last_seen[i].revision == pre.revision();
+                assert(i < n && post.last_seen.dom().contains(i));
+                assert(post.last_seen[i].revision == post.revision());
+            }
             assert forall|head: nat| head < pre.head_count implies
                 base(head) + total(post.workers, n + 1, head) == (#[trigger] post.heads[head]).members.len() by {
                 total_prefix(pre.workers, post.workers, n, head);
@@ -456,7 +629,9 @@ tokenized_state_machine! {
         }
 
         #[inductive(join_scope)]
-        fn join_scope_inductive(pre: Self, post: Self, n: nat, base: Balance<nat>, delta: Balance<nat>) {
+        fn join_scope_inductive(pre: Self, post: Self, n: nat, base: Balance<nat>, delta: Balance<nat>, joined: OrderObservation, seen: OrderObservation) {
+            edit_prefix(pre.last_seen, post.last_seen, n);
+            assert(post.revision() == pre.revision());
             assert(post.workers.dom() =~= Set::<nat>::range(0, n));
             assert forall|head: nat| head < pre.head_count implies
                 add(base, delta)(head) + total(post.workers, n, head) == (#[trigger] post.heads[head]).members.len() by {
@@ -465,7 +640,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(finish_scope)]
-        fn finish_scope_inductive(pre: Self, post: Self, base: Balance<nat>) {
+        fn finish_scope_inductive(pre: Self, post: Self, base: Balance<nat>, joined: OrderObservation) {
             assert(post.workers =~= Map::empty());
             assert forall|head: nat| head < pre.head_count implies
                 base(head) == (#[trigger] post.heads[head]).members.len() by {

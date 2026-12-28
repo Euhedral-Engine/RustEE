@@ -67,6 +67,17 @@ impl TaggedActorEdit<'_> {
 }
 
 impl TaggedActorEffect {
+    /// The atomic replacement forwards both facts together. Expand them only
+    /// where the roster change is established and where the caller uses it.
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn committed(
+        self, edit: ChainEdit, catalog: InstanceId, capacity: u32, ordinal: nat, selector: InstanceId, revision: nat,
+        current: u32, next: u32, detached: Seq<u32>, prior_access: Option<RosterAccess>,
+    ) -> bool {
+        &&& self.describes(edit, catalog, capacity, ordinal, selector, revision, current, detached, prior_access)
+        &&& matches!(edit, ChainEdit::Push(_)) ==> prior_access.unwrap().installed(self.access.unwrap(), ordinal, next)
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn describes(
         self, edit: ChainEdit, catalog: InstanceId, capacity: u32, ordinal: nat, selector: InstanceId, revision: nat,
         current: u32, detached: Seq<u32>, prior_access: Option<RosterAccess>,
@@ -119,7 +130,7 @@ pub(in crate::pool::banked_lifo) proof fn apply_tagged_actors(
         registered_roster(actors.0, ordinal, selector, actors.1, actors.2),
         records_order(actors, ordinal, prior), prior.len() == actors.1.dom().len(),
         match edit {
-            ChainEdit::Push(_) => order == seq![next] + prior,
+            ChainEdit::Push(_) => order == seq![next] + prior && !prior.contains(next),
             ChainEdit::Pop(_, _) => prior.len() > 0 && order == prior.drop_first(),
             ChainEdit::Detach => order.len() == 0,
             ChainEdit::Preserve => false,
@@ -131,6 +142,7 @@ pub(in crate::pool::banked_lifo) proof fn apply_tagged_actors(
         final(ledger).0 == old(ledger).0 && final(ledger).1.instance_id() == old(ledger).1.instance_id(),
         applied.0.0 == actors.0, records_order(applied.0, ordinal, order),
         registered_roster(applied.0.0, ordinal, selector, applied.0.1, applied.0.2),
+        matches!(edit, ChainEdit::Push(_)) ==> access.installed(applied.1.access.unwrap(), ordinal, next),
         applied.1.describes(edit, actors.0.id(), actors.0.capacity(), ordinal, selector, revision, current, prior, Some(access)),
         match edit {
             ChainEdit::Preserve => false,

@@ -19,8 +19,8 @@ use super::super::super::value_slots::{PublishedValue, ValueSlots};
 use super::custody::{PairChain, SlotPair, chain_values, successor};
 use super::vault_storage::vault_storage;
 use crate::pool::banked_lifo::dispatch::{
-    Balance, OwnedChain, RosterAccess, RosterGroup, SlotAttachment, add, adjust, slot_attachment,
-    successor as chain_successor, total, total_changed, total_prefix,
+    Balance, OrderObservation, OwnedChain, RosterAccess, RosterGroup, SlotAttachment, add, adjust,
+    slot_attachment, successor as chain_successor, total, total_changed, total_prefix,
 };
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
 
@@ -826,6 +826,8 @@ impl SizeClassPoolGroup {
 
     pub closed spec fn active(self) -> nat { self.token.value().0 }
 
+    pub closed spec fn observation(self) -> OrderObservation { self.roster.observation() }
+
     pub closed spec fn balance(self) -> Ledger { self.token.value().1 }
 
     pub closed spec fn valid(self) -> bool {
@@ -855,6 +857,8 @@ impl SizeClassPoolGroup {
             pair.1.vault_id() == self.vault_id(), pair.1.roster_id() == self.roster_id(),
             pair.1.classes() == self.classes(), pair.1.capacity() == self.capacity(),
             pair.1.participant() == self.active(),
+            pair.0.observation() == self.observation(),
+            pair.1.observation() == self.observation().fork(),
             forall|key: LedgerKey| #[trigger] pair.1.changes()(key) == 0,
     {
         let tracked Self { history, token, roster } = self;
@@ -881,6 +885,8 @@ impl SizeClassPoolGroup {
         ensures
             self.same_pool(next), next.active() + 1 == self.active(),
             next.balance() == add(self.balance(), participant.changes()),
+            next.observation() == self.observation().join(participant.observation()),
+            self.observation().compatible(participant.observation()),
             forall|key: LedgerKey| #[trigger] next.balance()(key) == self.balance()(key) + participant.changes()(key),
     {
         let tracked Self { history, token, roster } = self;
@@ -904,6 +910,8 @@ impl SizeClassPoolGroup {
             access.vault_id() == self.vault_id(), access.roster_id() == self.roster_id(),
             access.classes() == self.classes(), access.capacity() == self.capacity(),
             matches_ledger(access.live_entries(), self.balance()),
+            self.observation().revision == self.observation().edits,
+            forall|class: nat| #[trigger] access.order(class) == self.observation().orders[class],
             forall|c: nat| c < self.classes() ==>
                 #[trigger] access.class_count(c) == self.balance()((c, None)),
     {
@@ -935,7 +943,8 @@ impl SizeClassPoolGroup {
         requires self.valid(), self.active() == 0,
         ensures
             self.same_pool(issued.0), issued.0.active() == n, issued.0.balance() == self.balance(),
-            issued.0.all_workers(issued.1),
+            issued.0.all_workers(issued.1), issued.0.observation() == self.observation(),
+            forall|i: nat| i < n ==> #[trigger] issued.1[i].observation() == self.observation().fork(),
             forall|i: nat, key: LedgerKey| i < n ==> #[trigger] issued.1[i].changes()(key) == 0,
         decreases n,
     {
@@ -963,6 +972,34 @@ impl SizeClassPoolGroup {
         self.balance()(key) + total(deltas, self.active(), key)
     }
 
+    /// The latest observed revision authenticates all classes once every
+    /// participant has returned its own contribution to the edit count.
+    pub open spec fn collect(
+        known: OrderObservation, workers: Map<nat, SizeClassPoolAccess>, n: nat,
+    ) -> OrderObservation
+        decreases n,
+    {
+        if n == 0 { known } else {
+            let last = (n - 1) as nat;
+            Self::collect(known.join(workers[last].observation()), workers.remove(last), last)
+        }
+    }
+
+    pub proof fn collect_unchanged(
+        known: OrderObservation, workers: Map<nat, SizeClassPoolAccess>, n: nat,
+    )
+        requires
+            forall|i: nat| i < n ==> known.join(#[trigger] workers[i].observation()) == known,
+        ensures Self::collect(known, workers, n) == known,
+        decreases n,
+    {
+        if n > 0 {
+            let last = (n - 1) as nat;
+            assert(known.join(workers[last].observation()) == known);
+            Self::collect_unchanged(known, workers.remove(last), last);
+        }
+    }
+
     pub proof fn join_all(tracked self, tracked mut workers: Map<nat, SizeClassPoolAccess>)
         -> (tracked access: SizeClassPoolAccess)
         requires self.valid(), self.all_workers(workers),
@@ -970,6 +1007,11 @@ impl SizeClassPoolGroup {
             access.valid(), access.private(), !access.scoped(),
             access.vault_id() == self.vault_id(), access.roster_id() == self.roster_id(),
             access.classes() == self.classes(), access.capacity() == self.capacity(),
+            ({
+                let known = Self::collect(self.observation(), workers, self.active());
+                &&& known.revision == known.edits
+                &&& forall|class: nat| #[trigger] access.order(class) == known.orders[class]
+            }),
             forall|key: LedgerKey| #[trigger] tally(access.live_entries(), key) == self.outstanding(workers, key),
             forall|key: LedgerKey| (forall|i: nat| i < self.active() ==>
                 #[trigger] workers[i].changes()(key) == 0)
@@ -1022,6 +1064,27 @@ impl SizeClassPoolAccess {
 
     pub closed spec fn participant(self) -> nat { self.worker.unwrap().key() }
 
+    pub closed spec fn observation(self) -> OrderObservation { self.roster.observation() }
+
+    /// Record a completed worker's observation for the next operation.
+    /// This is optional, including when the workers run concurrently.
+    pub proof fn follow(tracked &mut self, tracked other: &Self)
+        requires
+            old(self).valid(), old(self).scoped(), other.valid(), other.scoped(),
+            old(self).roster_id() == other.roster_id(), old(self).participant() != other.participant(),
+            old(self).observation().revision <= other.observation().revision,
+        ensures
+            old(self).same_pool(*final(self)), old(self).changes() == final(self).changes(),
+            final(self).observation() == old(self).observation().after(other.observation()),
+    {
+        self.roster.follow(&other.roster);
+        assert forall|c: nat| c < self.classes() implies
+            self.roster.changes()(c) == #[trigger] self.changes()((c, None)) by {
+            assert(old(self).roster.changes()(c) == old(self).changes()((c, None)));
+        }
+        assert(self.valid());
+    }
+
     pub closed spec fn changes(self) -> Ledger { self.worker.unwrap().value() }
 
     pub open spec fn same_worker(self, next: Self) -> bool {
@@ -1048,6 +1111,8 @@ impl SizeClassPoolAccess {
         requires self.valid(), self.private(),
         ensures
             group.valid(), group.active() == 0,
+            group.observation().edits == 0, group.observation().revision == 0,
+            forall|class: nat| #[trigger] group.observation().orders[class] == self.order(class),
             group.vault_id() == self.vault_id(), group.roster_id() == self.roster_id(),
             group.classes() == self.classes(), group.capacity() == self.capacity(),
             matches_ledger(self.live_entries(), group.balance()),
@@ -1170,7 +1235,8 @@ impl SizeClassPoolAccess {
     }
 
     pub open spec fn ordered_push(self, next: Self, class: nat, slot: u32) -> bool {
-        self.private() ==> {
+        &&& self.scoped() ==> self.observation().installed(next.observation(), class, slot, self.participant())
+        &&& self.private() ==> {
             &&& self.ordered(class) && next.ordered(class)
             &&& next.order(class) == seq![slot] + self.order(class)
             &&& forall|c: nat| c != class ==> #[trigger] next.order(c) == self.order(c)
@@ -1192,6 +1258,7 @@ impl SizeClassPoolAccess {
             self.after_push(next, slot as nat, stamp, class, value),
             self.private() ==> self.ordered(class) && next.ordered(class),
             self.roster_state().advanced(next.roster_state(), class, 1int),
+            self.roster_state().installed(next.roster_state(), class, slot),
         ensures self.ordered_push(next, class, slot),
     {
         if self.private() {

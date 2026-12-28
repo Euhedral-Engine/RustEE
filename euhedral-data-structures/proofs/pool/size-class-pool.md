@@ -323,6 +323,21 @@ Two writers can reach the head in the opposite order.
 The [head proof](banked-lifo.md) keeps the available slots of each class
 in stack order. Private access records this order directly. Finishing a
 worker group recovers the current order from the same head permissions.
+
+At each successful change to an available order, the participating worker
+records its identity and the orders before and after the update. The
+revision counts these changes across all classes in this group. A failed
+attempt leaves it unchanged. Each worker contributes its own edit count
+on joining. The latest revision equals the sum of those contributions
+when all workers have returned. Adjacent revisions agree on the order
+between updates. A worker can use `follow` to pass knowledge of a completed
+call to another worker without transferring any edits.
+
+A pending pop can take a newly installed tip. A push therefore proves
+that its slot was absent from the previous available order and that this
+order remains a suffix. If the slot is still available immediately after
+the push, it must be first.
+
 At a private operation, each slot in the order carries an attachment that
 agrees with its live publication in the vault. The order has no duplicates
 and its length matches the class population, so it covers the whole class.
@@ -331,8 +346,10 @@ A successful private push prepends its slot. A positive pop removes the
 first slot and its exact publication. A drain receives the whole sequence
 and delivers each corresponding value in order. The other classes keep
 their orders. The constructor clients check two arbitrary values in both
-the pop and drain paths. After joining workers the clients check the
-stamps of two pops and a drain against the recovered order.
+the pop and drain paths. Two workers can compare their installation
+receipts at join to identify the latest of two pushes. With handoffs,
+three equal values installed in sequence give the third stamp on the
+first pop, the second on the next pop and the first on the final drain.
 
 System-wide lock-free progress and the runtime unwind handoff into
 `DrainGuard::drop` remain outside the current Verus model.

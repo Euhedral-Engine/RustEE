@@ -95,6 +95,8 @@ impl BankedLifo {
                 &&& settled@.retry.is_none() && settled@.raw.is_none()
                 &&& settled@.idle.is_none() && settled@.actor.is_none()
                 &&& settled@.access.is_some()
+                &&& actors.access.unwrap().installed(settled@.access.unwrap(),
+                    head.fast.tagged.actor_registration().1, settled@.comparison.roots.unwrap().1.value().tip.0)
                 &&& actors.access.unwrap().advanced(settled@.access.unwrap(),
                     head.fast.tagged.actor_registration().1,
                     1int)

@@ -136,6 +136,7 @@ impl RootChain {
         &&& match action {
             CohortAction::Push => {
                 &&& next == seq![after.tip().0] + before
+                &&& !suffix.contains(after.tip().0)
                 &&& available.len() == suffix.len() + 1
                 &&& available.drop_first() == suffix
                 &&& before == suffix ==> available == next
@@ -183,6 +184,13 @@ impl RootChain {
         match action {
             CohortAction::Push => {
                 assert(after.available_order().drop_first() =~= self.available_order());
+                if self.available_order().contains(after.tip().0) {
+                    let i = choose|i: int| 0 <= i < self.available_order().len()
+                        && self.available_order()[i] == after.tip().0;
+                    let j = self.order().len() - self.unreserved() + i;
+                    assert(self.order()[j] == after.tip().0);
+                    assert(after.order()[j + 1] != after.order()[0]);
+                }
                 if self.order() == self.available_order() {
                     assert(after.available_order() =~= after.order());
                 }

@@ -11,7 +11,8 @@ use super::trusted::active_chain::{EpochRegistration, root_epoch};
 pub(in crate::pool) use super::trusted::chain::{OwnedChain, successor, top};
 #[cfg(verus_keep_ghost)]
 pub(in crate::pool) use super::trusted::slot_actors::{
-    Balance, RosterAccess, RosterGroup, add, adjust, total, total_changed, total_prefix,
+    Balance, OrderObservation, RosterAccess, RosterGroup, add, adjust, total, total_changed,
+    total_prefix,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::CohortReady;
@@ -389,6 +390,7 @@ impl BankedLifo {
         ensures
             final(view)@.contains(old(view)@),
             old(access).advanced(*final(access), head.actor_ordinal(), 1int),
+            old(access).installed(*final(access), head.actor_ordinal(), slot),
             witnessed_push(result@, self, head, slot, input, old(view)@, final(view)@), installed_slot(result@) == slot,
     )]
     #[allow(
@@ -602,6 +604,7 @@ impl BankedLifo {
             match out {
                 Ok(()) => {
                     &&& old(access).advanced(*final(access), head.actor_ordinal(), 1int)
+                    &&& old(access).installed(*final(access), head.actor_ordinal(), slot)
                     &&& head.inserted(slot, receipt@.0, old(view)@, final(view)@)
                 },
                 Err(word) => {

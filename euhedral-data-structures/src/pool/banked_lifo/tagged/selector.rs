@@ -187,12 +187,13 @@ impl TaggedHead {
                     self.attachment(), self.actor_registration().1, published),
                 _ => true,
             },
-            changed.3.describes(edit, self.actor_registration().0, self.capacity(),
-                self.actor_registration().1, self.history_id(), revision, expected as u32,
+            changed.3.committed(edit, self.actor_registration().0, self.capacity(),
+                self.actor_registration().1, self.history_id(), revision, expected as u32, new as u32,
                 if changed.2.chain.is_some() { changed.2.chain.unwrap().order } else { Seq::empty() },
                 actor_edit.access),
         opens_invariants actor_edit.namespaces()
     {
+        reveal(TaggedActorEffect::committed);
         let tracked mut stored = stored;
         let tracked mut actors = actors;
         let shape = stored.value().unwrap();
@@ -204,6 +205,10 @@ impl TaggedHead {
         let tracked (applied, effect) = chain.apply(edit, self.directory(), caller, published, new as u32);
         match original_edit {
             ChainEdit::Push(owner) => {
+                if shape.order.contains(new as u32) {
+                    let i = choose|i: int| 0 <= i < shape.order.len() && shape.order[i] == new as u32;
+                    assert(applied.order[i + 1] != applied.order[0]);
+                }
                 OwnedChain::attached_after_push(
                     shape, applied, owner, new as u32, self.attachment(), self.actor_registration().1, caller, published,
                 );
@@ -436,8 +441,11 @@ impl TaggedHead {
         proof_with! { |= Tracked(observation) }
         word
     }
+}
 
+impl TaggedHead {
     #[inline]
+    #[verus_verify(rlimit(20))]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input): Tracked<Option<Activation>>,
             Tracked(dependency): Tracked<Option<DependentRead<'_>>>, Tracked(edit): Tracked<ChainEdit>,
@@ -490,8 +498,8 @@ impl TaggedHead {
                             self.attachment(), self.actor_registration().1, observation@.2.store_message_view),
                         _ => true,
                     })
-                    &&& receipt@.5.describes(edit, self.actor_registration().0, self.capacity(), self.actor_registration().1,
-                        self.history_id(), observation@.2.load_timestamp + 1, expected as u32,
+                    &&& receipt@.5.committed(edit, self.actor_registration().0, self.capacity(), self.actor_registration().1,
+                        self.history_id(), observation@.2.load_timestamp + 1, expected as u32, new as u32,
                         if edited.chain.is_some() { edited.chain.unwrap().order } else { Seq::empty() },
                         actor_edit.access)
                     &&& loaded == expected

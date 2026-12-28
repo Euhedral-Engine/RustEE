@@ -262,6 +262,8 @@ impl TaggedHead {
                 &&& prior.value().tip_describes(encoding, (self.directory(), self.capacity()), previous)
                 &&& following.value().tip_describes(encoding, (self.directory(), self.capacity()), next)
                 &&& edit.observed.is_some() ==> edit.observed.unwrap().value().tip == prior.value().tip
+                &&& action == CohortAction::Push ==> actor_edit.access.unwrap().installed(
+                    evidence@.8.access.unwrap(), self.actor_registration().1, following.value().tip.0)
                 &&& action == CohortAction::Push ==> following.value().tip.1 == Some(edit.owner.unwrap().publication())
                 &&& (action == CohortAction::Admit || action == CohortAction::Drain) ==>
                     following.value().tip == prior.value().tip

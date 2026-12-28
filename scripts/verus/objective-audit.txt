@@ -199,6 +199,7 @@ euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs ValueVaul
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs WithdrawnEntry objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ActorPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs HeadRosterValue objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs OrderObservation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs RawLane objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_roster.rs RosterAccess objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_roster.rs RosterGroup objective

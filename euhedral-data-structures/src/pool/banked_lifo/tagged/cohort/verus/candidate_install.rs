@@ -69,6 +69,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
         loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
         action.allows(cohort_encoding(key.2), previous, next),
         prior_chain.applied(action, updated),
+        action == CohortAction::Push ==> updated.tip().0 == slot,
         action == CohortAction::Drain ==> effect.drain.unwrap().0.order() == prior_chain.available_order(),
         prior_chain.available_order().len() == previous.0,
         updated.available_order().len() == next.0,
@@ -114,6 +115,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
         },
     ensures
         BackingPred::inv(backing_key, *final(backing)),
+        action == CohortAction::Push ==> edit.access.unwrap().installed(moved.1.access.unwrap(), key.16.1, slot),
         moved.0.0 == actors.0 && moved.0.1.instance_id() == key.16.2,
         moved.0.1.value().is_some(),
         {

@@ -3,7 +3,8 @@
 //! Checked external-style public clients for SizeClassPool starting strictly from public constructors.
 
 use crate::pool::size_class_pool::{
-    CreditRequest, LedgerKey, SizeClassPool, SizeClassPoolCapacityError, class_slots_of, tally,
+    CreditRequest, LedgerKey, SizeClassPool, SizeClassPoolCapacityError, SizeClassPoolGroup,
+    class_slots_of, tally,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
@@ -493,7 +494,114 @@ pub(super) fn default_drains_duplicates_and_preserves_other_classes(
     (default_cap, pop_after_drain, pop_other)
 }
 
-/// Three equal values have distinct publication stamps across two pops and a drain.
+/// Independent workers can compare installation receipts without passing a
+/// proof between calls. Either worker may have won the second head update.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    ensures out == Some(value),
+)]
+pub(super) fn independent_workers_pop_the_last_installed_occurrence(value: u64) -> Option<u64> {
+    proof_decl! { let tracked created; }
+    let pool = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(created) }
+        SizeClassPool::<2>::new()
+    };
+    proof_decl! {
+        let ghost cap = SizeClassPool::<2>::DEFAULT_MAX_ENTRIES;
+        let tracked (mut view, mut startup) = created;
+        pool.project_started(cap, base, view@, startup);
+        let ghost before_take = startup;
+        let tracked access = startup.take_access();
+        let tracked group = access.start_scope();
+        let tracked (group, mut left) = group.fork();
+        let tracked (group, mut right) = group.fork();
+        let ghost start = left.observation();
+        pool.ready_after_take_access(cap, base, view@, before_take, startup);
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut left), Tracked(call) => Tracked(receipt) }
+        pool.push(0, value)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        let ghost slot1 = receipt.slot.unwrap() as nat;
+        let ghost stamp1 = receipt.publication.unwrap().stamp();
+        let ghost seen1 = left.observation();
+        assert(seen1.revision > start.revision);
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut right), Tracked(call) => Tracked(receipt) }
+        pool.push(0, value)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        let ghost slot2 = receipt.slot.unwrap() as nat;
+        let ghost stamp2 = receipt.publication.unwrap().stamp();
+        let ghost seen2 = right.observation();
+        assert(seen2.revision > start.revision);
+        assert(seen1.author != seen2.author);
+        let tracked group = group.join(right).join(left);
+        assert(seen2.compatible(seen1));
+        assert(seen1.revision != seen2.revision);
+        let tracked mut access = group.finish();
+        assert(group.observation().revision == 2);
+        let ghost latest = if seen1.revision == 2 { seen1 } else { seen2 };
+        let ghost slot = if seen1.revision == 2 { slot1 } else { slot2 };
+        let ghost stamp = if seen1.revision == 2 { stamp1 } else { stamp2 };
+        assert(latest.revision == 2);
+        let ghost before_pop = access;
+        let ghost installed = access.order(0);
+        assert(installed == latest.orders[0]);
+        assert(!latest.prior[0].contains(slot as u32));
+        assert(installed.drop_first() == latest.prior[0]);
+        assert(access.class_count(0) == 2);
+        let ghost live = access.live_entries();
+        assert(tally(live, (0, Some((slot, stamp, value)))) == 1);
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked popped;
+    }
+    let result = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(popped) }
+        pool.pop(0)
+    };
+    proof! {
+        assert(result.is_some());
+        assert(before_pop.ordered(0));
+        assert(before_pop.class_slots(0).contains(slot));
+        assert(installed.contains(slot as u32));
+        if installed[0] != slot as u32 {
+            assert(installed[1] == slot as u32);
+            assert(latest.prior[0][0] == slot as u32);
+            assert(latest.prior[0].contains(slot as u32));
+        }
+        assert(popped.entry.unwrap().slot() == slot as u32);
+        assert(popped.entry.unwrap().stamp() == stamp);
+        assert(result == Some(value));
+    }
+    result
+}
+
+/// The last installed occurrence comes out first even across different workers.
+/// The handoffs order the successful updates without comparing stamp numbers.
 #[verus_verify]
 #[verus_spec(out =>
     with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(peers): Ghost<nat>
@@ -523,6 +631,7 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let tracked (group, idle) = access.start_scope().fork_many(peers);
         let tracked (group, mut left) = group.fork();
         let tracked (group, mut right) = group.fork();
+        let ghost start = left.observation();
         pool.ready_after_take_access(cap, base, view@, before_take, startup);
         let ghost before = startup;
         let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
@@ -541,6 +650,9 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         assert(accepted.is_ok());
         let ghost slot1 = receipt.slot.unwrap() as nat;
         let ghost stamp1 = receipt.publication.unwrap().stamp();
+        let ghost seen1 = left.observation();
+        assert(seen1.revision > start.revision);
+        right.follow(&left);
         let ghost before = startup;
         let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
         pool.ready_after_update(cap, base, view@, before, startup);
@@ -558,6 +670,9 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         assert(accepted.is_ok());
         let ghost slot2 = receipt.slot.unwrap() as nat;
         let ghost stamp2 = receipt.publication.unwrap().stamp();
+        let ghost seen2 = right.observation();
+        assert(seen2.revision > seen1.revision);
+        left.follow(&right);
         let ghost before = startup;
         let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
         pool.ready_after_update(cap, base, view@, before, startup);
@@ -575,6 +690,9 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         assert(accepted.is_ok());
         let ghost slot3 = receipt.slot.unwrap() as nat;
         let ghost stamp3 = receipt.publication.unwrap().stamp();
+        let ghost seen3 = left.observation();
+        assert(seen3.revision > seen2.revision);
+        right.follow(&left);
         let ghost before = startup;
         let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
         pool.ready_after_update(cap, base, view@, before, startup);
@@ -592,10 +710,25 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         assert(accepted.is_ok());
         let ghost slot4 = receipt.slot.unwrap() as nat;
         let ghost stamp4 = receipt.publication.unwrap().stamp();
+        let ghost seen4 = right.observation();
+        assert(seen4.revision > seen3.revision);
         let tracked group = group.join(right);
         let tracked group = group.join(left);
         assert(group.all_workers(idle));
+        let ghost merged = group.observation();
+        assert(merged.revision == seen4.revision && merged.edits == 4);
+        assert forall|i: nat| i < peers implies merged.join(#[trigger] idle[i].observation()) == merged by {
+            assert(idle[i].observation().revision == 0 && idle[i].observation().edits == 0);
+        }
+        SizeClassPoolGroup::collect_unchanged(merged, idle, peers);
         let tracked mut access = group.join_all(idle);
+        assert(merged.revision == 4);
+        assert(seen1.revision == 1 && seen2.revision == 2 && seen3.revision == 3);
+        assert(access.order(0) == seen3.orders[0]);
+        assert(seen3.orders[0].drop_first() == seen2.orders[0]);
+        assert(seen2.orders[0].drop_first() == seen1.orders[0]);
+        assert(!seen2.orders[0].contains(slot3 as u32));
+        assert(!seen1.orders[0].contains(slot2 as u32));
         let ghost live = access.live_entries();
         assert forall|key: LedgerKey| #[trigger] tally(live, key) == group.balance()(key) by {
             assert forall|i: nat| i < peers implies #[trigger] idle[i].changes()(key) == 0 by {}
@@ -619,6 +752,7 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let ghost before = startup;
         let tracked rights = pool.issue_return_rights(base, &mut startup, 5);
         pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost before_pop = access;
         let ghost installed = access.order(0);
         let ghost publications = access.live_entries();
         let ghost before_first = access.class_slots(0);
@@ -633,6 +767,28 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let ghost first_slot = first_receipt.entry.unwrap().slot() as nat;
         assert(installed.len() == 3);
         assert(installed[0] == first_slot as u32);
+        assert(before_pop.ordered(0));
+        assert(before_pop.class_slots(0).contains(slot3));
+        assert(before_pop.class_slots(0).contains(slot2));
+        assert(before_pop.class_slots(0).contains(slot1));
+        assert(installed.contains(slot3 as u32));
+        assert(installed.contains(slot2 as u32));
+        assert(installed.contains(slot1 as u32));
+        assert(slot1 != slot2 && slot2 != slot3 && slot1 != slot3);
+        let ghost i = choose|i: int| 0 <= i < 3 && installed[i] == slot3 as u32;
+        if i > 0 {
+            assert(seen2.orders[0][i - 1] == slot3 as u32);
+            assert(seen2.orders[0].contains(slot3 as u32));
+        }
+        let ghost j = choose|j: int| 0 <= j < 3 && installed[j] == slot2 as u32;
+        if j > 1 {
+            assert(seen1.orders[0][j - 2] == slot2 as u32);
+            assert(seen1.orders[0].contains(slot2 as u32));
+        }
+        let ghost k = choose|k: int| 0 <= k < 3 && installed[k] == slot1 as u32;
+        assert(i == 0 && j == 1 && k == 2);
+        assert(installed =~= seq![slot3 as u32, slot2 as u32, slot1 as u32]);
+        assert(first_receipt.entry.unwrap().stamp() == stamp3);
         assert(first_receipt.entry.unwrap().stamp() == publications[first_slot].0);
         assert(before_first.contains(first_slot));
         assert(access.class_slots(0) =~= before_first.remove(first_slot));
@@ -648,6 +804,7 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         assert(second == Some(value));
         let ghost second_slot = second_receipt.entry.unwrap().slot() as nat;
         assert(installed[1] == second_slot as u32);
+        assert(second_receipt.entry.unwrap().stamp() == stamp2);
         assert(second_receipt.entry.unwrap().stamp() == publications[second_slot].0);
         assert(before_second.contains(second_slot));
         assert(access.class_slots(0) =~= before_second.remove(second_slot));
@@ -665,6 +822,7 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let ghost final_slot = drain.order[0] as nat;
         assert(installed[2] == final_slot as u32);
         assert(drain.entries[final_slot].stamp() == publications[final_slot].0);
+        assert(drain.entries[final_slot].stamp() == stamp1);
         assert(remaining.dom().contains(final_slot));
         assert(remaining[final_slot].1 == 0);
         assert(remaining[final_slot].2 == value);

@@ -163,6 +163,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
     requires
         action.allows(encoding, previous, next),
         prior_chain.applied(action, updated),
+        action == CohortAction::Push ==> updated.tip().0 == slot,
         action == CohortAction::Drain ==> root.drain.unwrap().0.order() == prior_chain.available_order(),
         prior_chain.available_order().len() == previous.0,
         updated.available_order().len() == next.0,
@@ -190,6 +191,7 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
             &&& right.value().is_none()
         },
     ensures
+        action == CohortAction::Push ==> edit.access.unwrap().installed(moved.1.access.unwrap(), registration.1, slot),
         moved.0.0 == actors.0 && moved.0.1.instance_id() == registration.2,
         moved.0.1.value().is_some(),
         ({
@@ -244,7 +246,8 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
         action == CohortAction::Drain ==> root.drain.unwrap().0.order() == prior,
         records_order(actors, ordinal, prior), prior.len() == actors.1.dom().len(),
         match action {
-            CohortAction::Push => order.len() == prior.len() + 1 && order.drop_first() == prior,
+            CohortAction::Push => order.len() == prior.len() + 1 && order.drop_first() == prior
+                && !prior.contains(published_slot),
             CohortAction::Admit => prior.len() > 0 && order == prior.drop_first(),
             CohortAction::Drain => order.len() == 0,
             _ => false,
@@ -262,6 +265,7 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
         applied.0.0 == actors.0, records_order(applied.0, ordinal, order), final(enrolled).instance_id() == old(enrolled).instance_id(),
         applied.1.enrolled == Some((old(enrolled).value(), final(enrolled).value())),
         registered_roster(applied.0.0, ordinal, selector, applied.0.1, applied.0.2),
+        action == CohortAction::Push ==> access.installed(applied.1.access.unwrap(), ordinal, published_slot),
         applied.1.describes(action, actors.0.id(), actors.0.capacity(), ordinal, root, actors.1.dom().len(), Some(access)),
         match action {
             CohortAction::Push => applied.0.1.dom().len() == actors.1.dom().len() + 1,

@@ -553,6 +553,7 @@ impl FastHead {
                     let mutation = returned@.2.unwrap();
                     let publication = mutation.published.element().1.successor.unwrap();
                     &&& old(access).advanced(*final(access), self.tagged.actor_registration().1, 1int)
+                    &&& old(access).installed(*final(access), self.tagged.actor_registration().1, slot)
                     &&& mutation.during(self.tagged.loc(), self.tagged.history_id(), old(vs)@, final(vs)@)
                     &&& mutation.published.element().1.word as u32 == slot
                     &&& mutation.published.element().1.successor.is_some()

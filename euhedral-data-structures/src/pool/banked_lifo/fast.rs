@@ -507,6 +507,8 @@ impl FastHead {
                 == Some((tag(expected) & 1, replaced@.3.unwrap().generation)),
             changed ==> {
                 let mutation = replaced@.0.unwrap();
+                &&& matches!(edit, ChainEdit::Push(_)) ==> actor_edit.access.unwrap().installed(
+                    replaced@.2.access.unwrap(), self.tagged.actor_registration().1, slot)
                 &&& replaced@.2.describes(edit, self.tagged.actor_registration().0, self.capacity(),
                     self.tagged.actor_registration().1, self.tagged.history_id(), mutation.event.load_timestamp + 1,
                     expected as u32, if replaced@.1.chain.is_some() { replaced@.1.chain.unwrap().order } else { Seq::empty() },
@@ -541,6 +543,7 @@ impl FastHead {
             };
         };
         proof_decl! {
+            reveal(TaggedActorEffect::committed);
             let tracked mutation = receipt.4.tracked_unwrap();
             let ghost changed_view = vs@;
             let tracked mut closed: Option<Closure> = None;
