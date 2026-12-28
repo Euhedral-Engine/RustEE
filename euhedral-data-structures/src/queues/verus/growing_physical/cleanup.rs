@@ -79,8 +79,8 @@ pub(in crate::queues) open spec fn quiescent<R, E, V, A>(
     }
 }
 
-pub(in crate::queues) open spec fn position<R, E, V, A>(
-    life: GuardedLife<R, E, V, A>, i: usize,
+pub(in crate::queues) open spec fn position<R, E, V>(
+    life: Life<R, E, V>, i: usize,
 ) -> int
     recommends life.occupied(i),
 {
@@ -88,8 +88,8 @@ pub(in crate::queues) open spec fn position<R, E, V, A>(
 }
 
 /// The live interval contains at most one turn of a physical slot.
-pub(in crate::queues) proof fn names_ticket<R, E, V, A>(
-    life: GuardedLife<R, E, V, A>, p: int,
+pub(in crate::queues) proof fn names_ticket<R, E, V>(
+    life: Life<R, E, V>, p: int,
 )
     requires life.valid(), life.live(p),
     ensures

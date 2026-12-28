@@ -4,6 +4,8 @@
 pub(in crate::queues) mod chain;
 pub(in crate::queues) mod generation;
 pub(in crate::queues::chunk) mod growing;
+pub(in crate::queues) mod single;
+pub(in crate::queues) mod single_chain;
 
 use crate::queues::chunk::TaggedSlot;
 use crate::queues::chunk::empty_slots::tagged_vacancy_but_matches;

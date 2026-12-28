@@ -3,10 +3,14 @@ use super::chunk::raw_owner::{ChunkLease, DetachedChunk};
 use super::chunk::retirement_chain::withdraw_chain;
 use super::chunk::retirement_generation::final_access;
 use super::chunk::retirement_generation::{FinalSlot, complete_entry, next_generation};
+use super::chunk::retirement_single::SingleFinal;
+use super::chunk::retirement_single_chain as single_chain;
 use super::chunk::sealed::Sealed;
 use super::chunk::successor::verus::{LinkHandoff, LinkPublication, StagedSuccessor};
 use super::chunk::{Chunk, TaggedSlot};
+use super::consumer_claim::teardown::FreeRoles;
 use super::core::assembly::HeadChunkPointsTo;
+use super::core::assembly::RawUnifiedActiveFront;
 use super::core::{ConsumerState, Core};
 use super::sp_access::verus::multi_producer::live::{
     ConsumerCursor, LiveKey, LiveState, gen_entry_valid, gen_entry_valid_fields, live_inv,
@@ -18,6 +22,9 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use std::ptr;
 use std::sync::atomic::Ordering;
+use vstd::arithmetic::power2::lemma_pow2_unfold;
+use vstd::arithmetic::power2::pow2;
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -337,5 +344,245 @@ fn cleanup_covers_the_unread_publications<T, S: FinalSlot<T>>(
                 assert(S::items(packets[j].0).contains_key(p));
             };
         };
+    }
+}
+
+/// A fresh two-slot queue has room for at most two data positions in
+/// any one allocation. Three successful offers therefore force a link.
+/// Peek leaves the first payload on loan through the parked cursor.
+#[verus_verify]
+#[verus_spec(opens_invariants any)]
+fn the_parked_front_and_the_later_chunk_reach_cleanup<T, S: SingleFinal<T>>(
+    first: T,
+    second: T,
+    third: T,
+) {
+    proof_decl! {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        crate::queues::verus::chunk_reuse::capacity_limit();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        crate::queues::verus::queue_utils::rounded_power_of_two(2, 1);
+        let tracked producer;
+        let tracked mut writer_view;
+        let tracked consumer;
+        let tracked reader_view;
+        let tracked reader;
+        let tracked writer;
+    }
+    let mut core = {
+        proof_with! { Ghost(false), Ghost(true), Ghost(false) =>
+            (Tracked(producer), Tracked(writer_view), Tracked(consumer), Tracked(reader_view),
+             Tracked(reader), Tracked(writer), _, _, _)
+        }
+        Core::<T, S>::new_growing(2, 0, true, true)
+    };
+    proof_decl! {
+        let tracked role = producer.tracked_unwrap();
+        let tracked other = consumer.tracked_unwrap();
+        let tracked state = writer.tracked_unwrap().into_progress(core.role_fields().producer_flag().id(), role.stamp());
+        let tracked (_, mut physical, _) = reader.tracked_unwrap().into_spsc(
+            core.role_fields().consumer_flag().id(), other.stamp(),
+        );
+        let tracked w1;
+        let tracked w2;
+        let tracked w3;
+        let tracked p1;
+        let tracked p2;
+        let tracked sent;
+    }
+    // SAFETY: The initial producer role and its successive writer states
+    // authorize exactly these three calls. The consumer has not run yet.
+    let _one = unsafe {
+        proof_with! { Tracked(state), Tracked(role), Tracked(&mut writer_view) => (Tracked(w1), Tracked(p1), Tracked(sent)) }
+        core.sp_offer(first)
+    };
+    // SAFETY: The preceding call returned the same producer role.
+    let _two = unsafe {
+        proof_with! { Tracked(w1), Tracked(p1), Tracked(&mut writer_view) => (Tracked(w2), Tracked(p2), _) }
+        core.sp_offer(second)
+    };
+    // SAFETY: The preceding call returned the same producer role.
+    let _three = unsafe {
+        proof_with! { Tracked(w2), Tracked(p2), Tracked(&mut writer_view) => (Tracked(w3), _, _) }
+        core.sp_offer(third)
+    };
+    proof_decl! {
+        assert(_one == Ok(()) && _two == Ok(()) && _three == Ok(()));
+        let tracked receipt = sent.tracked_unwrap();
+        let tracked mut view = writer_view.join(reader_view);
+        let ghost start = view@;
+        ThreadView::contains_trans(start, reader_view@, physical@.seen);
+        ThreadView::contains_trans(start, writer_view@, receipt.record().message.message);
+        core.expose_consumer_mode();
+        let tracked (cursor, _) = core.unpark_spsc_consumer(
+            &mut physical, None, view, create_open_invariant_credit(), create_open_invariant_credit(),
+            create_open_invariant_credit(), create_open_invariant_credit(),
+        );
+        let tracked mut active = RawUnifiedActiveFront { spsc: Some(cursor), mp: None, bmp_held: None };
+        let tracked mut reading = Some(physical);
+        let tracked claimed;
+        let tracked empty;
+    }
+    // SAFETY: Only this consumer has the reader and its current cursor.
+    let _peek = unsafe {
+        proof_with! { Tracked(&mut active), Tracked(&mut reading), Tracked(&mut view) =>
+            (Tracked(claimed), Tracked(empty))
+        }
+        core.sc_peek()
+    };
+    proof! {
+        if _peek.is_none() {
+            let tracked miss = empty.tracked_unwrap();
+            miss.excludes_published(&receipt);
+            ThreadView::contains_trans(miss.observed_from(), start, receipt.record().message.message);
+            assert(false);
+        }
+        claimed.tracked_unwrap().agrees_with(&receipt);
+        assert(*_peek.unwrap() == first);
+    }
+    proof_decl! {
+        let tracked mut r = reading.tracked_unwrap();
+        let tracked front = active.spsc.tracked_unwrap();
+        let ghost before_park = view@;
+        core.park_spsc_consumer(
+            front, &mut r, &mut view, create_open_invariant_credit(),
+            create_open_invariant_credit(), create_open_invariant_credit(),
+        );
+        assert(r@.front_parked && r@.published == 0);
+        ThreadView::contains_trans(start, writer_view@, w3.required_view());
+        ThreadView::contains_trans(before_park, start, w3.required_view());
+        ThreadView::contains_trans(view@, before_park, w3.required_view());
+        let ghost prior = core;
+    }
+    let (protocol, _owner) = core.take_growing_protocol();
+    proof! {
+        let tracked (head, suffix, Ghost(order)) = single_chain::withdraw_active(
+            &prior, protocol.get(), w3, r, view, Some(&receipt),
+        );
+        assert(head.id() == _owner.head_chunk_id());
+        assert(*head.value() == order[0]);
+        assert(order.len() >= 2);
+        let packets = suffix.1;
+        assert(single_chain::in_range(0, 0, 3));
+        let index = choose |i: int| 0 <= i < order.len() && #[trigger] S::items(packets[i].0).contains_key(0);
+        assert(S::items(packets[index].0)[0] == first);
+        assert(index == 0);
+        assert(single_chain::in_range(0, 2, 3));
+        let last = choose |i: int| 0 <= i < order.len() && #[trigger] S::items(packets[i].0).contains_key(2);
+        assert(0 < last < order.len());
+    }
+}
+
+/// Start with the final owner's actual Core and two idle roles. No
+/// caller supplies a list of chunks, a list of items or any raw leases.
+///
+/// # Safety
+/// Only the exclusive destructor may do this walk. It must never access
+/// the allocation chain again.
+#[verus_verify]
+#[verus_spec(
+    with Tracked(producer): Tracked<FreeRoles>, Tracked(consumer): Tracked<FreeRoles>,
+        Tracked(seen): Tracked<ViewSeen>, Tracked(offer): Tracked<Option<&single_chain::Offer<S>>>
+    requires
+        old(core).growing_spsc_attached(),
+        single_chain::returned(old(core).growing_protocol_opt().unwrap(), producer, consumer, seen@, offer),
+    ensures
+        final(core).growing_protocol_opt().is_none(),
+    opens_invariants any
+)]
+unsafe fn final_owner_recovers_exactly_the_unread_single_producer_tickets<T, S: SingleFinal<T>>(
+    core: &mut Core<T, S>,
+) {
+    proof_decl! {
+        let ghost prior = *core;
+        let ghost first = consumer.first();
+        let ghost end = producer.writer_end();
+    }
+    let (protocol, cursor) = core.take_growing_protocol();
+    proof_decl! {
+        let tracked (head, suffix, Ghost(order)) = single_chain::withdraw_chain(
+            &prior, protocol.get(), producer, consumer, seen, offer,
+        );
+        let tracked (words, packets, mut final_view) = suffix;
+        let ghost reads;
+    }
+    // SAFETY: This destructor-only proof client owns the actual cursor,
+    // the full unread suffix and one terminal packet per allocation.
+    unsafe {
+        proof_with! {
+            Tracked(head), Ghost(order), Tracked(words), Tracked(packets), Tracked(&mut final_view)
+            => Ghost(reads)
+        }
+        cursor.reclaim_remaining()
+    }
+    proof! {
+        assert forall |p: int| #[trigger] single_chain::in_range(first, p, end) implies {
+            exists |i: int| 0 <= i < reads.len() && #[trigger] reads[i].4.terminal_items().contains_key(p)
+        } by {
+            let i = choose |i: int| 0 <= i < order.len() && #[trigger] S::items(packets[i].0).contains_key(p);
+            assert(reads[i].4.terminal_items() == S::items(packets[i].0));
+        };
+        assert forall |i: int, p: int| 0 <= i < reads.len() && #[trigger] reads[i].4.terminal_items().contains_key(p)
+            implies {
+            &&& first <= p < end
+            &&& offer matches Some(o) ==> p == o.record().ticket ==>
+                reads[i].4.terminal_items()[p] == S::item(o.record().payload)
+            &&& forall |j: int| 0 <= j < reads.len() && #[trigger] reads[j].4.terminal_items().contains_key(p)
+                ==> j == i
+        } by {
+            assert(S::items(packets[i].0).contains_key(p));
+            assert forall |j: int| 0 <= j < reads.len() && #[trigger] reads[j].4.terminal_items().contains_key(p)
+                implies j == i by {
+                assert(S::items(packets[j].0).contains_key(p));
+            };
+        };
+        if let Some(o) = offer {
+            let ticket = o.record().ticket;
+            if first <= ticket < end {
+                assert(single_chain::in_range(first, ticket, end));
+                let i = choose |i: int| 0 <= i < reads.len() && #[trigger] reads[i].4.terminal_items().contains_key(ticket);
+                assert(reads[i].4.terminal_items()[ticket] == S::item(o.record().payload));
+            }
+        }
+    }
+}
+
+/// The caller needs the last releases to be free and visible. The
+/// per-role identities and the parked cursor then follow from the Core.
+#[verus_verify]
+#[verus_spec(
+    with Tracked(seen): Tracked<ViewSeen>
+    requires
+        old(core).growing_spsc_attached(), old(core).reader_enrolled(old(core).spsc_reader_id()),
+        old(core).role_fields().producer_flag().ready(),
+        old(core).role_fields().consumer_flag().ready(),
+    ensures
+        !final(core).role_fields().producer_flag().ready(),
+        !final(core).role_fields().consumer_flag().ready(),
+        final(core).growing_protocol_opt().is_none(),
+    opens_invariants any
+)]
+fn cleanup_gets_the_enrolled_roles_from_the_actual_flags<T, S: SingleFinal<T>>(
+    core: &mut Core<T, S>,
+) {
+    let (producer, consumer) = core.take_single_roles();
+    proof_decl! {
+        let ghost prior = *core;
+        let tracked p = producer.get();
+        let tracked c = consumer.get();
+        assert(p.holds_writer_role() && c.holds_reader_role());
+    }
+    let (protocol, owner) = core.take_growing_protocol();
+    proof! {
+        if !p.locked() && !c.locked() && p.visible_in(seen@) && c.visible_in(seen@) {
+            assert(single_chain::returned(protocol@, p, c, seen@, None));
+            let tracked (head, suffix, Ghost(order)) = single_chain::withdraw_chain(
+                &prior, protocol.get(), p, c, seen, None,
+            );
+            assert(head.id() == owner.head_chunk_id());
+            assert(single_chain::prepared(order, suffix, seen@, c.first(), p.writer_end(), None));
+        }
     }
 }

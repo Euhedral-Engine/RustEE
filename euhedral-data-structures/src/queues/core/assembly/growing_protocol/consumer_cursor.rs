@@ -27,6 +27,7 @@ use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::resource::Loc;
 use vstd::resource::frac_opt::Frac;
+use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
 use vstd::shared::Shared;
 use vstd::tokens::InstanceId;
@@ -181,6 +182,48 @@ impl<T, S: SlotStorage<T>> InvariantPredicate<ConsumerParkKey<T, S>, ConsumerPar
 
 pub(in crate::queues) type ConsumerParkInvariant<T, S> =
     ObjectiveInvariant<ConsumerParkKey<T, S>, ConsumerParkState<T, S>, ConsumerParkPred>;
+
+/// The exclusive destructor takes both the cursor and any front claim
+/// parked with it. The publication journal alone cannot supply that claim.
+pub(in crate::queues) proof fn withdraw_consumer<T, S: SlotStorage<T>>(
+    tracked park: ConsumerParkInvariant<T, S>,
+    tracked token: GhostVar<Option<(ThreadView, Option<(int, FrontClaim)>)>>,
+    tracked seen: ViewSeen,
+) -> (tracked out: ConsumerParkPayload<T, S>)
+    requires
+        token.id() == park.constant().park_token,
+        token@ matches Some((pv, _)) && seen@.contains(pv),
+    ensures
+        out.0.valid_for(park.constant(), seen@),
+        match (token@.unwrap().1, out.1) {
+            (Some((t, fc)), Some(entry)) => {
+                &&& entry.ticket == t
+                &&& S::spsc_parked_front_valid(
+                    out.0.share.resource().chunk_value().slot_values(), park.constant().registry,
+                    fc, seen@, entry,
+                )
+            },
+            (None, None) => true,
+            _ => false,
+        },
+    opens_invariants [park.namespace()]
+{
+    let key = park.constant();
+    let tracked (auth, payload) = park.into_inner();
+    auth.agree(&token);
+    let tracked wrapped = payload.tracked_unwrap();
+    let pv = wrapped.thread_view();
+    let tracked out = wrapped.into_inner(seen);
+    out.0.valid_later(key, pv, seen@);
+    if out.1.is_some() {
+        let ghost entry = out.1.unwrap();
+        S::spsc_parked_front_valid_later(
+            out.0.share.resource().chunk_value().slot_values(), key.registry, token@.unwrap().1.unwrap().1,
+            pv, seen@, entry,
+        );
+    }
+    out
+}
 
 /// Parks the initial growing consumer cursor and updates `GrowingSpscParts` + `PhysicalReader`
 /// before sharing the invariants.

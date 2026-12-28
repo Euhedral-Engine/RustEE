@@ -20,6 +20,7 @@ use super::front_history::{FrontMessage, classify_acquire, front_history, record
 use super::growing_spsc::{
     GrowingSpscKey, GrowingSpscParts, SpscInterval, SpscKey, SpscOptInterval, SpscOptInv,
     SpscParts, growing_spsc_valid, spsc_bounded, spsc_growing, spsc_into_bounded,
+    spsc_into_growing,
 };
 use super::sp_credit::{published_latest, sees_latest};
 pub(in crate::queues) use crate::queues::consumer_reader::{
@@ -288,6 +289,18 @@ impl<R: Objective, E: Objective, V> PhysicalInvariant<R, E, V> {
     {
         use_type_invariant(self);
         &self.inv
+    }
+
+    /// A final owner can withdraw the whole growing ledger, including the parked reader's ticket.
+    pub(in crate::queues) proof fn into_growing(tracked self) -> (tracked value: GrowingSpscParts<R, E, V>)
+        requires !self.is_bounded(),
+        ensures growing_spsc_valid(self.growing_key(), value),
+        opens_invariants [self.namespace()]
+    {
+        use_type_invariant(&self);
+        let key = self.spsc_key();
+        let tracked state = self.inv.into_inner();
+        spsc_into_growing(state, key)
     }
 
     pub(in crate::queues) proof fn into_inner(tracked self) -> (tracked value: LiveParts<R, E, V>)

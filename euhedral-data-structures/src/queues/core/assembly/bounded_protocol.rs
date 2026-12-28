@@ -20,6 +20,7 @@ use crate::queues::chunk::sealed::{
     Sealed, match_slot_start, physical_cells, project_slot_progress,
 };
 use crate::queues::chunk::tagged_payload::TaggedBoundedState;
+use crate::queues::consumer_claim::teardown::FreeRoles;
 use crate::queues::consumer_reader::ReaderEnrollment;
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::ReaderLease;
@@ -256,6 +257,91 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.bounded_writer_enrollment@ matches Some(receipt)
             && receipt.id() == self.role_fields().producer_flag().enrollment_id()
             && receipt@ == Some(writer)
+    }
+
+    /// Only an exclusive core can recover the protocol. Keep the
+    /// consumer reference tied to that same borrow and head cell.
+    #[inline(always)]
+    #[allow(dead_code, clippy::type_complexity, reason = "the protocol permission erases from the destructor borrow")]
+    pub(in crate::queues) fn take_growing_protocol(&mut self) -> (out: (
+        Tracked<super::GrowingSpscProtocol<T, S>>, &super::ConsumerState<super::Chunk<T, S>>,
+    ))
+        requires old(self).growing_spsc_attached(),
+        ensures
+            out.0@ == old(self).growing_protocol_opt().unwrap(),
+            out.0@.matches_core(old(self)),
+            out.1.head_chunk_id() == old(self).head_chunk_id(),
+            final(self).growing_protocol_opt().is_none(),
+            final(self).role_fields() == old(self).role_fields(),
+            final(self).head_chunk_id() == old(self).head_chunk_id(),
+        opens_invariants none
+        no_unwind
+    {
+        proof {
+            use_type_invariant(&*self);
+            self.expose_growing_protocol();
+        }
+        let tracked proto = self.growing_protocol.borrow_mut().tracked_take();
+        proof { self.expose_growing_protocol(); }
+        (Tracked(proto), crate::atomics::padding::padded_get(&self.consumer))
+    }
+
+    /// The last owner takes both flags apart using the enrollment
+    /// receipts stored on this Core. Free flags return the exact writer
+    /// and reader of its protocol, including a cursor parked by peek.
+    #[inline(always)]
+    #[allow(dead_code, reason = "the checked destructor composes the role handoff separately")]
+    pub(in crate::queues) fn take_single_roles(&mut self)
+        -> (out: (Tracked<FreeRoles>, Tracked<FreeRoles>))
+        requires
+            old(self).spsc_attached(),
+            old(self).reader_enrolled(old(self).spsc_reader_id()),
+            old(self).role_fields().producer_flag().ready(),
+            old(self).role_fields().consumer_flag().ready(),
+        ensures
+            final(self).spsc_attached(),
+            final(self).spsc_writer_id() == old(self).spsc_writer_id(),
+            final(self).spsc_reader_id() == old(self).spsc_reader_id(),
+            final(self).spsc_registry_id() == old(self).spsc_registry_id(),
+            final(self).configuration() == old(self).configuration(),
+            final(self).growing_protocol_opt() == old(self).growing_protocol_opt(),
+            final(self).head_chunk_id() == old(self).head_chunk_id(),
+            !final(self).role_fields().producer_flag().ready(),
+            !final(self).role_fields().consumer_flag().ready(),
+            out.0@.holds_writer_role(), out.1@.holds_reader_role(),
+            out.0@.flag() == old(self).role_fields().producer_flag().id(),
+            out.1@.flag() == old(self).role_fields().consumer_flag().id(),
+            !out.0@.locked() ==> out.0@.writer_id() == old(self).spsc_writer_id(),
+            !out.1@.locked() ==> {
+                &&& out.1@.reader_id() == old(self).spsc_reader_id()
+                &&& out.1@.parking() == old(self).reader_parking_id()
+                &&& old(self).reader_parking_id().is_none() ==> out.1@.reader_unparked()
+            },
+        opens_invariants [crate::queues::consumer_claim::claim_namespace()]
+        no_unwind
+    {
+        proof {
+            use_type_invariant(&*self);
+            self.expose_growing_recycler();
+        }
+        let tracked p = self.bounded_writer_enrollment.borrow().tracked_borrow();
+        let tracked r = self.bounded_reader_enrollment.borrow().tracked_borrow();
+        let roles = self.shared.0.roles.withdraw_free_roles(Tracked(Some(p)), Tracked(Some(r)));
+        proof {
+            self.expose_growing_recycler();
+            assert(self.growing_recycler() == old(self).growing_recycler());
+            assert(self.reader_enrolled(old(self).spsc_reader_id()));
+            assert(self.writer_enrolled(old(self).spsc_writer_id()));
+            if old(self).configuration().bounded_mode() {
+                assert(self.bounded_spsc_attached());
+            } else {
+                assert(self.growing_spsc_attached());
+            }
+            if roles.1@.parking().is_none() {
+                roles.1.borrow().without_receipt();
+            }
+        }
+        roles
     }
 
     pub(super) proof fn bind_writer_enrollment(&self, writer: Loc)

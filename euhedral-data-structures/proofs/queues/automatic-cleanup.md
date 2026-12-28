@@ -142,6 +142,31 @@ tickets remain distinct even when values compare equal. The
 one empty allocation. A [linked chunk](../../tests/unit/queues/chunk/growing_boundary.rs)
 with a pending item and a marker yields one disposal receipt for the item.
 
+## Growing single-producer cleanup
+
+A single producer and a single consumer each return a cursor when
+they release their role. The last owner takes the role flags apart
+using the enrollments on the same Core. When both flags are free and
+their last releases are visible, the [two returned views](../../src/queues/verus/growing_spsc/cleanup.rs)
+cover every unread publication. The reader can supply a later release
+when a refused transfer restored the front item.
+
+The [chain proof](../../src/queues/chunk/retirement/verus/single_chain.rs)
+starts with the consumer's half of the current allocation. Each
+committed link supplies the other half and the reader's half of the
+successor. The writer still owns its half of the last allocation.
+A link has no payload. The first item in the successor uses that
+ticket. If a peek parked the front, the [slot proof](../../src/queues/chunk/retirement/verus/single.rs)
+returns the loan to the scan of the consumer's current chunk.
+
+The [cleanup caller](../../tests/unit/queues/core/raw_chunk_retirement.rs)
+connects these permissions to the same loop. Every ticket from the
+published head up to the producer end occurs in exactly one recovered
+chunk. An accepted offer for any such ticket identifies its value.
+A fresh two-slot queue with three offers forces a link. Peeking before
+cleanup leaves the first value in the first chunk and the third ticket
+in a later chunk.
+
 ## Connection to automatic destruction
 
 `RoleFlags::withdraw_free_roles` takes the flag invariants apart and returns
@@ -165,9 +190,10 @@ identities. The caller's view must cover the last writes to both flags,
 startup views where present, and the initial allocation. The proof does
 not derive those facts from the last `Arc` release and acquire fence.
 Bounded tagged teardown accepts an unclaimed reader. Multi-role queues
-without enrolled single roles do not use this bounded protocol. Growing
-queues with a single producer have a separate publication registry and
-handoff table.
+without enrolled single roles do not use this bounded protocol. For growing
+single-producer queues, the checked flag withdrawal derives the identities
+and leaves the freedom of the roles and visibility of their releases
+as obligations of the final owner.
 
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate

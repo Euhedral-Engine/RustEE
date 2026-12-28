@@ -1,6 +1,7 @@
 // verus: proven
 //! Growing single-producer / single-consumer slot ledger and unified SPSC invariant.
 
+pub(in crate::queues) mod cleanup;
 pub(in crate::queues) mod consumer;
 pub(in crate::queues) mod handoff;
 
@@ -379,6 +380,8 @@ pub(in crate::queues) open spec fn growing_life_valid<R, E, V>(
         let idx = lf.key.index(t);
         &&& t < w.end
         &&& lf.records[t] matches Some(rec)
+        &&& (w.seen.contains(lf.message(t).unwrap().message)
+            || lf.floor.contains(lf.message(t).unwrap().message))
         &&& parts.journal.1.contains_key(t)
         &&& key.registry matches Some(reg)
         &&& (g > rgen ==> lf.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
