@@ -1,10 +1,11 @@
 // verus: proven
-#[cfg(verus_keep_ghost)]
 use super::DeadlineObservation;
+use super::attempt::{
+    Callback, ConditionObservation, RegisteredAttempt, check_deadline, evaluate_registered,
+};
 #[cfg(verus_keep_ghost)]
-use super::attempt::ConditionObservation;
-use super::attempt::{Callback, RegisteredAttempt, check_deadline, evaluate_registered};
-use super::registrations::{LockedList, ReleaseReceipt};
+use super::exit::WaitExit;
+use super::registrations::LockedList;
 use super::{ActiveRegistration, same_live_registration};
 use super::{WaiterGuard, Waiters, park, park_timeout, remaining};
 use std::thread;
@@ -24,9 +25,14 @@ impl<'a> WaiterGuard<'a> {
         }
     }
 
-    fn register<F: FnMut() -> bool>(&mut self, _callback: &Callback<F>, Ghost(index): Ghost<nat>)
+    fn register<F: FnMut() -> bool>(
+        &mut self, _callback: &Callback<F>, Ghost(index): Ghost<nat>,
+        Ghost(prior): Ghost<Option<RegisteredAttempt>>,
+    )
         -> (out: Tracked<RegisteredAttempt>)
+        requires index > 0, old(self).responsible(prior, (index - 1) as nat),
         ensures
+            final(self).responsible(final(self).origin(prior, out@), index),
             out@.owner() == *final(self).waiters,
             out@.join().precise(), out@.join().for_thread(final(self).current),
             out@.join().entry() == out@.entry(), out@.join().inserted() == out@.inserted(),
@@ -73,57 +79,6 @@ impl<'a> WaiterGuard<'a> {
         self.registration = Some(ActiveRegistration { entry, removes, authority });
         Tracked(registered)
     }
-
-    pub(super) fn release_registration(&mut self) -> (released: Ghost<Option<ReleaseReceipt>>)
-        ensures
-            released@.is_some() == (old(self).registration.is_some() && old(self).registration.unwrap().removes),
-            released@.is_some() ==> released@.unwrap().owner() == *old(self).waiters
-                && released@.unwrap().generation() == old(self).registration.unwrap().entry.generation()
-                && released@.unwrap().target() == old(self).registration.unwrap().entry
-                && released@.unwrap().absent()
-                && released@.unwrap().precise(),
-            final(self).registration.is_none(),
-            final(self).waiters == old(self).waiters,
-            final(self).current == old(self).current,
-    {
-        let active = match self.registration.take() {
-            Some(active) => active,
-            _absent @ None => return Ghost(None),
-        };
-        proof { use_type_invariant(&active); }
-        if !active.removes {
-            return Ghost(None);
-        }
-        let tracked authority = active.authority.get().tracked_unwrap();
-        let held = LockedList::acquire(self.waiters);
-        let _released = held.unregister(&active.entry, Tracked(authority));
-        Ghost(Some(_released@))
-    }
-
-
-}
-
-impl Waiters {
-    fn finish_wait(guard: &mut WaiterGuard<'_>) -> (released: Ghost<Option<ReleaseReceipt>>)
-        requires old(guard).generation().is_some(),
-        ensures
-            final(guard).generation().is_none(),
-            released@.is_some() == old(guard).registration.unwrap().removes,
-            released@.is_some() ==> released@.unwrap().owner() == *old(guard).waiters
-                && released@.unwrap().generation() == old(guard).registration.unwrap().entry.generation()
-                && released@.unwrap().target() == old(guard).registration.unwrap().entry
-                && released@.unwrap().absent()
-                && released@.unwrap().precise(),
-    {
-        let released = guard.release_registration();
-        assert(released@.is_some() == old(guard).registration.unwrap().removes);
-        proof {
-            if released@.is_some() {
-                assert(released@.unwrap().precise());
-            }
-        }
-        released
-    }
 }
 
 } // verus!
@@ -138,9 +93,13 @@ impl Waiters {
         reason = "the verifier attaches observations to explicit unit expressions"
     )]
     #[verus_spec(_ =>
-        with -> completed: Ghost<ConditionObservation>
+        with -> completed: Ghost<(ConditionObservation, WaitExit)>
         requires done.requires(()),
-        ensures completed@.satisfied(), done.ensures((), true),
+        ensures
+            completed@.0.satisfied(), done.ensures((), true),
+            completed@.1.finished(*self),
+            completed@.1.checks() == completed@.0.revision(),
+            completed@.1.attempts() > 0 ==> done.ensures((), false),
     )]
     #[cfg_attr(
         verus_keep_ghost,
@@ -152,18 +111,32 @@ impl Waiters {
         let (mut done, ready, _observed) = Callback::new(done).evaluate();
         if ready {
             return {
-                proof_with! { |= _observed }
+                proof_decl! {
+                    let ghost exit = WaitExit::immediate(*self);
+                    let ghost report = (_observed@, exit);
+                }
+                proof_with! { |= Ghost(report) }
                 ()
             };
         }
         let mut guard = WaiterGuard::new(self);
-        proof_decl! { let ghost mut attempt = 0nat; }
+        proof_decl! {
+            let ghost mut attempt = 0nat;
+            let ghost mut mine: Option<RegisteredAttempt> = None;
+            let ghost mut last: Option<RegisteredAttempt> = None;
+        }
         let _completed = verus_exec_expr! { loop
             invariant done.function() == initial, done.function().requires(()),
-                attempt > 0 ==> guard.generation().is_some(),
+                attempt + 1 <= done.revision() <= 2 * attempt + 1,
+                guard.waiters == self,
+                guard.responsible(mine, attempt),
         {
             proof { attempt = attempt + 1; }
-            let registered = guard.register(&done, Ghost(attempt));
+            let registered = guard.register(&done, Ghost(attempt), Ghost(mine));
+            proof {
+                mine = guard.origin(mine, registered@);
+                last = Some(registered@);
+            }
             let (next, ready, _observed, checked) = evaluate_registered(done, registered);
             done = next;
             if ready {
@@ -181,9 +154,12 @@ impl Waiters {
                 break _observed;
             }
         } };
-        Self::finish_wait(&mut guard);
+        let _exit = verus_exec_expr! {
+            Self::finish_wait(&mut guard, Ghost(last.unwrap()), Ghost(mine), Ghost(done.revision()))
+        };
         proof! { assert(guard.generation().is_none()); }
-        proof_with! { |= _completed }
+        proof_decl! { let ghost report = (_completed@, _exit@); }
+        proof_with! { |= Ghost(report) }
         ()
     }
 
@@ -192,12 +168,14 @@ impl Waiters {
     /// Returns `true` when the condition is observed, or `false` when the deadline is observed.
     /// Releases this wait's registration on return or unwind.
     #[verus_spec(found =>
-        with -> outcome: Ghost<Result<ConditionObservation, DeadlineObservation>>
+        with -> outcome: Ghost<(Result<ConditionObservation, DeadlineObservation>, WaitExit)>
         requires done.requires(()),
         ensures
             done.ensures((), found),
-            match outcome@ {
-                Ok(observed) => found && observed.satisfied(),
+            outcome@.1.finished(*self),
+            outcome@.1.attempts() > 0 ==> done.ensures((), false),
+            match outcome@.0 {
+                Ok(observed) => found && observed.satisfied() && observed.revision() == outcome@.1.checks(),
                 Err(observed) => !found && observed.deadline() == deadline && observed.elapsed(),
             },
     )]
@@ -210,36 +188,59 @@ impl Waiters {
         proof_decl! { let ghost initial = done; }
         let (mut done, ready, _observed) = Callback::new(done).evaluate();
         if ready {
-            proof_decl! { let ghost outcome = Ok(_observed@); }
+            proof_decl! { let ghost outcome: Result<ConditionObservation, DeadlineObservation> = Ok(_observed@); }
             return {
-                proof_with! { |= Ghost(outcome) }
+                proof_decl! {
+                    let ghost exit = WaitExit::immediate(*self);
+                    let ghost report = (outcome, exit);
+                }
+                proof_with! { |= Ghost(report) }
                 true
             };
         }
         let (left, _observed) = remaining(deadline);
         if left.is_none() {
-            proof_decl! { let ghost outcome = Err(_observed@); }
+            proof_decl! { let ghost outcome: Result<ConditionObservation, DeadlineObservation> = Err(_observed@); }
             return {
-                proof_with! { |= Ghost(outcome) }
+                proof_decl! {
+                    let ghost exit = WaitExit::immediate(*self);
+                    let ghost report = (outcome, exit);
+                }
+                proof_with! { |= Ghost(report) }
                 false
             };
         }
         let mut guard = WaiterGuard::new(self);
-        proof_decl! { let ghost mut attempt = 0nat; }
-        let (found, _outcome) = verus_exec_expr! { loop
+        proof_decl! {
+            let ghost mut attempt = 0nat;
+            let ghost mut mine: Option<RegisteredAttempt> = None;
+            let ghost mut last: Option<RegisteredAttempt> = None;
+        }
+        let (found, _outcome): (
+            bool,
+            Ghost<Result<ConditionObservation, DeadlineObservation>>,
+        ) = verus_exec_expr! { loop
             invariant done.function() == initial, done.function().requires(()),
-                attempt > 0 ==> guard.generation().is_some(),
+                attempt + 1 <= done.revision() <= 2 * attempt + 1,
+                guard.waiters == self,
+                guard.responsible(mine, attempt),
         {
             proof { attempt = attempt + 1; }
-            let registered = guard.register(&done, Ghost(attempt));
+            let registered = guard.register(&done, Ghost(attempt), Ghost(mine));
+            proof {
+                mine = guard.origin(mine, registered@);
+                last = Some(registered@);
+            }
             let (next, ready, _observed, checked) = evaluate_registered(done, registered);
             done = next;
             if ready {
-                break (true, Ghost(Ok(_observed@)));
+                let ghost response: Result<ConditionObservation, DeadlineObservation> = Ok(_observed@);
+                break (true, Ghost(response));
             }
             let (left, _deadline, checked) = check_deadline(deadline, checked);
             let Some(left) = left else {
-                break (false, Ghost(Err(_deadline@)));
+                let ghost response: Result<ConditionObservation, DeadlineObservation> = Err(_deadline@);
+                break (false, Ghost(response));
             };
             let (registered, permit) = guard.observe_registration(checked, Ghost(attempt));
             if !registered {
@@ -249,12 +250,16 @@ impl Waiters {
             let (next, ready, _observed) = done.evaluate();
             done = next;
             if ready {
-                break (true, Ghost(Ok(_observed@)));
+                let ghost response: Result<ConditionObservation, DeadlineObservation> = Ok(_observed@);
+                break (true, Ghost(response));
             }
         } };
-        Self::finish_wait(&mut guard);
+        let _exit = verus_exec_expr! {
+            Self::finish_wait(&mut guard, Ghost(last.unwrap()), Ghost(mine), Ghost(done.revision()))
+        };
         proof! { assert(guard.generation().is_none()); }
-        proof_with! { |= _outcome }
+        proof_decl! { let ghost report = (_outcome@, _exit@); }
+        proof_with! { |= Ghost(report) }
         found
     }
 }

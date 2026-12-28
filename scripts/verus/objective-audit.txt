@@ -529,6 +529,7 @@ euhedral-data-structures/src/sync/waiters/attempt.rs CheckedAttempt objective
 euhedral-data-structures/src/sync/waiters/attempt.rs ConditionObservation objective
 euhedral-data-structures/src/sync/waiters/attempt.rs ParkPermission objective
 euhedral-data-structures/src/sync/waiters/attempt.rs RegisteredAttempt objective
+euhedral-data-structures/src/sync/waiters/exit.rs WaitExit objective
 euhedral-data-structures/src/sync/waiters/registrations.rs DrainReceipt objective
 euhedral-data-structures/src/sync/waiters/registrations.rs JoinReceipt objective
 euhedral-data-structures/src/sync/waiters/registrations.rs MembershipObservation objective

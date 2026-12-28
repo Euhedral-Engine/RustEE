@@ -510,6 +510,7 @@ proven = [
     "src/sync/take_all/verus/order.rs",
     "src/sync/take_all/verus/permission.rs",
     "src/sync/waiters/attempt.rs",
+    "src/sync/waiters/exit.rs",
     "src/sync/waiters/registrations.rs",
     "src/sync/waiters/wait.rs",
     "tests/unit/atomics/closable_count.rs",
@@ -571,9 +572,11 @@ proven = [
     "tests/unit/spsc_consumer_client.rs",
     "tests/unit/sync/claim_cell/handoff.rs",
     "tests/unit/sync/completion_hook/publication.rs",
+    "tests/unit/sync/lifecycle/guards.rs",
     "tests/unit/sync/mailbox/publication.rs",
     "tests/unit/sync/owned/handoff.rs",
     "tests/unit/sync/take_all/ownership.rs",
+    "tests/unit/sync/waiters/completion.rs",
 ]
 
 [trusted]
@@ -620,9 +623,9 @@ proven = [
 "src/sync/lifecycle/verus/specifications.rs" = "3641a0ba1958b48aeef78fe3cc767f432e1236246f84e21198b7e03cb7015265"
 "src/sync/mailbox.rs" = "af5daeaeb6f1941032534af59883f96e86ca11b58685b793fd0713fa707b7e72"
 "src/sync/mailbox/boxes.rs" = "aa60d99c9307d282e888d8eceb2a1e68a9fdfad9a7983d771a2dfcb52a7c2e0e"
-"src/sync/mod.rs" = "17ba7594cea7fa6a7a29fe6a9ff97de3554b0ae0f1875e54b0d3926ac21aaeac"
+"src/sync/mod.rs" = "46b5b2399578ccc05f51edb09ee110314b6a1e2e9154a620d179b0868b81dd0f"
 "src/sync/owned/trusted.rs" = "3887d8165b84bc8ec8340ad32a777e558d07faae3b5dac825697d1c33699093f"
 "src/sync/take_all.rs" = "40ca392e7aa77c81fe45312e8fd742f7fe17f1705b3139dd6b8cb2bc2718b483"
 "src/sync/take_all/raw.rs" = "d1dd418001bee912669a8d283b637755d74c20dddf19bc484b7de92fa07800ab"
-"src/sync/waiters.rs" = "86b844fa1f5418bd4e70afcaafc338b2e03165a63cd48ca70561f2ea9ef344b6"
+"src/sync/waiters.rs" = "ee3cfc8722fb6c14282cb64a383fda0780f4cd13cab7cb226f2b0b57320134c2"
 "src/sync/waiters/verus/specifications.rs" = "116865f4d595a9a2f03cccf0d02b68b88194f708cabdaad697510c7b0fae42ea"

@@ -19,7 +19,7 @@ impl ConditionObservation {
         self.satisfied
     }
 
-    pub(super) closed spec fn revision(&self) -> nat {
+    pub closed spec fn revision(&self) -> nat {
         self.revision
     }
 }
