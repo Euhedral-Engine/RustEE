@@ -153,13 +153,13 @@ position. While the consumer has exclusive access, these receipts rule
 out a vacancy within that prefix and identify the first stop item.
 
 Two [single-writer callers](../../tests/unit/mpmc_consumer_client.rs)
-retain exclusive consumer access, including when using a cloned handle.
-The first starts a drain with the consumer's own view. A hit returns
-the offered item and acquires its publication. A miss leaves the head
-in place. After joining the producer's view, the retry must take that
-item. The other sets the claim limit to one before issuing handles. If
-the writer checks out at ticket zero, one drain takes the two visible
-items in order across that limit. Writer checkout can refuse.
+retain exclusive consumer access. The first starts a drain with the
+consumer's own view. A hit returns the offered item and acquires its
+publication. A miss leaves the head in place. After joining the producer's
+view, the retry must take that item. The other sets the claim limit to
+one before issuing handles. If the writer checks out at ticket zero, one
+drain takes the two visible items in order across that limit. Writer
+checkout can refuse.
 
 When a predicate stops a drain, the consumer has acquired the release
 of the item it inspected. The stop receipt records that position, item and
