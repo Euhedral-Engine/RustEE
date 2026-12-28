@@ -97,6 +97,7 @@ impl TaggedActorEffect {
                 &&& returning(catalog, current, actor)
                 &&& prior.private() ==> prior.count(ordinal) > 0
                 &&& prior.advanced(self.access.unwrap(), ordinal, -1int)
+                &&& prior.scoped() ==> self.access.unwrap().observation().prior[ordinal][0] == current
             },
             ChainEdit::Detach => {
                 let actors = self.batch.unwrap();
@@ -105,6 +106,7 @@ impl TaggedActorEffect {
                 &&& actors_accounted(catalog, capacity, ActorPhase::Detached(ordinal, selector, revision), actors)
                 &&& prior.private() ==> prior.count(ordinal) == detached.len()
                 &&& prior.private() ==> prior.order(ordinal) == detached
+                &&& prior.scoped() ==> self.access.unwrap().observation().prior[ordinal] == detached
                 &&& prior.advanced(self.access.unwrap(), ordinal, -(detached.len() as int))
             },
         }
@@ -131,7 +133,7 @@ pub(in crate::pool::banked_lifo) proof fn apply_tagged_actors(
         records_order(actors, ordinal, prior), prior.len() == actors.1.dom().len(),
         match edit {
             ChainEdit::Push(_) => order == seq![next] + prior && !prior.contains(next),
-            ChainEdit::Pop(_, _) => prior.len() > 0 && order == prior.drop_first(),
+            ChainEdit::Pop(_, _) => prior.len() > 0 && prior[0] == current && order == prior.drop_first(),
             ChainEdit::Detach => order.len() == 0,
             ChainEdit::Preserve => false,
         },

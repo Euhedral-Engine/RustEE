@@ -25,6 +25,7 @@ euhedral-data-structures/src/pool/banked_lifo/cohort_detach/proof.rs DetachAttem
 euhedral-data-structures/src/pool/banked_lifo/cohort_remove/proof.rs AdmitOutcome objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_remove/proof.rs CohortEmptySample objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_remove/proof.rs CohortPop objective
+euhedral-data-structures/src/pool/banked_lifo/cohort_remove/proof.rs PopUpdate objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_remove/proof.rs RetainedPop objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_remove/proof.rs RetryOutcome objective
 euhedral-data-structures/src/pool/banked_lifo/cohort_push/attempt/proof.rs PushAttempt objective
@@ -191,6 +192,7 @@ euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs ValueOwner objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs DrainReceipt objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs PopReceipt objective
+euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs PopSource objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs PushReceipt objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs SizeClassPoolAccess objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs SizeClassPoolGroup objective

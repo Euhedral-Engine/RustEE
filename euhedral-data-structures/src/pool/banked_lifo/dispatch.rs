@@ -111,6 +111,20 @@ pub(in crate::pool) closed spec fn witnessed_push(
     }
 }
 
+pub(in crate::pool) closed spec fn used_tagged_pop(receipt: Popped) -> bool {
+    receipt.fallback.is_none()
+}
+
+/// Read both tips from the winning selector, cohort root or cursor transition.
+pub(in crate::pool) closed spec fn removed_tips(receipt: Popped) -> (u32, u32) {
+    if receipt.fallback.is_none() {
+        let mutation = receipt.tagged.0.unwrap();
+        (mutation.previous.element().1.word as u32, mutation.published.element().1.word as u32)
+    } else {
+        receipt.fallback.unwrap().outcome.update.unwrap().tips()
+    }
+}
+
 pub(in crate::pool) closed spec fn witnessed_pop(
     receipt: Popped, lifo: &BankedLifo, head: &LifoHead, result: Option<u32>,
     custody: Option<SlotCustody>, invoked: ThreadView, returned: ThreadView,
@@ -133,6 +147,9 @@ pub(in crate::pool) closed spec fn witnessed_pop(
             &&& path.ready.instance_id() == head.selector_identity().1
             &&& returned.contains(path.entered) && path.entered.contains(receipt.checked)
             &&& path.outcome.custody == custody
+            &&& path.outcome.update.is_some() == result.is_some()
+            &&& result.is_some() ==> path.outcome.update.unwrap().witnessed(
+                lifo, head, result.unwrap(), custody.unwrap(), path.entered, returned)
             &&& path.outcome.empty.is_some() == result.is_none()
             &&& match result {
                 Some(slot) => lifo.holds_slot(slot, custody.unwrap(), ActorPhase::Returning(slot), returned)
@@ -318,6 +335,9 @@ impl BankedLifo {
             result.is_some() ==> {
                 &&& old(access).private() ==> old(access).count(head.actor_ordinal()) > 0
                 &&& old(access).advanced(*final(access), head.actor_ordinal(), -1int)
+                &&& old(access).scoped() && used_tagged_pop(receipt@.1@) ==>
+                    final(access).observation().prior[head.actor_ordinal()][0] == result.unwrap()
+                &&& removed_tips(receipt@.1@) == (result.unwrap(), receipt@.0.unwrap().0.write.value().successor)
                 &&& self.holds_slot(result.unwrap(), receipt@.0.unwrap(),
                     ActorPhase::Returning(result.unwrap()), final(view)@)
                 &&& receipt@.0.unwrap().0.attached_to(
@@ -460,6 +480,7 @@ impl BankedLifo {
             } else {
                 let chain = receipt@.0.unwrap();
                 &&& old(access).private() ==> old(access).order(head.actor_ordinal()) == chain.order
+                &&& old(access).scoped() ==> final(access).observation().prior[head.actor_ordinal()] == chain.order
                 &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == chain.order.len()
                 &&& old(access).advanced(*final(access), head.actor_ordinal(), -(chain.order.len() as int))
                 &&& chain.order.len() > 0 && chain.order.len() <= self.capacity()
@@ -664,6 +685,7 @@ impl BankedLifo {
                         let owner = receipt@.1.unwrap().0;
                         &&& old(access).private() ==> old(access).count(head.actor_ordinal()) > 0
                         &&& old(access).advanced(*final(access), head.actor_ordinal(), -1int)
+                        &&& old(access).scoped() ==> final(access).observation().prior[head.actor_ordinal()][0] == slot
                         &&& self.holds_slot(slot, receipt@.1.unwrap(), ActorPhase::Returning(slot), final(view)@)
                         &&& owner.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                         &&& head.installed_successor(receipt@.0, owner)

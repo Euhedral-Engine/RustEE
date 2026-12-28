@@ -73,6 +73,19 @@ impl OrderObservation {
         Self { edits: self.edits, ..other }
     }
 
+    /// A pop reserves one available entry. The physical tip can change
+    /// before a cohort member removes it. A drain takes the whole suffix.
+    pub open spec fn withdrawn(self, next: Self, head: nat, count: nat, author: nat) -> bool {
+        &&& self.edits + 1 == next.edits
+        &&& self.revision < next.revision
+        &&& next.author == author
+        &&& self.revision + 1 == next.revision ==> next.prior == self.orders
+        &&& next.prior.dom().contains(head)
+        &&& next.orders == next.prior.insert(head, next.orders[head])
+        &&& next.prior[head].len() == next.orders[head].len() + count
+        &&& count == 1 ==> next.orders[head] == next.prior[head].drop_first()
+    }
+
     pub open spec fn installed(self, next: Self, head: nat, slot: u32, author: nat) -> bool {
         &&& self.edits + 1 == next.edits
         &&& self.revision < next.revision

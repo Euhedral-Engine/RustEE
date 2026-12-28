@@ -913,6 +913,7 @@ pub(super) fn every_publication_survives_until_one_withdrawal(value: u64) -> Opt
         let ghost before = startup;
         let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
         pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost invoked = view@;
         let tracked popped;
     }
     let result = {
@@ -921,6 +922,17 @@ pub(super) fn every_publication_survives_until_one_withdrawal(value: u64) -> Opt
     };
     proof_decl! {
         let ghost before = startup;
+        if result.is_some() {
+            assert(popped.removed(&pool, 0, invoked, view@));
+            assert(popped.tips().unwrap().0 == popped.entry.unwrap().slot());
+            assert(popped.removed_stamp() == Some(popped.entry.unwrap().stamp()));
+            if popped.tagged() {
+                assert(reader.observation().prior[0][0] == popped.entry.unwrap().slot());
+            }
+        } else {
+            assert(popped.tips().is_none());
+            assert(popped.removed_stamp().is_none());
+        }
         let tracked rights = pool.issue_return_rights(base, &mut startup, cap as nat);
         pool.ready_after_update(cap, base, view@, before, startup);
         let tracked batch;
@@ -931,7 +943,32 @@ pub(super) fn every_publication_survives_until_one_withdrawal(value: u64) -> Opt
         pool.drain_class(0, sink);
     }
     proof_decl! {
+        let ghost read = reader.observation();
+        let ghost drain = drainer.observation();
+        if result.is_some() {
+            assert(read.edits == 1);
+            assert(popped.edit == Some(read));
+            assert(read.author == reader.participant());
+            assert(read.revision > 0);
+            assert(read.prior[0].len() == read.orders[0].len() + 1);
+            assert(read.orders[0] == read.prior[0].drop_first());
+        } else {
+            assert(read.edits == 0 && read.revision == 0);
+            assert(popped.edit.is_none());
+        }
+        if batch.order.len() > 0 {
+            assert(drain.edits == 1);
+            assert(batch.edit == Some(drain));
+            assert(drain.author == drainer.participant());
+            assert(drain.revision > 0);
+            assert(drain.prior[0] == batch.order);
+            assert(drain.orders[0].len() == 0);
+        } else {
+            assert(drain.edits == 0 && drain.revision == 0);
+            assert(batch.edit.is_none());
+        }
         let tracked group = group.join(drainer).join(reader).join(writer);
+        assert(group.observation().edits == 1 + read.edits + drain.edits);
         let tracked mut access = group.finish();
         let ghost live = access.live_entries();
         let ghost from_pop = result.is_some() as int;

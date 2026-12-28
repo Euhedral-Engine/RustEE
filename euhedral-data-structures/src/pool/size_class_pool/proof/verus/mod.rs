@@ -1,6 +1,10 @@
 // verus: proven
 //! Preissued return permissions for one class drain.
 
+use crate::pool::banked_lifo::dispatch::{
+    OrderObservation, Popped, SlotCustody, removed_tips, used_tagged_pop, witnessed_pop,
+};
+use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
@@ -50,17 +54,85 @@ impl PushReceipt {
     }
 }
 
+/// The winning physical update and the specific link it handed off.
+pub ghost struct PopSource {
+    pub(in crate::pool::size_class_pool) evidence: (Popped, SlotCustody, ThreadView),
+}
+
 /// Proof receipt returned by [`SizeClassPool::pop`].
 #[allow(dead_code, reason = "pop receipts are used only in proofs")]
 pub tracked struct PopReceipt {
+    /// One available-order update by this scoped caller on success.
+    pub ghost edit: Option<OrderObservation>,
     pub tracked entry: Option<WithdrawnEntry>,
     pub tracked returned: Option<SlotReturn>,
     pub tracked rights: ReturnRights,
+    pub ghost source: Option<PopSource>,
+}
+
+impl PopReceipt {
+    /// The physical tips before and after the winning update, including
+    /// a detached cursor update when an epoch closed during the call.
+    pub closed spec fn tips(self) -> Option<(u32, u32)> {
+        if self.source.is_some() { Some(removed_tips(self.source.unwrap().evidence.0)) } else { None }
+    }
+
+    /// The publication stamp attached to the link that the update removed.
+    pub closed spec fn removed_stamp(self) -> Option<nat> {
+        if self.source.is_some() { self.source.unwrap().evidence.1.0.stamp() } else { None }
+    }
+
+    pub closed spec fn tagged(self) -> bool {
+        self.source.is_some() && used_tagged_pop(self.source.unwrap().evidence.0)
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn empty_source(self)
+        requires self.source.is_none(),
+        ensures self.tips().is_none(), self.removed_stamp().is_none(),
+    {}
+
+    pub(in crate::pool::size_class_pool) proof fn record_source<const CLASSES: usize>(
+        self, pool: &SizeClassPool<CLASSES>, class: nat, invoked: ThreadView, returned: ThreadView,
+    )
+        requires
+            self.source.is_some(), self.entry.is_some(), class < CLASSES,
+            self.entry.unwrap().class() == class,
+            ({
+                let (step, custody, at) = self.source.unwrap().evidence;
+                let slot = self.entry.unwrap().slot();
+                &&& returned.contains(at)
+                &&& witnessed_pop(step, &pool.lifo, &pool.head_at(class), Some(slot), Some(custody), invoked, at)
+                &&& removed_tips(step) == (slot, custody.0.write.value().successor)
+                &&& custody.0.stamp() == Some(self.entry.unwrap().stamp())
+            }),
+        ensures
+            self.removed(pool, class, invoked, returned),
+            self.tips().is_some(), self.tips().unwrap().0 == self.entry.unwrap().slot(),
+            self.removed_stamp() == Some(self.entry.unwrap().stamp()),
+            self.tagged() == used_tagged_pop(self.source.unwrap().evidence.0),
+    {}
+
+    /// The link custody returned by the physical update carries the successor
+    /// selected by that update, before the bitmap can reuse this slot.
+    pub closed spec fn removed<const CLASSES: usize>(
+        self, pool: &SizeClassPool<CLASSES>, class: nat, invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        let (step, custody, at) = self.source.unwrap().evidence;
+        let slot = self.entry.unwrap().slot();
+        &&& self.source.is_some() && self.entry.is_some() && class < CLASSES
+        &&& self.entry.unwrap().class() == class
+        &&& self.removed_stamp() == Some(self.entry.unwrap().stamp())
+        &&& returned.contains(at)
+        &&& witnessed_pop(step, &pool.lifo, &pool.head_at(class), Some(slot), Some(custody), invoked, at)
+        &&& self.tips() == Some((slot, custody.0.write.value().successor))
+    }
 }
 
 /// Proof receipt returned by [`SizeClassPool::drain_class`].
 #[allow(dead_code, reason = "drain receipts are used only in proofs")]
 pub tracked struct DrainReceipt {
+    /// One available-order update by this scoped caller on success.
+    pub ghost edit: Option<OrderObservation>,
     pub ghost order: Seq<u32>,
     pub ghost values: Seq<u64>,
     pub ghost delivered: Seq<u64>,

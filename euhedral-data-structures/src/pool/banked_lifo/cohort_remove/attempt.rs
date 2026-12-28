@@ -31,7 +31,7 @@ use super::super::trusted::{ActorPhase, BankedReady, RosterInvariant};
 use super::super::word::COHORT;
 use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
-use super::proof::{AdmitOutcome, CohortEmptySample, RetainedPop, RetryOutcome};
+use super::proof::{AdmitOutcome, CohortEmptySample, PopUpdate, RetainedPop, RetryOutcome};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
@@ -124,6 +124,8 @@ impl BankedLifo {
                     &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -1int)
                     &&& outcome@.empty.is_none()
                     &&& outcome@.removed.is_some()
+                    &&& outcome@.update.is_some()
+                    &&& outcome@.update.unwrap().witnessed(self, head, slot, outcome@.removed.unwrap(), old(view)@, final(view)@)
                     &&& outcome@.retained.is_none()
                     &&& self.holds_slot(slot, outcome@.removed.unwrap(), ActorPhase::Returning(slot), final(view)@)
                     &&& outcome@.removed.unwrap().0.attached_to(
@@ -165,7 +167,7 @@ impl BankedLifo {
                 proof_decl! {
                     assert(cohort_encoding(head.fast.tagged.capacity()).word(0, id) == expected);
                     let tracked empty = CohortEmptySample { sample: initial, id, entered, exited: view@ };
-                    let tracked outcome = AdmitOutcome { empty: Some(empty), removed: None, retained: None };
+                    let tracked outcome = AdmitOutcome { empty: Some(empty), removed: None, update: None, retained: None };
                 }
                 proof_with! { |= Tracked(outcome) }
                 AdmitStep::Empty
@@ -179,7 +181,7 @@ impl BankedLifo {
         };
         if !claimed {
             return {
-                proof_decl! { let tracked outcome = AdmitOutcome { empty: None, removed: None, retained: None }; }
+                proof_decl! { let tracked outcome = AdmitOutcome { empty: None, removed: None, update: None, retained: None }; }
                 proof_with! { |= Tracked(outcome) }
                 AdmitStep::Retry
             };
@@ -313,8 +315,10 @@ impl BankedLifo {
                     });
                 }
                 proof_decl! {
+                    let ghost update = PopUpdate::Root(removal.comparison.unwrap(),
+                        removal.compared.unwrap().0, removal.compared.unwrap().1);
                     let tracked custody = (removal.owner.tracked_unwrap(), moved, idle);
-                    let tracked outcome = AdmitOutcome { empty: None, removed: Some(custody), retained: None };
+                    let tracked outcome = AdmitOutcome { empty: None, removed: Some(custody), update: Some(update), retained: None };
                 }
                 return {
                     proof_with! { |= Tracked(outcome) }
@@ -406,7 +410,7 @@ impl BankedLifo {
             assert(state.valid(self, head, epoch_id, view@));
         }
         proof_decl! {
-            let tracked outcome = AdmitOutcome { empty: None, removed: None, retained: Some(state) };
+            let tracked outcome = AdmitOutcome { empty: None, removed: None, update: None, retained: Some(state) };
         }
         proof_with! { |= Tracked(outcome) }
         AdmitStep::Retained(epoch_id)
@@ -440,6 +444,8 @@ impl BankedLifo {
                 },
                 RetryStep::Removed(slot) => {
                     &&& outcome@.removed.is_some()
+                    &&& outcome@.update.is_some()
+                    &&& outcome@.update.unwrap().witnessed(self, head, slot, outcome@.removed.unwrap(), old(view)@, final(view)@)
                     &&& outcome@.retained.is_none()
                     &&& self.holds_slot(slot, outcome@.removed.unwrap(), ActorPhase::Returning(slot), final(view)@)
                     &&& outcome@.removed.unwrap().0.attached_to(
@@ -479,7 +485,7 @@ impl BankedLifo {
                 lifetime.forward(entered, view@);
                 head.initial_epoch.forward_initial(entered, view@);
                 let tracked next = RetainedPop { lifetime, pop, actors: (actor, idle), direct, floor, epoch_cell };
-                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+                let tracked outcome = RetryOutcome { removed: None, update: None, retained: Some(next) };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -505,7 +511,7 @@ impl BankedLifo {
                 lifetime.forward(entered, view@);
                 head.initial_epoch.forward_initial(entered, view@);
                 let tracked next = RetainedPop { lifetime, pop, actors: (actor, confirmed.idle.tracked_unwrap()), direct, floor, epoch_cell };
-                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+                let tracked outcome = RetryOutcome { removed: None, update: None, retained: Some(next) };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -578,7 +584,7 @@ impl BankedLifo {
                 lifetime.forward(entered, view@);
                 head.initial_epoch.forward_initial(entered, view@);
                 let tracked next = RetainedPop { lifetime, pop, actors: (actor, returned_idle), direct, floor, epoch_cell };
-                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+                let tracked outcome = RetryOutcome { removed: None, update: None, retained: Some(next) };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -648,7 +654,7 @@ impl BankedLifo {
                 let tracked next = RetainedPop {
                     lifetime: ret_lifetime, pop: ret_pop, actors: cleared.actors, direct, floor, epoch_cell,
                 };
-                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+                let tracked outcome = RetryOutcome { removed: None, update: None, retained: Some(next) };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -671,6 +677,8 @@ impl BankedLifo {
         };
         if let Some(top) = removed {
             proof_decl! {
+                let ghost update = PopUpdate::Root(removal.comparison.unwrap(),
+                    removal.compared.unwrap().0, removal.compared.unwrap().1);
                 let ghost removed_at = view@;
                 let tracked owner = removal.owner.tracked_unwrap();
                 let tracked direct_actor = removal.actor.tracked_unwrap();
@@ -701,7 +709,7 @@ impl BankedLifo {
                 let tracked returning = catalog.checkout(direct_actor.key(), key, top, direct_actor, right);
                 owner.point.get_timestamp_monotonic(view@, removed_at);
                 owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), removed_at, view@);
-                let tracked outcome = RetryOutcome { removed: Some((owner, returning, returned_idle)), retained: None };
+                let tracked outcome = RetryOutcome { removed: Some((owner, returning, returned_idle)), update: Some(update), retained: None };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -734,7 +742,7 @@ impl BankedLifo {
             let tracked next = RetainedPop {
                 lifetime, pop: retry_pop, actors: (retry_actor, returned_idle), direct, floor, epoch_cell,
             };
-            let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+            let tracked outcome = RetryOutcome { removed: None, update: None, retained: Some(next) };
         }
         proof_with! { |= Tracked(outcome) }
         RetryStep::Retry

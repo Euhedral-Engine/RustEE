@@ -269,6 +269,8 @@ impl RosterAccess {
 
     pub(in crate::pool) open spec fn advanced(self, next: Self, head: nat, change: int) -> bool {
         &&& self.counted(next, head, change)
+        &&& self.scoped() && change < 0 ==>
+            self.observation().withdrawn(next.observation(), head, (-change) as nat, self.participant())
         &&& self.private() ==> {
             let prior = self.order(head);
             let updated = next.order(head);

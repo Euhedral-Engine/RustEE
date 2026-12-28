@@ -123,6 +123,7 @@ impl CohortActorEffect {
                 let prior = prior_access.unwrap();
                 &&& prior.private() ==> prior.count(ordinal) == available
                 &&& prior.private() ==> prior.order(ordinal) == root.drain.unwrap().0.order()
+                &&& prior.scoped() ==> self.access.unwrap().observation().prior[ordinal] == root.drain.unwrap().0.order()
                 &&& prior.advanced(self.access.unwrap(), ordinal, -(available as int))
             },
             _ => self.access == prior_access,

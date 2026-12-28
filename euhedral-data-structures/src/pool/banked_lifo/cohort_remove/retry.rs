@@ -10,7 +10,7 @@ use super::super::trusted::{ActorPhase, BankedReady, RosterInvariant};
 use super::super::{BankedLifo, LifoHead};
 use super::attempt::{AdmitStep, RetryStep};
 #[cfg(verus_keep_ghost)]
-use super::proof::{CohortPop, RetainedPop};
+use super::proof::{CohortPop, PopUpdate, RetainedPop};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 use vstd::prelude::*;
@@ -36,6 +36,9 @@ impl BankedLifo {
             final(view)@.contains(old(view)@),
             outcome@.custody.is_some() == result.is_some(),
             outcome@.empty.is_some() == result.is_none(),
+            outcome@.update.is_some() == result.is_some(),
+            outcome@.update.is_some() ==> outcome@.update.unwrap().witnessed(
+                self, head, result.unwrap(), outcome@.custody.unwrap(), old(view)@, final(view)@),
             match result {
                 Some(slot) => {
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
@@ -87,7 +90,7 @@ impl BankedLifo {
                         proof_decl! {
                             head.project_cohort(self, link_ns);
                             head.project_cohort_location();
-                            let tracked outcome = CohortPop { empty: attempt.empty, custody: None };
+                            let tracked outcome = CohortPop { empty: attempt.empty, custody: None, update: None };
                         }
                         proof_with! { |= Tracked(outcome) }
                         None
@@ -100,7 +103,7 @@ impl BankedLifo {
                 }
                 AdmitStep::Removed(top) => {
                     return {
-                        proof_decl! { let tracked outcome = CohortPop { empty: None, custody: attempt.removed }; }
+                        proof_decl! { let tracked outcome = CohortPop { empty: None, custody: attempt.removed, update: attempt.update }; }
                         proof_with! { |= Tracked(outcome) }
                         Some(top)
                     };
@@ -159,7 +162,7 @@ impl BankedLifo {
                 }
                 RetryStep::Removed(top) => {
                     return {
-                        proof_decl! { let tracked outcome = CohortPop { empty: None, custody: attempt.removed }; }
+                        proof_decl! { let tracked outcome = CohortPop { empty: None, custody: attempt.removed, update: attempt.update }; }
                         proof_with! { |= Tracked(outcome) }
                         Some(top)
                     };
@@ -178,7 +181,8 @@ impl BankedLifo {
         };
         proof_decl! {
             let tracked custody = (finished.owner, finished.actors.0, finished.actors.1);
-            let tracked outcome = CohortPop { empty: None, custody: Some(custody) };
+            let ghost update = PopUpdate::Cursor(epoch_id, finished.cursor, finished.before_word, finished.after_word);
+            let tracked outcome = CohortPop { empty: None, custody: Some(custody), update: Some(update) };
         }
         proof_with! { |= Tracked(outcome) }
         Some(slot)

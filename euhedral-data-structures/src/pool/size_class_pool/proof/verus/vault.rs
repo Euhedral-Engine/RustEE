@@ -1244,7 +1244,8 @@ impl SizeClassPoolAccess {
     }
 
     pub open spec fn ordered_pop(self, next: Self, class: nat, slot: u32) -> bool {
-        self.private() ==> {
+        &&& self.scoped() ==> self.observation().withdrawn(next.observation(), class, 1, self.participant())
+        &&& self.private() ==> {
             &&& self.ordered(class) && next.ordered(class)
             &&& self.order(class) == seq![slot] + next.order(class)
             &&& forall|c: nat| c != class ==> #[trigger] next.order(c) == self.order(c)
@@ -1327,6 +1328,12 @@ impl SizeClassPoolAccess {
         self, next: Self, class: nat, order: Seq<u32>, entries: Map<nat, WithdrawnEntry>,
     ) -> bool {
         &&& self.drained(next, class, order.len(), entries)
+        &&& order.len() == 0 ==> self == next
+        &&& self.scoped() && order.len() > 0 ==> {
+            &&& self.observation().withdrawn(next.observation(), class, order.len(), self.participant())
+            &&& next.observation().prior[class] == order
+            &&& next.observation().orders[class].len() == 0
+        }
         &&& self.same_pool(next)
         &&& self.private() ==> {
             &&& order == self.order(class)
@@ -1468,6 +1475,7 @@ impl SizeClassPoolAccess {
         requires old(self).valid(),
         ensures
             out == old(self).roster_state(),
+            out.scoped() == old(self).scoped(),
             out.valid(),
             out.id() == old(self).roster_id(),
             out.private() == old(self).private(),
@@ -1501,6 +1509,7 @@ impl SizeClassPoolAccess {
             old(self).same_worker(*final(self)), final(self).changes() == old(self).changes(),
             final(self).vault_valid(),
             final(self).roster_state() == roster,
+            final(self).observation() == roster.observation(),
             final(self).vault_id() == old(self).vault_id(),
             final(self).roster_id() == old(self).roster_id(),
             final(self).capacity() == old(self).capacity(),
@@ -1623,6 +1632,8 @@ impl SizeClassPoolAccess {
             after.capacity() == before.capacity(),
             after.classes() == before.classes(),
             before.drained(after, class, order.len(), entries),
+            order.len() > 0,
+            before.scoped() ==> after.roster_state().observation().prior[class] == order,
             after.private() == before.private(),
             class < before.classes(),
             order.no_duplicates(),

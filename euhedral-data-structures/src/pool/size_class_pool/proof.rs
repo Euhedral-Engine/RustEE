@@ -4,7 +4,7 @@
 mod verus;
 
 pub use verus::{
-    DrainReceipt, LedgerKey, PopReceipt, PushReceipt, ReturnRights, SizeClassPoolAccess,
+    DrainReceipt, LedgerKey, PopReceipt, PopSource, PushReceipt, ReturnRights, SizeClassPoolAccess,
     SizeClassPoolGroup, ValuePublication, WithdrawnEntry, class_slots_of, tally,
 };
 pub(super) use verus::{

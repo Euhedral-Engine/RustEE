@@ -16,7 +16,7 @@ use super::construction::{class_link_namespace, startup_bitmap_namespace};
 use super::drain_guard::panic_default_pool;
 #[cfg(verus_keep_ghost)]
 use super::proof::{
-    PairChain, SlotPair, actors_ready, chain_values, receipts_ready, top as chain_top,
+    PairChain, PopSource, SlotPair, actors_ready, chain_values, receipts_ready, top as chain_top,
 };
 #[cfg(verus_keep_ghost)]
 use super::value_slots::SlotActors;
@@ -392,12 +392,17 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             final(view)@.contains(old(view)@),
             self.ready(max_entries, base, final(view)@, *startup),
             class >= CLASSES ==> result.is_none(),
+            receipt@.edit == if old(access).scoped() && result.is_some() {
+                Some(final(access).observation())
+            } else { None },
             old(access).private() && class < CLASSES ==>
                 (result.is_some() <==> old(access).class_count(class as nat) > 0),
             match result {
                 None => {
                     &&& *final(access) == *old(access)
                     &&& receipt@.entry.is_none()
+                    &&& receipt@.tips().is_none()
+                    &&& receipt@.removed_stamp().is_none()
                     &&& receipt@.returned.is_none()
                     &&& receipt@.rights == rights
                     &&& (old(access).private() && class < CLASSES ==>
@@ -424,6 +429,11 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                         &&& ret.publication.instance_id() == self.credit_id()
                         &&& ret.publication.element().0 == e.slot()
                         &&& old(access).ordered_pop(*final(access), class as nat, e.slot())
+                        &&& receipt@.removed(self, class as nat, old(view)@, final(view)@)
+                        &&& receipt@.tips().is_some() && receipt@.tips().unwrap().0 == e.slot()
+                        &&& receipt@.removed_stamp() == Some(e.stamp())
+                        &&& old(access).scoped() && receipt@.tagged() ==>
+                            final(access).observation().prior[class as nat][0] == e.slot()
                         &&& old(access).after_pop(*final(access), e.slot() as nat, e.stamp(), class as nat, v)
                     }
                 },
@@ -434,7 +444,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             return {
                 proof_decl! {
                     ThreadView::contains_refl(view@);
-                    let tracked empty = PopReceipt { entry: None, returned: None, rights };
+                    let tracked empty = PopReceipt { entry: None, returned: None, rights, source: None, edit: None };
+                    empty.empty_source();
                 }
                 proof_with! { |= Tracked(empty) }
                 None
@@ -470,7 +481,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                         initial_access.class_count_zero_iff_empty(class as nat);
                     }
                     self.carry_ready(max_entries, base, before_view, view@, *startup);
-                    let tracked empty = PopReceipt { entry: None, returned: None, rights };
+                    let tracked empty = PopReceipt { entry: None, returned: None, rights, source: None, edit: None };
+                    empty.empty_source();
                 }
                 proof_with! { |= Tracked(empty) }
                 None
@@ -478,6 +490,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         };
         proof_decl! {
             let ghost after_pop = view@;
+            let ghost source = PopSource { evidence: (popped.1@, popped.0.unwrap(), after_pop) };
             let tracked (custody_opt, _) = popped;
             let tracked (mut link, actor, raw) = custody_opt.tracked_unwrap();
             let tracked ticket = link.take_attachment();
@@ -512,9 +525,12 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.carry_ready(max_entries, base, before_view, view@, *startup);
             let tracked receipt = PopReceipt {
                 entry: Some(entry),
+                source: Some(source),
+                edit: if initial_access.scoped() { Some(access.observation()) } else { None },
                 returned: Some(returned),
                 rights: remaining,
             };
+            receipt.record_source(self, class as nat, before_view, view@);
         }
         proof_with! { |= Tracked(receipt) }
         Some(value)
@@ -548,6 +564,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             final(view)@.contains(old(view)@),
             self.ready(max_entries, base, final(view)@, *startup),
             receipt@.order.no_duplicates(),
+            receipt@.edit == if old(access).scoped() && receipt@.order.len() > 0 {
+                Some(final(access).observation())
+            } else { None },
             forall|slot: nat| #[trigger] receipt@.entries.dom().contains(slot) <==>
                 slot < EMPTY_INDEX && receipt@.order.contains(slot as u32),
             receipt@.values.len() == receipt@.order.len(),
@@ -591,6 +610,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 proof_decl! {
                     ThreadView::contains_refl(view@);
                     let tracked empty = DrainReceipt {
+                        edit: None,
                         order: Seq::empty(),
                         values: Seq::empty(),
                         delivered: Seq::empty(),
@@ -699,7 +719,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 assert(order.contains(order[k]));
                 assert(returns.dom().contains((rights.next_id() + k) as nat));
             };
-            let tracked receipt = DrainReceipt { order, values, delivered, entries, returns, rights: remaining };
+            let ghost edit = if initial_access.scoped() && order.len() > 0 { Some(access.observation()) } else { None };
+            let tracked receipt = DrainReceipt { edit, order, values, delivered, entries, returns, rights: remaining };
         }
         proof_with! { |= Tracked(receipt) }
         ()

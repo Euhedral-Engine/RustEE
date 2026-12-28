@@ -64,7 +64,7 @@ const EPOCH_RETRY_SHA256: &str = "bcc0b629e8bcd21f4806df2cdef9510a424074e944c6bc
 const PUSH_RETRY_SHA256: &str = "560fe68e05a5785f57d70281916291e516db27752ee04811d1f07334dd2bd03c";
 
 // Preserve admission, retry, and detached fallback custody across the cohort pop loops.
-const POP_RETRY_SHA256: &str = "1f85c5a0407018b4e077aada5cb3080d96cf0dd55005ae6c51f0489be5b10cc7";
+const POP_RETRY_SHA256: &str = "7f73d9cfa94b412dca265c22e66a7b10435b5dbc9a4a06669cfb5d6e3c2b0213";
 
 // Preserve cohort detach retry custody and empty/chain return handling.
 const DETACH_RETRY_SHA256: &str =
