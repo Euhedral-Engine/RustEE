@@ -1167,6 +1167,7 @@ fn a_peer_reservation_reduces_the_bounded_prefix_without_spending_our_credits(
 #[verus_spec(requires old(batch)@.len() == 3)]
 fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication(
     batch: &mut Vec<u64>,
+    discard: bool,
 ) {
     proof_decl! {
         Single::requires_exclusive_ownership();
@@ -1314,6 +1315,42 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
         let ghost before_take = view@;
         let tracked dequeue;
     }
+    if discard {
+        proof_decl! {
+            ThreadView::contains_trans(view@, filled, fill.publication_at(0));
+            let tracked mut known = MpPublications::empty();
+            known.include(create_open_invariant_credit(), &consumer, &offer, view@);
+            known.include_fill(create_open_invariant_credit(), &session, &consumer, &fill, 0, input[0], view@);
+            assert(known.visible(&consumer, 0, view@) && known.visible(&consumer, 1, view@));
+            let tracked cleared;
+        }
+        {
+            proof_with! { Tracked(&mut view), Tracked(Some(&known)) => Tracked(cleared) }
+            consumer.clear();
+        }
+        proof! {
+            session.bind_same_consumer(&full, &consumer);
+            let tracked release = cleared.head.tracked_borrow();
+            session.bind_head_observation(&consumer, release);
+            session.head_position_budget_bound(
+                create_open_invariant_credit(), &head, &budget, release, before_take,
+            );
+            assert(cleared.count == 2 && consumer.mp_consumed() == 2);
+            assert(!consumer.mp_held_peek() && consumer.mp_held_item().is_none());
+            assert(cleared.vacant.unwrap().unavailable() && cleared.vacant.unwrap().position() == Some(2int));
+            assert(release.position() == 4 && release.prior_position() == Some(0int));
+            let tracked first = cleared.multi.tracked_borrow(0);
+            let tracked second = cleared.multi.tracked_borrow(1);
+            session.bind_dequeue(&consumer, first);
+            session.bind_dequeue(&consumer, second);
+            session.dequeued_matches_offer(create_open_invariant_credit(), first, &offer, 11u64);
+            session.dequeued_matches_fill_at(create_open_invariant_credit(), second, &fill, 0, input[0]);
+            assert(first.position() == 0 && first.item() == 11u64);
+            assert(second.position() == 1 && second.item() == input[0]);
+            assert(view@.contains(first.published_view()) && view@.contains(second.published_view()));
+        }
+        return;
+    }
     let polled = {
         proof_with! { Tracked(&mut view), Tracked(Some(&offer)) => (_, _, Tracked(dequeue), _, _) }
         consumer.poll()
@@ -1333,7 +1370,7 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
     }
     let count = {
         proof_with! {
-            Tracked(&mut view), Tracked(Some(pubs)) => (_, Ghost(trace), _, Tracked(receipts), _, Tracked(miss))
+            Tracked(&mut view), Tracked(Some(&pubs)) => (_, Ghost(trace), _, Tracked(receipts), _, Tracked(miss))
         }
         consumer.drain(|_x: u64| {}, 1)
     };
@@ -3720,7 +3757,7 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     }
     let dw_n = {
         proof_with! {
-            Tracked(&mut view), Tracked(Some(pubs))
+            Tracked(&mut view), Tracked(Some(&pubs))
                 => (_, Ghost(dw_tr), _, Tracked(dw_mp_deqs), _, Tracked(miss), Tracked(hit))
         }
         src_cons.drain_while(
@@ -3893,7 +3930,7 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
 
     // Clear remainder of MpscQueue.
     {
-        proof_with! { Tracked(&mut view) => (_, _, _, _, _) }
+        proof_with! { Tracked(&mut view), Tracked(None) => _ }
         src_cons.clear();
     }
 
@@ -3989,7 +4026,7 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
         pc.drain_to(&mut pdst_prod, 2)
     };
     {
-        proof_with! { Tracked(&mut pv) => (_, _, _, _, _) }
+        proof_with! { Tracked(&mut pv), Tracked(None) => _ }
         pc.clear();
     }
 }

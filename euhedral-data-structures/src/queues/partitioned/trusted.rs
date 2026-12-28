@@ -14,8 +14,10 @@ use super::layout::DispatchIssuer;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::queues::MpOfferReceipt;
 use crate::queues::PartitionPoll;
+use crate::queues::SingleClear;
 use crate::queues::consumer_claim::{Checkout, McIdle};
 use crate::queues::erased_queue_types::{IdleSize, SizeObservation};
+use crate::queues::queue::consumer_claims::Known;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -260,7 +262,7 @@ type QueueSample<R, Q> = (R, Ghost<(Q, R)>, Ghost<SizeObservation>);
 type ObservedPeek<T, P> = (Option<T>, Ghost<P>);
 type BorrowedPeek<'a, T, P> = ObservedPeek<&'a T, (P, Option<T>)>;
 type CallbackPeek<R, F, P> = ObservedPeek<R, (P, F, Option<R>)>;
-type ObservedClear<P> = (bool, Ghost<P>);
+type ObservedClear<T, S> = (bool, Ghost<Consumer<T, Single, S>>, Tracked<SingleClear<T, S>>);
 
 struct PartitionBridge;
 
@@ -542,8 +544,10 @@ trait PartitionOps {
         consumer: &mut Consumer<T, Single, S>,
         canonical: Ghost<Consumer<T, Single, S>>,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(start): Tracked<ViewSeen>,
+        Tracked(known): Tracked<Known<'_, T>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ((cleared, observation): ObservedClear<Consumer<T, Single, S>>)
+    ) -> ((cleared, observation, receipt): ObservedClear<T, S>)
         requires
             old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
             old(consumer).same_handle_as(&canonical@),
@@ -556,6 +560,8 @@ trait PartitionOps {
             }),
             cleared,
             observation@ == canonical@,
+            receipt@.before.contains(start@), receipt@.before.contains(old(view)@),
+            receipt@.after == final(view)@, receipt@.observed(old(consumer), final(consumer), known),
             final(consumer).same_handle_as(old(consumer)),
             final(consumer).same_handle_as(&canonical@),
             final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
@@ -870,8 +876,10 @@ pub(super) fn clear_single<T, S: SlotStorage<T>>(
     consumer: &mut Consumer<T, Single, S>,
     canonical: Ghost<Consumer<T, Single, S>>,
     Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(start): Tracked<ViewSeen>,
+    Tracked(known): Tracked<Known<'_, T>>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-) -> ((cleared, observation): ObservedClear<Consumer<T, Single, S>>)
+) -> ((cleared, observation, receipt): ObservedClear<T, S>)
     requires
         old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
         old(consumer).same_handle_as(&canonical@),
@@ -884,6 +892,8 @@ pub(super) fn clear_single<T, S: SlotStorage<T>>(
         }),
         cleared,
         observation@ == canonical@,
+        receipt@.before.contains(start@), receipt@.before.contains(old(view)@),
+        receipt@.after == final(view)@, receipt@.observed(old(consumer), final(consumer), known),
         final(consumer).same_handle_as(old(consumer)),
         final(consumer).same_handle_as(&canonical@),
         final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
@@ -892,7 +902,9 @@ pub(super) fn clear_single<T, S: SlotStorage<T>>(
         old(consumer).spsc_attached_at(old(view)@) ==> final(consumer).spsc_attached_at(final(view)@),
         old(consumer).mp_attached_at(old(view)@) ==> final(consumer).mp_attached_at(final(view)@),
 {
-    PartitionBridge::clear_single_op(consumer, canonical, Tracked(view), Tracked(history))
+    PartitionBridge::clear_single_op(
+        consumer, canonical, Tracked(view), Tracked(start), Tracked(known), Tracked(history),
+    )
 }
 
 broadcast proof fn consumer_same_handle_trans<T, S: SlotStorage<T>>(
@@ -1252,37 +1264,40 @@ impl PartitionOps for PartitionBridge {
         consumer: &mut Consumer<T, Single, S>,
         _canonical: Ghost<Consumer<T, Single, S>>,
         _view: Tracked<&mut ViewSeen>,
+        _start: Tracked<ViewSeen>,
+        _known: Tracked<Known<'_, T>>,
         _history: Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ObservedClear<Consumer<T, Single, S>> {
+    ) -> ObservedClear<T, S> {
         proof_decl! {
             let tracked view = _view.get();
             let tracked history = _history.get();
-            let ghost _cleared_count;
-            let tracked _spsc_deqs;
-            let tracked _empty;
-            let tracked _mp_deqs;
-            let tracked _mp_head;
+            let ghost earlier = view@;
+            *view = view.join(_start.get());
+            if consumer.spsc_attached_at(earlier) {
+                consumer.spsc_attached_later(earlier, view@);
+            }
+            if consumer.mp_attached_at(earlier) {
+                consumer.mp_attached_later(earlier, view@);
+            }
+            let tracked batch;
         }
         {
-            proof_with! {
-                Tracked(view) => (
-                    Ghost(_cleared_count),
-                    Tracked(_spsc_deqs),
-                    Tracked(_empty),
-                    Tracked(_mp_deqs),
-                    Tracked(_mp_head),
-                )
-            }
+            proof_with! { Tracked(&mut *view), _known => Tracked(batch) }
             consumer.clear();
         }
         proof! {
+            ThreadView::contains_trans(view@, batch.before, earlier);
             consumer.same_handle_trans(old(consumer), &_canonical@);
             history.append(Dispatch::Clear {
                 clear_handle: _canonical@,
                 clear_done: true,
             });
         }
-        (true, verus_exec_expr! { Ghost(_canonical@) })
+        (
+            true,
+            verus_exec_expr! { Ghost(_canonical@) },
+            verus_exec_expr! { Tracked(batch) },
+        )
     }
 }
 

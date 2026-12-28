@@ -401,6 +401,8 @@ pub(in crate::queues) proof fn append_dequeue_map<T, S: SlotStorage<T>>(
             &&& d.ticket() == base_ticket + first_len + i
         },
     ensures
+        forall |i: int| 0 <= i < first_len ==> final(first)[i] == old(first)[i],
+        forall |i: int| 0 <= i < second_len ==> final(first)[first_len + i] == second[i],
         forall |i: int| #[trigger] final(first).contains_key(i) <==> 0 <= i < first_len + second_len,
         forall |i: int| 0 <= i < first_len + second_len ==> {
             let d = #[trigger] final(first)[i];
@@ -413,7 +415,13 @@ pub(in crate::queues) proof fn append_dequeue_map<T, S: SlotStorage<T>>(
         let tracked mut rest = second;
         let tracked last = rest.tracked_remove(second_len - 1);
         append_dequeue_map(first, first_len, rest, second_len - 1, reg, base_ticket);
+        let ghost prefix = *first;
         first.tracked_insert(first_len + second_len - 1, last);
+        assert forall |i: int| 0 <= i < second_len implies final(first)[first_len + i] == second[i] by {
+            if i < second_len - 1 {
+                assert(prefix[first_len + i] == rest[i]);
+            }
+        };
     }
 }
 

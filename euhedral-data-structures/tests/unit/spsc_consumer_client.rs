@@ -251,7 +251,7 @@ fn an_idle_single_writer_excludes_phantom_front_items() {
 }
 
 #[verus_verify]
-fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
+fn growing_spsc_tagged_poll_peek_drain_clear_and_batch(discard: bool) {
     proof_decl! {
         let tracked mut p_view;
         let tracked mut c_view;
@@ -415,6 +415,62 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     proof_decl! {
         let ghost c1 = consumer;
         let ghost after_pk0 = c_view@;
+    }
+    if discard {
+        proof_decl! { let tracked cleared; }
+        {
+            proof_with! { Tracked(&mut c_view), Tracked(None) => Tracked(cleared) }
+            consumer.clear();
+        }
+        proof! {
+            assert(cleared.count > 0);
+            let tracked last = cleared.single.tracked_borrow(cleared.count - 1);
+            last.before_writer(
+                &producer, vstd::invariant::create_open_invariant_credit(), before_q_size,
+            );
+            assert(cleared.count <= 5);
+            let tracked stop = cleared.empty.tracked_borrow();
+            ThreadView::contains_trans(stop.observed_from(), after_pk0, joined_view);
+            if cleared.count == 1 {
+                stop.excludes_visible(&e1, joined_view);
+                assert(false);
+            }
+            if cleared.count == 2 {
+                stop.excludes_visible(&e2, joined_view);
+                assert(false);
+            }
+            if cleared.count == 3 {
+                stop.excludes_visible(&e3, joined_view);
+                assert(false);
+            }
+            if cleared.count == 4 {
+                stop.excludes_visible(&e4, joined_view);
+                assert(false);
+            }
+            assert(cleared.count == 5 && consumer.spsc_ticket() == 5);
+            assert(stop.ticket() == 5 && !consumer.spsc_held_peek());
+            let tracked d0 = cleared.single.tracked_borrow(0);
+            d0.agrees_with(&e0);
+            assert(d0.ticket() == 0 && d0.item() == 10u64);
+            assert(c_view@.contains(e0.published_view()));
+            let tracked d1 = cleared.single.tracked_borrow(1);
+            d1.agrees_with(&e1);
+            assert(d1.ticket() == 1 && d1.item() == 20u64);
+            assert(c_view@.contains(e1.published_view()));
+            let tracked d2 = cleared.single.tracked_borrow(2);
+            d2.agrees_with(&e2);
+            assert(d2.ticket() == 2 && d2.item() == 20u64);
+            assert(c_view@.contains(e2.published_view()));
+            let tracked d3 = cleared.single.tracked_borrow(3);
+            d3.agrees_with(&e3);
+            assert(d3.ticket() == 3 && d3.item() == 30u64);
+            assert(c_view@.contains(e3.published_view()));
+            let tracked d4 = cleared.single.tracked_borrow(4);
+            d4.agrees_with(&e4);
+            assert(d4.ticket() == 4 && d4.item() == 40u64);
+            assert(c_view@.contains(e4.published_view()));
+        }
+        return;
     }
     // Unconditional peek #2 (idempotent via spsc_held_peek).
     {
@@ -619,16 +675,14 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     proof_decl! {
         consumer.same_handle_trans(&c7, &orig_consumer);
         let ghost c8 = consumer;
-        let ghost _cl_count;
-        let tracked _cl_receipts;
-        let tracked cl_empty_opt;
+        let tracked cleared;
     }
     {
-        proof_with! { Tracked(&mut c_view) => (Ghost(_cl_count), Tracked(_cl_receipts), Tracked(cl_empty_opt), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None) => Tracked(cleared) }
         consumer.clear();
     }
     proof! {
-        let tracked cl_empty = cl_empty_opt.tracked_unwrap();
+        let tracked cl_empty = cleared.empty.tracked_unwrap();
         assert(cl_empty.registry() == consumer.spsc_registry());
         assert(cl_empty.ticket() == consumer.spsc_ticket());
         assert(!consumer.spsc_held_peek() && !consumer.spsc_front_ready());

@@ -39,7 +39,8 @@ impl<T> MpPublications<T> {
         if self.entries.contains_key(pos) { Some(self.entries[pos].1@.3) } else { None }
     }
 
-    pub(in crate::queues) proof fn carry_visibility<C: Role, S: SlotStorage<T>>(
+    /// A later view retains each release already visible in the earlier view.
+    pub proof fn carry_visibility<C: Role, S: SlotStorage<T>>(
         &self, consumer: &Consumer<T, C, S>, pos: int, before: ThreadView, after: ThreadView,
     )
         requires after.contains(before),
@@ -79,6 +80,30 @@ impl<T> MpPublications<T> {
         let tracked proto = consumer.core.borrow_mp_protocol();
         let tracked pr = clone_publication(
             proto.shared.borrow(), credit, offer.pub_receipt.tracked_borrow(),
+        );
+        self.entries.tracked_insert(offer.slot_position(), pr);
+    }
+
+    /// A partition exposes its consumer by specification. Its live session
+    /// supplies the authority to retain a copy of the observed publication.
+    pub proof fn include_from_session<C: Role, S: SlotStorage<T>>(
+        tracked &mut self, tracked credit: vstd::invariant::OpenInvariantCredit,
+        tracked session: &MpLiveSession<T, S>, consumer: &Consumer<T, C, S>,
+        tracked offer: &MpOfferReceipt<T, S>, view: ThreadView,
+    )
+        requires session.matches_consumer(consumer), offer.visible_to(consumer, view),
+        ensures
+            final(self).visible(consumer, offer.slot_position(), view),
+            final(self).item(offer.slot_position()) == offer.item(),
+            forall |pos: int| pos != offer.slot_position() ==> #[trigger] final(self).item(pos) == old(self).item(pos),
+            forall |pos: int| #[trigger] old(self).visible(consumer, pos, view)
+                ==> final(self).visible(consumer, pos, view),
+        opens_invariants [session.namespace()]
+    {
+        offer.expose_visible(consumer, view);
+        session.expose_consumer_publications(consumer);
+        let tracked pr = clone_publication(
+            session.shared.borrow(), credit, offer.pub_receipt.tracked_borrow(),
         );
         self.entries.tracked_insert(offer.slot_position(), pr);
     }
@@ -157,6 +182,16 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
             observations::pub_issued(*publication, consumer.arc().mp_live_shared().constant().pub_log),
     {
         self.published.tracked_borrow()
+    }
+
+    /// A final vacancy also witnesses the stop for the entire sequence of drain passes.
+    pub(in crate::queues) proof fn vacancy_during<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, start: ThreadView, before: ThreadView, after: ThreadView,
+    )
+        requires self.issued_for(consumer, before, after), self.unavailable(), before.contains(start),
+        ensures self.issued_for(consumer, start, after),
+    {
+        ThreadView::contains_trans(self.vacant.unwrap().observed_from(), before, start);
     }
 
     /// A mutable read updates the cursor while keeping the same queue and role.

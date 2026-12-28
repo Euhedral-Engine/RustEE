@@ -76,6 +76,24 @@ queue. A single consumer repeats its drain until one takes no items.
 An unpublished front item can end either clear with later items still
 queued.
 
+A single consumer keeps [one receipt](../../src/queues/verus/cleared.rs)
+across those drains. The discarded tickets form a consecutive prefix
+starting at the original head. The caller can match each ticket to its
+publication, even across a chunk link or when two values compare equal.
+The final view covers each discarded release. A front retained by peek
+must be taken. The last pass supplies evidence that the next slot was
+unavailable when checked. A producer may publish there before clear
+returns.
+
+For a [single writer](../../tests/unit/spsc_consumer_client.rs), the
+writer's next ticket bounds the prefix and the final empty observation
+excludes a visible publication at that ticket. With
+[multiple writers](../../tests/unit/mpmc_consumer_client.rs), a caller
+can carry known publications through every pass. None of those visible
+at entry can occupy the stopping position. The released head covers
+exactly the discarded positions. A bounded example retains a peek,
+discards the offer and the following fill, and stops at position two.
+
 [Compact slot classification](../../src/queues/queue_utils.rs) checks the
 encoding used by native slot reads. Address zero is empty,
 address one is a link, and every non-null aligned payload address is full.

@@ -1,5 +1,5 @@
 // verus: proven
-//! One contiguous discard under one consumer claim.
+//! Published intervals discarded under a shared claim or by a single consumer.
 
 use crate::queues::chunk::SlotStorage;
 use crate::queues::chunk::mp_consumer_window::MpVacancy;
@@ -19,6 +19,80 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
 verus! {
+
+/// A single consumer can repeat a full drain. The last pass observes a vacant
+/// front. Its result covers every discarded ticket across all passes.
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub tracked struct SingleClear<T, S: SlotStorage<T>> {
+    pub ghost before: ThreadView,
+    pub ghost after: ThreadView,
+    pub ghost count: int,
+    pub tracked single: Map<int, SpscDequeue<T, S>>,
+    pub tracked empty: Option<SpscEmptyFront>,
+    pub tracked multi: Map<int, MpDequeue<T, S>>,
+    pub tracked head: Option<MpHeadObservation>,
+    pub tracked vacant: Option<MpRead<T, S>>,
+}
+
+impl<T, S: SlotStorage<T>> SingleClear<T, S> {
+    pub open spec fn observed(
+        &self, prior: &Consumer<T, Single, S>, next: &Consumer<T, Single, S>,
+        known: Option<&MpPublications<T>>,
+    ) -> bool {
+        let sp = prior.spsc_attached_at(self.before);
+        let mp = prior.mp_attached_at(self.before);
+        &&& sp || mp
+        &&& next.same_handle_as(prior)
+        &&& self.after.contains(self.before)
+        &&& 0 <= self.count
+        &&& (sp ==> {
+            &&& next.spsc_registry() == prior.spsc_registry()
+            &&& next.spsc_attached_at(self.after)
+            &&& next.spsc_ticket() == prior.spsc_ticket() + self.count
+            &&& !next.spsc_held_peek() && !next.spsc_front_ready()
+            &&& (prior.spsc_front_ready() ==> self.count > 0)
+            &&& self.empty matches Some(e)
+                && e.registry() == prior.spsc_registry()
+                && e.ticket() == next.spsc_ticket()
+                && e.observed_from().contains(self.before)
+                && self.after.contains(e.observed_from())
+            &&& (forall |i: int| #[trigger] self.single.contains_key(i) <==> 0 <= i < self.count)
+            &&& (forall |i: int| 0 <= i < self.count ==> {
+                let d = #[trigger] self.single[i];
+                &&& d.registry() == prior.spsc_registry()
+                &&& d.ticket() == prior.spsc_ticket() + i
+                &&& self.after.contains(d.published_view())
+            })
+            &&& self.multi.dom().is_empty() && self.head.is_none() && self.vacant.is_none()
+        })
+        &&& (mp ==> {
+            &&& next.mp_attached_at(self.after) && next.mp_cursor_active()
+            &&& next.mp_consumed() == prior.mp_consumed() + self.count
+            &&& !next.mp_held_peek() && next.mp_held_item().is_none()
+            &&& (prior.mp_held_peek() ==> self.count > 0)
+            &&& self.single.dom().is_empty() && self.empty.is_none()
+            &&& (forall |i: int| #[trigger] self.multi.contains_key(i) <==> 0 <= i < self.count)
+            &&& (forall |i: int| 0 <= i < self.count ==> {
+                let d = #[trigger] self.multi[i];
+                &&& d.matches_consumer(next)
+                &&& self.after.contains(d.published_view())
+                &&& d.position() == prior.mp_consumed() + i
+            })
+            &&& self.head matches Some(ho)
+                && ho.matches_consumer(next)
+                && ho.position() == 2 * next.mp_consumed()
+                && ho.seen_at() == self.after
+                && ho.release_before() == Some(self.before)
+                && ho.prior_position() == Some(2 * prior.mp_consumed())
+            &&& self.vacant matches Some(miss)
+                && miss.issued_for(prior, self.before, self.after)
+                && miss.position() == Some(next.mp_consumed())
+                && miss.unavailable() && !miss.busy() && miss.item().is_none()
+            &&& (known matches Some(pubs) ==> !pubs.visible(prior, next.mp_consumed(), self.before))
+        })
+    }
+}
 
 /// Item positions count logical slots. A multi-producer head uses two counter units per slot.
 /// A clear receipt authenticates this prefix against the original claim and its release.

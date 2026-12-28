@@ -15,6 +15,7 @@ use super::drains::current;
 use super::trusted::Dispatch;
 use super::trusted::{DispatchHistory, clear_single, peek_multi, peek_multi_once, peek_single};
 use super::{Consumer, Multi, Role, Single, SlotStorage};
+use crate::queues::SingleClear;
 use crate::queues::consumer_claim::{Checkout, McIdle};
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue::MpPublications;
@@ -148,7 +149,52 @@ type LookupResult<R, P> = (Option<R>, Ghost<Seq<Lookup<P>>>);
 type CallbackLookupResult<R, P, F> = (Option<R>, Ghost<(Seq<Lookup<P>>, F)>);
 type SingleHistory<T, S> = DispatchHistory<Consumer<T, Single, S>, T>;
 type MultiHistory<T, S> = DispatchHistory<Consumer<T, Multi, S>, T>;
-type ClearedPartitions<P> = ((), Ghost<Seq<P>>);
+type ClearedPartitions<T, S> = (
+    (), Ghost<Seq<Consumer<T, Single, S>>>, Tracked<Map<int, SingleClear<T, S>>>,
+);
+
+impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
+    pub open spec fn cleared_at(
+        &self, next: &Self, index: usize, start: ThreadView, known: Known<'_, T>,
+        result: bool, receipt: Option<SingleClear<T, S>>,
+    ) -> bool {
+        let k = index as int;
+        let original = self.live_consumers();
+        let returned = next.live_consumers();
+        &&& returned.len() == original.len() == self.consumer_partitions().len()
+        &&& result == (k < original.len())
+        &&& receipt.is_some() == result
+        &&& (!result ==> returned == original && self.checkout_view() == next.checkout_view())
+        &&& (forall |i: int| 0 <= i < original.len() && i != k ==> #[trigger] returned[i] == original[i])
+        &&& (receipt matches Some(batch) ==> {
+            &&& batch.before.contains(start)
+            &&& batch.before.contains(self.checkout_view())
+            &&& batch.after == next.checkout_view()
+            &&& batch.observed(&original[k], &returned[k], known)
+        })
+    }
+
+    pub open spec fn cleared_in_order(
+        &self, next: &Self, start: ThreadView, known: ClearPublications<'_, T>,
+        batches: Map<int, SingleClear<T, S>>,
+    ) -> bool {
+        let original = self.live_consumers();
+        let returned = next.live_consumers();
+        &&& returned.len() == original.len() == self.consumer_partitions().len()
+        &&& next.checkout_view().contains(self.checkout_view())
+        &&& (forall |i: int| #[trigger] batches.contains_key(i) == (0 <= i < original.len()))
+        &&& (forall |i: int| 0 <= i < original.len() ==> {
+            let b = #[trigger] batches[i];
+            &&& b.before.contains(start)
+            &&& b.before.contains(self.checkout_view())
+            &&& (i > 0 ==> b.before.contains(batches[i - 1].after))
+            &&& next.checkout_view().contains(b.after)
+            &&& b.observed(&original[i], &returned[i], known.get(i))
+        })
+        &&& (original.len() > 0 ==> batches[original.len() - 1].after == next.checkout_view())
+    }
+}
+
 
 pub open spec fn selected_consumer<P>(consumers: Seq<P>, index: usize, selected: Option<P>) -> bool {
     if index < consumers.len() {
@@ -478,8 +524,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     #[inline]
     fn clear_in_order(
         &mut self,
+        Tracked(start): Tracked<ViewSeen>,
+        Tracked(known): Tracked<ClearPublications<'_, T>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ((_unit, cleared_partitions): ClearedPartitions<Consumer<T, Single, S>>)
+    ) -> ((_unit, cleared_partitions, receipts): ClearedPartitions<T, S>)
         requires
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
@@ -491,6 +539,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             final(history).events() == old(history).events() + clear_effects(cleared_partitions@),
             cleared_partitions@ == old(self).consumer_partitions(),
             final(self).consumer_partitions() == old(self).consumer_partitions(),
+            old(self).cleared_in_order(final(self), start@, known, receipts@),
     {
         proof {
             Single::requires_exclusive_ownership();
@@ -498,6 +547,8 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             self.expose_views();
             ThreadView::contains_refl(self._views.1@@);
         }
+        let ghost original = self.live_consumers();
+        let tracked mut batches: Map<int, SingleClear<T, S>> = Map::tracked_empty();
         let ghost prior = history.events();
         let ghost owner = self.dispatch_identity();
         let ghost configured = self.consumer_partitions();
@@ -520,6 +571,19 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 configured == old(self).consumer_partitions(),
                 self.consumer_partitions() == configured,
                 cleared == configured.take(index as int),
+                original == old(self).live_consumers(),
+                original.len() == len,
+                forall |i: int| index <= i < len ==> #[trigger] self.consumers@[i] == original[i],
+                forall |i: int| #[trigger] batches.contains_key(i) == (0 <= i < index),
+                index > 0 ==> batches[index as int - 1].after == self.checkout_view(),
+                forall |i: int| 0 <= i < index ==> {
+                    let b = #[trigger] batches[i];
+                    &&& b.before.contains(start@)
+                    &&& b.before.contains(orig_view)
+                    &&& (i > 0 ==> b.before.contains(batches[i - 1].after))
+                    &&& self.checkout_view().contains(b.after)
+                    &&& b.observed(&original[i], &self.consumers@[i], known.get(i))
+                },
             decreases len - index,
         {
             proof {
@@ -532,11 +596,15 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             let ghost before_view = self._views.1@@;
             let ghost canonical = configured[index as int];
             proof { assert(configured.contains(canonical)); }
-            let (_cleared, Ghost(selected)) = clear_single(
+            let tracked pubs = if known.contains_key(index as int) {
+                Some(*known.tracked_borrow(index as int))
+            } else { None };
+            proof { assert(pubs == known.get(index as int)); }
+            let (_cleared, Ghost(selected), Tracked(batch)) = clear_single(
                 &mut self.consumers[index],
                 Ghost(canonical),
                 Tracked(self._views.1.borrow_mut()),
-                Tracked(&mut *history),
+                Tracked(start), Tracked(pubs), Tracked(&mut *history),
             );
             proof {
                 self.consumer_view();
@@ -571,6 +639,15 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                     assert(prior_self.consumer_partitions()[i] == self.consumer_partitions()[i]);
                     ThreadView::contains_trans(after_view, before_view, self.acquired_views()[i]@);
                 };
+                let k = index as int;
+                assert(prior_consumers[k] == original[k]);
+                assert(batch.observed(&original[k], &self.consumers@[k], known.get(k)));
+                ThreadView::contains_trans(batch.before, before_view, orig_view);
+                assert forall |i: int| 0 <= i < k implies
+                    after_view.contains((#[trigger] batches[i]).after) by {
+                    ThreadView::contains_trans(after_view, before_view, batches[i].after);
+                };
+                batches.tracked_insert(k, batch);
                 assert(selected == configured[index as int]);
                 let prior_cleared = cleared;
                 cleared = cleared.push(selected);
@@ -584,8 +661,11 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             }
             index += 1;
         }
-        proof { assert(cleared =~= configured); }
-        ((), Ghost(cleared))
+        proof {
+            self.consumer_view();
+            assert(cleared =~= configured);
+        }
+        ((), Ghost(cleared), Tracked(batches))
     }
 }
 
@@ -769,8 +849,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     /// Drains the available FIFO prefix of each partition.
     #[verus_spec(
-        with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>
-        -> observed: Ghost<Seq<Consumer<T, Single, S>>>
+        with Tracked(start): Tracked<ViewSeen>, Tracked(known): Tracked<Map<int, &MpPublications<T>>>,
+            Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>
+        -> out: (Ghost<Seq<Consumer<T, Single, S>>>, Tracked<Map<int, SingleClear<T, S>>>)
         requires
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
@@ -778,15 +859,17 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(history).matches(old(history).identity(), old(history).handles()),
-            final(history).events() == old(history).events() + clear_effects(observed@),
-            observed@ == old(self).consumer_partitions(),
+            final(history).events() == old(history).events() + clear_effects(out.0@),
+            out.0@ == old(self).consumer_partitions(),
             final(self).consumer_partitions() == old(self).consumer_partitions(),
+            old(self).cleared_in_order(final(self), start@, known, out.1@),
         opens_invariants any
     )]
     #[inline]
     pub fn clear(&mut self) {
-        let (unit, _observed) = verus_exec_expr!(self.clear_in_order(Tracked(history)));
-        proof_with! { |= _observed }
+        let (unit, _observed, _receipts) =
+            verus_exec_expr!(self.clear_in_order(Tracked(start), Tracked(known), Tracked(history)));
+        proof_with! { |= (_observed, _receipts) }
         unit
     }
 
@@ -1042,7 +1125,9 @@ fn clear_partition_set<T, S: SlotStorage<T>>(
 type SelectedClear<T, S> = (
     bool, Ghost<Option<Consumer<T, Multi, S>>>, Tracked<Option<ClearReceipt<T, S>>>, Tracked<Reservation>,
 );
-type SingleSelected<T, S> = (bool, Ghost<Option<Consumer<T, Single, S>>>);
+type SingleSelected<T, S> = (
+    bool, Ghost<Option<Consumer<T, Single, S>>>, Tracked<Option<SingleClear<T, S>>>,
+);
 type SingleCleared<T, S> = (
     bool, Ghost<Consumer<T, Multi, S>>, Tracked<ClearReceipt<T, S>>, Tracked<Reservation>,
 );
@@ -1181,8 +1266,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     fn clear_selected(
         &mut self,
         partition: usize,
+        Tracked(start): Tracked<ViewSeen>, Tracked(known): Tracked<Known<'_, T>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ((cleared, observation): SingleSelected<T, S>)
+    ) -> ((cleared, observation, receipt): SingleSelected<T, S>)
         requires
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
@@ -1194,6 +1280,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             final(history).events() == old(history).events() + clear_effect(observation@, cleared),
             selected_clear(old(self).consumer_partitions(), partition, observation@, cleared, false),
             final(self).consumer_partitions() == old(self).consumer_partitions(),
+            old(self).cleared_at(final(self), partition, start@, known, cleared, receipt@),
     {
         proof {
             Single::requires_exclusive_ownership();
@@ -1202,17 +1289,17 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         }
         if partition >= self.consumers.len() {
             proof { ThreadView::contains_refl(self._views.1@@); }
-            return (false, Ghost(None));
+            return (false, Ghost(None), Tracked(None));
         }
         let ghost prior_consumers = self.consumers@;
         let ghost before_view = self._views.1@@;
         let ghost canonical = self._initial@[partition as int];
         proof { assert(self.consumer_partitions().contains(canonical)); }
-        let (cleared, Ghost(selected)) = clear_single(
+        let (cleared, Ghost(selected), Tracked(batch)) = clear_single(
             &mut self.consumers[partition],
             Ghost(canonical),
             Tracked(self._views.1.borrow_mut()),
-            Tracked(&mut *history),
+            Tracked(start), Tracked(known), Tracked(&mut *history),
         );
         proof {
             self.consumer_view();
@@ -1247,7 +1334,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 ThreadView::contains_trans(after_view, before_view, self.acquired_views()[i]@);
             };
         }
-        (cleared, Ghost(Some(selected)))
+        (cleared, Ghost(Some(selected)), Tracked(Some(batch)))
     }
 }
 
@@ -1255,10 +1342,11 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
-    /// Drains the partition's available FIFO prefix, or returns false if absent or busy.
+    /// Drains the partition's available FIFO prefix, or returns false if the index is absent.
     #[verus_spec(cleared =>
-        with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>
-        -> observation: Ghost<Option<Consumer<T, Single, S>>>
+        with Tracked(start): Tracked<ViewSeen>, Tracked(known): Tracked<Option<&MpPublications<T>>>,
+            Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>
+        -> out: (Ghost<Option<Consumer<T, Single, S>>>, Tracked<Option<SingleClear<T, S>>>)
         requires
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
@@ -1266,16 +1354,21 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(history).matches(old(history).identity(), old(history).handles()),
-            final(history).events() == old(history).events() + clear_effect(observation@, cleared),
-            selected_clear(old(self).consumer_partitions(), partition, observation@, cleared, false),
+            final(history).events() == old(history).events() + clear_effect(out.0@, cleared),
+            selected_clear(old(self).consumer_partitions(), partition, out.0@, cleared, false),
             final(self).consumer_partitions() == old(self).consumer_partitions(),
+            old(self).cleared_at(final(self), partition, start@, known, cleared, out.1@),
         opens_invariants any
     )]
     #[inline]
     pub fn clear_partition(&mut self, partition: usize) -> bool {
-        let (cleared, _observation) =
-            verus_exec_expr!(self.clear_selected(partition, Tracked(history)));
-        proof_with! { |= _observation }
+        let (cleared, _observation, _receipt) = verus_exec_expr!(self.clear_selected(
+            partition,
+            Tracked(start),
+            Tracked(known),
+            Tracked(history)
+        ));
+        proof_with! { |= (_observation, _receipt) }
         cleared
     }
 }

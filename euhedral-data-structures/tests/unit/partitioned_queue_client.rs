@@ -195,15 +195,15 @@ fn partitioned_spsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         consumer.drain_all(|_v: u64| {})
     };
     let cleared1 = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+        proof_with! { Tracked(ViewSeen::new()), Tracked(None), Tracked(&mut c_hist) => (_, _) }
         consumer.clear_partition(1)
     };
     let cleared_oob = {
-        proof_with! { Tracked(&mut c_hist) => _ }
+        proof_with! { Tracked(ViewSeen::new()), Tracked(None), Tracked(&mut c_hist) => (_, _) }
         consumer.clear_partition(9)
     };
     {
-        proof_with! { Tracked(&mut c_hist) => _ }
+        proof_with! { Tracked(ViewSeen::new()), Tracked(Map::tracked_empty()), Tracked(&mut c_hist) => (_, _) }
         consumer.clear();
     }
     let parts_out = consumer.into_partitions();
@@ -261,7 +261,7 @@ fn partitioned_spsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
             ptr_c.poll()
         };
         {
-            proof_with! { Tracked(&mut ptr_c_hist) => _ }
+            proof_with! { Tracked(ViewSeen::new()), Tracked(Map::tracked_empty()), Tracked(&mut ptr_c_hist) => (_, _) }
             ptr_c.clear();
         }
         proof! { assert(r_p0 == Ok::<(), T>(())); }
@@ -559,7 +559,7 @@ fn partitioned_mpsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
             consumer.drain_while(|_v: u64| {}, |v: &u64| *v == 0, 4)
         };
         {
-            proof_with! { Tracked(&mut c_hist) => _ }
+            proof_with! { Tracked(ViewSeen::new()), Tracked(Map::tracked_empty()), Tracked(&mut c_hist) => (_, _) }
             consumer.clear();
         }
         proof! { assert(drained <= 4); }
@@ -1033,7 +1033,7 @@ fn an_absent_partition_preserves_the_visible_first_ticket() {
 /// All credits for partition zero are unspent. The scan must reach the
 /// visible reservation in partition one and leave partition two untouched.
 #[verus_verify(spinoff_prover)]
-fn a_scan_skips_a_vacant_partition_and_takes_the_next_visible_reservation() {
+fn a_scan_skips_a_vacant_partition_and_takes_the_next_visible_reservation(discard: bool) {
     proof_decl! {
         crate::queues::Single::requires_exclusive_ownership();
         crate::queues::Multi::permits_shared_ownership();
@@ -1074,6 +1074,75 @@ fn a_scan_skips_a_vacant_partition_and_takes_the_next_visible_reservation() {
         assert(offer.slot_position() == 0);
         ThreadView::contains_refl(view@);
         session.visible_offer(&before[1], &offer, 42u64, view@);
+    }
+    if discard {
+        proof_decl! {
+            before[2].mp_attached_later(consumer.acquired_views()[2]@, checkout);
+            mp.sessions[2].bind_consumer(&queue.configured()[2], &before[2]);
+            let ghost published = view@;
+            let tracked mut pubs = crate::queues::MpPublications::empty();
+            pubs.include_from_session(
+                create_open_invariant_credit(), session, &before[1], &offer, published,
+            );
+            let tracked mut known = Map::tracked_empty();
+            known.tracked_insert(1, &pubs);
+            let tracked batches;
+        }
+        {
+            proof_with! { Tracked(view), Tracked(known), Tracked(&mut consume) => (_, Tracked(batches)) }
+            consumer.clear();
+        }
+        proof! {
+            let ghost next = consumer.live_consumers();
+            let tracked batch = batches.tracked_borrow(1);
+            before[1].mp_attached_later(checkout, batch.before);
+            pubs.carry_visibility(&before[1], 0, published, batch.before);
+            assert(batch.count > 0);
+            session.bind_same_consumer(&before[1], &next[1]);
+            let tracked release = batch.head.tracked_borrow();
+            session.bind_head_observation(&next[1], release);
+            session.head_position_budget_bound(
+                create_open_invariant_credit(), head, mp.budgets.tracked_borrow(1), release, published,
+            );
+            assert(batch.count == 1 && next[1].mp_consumed() == 1);
+            assert(release.position() == 2 && release.prior_position() == Some(0int));
+            assert(batch.vacant.unwrap().unavailable() && batch.vacant.unwrap().position() == Some(1int));
+            let tracked taken = batch.multi.tracked_borrow(0);
+            session.bind_dequeue(&next[1], taken);
+            session.dequeued_matches_offer(create_open_invariant_credit(), taken, &offer, 42u64);
+            assert(taken.position() == 0 && taken.item() == 42u64);
+            ThreadView::contains_trans(consumer.checkout_view(), batch.after, taken.published_view());
+            assert(consumer.checkout_view().contains(taken.published_view()));
+            let tracked b0 = batches.tracked_borrow(0);
+            before[0].mp_attached_later(checkout, b0.before);
+            let tracked s0 = mp.sessions.tracked_borrow(0);
+            s0.bind_same_consumer(&before[0], &next[0]);
+            let tracked release0 = b0.head.tracked_borrow();
+            s0.bind_head_observation(&next[0], release0);
+            s0.head_position_budget_bound(
+                create_open_invariant_credit(), heads.heads.tracked_borrow(0), mp.budgets.tracked_borrow(0),
+                release0, start,
+            );
+            assert(b0.count == 0 && next[0].mp_consumed() == 0);
+            assert(b0.vacant.unwrap().unavailable() && b0.vacant.unwrap().position() == Some(0int));
+            let tracked b2 = batches.tracked_borrow(2);
+            before[2].mp_attached_later(checkout, b2.before);
+            let tracked s2 = mp.sessions.tracked_borrow(2);
+            s2.bind_same_consumer(&before[2], &next[2]);
+            let tracked release2 = b2.head.tracked_borrow();
+            s2.bind_head_observation(&next[2], release2);
+            s2.head_position_budget_bound(
+                create_open_invariant_credit(), heads.heads.tracked_borrow(2), mp.budgets.tracked_borrow(2),
+                release2, start,
+            );
+            assert(b2.count == 0 && next[2].mp_consumed() == 0);
+            assert(b2.vacant.unwrap().unavailable() && b2.vacant.unwrap().position() == Some(0int));
+            assert(batch.before.contains(b0.after) && b2.before.contains(batch.after));
+            assert(consumer.checkout_view() == b2.after && !batches.contains_key(3));
+        }
+        return;
+    }
+    proof_decl! {
         let tracked mut visible = Map::tracked_empty();
         visible.tracked_insert(1, offer);
         assert(consumer.visible_entries(Some(&visible), view@));

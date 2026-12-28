@@ -123,7 +123,21 @@ The constructor sets that value to the requested limit.
 Readiness decisions in poll, peek and
 drain come from the selected consumer's actual operation.
 
-Single-consumer clear records a clear of every configured partition in order.
+A single consumer clears each partition in index order. Each
+[receipt](../../src/queues/verus/cleared.rs) records the discarded FIFO
+prefix and the observation that stopped it. The next partition inherits
+the previous view, and the final checkout covers all discarded releases.
+A [three-partition caller](../../tests/unit/partitioned_queue_client.rs)
+passes the release of an offer to the middle queue. Its retained producer
+credits bound the discarded counts to zero, one and zero. The middle
+receipt identifies the offered item.
+
+A [targeted call](../../tests/unit/queues/partitioned/clear.rs) leaves
+every other consumer unchanged. An absent index leaves even the checkout
+view unchanged. The single-writer example holds the writer across a
+targeted clear and matches the two discarded tickets on opposite sides
+of a link.
+
 Multi-consumer clear [claims the partitions in order](../../src/queues/queue/consumer_claims.rs).
 The guard retains the original reader position of every successful claim.
 If a later claim fails, it releases just the acquired prefix. Each release

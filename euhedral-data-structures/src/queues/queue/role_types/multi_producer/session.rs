@@ -1838,6 +1838,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     )
         requires self.matches_consumer(consumer),
         ensures
+            self.shared@.namespace() == self.namespace(),
             consumer.arc().mp_attached(),
             consumer.arc().mp_live_shared().constant().pub_log == self.shared@.constant().pub_log,
     {}

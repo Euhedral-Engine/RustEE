@@ -100,6 +100,7 @@ pub(in crate::queues) mod erased_queue_types {
         vstd::map::Map<vstd::prelude::int, super::queue::role_types::MpDequeue<T, S>>;
     pub(in crate::queues) type ErasedMpHeadObsOpt =
         Option<super::queue::role_types::MpHeadObservation>;
+    pub(in crate::queues) type ErasedMpMiss<T, S> = Option<super::queue::MpRead<T, S>>;
     pub(in crate::queues) type ErasedGrowingStart<T, S> =
         super::core::assembly::activation::GrowingStart<T, S>;
 }
@@ -125,6 +126,7 @@ pub(in crate::queues) mod erased_queue_types {
     pub(in crate::queues) type ErasedSpscDequeueMap<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedMpDequeueMap<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedMpHeadObsOpt = ();
+    pub(in crate::queues) type ErasedMpMiss<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedGrowingStart<T, S> = PhantomData<fn() -> (T, S)>;
 }
 
@@ -145,9 +147,13 @@ pub use partitioned::{PartitionPoll, PartitionedMpAccess, PartitionedMpHeads};
 pub(in crate::queues) type MpOfferReceipt<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) type PartitionPoll<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(verus_keep_ghost)]
+pub use self::verus::cleared::SingleClear;
 pub use plain_queue::PlainQueue;
 #[cfg(verus_keep_ghost)]
 pub use queue::consumer_claims::ClearReceipt;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SingleClear<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
 #[cfg(verus_keep_ghost)]
 pub use queue::{MpPublications, MpRead};
 #[cfg(verus_keep_ghost)]

@@ -18,6 +18,8 @@ use super::{Consumer, Single, Sink, SlotStorage};
 use super::{MpPublications, MpRead};
 use crate::queues::ErasedEmptyFront;
 #[cfg(verus_keep_ghost)]
+use crate::queues::SingleClear;
+#[cfg(verus_keep_ghost)]
 use crate::queues::chunk::compact_payload::ParkingReceipt;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::live_window_types::ConsumerShare;
@@ -62,11 +64,18 @@ use vstd::resource::Loc;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::frac_opt::Frac;
 
-use crate::queues::erased_queue_types::{ErasedMpDequeueMap, ErasedMpHeadObsOpt};
+use crate::queues::erased_queue_types::{ErasedMpDequeueMap, ErasedMpHeadObsOpt, ErasedMpMiss};
 
 verus! {
 
 broadcast use group_thread_view_axioms;
+
+type ClearPass<T, S> = (
+    u64,
+    Tracked<Option<ErasedEmptyFront>>,
+    Tracked<ErasedMpHeadObsOpt>,
+    Tracked<ErasedMpMiss<T, S>>,
+);
 
 trait ClearStep<T, S: SlotStorage<T>> {
     #[allow(
@@ -76,13 +85,14 @@ trait ClearStep<T, S: SlotStorage<T>> {
     fn clear_pass(
         consumer: &mut Consumer<T, Single, S>,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(known): Tracked<super::consumer_claims::Known<'_, T>>,
         Tracked(all_receipts): Tracked<&mut Map<int, SpscDequeue<T, S>>>,
         Tracked(all_mp_receipts): Tracked<&mut ErasedMpDequeueMap<T, S>>,
         Ghost(total_cleared): Ghost<int>,
         Ghost(is_spsc): Ghost<bool>,
         Ghost(reg): Ghost<vstd::tokens::InstanceId>,
         Ghost(base_pos): Ghost<int>,
-    ) -> (res: (u64, Tracked<Option<ErasedEmptyFront>>, Tracked<ErasedMpHeadObsOpt>))
+    ) -> (res: ClearPass<T, S>)
         requires
             is_spsc ==> old(consumer).spsc_attached_at(old(view)@),
             !is_spsc ==> old(consumer).mp_attached_at(old(view)@),
@@ -93,6 +103,7 @@ trait ClearStep<T, S: SlotStorage<T>> {
                 &&& (forall |i: int| #[trigger] old(all_receipts).contains_key(i) <==> 0 <= i < total_cleared)
                 &&& (forall |i: int| 0 <= i < total_cleared ==> {
                     let d = #[trigger] old(all_receipts)[i];
+                    &&& old(view)@.contains(d.published_view())
                     &&& d.registry() == reg
                     &&& d.ticket() == base_pos + i
                 })
@@ -129,15 +140,26 @@ trait ClearStep<T, S: SlotStorage<T>> {
                 &&& (forall |i: int| #[trigger] final(all_receipts).contains_key(i) <==> 0 <= i < total_cleared + res.0 as int)
                 &&& (forall |i: int| 0 <= i < total_cleared + res.0 as int ==> {
                     let d = #[trigger] final(all_receipts)[i];
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.registry() == reg
                     &&& d.ticket() == base_pos + i
                 })
                 &&& final(all_mp_receipts).dom().is_empty()
-                &&& res.2@.is_none()
+                &&& res.2@.is_none() && res.3@.is_none()
+                &&& (old(consumer).spsc_front_ready() ==> res.0 > 0)
             },
             !is_spsc ==> {
                 &&& final(consumer).mp_attached_at(final(view)@)
                 &&& final(consumer).mp_cursor_active()
+                &&& (old(consumer).mp_held_peek() ==> res.0 > 0)
+                &&& (res.0 == 0 ==> {
+                    &&& res.3@ matches Some(miss)
+                        && miss.issued_for(old(consumer), old(view)@, final(view)@)
+                        && miss.position() == Some(base_pos + total_cleared)
+                        && miss.unavailable() && !miss.busy() && miss.item().is_none()
+                    &&& (known matches Some(pubs) ==>
+                        !pubs.visible(old(consumer), base_pos + total_cleared, old(view)@))
+                })
                 &&& final(consumer).mp_consumed() == base_pos + total_cleared + res.0 as int
                 &&& !final(consumer).mp_held_peek()
                 &&& final(consumer).mp_held_item().is_none()
@@ -934,7 +956,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     /// Publishes progress at chunk crossings and when each batch ends.
     #[inline]
     #[verus_spec(count =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<MpPublications<T>>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<&MpPublications<T>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Ghost<SpscConsumeTrace<T, F>>,
@@ -978,6 +1000,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.0@[i];
                     &&& d.registry() == old(self).spsc_registry()
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.ticket() == old(self).spsc_ticket() + i
                     &&& out.1@.deliveries[i].1 == d.item()
                 })
@@ -1062,7 +1085,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     /// [`drain`](Self::drain) without a limit.
     #[inline]
     #[verus_spec(count =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<MpPublications<T>>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<&MpPublications<T>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Ghost<SpscConsumeTrace<T, F>>,
@@ -1105,6 +1128,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.0@[i];
                     &&& d.registry() == old(self).spsc_registry()
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.ticket() == old(self).spsc_ticket() + i
                     &&& out.1@.deliveries[i].1 == d.item()
                 })
@@ -1179,7 +1203,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     /// leaving it queued.
     #[inline]
     #[verus_spec(count =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<MpPublications<T>>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<&MpPublications<T>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Ghost<SpscDrainTrace<T, F, G>>,
@@ -1244,6 +1268,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.0@[i];
                     &&& d.registry() == old(self).spsc_registry()
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.ticket() == old(self).spsc_ticket() + i
                     &&& out.1@.deliveries[i].1 == d.item()
                 })
@@ -1342,7 +1367,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     #[inline(always)]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(count =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<MpPublications<T>>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<&MpPublications<T>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Ghost<SpscDrainTrace<T, F, G>>,
@@ -1409,6 +1434,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 &&& (forall |i: int| 0 <= i < count as int ==> {
                     let d = #[trigger] out.0@[i];
                     &&& d.registry() == old(self).spsc_registry()
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.ticket() == old(self).spsc_ticket() + i
                     &&& out.1@.deliveries[i].1 == d.item()
                 })
@@ -1629,14 +1655,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     #[verus_verify(spinoff_prover)]
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
     #[verus_spec(
-        with Tracked(view): Tracked<&mut ViewSeen>
-            -> cleared: (
-                Ghost<int>,
-                Tracked<Map<int, SpscDequeue<T, S>>>,
-                Tracked<Option<SpscEmptyFront>>,
-                Tracked<Map<int, MpDequeue<T, S>>>,
-                Tracked<Option<MpHeadObservation>>,
-            )
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(known): Tracked<Option<&MpPublications<T>>>
+            -> cleared: Tracked<SingleClear<T, S>>
         requires
             old(self).spsc_attached_at(old(view)@) || old(self).mp_attached_at(old(view)@),
         ensures
@@ -1645,50 +1665,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             final(self).droppable(final(view)@),
             final(self).can_use(final(view)@),
             final(self).carries_enrolled_reader(),
-            final(view)@.contains(old(view)@),
-            0 <= cleared.0@,
-            old(self).spsc_attached_at(old(view)@) ==> {
-                &&& final(self).spsc_registry() == old(self).spsc_registry()
-                &&& final(self).spsc_attached_at(final(view)@)
-                &&& final(self).spsc_ticket() == old(self).spsc_ticket() + cleared.0@
-                &&& !final(self).spsc_held_peek()
-                &&& !final(self).spsc_front_ready()
-                &&& cleared.2@ matches Some(e)
-                    && e.registry() == old(self).spsc_registry()
-                    && e.ticket() == final(self).spsc_ticket()
-                    && e.observed_from().contains(old(view)@)
-                    && final(view)@.contains(e.observed_from())
-                &&& (forall |i: int| #[trigger] cleared.1@.contains_key(i) <==> 0 <= i < cleared.0@)
-                &&& (forall |i: int| 0 <= i < cleared.0@ ==> {
-                    let d = #[trigger] cleared.1@[i];
-                    &&& d.registry() == old(self).spsc_registry()
-                    &&& d.ticket() == old(self).spsc_ticket() + i
-                })
-                &&& cleared.3@.dom().is_empty()
-                &&& cleared.4@.is_none()
-            },
-            old(self).mp_attached_at(old(view)@) ==> {
-                &&& final(self).mp_attached_at(final(view)@)
-                &&& final(self).mp_cursor_active()
-                &&& final(self).mp_consumed() == old(self).mp_consumed() + cleared.0@
-                &&& !final(self).mp_held_peek()
-                &&& final(self).mp_held_item().is_none()
-                &&& cleared.1@.dom().is_empty()
-                &&& cleared.2@.is_none()
-                &&& (forall |i: int| #[trigger] cleared.3@.contains_key(i) <==> 0 <= i < cleared.0@)
-                &&& (forall |i: int| 0 <= i < cleared.0@ ==> {
-                    let d = #[trigger] cleared.3@[i];
-                    &&& d.matches_consumer(final(self))
-                    &&& final(view)@.contains(d.published_view())
-                    &&& d.position() == old(self).mp_consumed() + i
-                })
-                &&& cleared.4@ matches Some(ho)
-                    && ho.matches_consumer(final(self))
-                    && ho.position() == 2 * final(self).mp_consumed()
-                    && ho.seen_at() == final(view)@
-                    && ho.release_before() == Some(old(view)@)
-                    && ho.prior_position() == Some(2 * old(self).mp_consumed())
-            },
+            cleared@.before == old(view)@, cleared@.after == final(view)@,
+            cleared@.observed(old(self), final(self), known),
         opens_invariants any
     )]
     pub fn clear(&mut self) {
@@ -1707,6 +1685,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             let tracked mut all_mp_receipts = Map::<int, MpDequeue<T, S>>::tracked_empty();
             let tracked mut final_empty: Option<SpscEmptyFront> = None;
             let tracked mut combined_mp_head: Option<MpHeadObservation> = None;
+            let tracked mut final_vacancy: Option<MpRead<T, S>> = None;
             let ghost mut finished = false;
             self.same_handle_refl();
         }
@@ -1715,6 +1694,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 invariant_except_break
                     !finished,
                     final_empty.is_none(),
+                    final_vacancy.is_none(),
+                    total_cleared == 0 ==> *self == *old(self),
                 invariant
                     self.same_handle_as(old(self)),
                     self.requested_bounded_capacity() == cap,
@@ -1727,12 +1708,15 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                         &&& (forall |i: int| #[trigger] all_receipts.contains_key(i) <==> 0 <= i < total_cleared)
                         &&& (forall |i: int| 0 <= i < total_cleared ==> {
                             let d = #[trigger] all_receipts[i];
+                            &&& view@.contains(d.published_view())
                             &&& d.registry() == reg
                             &&& d.ticket() == base_pos + i
                         })
                         &&& all_mp_receipts.dom().is_empty()
                         &&& combined_mp_head.is_none()
+                        &&& final_vacancy.is_none()
                         &&& (finished ==> final_empty.is_some())
+                        &&& (finished && old(self).spsc_front_ready() ==> total_cleared > 0)
                         &&& (final_empty matches Some(e) ==> {
                             &&& !self.spsc_held_peek()
                             &&& !self.spsc_front_ready()
@@ -1746,6 +1730,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                         &&& self.mp_attached_at(view@)
                         &&& self.mp_consumed() == base_pos + total_cleared
                         &&& (finished ==> self.mp_cursor_active())
+                        &&& (finished && old(self).mp_held_peek() ==> total_cleared > 0)
+                        &&& (finished ==> {
+                            &&& final_vacancy matches Some(miss)
+                                && miss.issued_for(old(self), orig_view, view@)
+                                && miss.position() == Some(self.mp_consumed())
+                                && miss.unavailable() && !miss.busy() && miss.item().is_none()
+                            &&& (known matches Some(pubs) ==> !pubs.visible(old(self), self.mp_consumed(), orig_view))
+                        })
                         &&& all_receipts.dom().is_empty()
                         &&& final_empty.is_none()
                         &&& (forall |i: int| #[trigger] all_mp_receipts.contains_key(i) <==> 0 <= i < total_cleared)
@@ -1770,9 +1762,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             {
                 let ghost iter_view = view@;
                 let ghost prior_self = *self;
-                let (drained, _pass_empty, _pass_mp_head) = Self::clear_pass(
+                let (drained, _pass_empty, _pass_mp_head, _pass_vacancy) = Self::clear_pass(
                     self,
                     Tracked(&mut *view),
+                    Tracked(known),
                     Tracked(&mut all_receipts),
                     Tracked(&mut all_mp_receipts),
                     Ghost(total_cleared),
@@ -1803,6 +1796,21 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                             let tracked e = _pass_empty.get().tracked_unwrap();
                             ThreadView::contains_trans(e.observed_from(), iter_view, orig_view);
                             final_empty = Some(e);
+                        } else {
+                            let tracked miss = _pass_vacancy.get().tracked_unwrap();
+                            miss.vacancy_during(&prior_self, orig_view, iter_view, view@);
+                            prior_self.same_handle_sym(old(self));
+                            miss.same_consumer(&prior_self, old(self), orig_view, view@);
+                            if known.is_some() {
+                                let tracked pubs = known.tracked_borrow();
+                                let pos = self.mp_consumed();
+                                prior_self.bind_same_handle(old(self));
+                                pubs.carry_visibility(&prior_self, pos, orig_view, iter_view);
+                                pubs.expose_visibility(&prior_self, pos, orig_view);
+                                pubs.expose_visibility(old(self), pos, orig_view);
+                                assert(!pubs.visible(old(self), pos, orig_view));
+                            }
+                            final_vacancy = Some(miss);
                         }
                         finished = true;
                     }
@@ -1817,9 +1825,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 self.mp_attached_later(view@, view@);
             }
         }
-        proof_with! {
-            |= (Ghost(total_cleared), Tracked(all_receipts), Tracked(final_empty), Tracked(all_mp_receipts), Tracked(combined_mp_head))
+        proof_decl! {
+            let tracked result = SingleClear {
+                before: orig_view, after: view@, count: total_cleared,
+                single: all_receipts, empty: final_empty, multi: all_mp_receipts,
+                head: combined_mp_head, vacant: final_vacancy,
+            };
         }
+        proof_with! { |= Tracked(result) }
         ()
     }
 
@@ -2335,17 +2348,14 @@ impl<T, S: SlotStorage<T>> ClearStep<T, S> for Consumer<T, Single, S> {
     fn clear_pass(
         consumer: &mut Consumer<T, Single, S>,
         _view: Tracked<&mut ViewSeen>,
+        _known: Tracked<super::consumer_claims::Known<'_, T>>,
         _all_receipts: Tracked<&mut Map<int, SpscDequeue<T, S>>>,
         _all_mp_receipts: Tracked<&mut ErasedMpDequeueMap<T, S>>,
         _total_cleared: Ghost<int>,
         _is_spsc: Ghost<bool>,
         _reg: Ghost<vstd::tokens::InstanceId>,
         _base_pos: Ghost<int>,
-    ) -> (
-        u64,
-        Tracked<Option<ErasedEmptyFront>>,
-        Tracked<ErasedMpHeadObsOpt>,
-    ) {
+    ) -> ClearPass<T, S> {
         proof_decl! {
             let tracked view = _view.get();
             let tracked all_receipts = _all_receipts.get();
@@ -2357,25 +2367,37 @@ impl<T, S: SlotStorage<T>> ClearStep<T, S> for Consumer<T, Single, S> {
             let tracked pass_empty;
             let tracked pass_mp_receipts;
             let tracked pass_mp_head;
+            let tracked pass_vacancy;
         }
         let drained = {
             proof_with! {
-                Tracked(&mut *view), Tracked(None) => (
+                Tracked(&mut *view), _known => (
                     Tracked(pass_receipts),
                     Ghost(_pass_trace),
                     Tracked(pass_empty),
                     Tracked(pass_mp_receipts),
                     Tracked(pass_mp_head),
-                    _,
+                    Tracked(pass_vacancy),
                 )
             }
             consumer.drain_all(|_| {})
         };
         proof! {
             if _is_spsc@ {
+                let ghost prior_sp = *all_receipts;
                 super::role_types::single_consumer::append_dequeue_map(
                     all_receipts, _total_cleared@, pass_receipts, drained as int, _reg@, _base_pos@,
                 );
+                assert forall |i: int| 0 <= i < _total_cleared@ + drained as int implies
+                    view@.contains((#[trigger] all_receipts[i]).published_view()) by {
+                    if i < _total_cleared@ {
+                        assert(all_receipts[i] == prior_sp[i]);
+                        ThreadView::contains_trans(view@, prior_view, prior_sp[i].published_view());
+                    } else {
+                        let j = i - _total_cleared@;
+                        assert(all_receipts[_total_cleared@ + j] == pass_receipts[j]);
+                    }
+                };
             } else {
                 assert forall |i: int| 0 <= i < _total_cleared@ implies
                     (#[trigger] all_mp_receipts[i]).matches_consumer(consumer) by {
@@ -2407,6 +2429,7 @@ impl<T, S: SlotStorage<T>> ClearStep<T, S> for Consumer<T, Single, S> {
             drained,
             verus_exec_expr! { Tracked(pass_empty) },
             verus_exec_expr! { Tracked(pass_mp_head) },
+            verus_exec_expr! { Tracked(pass_vacancy) },
         )
     }
 }
