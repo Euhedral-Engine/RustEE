@@ -226,6 +226,14 @@ impl MemberCensus {
         if self.members().dom().contains(actor) { Some(self.members()[actor].occupation) } else { None }
     }
 
+    pub(in crate::pool::banked_lifo) proof fn member_for_actor(
+        self, records: bitmap_inventory::samples, capacity: u32, parked: Map<nat, nat>, actor: nat,
+    )
+        requires self.projects(records, capacity, parked), self.second_position(actor).is_some(),
+        ensures self.enrolled().dom().contains(actor), self.ledger().dom().contains(self.enrolled()[actor]),
+            self.ledger()[self.enrolled()[actor]].occupation() == self.second_position(actor).unwrap(),
+    {}
+
     pub(super) proof fn project_second_position(
         self, records: bitmap_inventory::samples, capacity: u32, parked: Map<nat, nat>, actor: nat,
     )

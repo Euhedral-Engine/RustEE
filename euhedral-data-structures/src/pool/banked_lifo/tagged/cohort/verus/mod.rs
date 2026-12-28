@@ -363,6 +363,8 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
         step.store_message_view.contains_strict(step.load_message_view),
     ensures
         cohort_valid(key, (*after, *final(held))),
+        last_of(before, key.8) == step.load_timestamp,
+        last_of(*after, key.8) == step.load_timestamp + 1,
         final(held).0 == old(held).0,
         observed.0.instance_id() == roots.id() && observed.0.key() == step.load_timestamp,
         observed.1.instance_id() == roots.id() && observed.1.key() == step.load_timestamp + 1,

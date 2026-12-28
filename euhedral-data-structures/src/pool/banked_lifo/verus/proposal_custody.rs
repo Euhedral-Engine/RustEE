@@ -313,7 +313,7 @@ impl ProposalSample {
 
     pub(in crate::pool::banked_lifo) open spec fn accounts_raw(self, lanes: Map<nat, RawLane>) -> bool {
         forall|index: nat| #[trigger] self.installed().dom().contains(index) ==> {
-            let serial = self.installed()[index].identity.key();
+            let serial = self.installed()[index].identity.value().2;
             forall|actor: nat| #[trigger] self.accounts()[serial].raw.contains(actor) ==> self.lane_at(index, actor, lanes)
         }
     }
@@ -323,9 +323,9 @@ impl ProposalSample {
             let role = self.installed()[index];
             &&& role.names(self.records().instance_id(), index)
             &&& Revision::of(self.records()).has_occupation(role.occupation)
-            &&& self.accounts().dom().contains(role.identity.key())
-            &&& self.accounts()[role.identity.key()].occupation == role.occupation
-            &&& Some(self.accounts()[role.identity.key()].publication) == role.publication.value().identity
+            &&& self.accounts().dom().contains(role.identity.value().2)
+            &&& self.accounts()[role.identity.value().2].occupation == role.occupation
+            &&& Some(self.accounts()[role.identity.value().2].publication) == role.publication.value().identity
         }
     }
 
@@ -507,28 +507,31 @@ impl ProposalCustody {
     )
         requires
             Self::wf(*state), backing.0.id() == Self::registry(*state).2,
+            backing.1.0.instance_id() == backing.0.id(),
             backing.1.1.1.1.0.instance_id() == backing.0.id(), ids.subset_of(Self::installed(*state).dom()),
         ensures forall|index: nat| #[trigger] ids.contains(index) ==> {
             let role = Self::installed(*state)[index];
             let rows = backing.1.1.1.1.0.value().accounts;
-            &&& rows.dom().contains(role.identity.key())
-            &&& rows[role.identity.key()].occupation == role.identity.value().0
-            &&& rows[role.identity.key()].publication == role.identity.value().1
+            &&& backing.1.1.1.1.0.value().identifies(role.identity)
+            &&& rows.dom().contains(role.identity.value().2)
+            &&& rows[role.identity.value().2].occupation == role.identity.value().0
+            &&& rows[role.identity.value().2].publication == role.identity.value().1
         },
         decreases ids.len(),
     {
         if !ids.is_empty() {
             let id = ids.choose();
             let tracked held = state.0.installed_at(id, &state.1.1);
-            backing.0.account_at(held.1.key(), held.1.value(), &backing.1.1.1.1.0, &held.1);
+            backing.0.account_at(held.1.key(), held.1.value(), &backing.1.0, &backing.1.1.1.1.0, &held.1);
             let rest = ids.remove(id);
             Self::installed_accounts(state, backing, rest);
             assert forall|index: nat| #[trigger] ids.contains(index) implies {
                 let role = Self::installed(*state)[index];
                 let rows = backing.1.1.1.1.0.value().accounts;
-                &&& rows.dom().contains(role.identity.key())
-                &&& rows[role.identity.key()].occupation == role.identity.value().0
-                &&& rows[role.identity.key()].publication == role.identity.value().1
+                &&& backing.1.1.1.1.0.value().identifies(role.identity)
+            &&& rows.dom().contains(role.identity.value().2)
+                &&& rows[role.identity.value().2].occupation == role.identity.value().0
+                &&& rows[role.identity.value().2].publication == role.identity.value().1
             } by {
                 if index != id { assert(rest.contains(index)); }
             }
@@ -553,6 +556,8 @@ impl ProposalCustody {
             sampled.projects(catalog.capacity()),
             sampled.installed() == Self::installed(*state),
             sampled.accounts() == backing.1.1.1.1.0.value().accounts,
+            forall|index: nat| #[trigger] sampled.installed().dom().contains(index)
+                ==> backing.1.1.1.1.0.value().identifies(sampled.installed()[index].identity),
             sampled.in_first_positions(backing.1.0.value().first_positions),
             proposal.is_some() ==> sampled.holds(*proposal.unwrap()),
     {
@@ -598,14 +603,16 @@ impl ProposalCustody {
     proof fn collect(tracked state: &mut ProposalState, tracked backing: &mut BackingState, tracked proposal: SponsoredProposal)
         -> (tracked sponsor: (SlotActor, bitmap_inventory::proposal_claims))
         requires Self::wf(*old(state)), Self::owns(*old(state), proposal),
-            BackingPred::well_formed(*old(backing), Self::registry(*old(state)).2),
+            BackingPred::moving_well(*old(backing), Self::registry(*old(state)).2),
         ensures
+            final(backing).1.1.1.1.0.value().moving == old(backing).1.1.1.1.0.value().moving,
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             sponsor.0 == proposal.actor(), sponsor.0.instance_id() == Self::registry(*old(state)).1,
             sponsor.0.instance_id() == old(backing).0.catalog(), sponsor.0.value().can_pay_debt(),
-            BackingPred::well_formed(*final(backing), Self::registry(*old(state)).2), final(backing).0 == old(backing).0,
+            sponsor.0.value().can_sponsor_record(),
+            BackingPred::moving_well(*final(backing), Self::registry(*old(state)).2), final(backing).0 == old(backing).0,
             sponsor.1.instance_id() == Self::registry(*old(state)).0,
             sponsor.1.instance_id() == proposal.occupation().inventory,
             sponsor.1.key() == proposal.occupation().birth,
@@ -632,13 +639,14 @@ impl ProposalCustody {
     ) -> (tracked actor: SlotActor)
         requires
             Self::wf(*old(state)), Self::owns(*old(state), proposal),
-            BackingPred::well_formed(*old(backing), Self::registry(*old(state)).2),
+            BackingPred::moving_well(*old(backing), Self::registry(*old(state)).2),
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
             identity.instance_id() == old(backing).0.id(), identity.value().0 == proposal.occupation(),
             cas.roots.unwrap().1.value().identity == Some(identity.value().1),
             Self::installed_live(*old(state), snapshot),
             snapshot.occupations.get(proposal.occupation().index) == Some(proposal.occupation().birth),
         ensures
+            final(backing).1.1.1.1.0.value().moving == old(backing).1.1.1.1.0.value().moving,
             Self::installed_live(*final(state), snapshot),
             Self::installed(*final(state)).dom() ==
                 Self::installed(*old(state)).dom().insert(proposal.occupation().index),
@@ -650,7 +658,8 @@ impl ProposalCustody {
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             actor.instance_id() == old(backing).0.catalog(), actor.value().can_pay_debt(),
-            actor == proposal.actor(), BackingPred::well_formed(*final(backing), Self::registry(*old(state)).2),
+            actor.value().can_sponsor_record(),
+            actor == proposal.actor(), BackingPred::moving_well(*final(backing), Self::registry(*old(state)).2),
             final(backing).0 == old(backing).0,
     {
         let ghost occupation = proposal.occupation();

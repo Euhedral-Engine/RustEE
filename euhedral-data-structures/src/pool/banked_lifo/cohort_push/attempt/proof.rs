@@ -113,7 +113,7 @@ impl PushAttempt<'_> {
         let expected = lifo.encoding.word(available, id);
         let floor = &self.initial.census.unwrap().records();
         let node = &lifo.links@[slot as int];
-        &&& self.first.is_some() ==> lifo.first_push_result(head, node, slot, expected, original, Some(floor),
+        &&& self.first.is_some() ==> lifo.first_push_result(head, node, slot, expected, original, self.initial.stored, Some(floor),
             self.sampled, finished, pushed, self.first.unwrap())
         &&& self.extension.is_some() ==> lifo.extended_push_result(head, node, slot, expected, available, id,
             self.pin.unwrap(), original.0, original.1, floor, self.checked, finished, pushed, self.extension.unwrap())

@@ -231,7 +231,7 @@ impl RootBudget {
         registry: InstanceId, available: u32, view: ThreadView,
     ) -> (tracked backed: (&'a ReferenceUnits, Ghost<u64>))
         requires
-            self.describes(publication, birth, registry, available, view), BackingPred::well_formed(*backing, registry),
+            self.describes(publication, birth, registry, available, view), BackingPred::moving_well(*backing, registry),
         ensures
             backed.0.acquired_for(publication.binding.key, view, backed.1@),
             backed.0.birth == birth, backed.0.publication.value() == publication,

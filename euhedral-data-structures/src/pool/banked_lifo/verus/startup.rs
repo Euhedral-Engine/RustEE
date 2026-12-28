@@ -317,6 +317,13 @@ impl BankedLifo {
         &&& ready.direct_charge_range() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
     }
 
+    pub(in crate::pool::banked_lifo) proof fn record_quota(&self, ready: BankedReady)
+        requires self.record_allocation_shape(), self.epoch_storage_started(ready),
+        ensures self.quota_layout(self.capacity()),
+    {
+        self.project_quota_layout(self.capacity());
+    }
+
     pub(in crate::pool::banked_lifo) proof fn storage_quota(&self, ready: BankedReady)
         requires self.storage_ready(ready),
         ensures self.quota_layout(self.capacity()),

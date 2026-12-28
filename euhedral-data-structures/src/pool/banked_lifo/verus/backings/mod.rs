@@ -7,17 +7,20 @@ use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::debt_calls::DebtCommitted;
 use super::epoch_refs::{EpochIdentity, epoch_refs};
 use super::id_model::OccupationId;
 use super::inventory::{Revision, bitmap_inventory};
 use super::metadata::MetadataKey;
 use super::pending::{MemberIssue, MemberSpent, PendingModel};
+use super::refs_model::DebtAcknowledgment;
 use super::refs_model::{
     CoverageUpdate, RecordPublication, ReferenceUnits, RejectedBirth, RejectedCoverage, ref_model,
 };
 use super::rejected_records::{RejectedKey, RejectedRecord};
 use super::slot_actors::{
-    EnrolledActors, RawActorRight, RawLaneCensus, SlotActor, SlotActorCatalog,
+    ActorPhase, EnrolledActors, HeadActors, RawActorRight, RawLaneCensus, SlotActor,
+    SlotActorCatalog, slot_actors,
 };
 use crate::pool::banked_lifo::custody::RootRetirement;
 use crate::pool::banked_lifo::references::MemberDecrement;
@@ -39,7 +42,9 @@ euhedral_weak_memory::objective_tokens!(backings {
     debt_start,
     debt_link,
     accounts,
+    keepers,
     identities,
+    fronts,
     debits
 });
 
@@ -460,8 +465,222 @@ impl RootAllocation {
         assert(row.raw.len() > 0);
     }
 }
+/// One installation, including all the counted admissions from this root.
+/// The serial is specific to this installation. The account itself follows
+/// the physical count and is keyed by its allocation serial.
+pub ghost struct RootPlan {
+    pub owes: bool,
+    pub account: nat,
+    pub head: nat,
+    pub allocation: RootAllocation,
+}
+
+impl RootPlan {
+    /// If all original recipients have left the ledger and this occupation
+    /// is still present, each departure must have paid its exact share.
+    pub(in crate::pool::banked_lifo) proof fn retained(
+        self, row: RecordAccount, paid: PaidUnits, extended: bool,
+        ledger: BackingLedger, revision: Revision,
+    )
+        requires
+            self.covers(row), self.enrolled(ledger.assigned),
+            revision.has_occupation(row.occupation),
+            row.escrowed ==> extended,
+            row.count > 0, row.count + paid.amount() <= row.allowance(),
+            paid.principal >= self.allocation.principal(extended),
+            forall|key: MemberKey| #[trigger] ledger.assigned.dom().contains(key) ==> {
+                let original = ledger.assigned[key];
+                original.occupation() == row.occupation && (original.publication.instance_id(), original.birth) == row.publication ==> {
+                    if ledger.unit_of(key).is_some() {
+                        &&& ledger.counted_units().dom().contains(key)
+                        &&& same_member_units(original, ledger.counted_units()[key])
+                    } else {
+                        paid.covers(CountDebit::member_only(key, original))
+                    }
+                }
+            },
+        ensures
+            !row.raw.is_empty() || exists|key: MemberKey| #[trigger] ledger.counted_units().dom().contains(key)
+                && ledger.counted_units()[key].occupation() == row.occupation,
+    {
+        if !(exists|key: MemberKey| #[trigger] ledger.counted_units().dom().contains(key)
+                && ledger.counted_units()[key].occupation() == row.occupation) {
+            assert forall|key: MemberKey| #[trigger] self.allocation.recipients().contains(key) implies
+                paid.covers(self.allocation.owed(key)) by {
+                let original = ledger.assigned[key];
+                assert(self.assigns(key, original));
+                CountDebit::expose_member(key, original);
+                assert(original.occupation() == row.occupation);
+                assert((original.publication.instance_id(), original.birth) == row.publication);
+                if ledger.unit_of(key).is_some() {
+                    let live = ledger.counted_units()[key];
+                    assert(same_member_units(original, live));
+                    original.project_occupation();
+                    live.project_occupation();
+                }
+            }
+            self.allocation.retained_by_raw(row, paid, extended);
+        }
+    }
+
+    pub open spec fn starts(account: nat, row: RecordAccount, head: nat, available: nat, owes: bool) -> Self {
+        Self { account, head, owes, allocation: RootAllocation::start(row, available) }
+    }
+
+    pub open spec fn covers(self, row: RecordAccount) -> bool {
+        &&& self.allocation.valid()
+        &&& self.allocation.publication == row.publication
+        &&& self.allocation.occupation == row.occupation
+        &&& self.allocation.initial == row.initial
+    }
+
+    pub open spec fn assigns(self, key: MemberKey, unit: ReferenceUnits) -> bool {
+        &&& unit.occupation() == self.allocation.occupation
+        &&& CountDebit::member_only(key, unit) == self.allocation.owed(key)
+    }
+
+    pub open spec fn enrolled(self, original: Map<MemberKey, ReferenceUnits>) -> bool {
+        forall|key: MemberKey| #[trigger] self.allocation.recipients().contains(key)
+            ==> original.dom().contains(key) && self.assigns(key, original[key])
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn same_occupation(
+        self, key: MemberKey, original: ReferenceUnits, live: ReferenceUnits,
+    )
+        requires self.assigns(key, original), same_member_units(original, live),
+        ensures live.occupation() == self.allocation.occupation,
+    {
+        original.project_occupation();
+        live.project_occupation();
+    }
+
+    pub open spec fn grant_member(self, key: MemberKey) -> Self {
+        Self { allocation: self.allocation.after_admission(key), ..self }
+    }
+
+    pub proof fn issued(self, key: MemberKey, original: Map<MemberKey, ReferenceUnits>)
+        requires
+            self.allocation.valid(), self.allocation.available > 0,
+            self.enrolled(original.remove(key)), original.dom().contains(key),
+            self.grant_member(key).assigns(key, original[key]),
+        ensures self.grant_member(key).allocation.valid(), self.grant_member(key).enrolled(original),
+    {
+        assert(!self.allocation.recipients().contains(key));
+        self.allocation.issue(key);
+        assert forall|id: MemberKey| #[trigger] self.grant_member(key).allocation.recipients().contains(id) implies
+            original.dom().contains(id) && self.grant_member(key).assigns(id, original[id]) by {
+            if id != key {
+                assert(self.allocation.recipients().contains(id));
+                assert(self.allocation.owed(id) == self.grant_member(key).allocation.owed(id));
+            }
+        }
+    }
+}
+
+/// A positive head pledges its parked actors. A head closed by admission
+/// keeps the matching custodian until a successful clear.
+pub type HeadPledge = (HeadActors, Option<slot_actors::custodians>);
+
+pub ghost struct SelectedRoot {
+    pub serial: nat,
+    pub plan: RootPlan,
+    pub pledge: HeadPledge,
+}
+
+impl SelectedRoot {
+    pub open spec fn bound(self, catalog: InstanceId, head: nat) -> bool {
+        let (actors, closer) = self.pledge;
+        &&& self.plan.head == head
+        &&& self.plan.allocation.available == actors.dom().len()
+        &&& closer.is_some() == actors.dom().is_empty()
+        &&& closer.is_some() ==> {
+            let right = closer.unwrap();
+            let role = right.value();
+            &&& right.instance_id() == catalog && right.key() == head
+            &&& role.head == head && role.publication == self.plan.allocation.publication
+            &&& role.index == self.plan.allocation.occupation.index
+            &&& self.plan.allocation.recipients().contains(role.member)
+        }
+        &&& forall|id: nat| #[trigger] actors.dom().contains(id) ==> {
+            let actor = actors[id].0;
+            actor.instance_id() == catalog && actor.key() == id
+                && actor.value() == ActorPhase::Available(head)
+        }
+    }
+}
+
+impl RootPlan {
+    pub open spec fn charged(self, position: FirstPosition) -> bool {
+        &&& position.occupation == self.allocation.occupation
+        &&& position.kind == FirstPositionKind::Retiring(
+            self.allocation.available + 1, self.allocation.publication)
+    }
+
+    pub open spec fn released(self, receipt: RootRetirement) -> bool {
+        &&& receipt.publication() == self.allocation.publication
+        &&& receipt.occupation() == self.allocation.occupation
+        &&& receipt.principal() == CountDebit::structural(
+            self.allocation.publication, self.allocation.available + 1)
+    }
+
+    pub open spec fn recorded(self, receipts: Map<nat, (RootRetirement, ref_model::escrow_rights)>) -> bool {
+        exists|serial: nat| #[trigger] receipts.dom().contains(serial)
+            && self.released(receipts[serial].0)
+    }
+
+    pub open spec fn withdrawn(self, id: nat, receipts: Map<nat, (RootRetirement, ref_model::escrow_rights)>, positions: Map<nat, FirstPosition>) -> bool {
+        (positions.dom().contains(id) && self.charged(positions[id]))
+            || self.recorded(receipts)
+    }
+}
+
+/// Debt for an actual replacement with a counted predecessor. The extra
+/// unit was converted from the extending operation's acquired pin.
+pub ghost struct Replacement {
+    pub plan: RootPlan,
+    pub successor: nat,
+    pub commit: DebtCommitted,
+}
+
+impl Replacement {
+    pub open spec fn bills(self, following: RootPlan) -> bool {
+        let old = self.plan.allocation;
+        let origin = self.commit.value();
+        &&& self.plan.head == following.head
+        &&& following.owes
+        &&& self.commit.key() == following.allocation.publication
+        &&& origin.units.is_some()
+        &&& origin.install.available == old.available
+        &&& origin.install.previous_origin.is_some()
+        &&& origin.install.previous_origin.unwrap().0 == old.publication
+        &&& origin.install.previous_origin.unwrap().1.binding.occupation == old.occupation
+        &&& origin.amount == old.available + 2
+    }
+}
+
+impl AccountBook {
+    pub open spec fn retirements_at(self, revision: Revision) -> bool {
+        forall|key: nat| #[trigger] self.retired_roots.dom().contains(key) ==> {
+            let receipt = self.retired_roots[key].0;
+            revision.has_occupation(receipt.occupation()) ==>
+                self.covered(receipt.principal()) && !self.conversions.dom().contains(receipt.publication())
+        }
+    }
+
+    pub open spec fn confirmed(self, plan: RootPlan) -> bool {
+        plan.owes ==> self.winners.dom().contains(plan.allocation.publication)
+    }
+}
+
 pub ghost struct AccountBook {
+    pub replacements: Map<nat, Replacement>,
+    pub winners: Map<(InstanceId, nat), DebtAcknowledgment>,
+    pub departures: Map<nat, (RootPlan, nat)>,
+    pub next_plan: nat,
+    pub plans: Map<nat, RootPlan>,
     pub paid: Map<(InstanceId, nat), PaidUnits>,
+    pub moving: Map<nat, RootPlan>,
+    pub selected: Map<nat, SelectedRoot>,
     pub next_account: nat,
     pub serials: Map<(InstanceId, nat), nat>,
     pub originals: Map<(InstanceId, nat), ref_model::account_births>,
@@ -469,6 +688,51 @@ pub ghost struct AccountBook {
     pub next_retirement: nat,
     pub retired_roots: Map<nat, (RootRetirement, ref_model::escrow_rights)>,
     pub accounts: Map<nat, RecordAccount>,
+}
+
+impl AccountBook {
+    pub open spec fn selected_at(self, id: nat) -> bool {
+        let plan = self.plans[id];
+        self.selected.dom().contains(plan.head) && self.selected[plan.head].serial == id
+            && self.selected[plan.head].plan == plan
+    }
+
+    pub open spec fn accounted_for(self, id: nat) -> bool {
+        self.moving.dom().contains(id) || self.selected_at(id)
+            || self.departures.dom().contains(id) || self.replacements.dom().contains(id)
+    }
+
+    pub open spec fn identifies(self, identity: AccountIdentity) -> bool {
+        let plan = self.plans[identity.key()];
+        &&& self.plans.dom().contains(identity.key())
+        &&& plan.account == identity.value().2
+        &&& plan.allocation.occupation == identity.value().0
+        &&& plan.allocation.publication == identity.value().1
+    }
+
+    pub open spec fn traces(self, id: nat, ledger: BackingLedger) -> bool {
+        let plan = self.plans[id];
+        let row = self.accounts[plan.account];
+        &&& self.accounted_for(id)
+        &&& self.accounts.dom().contains(plan.account)
+        &&& row.escrowed ==> self.conversions.dom().contains(row.publication)
+        &&& plan.covers(row) && plan.enrolled(ledger.assigned)
+        &&& self.paid.dom().contains(row.publication)
+        &&& row.count > 0 && row.count + self.paid[row.publication].amount() <= row.allowance()
+        &&& if self.departures.dom().contains(id) {
+            let (retired, actor) = self.departures[id];
+            &&& retired == plan
+            &&& self.confirmed(plan)
+            &&& plan.withdrawn(actor, self.retired_roots, ledger.first_positions)
+        } else if self.replacements.dom().contains(id) {
+            let swap = self.replacements[id];
+            &&& swap.plan == plan && self.confirmed(plan)
+            &&& self.plans.dom().contains(swap.successor)
+            &&& swap.bills(self.plans[swap.successor])
+        } else {
+            self.moving.dom().contains(id) || self.selected_at(id)
+        }
+    }
 }
 
 pub ghost struct BackingLedger {
@@ -532,6 +796,7 @@ impl BackingLedger {
 pub type AccountRight = backings::accounts;
 pub type DebitToken = backings::debits;
 pub type AccountIdentity = backings::identities;
+pub type FrontAllocation = backings::fronts;
 pub type MemberTicket = backings::members;
 pub type MemberHandle = backings::handles;
 pub type ChargeTicket = backings::charges;
@@ -719,10 +984,10 @@ impl BackingPred {
         ensures created.0.constant().0 == budget, created.0.constant().2 == catalog.id(), created.0.namespace() == namespace,
             created.1.0.id() == created.0.constant().1, created.1.1.instance_id() == created.1.0.id(),
     {
-        let tracked (Tracked(instance), Tracked(ledger), Tracked(census), Tracked(start), _, _, _, _, _, _, _, _, _, _, _, _, _, _) =
-            backings::Instance::new(budget, catalog.id(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
+        let tracked (Tracked(instance), Tracked(ledger), Tracked(census), Tracked(start), _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) =
+            backings::Instance::new(budget, catalog.id(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
                 Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(),
-                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
+                Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty(), Map::tracked_empty());
         let ghost id = instance.id();
         let tracked right = (instance.clone(), start.tracked_unwrap());
         let tracked state = (instance, (ledger, ((catalog, enrolled), (raw, (census, Map::tracked_empty())))));
@@ -745,18 +1010,28 @@ tokenized_state_machine! {
             pub state: BackingLedger,
             #[sharding(variable)]
             pub census: AccountBook,
+            #[sharding(storage_map)]
+            pub replacements: Map<nat, DebtCommitted>,
+            #[sharding(storage_map)]
+            pub winners: Map<(InstanceId, nat), DebtAcknowledgment>,
             #[sharding(option)]
             pub debt_start: Option<()>,
             #[sharding(persistent_option)]
             pub debt_link: Option<InstanceId>,
             #[sharding(map)]
             pub accounts: Map<nat, RecordAccount>,
+            #[sharding(map)]
+            pub keepers: Map<nat, SelectedRoot>,
+            #[sharding(storage_map)]
+            pub rosters: Map<nat, HeadPledge>,
             #[sharding(storage_map)]
             pub births: Map<(InstanceId, nat), ref_model::account_births>,
             #[sharding(storage_map)]
             pub conversions: Map<(InstanceId, nat), (ref_model::Instance, ref_model::converted)>,
             #[sharding(persistent_map)]
-            pub identities: Map<nat, (OccupationId, (InstanceId, nat))>,
+            pub identities: Map<nat, (OccupationId, (InstanceId, nat), nat)>,
+            #[sharding(map)]
+            pub fronts: Map<nat, RootPlan>,
             #[sharding(persistent_set)]
             pub debits: Set<CountDebit>,
             #[sharding(map)]
@@ -867,11 +1142,16 @@ tokenized_state_machine! {
                 init debt_link = None;
                 init catalog = catalog;
                 init accounts = Map::empty();
+                init keepers = Map::empty();
+                init rosters = Map::empty();
                 init births = Map::empty();
                 init conversions = Map::empty();
                 init identities = Map::empty();
+                init fronts = Map::empty();
                 init debits = Set::empty();
-                init census = AccountBook { next_account: 0, next_retirement: 0, retired_roots: Map::empty(), conversions: Map::empty(), paid: Map::empty(), serials: Map::empty(), originals: Map::empty(), accounts: Map::empty() };
+                init replacements = Map::empty();
+                init winners = Map::empty();
+                init census = AccountBook { replacements: Map::empty(), winners: Map::empty(), departures: Map::empty(), next_plan: 0, moving: Map::empty(), selected: Map::empty(), plans: Map::empty(), next_account: 0, next_retirement: 0, retired_roots: Map::empty(), conversions: Map::empty(), paid: Map::empty(), serials: Map::empty(), originals: Map::empty(), accounts: Map::empty() };
                 init state = BackingLedger { assigned: Map::empty(), retired: Map::empty(), rights: Map::empty(), roles: Map::empty(), members: Map::empty(), departing: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None, entering: None, rejected: Map::empty(),
                     rejected_origins: Map::empty(), rejected_edits: Map::empty(), retiring_raw: Map::empty(),
                     retired_rejections: Map::empty(), first_positions: Map::empty(),
@@ -932,26 +1212,110 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn selected_allocations(&self) -> bool {
+            &&& forall|serial: nat| #[trigger] self.fronts.dom().contains(serial)
+                ==> self.census.plans.get(serial) == Some(self.fronts[serial])
+            &&& forall|key: MemberKey| #[trigger] self.state.members.dom().contains(key)
+                && self.state.members[key].record.is_some() ==> self.state.assigned.dom().contains(key)
+            &&& self.state.entering.is_some() ==> {
+                let key = self.state.entering.unwrap();
+                forall|serial: nat| #[trigger] self.census.plans.dom().contains(serial)
+                    ==> !self.census.plans[serial].allocation.recipients().contains(key)
+            }
+        }
+
+        /// The grant consumes one place for a pop and every remaining
+        /// place for a drain, using the actual row issued by the comparison.
+        transition! {
+            enroll_root(key: MemberKey, unit: ReferenceUnits, serial: nat, plan: RootPlan) {
+                require(pre.state.entering == Some(key));
+                require(plan.allocation.available > 0);
+                require(plan.grant_member(key).assigns(key, unit));
+                have handles >= [key => MemberMode::Record(unit)];
+                remove fronts -= [serial => plan];
+                add fronts += [serial => plan.grant_member(key)];
+                update census = AccountBook {
+                    plans: pre.census.plans.insert(serial, plan.grant_member(key)),
+                    moving: pre.census.moving.insert(serial, plan.grant_member(key)), ..pre.census
+                };
+                update state = BackingLedger { entering: None, ..pre.state };
+            }
+        }
+
+        #[inductive(enroll_root)]
+        fn enroll_root_inductive(
+            pre: Self, post: Self, key: MemberKey, unit: ReferenceUnits, serial: nat, plan: RootPlan,
+        ) {
+            assert(pre.census.plans.dom().contains(serial));
+            assert(pre.census.plans[serial] == plan);
+            assert(pre.state.members.dom().contains(key));
+            assert(pre.state.members[key].record == Some(unit));
+            assert(pre.state.assigned.dom().contains(key));
+            assert(pre.state.unit_of(key) == Some(unit));
+            let original = pre.state.assigned[key];
+            assert(same_member_units(original, unit));
+            unit.project_occupation();
+            original.project_occupation();
+            assert(plan.grant_member(key).assigns(key, original));
+            assert(plan.enrolled(pre.state.assigned.remove(key))) by {
+                assert(!plan.allocation.recipients().contains(key));
+                assert forall|id: MemberKey| #[trigger] plan.allocation.recipients().contains(id)
+                    implies pre.state.assigned.remove(key).dom().contains(id)
+                        && plan.assigns(id, pre.state.assigned.remove(key)[id]) by {
+                    assert(id != key);
+                    assert(pre.state.assigned.dom().contains(id));
+                }
+            }
+            plan.issued(key, pre.state.assigned);
+            assert(pre.census.plans.dom() =~= post.census.plans.dom());
+            assert(pre.fronts.dom() =~= post.fronts.dom());
+            assert(post.census.moving =~= post.fronts);
+        }
+
+        #[invariant]
         pub fn record_identities(&self) -> bool {
-            forall|id: nat| #[trigger] self.identities.dom().contains(id) ==> {
+            &&& self.identities.dom() == self.census.plans.dom()
+            &&& forall|serial: nat| #[trigger] self.census.plans.dom().contains(serial) ==> {
+                let plan = self.census.plans[serial];
+                let id = plan.account;
                 let row = self.census.accounts[id];
+                &&& serial < self.census.next_plan
                 &&& self.census.accounts.dom().contains(id)
-                &&& self.identities[id] == (row.occupation, row.publication)
+                &&& self.identities[serial] == (row.occupation, row.publication, id)
+                &&& plan.covers(row)
+                &&& plan.enrolled(self.state.assigned)
             }
         }
 
         transition! {
-            identify_account(id: nat, row: RecordAccount) {
+            identify_account(id: nat, row: RecordAccount, head: nat, available: nat, owes: bool) {
                 have accounts >= [id => row];
-                add identities (union)= [id => (row.occupation, row.publication)];
+                require(row.initial == available + 1);
+                let serial = pre.census.next_plan;
+                let plan = RootPlan::starts(id, row, head, available, owes);
+                assert(!pre.census.plans.dom().contains(serial));
+                assert(!pre.census.moving.dom().contains(serial));
+                add identities (union)= [serial => (row.occupation, row.publication, id)];
+                add fronts += [serial => plan];
+                update census = AccountBook {
+                    next_plan: serial + 1,
+                    plans: pre.census.plans.insert(serial, plan),
+                    moving: pre.census.moving.insert(serial, plan), ..pre.census
+                };
             }
         }
 
         property! {
-            account_at(id: nat, origin: (OccupationId, (InstanceId, nat))) {
-                have identities >= [id => origin];
+            account_at(serial: nat, origin: (OccupationId, (InstanceId, nat), nat)) {
+                have identities >= [serial => origin];
+                let plan = pre.census.plans[serial];
+                let id = origin.2;
+                assert(pre.census.plans.dom().contains(serial));
+                assert(plan.account == id && plan.covers(pre.census.accounts[id]));
+                assert(plan.allocation.occupation == origin.0 && plan.allocation.publication == origin.1);
+                assert(plan.enrolled(pre.state.assigned));
                 assert(pre.census.accounts.dom().contains(id));
-                assert(origin == (pre.census.accounts[id].occupation, pre.census.accounts[id].publication));
+                assert(origin == (pre.census.accounts[id].occupation, pre.census.accounts[id].publication, id));
                 assert(pre.census.paid.dom().contains(origin.1));
                 assert(pre.census.accounts[id].count > 0);
                 assert(pre.census.accounts[id].escrowed ==> pre.census.conversions.dom().contains(origin.1));
@@ -960,7 +1324,12 @@ tokenized_state_machine! {
         }
 
         #[inductive(identify_account)]
-        fn identify_account_inductive(pre: Self, post: Self, id: nat, row: RecordAccount) {}
+        fn identify_account_inductive(pre: Self, post: Self, id: nat, row: RecordAccount, head: nat, available: nat, owes: bool) {
+            RootAllocation::installed(row, available);
+            assert(post.identities.dom() =~= post.census.plans.dom());
+            assert(!pre.fronts.dom().contains(pre.census.next_plan));
+            assert(post.census.moving =~= post.fronts);
+        }
 
         #[invariant]
         pub fn actual_conversions(&self) -> bool {
@@ -994,6 +1363,94 @@ tokenized_state_machine! {
         #[inductive(record_conversion)]
         fn record_conversion_inductive(pre: Self, post: Self, key: (InstanceId, nat), pair: (ref_model::Instance, ref_model::converted)) {
             assert(post.census.conversions =~= post.conversions);
+        }
+
+        /// A comparison takes the previous front and grants the new one
+        /// while holding the same backing invariant as any census sample.
+        #[invariant]
+        pub fn held_rosters(&self) -> bool {
+            &&& self.census.moving == self.fronts
+            &&& self.census.selected == self.keepers
+            &&& self.rosters.dom() == self.keepers.dom()
+            &&& forall|head: nat| #[trigger] self.keepers.dom().contains(head) ==> {
+                let selected = self.keepers[head];
+                &&& self.rosters[head] == selected.pledge
+                &&& selected.bound(self.catalog, head)
+                &&& self.census.plans.get(selected.serial) == Some(selected.plan)
+                &&& !self.fronts.dom().contains(selected.serial)
+            }
+        }
+
+        transition! {
+            lend(head: nat, selected: SelectedRoot) {
+                require(!pre.census.selected.dom().contains(head));
+                require(selected.bound(pre.catalog, head));
+                remove fronts -= [selected.serial => selected.plan];
+                deposit rosters += [head => selected.pledge];
+                add keepers += [head => selected];
+                update census = AccountBook {
+                    moving: pre.census.moving.remove(selected.serial),
+                    selected: pre.census.selected.insert(head, selected), ..pre.census
+                };
+            }
+        }
+
+        #[inductive(lend)]
+        fn lend_inductive(pre: Self, post: Self, head: nat, selected: SelectedRoot) {
+            assert(pre.census.plans.get(selected.serial) == Some(selected.plan));
+            assert(post.census.selected =~= post.keepers);
+            assert(post.census.moving =~= post.fronts);
+            assert(post.rosters.dom() =~= post.keepers.dom());
+        }
+
+        transition! {
+            reclaim(head: nat, selected: SelectedRoot) {
+                remove keepers -= [head => selected];
+                withdraw rosters -= [head => selected.pledge];
+                add fronts += [selected.serial => selected.plan];
+                update census = AccountBook {
+                    moving: pre.census.moving.insert(selected.serial, selected.plan),
+                    selected: pre.census.selected.remove(head), ..pre.census
+                };
+            }
+        }
+
+        #[inductive(reclaim)]
+        fn reclaim_inductive(pre: Self, post: Self, head: nat, selected: SelectedRoot) {
+            assert(pre.keepers.dom().contains(head));
+            assert(selected.bound(pre.catalog, head));
+            assert(!pre.fronts.dom().contains(selected.serial));
+            assert(post.census.selected =~= post.keepers);
+            assert(post.census.moving =~= post.fronts);
+            assert(post.rosters.dom() =~= post.keepers.dom());
+            assert forall|other: nat| #[trigger] post.keepers.dom().contains(other)
+                implies post.keepers[other].serial != selected.serial by {
+                assert(other != head);
+                assert(pre.keepers.dom().contains(other));
+                if pre.keepers[other].serial == selected.serial {
+                    assert(pre.census.plans.get(selected.serial) == Some(pre.keepers[other].plan));
+                    assert(pre.keepers[other].plan.head == other);
+                    assert(false);
+                }
+            }
+        }
+
+        property! {
+            selected_at(head: nat, selected: SelectedRoot) {
+                have keepers >= [head => selected];
+                assert(pre.census.selected.get(head) == Some(selected));
+                assert(selected.bound(pre.catalog, head));
+            }
+        }
+
+        property! {
+            inspect_roster(head: nat) {
+                require(pre.census.selected.dom().contains(head));
+                let selected = pre.census.selected[head];
+                guard rosters >= [head => selected.pledge];
+                assert(selected.bound(pre.catalog, head));
+                assert(pre.census.plans.get(selected.serial) == Some(selected.plan));
+            }
         }
 
         #[invariant]
@@ -1214,6 +1671,7 @@ tokenized_state_machine! {
                 require(pre.state.first_positions.dom().contains(id));
                 let position = pre.state.first_positions[id];
                 guard first_actors >= [id => position.actor];
+                assert(position.permits());
                 assert(position.actor.key() == id && position.actor.instance_id() == pre.catalog);
             }
         }
@@ -1223,6 +1681,142 @@ tokenized_state_machine! {
                 have first_tickets >= [id => position];
                 assert(pre.state.first_positions.get(id) == Some(position));
             }
+        }
+
+        #[invariant]
+        pub fn accounted_allocations(&self) -> bool {
+            forall|id: nat| #[trigger] self.census.plans.dom().contains(id)
+                ==> self.census.accounted_for(id)
+        }
+
+        property! {
+            trace_allocation(id: nat) {
+                require(pre.census.plans.dom().contains(id));
+                assert(pre.census.traces(id, pre.state));
+            }
+        }
+
+        #[invariant]
+        pub fn acknowledged_exchanges(&self) -> bool {
+            &&& self.census.winners == self.winners
+            &&& forall|publication: (InstanceId, nat)| #[trigger] self.winners.dom().contains(publication)
+                ==> self.winners[publication].matches(publication)
+            &&& forall|id: nat| #[trigger] self.census.departures.dom().contains(id)
+                ==> self.census.confirmed(self.census.departures[id].0)
+        }
+
+        #[invariant]
+        pub fn actual_replacements(&self) -> bool {
+            &&& self.replacements.dom() == self.census.replacements.dom()
+            &&& forall|serial: nat| #[trigger] self.census.replacements.dom().contains(serial) ==> {
+                let swap = self.census.replacements[serial];
+                let plan = swap.plan;
+                &&& self.replacements[serial] == swap.commit
+                &&& self.debt_link == Some(swap.commit.instance_id())
+                &&& self.census.plans.get(serial) == Some(plan)
+                &&& self.census.confirmed(plan)
+                &&& !self.census.moving.dom().contains(serial)
+                &&& !self.census.departures.dom().contains(serial)
+                &&& self.census.selected.dom().contains(plan.head)
+                    ==> self.census.selected[plan.head].serial != serial
+                &&& self.census.plans.dom().contains(swap.successor)
+                &&& swap.bills(self.census.plans[swap.successor])
+            }
+        }
+
+        transition! {
+            observe_winner(key: (InstanceId, nat), receipt: DebtAcknowledgment) {
+                require(!pre.census.winners.dom().contains(key));
+                require(receipt.matches(key));
+                deposit winners += [key => receipt];
+                update census = AccountBook {
+                    winners: pre.census.winners.insert(key, receipt), ..pre.census
+                };
+            }
+        }
+
+        #[inductive(observe_winner)]
+        fn observe_winner_inductive(pre: Self, post: Self, key: (InstanceId, nat), receipt: DebtAcknowledgment) {}
+
+        transition! {
+            replace_root(serial: nat, swap: Replacement, following: RootPlan) {
+                require(swap.bills(following));
+                require(pre.census.confirmed(swap.plan));
+                have debt_link >= Some(swap.commit.instance_id());
+                require(serial != swap.successor);
+                remove fronts -= [serial => swap.plan];
+                have fronts >= [swap.successor => following];
+                assert(!pre.census.replacements.dom().contains(serial));
+                deposit replacements += [serial => swap.commit];
+                update census = AccountBook {
+                    replacements: pre.census.replacements.insert(serial, swap),
+                    moving: pre.census.moving.remove(serial), ..pre.census
+                };
+            }
+        }
+
+        #[inductive(replace_root)]
+        fn replace_root_inductive(pre: Self, post: Self, serial: nat, swap: Replacement, following: RootPlan) {
+            assert(pre.fronts.dom().contains(serial));
+            assert(pre.census.plans.get(serial) == Some(swap.plan));
+            assert(pre.census.plans.get(swap.successor) == Some(following));
+            assert(post.census.moving =~= post.fronts);
+            assert(post.census.replacements.dom() =~= post.replacements.dom());
+        }
+
+        property! {
+            replacement_at(serial: nat, registry: InstanceId) {
+                require(pre.census.replacements.dom().contains(serial));
+                have debt_link >= Some(registry);
+                let swap = pre.census.replacements[serial];
+                guard replacements >= [serial => swap.commit];
+                assert(swap.commit.instance_id() == registry);
+                assert(pre.census.plans.dom().contains(swap.successor));
+                assert(swap.bills(pre.census.plans[swap.successor]));
+            }
+        }
+
+        property! {
+            winner_at(key: (InstanceId, nat)) {
+                require(pre.census.winners.dom().contains(key));
+                let receipt = pre.census.winners[key];
+                guard winners >= [key => receipt];
+                assert(receipt.matches(key));
+            }
+        }
+
+        #[invariant]
+        pub fn withdrawn_allocations(&self) -> bool {
+            forall|serial: nat| #[trigger] self.census.departures.dom().contains(serial) ==> {
+                let (plan, actor) = self.census.departures[serial];
+                &&& self.census.plans.get(serial) == Some(plan)
+                &&& !self.census.moving.dom().contains(serial)
+                &&& self.census.selected.dom().contains(plan.head)
+                    ==> self.census.selected[plan.head].serial != serial
+                &&& plan.withdrawn(actor, self.census.retired_roots, self.state.first_positions)
+            }
+        }
+
+        transition! {
+            withdraw_root(serial: nat, plan: RootPlan, id: nat, position: FirstPosition) {
+                require(plan.charged(position));
+                require(pre.census.confirmed(plan));
+                have first_tickets >= [id => position];
+                remove fronts -= [serial => plan];
+                update census = AccountBook {
+                    departures: pre.census.departures.insert(serial, (plan, id)),
+                    moving: pre.census.moving.remove(serial), ..pre.census
+                };
+            }
+        }
+
+        #[inductive(withdraw_root)]
+        fn withdraw_root_inductive(pre: Self, post: Self, serial: nat, plan: RootPlan, id: nat, position: FirstPosition) {
+            assert(pre.fronts.dom().contains(serial));
+            assert(pre.census.plans.get(serial) == Some(plan));
+            assert(pre.state.first_positions.get(id) == Some(position));
+            assert(post.census.moving =~= post.fronts);
+            assert(plan.withdrawn(id, post.census.retired_roots, post.state.first_positions));
         }
 
         #[invariant]
@@ -1250,6 +1844,9 @@ tokenized_state_machine! {
                 require(position.kind is Retiring);
                 require(receipt.matches_position(position));
                 require(receipt.debited());
+                require(position.occupation == receipt.occupation());
+                require(position.kind == FirstPositionKind::Retiring(receipt.amount(), receipt.publication()));
+                require(receipt.principal() == CountDebit::structural(receipt.publication(), receipt.amount()));
                 remove first_tickets -= [id => position];
                 withdraw first_actors -= [id => position.actor];
                 let serial = pre.census.next_retirement;
@@ -1280,6 +1877,26 @@ tokenized_state_machine! {
 
         #[inductive(collect_retirement)]
         fn collect_retirement_inductive(pre: Self, post: Self, id: nat, position: FirstPosition, pair: (RootRetirement, ref_model::escrow_rights)) {
+            assert forall|serial: nat| #[trigger] post.census.departures.dom().contains(serial) implies {
+                let (plan, actor) = post.census.departures[serial];
+                plan.withdrawn(actor, post.census.retired_roots, post.state.first_positions)
+            } by {
+                let (plan, actor) = pre.census.departures[serial];
+                assert(plan.withdrawn(actor, pre.census.retired_roots, pre.state.first_positions));
+                if plan.recorded(pre.census.retired_roots) {
+                    let prior = choose|key: nat| #[trigger] pre.census.retired_roots.dom().contains(key)
+                        && plan.released(pre.census.retired_roots[key].0);
+                    assert(prior < pre.census.next_retirement);
+                    assert(post.census.retired_roots.dom().contains(prior));
+                    assert(plan.released(post.census.retired_roots[prior].0));
+                } else if actor == id {
+                    let latest = pre.census.next_retirement;
+                    assert(plan.charged(position));
+                    assert(plan.released(pair.0));
+                    assert(post.census.retired_roots.dom().contains(latest));
+                    assert(plan.released(post.census.retired_roots[latest].0));
+                }
+            }
             assert(post.first_actors.dom() =~= post.first_tickets.dom());
         }
 
@@ -1871,7 +2488,31 @@ tokenized_state_machine! {
         fn remove_root_inductive(pre: Self, post: Self, key: RootKey) {}
 
         #[inductive(issue)]
-        fn issue_inductive(pre: Self, post: Self, key: MemberKey, support: MemberSupport, issue: MemberIssue) {}
+        fn issue_inductive(pre: Self, post: Self, key: MemberKey, support: MemberSupport, issue: MemberIssue) {
+            assert(!pre.state.assigned.dom().contains(key)) by {
+                if pre.state.assigned.dom().contains(key) {
+                    assert(pre.state.unit_of(key).is_none());
+                    assert(pre.receipts.dom().contains(key));
+                }
+            }
+            assert forall|serial: nat| #[trigger] post.census.plans.dom().contains(serial) implies
+                !post.census.plans[serial].allocation.recipients().contains(key) by {
+                if pre.census.plans[serial].allocation.recipients().contains(key) {
+                    assert(pre.state.assigned.dom().contains(key));
+                }
+            }
+            assert forall|serial: nat| #[trigger] post.census.plans.dom().contains(serial) implies
+                post.census.plans[serial].enrolled(post.state.assigned) by {
+                let plan = pre.census.plans[serial];
+                assert(plan.enrolled(pre.state.assigned));
+                assert(!plan.allocation.recipients().contains(key));
+                assert forall|member: MemberKey| #[trigger] plan.allocation.recipients().contains(member) implies
+                    post.state.assigned.dom().contains(member) && plan.assigns(member, post.state.assigned[member]) by {
+                    assert(pre.state.assigned.dom().contains(member));
+                    assert(member != key);
+                }
+            }
+        }
 
         #[inductive(join_spent)]
         fn join_spent_inductive(pre: Self, post: Self, key: MemberKey, spent: MemberSpent, model: PendingModel) {}

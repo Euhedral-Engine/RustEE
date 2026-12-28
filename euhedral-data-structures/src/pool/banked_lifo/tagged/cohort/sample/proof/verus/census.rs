@@ -26,9 +26,10 @@ use crate::pool::banked_lifo::trusted::rejected_records::{
     RejectedKey, RejectedRecord, RejectedRow, rejected_lanes_match,
 };
 use crate::pool::banked_lifo::trusted::root_records::exact_debt;
-use crate::pool::banked_lifo::trusted::slot_actor_roster::{
-    HeadActorState, RosterInvariant, registered_roster,
+use crate::pool::banked_lifo::trusted::slot_actor_custody::{
+    RosterCustody, StoredRoster, head_actor_storage,
 };
+use crate::pool::banked_lifo::trusted::slot_actor_roster::{RosterInvariant, registered_roster};
 use crate::pool::banked_lifo::trusted::slot_actors::{
     ActorPhase, ParkedActors, RawActorRight, RawLane, SlotActor, SlotActorCatalog, members_of,
 };
@@ -198,6 +199,11 @@ impl CensusSource<'_> {
             observed.0.in_first_positions(observed.1.first_positions()),
             observed.0.complete(backing.1.0.value().rejected),
             observed.0.accounts_raw(backing.1.1.1.0.value()),
+            observed.0.accounts() == backing.1.1.1.1.0.value().accounts,
+            forall|index: nat| #[trigger] observed.0.installed().dom().contains(index)
+                ==> backing.1.1.1.1.0.value().identifies(observed.0.installed()[index].identity),
+            backing.1.1.1.1.0.value().retirements_at(Revision::of(observed.0.records())),
+            PredecessorCensus::witnessed_replacements(observed.1.ledger(), backing.1.1.1.1.0.value()),
             self.floor.is_some() ==> FreeIds::follows_floor(*self.floor.unwrap(), Revision::of(observed.0.records())),
             self.floor.is_some() ==> self.floor.unwrap().key() == self.floor.unwrap().value().revision,
             self.proposal.is_some() ==> observed.0.holds(*self.proposal.unwrap()),
@@ -316,7 +322,7 @@ impl CensusSource<'_> {
     }
 
     pub(in crate::pool::banked_lifo::tagged::cohort::sample) proof fn sample(
-        tracked &self, tracked held: &HeadActorState, head: (InstanceId, nat, InstanceId),
+        tracked &self, tracked storage: &head_actor_storage::Instance, tracked roster: &mut RosterCustody, head: (InstanceId, nat, InstanceId),
         capacity: u32, available: u32, tracked anchor: CensusAnchor,
         tracked debt: Option<&DebtCommitted>, tracked debt_credit: OpenInvariantCredit,
         tracked actor_credit: OpenInvariantCredit, tracked record_credit: OpenInvariantCredit,
@@ -351,15 +357,22 @@ impl CensusSource<'_> {
             self.rejected.is_some() ==> self.rejected.unwrap().instance_id() == self.backing.constant().1,
             self.proposal.is_some() ==> self.owns_proposal(*self.proposal.unwrap()),
             self.payment.is_some() ==> self.payment.unwrap().instance_id() == self.debts.constant().1,
-            held.0.id() == head.0 && held.0.capacity() == capacity,
-            registered_roster(held.0, head.1, head.2, held.1, held.2),
-            held.1.dom().len() == available,
+            old(roster).instance_id() == storage.id(), old(roster).roster().is_some(),
+            old(roster).covers(self.backing.constant().1, head.1, anchor.root().value().identity, anchor.root().value().publication),
+            ({
+                let held = old(roster).roster().unwrap();
+                &&& held.0.id() == head.0 && held.0.capacity() == capacity
+                &&& registered_roster(held.0, head.1, head.2, held.1, held.2)
+                &&& held.1.dom().len() == available
+            }),
             self.debts.namespace() != self.roster.namespace() && self.debts.namespace() != self.backing.namespace(),
             exact_debt(if debt.is_some() { Some(*debt.unwrap()) } else { None }, anchor.root().value(), self.debts.constant().1),
         ensures
+            *final(roster) == *old(roster),
             result.0.at(*self, head, capacity, available, anchor.root()),
             result.1 == applicant, applicant.is_some() ==> result.0.requester_free(applicant.unwrap(), capacity),
             result.0.observes_pin(pin),
+            result.0.ready_to_allocate() ==> result.0.witnessed_roles(capacity),
         opens_invariants self.pin_spaces(pin)
     {
         let tracked epochs = self.epochs.inventory();
@@ -368,6 +381,8 @@ impl CensusSource<'_> {
         let root = anchor.root();
         open_atomic_invariant_in_proof!(backing_credit => self.backing.inner() => backing => {
             BackingPred::opened(self.backing.constant(), &backing);
+            storage.current_root(roster, &backing, head.1, head.2, root.value().identity, root.value().publication);
+            let tracked held = storage.read(roster);
             self.read_pin(&backing, pin);
             open_atomic_invariant_in_proof!(actor_credit => self.roster.inner() => current => {
                 let tracked (proposals, predecessors) = self.read_records(&backing, &held.0, &current.1,
@@ -378,7 +393,7 @@ impl CensusSource<'_> {
                 returned = inspect_applicant(applicant, &held.0, &current.1, &backing,
                     memberships, proposals.records());
                 let tracked actors = RawLaneSnapshot::read(anchor, &held.0, &backing, &current.1, self.raw, self.rejected);
-                sampled = CohortCensus { epochs, head, root, actors, available: held.1.dom(), proposals, predecessors, outstanding, member, memberships };
+                sampled = CohortCensus { epochs, head, root, actors, available: held.1.actors().dom(), proposals, predecessors, outstanding, member, memberships };
                 reveal(CohortCensus::members_lane_free);
                 reveal(CohortCensus::holder_lane_free);
                 assert(sampled.proposal_positions_match(capacity));
@@ -395,6 +410,16 @@ impl CensusSource<'_> {
                 assert(sampled.members_lane_free());
                 assert(sampled.holder_lane_free(*self));
                 assert(sampled.at(*self, head, capacity, available, root));
+                if sampled.ready_to_allocate() {
+                    BackingPred::authenticate_roles(&backing, &held.0, &current.1);
+                    let book = backing.1.1.1.1.0.value();
+                    let ledger = backing.1.0.value();
+                    sampled.predecessors().project(root, sampled.records(), self.debts.constant());
+                    sampled.project_proposals(sampled.proposal_book(), capacity);
+                    assert(sampled.roles_at(book, ledger, capacity));
+                    assert(sampled.payments_at(*self, book));
+                    sampled.bill_records(*self, book, ledger, capacity);
+                }
             });
         });
         (sampled, returned)
@@ -449,13 +474,13 @@ proof fn inspect_applicant(
 impl CohortCensus {
     /// A candidate is not available and cannot be reserved from a full roster.
     proof fn confirm_roster(
-        self, tracked held: &HeadActorState, tracked parked: &ParkedActors,
+        self, tracked held: &StoredRoster, tracked parked: &ParkedActors,
         tracked candidate: Option<&SlotActor>, capacity: u32,
     )
         requires
-            self.parked() == parked.value(), self.available() == held.1.dom(),
+            self.parked() == parked.value(), self.available() == held.1.actors().dom(),
             held.0.capacity() == capacity, parked.instance_id() == held.0.id(),
-            registered_roster(held.0, self.head().1, self.head().2, held.1, held.2),
+            registered_roster(held.0, self.head().1, self.head().2, held.1.actors(), held.2),
             candidate.is_some() ==> candidate.unwrap().instance_id() == held.0.id()
                 && candidate.unwrap().value().can_sponsor_record(),
         ensures
@@ -464,12 +489,12 @@ impl CohortCensus {
             candidate.is_some() ==> self.available().len() < capacity
                 && !self.parked().dom().contains(candidate.unwrap().key()),
     {
-        held.0.project_roster(self.head().1, self.head().2, held.1, &held.2, parked);
+        held.0.project_roster(self.head().1, self.head().2, held.1.actors(), &held.2, parked);
         let actors = Set::<nat>::range(0, capacity as nat);
         range_set_properties(0nat, capacity as nat);
         assert forall|actor: nat| #[trigger] self.available().contains(actor)
             implies actors.contains(actor) by {
-            assert(held.1.dom().contains(actor));
+            assert(held.1.actors().dom().contains(actor));
             assert(actor < capacity);
         }
         if candidate.is_some() {

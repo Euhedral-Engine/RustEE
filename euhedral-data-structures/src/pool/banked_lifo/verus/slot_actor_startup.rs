@@ -25,6 +25,7 @@ pub(in crate::pool::banked_lifo) open spec fn fresh_permits(catalog: SlotActorCa
 
 pub(in crate::pool) tracked struct InitialHeadActors {
     tracked state: HeadActorState,
+    tracked closure: slot_actors::closures,
 }
 
 impl InitialHeadActors {
@@ -32,6 +33,9 @@ impl InitialHeadActors {
 
     pub(in crate::pool) closed spec fn bound(self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat) -> bool {
         &&& self.state.0.id() == catalog
+        &&& self.closure.instance_id() == catalog
+        &&& self.closure.key() == ordinal
+        &&& self.closure.value().is_none()
         &&& registered_roster(self.state.0, ordinal, selector, self.state.1, self.state.2)
         &&& self.state.1.dom().len() == size
         &&& records_order(self.state, ordinal, self.order())
@@ -59,24 +63,27 @@ impl InitialHeadActors {
     pub(in crate::pool::banked_lifo) proof fn new(
         tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
         tracked actors: HeadActors, tracked ticket: HeadRoster, tracked order: slot_actors::orders,
+        tracked closure: slot_actors::closures,
     ) -> (tracked initial: Self)
         requires registered_roster(*catalog, ordinal, selector, actors, ticket),
             order.instance_id() == catalog.id(), order.key() == ordinal,
+            closure.instance_id() == catalog.id(), closure.key() == ordinal, closure.value().is_none(),
         ensures initial.order() == order.value(),
             initial.bound(catalog.id(), ordinal, selector, actors.dom().len()), initial.capacity() == catalog.capacity(), initial.members() == actors.dom(),
     {
-        Self { state: (catalog.clone(), actors, ticket, order) }
+        Self { state: (catalog.clone(), actors, ticket, order), closure }
     }
 
     pub(in crate::pool::banked_lifo) proof fn into_state(tracked self, catalog: InstanceId, ordinal: nat, selector: InstanceId, size: nat)
-        -> (tracked state: HeadActorState)
+        -> (tracked result: (HeadActorState, slot_actors::closures))
         requires self.bound(catalog, ordinal, selector, size),
         ensures
-            state.0.id() == catalog, state.0.capacity() == self.capacity(),
-            registered_roster(state.0, ordinal, selector, state.1, state.2),
-            state.1.dom().len() == size, records_order(state, ordinal, self.order()),
+            result.1.instance_id() == catalog, result.1.key() == ordinal, result.1.value().is_none(),
+            result.0.0.id() == catalog, result.0.0.capacity() == self.capacity(),
+            registered_roster(result.0.0, ordinal, selector, result.0.1, result.0.2),
+            result.0.1.dom().len() == size, records_order(result.0, ordinal, self.order()),
     {
-        self.state
+        (self.state, self.closure)
     }
 }
 
@@ -143,7 +150,7 @@ impl RosterStartup {
 
     pub(in crate::pool::banked_lifo) proof fn bind(
         tracked &mut self, tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
-    ) -> (tracked result: (HeadRoster, slot_actors::orders))
+    ) -> (tracked result: (HeadRoster, slot_actors::orders, slot_actors::closures))
         requires old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
         ensures
             final(self).unbound(), final(self).catalog() == old(self).catalog(),
@@ -152,16 +159,18 @@ impl RosterStartup {
             result.0.instance_id() == catalog.id() && result.0.key() == ordinal,
             result.1.instance_id() == catalog.id() && result.1.key() == ordinal,
             result.1.value().len() == 0,
+            result.2.instance_id() == catalog.id(), result.2.key() == ordinal, result.2.value().is_none(),
             result.0.value() == HeadRosterValue::bound(selector, Set::empty()),
     {
         let tracked right = self.heads.remove(ordinal);
-        (catalog.bind_head(ordinal, selector, right), self.orders.tracked_remove(ordinal))
+        let tracked (Tracked(head), Tracked(closure)) = catalog.bind_head(ordinal, selector, right);
+        (head, self.orders.tracked_remove(ordinal), closure)
     }
 
     pub(in crate::pool::banked_lifo) proof fn install(
         tracked &mut self, tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
         tracked permits: Option<SlotActorPermits>, initial: Seq<u32>,
-    ) -> (tracked parked: (HeadActors, HeadRoster, slot_actors::orders))
+    ) -> (tracked parked: (HeadActors, HeadRoster, slot_actors::orders, slot_actors::closures))
         requires
             old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
             permits.is_some() ==> fresh_permits(*catalog, permits.unwrap()),
@@ -173,11 +182,12 @@ impl RosterStartup {
             old(self).access_state().advanced(final(self).access_state(), ordinal,
                 if permits.is_some() { catalog.capacity() as int } else { 0int }),
             registered_roster(*catalog, ordinal, selector, parked.0, parked.1),
+            parked.3.instance_id() == catalog.id(), parked.3.key() == ordinal, parked.3.value().is_none(),
             parked.2.instance_id() == catalog.id(), parked.2.key() == ordinal, parked.2.value() == initial,
             parked.0.dom() == if permits.is_some() { Set::<nat>::range(0, catalog.capacity() as nat) }
                 else { Set::<nat>::empty() },
     {
-        let tracked (ticket, order) = self.bind(catalog, ordinal, selector);
+        let tracked (ticket, order, closure) = self.bind(catalog, ordinal, selector);
         let tracked recorded = self.access.record_order(ordinal, order, initial);
         if initial.len() == 1 {
             assert(initial.drop_first() =~= order.value());
@@ -186,10 +196,10 @@ impl RosterStartup {
             let tracked (actors, rights) = permits.tracked_unwrap();
             let tracked res = catalog.park_initial_actors(ordinal, selector, actors.into_map(), rights.into_map(), ticket, &mut self.census, &mut self.access);
             vstd::set_lib::range_set_properties(0nat, catalog.capacity() as nat);
-            (res.0, res.1, recorded)
+            (res.0, res.1, recorded, closure)
         } else {
             assert(self.access.counts().insert(ordinal, 0nat) =~= self.access.counts());
-            (Map::tracked_empty(), ticket, recorded)
+            (Map::tracked_empty(), ticket, recorded, closure)
         }
     }
 

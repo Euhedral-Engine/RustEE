@@ -102,9 +102,10 @@ impl TaggedHead {
             cohort_valid(self.invariant@.constant(), state),
             state.0.hist().is_max_timestamp(anchor.root().key()),
             state.0.hist().value(anchor.root().key()) == word && word != UNINITIALIZED,
-            actors.0.id() == actors.1.instance_id() && actors.1.value().is_some(),
+            actors.0.id() == actors.1.instance_id() && actors.1.roster().is_some(),
+            actors.1.covers(self.backing_id(), self.actor_registration().1, anchor.root().value().identity, anchor.root().value().publication),
             {
-                let held = actors.1.value().unwrap();
+                let held = actors.1.roster().unwrap();
                 &&& held.0.id() == self.actor_registration().0 && held.0.capacity() == self.capacity()
                 &&& registered_roster(held.0, self.actor_registration().1, self.history_id(), held.1, held.2)
                 &&& state.1.0.0.value().is_some()
@@ -114,7 +115,7 @@ impl TaggedHead {
         ensures
             sampled.2 == applicant, applicant.is_some() ==> sampled.1.requester_free(applicant.unwrap(), self.capacity()),
             sampled.0.0 == actors.0 && sampled.0.1.instance_id() == actors.1.instance_id(),
-            sampled.0.1.value() == actors.1.value(),
+            sampled.0.1 == actors.1,
             {
                 let encoding = cohort_encoding(self.capacity());
                 let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
@@ -123,16 +124,15 @@ impl TaggedHead {
                     && sampled.1.at(source, head, self.capacity(), pair.0, anchor.root())
             },
             sampled.1.observes_pin(pin),
+            sampled.1.ready_to_allocate() ==> sampled.1.witnessed_roles(self.capacity()),
         opens_invariants source.pin_spaces(pin)
     {
         let pair = sampled_availability(self.invariant@.constant(), state, word, anchor.root().key());
         let head = (self.actor_registration().0, self.actor_registration().1, self.history_id());
         let tracked (storage, mut roster) = actors;
-        let tracked available = storage.take(roster.value().unwrap(), &mut roster);
         let tracked commit = if debt.is_some() { Some(debt.tracked_borrow()) } else { None };
-        let tracked census = source.sample(&available, head, self.capacity(), pair.0, anchor,
+        let tracked census = source.sample(&storage, &mut roster, head, self.capacity(), pair.0, anchor,
             commit, debt_credit, actor_credit, record_credit, epoch_credit, backing_credit, applicant, pin);
-        storage.put(available, &mut roster, available);
         ((storage, roster), census.0, census.1)
     }
 }

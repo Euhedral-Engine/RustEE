@@ -10,12 +10,14 @@ use super::active_chain::{RootChain, RootEffect};
 use super::backings::{MemberId, MemberKey};
 use super::root_records::CohortAction;
 use super::slot_actor_custody::HeldActors;
+use super::slot_actors::{ClosingRole, SlotActorCatalog, slot_actors};
 use super::slot_actors::{
     DirectRight, EnrolledActors, HeadActorState, HeadActors, RosterAccess, RosterInvariant,
     RosterState, actors_accounted, records_order, registered_roster,
 };
 use super::tagged_actors::{SlotActors, reserved};
 use super::{ActorPhase, RawActorRight, SlotActor};
+use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::tokens::InstanceId;
 
 verus! {
@@ -155,6 +157,188 @@ impl CohortActorEffect {
             &&& actors_accounted(catalog, capacity, ActorPhase::for_member(root.drain.unwrap().1.key()), actors)
         }
     }
+
+    pub(in crate::pool::banked_lifo) open spec fn appointed_as(
+        ordinal: nat, actor: nat, member: MemberKey, root: Option<((InstanceId, nat), usize, (nat, ThreadView))>,
+    ) -> ActorPhase {
+        match root {
+            Some((publication, index, clock)) => ActorPhase::Closing(ClosingRole {
+                clock, head: ordinal, actor, publication, index, member,
+            }),
+            None => ActorPhase::for_member(member),
+        }
+    }
+
+    /// A drain keeps one actor in charge until a successful clear. All
+    /// remaining actors retain their ordinary enrolled rights.
+    pub(in crate::pool::banked_lifo) open spec fn drain_grant(
+        catalog: InstanceId, capacity: u32, ordinal: nat, member: MemberKey, actors: HeadActors,
+        root: Option<((InstanceId, nat), usize, (nat, ThreadView))>,
+    ) -> bool {
+        forall|id: nat| #[trigger] actors.dom().contains(id) ==> {
+            let (actor, raw) = actors[id];
+            let selected = if id == actors.dom().choose() { root } else { None };
+            &&& id < capacity
+            &&& actor.key() == id && actor.instance_id() == catalog
+            &&& actor.value() == Self::appointed_as(ordinal, id, member, selected)
+            &&& raw.key() == id && raw.instance_id() == catalog && raw.value().is_none()
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn for_appointment(
+        self, action: CohortAction, catalog: InstanceId, capacity: u32, ordinal: nat, root: RootEffect,
+        available: nat, prior_access: Option<RosterAccess>, slot: u32, closing: Option<((InstanceId, nat), usize, (nat, ThreadView))>,
+    ) -> bool {
+        &&& self.describes_grant(action, catalog, capacity, ordinal, root, available, prior_access, closing)
+        &&& action == CohortAction::Push ==> prior_access.unwrap().installed(self.access.unwrap(), ordinal, slot)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn project_appointment(
+        self, action: CohortAction, catalog: InstanceId, capacity: u32, ordinal: nat, root: RootEffect,
+        available: nat, prior_access: Option<RosterAccess>, slot: u32, closing: Option<((InstanceId, nat), usize, (nat, ThreadView))>,
+    )
+        requires self.for_appointment(action, catalog, capacity, ordinal, root, available, prior_access, slot, closing),
+        ensures
+            self.describes_grant(action, catalog, capacity, ordinal, root, available, prior_access, closing),
+            closing.is_none() ==> self.for_transition(action, catalog, capacity, ordinal, root, available, prior_access, slot),
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn ordinary(
+        self, action: CohortAction, catalog: InstanceId, capacity: u32, ordinal: nat, root: RootEffect,
+        available: nat, prior_access: Option<RosterAccess>, slot: u32,
+    )
+        requires self.for_transition(action, catalog, capacity, ordinal, root, available, prior_access, slot),
+        ensures self.for_appointment(action, catalog, capacity, ordinal, root, available, prior_access, slot, None),
+    {}
+
+    proof fn appoint_actor(
+        tracked catalog: &SlotActorCatalog, tracked actor: SlotActor, tracked closure: slot_actors::closures,
+        member: MemberKey, publication: (InstanceId, nat), index: usize, clock: (nat, ThreadView),
+    ) -> (tracked changed: (SlotActor, slot_actors::closures, slot_actors::custodians))
+        requires
+            actor.instance_id() == catalog.id(), actor.value() == ActorPhase::for_member(member),
+            closure.instance_id() == catalog.id(), closure.value().is_none(),
+        ensures
+            changed.0.instance_id() == catalog.id(), changed.0.key() == actor.key(),
+            changed.0.value() == Self::appointed_as(closure.key(), actor.key(), member, Some((publication, index, clock))),
+            changed.1.instance_id() == catalog.id(), changed.1.key() == closure.key(),
+            changed.1.value() == Some(changed.2.value()),
+            changed.2.instance_id() == catalog.id(), changed.2.key() == closure.key(),
+            changed.2.value() == (ClosingRole { clock, head: closure.key(), actor: actor.key(), publication, index, member }),
+    {
+        let role = ClosingRole { clock, head: closure.key(), actor: actor.key(), publication, index, member };
+        let tracked (Tracked(next), Tracked(mark), Tracked(custody)) = catalog.appoint(role, actor, closure);
+        (next, mark, custody)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn appoint(
+        tracked self, tracked catalog: &SlotActorCatalog, tracked closure: slot_actors::closures,
+        action: CohortAction, root: RootEffect, available: nat, prior_access: Option<RosterAccess>, slot: u32,
+        publication: (InstanceId, nat), index: usize, clock: (nat, ThreadView),
+    ) -> (tracked changed: (Self, slot_actors::closures, slot_actors::custodians))
+        requires
+            matches!(action, CohortAction::Admit | CohortAction::Drain), available > 0,
+            closure.instance_id() == catalog.id(), closure.value().is_none(),
+            self.for_transition(action, catalog.id(), catalog.capacity(), closure.key(), root, available, prior_access, slot),
+        ensures
+            changed.0.for_appointment(action, catalog.id(), catalog.capacity(), closure.key(), root,
+                available, prior_access, slot, Some((publication, index, clock))),
+            changed.1.instance_id() == catalog.id(), changed.1.key() == closure.key(),
+            changed.1.value() == Some(changed.2.value()),
+            changed.2.instance_id() == catalog.id(), changed.2.key() == closure.key(),
+            changed.2.value().head == closure.key(), changed.2.value().publication == publication,
+            changed.2.value().index == index, changed.2.value().clock == clock,
+            changed.2.value().member == if action == CohortAction::Admit {
+                root.pop.unwrap().1.key()
+            } else { root.drain.unwrap().1.key() },
+    {
+        let tracked mut granted = self;
+        if action == CohortAction::Admit {
+            let key = root.pop.unwrap().1.key();
+            let tracked (actor, idle) = granted.member.tracked_unwrap();
+            let tracked (promoted, mark, custody) =
+                Self::appoint_actor(catalog, actor, closure, key, publication, index, clock);
+            granted.member = Some((promoted, idle));
+            (granted, mark, custody)
+        } else {
+            let key = root.drain.unwrap().1.key();
+            let tracked mut slots = granted.drain.tracked_unwrap();
+            let ghost original = slots;
+            let id = slots.dom().choose();
+            assert(slots.dom().contains(id));
+            let tracked (actor, idle) = slots.tracked_remove(id);
+            let tracked (promoted, mark, custody) =
+                Self::appoint_actor(catalog, actor, closure, key, publication, index, clock);
+            slots.tracked_insert(id, (promoted, idle));
+            assert(slots.dom() =~= original.dom());
+            assert(Self::drain_grant(catalog.id(), catalog.capacity(), closure.key(), key, slots, Some((publication, index, clock)))) by {
+                assert forall|which: nat| #[trigger] slots.dom().contains(which) implies {
+                    let item = slots[which].0;
+                    &&& item.key() == which && item.instance_id() == catalog.id() && which < catalog.capacity()
+                    &&& item.value() == Self::appointed_as(closure.key(), which, key,
+                        if which == id { Some((publication, index, clock)) } else { None })
+                    &&& slots[which].1 == original[which].1
+                } by {
+                    assert(original.dom().contains(which));
+                    if which != id { assert(slots[which] == original[which]); }
+                }
+            }
+            granted.drain = Some(slots);
+            (granted, mark, custody)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn describes_grant(
+        self, action: CohortAction, catalog: InstanceId, capacity: u32, ordinal: nat, root: RootEffect, available: nat,
+        prior_access: Option<RosterAccess>, closing: Option<((InstanceId, nat), usize, (nat, ThreadView))>,
+    ) -> bool {
+        &&& self.actor.is_none() && self.idle.is_none()
+        &&& self.access.is_some() == prior_access.is_some()
+        &&& self.direct.is_some() == self.member.is_some()
+        &&& self.member.is_some() == (action == CohortAction::Admit)
+        &&& self.drain.is_some() == (action == CohortAction::Drain)
+        &&& match action {
+            CohortAction::Push => {
+                let prior = prior_access.unwrap();
+                &&& prior.advanced(self.access.unwrap(), ordinal, 1int)
+                &&& prior.private() ==> prior.count(ordinal) == available
+            },
+            CohortAction::Admit => {
+                let prior = prior_access.unwrap();
+                &&& prior.private() ==> prior.count(ordinal) == available && prior.count(ordinal) > 0
+                &&& prior.advanced(self.access.unwrap(), ordinal, -1int)
+            },
+            CohortAction::Drain => {
+                let prior = prior_access.unwrap();
+                &&& prior.private() ==> prior.count(ordinal) == available
+                &&& prior.private() ==> prior.order(ordinal) == root.drain.unwrap().0.order()
+                &&& prior.scoped() ==> self.access.unwrap().observation().prior[ordinal] == root.drain.unwrap().0.order()
+                &&& prior.advanced(self.access.unwrap(), ordinal, -(available as int))
+            },
+            _ => self.access == prior_access,
+        }
+        &&& (self.member.is_none() && self.drain.is_none()) ==> {
+            self.enrolled.is_none() || self.enrolled.unwrap().0 == self.enrolled.unwrap().1
+        }
+        &&& self.member.is_some() ==> {
+            let (actor, idle) = self.member.unwrap();
+            &&& self.direct.unwrap().instance_id() == catalog && self.direct.unwrap().element() == actor.key()
+            &&& actor.key() < capacity
+            &&& actor.instance_id() == catalog && actor.value() == Self::appointed_as(ordinal, actor.key(), root.pop.unwrap().1.key(), closing)
+            &&& idle.instance_id() == catalog && idle.key() == actor.key() && idle.value().is_none()
+            &&& self.enrolled.is_some() && self.enrolled.unwrap().1
+                == self.enrolled.unwrap().0.insert(actor.key(), root.pop.unwrap().1.key())
+            &&& !self.enrolled.unwrap().0.dom().contains(actor.key())
+        }
+        &&& self.drain.is_some() ==> {
+            let actors = self.drain.unwrap();
+            &&& self.enrolled.is_some() && self.enrolled.unwrap().1 == self.enrolled.unwrap().0.union_prefer_right(
+                Map::new(actors.dom(), |_id: nat| root.drain.unwrap().1.key()))
+            &&& actors.dom().len() == available
+            &&& actors.dom().disjoint(self.enrolled.unwrap().0.dom())
+            &&& Self::drain_grant(catalog, capacity, ordinal, root.drain.unwrap().1.key(), actors, closing)
+        }
+    }
 }
 
 pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
@@ -176,9 +360,9 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
         matches!(action, CohortAction::Admit | CohortAction::Drain) ==> old(enrolled).instance_id() == registration.0,
         edit.accepts(action, registration.0, encoding.capacity(), slot, raw, head_ns, backing_ns),
         actors.0.id() == registration.2 && actors.1.instance_id() == registration.2,
-        actors.1.value().is_some(),
+        actors.1.roster().is_some(), actors.1.lease().is_none(),
         ({
-            let held = actors.1.value().unwrap();
+            let held = actors.1.roster().unwrap();
             &&& held.0.id() == registration.0 && held.0.capacity() == encoding.capacity()
             &&& registered_roster(held.0, registration.1, selector, held.1, held.2)
             &&& records_order(held, registration.1, prior_chain.available_order())
@@ -198,9 +382,10 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
         },
     ensures
         moved.0.0 == actors.0 && moved.0.1.instance_id() == registration.2,
-        moved.0.1.value().is_some(),
+        moved.0.1.roster().is_some(), moved.0.1.lease().is_none(),
+        moved.0.1.closure() == actors.1.closure(),
         ({
-            let held = moved.0.1.value().unwrap();
+            let held = moved.0.1.roster().unwrap();
             &&& held.0.id() == registration.0 && held.0.capacity() == encoding.capacity()
             &&& registered_roster(held.0, registration.1, selector, held.1, held.2)
             &&& records_order(held, registration.1, updated.available_order())
@@ -223,13 +408,13 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
             Some((actor, idle))
         } else { None };
         let tracked (storage, mut roster) = actors;
-        let tracked held = storage.take(roster.value().unwrap(), &mut roster);
+        let tracked (held, closure) = storage.take(&mut roster);
         let tracked applied;
         open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
             applied = apply_cohort_actors(action, registration.1, selector, slot, root, prior_chain.available_order(), updated.available_order(), held, &mut ledger, incoming, enrolled, access);
         });
         let tracked (now, effects) = applied;
-        storage.put(now, &mut roster, now);
+        storage.put(&mut roster, now, closure);
         ((storage, roster), effects)
     } else {
         (actors, CohortActorEffect::unchanged(edit))

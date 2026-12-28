@@ -28,7 +28,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::trusted::ActorPhase;
 #[cfg(verus_keep_ghost)]
-use super::trusted::cohort_actors::CohortActorEdit;
+use super::trusted::cohort_actors::{CohortActorEdit, CohortActorEffect};
 #[cfg(verus_keep_ghost)]
 use super::trusted::slot_actors::{
     DirectRight, HeadActors, RosterAccess, RosterInvariant, actors_accounted,
@@ -113,7 +113,11 @@ impl BankedLifo {
                         &&& receipt@.3.unwrap().element() == actor.key()
                         &&& actor.key() < self.capacity()
                         &&& actor.instance_id() == catalog
-                        &&& actor.value() == ActorPhase::for_member(member.key())
+                        &&& actor.value() == CohortActorEffect::appointed_as(
+                            head.fast.tagged.actor_registration().1, actor.key(), member.key(),
+                            if after.0 == 0 && identity.is_some() {
+                                Some((identity.unwrap(), prior.1, (following.key(), following.value().view)))
+                            } else { None })
                         &&& idle.instance_id() == catalog && idle.key() == actor.key() && idle.value().is_none()
                     }
                     &&& member.instance_id() == self.backing_id()
@@ -163,14 +167,17 @@ impl BankedLifo {
         let result = {
             proof_with! { Tracked(view), Tracked(None), Tracked(None), Tracked(None), Ghost(prior), Ghost(following),
             Ghost(CohortAction::Admit), Tracked(edit), Tracked(backing), Tracked(debts),
-            Tracked(None), Tracked(None), Tracked(actor_edit), Tracked(None), Tracked(None) => Tracked(changed) }
+            Tracked(None), Tracked(None), Tracked(actor_edit), Tracked(None), Tracked(None), Tracked(None) => Tracked(changed) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {
             if result.is_ok() {
-                changed.8.project_transition(CohortAction::Admit, self.slot_actor_id(), self.capacity(),
+                let current = changed.0.roots.unwrap().1;
+                changed.8.project_appointment(CohortAction::Admit, self.slot_actor_id(), self.capacity(),
                     head.fast.tagged.actor_registration().1, changed.4.unwrap(), prior.0 as nat, prior_access,
-                    changed.0.roots.unwrap().1.value().tip.0);
+                    changed.0.roots.unwrap().1.value().tip.0, if prior.0 == 1 && current.value().identity.is_some() {
+                        Some((current.value().identity.unwrap(), prior.1, (current.key(), current.value().view)))
+                    } else { None });
             }
             let tracked member = if changed.4.is_some() { changed.4.tracked_unwrap().pop } else { None };
             access.put_back(changed.8.access.tracked_unwrap());
@@ -241,8 +248,10 @@ impl BankedLifo {
                     &&& held.key() == (MemberKey { epoch: epoch.identity, pending: epoch.pending, member: MemberId::Drain })
                     &&& matches_admission(held, previous.value(), finished, prior.0 as u64)
                     &&& receipt@.2.unwrap().dom().len() == prior.0
-                    &&& actors_accounted(self.slot_actor_id(), self.capacity(),
-                        ActorPhase::for_member(held.key()), receipt@.2.unwrap())
+                    &&& CohortActorEffect::drain_grant(self.slot_actor_id(), self.capacity(), tagged.actor_registration().1,
+                        held.key(), receipt@.2.unwrap(), if following.value().identity.is_some() {
+                            Some((following.value().identity.unwrap(), prior.1, (following.key(), following.value().view)))
+                        } else { None })
                     &&& previous.value().describes_debt(tagged.cohort_loc())
                     &&& following.value().describes_debt(tagged.cohort_loc())
                     &&& following.value().debt == previous.value().debt
@@ -287,14 +296,17 @@ impl BankedLifo {
         let result = {
             proof_with! { Tracked(view), Tracked(None), Tracked(None), Tracked(None), Ghost(prior), Ghost(following),
             Ghost(CohortAction::Drain), Tracked(edit), Tracked(backing), Tracked(debts),
-            Tracked(None), Tracked(None), Tracked(actor_edit), Tracked(None), Tracked(None) => Tracked(changed) }
+            Tracked(None), Tracked(None), Tracked(actor_edit), Tracked(None), Tracked(None), Tracked(None) => Tracked(changed) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {
             if result.is_ok() {
-                changed.8.project_transition(CohortAction::Drain, self.slot_actor_id(), self.capacity(),
+                let current = changed.0.roots.unwrap().1;
+                changed.8.project_appointment(CohortAction::Drain, self.slot_actor_id(), self.capacity(),
                     head.fast.tagged.actor_registration().1, changed.4.unwrap(), prior.0 as nat, prior_access,
-                    changed.0.roots.unwrap().1.value().tip.0);
+                    changed.0.roots.unwrap().1.value().tip.0, if current.value().identity.is_some() {
+                        Some((current.value().identity.unwrap(), prior.1, (current.key(), current.value().view)))
+                    } else { None });
             }
             let tracked drain = if changed.4.is_some() { changed.4.tracked_unwrap().drain } else { None };
             access.put_back(changed.8.access.tracked_unwrap());

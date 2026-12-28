@@ -1,6 +1,7 @@
 // verus: proven
 //! Affine actor permits for bounded pool operations.
 
+use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
@@ -28,7 +29,9 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     orders,
     private_order,
     last_seen,
-    joined_order
+    joined_order,
+    closures,
+    custodians
 });
 
 verus! {
@@ -187,11 +190,22 @@ pub open spec fn add<K>(base: Balance<K>, delta: Balance<K>) -> Balance<K> {
     |key: K| base(key) + delta(key)
 }
 
+/// The last member keeps its position until the selector leaves this root.
+pub ghost struct ClosingRole {
+    pub clock: (nat, ThreadView),
+    pub head: nat,
+    pub actor: nat,
+    pub publication: (InstanceId, nat),
+    pub index: usize,
+    pub member: MemberKey,
+}
+
 pub ghost enum ActorPhase {
     Outside(u32),
     Reserved(u32),
     Available(nat),
     Enrolled(MemberKey),
+    Closing(ClosingRole),
     /// A member whose record was exchanged for an epoch pin: it holds no counted record.
     Direct(MemberKey),
     Detached(nat, InstanceId, nat),
@@ -262,7 +276,21 @@ impl ActorPhase {
     }
 
     pub open spec fn can_pay_debt(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _))
+        matches!(self, Self::Reserved(_) | Self::Enrolled(_) | Self::Closing(_) | Self::Direct(_) | Self::Detached(_, _, _))
+    }
+
+    pub open spec fn enrolled_as(self, key: MemberKey) -> bool {
+        match self {
+            Self::Closing(role) => role.member == key,
+            _ => self == Self::for_member(key),
+        }
+    }
+
+    pub open spec fn may_pay(self, publication: (InstanceId, nat)) -> bool {
+        match self {
+            Self::Closing(role) => role.publication == publication,
+            _ => self.can_pay_debt(),
+        }
     }
 
     pub open spec fn can_hold_pin(self) -> bool {
@@ -272,7 +300,7 @@ impl ActorPhase {
     pub open spec fn in_range(self, capacity: u32) -> bool {
         match self {
             Self::Outside(slot) | Self::Reserved(slot) | Self::Returning(slot) => slot < capacity,
-            Self::Available(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _) => true,
+            Self::Available(_) | Self::Enrolled(_) | Self::Closing(_) | Self::Direct(_) | Self::Detached(_, _, _) => true,
         }
     }
 }
@@ -300,6 +328,10 @@ tokenized_state_machine! {
             pub head_count: nat,
             #[sharding(map)]
             pub heads: Map<nat, HeadRosterValue>,
+            #[sharding(map)]
+            pub closures: Map<nat, Option<ClosingRole>>,
+            #[sharding(map)]
+            pub custodians: Map<nat, ClosingRole>,
             #[sharding(variable)]
             pub raw_lanes: Map<nat, RawLane>,
             #[sharding(option)]
@@ -343,6 +375,7 @@ tokenized_state_machine! {
             &&& forall|actor: nat| #[trigger] self.actors.dom().contains(actor) ==> {
                 &&& self.suspended.contains(actor) ==> (self.actors[actor] is Reserved)
                 &&& self.direct_rights.contains(actor) == match self.actors[actor] {
+                    ActorPhase::Closing(role) => matches!(role.member.member, MemberId::Pop(_)),
                     ActorPhase::Enrolled(key) | ActorPhase::Direct(key) => matches!(key.member, MemberId::Pop(_)),
                     _ => self.suspended.contains(actor),
                 }
@@ -374,10 +407,10 @@ tokenized_state_machine! {
             &&& self.enrolled.dom().subset_of(self.actors.dom())
             &&& forall|id: nat| #[trigger] self.actors.dom().contains(id) ==> {
                 &&& self.enrolled.dom().contains(id) == match self.actors[id] {
-                    ActorPhase::Enrolled(_) => true,
+                    ActorPhase::Enrolled(_) | ActorPhase::Closing(_) => true,
                     _ => false,
                 }
-                &&& self.enrolled.dom().contains(id) ==> self.actors[id] == ActorPhase::for_member(self.enrolled[id])
+                &&& self.enrolled.dom().contains(id) ==> self.actors[id].enrolled_as(self.enrolled[id])
             }
         }
 
@@ -449,6 +482,8 @@ tokenized_state_machine! {
                 init head_count = head_count;
                 init heads = Map::new(Set::<nat>::range(0, head_count), |_head: nat| HeadRosterValue::unbound());
                 init capacity = capacity;
+                init closures = Map::empty();
+                init custodians = Map::empty();
                 init parked = Map::empty();
                 init enrolled = Map::empty();
                 init actors = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| ActorPhase::Outside(actor as u32));
@@ -479,6 +514,109 @@ tokenized_state_machine! {
             bind_head(head: nat, selector: InstanceId) {
                 remove heads -= [head => HeadRosterValue::unbound()];
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                add closures += [head => None];
+            }
+        }
+
+        #[invariant]
+        pub fn closure_custody(&self) -> bool {
+            &&& self.custodians.dom().subset_of(self.closures.dom())
+            &&& self.closures.dom().subset_of(self.heads.dom())
+            &&& forall|head: nat| #[trigger] self.closures.dom().contains(head) ==> {
+                &&& self.heads[head].selector.is_some()
+                &&& self.closures[head] == self.custodians.get(head)
+                &&& self.closures[head].is_some() ==> {
+                    let role = self.closures[head].unwrap();
+                    &&& role.head == head
+                    &&& self.actors.get(role.actor) == Some(ActorPhase::Closing(role))
+                }
+            }
+        }
+
+        transition! {
+            appoint(role: ClosingRole) {
+                remove closures -= [role.head => None];
+                add closures += [role.head => Some(role)];
+                add custodians += [role.head => role];
+                remove actors -= [role.actor => ActorPhase::for_member(role.member)];
+                add actors += [role.actor => ActorPhase::Closing(role)];
+            }
+        }
+
+        transition! {
+            vacate(role: ClosingRole) {
+                remove closures -= [role.head => Some(role)];
+                add closures += [role.head => None];
+                remove custodians -= [role.head => role];
+            }
+        }
+
+        transition! {
+            resume(role: ClosingRole, current: Option<ClosingRole>) {
+                have closures >= [role.head => current];
+                require(current != Some(role));
+                remove actors -= [role.actor => ActorPhase::Closing(role)];
+                add actors += [role.actor => ActorPhase::for_member(role.member)];
+            }
+        }
+
+        property! {
+            registered_closer(head: nat, current: Option<ClosingRole>, role: ClosingRole) {
+                have closures >= [head => current];
+                have custodians >= [head => role];
+                assert(current == Some(role));
+            }
+        }
+
+        property! {
+            custodian_scope(role: ClosingRole) {
+                have custodians >= [role.head => role];
+                assert(role.actor < pre.capacity);
+                assert(!pre.parked.dom().contains(role.actor));
+                assert(pre.enrolled.get(role.actor) == Some(role.member));
+                assert(!pre.raw_lanes.dom().contains(role.actor));
+            }
+        }
+
+        property! {
+            same_custodian(left: ClosingRole, right: ClosingRole) {
+                have custodians >= [left.head => left];
+                have custodians >= [right.head => right];
+                require(left.actor == right.actor);
+                assert(left == right);
+            }
+        }
+
+        property! {
+            custodian_phase(role: ClosingRole, phase: ActorPhase) {
+                have custodians >= [role.head => role];
+                have actors >= [role.actor => phase];
+                assert(phase == ActorPhase::Closing(role));
+            }
+        }
+
+        #[inductive(appoint)]
+        fn appoint_inductive(pre: Self, post: Self, role: ClosingRole) {
+            assert(!pre.custodians.dom().contains(role.head));
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.closures.dom() =~= pre.closures.dom());
+        }
+
+        #[inductive(vacate)]
+        fn vacate_inductive(pre: Self, post: Self, role: ClosingRole) {
+            assert(post.closures.dom() =~= pre.closures.dom());
+        }
+
+        #[inductive(resume)]
+        fn resume_inductive(pre: Self, post: Self, role: ClosingRole, current: Option<ClosingRole>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert forall|head: nat| #[trigger] post.closures.dom().contains(head) && post.closures[head].is_some()
+                implies post.closures[head].unwrap().actor != role.actor by {
+                let other = pre.closures[head].unwrap();
+                if other.actor == role.actor {
+                    assert(pre.actors.get(role.actor) == Some(ActorPhase::Closing(other)));
+                    assert(other == role);
+                }
             }
         }
 
@@ -1133,6 +1271,14 @@ tokenized_state_machine! {
         }
 
         property! {
+            in_roster(actor: nat, head: nat, value: HeadRosterValue) {
+                have actors >= [actor => ActorPhase::Available(head)];
+                have heads >= [head => value];
+                assert(value.members.contains(actor));
+            }
+        }
+
+        property! {
             available_at(actor: nat, head: nat) {
                 have actors >= [actor => ActorPhase::Available(head)];
                 assert(pre.parked.get(actor) == Some(head));
@@ -1163,6 +1309,7 @@ tokenized_state_machine! {
 
         #[inductive(bind_head)]
         fn bind_head_inductive(pre: Self, post: Self, head: nat, selector: InstanceId) {
+            assert(!pre.closures.dom().contains(head));
             assert(post.heads.dom() =~= pre.heads.dom());
         }
 
@@ -1412,6 +1559,53 @@ tokenized_state_machine! {
 verus! {
 
 pub(in crate::pool) type SlotActor = slot_actors::actors;
+
+/// The original member is unavailable to other operations while its
+/// selected publication is still closed. A helper can clear it first.
+impl slot_actors::actors {
+    pub(in crate::pool::banked_lifo) open spec fn after_clear(self, restored: Self) -> bool {
+        match self.value() {
+            ActorPhase::Closing(role) => {
+                &&& restored.instance_id() == self.instance_id() && restored.key() == self.key()
+                &&& restored.value() == ActorPhase::for_member(role.member)
+            },
+            _ => restored == self,
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn clearable(
+        self, head: nat, index: usize, publication: Option<(InstanceId, nat)>, entered: ThreadView,
+    ) -> bool {
+        match self.value() {
+            ActorPhase::Closing(role) => {
+                &&& role.head == head && role.actor == self.key() && role.index == index
+                &&& publication == Some(role.publication) && entered.contains(role.clock.1)
+            },
+            _ => self.value().can_pay_debt(),
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn resume_after_clear(
+        tracked self, tracked catalog: &SlotActorCatalog, tracked current: &slot_actors::closures,
+    ) -> (tracked restored: Self)
+        requires
+            self.instance_id() == catalog.id(), current.instance_id() == catalog.id(),
+            match self.value() {
+                ActorPhase::Closing(role) => role.head == current.key() && role.actor == self.key()
+                    && current.value() != Some(role),
+                _ => self.value().can_pay_debt(),
+            },
+        ensures
+            self.after_clear(restored), restored.instance_id() == catalog.id(), restored.key() == self.key(),
+            restored.value().can_pay_debt(), !(restored.value() is Closing),
+    {
+        match self.value() {
+            ActorPhase::Closing(role) => catalog.resume(role, current.value(), self, current),
+            _ => self,
+        }
+    }
+}
+
 pub(in crate::pool::banked_lifo) type DirectRight = slot_actors::direct_rights;
 pub(in crate::pool::banked_lifo) type SuspendedPin = slot_actors::suspended;
 pub(in crate::pool) type RawActorRight = slot_actors::raw_rights;

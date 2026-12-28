@@ -14,6 +14,7 @@ use crate::pool::banked_lifo::trusted::root_records::{
 use crate::pool::banked_lifo::trusted::slot_actors::{records_order, registered_roster};
 use crate::pool::banked_lifo::trusted::{CohortRoots, EpochRegistration};
 use crate::pool::banked_lifo::word::UNINITIALIZED;
+use crate::pool::trusted::history::last_of;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, store_insert_history};
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
@@ -30,9 +31,11 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn preserve_selector(
         before.0.1.1.0.1 == after.0.1.1.0.1,
         before.0.1.1.1.value().inline_tip == after.0.1.1.1.value().inline_tip,
         cohort_valid(key, after.0.1), after.0.1.1.0.1.value().is_some(),
-        after.1.0.id() == key.16.2, after.1.1.instance_id() == key.16.2, after.1.1.value().is_some(),
+        after.1.0.id() == key.16.2, after.1.1.instance_id() == key.16.2, after.1.1.roster().is_some(),
+        after.1.1.closing_at(after.0.1.0, cohort_encoding(key.2), last_of(after.0.1.0, key.8)),
+        after.1.1.covers(key.13, key.16.1, after.0.1.1.1.value().root, after.0.1.1.1.value().publication()),
         {
-            let actors = after.1.1.value().unwrap();
+            let actors = after.1.1.roster().unwrap();
             &&& actors.0.id() == key.16.0 && actors.0.capacity() == key.2
             &&& registered_roster(actors.0, key.16.1, key.4, actors.1, actors.2)
             &&& records_order(actors, key.16.1, after.0.1.1.0.0.value().unwrap().available_order())
@@ -79,6 +82,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn publish_comparison(
         step.store_message_view.contains_strict(step.load_message_view),
     ensures
         cohort_valid(key, (*after, *final(held))),
+        last_of(*after, key.8) == step.load_timestamp + 1,
         final(held).0 == old(held).0,
         final(held).1.instance_id() == roots.id(),
         final(held).1.value() == (CohortRecords { messages: final(held).1.value().messages, ..old(held).1.value() }),

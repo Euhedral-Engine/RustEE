@@ -62,7 +62,7 @@ impl RootRetirement {
     pub closed spec fn matches_position(self, position: FirstPosition) -> bool {
         &&& self.debited()
         &&& position.actor == self.sponsor
-        &&& position.kind == FirstPositionKind::Retiring(self.principal)
+        &&& position.kind == FirstPositionKind::Retiring(self.principal, self.publication())
         &&& position.occupation == self.decrement.subject.1.binding.occupation
         &&& 0 < self.principal <= self.released <= self.decrement.before
         &&& self.returned.is_some() == (self.decrement.before == self.released)
@@ -74,7 +74,7 @@ impl RootRetirement {
         ensures
             self.debited(),
             position.occupation == self.occupation(),
-            position.kind == FirstPositionKind::Retiring(self.amount()),
+            position.kind == FirstPositionKind::Retiring(self.amount(), self.publication()),
             self.principal() == CountDebit::structural(self.publication(), self.amount()),
             self.returned_at().is_some() ==> self.occupation().returned_by(self.returned_at().unwrap()),
     {}
