@@ -37,6 +37,8 @@ pub(super) type ReleaseRegistry = ();
 pub(super) mod ownership;
 
 mod flag;
+#[cfg(not(verus_keep_ghost))]
+pub(super) use flag::ClaimCursor;
 #[cfg(verus_keep_ghost)]
 pub use flag::{ClaimCursor, Previous as PreviousRelease, ReleaseValue};
 mod guard;

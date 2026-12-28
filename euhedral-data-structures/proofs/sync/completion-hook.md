@@ -92,48 +92,55 @@ and write at the next timestamp after its read. Its write is therefore
 strictly later than the previous call's write, so it returns false. No
 other caller has to finish in between.
 
-The [verified client](../../tests/unit/sync/completion_hook/publication.rs)
-constructs an unshared [`UnsharedHook`](../../src/sync/completion_hook/registration.rs),
-calls `fire_first`, and then repeats `fire` on the returned shared `Hook`.
-`CompletionProgress` starts in its exclusive `unshared_mode` token and transitions
-to persistent `shared_mode` either on `UnsharedHook::share` or on `UnsharedHook::fire_first`.
-Because `unshared_mode` excludes every publication and `first_claim` token while
-`Hook::fire` requires `shared_mode`, `UnsharedHook::fire_first` proves `first == true`
-from construction with zero runtime instructions and hands back the transitioned
-shared `Hook` together with its `FirstFireReceipt`, `Publication`, and `ViewSeen`.
-The repeat call passes that view to `Hook::fire`, proving `won && !repeated`,
-distinct writes and operation ids, and that the repeat's `Already` claim names the
-initial winner. Both `UnsharedHook` and `Hook` (along with their proof receipts)
-are re-exported from `euhedral_data_structures::sync` under `#[cfg(verus_keep_ghost)]`.
+The [verified clients](../../tests/unit/sync/completion_hook/publication.rs)
+construct an [unshared hook](../../src/sync/completion_hook/registration.rs).
+The unshared token excludes every first publication until sharing or
+`fire_first`. The latter consumes the token and proves that it won. The
+repeat call carries the first publication view and proves that it lost.
+The writes and operation ids differ, and the later claim names the first
+publisher.
 
-## What a caller can derive about delivery
+## Delivery with ordered access
 
-The promise: a callback that a registration accepts runs exactly once, on
-whichever call finds it, and a refused callback comes back unrun. That it runs
-after the first fire began does not come from the lemma: `Progress::deliver` requires the first
-fire's claim, which is where that order is established.
-`accepted_ran_once_refused_never` in `verus/wake.rs` states the rest for
-a client of the verified generic protocol. The client passes the hook, the
-value it offered with the decision and the `Offer` that `Hook::register`
-returned for it, the receipt the first `Hook::fire` returned, and what any one
-`register` or `fire` returned about the callback it ran: the `Runs`, the value
-and id in `called`, and the `Ran` token, which holds the `Offer` of that value.
-It gets the terminal cut and learns:
+A caller can retain a linear cursor at construction with `with_access`.
+The cursor starts with the empty slot. The flag's unshared token excludes
+a prior fire, and the cursor and its view require the slot claim to
+succeed. The registration writes the accepted callback and returns the
+updated cursor. If another callback is offered while the first is pending,
+registration observes the occupant, preserves its value and id, and
+returns the second value untouched. Neither registration invokes a runner.
 
-- Accepted: if the cut has no active operation, the cut carries the `Runs`
-  token of a finished operation that ran the callback. The call the client
-  passed is that operation exactly when it ran the offered value under the
-  offered id. Asking this of each call shows that one call ran the callback,
-  with the value that was offered, and no other did. This holds also when the
-  call that ran it is not the one that offered it.
-- Refused: the `Runs` the client passed does not contain the callback. This
-  needs no cut.
+The first fire carries this same cursor through publication, claims the
+slot and runs exactly the callback identified by the cursor. The hook then
+supports ordinary shared calls. The client checks acceptance, refusal,
+the identity and unique run of the winner, and an empty repeat. This proof
+needs no assumption about a later snapshot. Distinct submissions can
+carry equal values.
+
+With the firing view, `register_after` takes the same registration path
+and runs the offered callback inline. A second client registers again
+from inside that runner on the same hook and checks the nested invocation.
+The view supplies the ordering needed for the first fired-flag load.
+
+## Delivery with overlapping calls
+
+A registration may leave its callback for a different call to run.
+`Progress::deliver` requires the first fire's claim. The
+`accepted_ran_once_refused_never` lemma uses the offered value, its
+decision and offer receipts, the first fire's receipt, and a completed
+operation's invocation record. These identify the hook and the callback
+independently of the thread that ran it.
+
+- For an accepted registration, a snapshot with no active operations
+  identifies the one finished operation that ran its callback. The
+  supplied invocation record names that operation exactly when it
+  reports the offered value and submission id.
+- For a refused registration, no completed operation can report running
+  its callback. This result also holds with active operations.
 
 A callback is named by the id of the registration that offered it. `called` in
 the result of `register` and `fire` gives the id together with the value the
 runner was called with, and the `Runs` of the call holds exactly that id.
-
-What the pieces say:
 
 - One operation per call. `register` and `fire` open a ghost right that is
   idle. Beginning an operation makes the right busy with that operation, and
@@ -183,7 +190,7 @@ What the pieces say:
 
 The generic caller passes a well-formed hook, as returned by construction,
 and a runner whose precondition holds for every callback. The publication
-and delivery contracts cover normal returns. For the terminal delivery
+and delivery contracts cover normal returns. For the shared terminal delivery
 guarantee the caller also needs the following evidence.
 
 - No operation is active at the cut. The cut ties `active` and `completed` to
@@ -193,7 +200,13 @@ guarantee the caller also needs the following evidence.
   all returned false has no receipt to present and derives nothing about the
   accepted callback from the cut.
 
-## What is not derived
+## Panic and native dispatch
+
+The runner receives the extracted value after slot release. If it panics,
+the exception propagates on that thread. The proof records a run only after
+the runner returns. A panic therefore supplies neither a completion receipt
+nor evidence that the operation left the active set. The delivery result
+for normal returns cannot establish completion of a panicking callback.
 
 - Trusted boundary in `completion_hook.rs` (`// verus: trusted`).
   `CompletionHook` holds only `protocol: registration::Hook<Callback>`

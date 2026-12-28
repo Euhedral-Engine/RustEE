@@ -244,7 +244,6 @@ impl<T> ClaimCell<T> {
     /// The cell's own proof state fits together.
     pub closed spec fn intact(&self) -> bool {
         &&& self.claimed.wf() && self.claimed.payload() == self.value.id()
-        &&& self.occupant_owner().is_some() ==> self.shared_access()
     }
 
     /// This standalone cell has no external registry of claim releases.
@@ -380,7 +379,7 @@ impl<T> ClaimCell<T> {
         if cursor.is_some() {
             self.ready(cursor.unwrap(), view)
         } else {
-            self.occupant_owner().is_some() || self.shared_access()
+            self.shared_access()
         }
     }
 
@@ -389,10 +388,24 @@ impl<T> ClaimCell<T> {
             && cursor.unwrap()@ == Some((claim, None))
     }
 
+    /// Later observations preserve the visibility required for an ordered claim.
+    pub(in crate::sync) proof fn preserve_ready(&self, cursor: Option<ClaimCursor<T>>, before: ThreadView, after: ThreadView)
+        requires self.permits(cursor, before), after.contains(before),
+        ensures self.permits(cursor, after),
+    {
+        if cursor.is_some() {
+            self.timestamp_monotone(before, after);
+            ThreadView::contains_trans(after, before, cursor.unwrap()@.unwrap().1.unwrap().1);
+        }
+    }
+
     pub proof fn take_initial(tracked &mut self, value: T) -> (tracked access: (ViewSeen, ClaimCursor<T>))
-        requires old(self).wf(), old(self).initial(value),
+        requires old(self).intact(), old(self).initial(value),
         ensures
-            final(self).wf(),
+            final(self).intact(), final(self).wf() == old(self).wf(),
+            final(self).registry() == old(self).registry(),
+            final(self).occupant_owner() == old(self).occupant_owner(),
+            forall|v: T| #[trigger] final(self).payload_identity(v) == old(self).payload_identity(v),
             final(self).location() == old(self).location(),
             final(self).proof_instance() == old(self).proof_instance(),
             final(self).namespace() == old(self).namespace(),
@@ -409,9 +422,12 @@ impl<T> ClaimCell<T> {
     }
 
     pub proof fn share_access(tracked &mut self, tracked credit: OpenInvariantCredit, tracked cursor: ClaimCursor<T>)
-        requires old(self).wf(), cursor.id() == old(self).cursor_id(),
+        requires old(self).intact(), cursor.id() == old(self).cursor_id(),
         ensures
-            final(self).wf(),
+            final(self).intact(), final(self).wf() == old(self).wf(),
+            final(self).registry() == old(self).registry(),
+            final(self).occupant_owner() == old(self).occupant_owner(),
+            forall|v: T| #[trigger] final(self).payload_identity(v) == old(self).payload_identity(v),
             final(self).location() == old(self).location(),
             final(self).proof_instance() == old(self).proof_instance(),
             final(self).namespace() == old(self).namespace(),
@@ -552,11 +568,11 @@ impl<T> ClaimCell<T> {
         self.claimed.occupant_owner()
     }
 
-    pub(in crate::sync) closed spec fn payload_identity(&self, value: T) -> Option<nat> {
+    pub closed spec fn payload_identity(&self, value: T) -> Option<nat> {
         self.claimed.payload_identity(value)
     }
 
-    pub(in crate::sync) closed spec fn registry(&self) -> Option<InstanceId> {
+    pub closed spec fn registry(&self) -> Option<InstanceId> {
         self.claimed.registry()
     }
 
@@ -608,7 +624,7 @@ impl<T> ClaimCell<T> {
         occupancy: Tracked<Option<SlotToken>>,
         Ghost(access): Ghost<super::flag::AccessPolicy<T>>,
     ) -> (cell: Self)
-        requires predicate(value), release(value, None), access.1 ==> occupancy@.is_none(),
+        requires predicate(value), release(value, None),
             occupancy@.is_some() ==> occupancy@.unwrap().holds_slot(occupancy@.unwrap().instance_id())
                 && occupancy@.unwrap().value() == (access.0)(value),
         ensures
