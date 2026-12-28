@@ -406,7 +406,7 @@ impl PointerTag {
         reason = "the proof ties the history borrow to the returned word"
     )]
     pub(super) unsafe fn borrow_word_for_peek<'a>(&'a self) -> &'a *mut u8 {
-        // SAFETY: The consumer synchronized with the publication and keeps the word stable.
+        // SAFETY: The caller orders prior writes before the borrow and future writes after it.
         verus_exec_expr! { unsafe { self.atomic.borrow_word_for_peek(Tracked(point), Tracked(view), Tracked(publication)) } }
     }
 

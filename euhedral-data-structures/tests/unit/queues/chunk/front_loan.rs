@@ -134,7 +134,9 @@ fn compact_front_peek<T: CompactPointer>(slot: &PointerSlot<T>) -> bool {
         }
         {
             proof_decl! { let tracked point = loan.borrow_point(); }
-            let item = {
+            // SAFETY: The consumer handoff covers the previous clear.
+            // The acquired item and word remain on loan during this borrow.
+            let item = unsafe {
                 proof_with! { Tracked(&readable), Tracked(point), Tracked(&*view) }
                 slot.peek_payload()
             };
@@ -208,7 +210,9 @@ fn the_ordered_front_can_be_peeked_twice_and_taken<T: CompactPointer>(slot: &Poi
     }
     {
         proof_decl! { let tracked point = loan.borrow_point(); }
-        let again = {
+        // SAFETY: The consumer handoff covers the previous clear.
+        // The acquired item and word remain on loan during this borrow.
+        let again = unsafe {
             proof_with! { Tracked(&readable), Tracked(point), Tracked(&*view) }
             slot.peek_payload()
         };

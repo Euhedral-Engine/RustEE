@@ -266,6 +266,7 @@ pub(in crate::queues::chunk) proof fn prepare_complete_claimed<R: Objective, E: 
         terminal_valid(key, state, seen, Some(reader@.ticket - 1)),
         remaining_from(key, state, 0, Some(reader@.ticket - 1)),
         state.1 == Window::from_parts(parts.0).rights,
+        state.3@.0 == parts.1.1.0@,
         held_cell(key, state, reader@.ticket - 1),
         reader@.claim.unwrap().history == (key.claim_history)(state.0[key.index(reader@.ticket - 1)].0),
 {

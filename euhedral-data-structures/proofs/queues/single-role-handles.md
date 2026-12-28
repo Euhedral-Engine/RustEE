@@ -205,8 +205,12 @@ covering the returned reader's current progress. Bounded queues with a
 multi role accept any initial consumer view on their unattached startup
 path.
 
-Exclusive cleanup still needs to withdraw the parked reader from the adopted
-allocation and establish visibility of its terminal slot records.
+During [exclusive cleanup](automatic-cleanup.md) the owner can withdraw
+an enrolled reader and writer from the free flags. A retained front
+still counts as unread. The bounded scan recovers its claim from the
+shared cursor or the separate compact parking slot. A growing queue
+can keep the retained front in an earlier chunk. These checks require
+the last owner's view to cover both handoffs and the allocation.
 
 ## Handle composition
 
