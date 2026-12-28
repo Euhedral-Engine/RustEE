@@ -149,6 +149,7 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
             out.4@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& out.1@.is_some()
+                &&& out.1@.unwrap().entered.head == token.published()
                 &&& self.reserved_consumption(out.4@.unwrap())
                 &&& out.4@.unwrap().published() == token.published() + (if out.0.is_some() { 1int } else { 0int })
             },
@@ -164,7 +165,11 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
                 &&& out.1@.unwrap().items()[0] == out.2@.unwrap().occurrence()
             },
             out.1@ is Some && out.0 is None ==> out.3@.is_some(),
-            out.3@ matches Some(empty_read) ==> access.witnesses_empty_front(empty_read, out.1@.unwrap().stopped),
+            out.3@ matches Some(empty_read) ==> {
+                &&& access.witnesses_empty_front(empty_read, out.1@.unwrap().stopped)
+                &&& empty_read.position == out.1@.unwrap().entered.head
+                &&& empty_read.slot_index == access.front_index(empty_read.position)
+            },
         opens_invariants [access.namespace(), claim_namespace()]
         no_unwind
     {
@@ -195,6 +200,7 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
         proof {
             ThreadView::contains_trans(view@, orig_view, claim@.2);
             if let Some(er) = empty_read {
+                access.expose_front_index(er.position);
                 access.expose_empty_front(er, batch.stopped);
             }
         }

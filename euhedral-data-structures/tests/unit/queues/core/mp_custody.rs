@@ -37,6 +37,29 @@ broadcast use {group_view_history, group_thread_view_axioms};
 }
 
 #[verus_verify(spinoff_prover)]
+fn a_cloned_bounded_consumer_can_clear_the_shared_pair() {
+    proof! {
+        Multi::permits_shared_ownership();
+        assert(4 < MAX_SIZE) by (compute);
+    }
+    let (consumer, _producer, _access, _fresh) = {
+        proof_with! { Ghost(false) => _ }
+        MpmcQueue::<u64>::bounded_mp_pair(4, verus_exec_expr!(Ghost(1int)))
+    };
+    let alias = consumer.clone();
+    proof_decl! {
+        assert(consumer.shared_handle() && alias == consumer);
+        assert(alias.permits_shared(None));
+        let tracked receipt;
+    }
+    let cleared = {
+        proof_with! { Tracked(None) => (_, Tracked(receipt)) }
+        alias.clear()
+    };
+    proof! { assert(receipt.backs(alias, cleared)); }
+}
+
+#[verus_verify(spinoff_prover)]
 fn a_reserved_bounded_poll_reaches_the_vacant_front() {
     proof! {
         Multi::permits_shared_ownership();
@@ -58,6 +81,12 @@ fn a_reserved_bounded_poll_reaches_the_vacant_front() {
         let tracked (item, Ghost(observed), Tracked(owned), Ghost(empty), Tracked(next)) = result;
         assert(item.is_none() && owned.is_none());
         assert(observed.is_some() && empty.is_some());
+        assert(observed.unwrap().entered.head == 0);
+        assert(empty.unwrap().position == 0);
+        access.borrow().borrow().expose_key();
+        access@@.expose_front_index(0);
+        access@@.key().life_key.index_is_mod(0);
+        assert(empty.unwrap().slot_index == 0);
         assert(access@@.witnesses_empty_front(empty.unwrap(), observed.unwrap().stopped));
         assert(next.is_some() && next.unwrap().published() == 0);
         assert(consumer.reserved_consumption(next.unwrap()));
@@ -350,7 +379,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
     }
 }
 
-#[verus_verify]
+#[verus_verify(spinoff_prover)]
 fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffix(split: bool) {
     proof_decl! {
         crate::queues::verus::chunk_reuse::capacity_limit();

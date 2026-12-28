@@ -86,6 +86,7 @@ impl<T> Core<T, TaggedSlot<T>> {
             final(view)@.contains(final(reader)@.seen),
             *read_cred is Fresh ==> out.0.is_none(),
             out.1@.ledger == access.ledger_id(),
+            out.1@.entered.head == old(reader)@.published,
             out.1@.observes(access.queue_id(), access.capacity(), 1),
             out.1@.items().len() == out.0.is_some() as nat,
             out.2@.is_some() == out.0.is_some(),

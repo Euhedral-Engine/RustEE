@@ -1118,6 +1118,7 @@ impl<T, C: Role> Queue<T, Multi, C, TaggedSlot<T>> {
         requires 1 <= capacity < MAX_SIZE, reserve ==> C::MULTI,
         ensures
             out.0.permits_shared(None) == !reserve,
+            C::MULTI ==> out.0.shared_handle(),
             issued@.is_some() == reserve,
             issued@ matches Some(idle) ==> out.0.reserved_consumption(idle) && idle.published() == 0,
             out.0.queue_id() == out.1.queue_id(),

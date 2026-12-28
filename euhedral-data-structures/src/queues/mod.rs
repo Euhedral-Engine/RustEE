@@ -199,6 +199,7 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
         crate::queues::chunk::Chunk<u64, crate::queues::chunk::TaggedSlot<u64>>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::consumer_claim::McIdle as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::BoundedStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
