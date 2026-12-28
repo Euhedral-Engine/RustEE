@@ -373,7 +373,7 @@ impl BankedLifo {
             let tracked released;
         }
         proof_with! { Tracked(&mut *view), Tracked(units_opt), Tracked(records), Tracked(epochs),
-        Ghost(None), Tracked(None), Tracked(None), Tracked(row_opt) => Tracked(released) }
+        Ghost(None), Tracked(None), Tracked(None), Tracked(row_opt), Tracked(None) => Tracked(released) }
         self.release_record(id, 1);
         proof_decl! {
             let tracked final_handle = if id != FIRST_EPOCH {
@@ -576,7 +576,7 @@ impl BankedLifo {
                 let tracked released;
             }
             proof_with! { Tracked(&mut *view), Tracked(raw_units_opt), Tracked(records), Tracked(epochs),
-            Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
+            Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
             self.release_record(id, 1);
             proof_decl! {
                 let tracked returned_idle = if id == FIRST_EPOCH { pin_idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
@@ -733,7 +733,7 @@ impl BankedLifo {
             let tracked released;
         }
         proof_with! { Tracked(&mut *view), Tracked(retry_units), Tracked(records), Tracked(epochs),
-        Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
+        Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
         self.release_record(id, 1);
         proof_decl! {
             let tracked returned_idle = if id == FIRST_EPOCH { pin_idle.tracked_unwrap() } else { released.1.tracked_unwrap() };

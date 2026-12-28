@@ -310,7 +310,8 @@ impl Inventory {
                 proposal.occupation().inventory, proposal.occupation().index, proposal.occupation().birth,
             ),
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
-        ensures actor == proposal.actor(),
+        ensures actor.instance_id() == old(backing).0.catalog(), actor.value().can_pay_debt(),
+            actor == proposal.actor(),
             BackingPred::well_formed(*final(backing), self.proposal_registry().unwrap().1), final(backing).0 == old(backing).0,
         opens_invariants [self.namespace()]
     {

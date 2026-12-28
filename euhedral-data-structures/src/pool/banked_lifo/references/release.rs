@@ -5,7 +5,9 @@ use super::ReferenceCount;
 #[cfg(verus_keep_ghost)]
 use super::pin_limit;
 #[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::backings::{BackingInvariant, BackingPred, UnitRow};
+use crate::pool::banked_lifo::trusted::backings::{
+    BackingInvariant, BackingPred, CountDebit, DebitToken, UnitRow,
+};
 #[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::trusted::refs_history::{apply_ref_update, preserve_history_bound};
 #[cfg(verus_keep_ghost)]
@@ -63,10 +65,10 @@ impl ReferenceCount {
             Tracked(unspent): Tracked<Option<EscrowRight>>, Tracked(checkout): Tracked<Option<PredecessorPayment>>,
             Tracked(member): Tracked<Option<&UnitRow>>
             -> receipt: Tracked<(Option<(ZeroReferenceCount, RecordLease)>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                Option<RawActorRight>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Option<DebtCountRelease>, Option<CleanBirth>, Option<MemberDecrement>)>
+                Option<RawActorRight>, Ghost<Option<RawRetainer>>, Option<RejectedHandoff>, Option<DebtCountRelease>, Option<CleanBirth>, Option<MemberDecrement>, Option<DebitToken>)>
         requires self.wf(),
             ordinary.is_some() != checkout.is_some(),
-            member.is_some() ==> ordinary.is_some() && member.unwrap().included_in(ordinary.unwrap()),
+            member.is_some() ==> actor.is_none() && ordinary.is_some() && member.unwrap().included_in(ordinary.unwrap()),
             {
                 let held = count_release_units(ordinary, checkout);
                 &&& held.acquired(self, old(vs)@, amount)
@@ -88,6 +90,13 @@ impl ReferenceCount {
         ensures ({
             let (prior, after, event) = receipt@.1@;
             let held = count_release_units(ordinary, checkout);
+            &&& receipt@.8.is_some() == (before > amount)
+            &&& receipt@.8.is_some() ==> {
+                let issued = receipt@.8.unwrap();
+                &&& issued.instance_id() == self.backing_id()
+                &&& issued.element() == CountDebit::for_release((held.publication.instance_id(), held.birth), amount, actor, member)
+                &&& issued.element().amount() + (if actor.is_some() { 1nat } else { 0nat }) == amount
+            }
             &&& receipt@.7.is_some() == member.is_some()
             &&& member.is_some() ==> {
                 let row = *member.unwrap();
@@ -186,6 +195,7 @@ impl ReferenceCount {
             let tracked handoff;
             let tracked count_release;
             let tracked member_release;
+            let tracked charge;
             let tracked clean;
             let tracked (held, payment) = if checkout.is_some() {
                 let tracked (units, obligation) = checkout.tracked_unwrap().release_parts();
@@ -364,6 +374,24 @@ impl ReferenceCount {
                             assert(next_census.1.remove(id) =~= census.1.remove(id));
                         }
                         update_rejected_lanes(census, next_census, key, cleared);
+                        let tracked account = if word == amount {
+                            charge = None;
+                            None
+                        } else {
+                            let tracked prior = account.tracked_unwrap();
+                            let debit = CountDebit::for_release(prior.value().publication, amount, actor, member);
+                            if member.is_some() {
+                                let assigned = member.unwrap().unit().unwrap().token.multiset();
+                                let available = held.token.multiset();
+                                assert(assigned.add(available.sub(assigned)) =~= available);
+                            }
+                            assert(debit.amount() + (if actor.is_some() { 1nat } else { 0nat }) == amount);
+                            let tracked (Tracked(changed), Tracked(issued)) = registered.0.count_changed(
+                                prior.key(), prior.value(), super::RecordAccount::of(self.id(), state.value()),
+                                debit, &mut registered.1.1.1.1, prior);
+                            charge = Some(issued);
+                            Some(changed)
+                        };
                         member_release = if member.is_some() {
                             let ghost subject = ((held.publication.instance_id(), held.birth), held.publication.value());
                             let ghost zero_message = if zero.is_some() { Some(zero.unwrap().0.receipt) } else { None };
@@ -382,13 +410,6 @@ impl ReferenceCount {
                             Some(DebtCountRelease::capture(paying, caller, amount, decrement))
                         } else { None };
                         evidence = (before, point, event);
-                        let tracked account = if word == amount {
-                            None
-                        } else {
-                            let tracked prior = account.tracked_unwrap();
-                            Some(registered.0.count_changed(prior.key(), prior.value(), super::RecordAccount::of(self.id(), state.value()),
-                                &mut registered.1.1.1.1, prior))
-                        };
                         BackingPred::seal_rejected_census(registered);
                         contents = (point, (state, (writes, (rejected, account))));
                     }
@@ -396,7 +417,7 @@ impl ReferenceCount {
             });
             value
         }};
-        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained), handoff, count_release, clean, member_release)) }
+        proof_with! { |= Tracked((zero, Ghost(evidence), returned, Ghost(retained), handoff, count_release, clean, member_release, charge)) }
         value
     }
 }

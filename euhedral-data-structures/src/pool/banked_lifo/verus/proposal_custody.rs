@@ -588,6 +588,7 @@ impl ProposalCustody {
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             sponsor.0 == proposal.actor(), sponsor.0.instance_id() == Self::registry(*old(state)).1,
+            sponsor.0.instance_id() == old(backing).0.catalog(), sponsor.0.value().can_pay_debt(),
             BackingPred::well_formed(*final(backing), Self::registry(*old(state)).2), final(backing).0 == old(backing).0,
             sponsor.1.instance_id() == Self::registry(*old(state)).0,
             sponsor.1.instance_id() == proposal.occupation().inventory,
@@ -632,6 +633,7 @@ impl ProposalCustody {
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
+            actor.instance_id() == old(backing).0.catalog(), actor.value().can_pay_debt(),
             actor == proposal.actor(), BackingPred::well_formed(*final(backing), Self::registry(*old(state)).2),
             final(backing).0 == old(backing).0,
     {

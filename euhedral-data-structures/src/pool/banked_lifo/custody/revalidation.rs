@@ -252,7 +252,7 @@ impl BankedLifo {
             let tracked released;
         }
         proof_with! {
-            Tracked(vs), Tracked(pin.units), Tracked(records), Tracked(epochs), Ghost(Some(actor.key())), Tracked(None), Tracked(None), Tracked(None) => Tracked(released)
+            Tracked(vs), Tracked(pin.units), Tracked(records), Tracked(epochs), Ghost(Some(actor.key())), Tracked(None), Tracked(None), Tracked(None), Tracked(None) => Tracked(released)
         }
         self.release_record(id, 1);
         proof_decl! {

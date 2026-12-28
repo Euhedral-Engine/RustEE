@@ -25,7 +25,7 @@ use vstd::tokens::InstanceId;
 #[cfg(verus_keep_ghost)]
 use super::free_ids::FreeIds;
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::{AccountIdentity, RecordAccount};
+use super::trusted::backings::{AccountIdentity, CountDebit, RecordAccount};
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{
     BackingInvariant, BackingPred, BackingState, ChargeRole, RecordSupport, RootKey,
@@ -488,8 +488,9 @@ impl ReferenceCount {
         let key = (self.id(), held.birth);
         let tracked (Tracked(ordinary), Tracked(charged)) = model.escrow(unit, actor, ledger, pinned, right);
         let tracked prior = account.tracked_unwrap();
-        let tracked next_account = Some(backing.0.count_changed(prior.key(), prior.value(), RecordAccount::of(self.id(), ledger.value()),
-            &mut backing.1.1.1.1, prior));
+        let tracked (Tracked(changed), _) = backing.0.count_changed(prior.key(), prior.value(),
+            RecordAccount::of(self.id(), ledger.value()), CountDebit::unchanged(prior.value()), &mut backing.1.1.1.1, prior);
+        let tracked next_account = Some(changed);
         held.token.insert(ordinary);
         let ordinary_unit = RefUnit { raw: None, ..unit };
         assert(held.token.multiset() =~= Multiset::singleton(ordinary_unit));
@@ -888,8 +889,9 @@ impl ReferenceCount {
                             actor, raw, &mut registered.1.1.1.0);
                         let tracked (Tracked(unit), Tracked(publication)) = model.take(region, charged, &mut state, charged);
                         let tracked prior = account.tracked_unwrap();
-                        account = Some(registered.0.count_changed(prior.key(), prior.value(), RecordAccount::of(self.id(), state.value()),
-                            &mut registered.1.1.1.1, prior));
+                        let tracked (Tracked(changed), _) = registered.0.count_changed(prior.key(), prior.value(),
+                            RecordAccount::of(self.id(), state.value()), CountDebit::unchanged(prior.value()), &mut registered.1.1.1.1, prior);
+                        account = Some(changed);
                         if rejected.is_some() {
                             let tracked row = rejected.tracked_unwrap();
                             model.observe_rejected_raw(&state);

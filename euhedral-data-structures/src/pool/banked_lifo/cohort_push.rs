@@ -214,7 +214,7 @@ impl BankedLifo {
         let result = {
             proof_with! { Tracked(view), Tracked(Some(proposal)), Tracked(None), Tracked(None),
             Ghost(previous), Ghost(following), Ghost(CohortAction::Push), Tracked(edit),
-            Tracked(backing), Tracked(debts), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(Some((inventory, loan, candidate_count))) => Tracked(changed) }
+            Tracked(backing), Tracked(debts), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(Some((inventory, loan, candidate_count))), Tracked(None) => Tracked(changed) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {

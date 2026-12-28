@@ -15,9 +15,10 @@ use super::super::slot_actors::{
 };
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
-    CompletedBacking, MemberHandle, MemberId, MemberKey, MemberMode, MemberReceipt, MemberSupport,
-    MemberTicket, ReleaseRight, ReleasedBacking, RootHold, RootKey, SettledBacking, SettledRow,
-    UnitRow, accounts_for, positive_units, released_for, same_member_units,
+    CompletedBacking, CountDebit, DebitToken, MemberHandle, MemberId, MemberKey, MemberMode,
+    MemberReceipt, MemberSupport, MemberTicket, ReleaseRight, ReleasedBacking, RootHold, RootKey,
+    SettledBacking, SettledRow, UnitRow, accounts_for, positive_units, released_for,
+    same_member_units,
 };
 use crate::pool::banked_lifo::references::MemberDecrement;
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -42,7 +43,8 @@ impl super::backings::Instance {
             final(census).value() == (super::AccountBook {
                 next_account: issued.key() + 1, accounts: old(census).value().accounts.insert(issued.key(), row),
                 serials: old(census).value().serials.insert(row.publication, issued.key()),
-                originals: old(census).value().originals.insert(row.publication, birth), ..old(census).value()
+                originals: old(census).value().originals.insert(row.publication, birth),
+                paid: old(census).value().paid.insert(row.publication, super::PaidUnits::empty()), ..old(census).value()
             }),
     {
         if census.value().serials.dom().contains(row.publication) {
@@ -617,6 +619,8 @@ impl BackingPred {
             Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
             receipt.is_some() == right.value().is_some(),
             receipt.is_some() ==> accounts_for(receipt.unwrap(), right.key(), right.value().unwrap(), false),
+            receipt.is_some() && receipt.unwrap().1.is_none() ==>
+                old(state).1.1.1.1.value().covered(CountDebit::member_only(right.key(), right.value().unwrap())),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
@@ -632,7 +636,7 @@ impl BackingPred {
             evidence.tracked_insert(key, receipt.tracked_unwrap());
             assert(evidence.dom() =~= set![key]);
         }
-        state.0.settle(key, record, evidence, &mut state.1.0, right, evidence)
+        state.0.settle(key, record, evidence, &mut state.1.0, &state.1.1.1.1, right, evidence)
     }
 
     /// Settles the row whose unit was released: a completed row ends, a departing one counts nothing.
@@ -642,6 +646,7 @@ impl BackingPred {
         requires
             Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
             row.unit().is_some(), accounts_for(receipt, row.key(), row.unit().unwrap(), row.departing.is_some()),
+            receipt.1.is_none() ==> old(state).1.1.1.1.value().covered(CountDebit::member_only(row.key(), row.unit().unwrap())),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row), final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
@@ -658,23 +663,27 @@ impl BackingPred {
                 MemberMode::Departing(unit, charge) => (unit, charge),
                 _ => proof_from_false(),
             };
-            let tracked direct = state.0.depart(member.key(), unit, charge, receipt, &mut state.1.0, member, receipt);
+            let tracked direct = state.0.depart(member.key(), unit, charge, receipt, &mut state.1.0, &state.1.1.1.1, member, receipt);
             SettledRow { settled: None, direct: Some(direct) }
         }
     }
 
     /// The count still has live units, so the release has no bitmap return.
     pub(in crate::pool::banked_lifo) proof fn settle_decremented(
-        tracked state: &mut BackingState, tracked row: UnitRow, tracked count: MemberDecrement,
+        tracked state: &mut BackingState, tracked row: UnitRow, tracked count: MemberDecrement, tracked debit: &DebitToken,
     ) -> (tracked settled: SettledRow)
         requires
             Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
             row.unit().is_some(), count.covers(row.key(), row.unit().unwrap(), row.departing.is_some()),
             count.decrement().zero.is_none(),
+            debit.instance_id() == row.registry(),
+            debit.element().member == CountDebit::member_only(row.key(), row.unit().unwrap()).member,
+            debit.element().publication == CountDebit::member_only(row.key(), row.unit().unwrap()).publication,
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row),
     {
+        state.0.recorded_debit(debit.element(), &state.1.1.1.1, debit);
         Self::settle_unit(state, row, (count, None))
     }
 

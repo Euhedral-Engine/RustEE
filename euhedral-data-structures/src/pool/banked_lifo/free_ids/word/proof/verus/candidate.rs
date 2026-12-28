@@ -144,6 +144,7 @@ impl CandidateLoan {
             ),
             Self::installed_occupation(self.occupation(), head, cas, entered, returned),
         ensures
+            actor.instance_id() == old(backing).0.catalog(), actor.value().can_pay_debt(),
             actor == self.actor(),
             BackingPred::well_formed(*final(backing), inventory.proposal_registry().unwrap().1), final(backing).0 == old(backing).0,
             Self::installation_witness(self.occupation(), head, cas, entered, returned),

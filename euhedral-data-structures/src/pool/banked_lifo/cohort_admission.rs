@@ -163,7 +163,7 @@ impl BankedLifo {
         let result = {
             proof_with! { Tracked(view), Tracked(None), Tracked(None), Tracked(None), Ghost(prior), Ghost(following),
             Ghost(CohortAction::Admit), Tracked(edit), Tracked(backing), Tracked(debts),
-            Tracked(None), Tracked(None), Tracked(actor_edit), Tracked(None) => Tracked(changed) }
+            Tracked(None), Tracked(None), Tracked(actor_edit), Tracked(None), Tracked(None) => Tracked(changed) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {
@@ -287,7 +287,7 @@ impl BankedLifo {
         let result = {
             proof_with! { Tracked(view), Tracked(None), Tracked(None), Tracked(None), Ghost(prior), Ghost(following),
             Ghost(CohortAction::Drain), Tracked(edit), Tracked(backing), Tracked(debts),
-            Tracked(None), Tracked(None), Tracked(actor_edit), Tracked(None) => Tracked(changed) }
+            Tracked(None), Tracked(None), Tracked(actor_edit), Tracked(None), Tracked(None) => Tracked(changed) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {

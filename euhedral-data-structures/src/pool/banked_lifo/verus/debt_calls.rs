@@ -374,7 +374,8 @@ tokenized_state_machine! {
             &&& self.discharged == self.state.discharged
             &&& self.seals == self.state.seals && self.seals.dom() == self.discharged.dom()
             &&& forall|key: DebtKey| #[trigger] self.state.seals.dom().contains(key)
-                ==> self.state.seals[key].done() == self.state.discharged[key]
+                ==> self.state.seals[key].charged(self.backing)
+                && self.state.seals[key].done() == self.state.discharged[key]
                 && self.state.seals[key].bitmap_sample() == self.state.discharged[key].bitmap_receipt()
             &&& self.paying.dom().disjoint(self.discharged.dom())
             &&& self.discharged.dom().subset_of(self.state.paid.dom())
@@ -466,6 +467,7 @@ tokenized_state_machine! {
             discharge(key: DebtKey, seal: DebtReleaseSeal, actor: Option<SlotActor>) {
                 let done = seal.done();
                 require(done.key() == key && seal.bitmap_sample() == done.bitmap_receipt());
+                require(seal.charged(pre.backing));
                 remove paying -= [key => PayingDebt { units: done.units(), actor }];
                 assert(actor.is_some() ==> position_for_payment(pre.state.positions[key], pre.backing, key,
                     PayingDebt { units: done.units(), actor }));
@@ -488,6 +490,17 @@ tokenized_state_machine! {
             assert(post.actors =~= post.state.positions);
             assert(post.actors.dom().subset_of(post.paying.dom()));
             assert(post.payment_actors());
+        }
+
+        property! {
+            recorded_seal(key: DebtKey) {
+                require(pre.state.discharged.dom().contains(key));
+                let seal = pre.state.seals[key];
+                guard seals >= [key => seal];
+                assert(seal.done() == pre.state.discharged[key]);
+                assert(seal.bitmap_sample() == pre.state.discharged[key].bitmap_receipt());
+                assert(seal.charged(pre.backing));
+            }
         }
 
         property! {
@@ -767,7 +780,7 @@ impl DebtCustody {
             seal.instance_id() == payment.instance_id(),
             payment.key() == seal.done().key(), payment.value().units == seal.done().units(),
             payment.value().actor == seal.done().actor(),
-            seal.bitmap_sample() == seal.done().bitmap_receipt(),
+            seal.bitmap_sample() == seal.done().bitmap_receipt(), seal.charged(old(state).0.backing()),
         ensures
             final(state).0 == old(state).0, final(state).1.instance_id() == old(state).1.instance_id(),
             final(state).1.value().paying == old(state).1.value().paying.remove(payment.key()),

@@ -14,6 +14,8 @@ use super::super::super::trusted::Inventory;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::active_chain::{RootEdit, RootEffect, root_epoch};
 #[cfg(verus_keep_ghost)]
+use super::super::super::trusted::backings::RetiringRoot;
+#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::backings::{BackingInvariant, MemberId, MemberKey, released_for};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::chain::owns_write;
@@ -80,9 +82,10 @@ impl TaggedHead {
             Tracked(debts): Tracked<&DebtInvariant>,
             Tracked(push_pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actor_edit): Tracked<CohortActorEdit<'_>>,
-            Tracked(proposal_loan): Tracked<Option<(&Inventory, CandidateLoan, &ReferenceCount)>>
+            Tracked(proposal_loan): Tracked<Option<(&Inventory, CandidateLoan, &ReferenceCount)>>,
+            Tracked(clearing): Tracked<Option<SlotActor>>
             -> evidence: Tracked<(CohortCas, Option<RootProposal>, Option<ReferenceUnits>, Option<RootEdit>,
-                Option<RootEffect>, Option<ReferenceUnits>, Option<DebtCommitted>, Ghost<Option<RawActorRight>>, CohortActorEffect, Option<CandidateLoan>, Option<SlotActor>)>
+                Option<RootEffect>, Option<ReferenceUnits>, Option<DebtCommitted>, Ghost<Option<RawActorRight>>, CohortActorEffect, Option<CandidateLoan>, Option<RetiringRoot>)>
         requires
             self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
             backing.constant().1 == self.backing_id(), backing.namespace() != self.namespace(),
@@ -90,6 +93,8 @@ impl TaggedHead {
             (debts.constant().0, debts.constant().1) == (self.record_registry(), self.debt_id()),
             debts.namespace() != self.namespace() && debts.namespace() != backing.namespace(),
             actor_edit.actor.is_none(),
+            clearing.is_some() == (action == CohortAction::Clear),
+            clearing.is_some() ==> clearing.unwrap().instance_id() == backing.constant().2 && clearing.unwrap().value().can_pay_debt(),
             proposal_loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
             proposal_loan.is_some() ==> {
                 let (inventory, candidate, count) = proposal_loan.unwrap();
@@ -180,9 +185,12 @@ impl TaggedHead {
         ensures
             final(vs)@.contains(old(vs)@),
             evidence@.9 == if result.is_err() && proposal_loan.is_some() { Some(proposal_loan.unwrap().1) } else { None },
-            evidence@.10 == if result.is_ok() && action == CohortAction::Remove {
-                Some(proposal_loan.unwrap().1.actor())
-            } else { None },
+            evidence@.10.is_some() == (clearing.is_some() || (result.is_ok() && action == CohortAction::Remove)),
+            evidence@.10.is_some() ==> {
+                let hold = evidence@.10.unwrap();
+                &&& hold.actor() == if action == CohortAction::Clear { clearing.unwrap() } else { proposal_loan.unwrap().1.actor() }
+                &&& hold.protects(self.backing_id(), evidence@.2, previous.0 as nat + 1)
+            },
             result.is_ok() && proposal_loan.is_some() ==> CandidateLoan::installation_witness(
                 proposal_loan.unwrap().1.occupation(), self, evidence@.0, old(vs)@, final(vs)@),
             evidence@.0.before.loc() == self.cohort_loc(), evidence@.0.after.loc() == self.cohort_loc(),
@@ -510,15 +518,15 @@ impl TaggedHead {
                             before, &point, &mut held, preceding, previous, next, expected, new, step);
                         let raw_actor = if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None };
 
-                        let tracked (actors, actor_effect, installed) = settle_compared_actors(
+                        let tracked (actors, actor_effect, hold) = settle_compared_actors(
                             proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &mut registered,
                             proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action,
                             key, previous, next, tip.0, raw_actor, backing.constant(), backing.namespace(),
-                            effect, previous_chain, updated, actors, ready_actor, actor_credit,
+                            effect, previous_chain, updated, actors, ready_actor, actor_credit, clearing, retired,
                         );
 
                         assert(actors.1.value().unwrap().1.dom().len() == next.0);
-                        evidence = (comparison, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect, None, installed);
+                        evidence = (comparison, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect, None, hold);
                         contents = ((tagged, (point, held)), actors);
                         preserve_selector(key, previous_contents, contents);
                     } else {
@@ -526,7 +534,8 @@ impl TaggedHead {
                         let tracked failure = self.record_roots.borrow().read_message(step.load_timestamp, &records);
                         let tracked untouched = CohortActorEffect::unchanged(actor_edit);
                         let tracked retained_loan = if proposal_loan.is_some() { Some(proposal_loan.tracked_unwrap().1) } else { None };
-                        evidence = (CohortCas { before, after: point, event: step, roots: None, failed: Some(failure), prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None, Ghost(None), untouched, retained_loan, None);
+                        let tracked hold = if clearing.is_some() { Some(RetiringRoot::idle(clearing.tracked_unwrap())) } else { None };
+                        evidence = (CohortCas { before, after: point, event: step, roots: None, failed: Some(failure), prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None, Ghost(None), untouched, retained_loan, hold);
                         contents = ((tagged, (point, ((chain, started), records))), actors);
                     }
                 }
