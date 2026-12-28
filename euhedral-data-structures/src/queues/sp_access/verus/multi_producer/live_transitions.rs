@@ -4800,6 +4800,380 @@ proof fn commit_cross_link_intervals_and_pub<T, S: SlotStorage<T>>(
     };
 }
 
+#[verifier::spinoff_prover]
+proof fn commit_cross_link_pre_facts<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>,
+    prior: LiveState<T, S>,
+    g: nat,
+    g_next: nat,
+    loaded_ts: nat,
+    after_view: ThreadView,
+)
+    requires
+        live_inv(key, prior),
+        !key.words.bounded(),
+        g == prior.consumer_auth@.gen_stamp,
+        prior.generations.contains_key(g),
+        prior.generations.contains_key(g_next),
+        g < g_next <= prior.ledger@.generation_at(prior.tails@.tip()),
+        ({
+            let eg = GenEntry::from_parts(prior.generations[g]);
+            let eg_next = GenEntry::from_parts(prior.generations[g_next]);
+            &&& eg.life matches Some(lp)
+                && Life::from_parts(lp).frozen == Some(prior.consumer_auth@.gen_consumed)
+                && Life::from_parts(lp).loaned_word.is_none()
+            &&& eg.link_handoff.is_some()
+            &&& FrozenLinkHandoff::from_parts(eg.link_handoff.unwrap()).next_gen == g_next
+            &&& eg_next.consumer_start.is_some()
+            &&& prior.tails@.positions().contains_key(loaded_ts)
+            &&& eg_next.fixed@.born_tail_stamp <= loaded_ts
+            &&& after_view.contains(prior.tail.hist().thread_view(loaded_ts))
+        }),
+    ensures
+        ({
+            let active_g = prior.ledger@.generation_at(prior.tails@.tip());
+            let fr = prior.consumer_auth@.gen_consumed;
+            let eg_before = GenEntry::from_parts(prior.generations[g]);
+            let eg_next_before = GenEntry::from_parts(prior.generations[g_next]);
+            let f_next = eg_next_before.fixed@;
+            let born_ts = f_next.born_tail_stamp;
+            let lh = FrozenLinkHandoff::from_parts(eg_before.link_handoff.unwrap());
+            let pub_msg = lh.publication@.receipt().message_view;
+            let cs_va = eg_next_before.consumer_start.unwrap();
+            let l_next = Life::from_parts(eg_next_before.life.unwrap());
+            let l_old = Life::from_parts(eg_before.life.unwrap());
+            &&& words_valid(key, prior)
+            &&& logs_valid(key, prior)
+            &&& prior.consumer_auth.id() == key.consumer_id
+            &&& g_next != key.first_gen
+            &&& eg_before.fixed@.key.first < fr
+            &&& eg_before.retired.is_none()
+            &&& eg_before.successor.is_none()
+            &&& eg_before.instance == eg_before.fixed@.instance
+            &&& eg_before.link_point@.is_some()
+            &&& eg_before.link_word.is_some()
+            &&& l_old.instance == eg_before.fixed@.instance
+            &&& l_old.key == guarded_key(eg_before.fixed@.key, eg_before.fixed@.owner, eg_before.fixed@.share_id)
+            &&& l_old.valid_with_link(eg_before.link_point@)
+            &&& l_old.end == fr + 1
+            &&& l_old.key.reader == eg_before.fixed@.key.reader
+            &&& l_old.reader.id() == eg_before.fixed@.key.reader
+            &&& all_gen_fixed_map(prior.generations, prior.staged_next)[g] == eg_before.fixed@
+            &&& all_gen_fixed_map(prior.generations, prior.staged_next)[g_next] == f_next
+            &&& eg_next_before.life.is_some()
+            &&& f_next.key.first == fr
+            &&& prior.tails@.positions().contains_key(born_ts)
+            &&& prior.tails@.positions()[born_ts] == 2 * f_next.key.first + INCREMENT
+            &&& prior.tail.hist().value(born_ts) & RESIZING == 0
+            &&& prior.tail.hist().thread_view(born_ts).contains(f_next.key.initial)
+            &&& prior.tail.hist().thread_view(born_ts).contains(f_next.owner.1@.initialized_at())
+            &&& prior.tail.hist().thread_view(born_ts).contains(pub_msg)
+            &&& pub_msg.contains(lh.succ_stored_at)
+            &&& lh.successor.loc() == eg_before.fixed@.owner.1@.chunk_value().successor_location()
+            &&& lh.successor.hist().is_max_timestamp(lh.succ_stamp)
+            &&& lh.successor.hist().get_value(lh.succ_stamp) == Some(f_next.pointer)
+            &&& (lh.successor.get_timestamp(lh.succ_stored_at) matches Some(sf) && lh.succ_stamp <= sf)
+            &&& prior.tail.hist().thread_view(born_ts).contains(cs_va.thread_view())
+            &&& cs_va.value().0.valid(f_next.share_id, remaining(key.slots))
+            &&& cs_va.value().0.resource() == f_next.owner
+            &&& cs_va.value().1.id() == f_next.key.reader
+            &&& cs_va.value().1@ == (Reader { consumed: f_next.key.first, floor: f_next.key.initial, hold: Hold::Free, taken: None, lent: None })
+            &&& mp_entry_right_valid(cs_va.value().2, f_next, key.words.head(), cs_va.thread_view())
+            &&& f_next.owner.0 == Some(f_next.owner.1@)
+            &&& f_next.owner.1@.binds(f_next.pointer)
+            &&& f_next.owner.1@.chunk_value().slot_values().len() == key.slots
+            &&& f_next.key.slots() == key.slots
+            &&& eg_next_before.instance == f_next.instance
+            &&& l_next.instance == f_next.instance
+            &&& l_next.key == guarded_key(f_next.key, f_next.owner, f_next.share_id)
+            &&& l_next.valid_with_link(eg_next_before.link_point@)
+            &&& (g_next < active_g ==> eg_next_before.link_handoff.is_some() && eg_next_before.link_word.is_some())
+            &&& after_view.contains(prior.tail.hist().thread_view(born_ts))
+            &&& after_view.contains(f_next.key.initial)
+            &&& after_view.contains(f_next.owner.1@.initialized_at())
+            &&& after_view.contains(lh.succ_stored_at)
+            &&& after_view.contains(cs_va.thread_view())
+        }),
+{
+    reveal(live_inv);
+    let ghost eg_before = GenEntry::from_parts(prior.generations[g]);
+    let ghost eg_next_before = GenEntry::from_parts(prior.generations[g_next]);
+    let ghost f_next = eg_next_before.fixed@;
+    let ghost born_ts = f_next.born_tail_stamp;
+    let ghost lh = FrozenLinkHandoff::from_parts(eg_before.link_handoff.unwrap());
+    let ghost cs_va = eg_next_before.consumer_start.unwrap();
+    assert(INCREMENT == 2) by (compute);
+    assert(gen_entry_valid(key, prior, g) && gen_entry_valid(key, prior, g_next));
+    reveal(gen_entry_valid_fields);
+    let ghost full_old = Life::from_parts(eg_before.life.unwrap()).with_link_word(eg_before.link_point@);
+    assert(full_old.valid());
+    reveal(gen_intervals_valid);
+    assert(gen_intervals_valid(prior.generations));
+    if prior.staged_next.is_some() {
+        let sn = StagedNext::from_parts(prior.staged_next.unwrap());
+        assert(prior.ledger@.generation_at(prior.tails@.tip()) < sn.generation);
+        assert(g < sn.generation && g_next < sn.generation);
+    }
+    prior.tails@.positions_cover(prior.tail);
+    tail_views_monotone_at(prior.tails@, prior.tail, born_ts, loaded_ts);
+    ThreadView::contains_trans(after_view, prior.tail.hist().thread_view(loaded_ts), prior.tail.hist().thread_view(born_ts));
+    ThreadView::contains_trans(after_view, prior.tail.hist().thread_view(born_ts), f_next.key.initial);
+    ThreadView::contains_trans(after_view, prior.tail.hist().thread_view(born_ts), f_next.owner.1@.initialized_at());
+    ThreadView::contains_trans(after_view, prior.tail.hist().thread_view(born_ts), lh.publication@.receipt().message_view);
+    ThreadView::contains_trans(after_view, lh.publication@.receipt().message_view, lh.succ_stored_at);
+    ThreadView::contains_trans(after_view, prior.tail.hist().thread_view(born_ts), cs_va.thread_view());
+}
+
+#[verifier::spinoff_prover]
+proof fn commit_cross_link_gen_entries_valid<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>,
+    prior: LiveState<T, S>,
+    state: LiveState<T, S>,
+    g: nat,
+    g_next: nat,
+    fr: int,
+    old_life: LiveSlots<T, S>,
+    retired: RetiredLife,
+)
+    requires
+        live_inv(key, prior),
+        prior.generations.contains_key(g),
+        prior.generations.contains_key(g_next),
+        g == prior.consumer_auth@.gen_stamp,
+        g < g_next <= prior.ledger@.generation_at(prior.tails@.tip()),
+        state.consumer_auth@.gen_stamp == g_next,
+        state.consumer_auth@.gen_consumed == fr,
+        state.tail == prior.tail,
+        state.tails == prior.tails,
+        state.epoch == prior.epoch,
+        state.epochs == prior.epochs,
+        state.head == prior.head,
+        state.ledger == prior.ledger,
+        state.staged_next == prior.staged_next,
+        state.generations.dom() =~= prior.generations.dom(),
+        forall |gx: nat| prior.generations.contains_key(gx) && gx != g && gx != g_next ==>
+            #[trigger] state.generations[gx] == prior.generations[gx],
+        ({
+            let e_old_b = GenEntry::from_parts(prior.generations[g]);
+            let e_old_a = GenEntry::from_parts(state.generations[g]);
+            let e_next_b = GenEntry::from_parts(prior.generations[g_next]);
+            let e_next_a = GenEntry::from_parts(state.generations[g_next]);
+            &&& e_old_b.life matches Some(olp) && Life::from_parts(olp) == old_life
+            &&& e_old_b.retired.is_none()
+            &&& e_old_a.fixed == e_old_b.fixed
+            &&& e_old_a.instance == e_old_b.instance
+            &&& e_old_a.life.is_none()
+            &&& e_old_a.retired matches Some(rp) && RetiredLife::from_parts(rp) == retired
+            &&& e_old_a.link_point == e_old_b.link_point
+            &&& e_old_a.link_word.is_none()
+            &&& e_old_a.successor == e_old_b.successor
+            &&& e_old_a.consumer_start == e_old_b.consumer_start
+            &&& e_old_a.link_handoff.is_none()
+            &&& e_old_b.fixed@.key.first < fr
+            &&& old_life.frozen == Some(fr)
+            &&& old_life.end == fr + 1
+            &&& retired.valid(old_life.key.registry, old_life.key.first)
+            &&& retired.frozen == fr
+            &&& retired.marks == old_life.marks
+            &&& e_next_b.life.is_some() && e_next_a.life.is_some()
+            &&& Life::from_parts(e_next_a.life.unwrap()) == Life::from_parts(e_next_b.life.unwrap())
+            &&& e_next_a.fixed == e_next_b.fixed
+            &&& e_next_a.instance == e_next_b.instance
+            &&& e_next_a.retired == e_next_b.retired
+            &&& e_next_a.link_point == e_next_b.link_point
+            &&& e_next_a.link_word == e_next_b.link_word
+            &&& e_next_a.successor == e_next_b.successor
+            &&& e_next_a.link_handoff == e_next_b.link_handoff
+            &&& e_next_a.consumer_start.is_none()
+            &&& e_old_b.link_handoff.is_some()
+            &&& FrozenLinkHandoff::from_parts(e_old_b.link_handoff.unwrap()).next_gen == g_next
+        }),
+    ensures
+        forall |gx: nat| #[trigger] state.generations.contains_key(gx) ==> gen_entry_valid(key, state, gx),
+{
+    reveal(live_inv);
+    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
+        reveal(gen_entry_valid_fields);
+        if gx != g_next && gx != g {
+            assert(prior.generations.contains_key(gx));
+            assert(state.generations[gx] == prior.generations[gx]);
+            assert(gen_entry_valid(key, prior, gx));
+            if g < gx && gx < g_next {
+                reveal(gen_intervals_valid);
+                assert(gen_intervals_valid(prior.generations));
+                assert(g_next <= gx);
+                assert(false);
+            }
+        } else if gx == g {
+            assert(gen_entry_valid(key, prior, g));
+            assert(!(state.consumer_auth@.gen_stamp <= g));
+            assert(g < state.consumer_auth@.gen_stamp);
+        } else {
+            assert(gen_entry_valid(key, prior, g_next));
+        }
+    };
+}
+
+#[verifier::spinoff_prover]
+proof fn commit_cross_link_reestablish_inv<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>,
+    prior: LiveState<T, S>,
+    state: LiveState<T, S>,
+    g: nat,
+    g_next: nat,
+    fr: int,
+    old_life_snap: LiveSlots<T, S>,
+    retired_snap: RetiredLife,
+    born_ts: nat,
+    after_view: ThreadView,
+    vacated_next: Map<usize, crate::queues::verus::growing_physical::life::Vacated>,
+)
+    requires
+        live_inv(key, prior),
+        key.observer.is_none() || key.cursor_only,
+        !key.words.bounded(),
+        g == prior.consumer_auth@.gen_stamp,
+        fr == prior.consumer_auth@.gen_consumed,
+        prior.generations.contains_key(g),
+        prior.generations.contains_key(g_next),
+        g < g_next <= prior.ledger@.generation_at(prior.tails@.tip()),
+        state == (LiveState {
+            generations: state.generations,
+            gen_log: state.gen_log,
+            consumer_auth: state.consumer_auth,
+            ..prior
+        }),
+        observations::gen_recorded(
+            state.gen_log, key.gen_log, all_gen_fixed_map(state.generations, state.staged_next),
+        ),
+        state.consumer_auth.id() == prior.consumer_auth.id(),
+        state.consumer_auth@ == (ConsumerHeadState {
+            gen_stamp: g_next,
+            gen_consumed: fr,
+            gen_vacated: vacated_next,
+            gen_cover_stamp: born_ts,
+            gen_cover_view: after_view,
+            ..prior.consumer_auth@
+        }),
+        state.generations.dom() =~= prior.generations.dom(),
+        forall |gx: nat| prior.generations.contains_key(gx) && gx != g && gx != g_next ==>
+            #[trigger] state.generations[gx] == prior.generations[gx],
+        ({
+            let active_g = prior.ledger@.generation_at(prior.tails@.tip());
+            let e_old_b = GenEntry::from_parts(prior.generations[g]);
+            let e_old_a = GenEntry::from_parts(state.generations[g]);
+            let e_next_b = GenEntry::from_parts(prior.generations[g_next]);
+            let e_next_a = GenEntry::from_parts(state.generations[g_next]);
+            let f_next = e_next_b.fixed@;
+            &&& born_ts == f_next.born_tail_stamp
+            &&& f_next.key.first == fr
+            &&& prior.tails@.positions().contains_key(born_ts)
+            &&& prior.tails@.positions()[born_ts] == 2 * f_next.key.first + INCREMENT
+            &&& prior.tail.hist().value(born_ts) & RESIZING == 0
+            &&& super::head_cover::view_covers_tail(
+                state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int,
+                after_view, born_ts,
+            )
+            &&& e_old_b.life matches Some(olp) && Life::from_parts(olp) == old_life_snap
+            &&& e_old_b.retired.is_none()
+            &&& e_old_a.fixed == e_old_b.fixed
+            &&& e_old_a.instance == e_old_b.instance
+            &&& e_old_a.life.is_none()
+            &&& e_old_a.retired matches Some(rp) && RetiredLife::from_parts(rp) == retired_snap
+            &&& e_old_a.link_point == e_old_b.link_point
+            &&& e_old_a.link_word.is_none()
+            &&& e_old_a.successor == e_old_b.successor
+            &&& e_old_a.consumer_start == e_old_b.consumer_start
+            &&& e_old_a.link_handoff.is_none()
+            &&& e_old_b.fixed@.key.first < fr
+            &&& old_life_snap.frozen == Some(fr)
+            &&& old_life_snap.end == fr + 1
+            &&& old_life_snap.loaned_word.is_none()
+            &&& retired_snap.valid(old_life_snap.key.registry, old_life_snap.key.first)
+            &&& retired_snap.frozen == fr
+            &&& retired_snap.marks == old_life_snap.marks
+            &&& e_old_b.link_handoff.is_some()
+            &&& FrozenLinkHandoff::from_parts(e_old_b.link_handoff.unwrap()).next_gen == g_next
+            &&& e_next_b.life.is_some() && e_next_a.life.is_some()
+            &&& Life::from_parts(e_next_a.life.unwrap()) == Life::from_parts(e_next_b.life.unwrap())
+            &&& Life::from_parts(e_next_a.life.unwrap()).consumed == fr
+            &&& Life::from_parts(e_next_a.life.unwrap()).vacated == vacated_next
+            &&& e_next_a.fixed == e_next_b.fixed
+            &&& e_next_a.instance == e_next_b.instance
+            &&& e_next_a.retired == e_next_b.retired
+            &&& e_next_a.link_point == e_next_b.link_point
+            &&& e_next_a.link_word == e_next_b.link_word
+            &&& e_next_a.successor == e_next_b.successor
+            &&& e_next_a.link_handoff == e_next_b.link_handoff
+            &&& e_next_a.consumer_start.is_none()
+            &&& (g_next < active_g ==> e_next_b.link_handoff.is_some() && e_next_b.link_word.is_some())
+        }),
+    ensures
+        live_inv(key, state),
+{
+    commit_cross_link_gen_entries_valid(key, prior, state, g, g_next, fr, old_life_snap, retired_snap);
+    commit_cross_link_intervals_and_pub(key, prior, state, g, g_next, fr, old_life_snap, retired_snap);
+    reveal(live_inv);
+    assert(gen_fixed_map(state.generations) =~= gen_fixed_map(prior.generations));
+    assert(all_gen_fixed_map(state.generations, state.staged_next)
+        =~= all_gen_fixed_map(prior.generations, prior.staged_next));
+    assert(words_valid(key, state));
+    assert(phase_valid(key, state)) by {
+        let active_g = state.ledger@.generation_at(state.tails@.tip());
+        assert(g_next <= active_g);
+        if state.phase_auth@.link_published.is_some() {
+            let sg = state.phase_auth@.staged_gen.unwrap();
+            assert(g_next <= active_g < sg);
+        }
+    };
+    assert(consumer_valid(key, state)) by {
+        reveal(gen_entry_valid_fields);
+        reveal(gen_intervals_valid);
+        assert(INCREMENT == 2) by (compute);
+        assert(consumer_valid(key, prior));
+        assert(gen_entry_valid(key, prior, g_next));
+        let active_g = state.ledger@.generation_at(state.tails@.tip());
+        let f_next = GenEntry::from_parts(prior.generations[g_next]).fixed@;
+        if g_next < active_g {
+            assert(gen_intervals_valid(prior.generations));
+            assert(f_next.key.first <= GenEntry::from_parts(prior.generations[active_g]).fixed@.key.first);
+            assert(GenEntry::from_parts(state.generations[g_next]).link_handoff.is_some());
+            assert(GenEntry::from_parts(state.generations[g_next]).link_word.is_some());
+        }
+        assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) && g_next < gx implies
+            GenEntry::from_parts(state.generations[gx]).consumer_start.is_some() by {
+            assert(g < gx);
+            assert(gx != g_next);
+            assert(gx != g);
+            assert(state.generations[gx] == prior.generations[gx]);
+        };
+    };
+    assert(active_gen_valid(key, state));
+    assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations)) by {
+        reveal(tail_views_valid);
+        assert(tail_views_valid(key, prior.tail, prior.tails@, prior.ledger@, prior.generations));
+        assert forall |s: nat| #[trigger] state.tails@.positions().contains_key(s)
+            && state.tail.hist().value(s) & RESIZING == 0 implies {
+            let gs = state.ledger@.generation_at(s);
+            let eg = GenEntry::from_parts(state.generations[gs]);
+            &&& state.ledger@.has_tail(s)
+            &&& state.generations.contains_key(gs)
+            &&& (gs == key.first_gen || state.tail.hist().thread_view(s).contains(eg.fixed@.key.initial))
+            &&& (gs == key.first_gen || eg.successor.is_none()
+                || (eg.successor.unwrap().get_timestamp(state.tail.hist().thread_view(s)) matches Some(f)
+                    && eg.fixed@.successor_empty <= f))
+        } by {
+            let gs = state.ledger@.generation_at(s);
+            assert(GenEntry::from_parts(state.generations[gs]).fixed == GenEntry::from_parts(prior.generations[gs]).fixed);
+            assert(GenEntry::from_parts(state.generations[gs]).successor == GenEntry::from_parts(prior.generations[gs]).successor);
+        };
+    };
+    assert(epoch_reuse_valid(key, state));
+    assert(logs_valid(key, state));
+    assert(cycle_valid(key, state));
+    assert(observer_valid(key, state));
+}
+
 /// Commits crossing a frozen `LINK` generation boundary from `g` to `g_next` inside `mp_consume_slot_shared`,
 /// retiring `g`'s frozen `Life`, installing `g_next`'s `ConsumerGenStart` into `cursor`, minting a
 /// `LiveGenReceipt` for `g_next`, advancing `consumer_auth@` onto `g_next`, and returning `g`'s
@@ -4875,77 +5249,22 @@ pub(in crate::queues) proof fn commit_cross_link<T, S: SlotStorage<T>>(
         next_succ.0.hist().get_value(next_succ.1@) == Some(final(cursor).gen_receipt.1@.1.pointer),
         next_succ.0.get_timestamp(after_view@) matches Some(sf) && next_succ.1@ <= sf,
 {
-    reveal(live_inv);
     let ghost prior = *state;
+    assert(prior.consumer_auth.id() == key.consumer_id) by {
+        reveal(live_inv);
+    };
     state.consumer_auth.agree(&cursor.head_tok);
+    commit_cross_link_pre_facts(key, prior, g, g_next, loaded_ts, after_view@);
     observations::authenticate_gen(
         &state.gen_log, &state.gen_log_inst, &cursor.gen_receipt,
         all_gen_fixed_map(state.generations, state.staged_next),
     );
+    assert(cursor.gen_receipt.1@.1 == GenEntry::from_parts(prior.generations[g]).fixed@);
     let ghost prior_c = state.consumer_auth@;
     let ghost fr = prior_c.gen_consumed;
-    let ghost eg_before = GenEntry::from_parts(prior.generations[g]);
     let ghost eg_next_before = GenEntry::from_parts(prior.generations[g_next]);
     let ghost f_next = eg_next_before.fixed@;
     let ghost born_ts = f_next.born_tail_stamp;
-    assert(INCREMENT == 2) by (compute);
-    assert({
-        let active_g = prior.ledger@.generation_at(prior.tails@.tip());
-        let lh = FrozenLinkHandoff::from_parts(eg_before.link_handoff.unwrap());
-        let pub_msg = lh.publication@.receipt().message_view;
-        let cs_va = eg_next_before.consumer_start.unwrap();
-        let l_next = Life::from_parts(eg_next_before.life.unwrap());
-        let l_old = Life::from_parts(eg_before.life.unwrap());
-        &&& g_next != key.first_gen
-        &&& eg_before.fixed@.key.first < fr
-        &&& eg_before.successor.is_none()
-        &&& eg_before.instance == eg_before.fixed@.instance
-        &&& eg_before.link_point@.is_some()
-        &&& l_old.instance == eg_before.fixed@.instance
-        &&& l_old.key == guarded_key(eg_before.fixed@.key, eg_before.fixed@.owner, eg_before.fixed@.share_id)
-        &&& l_old.valid_with_link(eg_before.link_point@)
-        &&& eg_next_before.life.is_some()
-        &&& f_next.key.first == fr
-        &&& prior.tails@.positions().contains_key(born_ts)
-        &&& prior.tails@.positions()[born_ts] == 2 * f_next.key.first + INCREMENT
-        &&& prior.tail.hist().value(born_ts) & RESIZING == 0
-        &&& prior.tail.hist().thread_view(born_ts).contains(f_next.key.initial)
-        &&& prior.tail.hist().thread_view(born_ts).contains(f_next.owner.1@.initialized_at())
-        &&& prior.tail.hist().thread_view(born_ts).contains(pub_msg)
-        &&& pub_msg.contains(lh.succ_stored_at)
-        &&& lh.successor.loc() == eg_before.fixed@.owner.1@.chunk_value().successor_location()
-        &&& lh.successor.hist().is_max_timestamp(lh.succ_stamp)
-        &&& lh.successor.hist().get_value(lh.succ_stamp) == Some(f_next.pointer)
-        &&& (lh.successor.get_timestamp(lh.succ_stored_at) matches Some(sf) && lh.succ_stamp <= sf)
-        &&& prior.tail.hist().thread_view(born_ts).contains(cs_va.thread_view())
-        &&& cs_va.value().0.valid(f_next.share_id, remaining(key.slots))
-        &&& cs_va.value().0.resource() == f_next.owner
-        &&& cs_va.value().1.id() == f_next.key.reader
-        &&& cs_va.value().1@ == (Reader { consumed: f_next.key.first, floor: f_next.key.initial, hold: Hold::Free, taken: None, lent: None })
-        &&& mp_entry_right_valid(cs_va.value().2, f_next, key.words.head(), cs_va.thread_view())
-        &&& f_next.owner.0 == Some(f_next.owner.1@)
-        &&& f_next.owner.1@.binds(f_next.pointer)
-        &&& f_next.owner.1@.chunk_value().slot_values().len() == key.slots
-        &&& f_next.key.slots() == key.slots
-        &&& eg_next_before.instance == f_next.instance
-        &&& l_next.instance == f_next.instance
-        &&& l_next.key == guarded_key(f_next.key, f_next.owner, f_next.share_id)
-        &&& l_next.valid_with_link(eg_next_before.link_point@)
-        &&& (g_next < active_g ==> eg_next_before.link_handoff.is_some() && eg_next_before.link_word.is_some())
-    }) by {
-        reveal(gen_entry_valid_fields);
-        reveal(gen_intervals_valid);
-        assert(gen_entry_valid(key, prior, g));
-        assert(gen_entry_valid(key, prior, g_next));
-        assert(gen_intervals_valid(prior.generations));
-    };
-    state.tails@.positions_cover(state.tail);
-    assert(born_ts <= loaded_ts);
-    tail_views_monotone_at(state.tails@, state.tail, born_ts, loaded_ts);
-    assert(state.tail.hist().thread_view(loaded_ts).contains(state.tail.hist().thread_view(born_ts)));
-    ThreadView::contains_trans(after_view@, state.tail.hist().thread_view(loaded_ts), state.tail.hist().thread_view(born_ts));
-    ThreadView::contains_trans(after_view@, state.tail.hist().thread_view(born_ts), f_next.key.initial);
-    ThreadView::contains_trans(after_view@, state.tail.hist().thread_view(born_ts), f_next.owner.1@.initialized_at());
 
     let tracked old_parts = state.generations.tracked_remove(g);
     let tracked mut old_entry = GenEntry::unpack(old_parts);
@@ -4965,8 +5284,6 @@ pub(in crate::queues) proof fn commit_cross_link<T, S: SlotStorage<T>>(
     old_entry.link_word = None;
     state.generations.tracked_insert(g, old_entry.pack());
     let tracked lh = FrozenLinkHandoff::unpack(lh_parts);
-    ThreadView::contains_trans(after_view@, state.tail.hist().thread_view(born_ts), lh.publication@.receipt().message_view);
-    ThreadView::contains_trans(after_view@, lh.publication@.receipt().message_view, lh.succ_stored_at);
     lh.successor.get_timestamp_monotonic(after_view@, lh.succ_stored_at);
     let tracked succ_word = lh.successor;
     let ghost succ_stamp = lh.succ_stamp;
@@ -4974,7 +5291,6 @@ pub(in crate::queues) proof fn commit_cross_link<T, S: SlotStorage<T>>(
     let tracked next_parts = state.generations.tracked_remove(g_next);
     let tracked mut next_entry = GenEntry::unpack(next_parts);
     let tracked cs_va = next_entry.consumer_start.tracked_take();
-    ThreadView::contains_trans(after_view@, state.tail.hist().thread_view(born_ts), cs_va.thread_view());
     let tracked (share_next, reader_next, entry_next) = cs_va.into_inner(after_view);
     mp_entry_right_monotonic(entry_next, f_next, key.words.head(), cs_va.thread_view(), after_view@);
     let tracked life_next = Life::unpack(next_entry.life.tracked_take(), next_entry.instance.clone());
@@ -4997,7 +5313,6 @@ pub(in crate::queues) proof fn commit_cross_link<T, S: SlotStorage<T>>(
     state.generations.tracked_insert(g_next, next_entry.pack());
 
     assert(state.generations.dom() =~= prior.generations.dom());
-    assert(gen_fixed_map(state.generations) =~= gen_fixed_map(prior.generations));
     assert(all_gen_fixed_map(state.generations, state.staged_next)
         =~= all_gen_fixed_map(prior.generations, prior.staged_next));
     let tracked gen_receipt_next = observations::register_gen(
@@ -5021,77 +5336,10 @@ pub(in crate::queues) proof fn commit_cross_link<T, S: SlotStorage<T>>(
     cursor.entry = Some(entry_next);
     cursor.gen_receipt = gen_receipt_next;
 
-    assert(words_valid(key, *state));
-    assert(phase_valid(key, *state)) by {
-        let active_g = state.ledger@.generation_at(state.tails@.tip());
-        assert(g_next <= active_g);
-        if state.phase_auth@.link_published.is_some() {
-            let sg = state.phase_auth@.staged_gen.unwrap();
-            assert(g_next <= active_g < sg);
-        }
-    };
-    assert(consumer_valid(key, *state)) by {
-        reveal(gen_intervals_valid);
-        let active_g = state.ledger@.generation_at(state.tails@.tip());
-        if g_next < active_g {
-            assert(gen_intervals_valid(prior.generations));
-            assert(f_next.key.first <= GenEntry::from_parts(prior.generations[active_g]).fixed@.key.first);
-            assert(GenEntry::from_parts(state.generations[g_next]).link_handoff.is_some());
-            assert(GenEntry::from_parts(state.generations[g_next]).link_word.is_some());
-        }
-        assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) && g_next < gx implies
-            GenEntry::from_parts(state.generations[gx]).consumer_start.is_some() by {
-            assert(g < gx);
-            assert(gx != g_next);
-            assert(gx != g);
-            assert(state.generations[gx] == prior.generations[gx]);
-        };
-    };
-    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, *state, gx) by {
-        reveal(gen_entry_valid_fields);
-        if gx != g_next && gx != g {
-            assert(prior.generations.contains_key(gx));
-            assert(state.generations[gx] == prior.generations[gx]);
-            assert(gen_entry_valid(key, prior, gx));
-            if g < gx && gx < g_next {
-                reveal(gen_intervals_valid);
-                assert(gen_intervals_valid(prior.generations));
-                assert(g_next <= gx);
-                assert(false);
-            }
-        } else if gx == g {
-            assert(gen_entry_valid(key, prior, g));
-            assert(!(state.consumer_auth@.gen_stamp <= g));
-            assert(g < state.consumer_auth@.gen_stamp);
-        } else {
-            assert(gen_entry_valid(key, prior, g_next));
-        }
-    };
-    commit_cross_link_intervals_and_pub(key, prior, *state, g, g_next, fr, old_life_snap, retired_snap);
-    assert(active_gen_valid(key, *state));
-    assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations)) by {
-        reveal(tail_views_valid);
-        assert(tail_views_valid(key, prior.tail, prior.tails@, prior.ledger@, prior.generations));
-        assert forall |s: nat| #[trigger] state.tails@.positions().contains_key(s)
-            && state.tail.hist().value(s) & RESIZING == 0 implies {
-            let gs = state.ledger@.generation_at(s);
-            let eg = GenEntry::from_parts(state.generations[gs]);
-            &&& state.ledger@.has_tail(s)
-            &&& state.generations.contains_key(gs)
-            &&& (gs == key.first_gen || state.tail.hist().thread_view(s).contains(eg.fixed@.key.initial))
-            &&& (gs == key.first_gen || eg.successor.is_none()
-                || (eg.successor.unwrap().get_timestamp(state.tail.hist().thread_view(s)) matches Some(f)
-                    && eg.fixed@.successor_empty <= f))
-        } by {
-            let gs = state.ledger@.generation_at(s);
-            assert(GenEntry::from_parts(state.generations[gs]).fixed == GenEntry::from_parts(prior.generations[gs]).fixed);
-            assert(GenEntry::from_parts(state.generations[gs]).successor == GenEntry::from_parts(prior.generations[gs]).successor);
-        };
-    };
-    assert(epoch_reuse_valid(key, *state));
-    assert(logs_valid(key, *state));
-    assert(cycle_valid(key, *state));
-    assert(observer_valid(key, *state));
+    commit_cross_link_reestablish_inv(
+        key, prior, *state, g, g_next, fr, old_life_snap, retired_snap,
+        born_ts, after_view@, vacated_next,
+    );
     (succ_word, Ghost(succ_stamp))
 }
 

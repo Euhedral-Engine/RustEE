@@ -180,6 +180,226 @@ proof fn finish_sink_transferred_refused<T, K: SinkSpec<T>>(
 }
 
 #[cfg(verus_keep_ghost)]
+#[verifier::spinoff_prover]
+proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I: FnMut(&T)>(
+    mode: ConsumerMode,
+    orig_sink: K,
+    prev_sink: K,
+    new_sink: K,
+    orig_inspect: I,
+    prior_items: Seq<T>,
+    prior_states: Seq<K>,
+    prior_views: Seq<(ThreadView, ThreadView)>,
+    prior_inspected: Seq<(I, T, I)>,
+    new_ins: (I, T, I),
+    iter_total: u64,
+    total: u64,
+    prior_claims: Map<int, SpscClaimed<S>>,
+    claims: Map<int, SpscClaimed<S>>,
+    prior_mp_receipts: Map<int, PubReceipt<T>>,
+    mp_receipts: Map<int, PubReceipt<T>>,
+    accepted_before: ThreadView,
+    accepted_after: ThreadView,
+    iter_view: ThreadView,
+    after_view: ThreadView,
+)
+    requires
+        total as int == iter_total as int + 1,
+        prior_items.len() == iter_total as int,
+        prior_views.len() == iter_total as int,
+        prior_inspected.len() == iter_total as int,
+        after_view.contains(iter_view),
+        after_view.contains(accepted_after),
+        forall |i: int| 0 <= i < iter_total as int ==> iter_view.contains((#[trigger] prior_views[i]).1),
+        sink_transferred(
+            orig_sink,
+            prev_sink,
+            prior_items,
+            TransferTrace { states: prior_states, step_views: prior_views, refused: None },
+        ),
+        accepted_after.contains(accepted_before),
+        K::sink_accepted(
+            &prev_sink,
+            &new_sink,
+            if mode is Spsc {
+                S::item(claims[iter_total as int].record().payload)
+            } else {
+                mp_receipts[iter_total as int].1@.3
+            },
+            accepted_before,
+            accepted_after,
+        ),
+        forall |i: int| 0 <= i < iter_total as int ==> #[trigger] prior_items[i] == (
+            if mode is Spsc {
+                S::item(prior_claims[i].record().payload)
+            } else {
+                prior_mp_receipts[i].1@.3
+            }
+        ),
+        mode is Spsc ==> (forall |i: int| 0 <= i < iter_total as int ==> claims[i] == prior_claims[i]),
+        !(mode is Spsc) ==> (forall |i: int| 0 <= i < iter_total as int ==> mp_receipts[i] == prior_mp_receipts[i]),
+        new_ins.0 == orig_inspect,
+        new_ins.2 == orig_inspect,
+        new_ins.1 == (if mode is Spsc {
+            S::item(claims[iter_total as int].record().payload)
+        } else {
+            mp_receipts[iter_total as int].1@.3
+        }),
+        exists |v: &T| *v == new_ins.1 && #[trigger] call_ensures(orig_inspect, (v,), ()),
+        forall |i: int| 0 <= i < prior_inspected.len() ==> {
+            let ins = #[trigger] prior_inspected[i];
+            &&& ins.0 == if i == 0 { orig_inspect } else { prior_inspected[i - 1].2 }
+            &&& ins.0 == orig_inspect
+            &&& ins.2 == orig_inspect
+            &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
+            &&& (i < iter_total as int ==> ins.1 == (if mode is Spsc {
+                S::item(prior_claims[i].record().payload)
+            } else {
+                prior_mp_receipts[i].1@.3
+            }))
+        },
+    ensures
+        ({
+            let new_item = if mode is Spsc {
+                S::item(claims[iter_total as int].record().payload)
+            } else {
+                mp_receipts[iter_total as int].1@.3
+            };
+            let next_states = prior_states.push(new_sink);
+            let next_views = prior_views.push((accepted_before, accepted_after));
+            let next_items = prior_items.push(new_item);
+            let inspected = prior_inspected.push(new_ins);
+            &&& sink_transferred(
+                orig_sink,
+                new_sink,
+                next_items,
+                TransferTrace { states: next_states, step_views: next_views, refused: None },
+            )
+            &&& next_views.len() == total as int
+            &&& next_items.len() == total as int
+            &&& (forall |i: int| 0 <= i < total as int ==>
+                after_view.contains((#[trigger] next_views[i]).1))
+            &&& (forall |i: int| 0 <= i < total as int ==> #[trigger] next_items[i] == (
+                if mode is Spsc {
+                    S::item(claims[i].record().payload)
+                } else {
+                    mp_receipts[i].1@.3
+                }
+            ))
+            &&& inspected.len() == total as int
+            &&& inspected[inspected.len() - 1].2 == orig_inspect
+            &&& (forall |i: int| 0 <= i < inspected.len() ==> {
+                let ins = #[trigger] inspected[i];
+                &&& ins.0 == if i == 0 { orig_inspect } else { inspected[i - 1].2 }
+                &&& ins.0 == orig_inspect
+                &&& ins.2 == orig_inspect
+                &&& (exists |v: &T| *v == ins.1 && #[trigger] call_ensures(ins.0, (v,), ()))
+                &&& (i < total as int ==> ins.1 == (if mode is Spsc {
+                    S::item(claims[i].record().payload)
+                } else {
+                    mp_receipts[i].1@.3
+                }))
+            })
+        }),
+{
+    let new_item = if mode is Spsc {
+        S::item(claims[iter_total as int].record().payload)
+    } else {
+        mp_receipts[iter_total as int].1@.3
+    };
+    extend_sink_transferred_accepted(
+        orig_sink, prev_sink, new_sink,
+        prior_items, prior_states, prior_views,
+        new_item, accepted_before, accepted_after,
+    );
+    let next_views = prior_views.push((accepted_before, accepted_after));
+    let next_items = prior_items.push(new_item);
+    assert forall |i: int| 0 <= i < total as int implies
+        after_view.contains((#[trigger] next_views[i]).1) by {
+        if i < iter_total as int {
+            assert(next_views[i] == prior_views[i]);
+            ThreadView::contains_trans(after_view, iter_view, prior_views[i].1);
+        }
+    };
+    assert forall |i: int| 0 <= i < total as int implies #[trigger] next_items[i] == (
+        if mode is Spsc {
+            S::item(claims[i].record().payload)
+        } else {
+            mp_receipts[i].1@.3
+        }
+    ) by {
+        if i < iter_total as int {
+            assert(next_items[i] == prior_items[i]);
+            if mode is Spsc {
+                assert(claims[i] == prior_claims[i]);
+            } else {
+                assert(mp_receipts[i] == prior_mp_receipts[i]);
+            }
+        }
+    };
+    extend_inspected_trace::<T, S, I>(
+        mode, orig_inspect, prior_inspected, new_ins,
+        iter_total, total, prior_claims, claims, prior_mp_receipts, mp_receipts, None,
+    );
+}
+
+#[cfg(verus_keep_ghost)]
+#[verifier::spinoff_prover]
+proof fn sc_transfer_post_views_proof<T, S: SlotStorage<T>>(
+    mode: ConsumerMode,
+    total: u64,
+    orig_view: ThreadView,
+    before_finish: ThreadView,
+    after_view: ThreadView,
+    trace_items: Seq<T>,
+    trace_views: Seq<(ThreadView, ThreadView)>,
+    trace_refused: Option<(T, ThreadView, ThreadView)>,
+    empty_obs: Option<EmptyObservation>,
+    claims: Map<int, SpscClaimed<S>>,
+    mp_receipts: Map<int, PubReceipt<T>>,
+)
+    requires
+        after_view.contains(before_finish),
+        before_finish.contains(orig_view),
+        trace_items.len() == total as int,
+        trace_views.len() == total as int,
+        forall |i: int| 0 <= i < total as int ==> #[trigger] trace_items[i] == (
+            if mode is Spsc {
+                S::item(claims[i].record().payload)
+            } else {
+                mp_receipts[i].1@.3
+            }
+        ),
+        forall |i: int| 0 <= i < total as int ==> before_finish.contains((#[trigger] trace_views[i]).1),
+        trace_refused matches Some((_, _, rv1)) ==> before_finish.contains(rv1),
+        empty_obs matches Some(e) ==> before_finish.contains(e.observed_from()),
+    ensures
+        after_view.contains(orig_view),
+        trace_items =~= Seq::new(total as nat, |i: int|
+            if mode is Spsc {
+                S::item(claims[i].record().payload)
+            } else {
+                mp_receipts[i].1@.3
+            }
+        ),
+        forall |i: int| 0 <= i < total as int ==> after_view.contains((#[trigger] trace_views[i]).1),
+        trace_refused matches Some((_, _, rv1)) ==> after_view.contains(rv1),
+        empty_obs matches Some(e) ==> after_view.contains(e.observed_from()),
+{
+    ThreadView::contains_trans(after_view, before_finish, orig_view);
+    assert forall |i: int| 0 <= i < total as int implies
+        after_view.contains((#[trigger] trace_views[i]).1) by {
+        ThreadView::contains_trans(after_view, before_finish, trace_views[i].1);
+    };
+    if let Some((_, _, rv1)) = trace_refused {
+        ThreadView::contains_trans(after_view, before_finish, rv1);
+    }
+    if let Some(e) = empty_obs {
+        ThreadView::contains_trans(after_view, before_finish, e.observed_from());
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 proof fn extend_inspected_trace<T, S: SlotStorage<T>, I: FnMut(&T)>(
     mode: ConsumerMode,
     orig_inspect: I,
@@ -3383,12 +3603,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 };
                 proof {
                     ThreadView::contains_trans(view@, iter_view, orig_view);
-                    assert forall |i: int| 0 <= i < iter_total as int implies
-                        view@.contains((#[trigger] trace_views[i]).1) by {
-                        ThreadView::contains_trans(view@, iter_view, trace_views[i].1);
-                    };
                     match _step@ {
                         TransferStep::Empty => {
+                            assert forall |i: int| 0 <= i < iter_total as int implies
+                                view@.contains((#[trigger] trace_views[i]).1) by {
+                                ThreadView::contains_trans(view@, iter_view, trace_views[i].1);
+                            };
                             if mode is Spsc {
                                 let tracked e = _step_empty.get().tracked_unwrap();
                                 ThreadView::contains_trans(e.observed_from(), iter_view, orig_view);
@@ -3401,39 +3621,23 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             } else {
                                 mp_receipts[iter_total as int].1@.3
                             };
-                            extend_sink_transferred_accepted(
-                                orig_sink, prev_sink, *sink,
-                                prior_items, prior_states, prior_views,
-                                new_item, accepted_before, accepted_after,
+                            sc_transfer_step_accepted_proof::<T, S, K, I>(
+                                mode, orig_sink, prev_sink, *sink, orig_inspect,
+                                prior_items, prior_states, prior_views, prior_inspected,
+                                _step_ins@.unwrap(), iter_total, total,
+                                prior_claims, claims, prior_mp_receipts, mp_receipts,
+                                accepted_before, accepted_after, iter_view, view@,
                             );
                             trace_states = prior_states.push(*sink);
                             trace_views = prior_views.push((accepted_before, accepted_after));
                             trace_items = prior_items.push(new_item);
-                            assert(trace_views[iter_total as int] == (accepted_before, accepted_after));
-                            assert(trace_items[iter_total as int] == new_item);
-                            assert forall |i: int| 0 <= i < total as int implies #[trigger] trace_items[i] == (
-                                if mode is Spsc {
-                                    S::item(claims[i].record().payload)
-                                } else {
-                                    mp_receipts[i].1@.3
-                                }
-                            ) by {
-                                if i < iter_total as int {
-                                    assert(trace_items[i] == prior_items[i]);
-                                    if mode is Spsc {
-                                        assert(claims[i] == prior_claims[i]);
-                                    } else {
-                                        assert(mp_receipts[i] == prior_mp_receipts[i]);
-                                    }
-                                }
-                            };
-                            extend_inspected_trace::<T, S, I>(
-                                mode, orig_inspect, prior_inspected, _step_ins@.unwrap(),
-                                iter_total, total, prior_claims, claims, prior_mp_receipts, mp_receipts, None,
-                            );
                             inspected = prior_inspected.push(_step_ins@.unwrap());
                         }
                         TransferStep::Refused { refused_item, refused_before, refused_after } => {
+                            assert forall |i: int| 0 <= i < iter_total as int implies
+                                view@.contains((#[trigger] trace_views[i]).1) by {
+                                ThreadView::contains_trans(view@, iter_view, trace_views[i].1);
+                            };
                             finish_sink_transferred_refused(
                                 orig_sink, prev_sink, *sink,
                                 prior_items, prior_states, prior_views,
@@ -3502,25 +3706,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof_decl! {
             let tracked mut out_mp_head: Option<(HeadRead, StartBound)> = None;
-            assert(trace_items =~= Seq::new(total as nat, |i: int|
-                if mode is Spsc {
-                    S::item(claims[i].record().payload)
-                } else {
-                    mp_receipts[i].1@.3
-                }
-            ));
-            ThreadView::contains_trans(view@, before_finish, orig_view);
+            sc_transfer_post_views_proof::<T, S>(
+                mode, total, orig_view, before_finish, view@,
+                trace_items, trace_views, trace_refused, empty_obs, claims, mp_receipts,
+            );
             sink.sink_ready_later(before_finish, view@);
-            assert forall |i: int| 0 <= i < total as int implies
-                view@.contains((#[trigger] trace_views[i]).1) by {
-                ThreadView::contains_trans(view@, before_finish, trace_views[i].1);
-            };
-            if let Some((_, _, rv1)) = trace_refused {
-                ThreadView::contains_trans(view@, before_finish, rv1);
-            }
-            if let Some(e) = &empty_obs {
-                ThreadView::contains_trans(view@, before_finish, e.observed_from());
-            }
             match mode {
                 ConsumerMode::Spsc => {
                     let tracked cursor_out = if !self.configuration().bounded_mode() {
