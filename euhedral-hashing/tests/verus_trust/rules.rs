@@ -782,6 +782,21 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                      self.get_or_create_with_reset(init, Reset(reset))
                  } }"),
         ];
+        let defaults = [
+            ("SinglePool", "impl<T> Default for SinglePool<T> {"),
+            ("SharedPool", "impl<T> Default for SharedPool<T> {"),
+        ];
+        let default_problems = defaults
+            .iter()
+            .filter(|(_, head)| {
+                !unconditional_module_item(tokens, head, "fn default() -> Self { Self::new() } }")
+            })
+            .map(|(name, _)| {
+                (
+                    1,
+                    format!("object pool effects: {name}::default must use Self::new"),
+                )
+            });
         let drop_problems = drops
             .iter()
             .filter(|(_, head, body)| !unconditional_module_item(tokens, head, body))
@@ -794,7 +809,10 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
         let delegate_problems = delegates.iter()
             .filter(|(_, head, body)| !one_pool_item(tokens, head, body))
             .map(|(name, _, _)| (1, format!("object pool effects: {name} must delegate exactly once to the checked operation")));
-        return drop_problems.chain(delegate_problems).collect();
+        return drop_problems
+            .chain(default_problems)
+            .chain(delegate_problems)
+            .collect();
     }
 
     let methods: &[(&str, &str)] = match file {

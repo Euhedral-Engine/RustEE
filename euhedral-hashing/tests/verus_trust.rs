@@ -1582,7 +1582,36 @@ fn native_pool_drop_impls_are_required_in_every_build() {
         }
     }
     let disabled = format!("#![cfg(any())]\n{source}");
-    assert_eq!(pool_effect_problems(path, &tokens(&disabled)).len(), 3);
+    assert_eq!(pool_effect_problems(path, &tokens(&disabled)).len(), 5);
+}
+
+#[test]
+fn both_object_pool_defaults_always_delegate_to_the_verified_constructor() {
+    let path = "euhedral-data-structures/src/pool/mod.rs";
+    let source = read_source(&workspace().join(path));
+    assert!(pool_effect_problems(path, &tokens(&source)).is_empty());
+    for owner in ["SinglePool", "SharedPool"] {
+        let implementation = format!(
+            "impl<T> Default for {owner}<T> {{\n    fn default() -> Self {{\n        Self::new()\n    }}\n}}"
+        );
+        assert_eq!(source.matches(&implementation).count(), 1);
+        for replacement in [
+            String::new(),
+            implementation.replace("Self::new()", "Self::with_capacity(1)"),
+            format!("{implementation}\n{implementation}"),
+            format!("#[cfg(debug_assertions)]\n{implementation}"),
+            format!("#[cfg_attr(debug_assertions, cfg(any()))]\n{implementation}"),
+            format!("const _: () = {{ {implementation} }};"),
+            format!("macro_rules! disabled {{ () => {{ {implementation} }}; }}"),
+        ] {
+            let problems = pool_effect_problems(
+                path,
+                &tokens(&source.replace(&implementation, &replacement)),
+            );
+            assert_eq!(problems.len(), 1, "{owner}: {replacement}");
+            assert!(problems[0].1.contains(&format!("{owner}::default")));
+        }
+    }
 }
 
 #[test]
