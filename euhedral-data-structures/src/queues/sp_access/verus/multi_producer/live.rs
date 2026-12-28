@@ -4605,6 +4605,152 @@ pub(in crate::queues) proof fn publication_budget_bound<T, S: SlotStorage<T>>(
     });
 }
 
+/// A non-frozen tail can only use a window from its current chunk or
+/// a window from an observed head. A later head cannot fund old credit.
+#[verifier::spinoff_prover]
+proof fn active_window_limit<T, S: SlotStorage<T>>(key: LiveKey<T, S>, state: LiveState<T, S>, last: int)
+    requires
+        live_inv(key, state),
+        !key.words.bounded(),
+        key.words.window() == 2 * (key.slots as int - 1),
+        state.tails@.positions()[state.tails@.tip()] == 2 * (last + 1),
+        state.consumer_auth@.head_pos + key.words.window() < 2 * (last + 1),
+        0 <= last,
+    ensures
+        ({
+            let active = state.ledger@.generation_at(state.tails@.tip());
+            let first = GenEntry::from_parts(state.generations[active]).fixed@.key.first;
+            &&& state.generations.contains_key(active)
+            &&& first <= last
+            &&& 2 * (last + 1) <= 2 * first + key.words.window()
+        }),
+{
+    reveal(live_inv);
+    assert(RESIZING == 1 && INCREMENT == 2) by (compute);
+    reveal(initial_epoch_limit);
+    reveal(gen_entry_valid_fields);
+    let tails = state.tails@;
+    let tip = tails.tip();
+    let active = state.ledger@.generation_at(tip);
+    let meta = GenEntry::from_parts(state.generations[active]).fixed@;
+    assert(state.generations.contains_key(active));
+    assert(gen_entry_valid(key, state, active));
+    tails.positions_cover(state.tail);
+    if state.tail.hist().value(tip) & RESIZING != 0 {
+        assert(state.phase_auth@.frozen_at.unwrap() % 2 == 0);
+        assert(false);
+    }
+    assert(state.phase_auth@.epoch_reuse_floor == 2 * meta.key.first);
+    if active != key.first_gen {
+        let born = meta.born_tail_stamp;
+        assert(tails.positions().contains_key(born));
+        assert(state.tail.hist().contains_timestamp(born));
+        assert(born <= tip);
+        if born < tip {
+            assert(tails.positions()[born] < tails.positions()[tip]);
+        }
+        assert(2 * (meta.key.first + 1) <= 2 * (last + 1));
+    }
+    let head = HeadRight::from_parts(state.head);
+    coherence::unfrozen_below_epoch_tip(
+        tails, state.tail, state.epochs@, state.epoch, key.words.window() as int, tip,
+    );
+    let e = state.epochs@.tip();
+    state.epochs@.positions_cover(state.epoch);
+    assert(state.epochs@.positions().contains_key(e));
+    if state.epochs@.positions()[e] > 2 * meta.key.first + key.words.window() {
+        assert(epoch_reuse_valid(key, state));
+        let h = choose |h: nat| #[trigger] head.positions().contains_key(h)
+            && state.epochs@.positions()[e] <= head.positions()[h] + key.words.window()
+            && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h));
+        assert(head.word().hist().contains_timestamp(h));
+        assert(h <= head.tip());
+        if h < head.tip() {
+            assert(head.positions()[h] <= head.positions()[head.tip()]);
+        }
+        assert(false);
+    }
+}
+
+/// An earlier generation ends before the first item in any later generation.
+#[verifier::spinoff_prover]
+proof fn publication_generation<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, state: LiveState<T, S>, position: int,
+)
+    requires
+        live_inv(key, state),
+        state.pub_table@.contains_key(position),
+    ensures
+        ({
+            let active = state.ledger@.generation_at(state.tails@.tip());
+            let first = GenEntry::from_parts(state.generations[active]).fixed@.key.first;
+            let generation = state.pub_table@[position].0;
+            &&& generation <= active
+            &&& (generation == active <==> first <= position)
+        }),
+{
+    reveal(live_inv);
+    reveal(pub_valid);
+    reveal(gen_entry_valid_fields);
+    reveal(gen_intervals_valid);
+    let active = state.ledger@.generation_at(state.tails@.tip());
+    let generation = state.pub_table@[position].0;
+    let entry = GenEntry::from_parts(state.generations[generation]);
+    assert(state.generations.contains_key(active));
+    assert(state.generations.contains_key(generation));
+    assert(gen_entry_valid(key, state, generation));
+    assert(entry.fixed@.key.first <= position);
+    if generation < active {
+        assert(gen_frozen(entry) matches Some(end) &&
+            end <= GenEntry::from_parts(state.generations[active]).fixed@.key.first);
+        assert(position < gen_frozen(entry).unwrap());
+    }
+}
+
+/// A held item and a later publication beyond its window cannot belong to
+/// the same generation. The caller retains all remaining counter credit.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn publications_span_chunks<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit,
+    tracked floor: &CycleFloorTok, tracked budget: &CycleBudgetTok,
+    tracked held: &ConsumerHeadTok,
+    tracked front: &PubReceipt<T>, tracked last: &PubReceipt<T>,
+)
+    requires
+        !shared.constant().words.bounded(),
+        shared.constant().words.window() == 2 * (shared.constant().slots as int - 1),
+        floor.id() == shared.constant().cycle_floor_id,
+        budget.instance_id() == shared.constant().cycle.id(),
+        held.id() == shared.constant().consumer_id,
+        observations::pub_issued(*front, shared.constant().pub_log),
+        observations::pub_issued(*last, shared.constant().pub_log),
+        held@.head_pos == 2 * front.1@.0,
+        held@.head_pos + shared.constant().words.window() < 2 * (last.1@.0 + 1),
+        floor@ + (TICKET_PERIOD - 1 - shared.constant().words.window() - budget.count() as int)
+            == 2 * (last.1@.0 + 1),
+        0 <= last.1@.0,
+    ensures front.1@.1 < last.1@.1,
+    opens_invariants [shared.namespace()]
+{
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        reveal(live_inv);
+        let tracked state = LiveState::unpack(parts);
+        state.cycle_floor_auth.agree(floor);
+        state.consumer_auth.agree(held);
+        state.cycle_inst.budget_tail_upper_bound(
+            budget.count(), &state.cycle_tail, &state.cycle_floor, budget,
+        );
+        observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, front, state.pub_table@);
+        observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, last, state.pub_table@);
+        publication_before_tail(shared.constant(), state, last.1@.0);
+        assert(state.cycle_tail.value() == 2 * (last.1@.0 + 1));
+        active_window_limit(shared.constant(), state, last.1@.0);
+        publication_generation(shared.constant(), state, front.1@.0);
+        publication_generation(shared.constant(), state, last.1@.0);
+        parts = state.pack();
+    });
+}
+
 /// The outstanding budget also bounds every observation of the consumer head.
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn head_read_budget_upper_bound<T, S: SlotStorage<T>>(

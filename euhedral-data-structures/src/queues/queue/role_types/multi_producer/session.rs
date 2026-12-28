@@ -20,7 +20,7 @@ use crate::queues::sp_access::verus::multi_producer::live::{
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
     head_bound_order as live_head_bound_order, head_read_budget_upper_bound,
-    leave_observer as live_leave_observer, publication_budget_bound,
+    leave_observer as live_leave_observer, publication_budget_bound, publications_span_chunks,
     reclaim_observer_share as live_reclaim_observer_share,
     slide_cycle_floor_pair as live_slide_cycle_floor_pair,
     slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_behind_capacity,
@@ -295,6 +295,9 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     pub closed spec fn is_bounded(&self) -> bool {
         self.shared@.constant().words.bounded()
     }
+
+    /// Physical words in one generation, including space for its link.
+    pub closed spec fn chunk_slots(&self) -> nat { self.shared@.constant().slots }
 
     /// The queue's configured credit window in counter units.
     pub closed spec fn window(&self) -> int {
@@ -896,6 +899,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.published_offer(offer, offered),
             deq.position() == offer.slot_position(),
         ensures
+            offer.accepted(),
+            deq.generation() == offer.generation(),
             deq.published_view() == offer.completed_at(),
             deq.published_view().contains(offer.started_at()),
             deq.item() == offered,
@@ -1122,6 +1127,38 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.shared.borrow(), credit, obs1.inner, obs2.inner, &mut head.floor, new_floor, view,
         );
         (MpCycleObserver { inner: o1 }, MpCycleObserver { inner: o2 }, MpCycleBudget { inner: extra })
+    }
+
+    /// Separate publications by the credit window while the consumer
+    /// holds the first item and the caller accounts for the last claim.
+    pub proof fn cross_chunk_order(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked consumer: &Consumer<T, Single, S>, view: ThreadView,
+        tracked head: &MpConsumerHead<T, S>, tracked budget: &MpCycleBudget,
+        tracked first: &MpOfferReceipt<T, S>, first_item: T,
+        tracked last: &MpOfferReceipt<T, S>, last_item: T,
+    )
+        requires
+            !self.is_bounded(),
+            self.window() == 2 * (self.chunk_slots() as int - 1),
+            self.matches_consumer(consumer),
+            consumer.mp_attached_at(view), consumer.mp_held_item().is_some(),
+            self.consumer_head_ready(head, view), self.owns_budget(budget),
+            self.published_offer(first, first_item), self.published_offer(last, last_item),
+            first.slot_position() == consumer.mp_consumed(),
+            2 * first.slot_position() + self.window() < 2 * (last.slot_position() + 1),
+            head.cycle_floor() + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int)
+                == 2 * (last.slot_position() + 1),
+        ensures
+            first.accepted(), last.accepted(),
+            first.generation() < last.generation(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked held = consumer.held_mp_head(view);
+        publications_span_chunks(
+            self.shared.borrow(), credit, &head.floor, &budget.inner, held,
+            first.pub_receipt.tracked_borrow(), last.pub_receipt.tracked_borrow(),
+        );
     }
 
     /// Global FIFO ordering between two sequential `offer` calls.
@@ -1864,6 +1901,23 @@ impl MpObserverShare {
 }
 
 impl MpHeadObservation {
+    /// The signed counter read at this head observation, including the sign bit.
+    pub closed spec fn ticket(&self) -> i64 {
+        self.inner.1@.0.observation().ticket
+    }
+
+    /// A logical position has only one signed representation.
+    pub proof fn identify_ticket<T, C: Role, S: SlotStorage<T>>(
+        &self, consumer: &Consumer<T, C, S>, expected: i64,
+    )
+        requires
+            self.matches_consumer(consumer),
+            (self.position() - expected as int) % MP_TICKET_PERIOD == 0,
+        ensures self.ticket() == expected,
+    {
+        crate::queues::verus::sp_credit::one_ticket_per_position(self.ticket(), expected, self.position());
+    }
+
     /// Logical head counter position observed.
     pub closed spec fn position(&self) -> int {
         self.inner.1@.1
@@ -1982,6 +2036,11 @@ impl<T, S: SlotStorage<T>> MpDequeue<T, S> {
     /// Logical FIFO slot position of the consumed item.
     pub closed spec fn position(&self) -> int {
         self.receipt.1@.0
+    }
+
+    /// The allocation generation of the removed publication.
+    pub closed spec fn generation(&self) -> nat {
+        self.receipt.1@.1
     }
 
     /// Value of the consumed item.
@@ -2225,6 +2284,13 @@ impl<T, S: SlotStorage<T>> MpOfferReceipt<T, S> {
         self.item.is_some()
     }
 
+    /// The allocation generation recorded by the publication.
+    pub closed spec fn generation(&self) -> nat
+        recommends self.accepted(),
+    {
+        self.pub_receipt.unwrap().1@.1
+    }
+
     /// Logical slot position of the publication.
     pub closed spec fn slot_position(&self) -> int {
         self.position
@@ -2316,6 +2382,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
             !out.0.is_bounded(),
             out.0.namespace() == MP_LIVE_NAMESPACE,
             out.0.window() == 2 * (self.configured_ring_slots() as int - 1),
+            out.0.chunk_slots() == self.configured_ring_slots(),
             out.0.owns_budget(&out.1),
             out.1.remaining() == (MP_TICKET_PERIOD - 1 - out.0.window()) as nat,
             out.0.observer_ready(&out.2, out.4@),

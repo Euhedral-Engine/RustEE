@@ -37,6 +37,24 @@ tokens. Their contracts assume the distance limits at those operations
 under the same queue's history conditions. Neither protocol adds a
 runtime check for these limits. Behavior beyond them remains unproved.
 
+## Signed wrap with a live predecessor
+
+A [verified caller](../../tests/unit/mpmc_consumer_client.rs) starts with a
+two-slot growing queue, a multi-producer handle and a single consumer.
+Induction on successful offers and polls reaches the last even positive
+head ticket. Each iteration leaves one published item in the queue.
+The caller retains the remaining counter credit throughout.
+
+The producer publishes a second copy of the same value. The two
+positions together exceed the chunk window. A head renewal cannot grant
+that much space while the original item remains first. The
+[generation proof](../../src/queues/sp_access/verus/multi_producer/live.rs)
+uses the actual publication records and the active epoch to establish
+that the second generation is later. Peek leaves the first position
+intact. The two polls authenticate their respective generation and
+position as the signed head moves from `i64::MAX - 1` to `i64::MIN`
+and then `i64::MIN + 2`. A final poll finds the next position empty.
+
 ## Observed head distance
 
 For an epoch renewal that succeeds, let `E` be the logical position of
