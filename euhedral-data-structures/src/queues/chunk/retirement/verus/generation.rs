@@ -810,7 +810,8 @@ proof fn take_successor<T, S: FinalSlot<T>>(
     let tracked link;
     let tracked next;
     let ghost stamp;
-    if let Some(h) = e.link_handoff {
+    if e.link_handoff.is_some() {
+        let tracked h = e.link_handoff.tracked_unwrap();
         marker_visible(key, state, g, seen);
         let tracked handoff = FrozenLinkHandoff::unpack(h);
         let tracked word = e.link_word.tracked_unwrap();

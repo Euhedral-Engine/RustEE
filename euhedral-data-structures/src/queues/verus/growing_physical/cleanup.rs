@@ -252,13 +252,13 @@ proof fn collect<R, E, V, A>(
     );
     let tracked (mut cells, mut payloads, mut vacancies, layout) = parts;
     cells.tracked_insert(i, (point, Ghost((stamps[i], final_view))));
-    match item {
-        Ok((ticket, record)) => {
-            assert(ticket@ == position(life, i));
-            assert(life.key.index(ticket@) == i);
-            payloads.tracked_insert(ticket@, (record, Ghost(life.stamp(ticket@))));
-        },
-        Err(empty) => { vacancies.tracked_insert(i, empty); },
+    if item.is_ok() {
+        let tracked (ticket, record) = item.tracked_unwrap();
+        assert(ticket@ == position(life, i));
+        assert(life.key.index(ticket@) == i);
+        payloads.tracked_insert(ticket@, (record, Ghost(life.stamp(ticket@))));
+    } else {
+        vacancies.tracked_insert(i, item.tracked_unwrap_err());
     }
     assert forall |p: int| #[trigger] payloads.contains_key(p) <==>
         life.records.contains_key(p) && life.key.index(p) < n by {
@@ -408,7 +408,8 @@ pub(in crate::queues) proof fn withdraw<R, E, V, A>(
     let tracked mut words = life.points;
     let tracked mut vacant = life.vacant;
     let ghost mut stamps = life.empties;
-    if let Some((_, word, empty, stamp)) = handoff {
+    if handoff.is_some() {
+        let tracked (_, word, empty, stamp) = handoff.tracked_unwrap();
         let p = full.frozen.unwrap();
         let i = full.key.index(p);
         names_ticket(full, p);

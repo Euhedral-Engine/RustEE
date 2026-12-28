@@ -322,14 +322,14 @@ proof fn last_turn<T, S: FinalSlot<T>>(
 /// behind LINK. No slot, lifetime or terminal-packet facts are inputs.
 #[verifier::spinoff_prover]
 proof fn linked_final_owner<T, S: FinalSlot<T>>(
-    tracked shared: LiveShared<T, S>, tracked cursor: ConsumerCursor<T, S>,
+    tracked shared: LiveShared<T, S>, tracked cursor: &ConsumerCursor<T, S>,
     tracked witness: LiveWitness<T, S>, tracked budget: &CycleBudgetTok, tracked floor: &CycleFloorTok,
     tracked first: &PubReceipt<T>, tracked last: &PubReceipt<T>, tracked read: TailRead,
     before: ThreadView, tracked seen: ViewSeen,
-)
+) -> (tracked state: LiveState<T, S>)
     requires
         !shared.constant().words.bounded(),
-        shared.constant().consumer_cursor_ready(cursor, seen@),
+        shared.constant().consumer_cursor_ready(*cursor, seen@),
         cursor.head_tok@.gen_stamp == shared.constant().first_gen,
         cursor.head_tok@.gen_consumed == 0,
         shared.constant().observer == witness_id(witness),
@@ -344,6 +344,15 @@ proof fn linked_final_owner<T, S: FinalSlot<T>>(
             let observation = read.1@.0.observation();
             load_acquire(w@.tail, before, seen@, observation.ticket, observation.stamp, observation.message)
         },
+    ensures
+        final_access(shared.constant(), state, seen@),
+        state.consumer_auth@.gen_stamp == shared.constant().first_gen,
+        state.consumer_auth@.gen_consumed == 0,
+        state.tails@.positions()[state.tails@.tip()] == 4,
+        state.pub_table@.contains_key(0), state.pub_table@.contains_key(1),
+        seen@.contains(state.pub_table@[0].3), seen@.contains(state.pub_table@[1].3),
+        state.pub_table@[0].0 == first.1@.1, state.pub_table@[1].0 == last.1@.1,
+        state.pub_table@[0].2 == first.1@.3, state.pub_table@[1].2 == last.1@.3,
     opens_invariants [shared.namespace()]
 {
     let key = shared.constant();
@@ -392,7 +401,7 @@ proof fn linked_final_owner<T, S: FinalSlot<T>>(
         assert(p == 0 || p == 1);
     };
     assert(final_access(key, state, seen@));
-    two_packets(key, state, cursor, seen, *first, *last);
+    state
 }
 }
 
@@ -1038,9 +1047,14 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
             };
             assert(ev0.auth.0.1@.3 == x0);
             assert(ev1.auth.0.1@.3 == x1);
-            linked_final_owner(
-                shared, cursor, witness, &budget, &floor_tok, &ev0.auth.0, &ev1.auth.0, last, after_o1, seen,
+            let key = shared.constant();
+            let tracked state = linked_final_owner(
+                shared, &cursor, witness, &budget, &floor_tok, &ev0.auth.0, &ev1.auth.0, last, after_o1, seen,
             );
+            assert(final_access(key, state, seen@));
+            assert(state.pub_table@.contains_key(1));
+            assert(seen@.contains(state.pub_table@[0].3));
+            two_packets(key, state, cursor, seen, ev0.auth.0, ev1.auth.0);
         }
         return;
     }
