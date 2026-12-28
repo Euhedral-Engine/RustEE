@@ -1,7 +1,7 @@
 """Inventory named Rust and Verus functions in the active proof source."""
 
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 from source_modules import (
@@ -74,12 +74,44 @@ ITEM_STARTS = frozenset(
 
 
 def terminator(tokens, ends, at, stop):
-    """Skip parameters and attributes, including semicolons in array types."""
-    while at < stop and tokens[at] not in (";", "{"):
+    """Find a body or declaration after the signature, including braced const arguments."""
+    while at < stop and tokens[at] != ";":
+        if tokens[at] == "{" and tokens[ends[at] + 1 : ends[at] + 2] not in ([">"], [","]):
+            break
         at = ends.get(at, at) + 1
     if at == stop:
         raise ValueError(f"unresolved item before token {stop}")
     return at
+
+
+def inactive_end(tokens, ends, at, stop):
+    """Limit an inactive item, statement or list element to its own group or separator."""
+    while at < stop:
+        # Generic and closure parameters can end outside a delimiter group.
+        if tokens[at] in (",", ";", ">", "|"):
+            return at + 1
+        if tokens[at] == "fn" and tokens[at + 1] != "(":
+            end = terminator(tokens, ends, at, stop)
+            return ends.get(end, end) + 1
+        if tokens[at] == "{":
+            return ends[at] + 1
+        at = ends.get(at, at) + 1
+    return stop
+
+
+def function_sites(tokens, ends):
+    """Locate named fn tokens and references to local function templates before walking any groups."""
+    templates = {
+        tokens[i + 2].removeprefix("r#")
+        for i, token in enumerate(tokens)
+        if token == "macro_rules" and i + 3 in ends and tokens[i + 1] == "!" and "fn" in tokens[i + 4 : ends[i + 3]]
+    }
+    return [
+        i
+        for i, token in enumerate(tokens)
+        if (token == "fn" or (token.removeprefix("r#") in templates and (not i or tokens[i - 1] != "fn")))
+        and tokens[i + 1 : i + 2] != ["("]
+    ]
 
 
 def function_end(tokens, ends, at, stop):
@@ -122,6 +154,12 @@ def source_functions(text, module, machines):
     ends = group_ends(tokens)
     lines = [0] + [m.end() for m in re.finditer("\n", text)]
 
+    sites = function_sites(tokens, ends)
+    pending = set(sites)
+
+    def candidates(start, stop):
+        return sites[bisect_left(sites, start) : bisect_left(sites, stop)]
+
     def position(at):
         line = bisect_right(lines, offsets[at])
         return line, offsets[at] - lines[line - 1] + 1
@@ -150,8 +188,9 @@ def source_functions(text, module, machines):
             owner, parent, name, mode, position(at), attribute, body, templated=arguments is not None
         ), end
 
-    def scope(start, stop, owner, parent="", arguments=None, outer_templates=None):
-        if not active_scope(tokens, ends, start):
+    def scope(start, stop, owner, parent="", arguments=None, outer_templates=None, *, header=False):
+        if not header and not active_scope(tokens, ends, start):
+            pending.difference_update(candidates(start, stop))
             return
         templates = dict(outer_templates or {})
         at = start
@@ -175,8 +214,9 @@ def source_functions(text, module, machines):
                 at = end + 1
                 continue
             if attributes and proof_attributes(attributes) is None:
-                end = terminator(tokens, ends, at, stop)
-                at = ends.get(end, end) + 1
+                end = inactive_end(tokens, ends, at, stop)
+                pending.difference_update(candidates(at, end))
+                at = end
                 attributes = []
                 attribute = None
                 derives = []
@@ -186,10 +226,16 @@ def source_functions(text, module, machines):
             if tokens[at : at + 2] == ["macro_rules", "!"]:
                 end = ends[at + 3]
                 if "fn" in tokens[at + 4 : end]:
-                    templates[tokens[at + 2]] = template(tokens, ends, at + 3)
+                    names, body = template(tokens, ends, at + 3)
+                    templates[tokens[at + 2].removeprefix("r#")] = (names, body)
+                    pending.discard(at + 2)
+                    # A definition alone emits nothing. Check the body once per invocation.
+                    pending.difference_update(candidates(body + 1, ends[body]))
                 at = end + 1
-            elif token in ("mod", "trait", "impl"):
+            elif not header and token in ("mod", "trait", "impl"):
                 end = terminator(tokens, ends, at, stop)
+                if candidates(at + 1, end):
+                    yield from scope(at + 1, end, owner, arguments=arguments, outer_templates=templates, header=True)
                 if tokens[end] == "{":
                     child = tokens[at + 1].removeprefix("r#")
                     inner = f"{owner}::{child}" if token == "mod" else owner
@@ -197,8 +243,12 @@ def source_functions(text, module, machines):
                     yield from scope(end + 1, ends[end], inner, container, arguments, templates)
                 at = ends.get(end, end) + 1
             elif token == "fn" and tokens[at + 1] != "(":
-                definition, at = function(at, stop, owner, parent, arguments, attributes, attribute)
+                definition, end = function(at, stop, owner, parent, arguments, attributes, attribute)
+                pending.discard(at)
                 yield definition
+                if candidates(at + 2, end):
+                    yield from scope(at + 2, end, owner, arguments=arguments, outer_templates=templates, header=True)
+                at = end
             elif macro := macro_head(tokens, at, stop):
                 name, opening = macro
                 end = ends[opening]
@@ -206,8 +256,10 @@ def source_functions(text, module, machines):
                     names, body = templates[name]
                     args = meta_arguments(tokens[opening : end + 1])
                     bindings = dict(zip(names, args, strict=True))
+                    pending.discard(opening - 2)
+                    pending.update(candidates(body + 1, ends[body]))
                     yield from scope(body + 1, ends[body], owner, parent, bindings)
-                elif any(t in templates or t in ("fn", "derive") for t in tokens[opening + 1 : end]):
+                elif candidates(opening + 1, end) or "derive" in tokens[opening + 1 : end]:
                     first = opening + 1
                     if f"{owner}::{tokens[first]}" in machines:
                         # State-machine invariants and inductive lemmas become methods.
@@ -218,8 +270,10 @@ def source_functions(text, module, machines):
                 at = end + 1
             elif at in ends:
                 # An item can be inside a block passed as an argument or array element.
-                if any(t == "fn" or t in templates for t in tokens[at + 1 : ends[at]]):
-                    yield from scope(at + 1, ends[at], owner, arguments=arguments, outer_templates=templates)
+                if candidates(at + 1, ends[at]):
+                    yield from scope(
+                        at + 1, ends[at], owner, arguments=arguments, outer_templates=templates, header=token != "{"
+                    )
                 at = ends[at] + 1
                 if token != "{":
                     continue
@@ -232,3 +286,5 @@ def source_functions(text, module, machines):
             attribute = None
 
     yield from scope(0, len(tokens), module)
+    if pending:
+        raise ValueError(f"unresolved function or template in {module} at {position(min(pending))}")

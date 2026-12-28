@@ -95,6 +95,80 @@ trait Slot { fn ready(&self) -> bool { true } required!(); }"""
                 self.assertTrue(self.check(source, anchor))
                 self.assertEqual(self.check(source, anchor + local), [])
 
+    def check_nested(self, source, outer, name, inner, context=0):
+        def record(name, body, context):
+            start = source.index(f"fn {name}") + 1
+            opening = source.index(body, start) + 1
+            return function(
+                f"c::t%m::{name}", self.MODULE,
+                span=f"1:{start}: 1:{opening - 1} (#{context})",
+                body=block(f"1:{opening}: 1:{opening + len(body)} (#{context})"),
+            )
+
+        anchor = record("anchor", outer, 0)
+        local = record(name, inner, context)
+        with self.subTest(records="complete"):
+            self.assertEqual(self.check(source, anchor + local), [])
+        with self.subTest(records="missing"):
+            self.assertTrue(self.check(source, anchor))
+
+    def test_an_active_element_after_a_disabled_neighbor_keeps_its_nested_function(self):
+        active = "{ fn local() {} local(); 1 }"
+        for statement in (
+            "let _ = [#[cfg(test)] 0, @];",
+            "let _ = (#[cfg(test)] 0, @);",
+            "let _ = Some(#[cfg_attr(verus_keep_ghost, cfg(test))] 0, @);",
+            "let _ = [#[cfg(debug_assertions)] { fn hidden() {} 0 }, @, #[cfg(test)] 0];",
+            "let _ = |#[cfg(test)] old: usize| @;",
+            "let _ = match 0 { #[cfg(test)] 1 => 0, _ => @ };",
+            "#[cfg(test)] fn hidden() -> usize { fn unused() {} 0 } let _ = @;",
+        ):
+            with self.subTest(statement=statement):
+                body = "{ " + statement.replace("@", active) + " }"
+                self.check_nested("fn anchor() " + body, body, "local", "{}")
+
+    def test_const_functions_in_signatures_need_their_own_release_records(self):
+        width = "{ const fn width() -> usize { 1 } width() }"
+        for signature, body in (
+            ("(_: [u8; @])", "{}"),
+            ("(#[cfg(test)] _: usize, _: [u8; @])", "{}"),
+            ("<#[cfg(test)] const N: usize>(_: [u8; @])", "{}"),
+            ("(_: impl Fn([u8; @]))", "{}"),
+            ("(_: fn([u8; @]))", "{}"),
+            ("() -> [u8; @]", "{ [0] }"),
+            ("() -> Wrapper<@>", "{ Wrapper }"),
+            ("() -> Wrapper<@, 2>", "{ Wrapper }"),
+            ("() where [u8; @]: Copy", "{}"),
+        ):
+            with self.subTest(signature=signature):
+                source = "fn anchor" + signature.replace("@", width) + " " + body
+                self.check_nested(source, body, "width", "{ 1 }")
+
+    def test_nested_template_calls_are_accounted_for_in_expressions_and_signatures(self):
+        template = "macro_rules! sizes { () => { const fn width() -> usize { 1 } } } "
+        active = "{ sizes!(); width() }"
+        for signature, body in (
+            ("(_: [u8; @])", "{}"),
+            ("()", "{ let _ = [#[cfg(test)] 0, @]; }"),
+        ):
+            with self.subTest(signature=signature):
+                source = template + "fn anchor" + signature.replace("@", active) + " " + body.replace("@", active)
+                self.check_nested(source, body.replace("@", active), "width", "{ 1 }", 7)
+
+    def test_unresolved_function_tokens_and_indirect_template_uses_stop_the_audit(self):
+        template = "macro_rules! sizes { () => { const fn width() -> usize { 1 } } } "
+        anchor = function("c::t%m::anchor", self.MODULE, body=block("1:13: 1:15 (#0)"))
+        source = "fn anchor() {} " + template
+        self.assertEqual(self.check(source, anchor), [])
+        for tail in (
+            "use sizes as alias; alias!();",
+            "macro_rules! forward { () => { sizes!(); } } forward!();",
+            "macro_rules! emit { ($m:ident) => { $m!(); } } emit!(sizes);",
+            "macro_rules! item { ($t:item) => { $t fn other() {} } } item!(fn local() {});",
+        ):
+            with self.subTest(tail=tail), self.assertRaisesRegex(ValueError, "unresolved function or template"):
+                self.check(source + tail, anchor)
+
     def test_repeated_template_methods_keep_distinct_expansions_and_pair_within_each(self):
         source = """macro_rules! methods {
     ($ty:ty) => {

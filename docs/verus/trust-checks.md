@@ -282,8 +282,14 @@ single-arm method macro. A match needs the right source file, module, name,
 mode and source position. A trait signature ending in a semicolon supplies
 no implementation. A default method needs its own body even when an item
 macro follows it or an implementation inherits it. The standard iterator
-size hint can be inherited from the standard library. The scanner descends
-into blocks in arguments and array elements to find nested definitions.
+size hint can be inherited from the standard library.
+
+Before following the item structure, the scanner indexes named `fn` tokens
+and references to local macros that define functions. It checks nested
+definitions in expression blocks and in signatures, including const
+arguments and array lengths. An inactive list element ends at its own
+boundary. A macro definition contributes functions at each active call.
+An unaccounted token or indirect template reference fails the check.
 
 For an external stub produced by `#[verus_spec]`, the full path, including
 the implementation number, identifies one `_VERUS_VERIFIED_` twin.
