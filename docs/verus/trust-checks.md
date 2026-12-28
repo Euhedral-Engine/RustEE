@@ -269,17 +269,63 @@ VERUS_FILES_UPDATE=1 cargo test -p euhedral-hashing --test verus_trust
 
 A changed list is reviewed with the change that caused it.
 
-**What Verus confirms.** The CI `verus` job verifies with `--release` and `--log vir`, and `scripts/verus/vir_trust.py`
-reads each crate's log: every function of a proven file was verified, none has an unchecked body, an assumption or an
-external specification, and none was compiled without being verified. It accepts what Verus's own macros write in a
-proven file: the stub `#[verus_spec]` writes beside each verified function, the token methods
-`tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`.
-For machines with one plain type parameter, a generated method must have a unique path, the expected owner
-and the exact source span of the macro call in one compiler expansion. Only the machine owns generated assumptions.
-The machine and its direct `show` and `take_step` modules own generated external bodies. Handwritten proofs inside the machine
-retain their own source spans and undergo the ordinary checks. A crate whose
-manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also
-recognizes the pinned verifier's inferred resolution records for enum moves. In the
+**Release coverage.** The CI `verus` job runs with `--release` and `--log vir`.
+Each crate with proven files and each workspace member with
+`[package.metadata.verus] verify = true` must supply a distinct log with an
+executable or proof body from one of its own proven files.
+
+`scripts/verus/vir_trust.py` compares named executable and proof definitions
+in active proven files, including mounted proof clients, with the functions
+in that log. It follows the release module tree and configuration, tokenizes
+multiline declarations and counts each invocation of a supported local
+single-arm method macro. A match needs the right source file, module, name,
+mode and source position. A trait signature ending in a semicolon supplies
+no implementation. A default method needs its own body even when an item
+macro follows it or an implementation inherits it. The standard iterator
+size hint can be inherited from the standard library.
+
+Before following the item structure, the scanner indexes named `fn` tokens
+and references to local macros that define functions. It checks nested
+definitions in expression blocks and in signatures, including const
+arguments and array lengths. An inactive list element ends at its own
+boundary. A macro definition contributes functions at each active call.
+An unaccounted token or indirect template reference fails the check.
+
+For an external stub produced by `#[verus_spec]`, the full path, including
+the implementation number, identifies one `_VERUS_VERIFIED_` twin.
+The mode and signature span must match. When the verifier splits a
+signature, the twin instead spans the exact specification attribute in
+a compiler expansion. Each repeated template method needs a distinct
+expansion per invocation. Methods in one generated implementation share
+that expansion.
+
+The typed VIR block for a function or method must span its source braces
+in the original file and compiler context, including when the
+signature was split. The pinned printer can wrap a block that never returns
+in a conversion at the same span. A derived method instead spans the
+derive name. A duplicate path, unmatched stub or missing definition fails
+the check. The check also rejects unchecked bodies, assumptions and
+external specifications outside the recognized exceptions.
+
+Generated state-machine token methods need the exact source span of a
+recognized invocation and a unique path in one compiler expansion.
+Only the machine itself owns generated assumptions. It and its direct
+`show` and `take_step` modules own generated external bodies. For machines
+without a type parameter, the log can also omit the span on a numbered
+field projection. That projection must occur once in the first implementation
+and share its index with at least two generated variant projections.
+Handwritten inductive lemmas keep their own source spans. The
+`objective_tokens!` macro can emit a `const _` in its own module.
+
+The comparison checks representation in the release log. The source scanner
+handles the Rust and Verus forms used here, including common derive methods,
+without independently expanding arbitrary macros. The span checks rely on
+the verifier's log and do not authenticate an expression's contents.
+The comparison does not require a body for each spec function, audit
+restrictions on associated types, or establish a separate solver verdict
+for each function. The verifier reports aggregate results for each crate.
+
+The audit recognizes the pinned verifier's inferred resolution records for enum moves. In the
 named pool, cleanup, and completion methods, these records must test the exact enum variant, resolve its
 matching payload and type, and use the verifier's inferred read kind for both reads.
 In `FastHead::guard_current`, the record must refer to the success payload of
