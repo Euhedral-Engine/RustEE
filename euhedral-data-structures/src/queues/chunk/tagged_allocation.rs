@@ -1,7 +1,7 @@
 // verus: proven
 //! Allocation and exact initial permissions for native tagged slots.
 
-use super::{TaggedSlot, boxed_storage::box_tagged_slots};
+use super::{TaggedSlot, boxed_storage::alloc_zeroed_tagged_slots};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::FrontClaim;
 #[cfg(verus_keep_ghost)]
@@ -925,78 +925,12 @@ proof fn split_tagged_points(
 } // verus!
 
 #[verus_verify]
-#[verus_spec(slots =>
-    with -> initial: Tracked<(Map<usize, (PointsTo<T>, AtomicPointsTo<u8>, Ghost<(nat, ThreadView)>)>, ViewSeen)>
-    ensures
-        slots@.len() == len,
-        initialized_tagged(slots@, initial@.0, initial@.1@),
-)]
-fn allocate_tagged<T>(len: usize) -> Vec<TaggedSlot<T>> {
-    let mut slots = Vec::with_capacity(len);
-    let mut index = 0;
-    proof_decl! {
-        let tracked mut initial = Map::tracked_empty();
-        let tracked mut visible = ViewSeen::new();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant index <= len, slots@.len() == index,
-            initialized_tagged(slots@, initial, visible@),
-        decreases len - index
-    ))]
-    while index < len {
-        proof_decl! {
-            let ghost prior_slots = slots@;
-            let ghost prior_init = initial;
-            let ghost prior_view = visible@;
-            let tracked permission;
-            let tracked tag;
-            let tracked seen;
-            let ghost stamp;
-        }
-        let slot = {
-            proof_with! { => (Tracked(permission), Tracked(tag), Tracked(seen), Ghost(stamp)) }
-            TaggedSlot::initialize_payload()
-        };
-        slots.push(slot);
-        verus_exec_expr! { proof {
-            let ghost ready = seen@;
-            initial.tracked_insert(index, (permission, tag, Ghost((stamp, ready))));
-            visible = visible.join(seen);
-            assert forall|i: usize| i < slots@.len() implies {
-                let (perm, word, receipt) = #[trigger] initial[i];
-                let slot = slots@[i as int];
-                &&& perm.id() == slot.value.id()
-                &&& perm.is_uninit()
-                &&& word.loc() == slot.state.loc()
-                &&& word.hist().is_singleton(receipt@.0, (EMPTY, receipt@.1))
-                &&& sees_latest(word, receipt@.1, receipt@.0)
-                &&& visible@.contains(receipt@.1)
-            } by {
-                if i != index {
-                    assert(prior_init[i] == initial[i]);
-                    assert(prior_slots[i as int] == slots@[i as int]);
-                    assert(prior_view.contains(initial[i].2@.1));
-                }
-            };
-        }}
-        index += 1;
-    }
-    proof_with! { |= Tracked((initial, visible)) }
-    slots
-}
-
-#[verus_verify]
+#[inline(always)]
 #[verus_spec(out =>
     ensures out.0@.len() == len, initialized_tagged(out.0@, out.1@.0, out.1@.1@),
 )]
 pub(in crate::queues) fn boxed_tagged<T>(
     len: usize,
 ) -> (Box<[TaggedSlot<T>]>, Tracked<TaggedInitialization<T>>) {
-    proof_decl! { let tracked initial; }
-    let slots = {
-        proof_with! { => Tracked(initial) }
-        allocate_tagged(len)
-    };
-    let boxed = box_tagged_slots(slots);
-    (boxed, verus_exec_expr! { Tracked(initial) })
+    alloc_zeroed_tagged_slots(len)
 }

@@ -1,7 +1,13 @@
 // verus: trusted
 //! Ordered ownership transfer into the queue's boxed storage.
 
-use super::{Cell, CompactPointer, PointerSlot, TaggedSlot};
+use super::compact_allocation::CompactInitialization;
+#[cfg(verus_keep_ghost)]
+use super::compact_allocation::initialized_compact;
+use super::tagged_allocation::TaggedInitialization;
+#[cfg(verus_keep_ghost)]
+use super::tagged_allocation::initialized_tagged;
+use super::{Cell, CompactPointer, EMPTY, PointerSlot, TaggedSlot};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -445,22 +451,39 @@ pub(in crate::queues) mod unified_consumer_types {
     }
 }
 
+const _: () = assert!(EMPTY == 0);
+
 verus! {
 
 #[verifier::external_body]
 #[inline]
-pub(super) fn box_tagged_slots<T>(slots: Vec<TaggedSlot<T>>) -> (boxed: Box<[TaggedSlot<T>]>)
-    ensures boxed@ == slots@,
+pub(super) fn alloc_zeroed_tagged_slots<T>(
+    len: usize,
+) -> (out: (Box<[TaggedSlot<T>]>, Tracked<TaggedInitialization<T>>))
+    ensures
+        out.0@.len() == len,
+        initialized_tagged(out.0@, out.1@.0, out.1@.1@),
 {
-    slots.into_boxed_slice()
+    // SAFETY: `TaggedSlot<T>` holds `ByteTag` (`AtomicU8`, where `EMPTY == 0`) and
+    // `TaggedPayload<T>` (`UnsafeCell<MaybeUninit<T>>` + `PhantomData`), so zeroed memory
+    // initializes every slot to `EMPTY` with an uninitialized payload cell for any `T`.
+    let slots = unsafe { Box::<[TaggedSlot<T>]>::new_zeroed_slice(len).assume_init() };
+    (slots, Tracked::assume_new())
 }
 
 #[verifier::external_body]
 #[inline]
-pub(super) fn box_compact_slots<T: CompactPointer>(slots: Vec<PointerSlot<T>>) -> (boxed: Box<[PointerSlot<T>]>)
-    ensures boxed@ == slots@,
+pub(super) fn alloc_zeroed_compact_slots<T: CompactPointer>(
+    len: usize,
+) -> (out: (Box<[PointerSlot<T>]>, Tracked<CompactInitialization>))
+    ensures
+        out.0@.len() == len,
+        initialized_compact(out.0@, out.1@.0, out.1@.1@),
 {
-    slots.into_boxed_slice()
+    // SAFETY: `PointerSlot<T>` is `#[repr(transparent)]` over `PointerTag` (`AtomicPtr<u8>`),
+    // and zeroed memory represents a null `AtomicPtr<u8>` (`EMPTY`).
+    let slots = unsafe { Box::<[PointerSlot<T>]>::new_zeroed_slice(len).assume_init() };
+    (slots, Tracked::assume_new())
 }
 
 #[verifier::external_body]

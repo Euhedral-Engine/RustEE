@@ -69,9 +69,10 @@ rounded capacity and calls the [ring constructor](../../src/queues/chunk/ring.rs
 The ring initializes the head and tail to zero and each cell to null. Its
 proof binds the interval to those exact atomic locations and returns both
 idle side rights and the view that covers their initialization. The
-[boxed-slice conversion](../../src/queues/chunk/boxed_storage.rs) is the
-narrow native boundary. Its audited contract preserves the initialized
-cells in order.
+[boxed-storage boundary](../../src/queues/chunk/boxed_storage.rs) allocates
+zeroed slot slices (`Box::new_zeroed_slice` + `assume_init`, guarded by
+`assert!(EMPTY == 0)`) for tagged and compact chunks and converts initialized
+recycler cell vectors in order.
 
 The [tagged retirement proof](../../src/queues/chunk/retirement/verus/mod.rs)
 starts with a matching Acquire read of LINK at the reader's position.
