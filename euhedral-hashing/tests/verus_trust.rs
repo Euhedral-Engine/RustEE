@@ -1619,11 +1619,60 @@ fn check_object_pool_checkout_dispatch(path: &str, checkout: &str) {
         assert_eq!(failures.len(), 1);
         assert!(failures[0].1.contains(pool) && failures[0].1.contains("get_or_create"));
     }
-    let poll = "verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read)))";
+    let poll = "verus_exec_expr!(poll(
+            &self.consumer,
+            &self.access,
+            Tracked(read),
+            Tracked(extra),
+            Tracked(idle)
+        ))";
     assert_eq!(source.matches(poll).count(), 1);
-    let failures = check(&source.replace(poll, "(None, Ghost(None), Tracked(None))"));
+    let failures =
+        check(&source.replace(poll, "(None, Ghost(None), Tracked(None), Tracked(None))"));
     assert_eq!(failures.len(), 1);
     assert!(failures[0].1.contains("SharedPool<T>") && failures[0].1.contains("take"));
+}
+
+#[test]
+fn object_pool_boundary_forwards_the_acceptance_and_disposal_receipts() {
+    let path = "euhedral-data-structures/src/pool/queue_boundary.rs";
+    let source = read_source(&workspace().join(path));
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(&source).is_empty());
+    for (original, replacement, method) in [
+        (
+            "(result, Ghost(observed), remaining, Tracked(transfer))",
+            "(result, Ghost(observed), remaining, Tracked(None))",
+            "offer",
+        ),
+        (
+            "(result, Ghost(observed), remaining, Tracked(transfer))",
+            "(Ok(()), Ghost(observed), remaining, Tracked(transfer))",
+            "offer",
+        ),
+        (
+            "    (item, observed, owned, next_idle)\n",
+            "    (None, observed, owned, next_idle)\n",
+            "poll",
+        ),
+        (
+            "    (observed, retired)\n",
+            "    (observed, Tracked(Seq::tracked_empty()))\n",
+            "clear_single",
+        ),
+        (
+            "(cleared, Ghost(observed), batch, retired)",
+            "(cleared, Ghost(observed), batch, Tracked(Seq::tracked_empty()))",
+            "clear_shared_batch",
+        ),
+    ] {
+        let source = source.replace("\r\n", "\n");
+        let modified = source.replace(original, replacement);
+        assert_ne!(source, modified);
+        let failures = check(&modified);
+        assert_eq!(failures.len(), 1, "{method}");
+        assert!(failures[0].1.contains(method));
+    }
 }
 
 #[test]

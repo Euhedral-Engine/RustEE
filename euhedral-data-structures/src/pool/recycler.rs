@@ -9,8 +9,10 @@ use crate::queues::{Multi, Producer};
 
 #[cfg(verus_keep_ghost)]
 use super::queue_boundary::QueueShared;
-use super::queue_boundary::{OwnsOccurrence, QueueAccess, offer};
+use super::queue_boundary::{OwnsOccurrence, QueueAccess, Reservation, offer};
 use super::return_gate::{self, ReturnGate};
+#[cfg(verus_keep_ghost)]
+use crate::queues::QueueWrite;
 use native::{WeakReturn, clone_weak, downgrade, upgrade};
 
 #[cfg(verus_keep_ghost)]
@@ -90,6 +92,7 @@ pub ghost enum RecycleAttempt<T> {
 pub tracked struct ReturnReceipt<T> {
     pub ghost attempt: RecycleAttempt<T>,
     pub rejected: Option<OwnsOccurrence<T>>,
+    pub tracked accepted: Option<Reservation<T>>,
 }
 
 #[allow(dead_code, reason = "return custody is used only by proofs")]
@@ -97,10 +100,12 @@ pub tracked struct ReturnReceipt<T> {
 pub tracked struct OfferReceipt<T> {
     pub ghost observed: OfferObservation<T>,
     pub rejected: Option<OwnsOccurrence<T>>,
+    pub tracked accepted: Option<Reservation<T>>,
 }
 
 impl<T> OfferReceipt<T> {
     pub open spec fn accounts_for(self, queue: Loc, capacity: usize, original: OwnsOccurrence<T>, result: Result<(), T>) -> bool {
+        &&& self.accepted == self.observed.transfer
         &&& self.observed.accounts_for(queue, capacity, original.occurrence(), result)
         &&& result.is_ok() == self.rejected.is_none()
         &&& result matches Err(rejected) ==> self.rejected == Some(original) && rejected == original.occurrence().value
@@ -112,6 +117,10 @@ impl<T> ReturnReceipt<T> {
         &&& result.is_ok() == self.rejected.is_none()
         &&& result matches Err(refused) ==> self.rejected == Some(original)
             && refused == original.occurrence().value
+        &&& self.accepted == match self.attempt {
+            RecycleAttempt::Offered { observed, .. } => observed.transfer,
+            _ => None,
+        }
         &&& self.attempt matches RecycleAttempt::Offered { observed, .. }
             ==> observed.original == original.occurrence()
     }
@@ -270,10 +279,11 @@ impl<T> ReturnOwner<T> {
     }
 
     #[verus_spec(result =>
-        with Tracked(shared): Tracked<&QueueShared>, Tracked(owned): Tracked<OwnsOccurrence<T>> -> receipt: Tracked<OfferReceipt<T>>
-        requires !self.is_closed(), shared.id() == self.queue_credential(), owned.occurrence().value == item,
+        with Tracked(shared): Tracked<&mut QueueWrite>, Tracked(owned): Tracked<OwnsOccurrence<T>> -> receipt: Tracked<OfferReceipt<T>>
+        requires !self.is_closed(), old(shared).id() == self.queue_credential(), old(shared).ready(), owned.occurrence().value == item,
         ensures
             receipt@.observed.producer == self.producer(),
+            old(shared).offered(final(shared), self.authority().capacity(), receipt@.accepted),
             receipt@.observed.ledger == self.ledger_id(),
             receipt@.accounts_for(producer_id(self.producer()), self.authority().capacity(), owned, result),
         opens_invariants [self.namespace()]
@@ -282,7 +292,7 @@ impl<T> ReturnOwner<T> {
     pub(super) fn offer(&self, item: T) -> Result<(), T> {
         let queue = self.live_queue();
         proof_decl! { use_type_invariant(&**queue); }
-        let (result, _observed, _remaining) = verus_exec_expr!(offer(
+        let (result, _observed, _remaining, _accepted) = verus_exec_expr!(offer(
             &queue.producer,
             item,
             &queue.access,
@@ -290,7 +300,7 @@ impl<T> ReturnOwner<T> {
             Tracked(owned)
         ));
         proof_decl! {
-            let tracked receipt = OfferReceipt { observed: _observed@, rejected: _remaining.get() };
+            let tracked receipt = OfferReceipt { observed: _observed@, rejected: _remaining.get(), accepted: _accepted.get() };
         }
         proof_with! { |= Tracked(receipt) }
         result
@@ -374,7 +384,7 @@ impl<T> PoolRecycler<T> {
             None => {
                 proof_decl! {
                     let tracked receipt = ReturnReceipt {
-                        attempt: RecycleAttempt::NoProducer, rejected: Some(owned),
+                        attempt: RecycleAttempt::NoProducer, rejected: Some(owned), accepted: None,
                     };
                 }
                 proof_with! { |= Tracked(receipt) }
@@ -421,9 +431,10 @@ impl<T> PoolRecycler<T> {
         if accepted {
             proof_decl! {
                 use_type_invariant(&*producer);
-                let tracked credential = shared.tracked_unwrap();
+                let tracked mut writer = shared.tracked_unwrap().writer();
+                let tracked credential = &mut writer;
             }
-            let (result, _offered, _remaining) = verus_exec_expr!(offer(
+            let (result, _offered, _remaining, _accepted) = verus_exec_expr!(offer(
                 &producer.producer,
                 item,
                 &producer.access,
@@ -433,7 +444,7 @@ impl<T> PoolRecycler<T> {
             proof_decl! {
                 let tracked receipt = ReturnReceipt {
                     attempt: RecycleAttempt::Offered { open_gate: admission.1, observed: _offered@ },
-                    rejected: _remaining.get(),
+                    rejected: _remaining.get(), accepted: _accepted.get(),
                 };
             }
             proof_with! { |= Tracked(receipt) }
@@ -444,7 +455,7 @@ impl<T> PoolRecycler<T> {
                     attempt: RecycleAttempt::OwnerClosed {
                         closed_gate: admission.1, gate_history: admission.2, read: admission.0.load_timestamp,
                     },
-                    rejected: Some(owned),
+                    rejected: Some(owned), accepted: None,
                 };
             }
             proof_with! { |= Tracked(receipt) }

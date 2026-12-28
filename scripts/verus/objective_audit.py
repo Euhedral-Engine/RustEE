@@ -42,6 +42,8 @@ QUEUE_PROBE_SOURCES = {
 
 CORE_STORAGE_PROBE = "euhedral-data-structures/src/queues/mod.rs"
 CORE_STORAGE_TYPES = {
+    "euhedral_data_structures::queues::verus::ownership::QueueRead": "",
+    "euhedral_data_structures::queues::verus::ownership::QueueWrite": "",
     "euhedral_data_structures::queues::chunk::unified_consumer::proof_types::UnifiedBmpHeld":
         "<u64,crate::queues::chunk::TaggedSlot<u64>,crate::queues::chunk::Chunk<u64,crate::queues::chunk::TaggedSlot<u64>>>",
     "euhedral_data_structures::queues::chunk::unified_consumer::proof_types::UnifiedMpHeld":

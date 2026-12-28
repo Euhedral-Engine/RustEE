@@ -519,6 +519,7 @@ proven = [
     "tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs",
     "tests/unit/pool/free_index_stack/dispatch.rs",
     "tests/unit/pool/free_index_stack/public_clients.rs",
+    "tests/unit/pool/object/public_clients.rs",
     "tests/unit/pool/size_class_pool/admission.rs",
     "tests/unit/pool/size_class_pool/public_clients.rs",
     "tests/unit/queue_checkout.rs",
@@ -597,7 +598,7 @@ proven = [
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
 "src/queues/chunk/trusted_drop.rs" = "313fa9a84a50581766f71e283887d33ffe8c9d80b57582f70f0898e755f01fa5"
 "src/queues/core/trusted_drop.rs" = "82089b67b38f42306c58877ea4b429609f89a05dfd9f6176e62aa8fa7240c749"
-"src/queues/mod.rs" = "edc7d98943016ac59aa39fd41cad474a9ed486e320c607fe8b3ec608372df53f"
+"src/queues/mod.rs" = "cd6ecb6a96ede63bf5f0ad1a63e7bfabab6ef40be68fc83ea19296539d65a2c3"
 "src/queues/plain_queue/std_glue.rs" = "17e98610711e5e87b4b746da200035f83bc7d79491417ee67655c3b5de3afea4"
 "src/queues/queue/consumer_claims/trusted.rs" = "474aaa7f2a59306c63eb9d76adcccab272c15296e129e0ac71eae5f82a077fc5"
 "src/queues/queue/role_types/role_drop.rs" = "1f9ab47ccf1328584dab6e17b2a6256a5917f260dce4e7589b74eafc11d7cb72"

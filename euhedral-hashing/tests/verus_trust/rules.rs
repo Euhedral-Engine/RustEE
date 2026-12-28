@@ -833,7 +833,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             ),
             (
                 "offer",
-                "let (result, Ghost(transfer), Ghost(refused), remaining) = producer.offer_bounded_tagged(
+                "let (result, Tracked(transfer), Ghost(refused), remaining) = producer.offer_bounded_tagged(
                     item, Tracked(_access.shared.borrow().borrow()), Tracked(shared), Tracked(owned),
                 );
                 let ghost observed = OfferObservation {
@@ -844,7 +844,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                     transfer,
                     refused,
                 };
-                (result, Ghost(observed), remaining)",
+                (result, Ghost(observed), remaining, Tracked(transfer))",
             ),
             (
                 "refill",
@@ -861,31 +861,31 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             (
                 "poll",
                 "let tracked mut current = ViewSeen::new();
-                let (item, observed, owned, Ghost(empty_read), _) = consumer.poll_bounded_tagged(
-                    Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(None),
-                    Tracked(&mut current), Tracked(None),
+                let (item, observed, owned, Ghost(empty_read), next_idle) = consumer.poll_bounded_tagged(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(extra),
+                    Tracked(&mut current), Tracked(idle),
                 );
                 proof {
                     if let Some(witness) = empty_read {
                         assert(_access.witnesses_empty_front(witness, observed@.unwrap().stopped));
                     }
                 }
-                (item, observed, owned)",
+                (item, observed, owned, next_idle)",
             ),
             (
                 "clear_single",
-                "let (observed, Ghost(empty_read)) = consumer.clear_bounded(
+                "let (observed, Ghost(empty_read), retired) = consumer.clear_bounded(
                     Tracked(_access.shared.borrow().borrow()), Tracked(read),
                 );
                 proof {
                     assert(_access.witnesses_empty_front(empty_read, observed@.stopped));
                 }
-                observed",
+                (observed, retired)",
             ),
             (
                 "clear_shared_batch",
-                "let (cleared, batch, Ghost(empty_read)) = consumer.clear_bounded_single(
-                    Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(None),
+                "let (cleared, batch, Ghost(empty_read), retired) = consumer.clear_bounded_single(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(extra),
                 );
                 let ghost observed = SharedClear {
                     queue: consumer_id(*consumer),
@@ -898,7 +898,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                         assert(_access.witnesses_empty_front(witness, batch@.unwrap().stopped));
                     }
                 }
-                (cleared, Ghost(observed), batch)",
+                (cleared, Ghost(observed), batch, retired)",
             ),
         ],
         "recycler/native.rs" => &[
@@ -941,7 +941,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                 live.queue.gate.close(); ()
             } else { () }"),
             ("offer", "let queue = self.live_queue();
-                let (result, _observed, _remaining) = verus_exec_expr!(offer(
+                let (result, _observed, _remaining, _accepted) = verus_exec_expr!(offer(
                     &queue.producer, item, &queue.access, Tracked(shared), Tracked(owned)
                 ));
                 result"),
@@ -954,7 +954,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             }"),
             ("try_recycle_with_producer", "let accepted = { producer.gate.accepts_return() };
                 if accepted {
-                    let (result, _offered, _remaining) = verus_exec_expr!(offer(
+                    let (result, _offered, _remaining, _accepted) = verus_exec_expr!(offer(
                         &producer.producer, item, &producer.access, Tracked(credential), Tracked(owned)
                     ));
                     result
@@ -980,7 +980,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                     let result = vec_pop_reserved(&mut self.buffer.0);
                     result"),
                 ("clear", "clear_vec(&mut self.buffer.0);
-                    let _observed = verus_exec_expr!(clear_single(&mut self.consumer, &self.access, Tracked(read)));
+                    let (_observed, _retired) = verus_exec_expr!(clear_single(&mut self.consumer, &self.access, Tracked(read)));
                     ()"),
             ], single_header));
             let shared_header = "#[verus_verify] impl<T> SharedPool<T> {";
@@ -988,10 +988,10 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             problems.extend(required_effects(shared, &[
                 factory,
                 ("close", "let Self { mut producer, consumer: _consumer, .. } = self; producer.close(); ()"),
-                ("take", "let (item, _observed, _owned) =
-                    verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read))); item"),
-                ("clear", "let (cleared, _claims, _batch) =
-                    verus_exec_expr!(clear_shared_batch(&self.consumer, &self.access, Tracked(read)));
+                ("take", "let (item, _observed, _owned, _next_idle) =
+                    verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read), Tracked(extra), Tracked(idle))); item"),
+                ("clear", "let (cleared, _claims, _batch, _retired) =
+                    verus_exec_expr!(clear_shared_batch(&self.consumer, &self.access, Tracked(read), Tracked(extra)));
                     cleared"),
             ], shared_header));
             let boxed_entries = [

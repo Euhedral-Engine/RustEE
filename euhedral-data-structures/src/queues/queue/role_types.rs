@@ -1163,6 +1163,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     pub(in crate::queues) proof fn expose_mp_ready(&self, reader_id: Loc)
         ensures
             self.shared_mp_ready(reader_id) == self.arc().mc_reader_enrolled(reader_id),
+            self.bounded_ticket() == self.carried_reader().unwrap().physical()@.published,
             self.single_mp_ready(reader_id) == (
                 self.carried() matches Some(right)
                 && self.carried_reader() matches Some(lease)
@@ -1205,6 +1206,10 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         *self.single_view.borrow_mut() = Some(seen);
     }
 
+    pub(crate) closed spec fn bounded_ticket(&self) -> int {
+        self.carried_reader().unwrap().physical()@.published
+    }
+
     pub(in crate::queues) proof fn take_single_mp_parts(tracked &mut self, reader_id: Loc)
         -> (tracked out: (crate::queues::consumer_reader::PhysicalReader, ViewSeen))
         requires old(self).single_mp_ready(reader_id),
@@ -1217,6 +1222,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             final(self).carried_reader().is_none(),
             final(self).carried_view().is_none(),
             out.0.id() == reader_id,
+            out.0@.published == old(self).bounded_ticket(),
             !out.0@.parked,
             out.0@.at_published_head(),
             out.1@.contains(out.0@.seen),
@@ -1257,6 +1263,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
             final(self).carried() == old(self).carried(),
             final(self).single_mp_ready(reader_id),
+            final(self).bounded_ticket() == physical@.published,
             final(self).carried_view() == Some(seen),
     {
         use_type_invariant(&*self);

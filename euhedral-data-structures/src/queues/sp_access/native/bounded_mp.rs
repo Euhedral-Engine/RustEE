@@ -3,10 +3,11 @@
 
 use super::QueueWord;
 use super::counter_limits;
+use crate::queues::QueueWrite;
 use crate::queues::chunk::SlotStorage;
 use crate::queues::chunk::bounded_mp_types::{
     BoundedMpAccess, ClaimReceipt, EpochSample, HeadObs, OwnsOccurrence, QueueEvent, QueueRead,
-    QueueShared, Refusal, TailSample, Window, WindowSnap,
+    Refusal, TailSample, Window, WindowSnap,
 };
 use crate::queues::consumer_reader::PhysicalReader;
 #[cfg(verus_keep_ghost)]
@@ -156,21 +157,24 @@ impl QueueWord {
         Tracked(tail_sample): Tracked<TailSample>,
         Tracked(epoch_sample): Tracked<EpochSample>,
         Tracked(head_obs): Tracked<HeadObs>,
-        Ghost(tail_val): Ghost<i64>,
-        Ghost(head_val): Ghost<i64>,
+        Ghost(words): Ghost<(i64, i64)>,
         Tracked(view): Tracked<&ViewSeen>,
+        Tracked(writer): Tracked<&QueueWrite>,
     ) -> (refusal: Ghost<Refusal<T>>)
         requires
-            tail_sample.valid(access, tail_val, view@),
-            epoch_sample.valid(access, tail_val, view@),
-            head_obs.valid(access, head_val, view@),
+            writer.id() == access.credential_id(),
+            tail_sample.valid(access, words.0, view@),
+            epoch_sample.valid(access, words.0, view@),
+            head_obs.valid(access, words.1, view@),
             tail_sample.snap.1@.pos <= epoch_sample.snap.1@.pos,
-            unsigned_ticket_distance(tail_val, head_val) as int == access.key().window_width(),
+            unsigned_ticket_distance(words.0, words.1) as int == access.key().window_width(),
         ensures
             refusal@.observes(access.ledger_id(), access.queue_id(), access.capacity()),
+            writer.progress() matches Some(frontier) ==> frontier.tail == refusal@.at_check.tail(),
         opens_invariants [access.namespace()]
         no_unwind
     {
+        let ghost (tail_val, head_val) = words;
         let tracked inv = access.inner_invariant();
         let ghost refusal_val: Refusal<T>;
         open_atomic_invariant!(inv.inner() => opt_state => {
@@ -199,7 +203,7 @@ impl QueueWord {
             );
             proof {
                 let tracked (new_state, r) = access.finish_bounded_full(
-                    state, &tail_snap, &epoch_snap, &head_snap,
+                    state, writer, &tail_snap, &epoch_snap, &head_snap,
                     tail_ev, epoch_ev, head_ev,
                     tail_at_load, epoch_at_load, head_at_load,
                     tail_val, head_val, view@,
@@ -303,13 +307,13 @@ impl QueueWord {
         Tracked(tail_sample): Tracked<TailSample>,
         Tracked(epoch_sample): Tracked<&EpochSample>,
         Ghost(epoch_val): Ghost<i64>,
-        Tracked(shared_cred): Tracked<&QueueShared>,
+        Tracked(writer): Tracked<&mut QueueWrite>,
         Tracked(owned): Tracked<OwnsOccurrence<T>>,
         Tracked(view): Tracked<&mut ViewSeen>,
     ) -> (out: MpClaimOutcome<T, S>)
         requires
             self.loc() == access.key().tail_loc,
-            shared_cred.id() == access.credential_id(),
+            old(writer).id() == access.credential_id(), old(writer).ready(),
             tail_sample.valid(access, tail_val, old(view)@),
             epoch_sample.valid(access, epoch_val, old(view)@),
             tail_sample.snap.1@.pos <= epoch_sample.snap.1@.pos,
@@ -317,6 +321,8 @@ impl QueueWord {
             next_tail == wrapping_add(tail_val, INCREMENT),
         ensures
             final(view)@.contains(old(view)@),
+            out.1@ matches Some(claim) ==> old(writer).reserved(final(writer), claim.position),
+            out.0.is_err() ==> *final(writer) == *old(writer),
             out.0.is_ok() == out.1@.is_some(),
             out.0.is_err() == out.2@.is_some(),
             out.1@ matches Some(claim) ==> {
@@ -362,7 +368,7 @@ impl QueueWord {
                 let tracked (new_state, claim, returned) = access.finish_claim_cas(
                     rest_prepared, old_tail_pt, tail_pt, tail_val, next_tail, epoch_val,
                     old_view, view@, cas_res.is_ok(), event,
-                    &tail_snap, tail_ev, tail_at_load, epoch_sample, shared_cred, owned,
+                    &tail_snap, tail_ev, tail_at_load, epoch_sample, writer, owned,
                 );
                 opt_state = Some(new_state);
                 claim_out = claim;

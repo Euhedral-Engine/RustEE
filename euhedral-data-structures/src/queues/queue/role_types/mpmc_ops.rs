@@ -2,6 +2,8 @@
 //! Verified bounded multi-producer and multi-consumer operations on `Producer` and `Consumer`.
 
 use super::{Consumer, Multi, Producer, TaggedSlot};
+use crate::queues::QueueWrite;
+use crate::queues::Retired;
 use crate::queues::chunk::bounded_mp_ops::BoundedMpSlot;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::bounded_mp_slot::LinkWord;
@@ -25,7 +27,7 @@ broadcast use group_thread_view_axioms;
 #[allow(dead_code, clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
 pub(crate) type BoundedOfferResult<T> = (
     Result<(), T>,
-    Ghost<Option<Reservation<T>>>,
+    Tracked<Option<Reservation<T>>>,
     Ghost<Option<Refusal<T>>>,
     Tracked<Option<OwnsOccurrence<T>>>,
 );
@@ -44,6 +46,7 @@ pub(crate) type BoundedSharedClearResult<T, S> = (
     bool,
     Ghost<Option<ReadBatch<T>>>,
     Ghost<Option<EmptyFrontRead<<S as crate::queues::chunk::bounded_mp_slot::LinkWord>::MarkerWord>>>,
+    Tracked<Seq<Retired<T>>>,
 );
 
 impl<T> Producer<T, Multi, TaggedSlot<T>> {
@@ -53,14 +56,15 @@ impl<T> Producer<T, Multi, TaggedSlot<T>> {
         &self,
         item: T,
         Tracked(access): Tracked<&BoundedMpAccess<T, TaggedSlot<T>>>,
-        Tracked(shared_cred): Tracked<&QueueShared>,
+        Tracked(writer): Tracked<&mut QueueWrite>,
         Tracked(owned): Tracked<OwnsOccurrence<T>>,
     ) -> (out: BoundedOfferResult<T>)
         requires
             access.matches_producer(self),
-            shared_cred.id() == access.credential_id(),
+            old(writer).id() == access.credential_id(), old(writer).ready(),
             owned.occurrence().value == item,
         ensures
+            old(writer).offered(final(writer), access.capacity(), out.1@),
             out.0.is_ok() == out.1@.is_some(),
             out.0.is_err() == out.2@.is_some(),
             out.0.is_err() == out.3@.is_some(),
@@ -78,11 +82,12 @@ impl<T> Producer<T, Multi, TaggedSlot<T>> {
             self.bind_arc();
             access.expose_producer_match(self);
         }
-        let tracked mut view = euhedral_weak_memory::thread_view::ViewSeen::new();
+        let tracked mut view = writer.seen();
+        proof { ThreadView::contains_refl(view@); }
         // SAFETY: `Producer<T, Multi, _>` guarantees only multi-producer methods run on this core.
         unsafe {
             self.core.mp_offer_bounded_tagged(
-                item, Tracked(access), Tracked(shared_cred), Tracked(owned), Tracked(&mut view),
+                item, Tracked(access), Tracked(writer), Tracked(owned), Tracked(&mut view),
             )
         }
     }
@@ -120,10 +125,11 @@ impl<T, S: BoundedMpSlot<T>> Producer<T, Multi, S> {
     {
         proof { self.bind_arc(); }
         let tracked mut view = euhedral_weak_memory::thread_view::ViewSeen::new();
+        let tracked mut writer = shared_cred.writer();
         // SAFETY: `Producer<T, Multi, _>` guarantees only multi-producer methods run on this core.
         unsafe {
             self.core.mp_offer_bounded(
-                item, Tracked(access), Tracked(shared_cred), Tracked(owned), Tracked(&mut view),
+                item, Tracked(access), Tracked(&mut writer), Tracked(owned), Tracked(&mut view),
             )
         }
     }
@@ -149,6 +155,8 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
             out.4@.is_some() == idle.is_some(),
             idle matches Some(token) ==> {
                 &&& out.1@.is_some()
+                &&& out.0.is_none() ==> read_cred.exhausted(token.published())
+                &&& out.0.is_some() ==> read_cred.within_tail(token.published() + 1)
                 &&& out.1@.unwrap().entered.head == token.published()
                 &&& self.reserved_consumption(out.4@.unwrap())
                 &&& out.4@.unwrap().published() == token.published() + (if out.0.is_some() { 1int } else { 0int })
@@ -163,6 +171,7 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
             out.0 matches Some(value) ==> {
                 &&& out.2@.unwrap().occurrence().value == value
                 &&& out.1@.unwrap().items()[0] == out.2@.unwrap().occurrence()
+                &&& out.2@.unwrap().removed_at(access.ledger_id(), out.1@.unwrap().steps[0].before.head)
             },
             out.1@ is Some && out.0 is None ==> out.3@.is_some(),
             out.3@ matches Some(empty_read) ==> {
@@ -191,6 +200,11 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
         let tracked (claim, mut view, mut physical, Ghost(head_id)) =
             open_mc_reader(right_opt.tracked_unwrap(), self.arc().claim_flag());
         let ghost orig_view = view@;
+        proof {
+            view = read_cred.join(view);
+            ThreadView::contains_trans(view@, orig_view, physical@.seen);
+        }
+        let ghost joined = view@;
         // SAFETY: The multi-consumer claim grants exclusive consumer access while held.
         let (item, Ghost(batch), Tracked(owned), Ghost(empty_read)) = unsafe {
             self.core.sc_poll_bounded_tagged(
@@ -198,6 +212,7 @@ impl<T> Consumer<T, Multi, TaggedSlot<T>> {
             )
         };
         proof {
+            ThreadView::contains_trans(view@, joined, orig_view);
             ThreadView::contains_trans(view@, orig_view, claim@.2);
             if let Some(er) = empty_read {
                 access.expose_front_index(er.position);
@@ -246,6 +261,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             out.0 matches Some(value) ==> {
                 &&& out.2@.unwrap().occurrence().value == value
                 &&& out.1@.unwrap().items()[0] == out.2@.unwrap().occurrence()
+                &&& out.2@.unwrap().removed_at(access.ledger_id(), out.1@.unwrap().steps[0].before.head)
             },
             out.1@ is Some && out.0 is None ==> out.3@.is_some(),
             out.3@ matches Some(empty_read) ==> {
@@ -304,6 +320,8 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             read_cred.id() == access.credential_id(),
         ensures
             out.1@.is_some() == out.0,
+            out.1@ matches Some(batch) ==> batch.disposed(out.3@),
+            !out.0 ==> out.3@.len() == 0,
             out.2@.is_some() == out.0,
             out.1@ matches Some(batch) ==> {
                 &&& batch.ledger == access.ledger_id()
@@ -323,7 +341,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             Tracked(extra), Tracked(ViewSeen::new()), Tracked(None),
         );
         if !acquired {
-            return (false, Ghost(None), Ghost(None));
+            return (false, Ghost(None), Ghost(None), Tracked(Seq::tracked_empty()));
         }
         let mut lock = self.core.guard_consumer_claim();
         let tracked (claim, mut view, mut physical, Ghost(head_id)) =
@@ -331,7 +349,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
         let ghost orig_view = view@;
 
         // SAFETY: `lock` holds exclusive consumer access for this multi-consumer core.
-        let (mut drained, Ghost(mut combined), Tracked(mut last_snap), Ghost(mut last_empty)) = unsafe {
+        let (mut drained, Ghost(mut combined), Tracked(mut last_snap), Ghost(mut last_empty), Tracked(mut retired)) = unsafe {
             self.core.sc_drain_bounded_drop(
                 u64::MAX, Tracked(access), Tracked(&mut physical), Tracked(&read_cred),
                 Tracked(None), Tracked(&mut view),
@@ -354,6 +372,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
                 view@.contains(physical@.seen),
                 view@.contains(claim@.2),
                 combined.ledger == access.ledger_id(),
+                combined.disposed(retired),
                 read_cred is Fresh ==> combined.items().len() == 0 && drained == 0,
                 combined.observes(
                     access.queue_id(), access.capacity(),
@@ -374,7 +393,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
         {
             let ghost v_before = view@;
             // SAFETY: `lock` continues to hold exclusive consumer access.
-            let (next_drained, Ghost(next_batch), Tracked(next_snap), Ghost(next_empty)) = unsafe {
+            let (next_drained, Ghost(next_batch), Tracked(next_snap), Ghost(next_empty), Tracked(more)) = unsafe {
                 self.core.sc_drain_bounded_drop(
                     u64::MAX, Tracked(access), Tracked(&mut physical), Tracked(&read_cred),
                     Tracked(Some(&last_snap)), Tracked(&mut view),
@@ -383,9 +402,11 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
             proof {
                 ThreadView::contains_trans(view@, v_before, claim@.2);
                 let ghost prev_limit = combined.steps.len();
+                let ghost earlier = combined;
                 combined = combined.concat(
                     next_batch, access.queue_id(), access.capacity(), prev_limit, u64::MAX as nat,
                 );
+                retired = earlier.combine_disposed(next_batch, combined, retired, more);
                 assert(combined.stopped == next_batch.stopped);
                 if next_drained == u64::MAX {
                     assert(combined.steps.len() == prev_limit + u64::MAX as nat);
@@ -405,7 +426,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Multi, S> {
                 access.expose_empty_front(er, combined.stopped);
             }
         }
-        (true, Ghost(Some(combined)), Ghost(last_empty))
+        (true, Ghost(Some(combined)), Ghost(last_empty), Tracked(retired))
     }
 }
 

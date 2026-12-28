@@ -1977,6 +1977,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             out.0@@.namespace() == namespace,
             out.0@@.credential_id() == out.1@.id(),
             out.0@@.consumer_id() == start.reader_authority().unwrap().id(),
+            start.reader_authority().unwrap()@.published == 0,
             out.0@@.matches_core(final(self)),
             final(self).bounded_mp_attached(),
             final(self).bmp_reader_id() == out.0@@.consumer_id(),

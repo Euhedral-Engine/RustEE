@@ -1126,6 +1126,7 @@ impl<T, C: Role> Queue<T, Multi, C, TaggedSlot<T>> {
             out.2@@.capacity() == capacity,
             out.2@@.namespace() == _namespace@,
             out.3@.id() == out.2@@.credential_id(),
+            !C::MULTI ==> out.0.bounded_ticket() == 0,
             out.2@@.matches_producer(&out.1),
             out.2@@.matches_consumer(&out.0),
     )]

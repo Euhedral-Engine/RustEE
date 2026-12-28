@@ -52,7 +52,15 @@ pub(in crate::queues) type ErasedEmptyFront = std::marker::PhantomData<fn()>;
 #[cfg(verus_keep_ghost)]
 pub(crate) use verus::ownership;
 #[cfg(verus_keep_ghost)]
-pub use verus::ownership::{OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
+pub use verus::ownership::{
+    OwnsOccurrence, QueueFresh, QueueRead, QueueShared, QueueWrite, Retired,
+};
+#[cfg(not(verus_keep_ghost))]
+pub(crate) type QueueWrite = pool_types::QueueShared;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) type Retired<T> = std::marker::PhantomData<fn() -> T>;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use consumer_claim::{Checkout, McIdle};
 #[cfg(verus_keep_ghost)]
 pub(crate) type BoundedMpQueueAccess<T> =
     vstd::shared::Shared<verus::bounded_mp::BoundedMpAccess<T, TaggedSlot<T>>>;
@@ -265,4 +273,6 @@ const _: fn() = || {
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::verus::ownership::QueueRead as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::verus::ownership::QueueWrite as AmbiguousIfObjective<_>>::check;
 };

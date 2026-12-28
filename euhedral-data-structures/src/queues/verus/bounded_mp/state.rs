@@ -29,8 +29,8 @@ use crate::queues::verus::growing_physical::life::{
 use crate::queues::verus::growing_physical::parts::LifeParts;
 use crate::queues::verus::growing_physical::tickets::{TicketInstance, empty_tickets};
 use crate::queues::verus::ownership::{
-    Occurrence, QueueEvent, QueueFresh, Slot, Window, new_fresh_credential, new_ledger,
-    queue_credential, queue_ledger,
+    Occurrence, QueueEvent, QueueFresh, QueueHistory, Reservation, Slot, Window,
+    new_fresh_credential, new_ledger, queue_credential, queue_ledger,
 };
 use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents, sees_latest};
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
@@ -40,6 +40,8 @@ use euhedral_weak_memory::thread_view::{
 };
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
+use vstd::invariant::OpenInvariantCredit;
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
@@ -77,7 +79,9 @@ pub(in crate::queues) type MpLifeReader<T, S> = GhostVar<Reader<
 
 pub(in crate::queues) type LedgerState<T> = (
     (queue_ledger::window, queue_ledger::right_specs),
-    (Option<queue_credential::activated>, (WindowLog<T>, Ghost<Map<int, Occurrence<T>>>)),
+    (((Option<queue_credential::activated>, queue_credential::current), (Ghost<QueueHistory<T>>,
+        Map<nat, (queue_ledger::commitments, (GhostVarAuth<Occurrence<T>>, Option<GhostVarAuth<Occurrence<T>>>))>)),
+        (WindowLog<T>, Ghost<Map<int, Occurrence<T>>>)),
 );
 
 pub(in crate::queues) type CounterWords = (
@@ -179,11 +183,29 @@ pub(in crate::queues) open spec fn full_window<T, S: SlotStorage<T>>(
 pub(in crate::queues) open spec fn ledger_inv<T, S: SlotStorage<T>>(
     key: BoundedMpKey<T, S>, ledger_state: LedgerState<T>, life: MpLife<T, S>,
 ) -> bool {
-    let ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))) = ledger_state;
+    let ((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (win_log, Ghost(items)))) = ledger_state;
     let cur = full_window(key, life, items);
+    &&& history.matches(cur)
+    &&& forall|position: nat| #[trigger] recorded.dom().contains(position) <==> (
+        position < history.slots.len() && history.slots[position as int].published)
+    &&& forall|position: nat| #[trigger] recorded.dom().contains(position) ==> {
+        let (ticket, (archive, live)) = recorded[position];
+        &&& ticket.instance_id() == key.ledger.id() && ticket.key() == position
+        &&& ticket.value().1 == archive.id() && archive@ == history.slots[position as int].item
+        &&& live.is_some() == (position >= history.head)
+        &&& live matches Some(auth) ==> ticket.value().0 == auth.id() && auth@ == archive@
+    }
     &&& ledger_window.instance_id() == key.ledger.id()
     &&& right_specs.instance_id() == key.ledger.id()
-    &&& activated matches Some(tok) ==> tok.instance_id() == key.credential_instance && tok.element() == ()
+    &&& current.instance_id() == key.credential_instance
+    &&& current.value() matches Some(state) ==> {
+        &&& state.tail == life.end
+        &&& forall|p: int| life.consumed <= p < life.end - (state.pending as int) ==> {
+            &&& !(#[trigger] life.state(p) is Claimed)
+            &&& seen_at(life.points[key.life_key.index(p)], state.seen, life.stamp(p))
+        }
+    }
+    &&& activated matches Some(tok) ==> tok.instance_id() == key.credential_instance
     &&& activated.is_none() ==> life.consumed == 0 && life.end == 0
     &&& life.end - life.consumed <= key.capacity
     &&& forall|p: int|
@@ -624,6 +646,52 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         use_type_invariant(self);
     }
 
+    /// This snapshot classifies one published position even if a consumer is
+    /// holding a claim on the current front.
+    pub(crate) proof fn locate(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked sent: &Reservation<T>,
+        item: Occurrence<T>,
+    ) -> (snapshot: (Window<T>, QueueEvent, QueueHistory<T>))
+        requires sent.transfers(self.ledger_id(), self.queue_id(), self.capacity(), item),
+        ensures sent.located(snapshot, item),
+        opens_invariants [self.namespace()]
+    {
+        self.expose_fields();
+        let ghost key = self.key();
+        let tracked inv = self.inner_invariant();
+        let ghost snapshot;
+        open_atomic_invariant_in_proof!(credit => inv.inner() => opt_state => {
+            let tracked state = opt_state.tracked_unwrap();
+            expose_pred(key, state);
+            reveal(ledger_inv);
+            let ghost life = Life::from_parts(state.1.1.0);
+            assert(0 <= life.consumed <= life.end) by { reveal(life_inv); }
+            let ghost window = full_window(key, life, state.0.1.1.1@);
+            let ghost pos = sent.before.tail();
+            self.ledger.locate(pos, sent.accepted.0.value(), &state.0.0.0, &sent.accepted.0);
+            assert(pos < window.tail());
+            let ghost history = state.0.1.0.1.0@;
+            if pos >= window.head {
+                let ghost index = pos - window.head;
+                assert(window.identities_only().slots[index].published);
+                assert(window.slots[index].published);
+                assert(history.slots[pos as int] == window.slots[index]);
+            }
+            assert(history.slots[pos as int].published);
+            assert(state.0.1.0.1.1.dom().contains(pos));
+            let tracked held = state.0.1.0.1.1.tracked_borrow(pos);
+            self.ledger.same_publication(pos, sent.accepted.0.value(), held.0.value(),
+                &sent.accepted.0, &held.0);
+            held.1.0.agree(&sent.archived);
+            history.locate(window, pos, item);
+            let tracked evidence = self.ledger.observe(&state.0.0.0);
+            let tracked event = QueueEvent::from_token(evidence);
+            snapshot = (window, event, history);
+            opt_state = Some(state);
+        });
+        snapshot
+    }
+
     pub(in crate::queues) proof fn inner_invariant(tracked &self)
         -> (tracked inv: &BoundedMpOptInv<T, S>)
         ensures inv.constant() == Some(self.key()), inv.namespace() == self.namespace(),
@@ -649,6 +717,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             out.0.namespace() == namespace,
             out.0.credential_id() == out.1.id(),
             out.0.consumer_id() == start.reader_authority().unwrap().id(),
+            start.reader_authority().unwrap()@.published == 0,
             out.0.matches_core(core),
             out.0.binding() == start.binding(),
             out.0.base_view().contains(out.0.allocation_view()),
@@ -820,7 +889,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         head_covered_initial(tails, tail_pt, head, head_stamp, tail_stamp);
 
         let tracked (ledger, ledger_window, right_specs) = new_ledger(queue_id, capacity);
-        let tracked fresh = new_fresh_credential();
+        let tracked (fresh, current) = new_fresh_credential();
         fresh.id_is_instance();
         let ghost credential_id = fresh.id();
         let ghost credential_instance = fresh.credential_instance();
@@ -872,7 +941,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         let tracked head_parts = head.pack();
         let tracked life_parts = life.pack();
         let tracked state: BoundedMpState<T, S> = (
-            ((ledger_window, right_specs), (None, (win_log, Ghost(empty_items)))),
+            ((ledger_window, right_specs), (((None, current), (Ghost(QueueHistory { slots: Seq::empty(), head: 0 }), Map::tracked_empty())), (win_log, Ghost(empty_items)))),
             (
                 (
                     ((tail_pt, Ghost(tails)), ((epoch_pt, Ghost(epochs)), head_parts)),
