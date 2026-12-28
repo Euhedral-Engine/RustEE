@@ -5,8 +5,11 @@
 //! onto a chunk through `chunk_mask`. At `epoch`, an unbounded producer that sees no usable slot
 //! can publish a `LINK` to the next chunk. The consumer follows that link.
 //!
-//! Every method is `unsafe` because it relies on a role contract that the handles in `queue.rs`
-//! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
+//! The queue handles enforce exclusive access to each single-producer (`sp_*`) and
+//! single-consumer (`sc_*`) role. The sole consumer holds its cursor through callbacks and
+//! the last use of borrowed items. No second consumer operation may enter on the same queue
+//! during that time, even on the same thread. A handoff must make the outgoing consumer's
+//! accesses, including slot clears, happen before the next consumer uses the cursor.
 
 use super::chunk::{Chunk, ChunkPool, SlotStorage, TaggedSlot};
 use super::consumer_claim::{self, ConsumerLock, QueueClaim};

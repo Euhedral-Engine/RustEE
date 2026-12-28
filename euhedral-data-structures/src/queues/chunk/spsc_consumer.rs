@@ -504,7 +504,8 @@ pub(in crate::queues) trait SpscConsumerOps<T>: SpscConsumerProof<T> + SpscSlotO
     /// # Safety
     ///
     /// The caller must hold the sole consumer role and keep the slot's chunk and front claim live for `'a`.
-    /// Earlier clears must precede the borrow and reuse must follow its last use.
+    /// Acquire the current publication and inherit all previous clears before borrowing.
+    /// Keep the word unchanged through the last use of the reference.
     #[allow(
         clippy::too_many_arguments,
         reason = "ghost witnesses erase from native Rust"
@@ -532,8 +533,8 @@ pub(in crate::queues) trait SpscConsumerOps<T>: SpscConsumerProof<T> + SpscSlotO
     /// # Safety
     ///
     /// The caller must hold exclusive consumer access and keep the slot's chunk and front custody live for `'a`.
-    /// For a compact slot, the handoff must order earlier clears before the borrow
-    /// and the consumer must delay reuse until after its last use.
+    /// Acquire the current publication and inherit all previous clears before borrowing.
+    /// Keep the slot unchanged through the last use of the reference.
     unsafe fn peek_front_readable<'a>(
         &'a self,
         Tracked(readable): Tracked<&'a Self::FrontReadable>,

@@ -42,7 +42,8 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
     ///
     /// # Safety
     ///
-    /// The handle must own the sole reader of its attached stationary bounded queue.
+    /// This handle must be the sole reader of its stationary bounded queue and inherit any
+    /// earlier consumer's clears. Hold that role without reentry until the borrow ends.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -181,7 +182,8 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
     ///
     /// # Safety
     ///
-    /// The handle must own the sole reader of its attached stationary bounded queue.
+    /// This handle must be the sole reader of its stationary bounded queue and inherit any
+    /// earlier consumer's clears. Hold that role without reentry until the borrow ends.
     #[inline(always)]
     #[allow(
         dead_code,

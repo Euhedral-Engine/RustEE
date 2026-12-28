@@ -1329,7 +1329,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ///
     /// # Safety
     ///
-    /// The caller owns the sole active single-consumer cursor.
+    /// Hold the sole consumer cursor under the handoff and borrowing rules of
+    /// [`sc_poll`](Self::sc_poll). Keep the selected front live until the borrow ends.
     #[inline]
     #[allow(
         clippy::manual_map,

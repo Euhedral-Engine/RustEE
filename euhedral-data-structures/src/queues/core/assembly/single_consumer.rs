@@ -2084,8 +2084,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ///
     /// # Safety
     ///
-    /// At most one thread may call the `sc_*` methods at a time, and the references they return must
-    /// not be used after the next `sc_*` call.
+    /// Hold the sole consumer role for the entire operation, including callbacks. Do not reenter
+    /// the consumer on this queue. End all borrows of front items, including returned references,
+    /// before another consumer operation, handoff, or slot reuse. On a handoff, the previous
+    /// consumer's accesses, including clears, must happen before the new consumer's accesses.
     #[inline]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(result =>
