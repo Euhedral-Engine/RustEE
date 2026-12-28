@@ -139,7 +139,8 @@ impl<T> SingleFinal<T> for TaggedSlot<T> {
         let ghost before = seen@;
         let tracked view;
         let tracked held;
-        if let Some(e) = front {
+        if front.is_some() {
+            let tracked e = front.tracked_unwrap();
             tagged::tagged_parked_front_facts(slots, registry, claim.unwrap().1, pv, e);
             let t = e.ticket;
             let i = life.key.index(t);
@@ -207,7 +208,8 @@ impl<T: CompactPointer> SingleFinal<T> for PointerSlot<T> {
         let ghost before = seen@;
         let tracked view;
         let tracked held;
-        if let Some(e) = front {
+        if front.is_some() {
+            let tracked e = front.tracked_unwrap();
             compact::compact_parked_front_facts(slots, registry, claim.unwrap().1, pv, e);
             let t = e.ticket;
             let i = life.key.index(t);

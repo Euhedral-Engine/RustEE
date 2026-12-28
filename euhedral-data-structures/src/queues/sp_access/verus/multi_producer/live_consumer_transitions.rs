@@ -343,6 +343,105 @@ pub(in crate::queues) proof fn commit_lend_slot_with_pub<T, S: SlotStorage<T>>(
     (Ghost(cov), receipt)
 }
 
+/// Moving the front word between the reader and the generation keeps its history.
+pub(in crate::queues) open spec fn changes_word_custody<T, S: SlotStorage<T>>(
+    prior_state: LiveState<T, S>, state: LiveState<T, S>, g: nat,
+    before_life: LiveSlots<T, S>, after_life: LiveSlots<T, S>, now_loaned: bool, new_hist: Option<ClaimedHistory>,
+) -> bool {
+    let old_e = GenEntry::from_parts(prior_state.generations[g]);
+    let new_e = GenEntry::from_parts(state.generations[g]);
+    let lp = old_e.link_point@;
+    &&& old_e.life.is_some()
+    &&& new_e.life.is_some()
+    &&& before_life == Life::from_parts(old_e.life.unwrap())
+    &&& after_life == Life::from_parts(new_e.life.unwrap())
+    &&& state == (LiveState { generations: state.generations, ..prior_state })
+    &&& state.generations =~= prior_state.generations.insert(g, (
+        (old_e.fixed, old_e.instance),
+        (((Some(after_life.spec_pack()), None), (old_e.link_point, old_e.link_word)),
+            (old_e.successor, (old_e.consumer_start, old_e.link_handoff))),
+    ))
+    &&& after_life.valid_with_link(lp)
+    &&& after_life.loaned_word.is_some() == now_loaned
+    &&& match after_life.loaned_word {
+        None => new_hist.is_none(),
+        Some((_, lw_pt)) => new_hist == Some((S::spsc_claim_history())(lw_pt)),
+    }
+    &&& after_life.with_link_word(lp).all_points() == before_life.with_link_word(lp).all_points()
+    &&& after_life.key == before_life.key
+    &&& after_life.instance == before_life.instance
+    &&& after_life.consumed == before_life.consumed
+    &&& after_life.end == before_life.end
+    &&& after_life.frozen == before_life.frozen
+    &&& after_life.floor == before_life.floor
+    &&& after_life.vacated == before_life.vacated
+    &&& after_life.empties == before_life.empties
+    &&& after_life.messages == before_life.messages
+    &&& after_life.records == before_life.records
+    &&& after_life.marks == before_life.marks
+    &&& after_life.reader@ == before_life.reader@
+}
+
+#[verifier::spinoff_prover]
+proof fn loan_preserves_publications<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior_state: LiveState<T, S>, state: LiveState<T, S>, g: nat,
+    before_life: LiveSlots<T, S>, after_life: LiveSlots<T, S>, now_loaned: bool, new_hist: Option<ClaimedHistory>,
+)
+    requires
+        live_inv(key, prior_state),
+        prior_state.generations.contains_key(g), g == prior_state.consumer_auth@.gen_stamp,
+        changes_word_custody(prior_state, state, g, before_life, after_life, now_loaned, new_hist),
+    ensures
+        pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()),
+{
+    reveal(live_inv);
+    after_life.from_parts_spec_pack();
+    assert(state.generations.dom() =~= prior_state.generations.dom());
+    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
+        reveal(pub_valid);
+        assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
+    };
+}
+
+#[verifier::spinoff_prover]
+proof fn loan_preserves_generations<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior_state: LiveState<T, S>, state: LiveState<T, S>, g: nat,
+    before_life: LiveSlots<T, S>, after_life: LiveSlots<T, S>, now_loaned: bool, new_hist: Option<ClaimedHistory>,
+)
+    requires
+        live_inv(key, prior_state),
+        prior_state.generations.contains_key(g), g == prior_state.consumer_auth@.gen_stamp,
+        changes_word_custody(prior_state, state, g, before_life, after_life, now_loaned, new_hist),
+    ensures
+        forall |gx: nat| #[trigger] state.generations.contains_key(gx) ==> gen_entry_valid(key, state, gx),
+        gen_intervals_valid(state.generations),
+{
+    reveal(live_inv);
+    after_life.from_parts_spec_pack();
+    assert(state.generations.dom() =~= prior_state.generations.dom());
+    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
+        reveal(gen_entry_valid_fields);
+        assert(prior_state.generations.contains_key(gx));
+        assert(gen_entry_valid(key, prior_state, gx));
+        if gx != g {
+            let e_gx = GenEntry::from_parts(state.generations[gx]);
+            if e_gx.link_handoff.is_some() {
+                let lh = FrozenLinkHandoff::from_parts(e_gx.link_handoff.unwrap());
+                if state.generations.contains_key(lh.next_gen) {
+                    assert(GenEntry::from_parts(state.generations[lh.next_gen]).fixed
+                        == GenEntry::from_parts(prior_state.generations[lh.next_gen]).fixed);
+                    assert(GenEntry::from_parts(state.generations[lh.next_gen]).consumer_start
+                        == GenEntry::from_parts(prior_state.generations[lh.next_gen]).consumer_start);
+                }
+            }
+        }
+    };
+    assert(gen_intervals_valid(state.generations)) by {
+        reveal(gen_intervals_valid);
+        assert(gen_intervals_valid(prior_state.generations));
+    };
+}
+
 /// Commits withdrawing or restoring the consumer's front slot atomic word (`loaned_word`: `None <-> Some`)
 /// while the front slot is in `Hold::Loaned`, updating `consumer_auth@.word_loaned`.
 #[verifier::spinoff_prover]
@@ -364,40 +463,7 @@ pub(in crate::queues) proof fn commit_word_loan_toggle<T, S: SlotStorage<T>>(
         old(consumer_tok).id() == key.consumer_id,
         old(consumer_tok)@ == prior_state.consumer_auth@,
         g == prior_state.consumer_auth@.gen_stamp,
-        ({
-            let old_e = GenEntry::from_parts(prior_state.generations[g]);
-            let new_e = GenEntry::from_parts(old(state).generations[g]);
-            let lp = old_e.link_point@;
-            &&& old_e.life.is_some()
-            &&& new_e.life.is_some()
-            &&& before_life == Life::from_parts(old_e.life.unwrap())
-            &&& after_life == Life::from_parts(new_e.life.unwrap())
-            &&& *old(state) == (LiveState { generations: old(state).generations, ..prior_state })
-            &&& old(state).generations =~= prior_state.generations.insert(g, (
-                (old_e.fixed, old_e.instance),
-                (((Some(after_life.spec_pack()), None), (old_e.link_point, old_e.link_word)),
-                    (old_e.successor, (old_e.consumer_start, old_e.link_handoff))),
-            ))
-            &&& after_life.valid_with_link(lp)
-            &&& after_life.loaned_word.is_some() == now_loaned
-            &&& match after_life.loaned_word {
-                None => new_hist.is_none(),
-                Some((_, lw_pt)) => new_hist == Some((S::spsc_claim_history())(lw_pt)),
-            }
-            &&& after_life.with_link_word(lp).all_points() == before_life.with_link_word(lp).all_points()
-            &&& after_life.key == before_life.key
-            &&& after_life.instance == before_life.instance
-            &&& after_life.consumed == before_life.consumed
-            &&& after_life.end == before_life.end
-            &&& after_life.frozen == before_life.frozen
-            &&& after_life.floor == before_life.floor
-            &&& after_life.vacated == before_life.vacated
-            &&& after_life.empties == before_life.empties
-            &&& after_life.messages == before_life.messages
-            &&& after_life.records == before_life.records
-            &&& after_life.marks == before_life.marks
-            &&& after_life.reader@ == before_life.reader@
-        }),
+        changes_word_custody(prior_state, *old(state), g, before_life, after_life, now_loaned, new_hist),
     ensures
         live_inv(key, *final(state)),
         final(consumer_tok).id() == key.consumer_id,
@@ -407,6 +473,8 @@ pub(in crate::queues) proof fn commit_word_loan_toggle<T, S: SlotStorage<T>>(
 {
     reveal(live_inv);
     after_life.from_parts_spec_pack();
+    loan_preserves_generations(key, prior_state, *state, g, before_life, after_life, now_loaned, new_hist);
+    loan_preserves_publications(key, prior_state, *state, g, before_life, after_life, now_loaned, new_hist);
     state.consumer_auth.agree(consumer_tok);
     let ghost prior_c = prior_state.consumer_auth@;
     state.consumer_auth.update(consumer_tok, ConsumerHeadState {
@@ -419,31 +487,6 @@ pub(in crate::queues) proof fn commit_word_loan_toggle<T, S: SlotStorage<T>>(
     assert(words_valid(key, *state));
     assert(phase_valid(key, *state));
     assert(consumer_valid(key, *state));
-    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, *state, gx) by {
-        reveal(gen_entry_valid_fields);
-        assert(prior_state.generations.contains_key(gx));
-        assert(gen_entry_valid(key, prior_state, gx));
-        if gx != g {
-            let e_gx = GenEntry::from_parts(state.generations[gx]);
-            if e_gx.link_handoff.is_some() {
-                let lh = FrozenLinkHandoff::from_parts(e_gx.link_handoff.unwrap());
-                if state.generations.contains_key(lh.next_gen) {
-                    assert(GenEntry::from_parts(state.generations[lh.next_gen]).fixed
-                        == GenEntry::from_parts(prior_state.generations[lh.next_gen]).fixed);
-                    assert(GenEntry::from_parts(state.generations[lh.next_gen]).consumer_start
-                        == GenEntry::from_parts(prior_state.generations[lh.next_gen]).consumer_start);
-                }
-            }
-        }
-    };
-    assert(gen_intervals_valid(state.generations)) by {
-        reveal(gen_intervals_valid);
-        assert(gen_intervals_valid(prior_state.generations));
-    };
-    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
-        reveal(pub_valid);
-        assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
-    };
     assert(active_gen_valid(key, *state));
     assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations)) by {
         reveal(tail_views_valid);
@@ -683,6 +726,7 @@ proof fn commit_give_back_slot_pub_valid<T, S: SlotStorage<T>>(
             &&& full.messages[slot] matches Some(msg)
                 && full.all_points()[slot].get_timestamp(after_life.floor) matches Some(f)
                 && msg.stamp <= f
+                && after_life.floor.contains(msg.message)
         }),
     ensures
         pub_valid(key, next_gens, pub_table, pub_slots_map),
@@ -718,6 +762,8 @@ proof fn commit_give_back_slot_pub_valid<T, S: SlotStorage<T>>(
                         let full = lx.with_link_word(eg.link_point@);
                         &&& full.messages[p_slot] matches Some(msg)
                         &&& msg.message.contains(pv)
+                        &&& (pv.contains(msg.message)
+                            || (p == lx.consumed && lx.floor.contains(msg.message)))
                         &&& (
                             (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                             || (p == lx.consumed
@@ -846,6 +892,16 @@ pub(in crate::queues) proof fn commit_give_back_slot<T, S: SlotStorage<T>>(
     assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value())) by {
         reveal(live_inv);
     };
+    let old_e = GenEntry::from_parts(prior_state.generations[g]);
+    let lp = old_e.link_point@;
+    let pos = before_life.consumed;
+    assert(before_life.valid_with_link(lp)) by {
+        reveal(live_inv);
+        reveal(gen_entry_valid_fields);
+        assert(gen_entry_valid(key, prior_state, g));
+    };
+    let full = before_life.with_link_word(lp);
+    assert(full.floor.contains(full.message(pos).unwrap().message));
     commit_give_back_slot_pub_valid(
         key, prior_state.generations, state.generations,
         state.pub_table@, state.pub_slots_map.value(),
@@ -952,6 +1008,8 @@ pub(in crate::queues) proof fn commit_take_slot<T, S: SlotStorage<T>>(
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[p_slot] matches Some(msg)
                             &&& msg.message.contains(pv)
+                            &&& (pv.contains(msg.message)
+                                || (p == lx.consumed && lx.floor.contains(msg.message)))
                             &&& (
                                 (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
@@ -1112,6 +1170,8 @@ proof fn retire_taken_slot_publications<T, S: SlotStorage<T>>(
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[p_slot] matches Some(msg)
                             &&& msg.message.contains(pv)
+                            &&& (pv.contains(msg.message)
+                                || (p == lx.consumed && lx.floor.contains(msg.message)))
                             &&& (
                                 (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
@@ -1425,6 +1485,7 @@ proof fn commit_republish_slot_pub_valid<T, S: SlotStorage<T>>(
                 && (full.all_points()[slot].get_timestamp(after_life.floor) matches Some(f)
                     && msg.stamp <= f)
                 && msg.message.contains(pub_table[pos].3)
+                && after_life.floor.contains(msg.message)
             &&& forall |i: usize| i < before_life.key.slots() && i != slot ==>
                 #[trigger] full.all_points()[i] == before_life.with_link_word(lp).all_points()[i]
                 && full.messages[i] == before_life.with_link_word(lp).messages[i]
@@ -1464,6 +1525,8 @@ proof fn commit_republish_slot_pub_valid<T, S: SlotStorage<T>>(
                         let full = lx.with_link_word(eg.link_point@);
                         &&& full.messages[p_slot] matches Some(msg)
                         &&& msg.message.contains(pv)
+                        &&& (pv.contains(msg.message)
+                            || (p == lx.consumed && lx.floor.contains(msg.message)))
                         &&& (
                             (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                             || (p == lx.consumed
@@ -1595,6 +1658,7 @@ pub(in crate::queues) proof fn commit_republish_slot<T, S: SlotStorage<T>>(
                 && (full.all_points()[slot].get_timestamp(after_life.floor) matches Some(f)
                     && msg.stamp <= f)
                 && msg.message.contains(receipt.1@.4)
+                && after_life.floor.contains(msg.message)
             &&& forall |i: usize| i < before_life.key.slots() && i != slot ==>
                 #[trigger] full.all_points()[i] == before_life.with_link_word(lp).all_points()[i]
                 && full.messages[i] == before_life.with_link_word(lp).messages[i]
@@ -1716,6 +1780,8 @@ proof fn cross_link_retire_intervals_and_pub<T, S: SlotStorage<T>>(
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[p_slot] matches Some(msg)
                             &&& msg.message.contains(pv)
+                            &&& (pv.contains(msg.message)
+                                || (p == lx.consumed && lx.floor.contains(msg.message)))
                             &&& (
                                 (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed

@@ -1726,6 +1726,8 @@ pub(in crate::queues) open spec fn gen_intervals_valid<T, S: SlotStorage<T>>(
     }
 }
 
+/// A stored publication is covered by either the original writer or
+/// the consumer that restored it after a refused transfer.
 #[verifier::opaque]
 pub(in crate::queues) open spec fn pub_valid<T, S: SlotStorage<T>>(
     key: LiveKey<T, S>,
@@ -1759,6 +1761,8 @@ pub(in crate::queues) open spec fn pub_valid<T, S: SlotStorage<T>>(
                         let full = life.with_link_word(eg.link_point@);
                         &&& full.messages[slot] matches Some(msg)
                         &&& msg.message.contains(pub_view)
+                        &&& (pub_view.contains(msg.message)
+                            || (p == life.consumed && life.floor.contains(msg.message)))
                         &&& (
                             (full.all_points()[slot].get_timestamp(pub_view) matches Some(f) && msg.stamp <= f)
                             || (p == life.consumed
@@ -3841,6 +3845,8 @@ proof fn close_generation_pub_valid<T, S: SlotStorage<T>>(
                         let full = l.with_link_word(eg.link_point@);
                         &&& full.messages[slot] matches Some(msg)
                         &&& msg.message.contains(pv)
+                        &&& (pv.contains(msg.message)
+                            || (p == l.consumed && l.floor.contains(msg.message)))
                         &&& (
                             (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                             || (p == l.consumed
