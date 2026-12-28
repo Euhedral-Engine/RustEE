@@ -32,7 +32,7 @@ use crate::queues::sp_access::verus::{EntryCache, ProducerTickets};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_physical::loan::Loan;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::producer_writer::WriterState;
+use crate::queues::verus::producer_writer::{SpscRefusal, WriterState};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::{refreshed_credit_is_safe, represents};
 #[cfg(verus_keep_ghost)]
@@ -457,6 +457,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(wmeta): Tracked<Option<&SpscWriterToken<S>>>,
             Tracked(cache): Tracked<&mut EntryCache>,
             Tracked(view): Tracked<&mut ViewSeen>
+            -> refusal: Tracked<Option<SpscRefusal>>
         requires
             self.spsc_attached(),
             shared.is_bounded() == self.configuration().bounded_mode(),
@@ -488,6 +489,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 wmeta matches Some(wm) && wm.id() == shared.growing_key().writer_meta && wm@.entered
             ),
         ensures
+            refusal@ matches Some(sample) ==> sample.observed.1.position == final(writer)@.floor.position,
+            refusal@.is_some() == (self.configuration().bounded_mode() && epoch.is_none()),
+            refusal@ matches Some(sample) ==> sample.full(
+                self.head_counter().loc(), 2 * old(writer)@.end, self.bounded_capacity(), old(view)@, final(view)@,
+            ),
             final(writer).id() == old(writer).id(),
             !final(writer)@.reserved, final(writer)@.pending_refresh.is_none(),
             final(writer)@.end == old(writer)@.end,
@@ -568,7 +574,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 ThreadView::contains_trans(view@, observed.1.seen, start);
                 assert(before.tickets.positions().tail < writer@.tickets.positions().epoch);
             }
-            return Some(value);
+            return {
+                proof_with! { |= Tracked(None) }
+                Some(value)
+            };
         }
         proof! {
             assert(observed.1.position == before.floor.position);
@@ -579,6 +588,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             before.tickets.epoch_word().get_timestamp_monotonic(start, before.seen);
             assert(before.tickets.visible(view@));
         }
+        proof_decl! {
+            reveal(SpscRefusal::read_at);
+            ThreadView::contains_refl(start);
+            let tracked refusal = if self.configuration().bounded_mode() {
+                Some(SpscRefusal { observed, wire: head, before: start })
+            } else {
+                None
+            };
+        }
+        proof_with! { |= Tracked(refusal) }
         None
     }
 
@@ -594,7 +613,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(cursor): Tracked<Option<ProducerCursor<T, S>>>,
             Tracked(role): Tracked<&RoleRight>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> out_cursor: Tracked<Option<ProducerCursor<T, S>>>
+            -> out: (Tracked<Option<ProducerCursor<T, S>>>, Tracked<Option<SpscRefusal>>)
         requires
             spsc_active_ready(self, *old(writer), *old(cache), cursor, *role, old(view)@),
             shared.is_bounded() == self.configuration().bounded_mode(),
@@ -609,7 +628,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             old(writer)@.tickets.tail_word().hist().value(old(writer)@.tickets.positions().tail_stamp) == tail,
             represents(tail, old(writer)@.tickets.positions().tail),
         ensures
-            spsc_active_ready(self, *final(writer), *final(cache), out_cursor@, *role, final(view)@),
+            self.configuration().bounded_mode() ==> old(writer)@.floor.position <= final(writer)@.floor.position,
+            out.1@ matches Some(sample) ==> sample.observed.1.position == final(writer)@.floor.position,
+            out.1@.is_some() == epoch.is_none(),
+            out.1@ matches Some(sample) ==> sample.full(
+                self.head_counter().loc(), 2 * old(writer)@.end, self.bounded_capacity(), old(view)@, final(view)@,
+            ),
+            spsc_active_ready(self, *final(writer), *final(cache), out.0@, *role, final(view)@),
             final(writer).id() == old(writer).id(),
             final(writer)@.end == old(writer)@.end,
             final(writer)@.initial == old(writer)@.initial,
@@ -630,9 +655,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     unsafe fn sp_make_room(&self, tail: i64) -> Option<i64> {
         let growing_opt = self.growing();
         if growing_opt.is_none() {
+            proof_decl! { let tracked refusal; }
             // SAFETY: a bounded queue stays in its initial chunk.
             let granted = unsafe {
-                proof_with! { Tracked(shared), Tracked(&mut *writer), Tracked(None), Tracked(&mut *cache), Tracked(&mut *view) }
+                proof_with! { Tracked(shared), Tracked(&mut *writer), Tracked(None), Tracked(&mut *cache), Tracked(&mut *view) => Tracked(refusal) }
                 self.sp_refresh_credit(tail)
             };
             proof! {
@@ -645,7 +671,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 }
             }
             return {
-                proof_with! { |= Tracked(cursor) }
+                proof_with! { |= (Tracked(cursor), Tracked(refusal)) }
                 granted
             };
         }
@@ -712,7 +738,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let refreshed = unsafe {
                 proof_with! {
                     Tracked(shared), Tracked(&mut *writer), Tracked(Some(&body.wmeta)),
-                    Tracked(&mut *cache), Tracked(&mut *view)
+                    Tracked(&mut *cache), Tracked(&mut *view) => _
                 }
                 self.sp_refresh_credit(tail)
             };
@@ -727,7 +753,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let tracked rebuilt = Some(body.rejoin(waiting_perm));
                 }
                 return {
-                    proof_with! { |= Tracked(rebuilt) }
+                    proof_with! { |= (Tracked(rebuilt), Tracked(None)) }
                     Some(epoch)
                 };
             }
@@ -751,7 +777,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ThreadView::contains_trans(view@, before, role.required_view());
             let tracked rebuilt = Some(next_body.rejoin(waiting_perm));
         }
-        proof_with! { |= Tracked(rebuilt) }
+        proof_with! { |= (Tracked(rebuilt), Tracked(None)) }
         Some(granted)
     }
 
@@ -765,7 +791,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(state): Tracked<WriterState>,
             Tracked(role): Tracked<RoleRight>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> out: (Tracked<WriterState>, Tracked<RoleRight>, Tracked<Option<SpscEnqueued<S>>>)
+            -> out: (
+                Tracked<WriterState>, Tracked<RoleRight>, Tracked<Option<SpscEnqueued<S>>>, Tracked<Option<SpscRefusal>>,
+            )
         requires
             self.spsc_attached(),
             state.valid(),
@@ -775,6 +803,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             old(view)@.contains(role.required_view()),
             old(view)@.contains(state.required_view()),
         ensures
+            self.bounded_capacity().is_some() ==> state.writer()@.floor.position <= out.0@.writer()@.floor.position,
+            out.3@ matches Some(sample) ==> sample.observed.1.position == out.0@.writer()@.floor.position,
+            out.3@.is_some() == result.is_err(),
+            out.3@ matches Some(sample) ==> sample.full(
+                self.head_counter().loc(), 2 * out.0@.writer()@.end, self.bounded_capacity(), old(view)@, final(view)@,
+            ),
             out.0@.valid(),
             out.0@.writer().id() == state.writer().id(),
             out.0@.head() == state.head(),
@@ -862,12 +896,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             queue_utils::sp_credit_exhausted(epoch, tail)
         };
         if exhausted {
+            proof_decl! { let tracked refusal; }
             // SAFETY: Credit is exhausted at `tail`.
             let made = unsafe {
                 proof_with! {
                     Tracked(shared), Tracked(&mut writer), Tracked(&mut entry),
                     Tracked(cursor_opt), Tracked(&role), Tracked(&mut *view)
-                    => Tracked(cursor_opt)
+                    => (Tracked(cursor_opt), Tracked(refusal))
                 }
                 self.sp_make_room(tail)
             };
@@ -877,13 +912,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     ThreadView::contains_trans(view@, after_loads, before);
                     ThreadView::contains_trans(view@, before, startup);
                     ThreadView::contains_trans(view@, before, role.required_view());
+                    let ghost acquired = view@;
                     let tracked next_state = WriterState::new(writer, entry, startup);
                     let tracked covered = view.weaken(next_state.writer()@.seen).join(view.weaken(startup));
                     *view = view.join(covered);
+                    let ghost sample = refusal.unwrap();
+                    ThreadView::contains_trans(sample.before, after_loads, before);
+                    ThreadView::contains_trans(view@, acquired, sample.observed.1.seen);
                     ThreadView::contains_trans(view@, old(view)@, role.required_view());
                 }
                 return {
-                    proof_with! { |= (Tracked(next_state), Tracked(role), Tracked(None)) }
+                    proof_with! { |= (Tracked(next_state), Tracked(role), Tracked(None), Tracked(refusal)) }
                     Err(item)
                 };
             }
@@ -1010,7 +1049,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 ws
             };
         }
-        proof_with! { |= (Tracked(next_state), Tracked(role), Tracked(Some(enqueued))) }
+        proof_with! { |= (Tracked(next_state), Tracked(role), Tracked(Some(enqueued)), Tracked(None)) }
         Ok(())
     }
 
@@ -1111,6 +1150,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(drain).capacity() == old(drain).capacity(),
             final(drain).restored() == old(drain).restored(),
             same_fill_origin(_fill_state@, out.1@),
+            self.configuration().bounded_mode() ==>
+                _fill_state@.0.writer@.floor.position <= out.1@.0.writer@.floor.position,
+            out.1@.0.refusal.is_some() == !out.0,
             sp_fill_state_valid(self, final(drain), out.1@),
             out.1@.2@.contains(_fill_state@.2@),
             !self.configuration().bounded_mode() ==> out.0,
@@ -1130,7 +1172,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ) -> (bool, Tracked<SpFillState<'a, T, S>>) {
         proof_decl! {
             let tracked (SpFillContext {
-                shared, registry, mut writer, mut entry, role, receipts: mut all_receipts,
+                shared, registry, mut writer, mut entry, role, receipts: mut all_receipts, refusal: _,
                 orig_writer_id, orig_end, orig_initial, orig_park_token, orig_role, before, incoming,
             }, mut cursor_opt, mut view) = _fill_state.get();
             let ghost iter_before = view@;
@@ -1167,12 +1209,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
         }
         if room <= 0 {
+            proof_decl! { let tracked refusal; }
             // SAFETY: Credit is exhausted at `tail`.
             let Some(next_epoch) = (unsafe {
                 proof_with! {
                     Tracked(shared), Tracked(&mut writer), Tracked(&mut entry),
                     Tracked(cursor_opt), Tracked(&role), Tracked(&mut view)
-                    => Tracked(cursor_opt)
+                    => (Tracked(cursor_opt), Tracked(refusal))
                 }
                 self.sp_make_room(tail)
             }) else {
@@ -1184,7 +1227,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         view@.contains((#[trigger] all_receipts[i]).record().message.message) by {
                         ThreadView::contains_trans(view@, iter_before, all_receipts[i].record().message.message);
                     };
+                    let ghost sample = refusal.unwrap();
+                    ThreadView::contains_trans(after_loads, iter_before, before);
+                    ThreadView::contains_trans(sample.before, after_loads, before);
                     let tracked unchanged = (SpFillContext {
+                        refusal,
                         shared, registry, writer, entry, role,
                         receipts: all_receipts, orig_writer_id, orig_end, orig_initial,
                         orig_park_token, orig_role, before, incoming,
@@ -1354,6 +1401,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 }
             };
             let tracked next_state = (SpFillContext {
+                refusal: None,
                 shared, registry, writer: done_writer, entry,
                 role: done_role, receipts: all_receipts,
                 orig_writer_id, orig_end, orig_initial, orig_park_token, orig_role, before, incoming,
@@ -1372,7 +1420,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(state): Tracked<WriterState>,
             Tracked(role): Tracked<RoleRight>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> out: (Tracked<WriterState>, Tracked<RoleRight>, Tracked<Map<int, SpscEnqueued<S>>>)
+            -> out: (
+                Tracked<WriterState>, Tracked<RoleRight>, Tracked<Map<int, SpscEnqueued<S>>>, Tracked<Option<SpscRefusal>>,
+            )
         requires
             self.spsc_attached(),
             state.valid(),
@@ -1382,6 +1432,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             old(view)@.contains(role.required_view()),
             old(view)@.contains(state.required_view()),
         ensures
+            self.bounded_capacity().is_some() ==> state.writer()@.floor.position <= out.0@.writer()@.floor.position,
+            out.3@ matches Some(sample) ==> sample.observed.1.position == out.0@.writer()@.floor.position,
+            out.3@.is_some() == (taken < old(items)@.len()),
+            out.3@ matches Some(sample) ==> sample.full(
+                self.head_counter().loc(), 2 * out.0@.writer()@.end, self.bounded_capacity(), old(view)@, final(view)@,
+            ),
             out.0@.valid(),
             out.0@.writer().id() == state.writer().id(),
             out.0@.head() == state.head(),
@@ -1411,7 +1467,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let tracked empty_map = Map::tracked_empty();
             }
             return {
-                proof_with! { |= (Tracked(state), Tracked(role), Tracked(empty_map)) }
+                proof_with! { |= (Tracked(state), Tracked(role), Tracked(empty_map), Tracked(None)) }
                 0
             };
         }
@@ -1449,6 +1505,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 None
             };
             let tracked init_fill = (SpFillContext {
+                refusal: None,
                 shared, registry, writer, entry, role,
                 receipts: Map::tracked_empty(),
                 orig_writer_id, orig_end, orig_initial, orig_park_token, orig_role, before, incoming,
@@ -1460,11 +1517,20 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let mut _fill_state = verus_exec_expr! { Tracked(init_fill) };
         verus_exec_expr! {
             while drain.remaining() > 0
-                invariant
+                invariant_except_break
                     drain.restored() == orig_restored,
                     same_fill_origin(init_fill_ghost, _fill_state@),
+                    self.configuration().bounded_mode() ==>
+                        init_fill_ghost.0.writer@.floor.position <= _fill_state@.0.writer@.floor.position,
                     sp_fill_state_valid(self, &drain, _fill_state@),
+                    _fill_state@.0.refusal.is_none(),
                 ensures
+                    drain.restored() == orig_restored,
+                    same_fill_origin(init_fill_ghost, _fill_state@),
+                    self.configuration().bounded_mode() ==>
+                        init_fill_ghost.0.writer@.floor.position <= _fill_state@.0.writer@.floor.position,
+                    sp_fill_state_valid(self, &drain, _fill_state@),
+                    _fill_state@.0.refusal.is_some() == (drain.pending().len() > 0),
                     !self.configuration().bounded_mode() ==> drain.pending().len() == 0,
                 decreases drain.pending().len(),
             {
@@ -1484,7 +1550,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         proof_decl! {
             let tracked (SpFillContext {
                 shared: _, registry: _, writer, entry,
-                role, receipts: all_receipts,
+                role, receipts: all_receipts, refusal,
                 orig_writer_id: _, orig_end: _, orig_initial: _, orig_park_token: _,
                 orig_role: _, before: _, incoming: _,
             }, mut cursor_opt, loop_view) = _fill_state.get();
@@ -1526,7 +1592,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 ws
             };
         }
-        proof_with! { |= (Tracked(next_state), Tracked(role), Tracked(all_receipts)) }
+        proof! {
+            if let Some(sample) = &refusal {
+                ThreadView::contains_trans(view@, after_loop, sample.observed.1.seen);
+            }
+        }
+        proof_with! { |= (Tracked(next_state), Tracked(role), Tracked(all_receipts), Tracked(refusal)) }
         taken
     }
 }

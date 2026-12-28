@@ -2,7 +2,7 @@
 //! Verified release exit for unwind-safe multi-consumer lock guards.
 
 use super::trusted_drop::forget_consumer_lock;
-use crate::queues::consumer_claim::{ConsumerLock, FlagReleased};
+use crate::queues::consumer_claim::{Checkout, ConsumerLock, FlagReleased};
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim::{ConsumerRight, belongs_to};
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -15,11 +15,17 @@ verus! {
 pub(in crate::queues) fn finish_consumer_lock_with_view(
     mut lock: ConsumerLock<'_>,
     Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(exclusive): Tracked<&mut Option<Checkout>>,
 ) -> (released: Tracked<FlagReleased>)
     requires
+        *old(exclusive) matches Some(pass) ==> lock.reader_role()
+            && pass.id() == lock.checkout_id() && pass@.is_none(),
         lock.active(),
         lock.held_right() matches Some(right) && old(view)@ == right.1@,
     ensures
+        final(exclusive).is_some() == old(exclusive).is_some(),
+        *final(exclusive) matches Some(pass) ==> pass.id() == lock.checkout_id()
+            && pass@ == Some((released@.store().timestamp, final(view)@)),
         final(view)@.contains(old(view)@),
         final(view)@ == released@.store().message_view,
         released@.flag() == lock.id(),
@@ -40,7 +46,7 @@ pub(in crate::queues) fn finish_consumer_lock_with_view(
     opens_invariants [lock.namespace()]
     no_unwind
 {
-    let released = lock.release_with_view(Tracked(view));
+    let released = lock.release_with_view(Tracked(view), Tracked(exclusive));
     forget_consumer_lock(lock);
     released
 }
@@ -114,13 +120,19 @@ pub(in crate::queues) fn take_consumer_right(lock: &mut ConsumerLock<'_>) {
 )]
 #[verus_spec(
     with Tracked(right): Tracked<ConsumerRight>,
-        Tracked(view): Tracked<&mut ViewSeen>
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(exclusive): Tracked<&mut Option<Checkout>>
         -> released: Tracked<FlagReleased>
     requires
+        *old(exclusive) matches Some(pass) ==> lock.reader_role()
+            && pass.id() == lock.checkout_id() && pass@.is_none(),
         !lock.active(),
         belongs_to(right, lock.id()),
         old(view)@ == right.1@,
     ensures
+        final(exclusive).is_some() == old(exclusive).is_some(),
+        *final(exclusive) matches Some(pass) ==> pass.id() == lock.checkout_id()
+            && pass@ == Some((released@.store().timestamp, final(view)@)),
         final(view)@.contains(old(view)@),
         final(view)@ == released@.store().message_view,
         released@.flag() == lock.id(),
@@ -141,7 +153,7 @@ pub(in crate::queues) fn take_consumer_right(lock: &mut ConsumerLock<'_>) {
 )]
 pub(in crate::queues) fn finish_consumer_lock_with_right(mut lock: ConsumerLock<'_>) {
     verus_exec_expr! { lock.put_right(Tracked(right)) };
-    let _released = verus_exec_expr! { finish_consumer_lock_with_view(lock, Tracked(&mut *view)) };
+    let _released = verus_exec_expr! { finish_consumer_lock_with_view(lock, Tracked(&mut *view), Tracked(exclusive)) };
     proof_with! { |= _released }
     ()
 }

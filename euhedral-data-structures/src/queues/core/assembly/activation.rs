@@ -16,7 +16,7 @@ use crate::queues::chunk::bounded_mp_slot::LinkWord;
 use crate::queues::chunk::empty_slots::sealed::Sealed;
 use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::chunk::{Chunk, SlotStorage};
-use crate::queues::consumer_claim::Checkout;
+use crate::queues::consumer_claim::{Checkout, McIdle};
 use crate::queues::consumer_reader::ReaderLease;
 use crate::queues::core::assembly::arc_adoption::Unpublished;
 use crate::queues::core::initial_chunk::{CoreIdentity, InitialChunk};
@@ -455,6 +455,7 @@ pub(super) type GrowingBuildOut<T, S> = (
     Tracked<GrowingStart<T, S>>,
     Tracked<Unpublished>,
     Tracked<Checkout>,
+    Tracked<Option<McIdle>>,
 );
 
 pub(super) type RawBuildDetached<T, S> = (
@@ -481,6 +482,7 @@ pub(super) type BuildOut<T, S> = (
     Tracked<Unpublished>,
     Tracked<Checkout>,
     Tracked<CoreIdentity>,
+    Tracked<Option<McIdle>>,
 );
 
 } // verus!

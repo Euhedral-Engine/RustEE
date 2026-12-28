@@ -493,6 +493,15 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         self.matches_consumer(consumer)
     }
 
+    /// The stationary ring's slot for a logical reader position.
+    pub(crate) closed spec fn front_index(&self, position: int) -> usize {
+        self.key().life_key.index(position)
+    }
+
+    pub(in crate::queues) proof fn expose_front_index(&self, position: int)
+        ensures self.front_index(position) == self.key().life_key.index(position),
+    {}
+
     pub(crate) closed spec fn witnesses_empty_front(
         &self,
         empty_read: super::consumer::EmptyFrontRead<S::MarkerWord>,

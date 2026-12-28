@@ -1,9 +1,14 @@
 // verus: proven
 //! Multi-producer and multi-consumer handle operations.
 
+#[cfg(verus_keep_ghost)]
+mod reads;
+
 use super::{Consumer, Multi, Queue, Role, SlotStorage};
 use crate::queues::core::consumer_lock;
 use crate::queues::core::trusted_drop::set_unique_core_max_consume_batch;
+#[cfg(verus_keep_ghost)]
+pub use reads::{MpPublications, MpRead};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -12,11 +17,14 @@ use super::role_types::single_consumer::{
 };
 #[cfg(verus_keep_ghost)]
 use super::role_types::{
-    MpDequeue, MpHeadObservation, append_mp_dequeue_map, head_bound_order_in_core,
+    MpDequeue, MpHeadObservation, MpOfferReceipt, append_mp_dequeue_map, head_bound_order_in_core,
     wrap_mp_dequeue_map,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::consumer_claim::FlagReleased;
+use crate::queues::chunk::spsc_ops_types::SpscClaimed;
+use crate::queues::consumer_claim::Checkout;
+#[cfg(verus_keep_ghost)]
+use crate::queues::consumer_claim::{FlagReleased, McIdle};
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::{BoundedHandleStart, GrowingStart};
 #[cfg(verus_keep_ghost)]
@@ -25,7 +33,9 @@ use crate::queues::erased_queue_types::{
     ErasedMcBatchState, ErasedMpDequeueMap, ErasedSpscDequeueMap,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::sp_access::verus::multi_producer::live::HeadRead;
+use crate::queues::sp_access::verus::multi_producer::live::{
+    HeadRead, authenticate_pub_unique, clone_publication, visible_at,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::observations::{self, StartBound};
 #[cfg(verus_keep_ghost)]
@@ -36,7 +46,11 @@ use crate::queues::verus::sp_credit::represents;
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
 use vstd::invariant::create_open_invariant_credit;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 verus! {
 
@@ -76,6 +90,160 @@ spec fn mp_batch_head_inv<T, S: SlotStorage<T>>(
     })
 }
 
+/// Join one claim's deliveries to earlier claims, retaining ticket and payload identity.
+#[cfg(verus_keep_ghost)]
+proof fn append_spsc_batch<T, S: SlotStorage<T>>(
+    tracked prior: &mut Map<int, SpscDequeue<T, S>>,
+    tracked raw: Map<int, SpscClaimed<S>>,
+    reg: InstanceId,
+    first: int,
+    base: int,
+    items: Seq<T>,
+)
+    requires
+        0 <= base,
+        0 <= first,
+        forall |i: int| #[trigger] old(prior).contains_key(i) <==> 0 <= i < first,
+        forall |i: int| 0 <= i < first ==> {
+            let d = #[trigger] old(prior)[i];
+            &&& d.registry() == reg
+            &&& 0 <= d.ticket()
+        },
+        forall |i: int, j: int| 0 <= i < j < first ==>
+            (#[trigger] old(prior)[i]).ticket() < (#[trigger] old(prior)[j]).ticket(),
+        first > 0 ==> old(prior)[first - 1].ticket() < base,
+        forall |i: int| #[trigger] raw.contains_key(i) <==> 0 <= i < items.len(),
+        forall |i: int| 0 <= i < items.len() ==> {
+            let c = #[trigger] raw[i];
+            &&& c.registry() == reg
+            &&& c.record().ticket == base + i
+            &&& S::item(c.record().payload) == items[i]
+        },
+    ensures
+        forall |i: int| #[trigger] final(prior).contains_key(i) <==> 0 <= i < first + items.len(),
+        forall |i: int| 0 <= i < first ==> final(prior)[i] == old(prior)[i],
+        forall |i: int| 0 <= i < items.len() ==> final(prior)[first + i].item() == items[i],
+        forall |i: int| 0 <= i < first + items.len() ==> {
+            let d = #[trigger] final(prior)[i];
+            &&& d.registry() == reg
+            &&& 0 <= d.ticket()
+        },
+        forall |i: int, j: int| 0 <= i < j < first + items.len() ==>
+            (#[trigger] final(prior)[i]).ticket() < (#[trigger] final(prior)[j]).ticket(),
+        first + items.len() > 0 ==> final(prior)[first + items.len() - 1].ticket() < base + items.len(),
+{
+    let tracked wrapped = wrap_dequeue_map(raw, items.len() as int, reg, base);
+    append_dequeue_map_increasing(prior, first, wrapped, items.len() as int, reg, base);
+    assert forall |i: int| 0 <= i < first + items.len() implies
+        0 <= (#[trigger] prior[i]).ticket() by {
+        if i < first {
+            assert(prior[i] == old(prior)[i]);
+        } else {
+            assert(prior[i] == wrapped[i - first]);
+        }
+    };
+    assert forall |i: int| 0 <= i < items.len() implies
+        prior[first + i].item() == items[i] by {
+        assert(prior[first + i] == wrapped[i]);
+        assert(S::item(raw[i].record().payload) == items[i]);
+    };
+    if items.len() != 0 {
+        assert(prior[first + items.len() - 1] == wrapped[items.len() - 1]);
+    }
+}
+
+/// Order consecutive claims by the head observed before and after each batch.
+#[cfg(verus_keep_ghost)]
+#[verifier::spinoff_prover]
+proof fn append_mp_batch<T, S: SlotStorage<T>>(
+    tracked consumer: &Consumer<T, Multi, S>,
+    tracked credit: OpenInvariantCredit,
+    tracked prior: &mut Map<int, MpDequeue<T, S>>,
+    tracked state: &mut McBatchState<T, S>,
+    start: u64,
+    total: u64,
+    tracked batch: Map<int, MpDequeue<T, S>>,
+    base: int,
+    tracked hr: HeadRead,
+    tracked hb: StartBound,
+    orig: ThreadView,
+    before: ThreadView,
+    after: ThreadView,
+    items: Seq<T>,
+)
+    requires
+        consumer.mp_ready(),
+        start <= total,
+        items.len() == total as int - start as int,
+        forall |i: int| #[trigger] old(prior).contains_key(i) <==> 0 <= i < start as int,
+        forall |i: int| 0 <= i < start as int ==> (#[trigger] old(prior)[i]).matches_consumer(consumer),
+        forall |i: int, j: int| 0 <= i < j < start as int ==>
+            (#[trigger] old(prior)[i]).position() < (#[trigger] old(prior)[j]).position(),
+        mp_batch_head_inv(consumer, orig, before, start, *old(prior), old(state).mp_first_bound, old(state).mp_last_read),
+        forall |i: int| #[trigger] batch.contains_key(i) <==> 0 <= i < items.len(),
+        forall |i: int| 0 <= i < items.len() ==> {
+            let d = #[trigger] batch[i];
+            &&& d.matches_consumer(consumer)
+            &&& d.position() == base + i
+            &&& d.item() == items[i]
+        },
+        0 <= base,
+        hb.1@.0.contains(before),
+        hb.1@.0.contains(orig),
+        hb.1@.2 == 2 * base,
+        observations::start_bound_issued(hb, consumer.arc().mp_live_shared().constant().head_bounds),
+        observations::issued(hr, consumer.arc().mp_live_shared().constant().head_reads),
+        hr.1@.0.observation().word == consumer.arc().mp_live_shared().constant().words.head(),
+        hr.1@.0.observation().seen.contains(consumer.arc().mp_live_shared().constant().base),
+        hr.1@.0.observation().seen.contains(hr.1@.0.observation().message),
+        after.contains(hr.1@.0.observation().seen),
+        represents(hr.1@.0.observation().ticket, hr.1@.1),
+        hr.1@.1 == 2 * (base + items.len()),
+    ensures
+        final(state).prefix == old(state).prefix,
+        final(state).idle == old(state).idle,
+        final(state).stopped == old(state).stopped,
+        final(state).miss == old(state).miss,
+        final(state).last_rel == old(state).last_rel,
+        forall |i: int| #[trigger] final(prior).contains_key(i) <==> 0 <= i < total as int,
+        forall |i: int| 0 <= i < start as int ==> final(prior)[i] == old(prior)[i],
+        forall |i: int| 0 <= i < items.len() ==> final(prior)[start as int + i].item() == items[i],
+        forall |i: int| 0 <= i < items.len() ==> final(prior)[start as int + i] == batch[i],
+        forall |i: int| start as int <= i < total as int ==>
+            (#[trigger] final(prior)[i]).position() == base + i - start as int,
+        forall |i: int| 0 <= i < total as int ==> (#[trigger] final(prior)[i]).matches_consumer(consumer),
+        forall |i: int, j: int| 0 <= i < j < total as int ==>
+            (#[trigger] final(prior)[i]).position() < (#[trigger] final(prior)[j]).position(),
+        mp_batch_head_inv(consumer, orig, after, total, *final(prior), final(state).mp_first_bound, final(state).mp_last_read),
+    opens_invariants any
+{
+    if let Some(prev) = &state.mp_last_read {
+        consumer.bind_arc();
+        consumer.bind_mp_ready();
+        ThreadView::contains_trans(hb.1@.0, before, prev.1@.0.observation().seen);
+        head_bound_order_in_core(&*consumer.core, credit, prev, &hb);
+        assert(prev.1@.1 <= 2 * base);
+    } else {
+        state.mp_first_bound = Some(hb);
+    }
+    state.mp_last_read = Some(hr);
+    append_mp_dequeue_map(consumer, prior, start as int, batch, items.len() as int, base);
+    assert forall |i: int| start as int <= i < total as int implies
+        (#[trigger] prior[i]).position() == base + i - start as int by {
+        assert(prior[i] == batch[i - start as int]);
+    };
+    assert forall |i: int| 0 <= i < items.len() implies
+        prior[start as int + i].item() == items[i] by {
+        assert(prior[start as int + i] == batch[i]);
+    };
+    if start == 0 && total > 0 {
+        assert(prior[0] == batch[0]);
+    }
+    if total > 0 && start == total {
+        assert(prior[total as int - 1] == old(prior)[total as int - 1]);
+    }
+}
+
 /// Per-batch multi-consumer drain step kept in a `verus!` trait so `drain_while` carries no
 /// non-standard loop attributes in native builds.
 trait McDrainBatch<T, S: SlotStorage<T>> {
@@ -92,10 +260,15 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(spsc_deqs): Tracked<&mut ErasedSpscDequeueMap<T, S>>,
         Tracked(mp_deqs): Tracked<&mut ErasedMpDequeueMap<T, S>>,
-        Tracked(state): Tracked<&mut ErasedMcBatchState>,
+        Tracked(state): Tracked<&mut ErasedMcBatchState<T, S>>,
+        Tracked(extra): Tracked<Option<&Checkout>>,
         Ghost(orig_view): Ghost<ThreadView>,
     ) -> (out: (bool, Ghost<Seq<T>>, Ghost<Option<T>>))
         requires
+            old(state).stopped.is_none(),
+            old(state).miss.is_none(),
+            old(state).idle.is_none() ==> consumer.permits_shared(extra),
+            old(state).idle matches Some(token) ==> consumer.mp_ready() && consumer.reserved_consumption(token),
             *old(total) < limit,
             old(view)@.contains(orig_view),
             forall |x: T| #[trigger] call_requires(*old(consume), (x,)),
@@ -109,7 +282,7 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                 &&& (consumer.spsc_ready() && *old(total) > 0 ==>
                     old(spsc_deqs)[*old(total) as int - 1].ticket() < p)
             },
-            *old(total) > 0 ==> old(state).last_rel.is_some(),
+            *old(total) > 0 && old(state).idle.is_none() ==> old(state).last_rel.is_some(),
             consumer.spsc_ready() ==> {
                 &&& (forall |i: int| #[trigger] old(spsc_deqs).contains_key(i) <==> 0 <= i < *old(total) as int)
                 &&& (forall |i: int| 0 <= i < *old(total) as int ==> {
@@ -125,6 +298,8 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                 &&& (forall |i: int| #[trigger] old(mp_deqs).contains_key(i) <==> 0 <= i < *old(total) as int)
                 &&& (forall |i: int| 0 <= i < *old(total) as int ==>
                     (#[trigger] old(mp_deqs)[i]).matches_consumer(consumer))
+                &&& (forall |i: int| 0 <= i < *old(total) as int ==>
+                    old(view)@.contains((#[trigger] old(mp_deqs)[i]).published_view()))
                 &&& (forall |i: int, j: int| 0 <= i < j < *old(total) as int ==>
                     (#[trigger] old(mp_deqs)[i]).position() < (#[trigger] old(mp_deqs)[j]).position())
                 &&& mp_batch_head_inv(
@@ -138,6 +313,38 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                 &&& old(state).mp_last_read.is_none()
             },
         ensures
+            final(state).prefix == old(state).prefix,
+            final(state).idle.is_some() == old(state).idle.is_some(),
+            old(state).idle matches Some(token) ==> {
+                &&& consumer.reserved_consumption(final(state).idle.unwrap())
+                &&& final(state).idle.unwrap().published()
+                    == token.published() + *final(total) as int - *old(total) as int
+                &&& forall |i: int| *old(total) as int <= i < *final(total) as int ==>
+                    (#[trigger] final(mp_deqs)[i]).position() == token.published() + i - *old(total) as int
+            },
+            out.2@.is_some() && final(state).idle.is_some() && final(state).prefix.is_some() ==> {
+                let pos = final(state).idle.unwrap().published();
+                let pubs = final(state).prefix.unwrap();
+                pubs.visible(consumer, pos, orig_view) ==> pubs.item(pos) == out.2@
+            },
+            final(state).stopped.is_some() == (consumer.mp_ready() && out.2@.is_some()),
+            final(state).stopped matches Some(read) ==> {
+                &&& read.issued_for(consumer, orig_view, final(view)@)
+                &&& read.item() == out.2@
+                &&& read.position() matches Some(pos)
+                &&& !read.busy() && !read.unavailable()
+                &&& (final(state).idle matches Some(token) ==> pos == token.published())
+                &&& (final(state).prefix matches Some(pubs) ==> pubs.visible(consumer, pos, orig_view)
+                    ==> pubs.item(pos) == out.2@)
+            },
+            final(state).miss.is_some() == (consumer.mp_ready() && !out.0 && out.2@.is_none()),
+            final(state).miss matches Some(read) ==> {
+                &&& *final(total) < limit
+                &&& read.stopped_during(consumer, orig_view, final(view)@)
+                &&& (final(state).idle matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (read.position() matches Some(pos) ==> final(state).prefix matches Some(pubs)
+                    ==> !pubs.visible(consumer, pos, orig_view))
+            },
             final(view)@.contains(old(view)@),
             *old(total) <= *final(total) <= limit,
             out.0 ==> *final(total) > *old(total),
@@ -149,14 +356,14 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
             forall |i: int| 0 <= i < out.1@.len() ==> {
                 let item = #[trigger] out.1@[i];
                 &&& call_ensures(*old(consume), (item,), ())
-                &&& (exists |v: &T| *v == item && #[trigger] call_ensures(*old(stop), (v,), false))
+                &&& call_ensures(*old(stop), (&item,), false)
             },
             out.2@ matches Some(stopped_item) ==> {
                 &&& !out.0
                 &&& *final(total) < limit
                 &&& (exists |v: &T| *v == stopped_item && #[trigger] call_ensures(*old(stop), (v,), true))
             },
-            *final(total) > 0 ==> final(state).last_rel.is_some(),
+            *final(total) > 0 && final(state).idle.is_none() ==> final(state).last_rel.is_some(),
             final(state).last_rel matches Some(rel) ==> {
                 &&& rel.flag() == consumer.arc().claim_flag()
                 &&& rel.history() == consumer.arc().claim_history()
@@ -187,6 +394,8 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                     final(mp_deqs)[*old(total) as int + i].item() == out.1@[i])
                 &&& (forall |i: int| 0 <= i < *final(total) as int ==>
                     (#[trigger] final(mp_deqs)[i]).matches_consumer(consumer))
+                &&& (forall |i: int| 0 <= i < *final(total) as int ==>
+                    final(view)@.contains((#[trigger] final(mp_deqs)[i]).published_view()))
                 &&& (forall |i: int, j: int| 0 <= i < j < *final(total) as int ==>
                     (#[trigger] final(mp_deqs)[i]).position() < (#[trigger] final(mp_deqs)[j]).position())
                 &&& mp_batch_head_inv(
@@ -225,6 +434,9 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
             self.spsc_ready() ==> out.spsc_registry() == self.spsc_registry(),
             out.mp_ready() == self.mp_ready(),
             out.has_shared_checkout() == self.has_shared_checkout(),
+            out.shared_consumption() == self.shared_consumption(),
+            forall |idle: McIdle| #[trigger] out.reserved_consumption(idle)
+                == self.reserved_consumption(idle),
             forall |view: ThreadView| #[trigger] out.consumer_checkout_ready(view)
                 == self.consumer_checkout_ready(view),
             forall |view: ThreadView| #[trigger] out.producer_checkout_ready(view)
@@ -283,13 +495,44 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Returns `None` if the front item is unavailable or another consumer is active.
     #[inline]
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
             -> out: (
                 Tracked<Option<SpscDequeue<T, S>>>,
                 Tracked<Option<MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
+                Tracked<Option<McIdle>>,
+                Tracked<MpRead<T, S>>,
             )
+        requires
+            idle matches Some(token) ==> self.reserved_consumption(token),
+            idle.is_none() ==> self.permits_shared(extra),
+            front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
         ensures
+            self.mp_ready() ==> {
+                let read = out.4@;
+                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.item() == result
+                &&& read.busy() == read.position().is_none()
+                &&& !(read.busy() && read.unavailable())
+                &&& result.is_none() == (read.busy() || read.unavailable())
+                &&& (idle matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (front matches Some(offer) ==> read.position() == Some(offer.slot_position())
+                    ==> result.is_some() && result == offer.item())
+            },
+            out.3@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& out.3@ matches Some(next)
+                &&& self.reserved_consumption(next)
+                &&& next.published() == token.published() + (if result.is_some() { 1int } else { 0int })
+                &&& (front matches Some(offer) ==> offer.slot_position() == token.published() ==> {
+                    &&& result.is_some()
+                    &&& result == offer.item()
+                    &&& out.1@.unwrap().position() == offer.slot_position()
+                })
+            },
             final(view)@.contains(old(view)@),
             self.spsc_ready() ==> (result.is_some() == out.0@.is_some()),
             !self.spsc_ready() ==> out.0@.is_none(),
@@ -308,6 +551,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     &&& out.1@ matches Some(deq)
                     &&& deq.matches_consumer(self)
                     &&& 0 <= deq.position()
+                    &&& out.4@.position() == Some(deq.position())
+                    &&& final(view)@.contains(deq.published_view())
                     &&& deq.item() == v
                     &&& out.2@ matches Some(obs)
                     &&& obs.matches_consumer(self)
@@ -327,14 +572,19 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             self.expose_ready_flags();
             (&*self.core).expose_consumer_mode();
             let ghost orig_view = view@;
+            self.expose_consumption(extra);
+            let tracked mut exclusive;
+            let tracked mut next = None;
             let tracked right_opt;
+            let tracked mut vacant = None;
+            let tracked mut published = None;
             let tracked _refused;
             let tracked mut out_spsc: Option<SpscDequeue<T, S>> = None;
             let tracked mut out_mp: Option<MpDequeue<T, S>> = None;
             let tracked mut out_head: Option<MpHeadObservation> = None;
         }
         let acquired = {
-            proof_with! { Tracked(&mut *view), Tracked(None) => (Tracked(right_opt), Tracked(_refused)) }
+            proof_with! { Tracked(&mut *view), Tracked(extra), Tracked(idle), Tracked(None) => (Tracked(right_opt), Tracked(_refused), Tracked(exclusive)) }
             self.core.try_acquire_consumer_lock_at()
         };
         let item = if acquired {
@@ -348,6 +598,19 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let tracked (claim, mut op_view, Ghost(head_id), mut active, mut reader) =
                     (&*self.core).unpark_mc_active(right, c1, c2, c3, c4);
                 let ghost after_lock = op_view@;
+                let ghost orig_head = right.2.unwrap().physical()@.published;
+                if let Some(offer) = front {
+                    offer.expose_visible(self, orig_view);
+                    let tracked proto = self.core.borrow_mp_protocol();
+                    let tracked pr = clone_publication(
+                        proto.shared.borrow(), create_open_invariant_credit(), offer.pub_receipt.tracked_borrow(),
+                    );
+                    ThreadView::contains_trans(after_lock, orig_view, pr.1@.4);
+                    active.mp.tracked_borrow_mut().cursor.expected = Some(pr);
+                    if offer.slot_position() == orig_head {
+                        assert(active.mp.unwrap().cursor.visible_front(self.arc().mp_live_shared().constant(), after_lock));
+                    }
+                }
                 let tracked raw_claim;
                 let tracked _raw_empty;
                 let tracked raw_mp;
@@ -363,6 +626,27 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             };
             proof_decl! {
                 let ghost after_poll = op_view@;
+                if let Some(offer) = front {
+                    if offer.slot_position() == orig_head {
+                        let tracked proto = self.core.borrow_mp_protocol();
+                        authenticate_pub_unique(
+                            proto.shared.borrow(), create_open_invariant_credit(),
+                            raw_mp.tracked_borrow(), offer.pub_receipt.tracked_borrow(),
+                        );
+                    }
+                }
+                if self.mp_ready() {
+                    if item.is_some() {
+                        let tracked proto = self.core.borrow_mp_protocol();
+                        published = Some(clone_publication(
+                            proto.shared.borrow(), create_open_invariant_credit(), raw_mp.tracked_borrow(),
+                        ));
+                    } else {
+                        let tracked read = active.mp.tracked_borrow_mut().cursor.vacancy.tracked_take();
+                        ThreadView::contains_trans(read.observed_from(), after_lock, orig_view);
+                        vacant = Some(read);
+                    }
+                }
                 ThreadView::contains_trans(after_poll, after_lock, claim@.2);
                 let tracked p1 = create_open_invariant_credit();
                 let tracked p2 = create_open_invariant_credit();
@@ -374,11 +658,19 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let tracked _released;
             }
             {
-                proof_with! { Tracked(returned), Tracked(&mut *view) => Tracked(_released) }
+                proof_with! { Tracked(returned), Tracked(&mut *view), Tracked(&mut exclusive) => Tracked(_released) }
                 consumer_lock::finish_consumer_lock_with_right(lock);
             }
             proof_decl! {
+                if exclusive.is_some() {
+                    next = Some(McIdle::after_release(exclusive.tracked_unwrap(), *view, _released));
+                    assert(self.reserved_consumption(next.unwrap()));
+                    assert(next.unwrap().published() == orig_head + (if item.is_some() { 1int } else { 0int }));
+                }
                 ThreadView::contains_trans(view@, op_view@, after_poll);
+                if let Some(pr) = &published {
+                    ThreadView::contains_trans(view@, after_poll, pr.1@.4);
+                }
                 ThreadView::contains_trans(view@, after_poll, after_lock);
                 ThreadView::contains_trans(view@, after_lock, orig_view);
                 if raw_claim.is_some() {
@@ -396,7 +688,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         } else {
             None
         };
-        proof_with! { |= (Tracked(out_spsc), Tracked(out_mp), Tracked(out_head)) }
+        proof_decl! {
+            let tracked read = MpRead { refused: _refused, vacant, published };
+            read.expose(self, orig_view, view@);
+        }
+        proof_with! { |= (Tracked(out_spsc), Tracked(out_mp), Tracked(out_head), Tracked(next), Tracked(read)) }
         item
     }
 
@@ -404,14 +700,41 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// the front item is unavailable or another consumer is active.
     #[inline(always)]
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>
-            -> observed: Ghost<Option<T>>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
+            -> out: (Ghost<Option<T>>, Tracked<Option<McIdle>>, Tracked<MpRead<T, S>>)
         requires
+            idle matches Some(token) ==> self.reserved_consumption(token),
+            idle.is_none() ==> self.permits_shared(extra),
+            front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            self.mp_ready() ==> {
+                let read = out.2@;
+                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.item() == out.0@
+                &&& read.busy() == read.position().is_none()
+                &&& !(read.busy() && read.unavailable())
+                &&& out.0@.is_none() == (read.busy() || read.unavailable())
+                &&& (idle matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (front matches Some(offer) ==> read.position() == Some(offer.slot_position())
+                    ==> out.0@.is_some() && out.0@ == offer.item())
+            },
+            out.1@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& out.1@ matches Some(next)
+                &&& self.reserved_consumption(next)
+                &&& next.published() == token.published()
+                &&& (front matches Some(offer) ==> offer.slot_position() == token.published() ==> {
+                    &&& out.0@.is_some()
+                    &&& out.0@ == offer.item()
+                })
+            },
             final(view)@.contains(old(view)@),
-            observed@.is_some() == result.is_ok(),
-            result matches Ok(r) ==> observed@ matches Some(item)
+            out.0@.is_some() == result.is_ok(),
+            result matches Ok(r) ==> out.0@ matches Some(item)
                 && (exists |v: &T| *v == item && #[trigger] call_ensures(look, (v,), r)),
             result matches Err(back) ==> back == look,
         opens_invariants any
@@ -424,14 +747,20 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             Multi::permits_shared_ownership();
             self.bind_arc();
             self.expose_mc_protocol();
+            self.expose_ready_flags();
             (&*self.core).expose_consumer_mode();
             let ghost orig_view = view@;
+            self.expose_consumption(extra);
+            let tracked mut exclusive;
+            let tracked mut next = None;
             let tracked right_opt;
+            let tracked mut vacant = None;
+            let tracked mut published = None;
             let tracked _refused;
             let ghost mut obs: Option<T> = None;
         }
         let acquired = {
-            proof_with! { Tracked(&mut *view), Tracked(None) => (Tracked(right_opt), Tracked(_refused)) }
+            proof_with! { Tracked(&mut *view), Tracked(extra), Tracked(idle), Tracked(None) => (Tracked(right_opt), Tracked(_refused), Tracked(exclusive)) }
             self.core.try_acquire_consumer_lock_at()
         };
         let outcome = if acquired {
@@ -445,6 +774,19 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let tracked (claim, mut op_view, Ghost(head_id), mut active, mut reader) =
                     (&*self.core).unpark_mc_active(right, c1, c2, c3, c4);
                 let ghost after_lock = op_view@;
+                let ghost orig_head = right.2.unwrap().physical()@.published;
+                if let Some(offer) = front {
+                    offer.expose_visible(self, orig_view);
+                    let tracked proto = self.core.borrow_mp_protocol();
+                    let tracked pr = clone_publication(
+                        proto.shared.borrow(), create_open_invariant_credit(), offer.pub_receipt.tracked_borrow(),
+                    );
+                    ThreadView::contains_trans(after_lock, orig_view, pr.1@.4);
+                    active.mp.tracked_borrow_mut().cursor.expected = Some(pr);
+                    if offer.slot_position() == orig_head {
+                        assert(active.mp.unwrap().cursor.visible_front(self.arc().mp_live_shared().constant(), after_lock));
+                    }
+                }
             }
             // SAFETY: `lock` keeps this caller the sole active consumer until released below.
             let outcome = unsafe {
@@ -456,6 +798,27 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             };
             proof_decl! {
                 let ghost after_peek = op_view@;
+                if let Some(offer) = front {
+                    if offer.slot_position() == orig_head {
+                        let tracked proto = self.core.borrow_mp_protocol();
+                        authenticate_pub_unique(
+                            proto.shared.borrow(), create_open_invariant_credit(),
+                            &active.mp.tracked_borrow().held.tracked_borrow().meta.receipt, offer.pub_receipt.tracked_borrow(),
+                        );
+                    }
+                }
+                if self.mp_ready() {
+                    if outcome.is_ok() {
+                        let tracked proto = self.core.borrow_mp_protocol();
+                        published = Some(clone_publication(
+                            proto.shared.borrow(), create_open_invariant_credit(), &active.mp.tracked_borrow().held.tracked_borrow().meta.receipt,
+                        ));
+                    } else {
+                        let tracked read = active.mp.tracked_borrow_mut().cursor.vacancy.tracked_take();
+                        ThreadView::contains_trans(read.observed_from(), after_lock, orig_view);
+                        vacant = Some(read);
+                    }
+                }
                 ThreadView::contains_trans(after_peek, after_lock, claim@.2);
                 if (&*self.core).consumer_mode() is LiveMp {
                     ThreadView::contains_trans(after_peek, after_lock, reader.unwrap()@.seen);
@@ -470,11 +833,19 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let tracked _released;
             }
             {
-                proof_with! { Tracked(returned), Tracked(&mut *view) => Tracked(_released) }
+                proof_with! { Tracked(returned), Tracked(&mut *view), Tracked(&mut exclusive) => Tracked(_released) }
                 consumer_lock::finish_consumer_lock_with_right(lock);
             }
             proof_decl! {
+                if exclusive.is_some() {
+                    next = Some(McIdle::after_release(exclusive.tracked_unwrap(), *view, _released));
+                    assert(self.reserved_consumption(next.unwrap()));
+                    assert(next.unwrap().published() == orig_head);
+                }
                 ThreadView::contains_trans(view@, op_view@, after_peek);
+                if let Some(pr) = &published {
+                    ThreadView::contains_trans(view@, after_peek, pr.1@.4);
+                }
                 ThreadView::contains_trans(view@, after_peek, after_lock);
                 ThreadView::contains_trans(view@, after_lock, orig_view);
             }
@@ -482,7 +853,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         } else {
             Err(look)
         };
-        proof_with! { |= Ghost(obs) }
+        proof_decl! {
+            let tracked read = MpRead { refused: _refused, vacant, published };
+            read.expose(self, orig_view, view@);
+        }
+        proof_with! { |= (Ghost(obs), Tracked(next), Tracked(read)) }
         outcome
     }
 
@@ -490,14 +865,41 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Returns `None` if the front item is unavailable or another consumer is active.
     #[inline]
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>
-            -> observed: Ghost<Option<T>>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
+            -> out: (Ghost<Option<T>>, Tracked<Option<McIdle>>, Tracked<MpRead<T, S>>)
         requires
+            idle matches Some(token) ==> self.reserved_consumption(token),
+            idle.is_none() ==> self.permits_shared(extra),
+            front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            self.mp_ready() ==> {
+                let read = out.2@;
+                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.item() == out.0@
+                &&& read.busy() == read.position().is_none()
+                &&& !(read.busy() && read.unavailable())
+                &&& out.0@.is_none() == (read.busy() || read.unavailable())
+                &&& (idle matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (front matches Some(offer) ==> read.position() == Some(offer.slot_position())
+                    ==> out.0@.is_some() && out.0@ == offer.item())
+            },
+            out.1@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& out.1@ matches Some(next)
+                &&& self.reserved_consumption(next)
+                &&& next.published() == token.published()
+                &&& (front matches Some(offer) ==> offer.slot_position() == token.published() ==> {
+                    &&& out.0@.is_some()
+                    &&& out.0@ == offer.item()
+                })
+            },
             final(view)@.contains(old(view)@),
-            observed@.is_some() == result.is_some(),
-            result matches Some(r) ==> observed@ matches Some(item)
+            out.0@.is_some() == result.is_some(),
+            result matches Some(r) ==> out.0@ matches Some(item)
                 && (exists |v: &T| *v == item && #[trigger] call_ensures(look, (v,), r)),
         opens_invariants any
     )]
@@ -505,9 +907,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         proof_decl! {
             let ghost orig_look = look;
             let ghost obs;
+            let tracked next;
+            let tracked read;
         }
         let outcome = {
-            proof_with! { Tracked(view) => Ghost(obs) }
+            proof_with! { Tracked(view), Tracked(extra), Tracked(idle), Tracked(front) => (Ghost(obs), Tracked(next), Tracked(read)) }
             self.peek_with_inner(look)
         };
         proof_decl! {
@@ -522,7 +926,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 assert(*w == obs.unwrap() && call_ensures(orig_look, (w,), r));
             }
         }
-        proof_with! { |= Ghost(obs) }
+        proof_with! { |= (Ghost(obs), Tracked(next), Tracked(read)) }
         result
     }
 
@@ -531,16 +935,35 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Publishes progress at chunk crossings and when each batch ends.
     #[inline]
     #[verus_spec(total =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>, Tracked(prefix): Tracked<Option<MpPublications<T>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
                 Ghost<Seq<T>>,
+                Tracked<Option<McIdle>>,
+                Tracked<Option<MpRead<T, S>>>,
             )
         requires
+            idle.is_none() ==> self.permits_shared(extra),
+            idle matches Some(token) ==> self.mp_ready() && self.reserved_consumption(token),
             limit == 0 || (forall |x: T| #[trigger] call_requires(consume, (x,))),
         ensures
+            out.4@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& self.reserved_consumption(out.4@.unwrap())
+                &&& out.4@.unwrap().published() == token.published() + total as int
+                &&& forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.1@[i]).position() == token.published() + i
+            },
+            out.5@.is_some() == (self.mp_ready() && total < limit),
+            out.5@ matches Some(read) ==> {
+                &&& read.stopped_during(self, old(view)@, final(view)@)
+                &&& (out.4@ matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                    ==> !pubs.visible(self, pos, old(view)@))
+            },
             final(view)@.contains(old(view)@),
             total <= limit,
             out.3@.len() == total as int,
@@ -563,6 +986,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
                     &&& d.matches_consumer(self)
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -584,6 +1008,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     )]
     pub fn drain(&self, consume: impl FnMut(T), limit: u64) -> u64 {
         proof_decl! {
+            let tracked next;
+            let tracked miss;
             let tracked spsc_deqs;
             let tracked mp_deqs;
             let tracked head_obs;
@@ -593,27 +1019,47 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         let never_stop = verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
         let total = {
             proof_with! {
-                Tracked(view) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items), Ghost(_stopped))
+                Tracked(view), Tracked(extra), Tracked(idle), Tracked(prefix)
+                    => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items), Ghost(_stopped), Tracked(next), Tracked(miss), _)
             }
             self.drain_while(consume, never_stop, limit)
         };
-        proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items)) }
+        proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items), Tracked(next), Tracked(miss)) }
         total
     }
 
     /// [`drain`](Self::drain) without a limit.
     #[inline]
     #[verus_spec(total =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>, Tracked(prefix): Tracked<Option<MpPublications<T>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
                 Ghost<Seq<T>>,
+                Tracked<Option<McIdle>>,
+                Tracked<Option<MpRead<T, S>>>,
             )
         requires
+            idle.is_none() ==> self.permits_shared(extra),
+            idle matches Some(token) ==> self.mp_ready() && self.reserved_consumption(token),
             forall |x: T| #[trigger] call_requires(consume, (x,)),
         ensures
+            out.4@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& self.reserved_consumption(out.4@.unwrap())
+                &&& out.4@.unwrap().published() == token.published() + total as int
+                &&& forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.1@[i]).position() == token.published() + i
+            },
+            out.5@.is_some() == (self.mp_ready() && total < u64::MAX),
+            out.5@ matches Some(read) ==> {
+                &&& read.stopped_during(self, old(view)@, final(view)@)
+                &&& (out.4@ matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                    ==> !pubs.visible(self, pos, old(view)@))
+            },
             final(view)@.contains(old(view)@),
             out.3@.len() == total as int,
             forall |i: int| 0 <= i < total as int ==>
@@ -635,6 +1081,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
                     &&& d.matches_consumer(self)
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -656,6 +1103,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     )]
     pub fn drain_all(&self, consume: impl FnMut(T)) -> u64 {
         proof_decl! {
+            let tracked next;
+            let tracked miss;
             let tracked spsc_deqs;
             let tracked mp_deqs;
             let tracked head_obs;
@@ -663,11 +1112,12 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         }
         let total = {
             proof_with! {
-                Tracked(view) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items))
+                Tracked(view), Tracked(extra), Tracked(idle), Tracked(prefix)
+                    => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items), Tracked(next), Tracked(miss))
             }
             self.drain(consume, u64::MAX)
         };
-        proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items)) }
+        proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(head_obs), Ghost(items), Tracked(next), Tracked(miss)) }
         total
     }
 
@@ -675,18 +1125,53 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// leaving it queued.
     #[inline]
     #[verus_spec(total =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>, Tracked(prefix): Tracked<Option<MpPublications<T>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
                 Ghost<Seq<T>>,
                 Ghost<Option<T>>,
+                Tracked<Option<McIdle>>,
+                Tracked<Option<MpRead<T, S>>>,
+                Tracked<Option<MpRead<T, S>>>,
             )
         requires
+            idle.is_none() ==> self.permits_shared(extra),
+            idle matches Some(token) ==> self.mp_ready() && self.reserved_consumption(token),
             limit == 0 || (forall |x: T| #[trigger] call_requires(consume, (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(stop, (x,))),
         ensures
+            out.5@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& self.reserved_consumption(out.5@.unwrap())
+                &&& out.5@.unwrap().published() == token.published() + total as int
+                &&& forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.1@[i]).position() == token.published() + i
+            },
+            out.4@.is_some() && out.5@.is_some() && prefix.is_some() ==> {
+                let pos = out.5@.unwrap().published();
+                let pubs = prefix.unwrap();
+                pubs.visible(self, pos, old(view)@) ==> pubs.item(pos) == out.4@
+            },
+            out.7@.is_some() == (self.mp_ready() && out.4@.is_some()),
+            out.7@ matches Some(read) ==> {
+                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.item() == out.4@
+                &&& read.position() matches Some(pos)
+                &&& !read.busy() && !read.unavailable()
+                &&& (out.5@ matches Some(token) ==> pos == token.published())
+                &&& (prefix matches Some(pubs) ==> pubs.visible(self, pos, old(view)@)
+                    ==> pubs.item(pos) == out.4@)
+            },
+            out.6@.is_some() == (self.mp_ready() && total < limit && out.4@.is_none()),
+            out.6@ matches Some(read) ==> {
+                &&& read.stopped_during(self, old(view)@, final(view)@)
+                &&& (out.5@ matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                    ==> !pubs.visible(self, pos, old(view)@))
+            },
             final(view)@.contains(old(view)@),
             total <= limit,
             out.3@.len() == total as int,
@@ -716,6 +1201,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
                     &&& d.matches_consumer(self)
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -742,6 +1228,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         limit: u64,
     ) -> u64 {
         proof_decl! {
+            let tracked next;
+            let tracked miss;
+            let tracked stopped;
             let tracked spsc_deqs;
             let tracked mp_deqs;
             let tracked out_head;
@@ -750,11 +1239,12 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         }
         let total = {
             proof_with! {
-                Tracked(view) => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item))
+                Tracked(view), Tracked(extra), Tracked(idle), Tracked(prefix)
+                    => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item), Tracked(next), Tracked(miss), Tracked(stopped))
             }
             self.drain_while_mut(&mut consume, &mut stop, limit)
         };
-        proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item)) }
+        proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item), Tracked(next), Tracked(miss), Tracked(stopped)) }
         total
     }
 
@@ -762,18 +1252,53 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     #[inline(always)]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(total =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>, Tracked(prefix): Tracked<Option<MpPublications<T>>>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Tracked<Map<int, MpDequeue<T, S>>>,
                 Tracked<Option<MpHeadObservation>>,
                 Ghost<Seq<T>>,
                 Ghost<Option<T>>,
+                Tracked<Option<McIdle>>,
+                Tracked<Option<MpRead<T, S>>>,
+                Tracked<Option<MpRead<T, S>>>,
             )
         requires
+            idle.is_none() ==> self.permits_shared(extra),
+            idle matches Some(token) ==> self.mp_ready() && self.reserved_consumption(token),
             limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
         ensures
+            out.5@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& self.reserved_consumption(out.5@.unwrap())
+                &&& out.5@.unwrap().published() == token.published() + total as int
+                &&& forall |i: int| 0 <= i < total as int ==>
+                    (#[trigger] out.1@[i]).position() == token.published() + i
+            },
+            out.4@.is_some() && out.5@.is_some() && prefix.is_some() ==> {
+                let pos = out.5@.unwrap().published();
+                let pubs = prefix.unwrap();
+                pubs.visible(self, pos, old(view)@) ==> pubs.item(pos) == out.4@
+            },
+            out.7@.is_some() == (self.mp_ready() && out.4@.is_some()),
+            out.7@ matches Some(read) ==> {
+                &&& read.issued_for(self, old(view)@, final(view)@)
+                &&& read.item() == out.4@
+                &&& read.position() matches Some(pos)
+                &&& !read.busy() && !read.unavailable()
+                &&& (out.5@ matches Some(token) ==> pos == token.published())
+                &&& (prefix matches Some(pubs) ==> pubs.visible(self, pos, old(view)@)
+                    ==> pubs.item(pos) == out.4@)
+            },
+            out.6@.is_some() == (self.mp_ready() && total < limit && out.4@.is_none()),
+            out.6@ matches Some(read) ==> {
+                &&& read.stopped_during(self, old(view)@, final(view)@)
+                &&& (out.5@ matches Some(token) ==> read.position() == Some(token.published()))
+                &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                    ==> !pubs.visible(self, pos, old(view)@))
+            },
             final(view)@.contains(old(view)@),
             *final(consume) == *old(consume),
             *final(stop) == *old(stop),
@@ -805,6 +1330,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
                     &&& d.matches_consumer(self)
+                    &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
                 })
                 &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -837,6 +1363,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             let tracked mut spsc_deqs = Map::<int, SpscDequeue<T, S>>::tracked_empty();
             let tracked mut mp_deqs = Map::<int, MpDequeue<T, S>>::tracked_empty();
             let tracked mut batch_state = McBatchState {
+                idle,
+                prefix,
+                stopped: None,
+                miss: None,
                 last_rel: None,
                 mp_first_bound: None,
                 mp_last_read: None,
@@ -850,7 +1380,42 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             while total < limit
                 invariant_except_break
                     stopped_item.is_none(),
+                    batch_state.stopped.is_none(),
+                    batch_state.miss.is_none(),
                 invariant
+                    idle.is_none() ==> self.permits_shared(extra),
+                    batch_state.prefix == prefix,
+                    batch_state.idle.is_some() == idle.is_some(),
+                    idle matches Some(token) ==> {
+                        &&& self.mp_ready()
+                        &&& self.reserved_consumption(batch_state.idle.unwrap())
+                        &&& batch_state.idle.unwrap().published() == token.published() + total as int
+                        &&& forall |i: int| 0 <= i < total as int ==>
+                            (#[trigger] mp_deqs[i]).position() == token.published() + i
+                    },
+                    stopped_item.is_some() && batch_state.idle.is_some() && prefix.is_some() ==> {
+                        let pos = batch_state.idle.unwrap().published();
+                        let pubs = prefix.unwrap();
+                        pubs.visible(self, pos, orig_view) ==> pubs.item(pos) == stopped_item
+                    },
+                    batch_state.stopped.is_some() == (self.mp_ready() && stopped_item.is_some()),
+                    batch_state.stopped matches Some(read) ==> {
+                        &&& read.issued_for(self, orig_view, view@)
+                        &&& read.item() == stopped_item
+                        &&& read.position() matches Some(pos)
+                        &&& !read.busy() && !read.unavailable()
+                        &&& (batch_state.idle matches Some(token) ==> pos == token.published())
+                        &&& (prefix matches Some(pubs) ==> pubs.visible(self, pos, orig_view)
+                            ==> pubs.item(pos) == stopped_item)
+                    },
+                    batch_state.miss matches Some(read) ==> {
+                        &&& total < limit
+                        &&& stopped_item.is_none()
+                        &&& read.stopped_during(self, orig_view, view@)
+                        &&& (batch_state.idle matches Some(token) ==> read.position() == Some(token.published()))
+                        &&& (read.position() matches Some(pos) ==> prefix matches Some(pubs)
+                            ==> !pubs.visible(self, pos, orig_view))
+                    },
                     total <= limit,
                     view@.contains(orig_view),
                     *consume == orig_consume,
@@ -867,7 +1432,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         &&& total < limit
                         &&& (exists |v: &T| *v == si && #[trigger] call_ensures(orig_stop, (v,), true))
                     },
-                    total > 0 ==> batch_state.last_rel.is_some(),
+                    total > 0 && batch_state.idle.is_none() ==> batch_state.last_rel.is_some(),
                     batch_state.last_rel matches Some(rel) ==> {
                         &&& rel.flag() == self.arc().claim_flag()
                         &&& rel.history() == self.arc().claim_history()
@@ -894,6 +1459,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         &&& (forall |i: int| 0 <= i < total as int ==> {
                             let d = #[trigger] mp_deqs[i];
                             &&& d.matches_consumer(self)
+                            &&& view@.contains(d.published_view())
                             &&& d.item() == items[i]
                         })
                         &&& (forall |i: int, j: int| 0 <= i < j < total as int ==>
@@ -908,11 +1474,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         &&& batch_state.mp_first_bound.is_none()
                         &&& batch_state.mp_last_read.is_none()
                     },
+                ensures
+                    batch_state.miss.is_some() == (self.mp_ready() && total < limit && stopped_item.is_none()),
                 decreases limit - total,
             {
                 let ghost prev_view = view@;
                 let ghost prev_total = total;
                 let ghost prev_items = items;
+                let ghost prev_deqs = mp_deqs;
                 let ghost prev_consume = *consume;
                 let ghost prev_stop = *stop;
                 let (completed, _batch_items, _batch_stopped) = Self::drain_while_batch(
@@ -921,12 +1490,20 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     Tracked(&mut spsc_deqs),
                     Tracked(&mut mp_deqs),
                     Tracked(&mut batch_state),
+                    Tracked(extra),
                     Ghost(orig_view),
                 );
                 proof {
                     ThreadView::contains_trans(view@, prev_view, orig_view);
                     items = prev_items + _batch_items@;
                     stopped_item = _batch_stopped@;
+                    if idle.is_some() {
+                        let ghost token = idle.unwrap();
+                        assert forall |i: int| 0 <= i < total as int implies
+                            (#[trigger] mp_deqs[i]).position() == token.published() + i by {
+                            if i < prev_total as int { assert(mp_deqs[i] == prev_deqs[i]); }
+                        };
+                    }
                     assert forall |i: int| 0 <= i < total as int implies {
                         let item = #[trigger] items[i];
                         &&& call_ensures(orig_consume, (item,), ())
@@ -944,8 +1521,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                             assert(items[i] == bi);
                             assert(prev_consume == orig_consume && prev_stop == orig_stop);
                             assert(call_ensures(prev_consume, (bi,), ()));
-                            let ghost v = choose |v: &T| *v == bi && #[trigger] call_ensures(prev_stop, (v,), false);
-                            assert(v == &bi);
+                            assert(call_ensures(prev_stop, (&bi,), false));
                             assert(call_ensures(orig_stop, (&items[i],), false));
                         }
                     };
@@ -978,6 +1554,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             }
         }
         proof_decl! {
+            let tracked next = batch_state.idle;
+            let tracked miss = batch_state.miss;
+            let tracked stopped = batch_state.stopped;
             let tracked out_head = if self.mp_ready() && batch_state.mp_last_read.is_some() {
                 self.bind_mp_ready();
                 let tracked hr = batch_state.mp_last_read.tracked_unwrap();
@@ -987,7 +1566,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 None
             };
         }
-        proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item)) }
+        proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item), Tracked(next), Tracked(miss), Tracked(stopped)) }
         total
     }
 }
@@ -1005,7 +1584,8 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
         _view: Tracked<&mut ViewSeen>,
         _spsc_deqs: Tracked<&mut ErasedSpscDequeueMap<T, S>>,
         _mp_deqs: Tracked<&mut ErasedMpDequeueMap<T, S>>,
-        _state: Tracked<&mut ErasedMcBatchState>,
+        _state: Tracked<&mut ErasedMcBatchState<T, S>>,
+        _extra: Tracked<Option<&Checkout>>,
         _orig_view: Ghost<ThreadView>,
     ) -> (bool, Ghost<Seq<T>>, Ghost<Option<T>>) {
         proof_decl! {
@@ -1013,12 +1593,21 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             let tracked spsc_deqs = _spsc_deqs.get();
             let tracked mp_deqs = _mp_deqs.get();
             let tracked state = _state.get();
+            let tracked extra = _extra.get();
+            consumer.expose_consumption(extra);
             let ghost orig_view = _orig_view@;
             let ghost start_view = view@;
             let ghost prev_total = *total;
             let ghost orig_consume = *consume;
             let ghost orig_stop = *stop;
             let ghost old_rel = state.last_rel;
+            let tracked idle = if state.idle.is_some() {
+                Some(state.idle.tracked_take())
+            } else { None };
+            let tracked prefix = match &state.prefix {
+                Some(pubs) => Some(&pubs.entries),
+                None => None,
+            };
             let ghost old_spsc_deqs = *spsc_deqs;
             Multi::permits_shared_ownership();
             consumer.bind_arc();
@@ -1029,11 +1618,12 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                 Some(rel) => Some(rel),
                 None => None,
             };
+            let tracked mut exclusive;
             let tracked right_opt;
             let tracked _refused;
         }
         let acquired = {
-            proof_with! { Tracked(&mut *view), Tracked(prev_rel_ref) => (Tracked(right_opt), Tracked(_refused)) }
+            proof_with! { Tracked(&mut *view), Tracked(extra), Tracked(idle), Tracked(prev_rel_ref) => (Tracked(right_opt), Tracked(_refused), Tracked(exclusive)) }
             consumer.core.try_acquire_consumer_lock_at()
         };
         if !acquired {
@@ -1042,6 +1632,16 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                     ThreadView::contains_trans(view@, start_view, rel.store().message_view);
                 }
                 if consumer.mp_ready() {
+                    let tracked read = MpRead { refused: _refused, vacant: None, published: None };
+                    read.expose(consumer, start_view, view@);
+                    assert(read.issued_for(consumer, start_view, view@));
+                    read.expose_stop(consumer, orig_view, start_view, view@);
+                    assert(read.stopped_during(consumer, orig_view, view@));
+                    assert forall |i: int| 0 <= i < prev_total as int implies
+                        view@.contains((#[trigger] mp_deqs[i]).published_view()) by {
+                        ThreadView::contains_trans(view@, start_view, mp_deqs[i].published_view());
+                    };
+                    state.miss = Some(read);
                     if let Some(hr) = &state.mp_last_read {
                         ThreadView::contains_trans(view@, start_view, hr.1@.0.observation().seen);
                     }
@@ -1086,7 +1686,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
         // SAFETY: `lock` keeps this caller the sole active consumer until released.
         let drained = unsafe {
             proof_with! {
-                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view)
+                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(prefix)
                 => (Tracked(batch_claims), Ghost(drain_trace), Tracked(_batch_empty), Tracked(batch_mp_rcpts), Tracked(batch_mp_head))
             }
             consumer.core.sc_drain(consume, stop, batch)
@@ -1095,6 +1695,35 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
         let done = drained >= batch;
         proof_decl! {
             let ghost after_drain = op_view@;
+            if state.prefix.is_some() && consumer.mp_ready() {
+                state.prefix.unwrap().expose_visibility(consumer, batch_base + drained as int, orig_view);
+            }
+            if consumer.mp_ready() && drain_trace.checked.len() > drained as int {
+                let pos = batch_base + drained as int;
+                let tracked held = active.mp.tracked_borrow().held.tracked_borrow();
+                let tracked proto = consumer.core.borrow_mp_protocol();
+                let tracked receipt = clone_publication(
+                    proto.shared.borrow(), create_open_invariant_credit(), &held.meta.receipt,
+                );
+                state.stopped = Some(MpRead { refused: None, vacant: None, published: Some(receipt) });
+                if visible_at(prefix, consumer.arc().mp_live_shared().constant(), pos, orig_view) {
+                    authenticate_pub_unique(
+                        proto.shared.borrow(), create_open_invariant_credit(),
+                        &held.meta.receipt, prefix.tracked_unwrap().tracked_borrow(pos),
+                    );
+                }
+            }
+            if consumer.mp_ready() && drained < batch && drain_trace.checked.len() == drained as int {
+                let tracked vacant = active.mp.tracked_borrow_mut().cursor.vacancy.tracked_take();
+                ThreadView::contains_trans(vacant.observed_from(), after_lock, orig_view);
+                let pos = batch_base + drained as int;
+                if let Some(entries) = prefix {
+                    if entries.contains_key(pos) && orig_view.contains(entries[pos].1@.4) {
+                        ThreadView::contains_trans(after_lock, orig_view, entries[pos].1@.4);
+                    }
+                }
+                state.miss = Some(MpRead { refused: None, vacant: Some(vacant), published: None });
+            }
             ThreadView::contains_trans(after_drain, after_lock, claim@.2);
             let tracked p1 = create_open_invariant_credit();
             let tracked p2 = create_open_invariant_credit();
@@ -1106,7 +1735,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             let tracked rel;
         }
         {
-            proof_with! { Tracked(returned), Tracked(&mut *view) => Tracked(rel) }
+            proof_with! { Tracked(returned), Tracked(&mut *view), Tracked(&mut exclusive) => Tracked(rel) }
             consumer_lock::finish_consumer_lock_with_right(lock);
         }
         proof_decl! {
@@ -1114,19 +1743,39 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             ThreadView::contains_trans(view@, after_drain, after_lock);
             ThreadView::contains_trans(view@, after_lock, start_view);
             ThreadView::contains_refl(view@);
-            state.last_rel = Some(rel);
+            if let Some(read) = &state.stopped {
+                ThreadView::contains_trans(view@, after_drain, read.published.unwrap().1@.4);
+                read.expose(consumer, orig_view, view@);
+                assert(read.issued_for(consumer, orig_view, view@));
+            }
+            if let Some(read) = &state.miss {
+                ThreadView::contains_trans(view@, after_drain, read.vacant.unwrap().observed_at());
+                read.expose(consumer, orig_view, view@);
+                assert(read.issued_for(consumer, orig_view, view@));
+                ThreadView::contains_refl(orig_view);
+                read.expose_stop(consumer, orig_view, orig_view, view@);
+                assert(read.stopped_during(consumer, orig_view, view@));
+            }
+            if exclusive.is_some() {
+                state.idle = Some(McIdle::after_release(exclusive.tracked_unwrap(), *view, rel));
+                assert(consumer.reserved_consumption(state.idle.unwrap()));
+                assert(state.idle.unwrap().published() == batch_base + drained as int);
+            } else {
+                state.last_rel = Some(rel);
+            }
             let ghost batch_items = Seq::new(drained as nat, |i: int| drain_trace.deliveries[i].1);
             assert forall |i: int| 0 <= i < batch_items.len() implies {
                 let item = #[trigger] batch_items[i];
                 &&& call_ensures(orig_consume, (item,), ())
-                &&& (exists |v: &T| *v == item && #[trigger] call_ensures(orig_stop, (v,), false))
+                &&& call_ensures(orig_stop, (&item,), false)
             } by {
                 let ghost d = drain_trace.deliveries[i];
                 let ghost c = drain_trace.checked[i];
                 assert(batch_items[i] == d.1 && c.1 == d.1 && !c.2);
                 assert(d.0 == orig_consume && c.0 == orig_stop);
                 let ghost v = choose |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), false);
-                assert(*v == batch_items[i] && call_ensures(orig_stop, (v,), false));
+                assert(v == &batch_items[i]);
+                assert(call_ensures(orig_stop, (&batch_items[i],), false));
             };
             let ghost batch_stopped: Option<T> = if drain_trace.checked.len() == drained as int + 1 {
                 Some(drain_trace.checked[drained as int].1)
@@ -1136,89 +1785,35 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             if consumer.spsc_ready() {
                 consumer.bind_spsc_ready();
                 let ghost reg = consumer.spsc_registry();
-                let tracked wrapped = wrap_dequeue_map(batch_claims, drained as int, reg, batch_base);
-                append_dequeue_map_increasing(
-                    spsc_deqs, prev_total as int, wrapped, drained as int, reg, batch_base,
-                );
-                assert forall |i: int| 0 <= i < *total as int implies
-                    0 <= (#[trigger] spsc_deqs[i]).ticket() by {
-                    if i < prev_total as int {
-                        assert(spsc_deqs[i] == old_spsc_deqs[i]);
-                    } else {
-                        let j = i - prev_total as int;
-                        assert(spsc_deqs[prev_total as int + j] == wrapped[j]);
-                    }
+                assert forall |i: int| 0 <= i < batch_items.len() implies
+                    S::item((#[trigger] batch_claims[i]).record().payload) == batch_items[i] by {
+                    assert(batch_items[i] == drain_trace.deliveries[i].1);
                 };
-                assert forall |i: int| 0 <= i < drained as int implies
-                    spsc_deqs[prev_total as int + i].item() == batch_items[i] by {
-                    assert(spsc_deqs[prev_total as int + i] == wrapped[i]);
-                    assert(drain_trace.deliveries[i].1 == batch_items[i]);
-                };
-                if *total > 0 {
-                    if drained > 0 {
-                        assert(spsc_deqs[*total as int - 1] == wrapped[drained as int - 1]);
-                        assert(spsc_deqs[*total as int - 1].ticket() == batch_base + drained as int - 1);
-                    } else {
-                        assert(spsc_deqs[*total as int - 1] == old_spsc_deqs[prev_total as int - 1]);
-                        assert(spsc_deqs[*total as int - 1].ticket() < batch_base);
-                    }
-                    assert(rel.spsc_progress().unwrap().0 == batch_base + drained as int);
-                }
+                append_spsc_batch(spsc_deqs, batch_claims, reg, prev_total as int, batch_base, batch_items);
+                assert(rel.spsc_progress().unwrap().0 == batch_base + drained as int);
             }
             if consumer.mp_ready() {
                 consumer.bind_mp_ready();
-                let ghost old_mp_deqs = *mp_deqs;
                 let tracked (hr, hb) = batch_mp_head.tracked_unwrap();
-                let tracked wrapped_mp = wrap_mp_dequeue_map(consumer, batch_mp_rcpts, drained as int, batch_base);
-                if state.mp_last_read.is_some() {
-                    let tracked prev_hr = state.mp_last_read.tracked_borrow();
-                    let ghost prev_hr_pos = prev_hr.1@.1;
-                    ThreadView::contains_trans(after_lock, start_view, prev_hr.1@.0.observation().seen);
-                    let tracked ord_credit = create_open_invariant_credit();
-                    head_bound_order_in_core(&*consumer.core, ord_credit, prev_hr, &hb);
-                    assert(prev_hr_pos <= 2 * batch_base);
-                    if prev_total > 0 {
-                        assert(2 * (old_mp_deqs[prev_total as int - 1].position() + 1) <= prev_hr_pos);
-                        assert(old_mp_deqs[prev_total as int - 1].position() < batch_base);
-                    }
-                    state.mp_last_read = Some(hr);
-                    append_mp_dequeue_map(
-                        consumer, mp_deqs, prev_total as int, wrapped_mp, drained as int, batch_base,
-                    );
-                    let ghost fb = state.mp_first_bound.unwrap();
-                    assert(fb.1@.2 + 2 * prev_total as int <= prev_hr_pos);
-                    assert(fb.1@.2 + 2 * (*total as int) <= hr.1@.1);
-                    if *total > 0 {
-                        if prev_total == 0 {
-                            assert(mp_deqs[0] == wrapped_mp[0]);
-                            assert(fb.1@.2 <= prev_hr_pos <= 2 * batch_base);
-                        } else {
-                            assert(mp_deqs[0] == old_mp_deqs[0]);
-                        }
-                        if drained == 0 {
-                            assert(mp_deqs[*total as int - 1] == old_mp_deqs[prev_total as int - 1]);
-                            assert(2 * (mp_deqs[*total as int - 1].position() + 1) <= prev_hr_pos <= hr.1@.1);
-                        } else {
-                            assert(mp_deqs[*total as int - 1] == wrapped_mp[drained as int - 1]);
-                            assert(2 * (mp_deqs[*total as int - 1].position() + 1) == hr.1@.1);
-                        }
-                    }
-                } else {
-                    state.mp_first_bound = Some(hb);
-                    state.mp_last_read = Some(hr);
-                    append_mp_dequeue_map(
-                        consumer, mp_deqs, prev_total as int, wrapped_mp, drained as int, batch_base,
-                    );
-                    if *total > 0 {
-                        assert(prev_total == 0);
-                        assert(mp_deqs[0] == wrapped_mp[0]);
-                        assert(mp_deqs[*total as int - 1] == wrapped_mp[drained as int - 1]);
-                    }
-                }
+                let tracked wrapped = wrap_mp_dequeue_map(consumer, batch_mp_rcpts, drained as int, batch_base);
                 assert forall |i: int| 0 <= i < drained as int implies
-                    mp_deqs[prev_total as int + i].item() == batch_items[i] by {
-                    assert(mp_deqs[prev_total as int + i] == wrapped_mp[i]);
+                    (#[trigger] wrapped[i]).item() == batch_items[i] by {
                     assert(drain_trace.deliveries[i].1 == batch_items[i]);
+                };
+                append_mp_batch(
+                    consumer, create_open_invariant_credit(), mp_deqs,
+                    state,
+                    prev_total, *total, wrapped, batch_base, hr, hb, orig_view, start_view, view@, batch_items,
+                );
+                assert forall |i: int| 0 <= i < *total as int implies
+                    view@.contains((#[trigger] mp_deqs[i]).published_view()) by {
+                    if i < prev_total as int {
+                        ThreadView::contains_trans(view@, start_view, mp_deqs[i].published_view());
+                    } else {
+                        let j = i - prev_total as int;
+                        assert(mp_deqs[i] == wrapped[j]);
+                        ThreadView::contains_trans(view@, after_drain, batch_mp_rcpts[j].1@.4);
+                    }
                 };
             }
         }

@@ -52,6 +52,8 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             session.owns_budget(final(budget)),
             !session.is_bounded() ==> result == Ok::<(), T>(()),
             receipt@.accepted() == result.is_ok(),
+            receipt@.full_observation().is_some() == result.is_err(),
+            result.is_err() ==> session.refused_offer(&receipt@, observer),
             match result {
                 Ok(()) => {
                     &&& final(budget).remaining() == old(budget).remaining() - 2
@@ -82,17 +84,18 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             let tracked event;
             let tracked start_bound;
             let tracked end_read;
+            let tracked refusal;
         }
         // SAFETY: a queue with multiple producers never uses the single-producer methods.
         let result = unsafe {
             proof_with! { Tracked(session.shared.borrow()), Tracked(ring), Tracked(&observer.inner),
             Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
-            => (Tracked(event), Tracked(start_bound), Tracked(end_read)) }
+            => (Tracked(event), Tracked(start_bound), Tracked(end_read), Tracked(refusal)) }
             self.core.mp_offer(item)
         };
         proof_decl! {
             let tracked receipt = session.close_offer_call(
-                observer, budget, start_view, view@, event, start_bound, end_read, result, item,
+                observer, budget, start_view, view@, event, start_bound, end_read, refusal, result, item,
             );
         }
         proof_with! { |= Tracked(receipt) }
@@ -121,6 +124,8 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             receipt@.started_at() == old(view)@,
             receipt@.completed_at() == final(view)@,
             receipt@.count() == moved as nat,
+            receipt@.full_observation().is_some() == (moved < old(items)@.len()),
+            moved < old(items)@.len() ==> session.refused_fill(&receipt@, observer),
             session.observer_ready(observer, final(view)@),
             session.owns_budget(final(budget)),
             0 <= moved <= old(items)@.len(),
@@ -153,17 +158,18 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             let tracked events;
             let tracked start_bound;
             let tracked end_read;
+            let tracked refusal;
         }
         // SAFETY: as for `offer`.
         let moved = unsafe {
             proof_with! { Tracked(session.shared.borrow()), Tracked(ring), Tracked(&observer.inner),
             Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
-            => (Tracked(events), Tracked(start_bound), Tracked(end_read)) }
+            => (Tracked(events), Tracked(start_bound), Tracked(end_read), Tracked(refusal)) }
             self.core.mp_fill(items)
         };
         proof_decl! {
             let tracked receipt = session.close_fill_call(
-                observer, budget, start_view, view@, events, start_bound, end_read,
+                observer, budget, start_view, view@, events, start_bound, end_read, refusal,
                 before_items, *items, moved,
             );
             assert forall |i: int| 0 <= i < moved implies

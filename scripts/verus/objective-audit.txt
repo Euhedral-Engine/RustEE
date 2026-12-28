@@ -269,6 +269,9 @@ euhedral-data-structures/src/queues/chunk/bounded_consume/receipt/types.rs Tagge
 euhedral-data-structures/src/queues/chunk/bounded_consume/receipt/types.rs TaggedPollEvidence objective
 euhedral-data-structures/src/queues/chunk/bounded_offer.rs BoundedWrite objective
 euhedral-data-structures/src/queues/chunk/raw_owner.rs ChunkLease contains-negative
+euhedral-data-structures/src/queues/chunk/slot_link/mp_consumer_window.rs MpVacancy objective
+euhedral-data-structures/src/queues/consumer_claim.rs IdleWrite objective
+euhedral-data-structures/src/queues/consumer_claim.rs McIdle contains-negative
 euhedral-data-structures/src/queues/consumer_claim/receipt.rs FlagRefused objective
 euhedral-data-structures/src/queues/consumer_claim/receipt.rs FlagReleased objective
 euhedral-data-structures/src/queues/core/assembly/arc_adoption/published.rs Published objective
@@ -299,6 +302,8 @@ euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs DrainHis
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs PrefixDrain objective
 euhedral-data-structures/src/queues/queue/consumer_claims.rs ClearReceipt objective
+euhedral-data-structures/src/queues/queue/mpmc/reads.rs MpPublications objective
+euhedral-data-structures/src/queues/queue/mpmc/reads.rs MpRead objective
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Claim contains-negative
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Progress objective
 euhedral-data-structures/src/queues/queue/role_types/multi_producer/session.rs MpConsumerHead objective
@@ -338,6 +343,7 @@ euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs Consu
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs CycleObserver objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs FreezeCustody objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs FrozenLinkHandoff objective
+euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs FullSample objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs GenEntry objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs GenFixed objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs LiveKey objective
@@ -464,6 +470,7 @@ euhedral-data-structures/src/queues/verus/publication_registry.rs ClaimedPublica
 euhedral-data-structures/src/queues/verus/publication_registry.rs EmptyObservation objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs EnqueuedPublication objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs Publication objective
+euhedral-data-structures/src/queues/verus/producer_writer.rs SpscRefusal objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterLease objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterState objective
 euhedral-data-structures/src/sync/lifecycle.rs GrantedAccess objective
@@ -760,7 +767,7 @@ euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs MpActiveFront c
 euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs MpConsumerParkKey objective
 euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs MpStartBundle contains-negative
 euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs UnifiedActiveFront contains-negative
-euhedral-data-structures/src/queues/queue/role_types/multi_producer/session.rs McBatchState objective
+euhedral-data-structures/src/queues/queue/role_types/batch_state.rs McBatchState contains-negative
 euhedral-data-structures/src/queues/queue/role_types/multi_producer/session.rs MpDequeue objective
 euhedral-data-structures/src/queues/queue/role_types/multi_producer/session.rs MpSinkAttachment objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs LiveShared objective

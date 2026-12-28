@@ -35,7 +35,7 @@ empty guard, the unique-owner `Arc::get_mut` batch setter in
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs), and the native Drop
 hooks during unwinding remain trusted.
 
-A receipt is a tracked value, and a tracked value may be dropped. A body that
+A shared clear receipt is a tracked value that may be dropped. A body that
 takes the claim, loses it, and then returns a second refusal in its place
 still verifies, because nothing makes the claim itself owed back. The receipt
 shows that the clear it came from really drained, or was really refused after
@@ -59,6 +59,77 @@ across SPSC, MPSC, SPMC, and MPMC queues (both bounded and growing, and both
 `TaggedSlot<T>` and `PointerSlot<T>`). Exclusive `Core::drop` teardown and
 implicit Drop execution during unwinding remain trusted in
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs).
+
+## An idle consumer and a published front
+
+A growing multi-producer queue can issue a [linear permission](../../src/queues/consumer_claim.rs)
+at construction. It names the consumer flag's free write and the head recorded
+at that write. While a caller holds the permission, every multi-consumer handle,
+including a clone, needs it to win a claim. Clear requires the shared
+permission. A caller can give up the linear permission once
+to let every handle share access. Queues constructed for sharing start with
+that access.
+
+The claim's compare-and-exchange acquires the lease at the recorded head.
+A successful poll returns the permission at the next position. Peek and
+an empty poll return it at the same position. The permission controls
+consumption only. Producers can still race to reserve positions.
+
+A reservation orders the offers at the atomic update that wins the ticket.
+It leaves the front unavailable until the producer publishes the item. A
+consumer whose view covers the front offer's publication can use that
+[receipt](../../src/queues/queue/role_types/multi_producer/session.rs) to
+identify the exact item. If the slot is at a chunk boundary, the successor
+grant already covers publication of LINK. Seeing the successor item therefore
+also makes the link visible. Seeing LINK alone allows the consumer to reach
+the successor and find an empty slot without advancing its logical head.
+
+Each successful read acquires the release for that item, even when a
+consumer started without a view of the publication. If the slot was
+borrowed and returned, the replacement message carries the original
+release. The same ordering holds for each item of a drain. A transfer
+to another producer acquires the input publication before starting the
+output offer.
+
+A fill can publish one item while the next is still pending. The release
+for each accepted item covers the producer's view on entry. The final
+producer view covers all those releases, including the last one when a
+bounded queue takes only a prefix. A consumer can use an individual
+release without waiting for the rest of the fill. The producer can project
+any accepted fill index into a front receipt for peek, poll or drain. The
+projection identifies the position, occurrence and release even when two
+items compare equal. The fill keeps the reservation rights.
+
+A successful peek can supply the same front evidence without retaining
+any producer receipt. If the consumer keeps exclusive access, a later
+poll must remove the item at that position. With shared access another
+consumer can remove it first.
+
+The [constructor client](../../tests/unit/mpmc_consumer_client.rs) makes four
+offers, peeks at the first item and polls the first two items through different
+handles. The argument uses the returned positions, the caller's accumulated
+view and the linear permission. It then offers another item and shares
+consumption before draining.
+
+A drain can carry the same exclusive permission between batches. Each
+completed claim returns it at the next position. A shared drain can lose
+the next claim and return a shorter batch. For either mode, a short
+multi-producer drain records the failed claim, an observed vacancy, or a
+matching stop item. A caller can collect visible publication receipts by
+position. While the consumer has exclusive access, these receipts rule
+out a vacancy within that prefix and identify the first stop item.
+
+When a predicate stops a drain, the consumer has acquired the release
+of the item it inspected. The stop receipt records that position, item and
+release, including for a shared drain. The item remains at the front when
+the claim ends. A caller with uninterrupted access can use the receipt to
+poll it. A vacancy or a lost claim produces no such receipt.
+
+The [paused reservation](../../tests/unit/queues/core/pending.rs) keeps
+the first grant while a peer publishes the next item. The live grant and
+a publication for its position cannot coexist. Peek and poll return empty
+at zero, and drain takes nothing. Once the first producer publishes, that
+same consumer receives both items in reservation order.
 
 ## Single-consumer head
 
@@ -116,3 +187,18 @@ multi-producer, and stationary bounded multi-producer protocols. Implicit Drop
 of `ConsumerLock`, `HeadCommit`, `BoundedHeadCommit`, and `Core` during unwind
 or final destruction lives in the pinned trusted module
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs).
+
+The bounded multi-producer pair can reserve the same permission at
+construction. A fresh read right excludes prior offers. A poll with both
+rights must acquire the consumer and read the first slot as vacant. It
+returns the permission at position zero. [The bounded client](../../tests/unit/queues/core/mp_custody.rs)
+checks the slot observation as well as the returned permission. The normal
+shared pair permits every consumer to attempt a claim.
+
+A multi-producer read returns evidence for one observation. A failed claim
+records the held flag read by the compare-and-exchange. A vacant front
+records the Acquire load of the slot word in the generation covering the
+consumer's position. A hit carries the slot's publication receipt. The
+same position in a visible offer identifies its item. Retaining every
+producer credit on a fresh queue bounds the consumer head at zero, so a
+poll with the idle permission must observe a vacant first slot.

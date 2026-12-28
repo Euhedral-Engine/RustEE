@@ -49,6 +49,7 @@ impl<T> Consumer<T, Single, TaggedSlot<T>> {
             read_cred.id() == access.credential_id(),
         ensures
             final(self).queue_id() == old(self).queue_id(),
+            final(self).permits_shared(None) == old(self).permits_shared(None),
             access.matches_single_consumer(final(self)),
             allocated_capacity(*final(buffer)) == allocated_capacity(*old(buffer)),
             out.0@.ledger == access.ledger_id(),
@@ -63,6 +64,7 @@ impl<T> Consumer<T, Single, TaggedSlot<T>> {
     {
         proof {
             self.bind_arc();
+            self.expose_consumption(None);
             access.expose_single_consumer_match(self);
             self.expose_mp_ready(access.consumer_id());
             access.expose_key();
@@ -79,6 +81,7 @@ impl<T> Consumer<T, Single, TaggedSlot<T>> {
         proof {
             ThreadView::contains_trans(view@, orig_view, role_req);
             self.restore_single_mp_parts(access.consumer_id(), physical, view);
+            self.expose_consumption(None);
             access.expose_single_consumer_match(self);
             if let Some(er) = empty_read {
                 access.expose_empty_front(er, batch.stopped);
@@ -105,6 +108,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Single, S> {
             read_cred.id() == access.credential_id(),
         ensures
             final(self).queue_id() == old(self).queue_id(),
+            final(self).permits_shared(None) == old(self).permits_shared(None),
             access.matches_single_consumer(final(self)),
             out.0@.ledger == access.ledger_id(),
             read_cred is Fresh ==> out.0@.items().len() == 0,
@@ -114,6 +118,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Single, S> {
     {
         proof {
             self.bind_arc();
+            self.expose_consumption(None);
             access.expose_single_consumer_match(self);
             self.expose_mp_ready(access.consumer_id());
             access.expose_key();
@@ -201,6 +206,7 @@ impl<T, S: BoundedMpSlot<T>> Consumer<T, Single, S> {
             assert(drained == 0);
             assert(last_empty.is_some());
             self.restore_single_mp_parts(access.consumer_id(), physical, view);
+            self.expose_consumption(None);
             access.expose_single_consumer_match(self);
             access.expose_empty_front(last_empty.unwrap(), combined.stopped);
         }

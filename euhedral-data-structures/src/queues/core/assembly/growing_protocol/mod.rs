@@ -847,6 +847,36 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         });
     }
 
+    /// Restores the bound on the two positions from their common window.
+    pub(in crate::queues) proof fn bounded_spsc_window(
+        tracked &self,
+        tracked state: &WriterState,
+        tracked reader: &PhysicalReader,
+        tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.spsc_attached(),
+            self.bounded_capacity().is_some(),
+            state.writer().id() == self.spsc_writer_id(),
+            reader.id() == self.spsc_reader_id(),
+        ensures
+            reader@.published <= state.writer()@.end
+                <= reader@.published + self.bounded_capacity().unwrap() as int,
+            state.writer()@.floor.position <= 2 * reader@.published,
+        opens_invariants [bounded_slot_namespace()]
+    {
+        let tracked (shared, _) = self.borrow_spsc_invariant();
+        let tracked writer = state.borrow_writer();
+        open_atomic_invariant_in_proof!(credit => shared.objective().inner() => spsc => {
+            let tracked live = crate::queues::verus::growing_spsc::spsc_borrow_bounded(&spsc, shared.spsc_key());
+            crate::queues::verus::bounded_physical::live::live_parts_valid(shared.constant(), *live);
+            crate::queues::verus::bounded_physical::physical_parts_valid(shared.constant(), live.0);
+            crate::queues::verus::bounded_spsc::Window::packed_tickets(live.0.0);
+            live.1.0.agree(writer);
+            live.0.1.1.1.0.0.agree(reader);
+        });
+    }
+
     /// Authenticates an enrolled SPSC consumer reader against the shared invariant.
     pub(in crate::queues) proof fn authenticate_spsc_reader(
         tracked &self,

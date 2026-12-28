@@ -21,6 +21,27 @@ verus! {
 
 broadcast use group_thread_view_axioms;
 
+impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
+    /// The logical tail and acquired head in counter units when the last call refused an item.
+    pub closed spec fn full_observation(&self) -> Option<(int, int)> {
+        match self.carried_writer() {
+            Some(lease) => match lease.refusal() {
+                Some(sample) => Some((2 * self.spsc_ticket(), sample.observed.1.position)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// The observation belongs to this queue and is between the call's start and end views.
+    pub closed spec fn observed_full(&self, before: ThreadView, after: ThreadView) -> bool {
+        &&& self.carried_writer() matches Some(lease)
+        &&& lease.refusal() matches Some(sample)
+        &&& sample.full(self.arc().head_counter().loc(), 2 * self.spsc_ticket(),
+            self.requested_bounded_capacity(), before, after)
+    }
+}
+
 } // verus!
 
 #[verus_verify]
@@ -37,6 +58,16 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
         requires
             old(self).spsc_attached_at(old(view)@),
         ensures
+            old(self).requested_bounded_capacity().is_some() ==>
+                old(self).spsc_head_floor() <= final(self).spsc_head_floor(),
+            final(self).full_observation().is_some() == result.is_err(),
+            result.is_err() ==> final(self).observed_full(old(view)@, final(view)@),
+            final(self).full_observation() matches Some((tail, head)) ==> {
+                &&& head == final(self).spsc_head_floor()
+                &&& tail == 2 * final(self).spsc_ticket()
+                &&& final(self).requested_bounded_capacity() matches Some(size)
+                &&& tail - head == 2 * size as int
+            },
             final(self).same_handle_as(old(self)),
             final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
             final(self).spsc_registry() == old(self).spsc_registry(),
@@ -87,18 +118,19 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             let tracked state = lease.into_progress(flag.id(), role.stamp());
             let tracked next_state;
             let tracked next_role;
+            let tracked refusal;
             let tracked raw_receipt;
         }
         // SAFETY: this is the only live single-producer handle, and `&mut self` excludes concurrent use.
         let result = unsafe {
             proof_with! {
                 Tracked(state), Tracked(role), Tracked(&mut *view)
-                => (Tracked(next_state), Tracked(next_role), Tracked(raw_receipt))
+                => (Tracked(next_state), Tracked(next_role), Tracked(raw_receipt), Tracked(refusal))
             }
             self.core.sp_offer(item)
         };
         proof_decl! {
-            let tracked next_lease = WriterLease::bind(flag.id(), next_role.stamp(), next_state);
+            let tracked next_lease = WriterLease::finish(flag.id(), next_role.stamp(), next_state, refusal);
             *self.writer.borrow_mut() = Some(next_lease);
             *self.custody.borrow_mut() = Some(next_role);
             let tracked wrapped = if raw_receipt.is_some() {
@@ -137,6 +169,16 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
         requires
             old(self).spsc_attached_at(old(view)@),
         ensures
+            old(self).requested_bounded_capacity().is_some() ==>
+                old(self).spsc_head_floor() <= final(self).spsc_head_floor(),
+            final(self).full_observation().is_some() == (taken < old(items)@.len()),
+            (taken < old(items)@.len()) ==> final(self).observed_full(old(view)@, final(view)@),
+            final(self).full_observation() matches Some((tail, head)) ==> {
+                &&& head == final(self).spsc_head_floor()
+                &&& tail == 2 * final(self).spsc_ticket()
+                &&& final(self).requested_bounded_capacity() matches Some(size)
+                &&& tail - head == 2 * size as int
+            },
             final(self).same_handle_as(old(self)),
             final(self).requested_bounded_capacity() == old(self).requested_bounded_capacity(),
             final(self).spsc_registry() == old(self).spsc_registry(),
@@ -184,18 +226,19 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             let ghost base_ticket = state.writer()@.end;
             let tracked next_state;
             let tracked next_role;
+            let tracked refusal;
             let tracked raw_receipts;
         }
         // SAFETY: as for `offer`.
         let taken = unsafe {
             proof_with! {
                 Tracked(state), Tracked(role), Tracked(&mut *view)
-                => (Tracked(next_state), Tracked(next_role), Tracked(raw_receipts))
+                => (Tracked(next_state), Tracked(next_role), Tracked(raw_receipts), Tracked(refusal))
             }
             self.core.sp_fill(items)
         };
         proof_decl! {
-            let tracked next_lease = WriterLease::bind(flag.id(), next_role.stamp(), next_state);
+            let tracked next_lease = WriterLease::finish(flag.id(), next_role.stamp(), next_state, refusal);
             *self.writer.borrow_mut() = Some(next_lease);
             *self.custody.borrow_mut() = Some(next_role);
             let tracked wrapped = wrap_receipt_map(

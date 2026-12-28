@@ -8,15 +8,1085 @@
 
 use crate::queues::queue_utils::{MAX_SIZE, rounded_power_of_two};
 use crate::queues::{
-    CompactPointer, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue, PointerMpscQueue,
-    PointerSpmcQueue, QueuedBatch, Single, SpmcQueue, mp_producer_transfer_published_views,
-    mp_producer_transfer_publishes,
+    CompactPointer, MpPublications, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue,
+    PointerMpscQueue, PointerSpmcQueue, QueuedBatch, Single, SpmcQueue,
+    mp_producer_transfer_published_views, mp_producer_transfer_publishes,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::arithmetic::power2::lemma_pow2_unfold;
 use vstd::arithmetic::power2::pow2;
 use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
+
+#[verus_verify(spinoff_prover)]
+fn newly_issued_consumers_use_the_same_reservation_and_shared_pass() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (_, Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let first = queue.consumer();
+    let alias = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&first, initial.unwrap());
+        queue.issued_consumer_permissions(&first, &alias);
+        queue.issued_consumer_shared(&alias);
+        assert(alias.reserved_consumption(initial.unwrap()));
+        assert(!alias.permits_shared(None));
+        let tracked sharing = alias.share_consumption(
+            create_open_invariant_credit(), initial.tracked_unwrap(),
+        );
+        let tracked pass = sharing.borrow();
+    }
+    let later = queue.consumer();
+    proof! {
+        queue.issued_consumer_permissions(&first, &later);
+        assert(first.permits_shared(Some(pass)));
+        assert(later.permits_shared(Some(pass)));
+    }
+    let _cleared = {
+        proof_with! { Tracked(Some(pass)) => (_, _) }
+        later.clear()
+    };
+}
+
+#[verus_verify(spinoff_prover)]
+fn bounded_handles_share_access_with_later_consumers() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(4 < MAX_SIZE) by (compute);
+    }
+    let (queue, _producer, first) = {
+        proof_with! { => (_, _, _) }
+        MpmcQueue::<u64>::bounded_with_handles(4)
+    };
+    let later = queue.consumer();
+    proof! {
+        assert(queue.shared_consumption());
+        assert(first.permits_shared(None));
+        assert(later.permits_shared(None));
+    }
+    let _cleared = {
+        proof_with! { Tracked(None) => (_, _) }
+        later.clear()
+    };
+}
+
+/// Keeping every producer credit rules out a ready slot on a fresh queue.
+#[verus_verify(spinoff_prover)]
+fn a_fresh_idle_poll_observes_the_vacant_first_slot() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        let tracked start;
+        let tracked idle;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(idle)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let consumer = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&consumer, idle.unwrap());
+        let tracked (session, budget, _obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_consumer(&queue, &consumer);
+        let ghost start_peek = view@;
+        let tracked peek_idle;
+        let tracked peek_read;
+        let ghost seen;
+    }
+    let first = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(idle), Tracked(None)
+                => (Ghost(seen), Tracked(peek_idle), Tracked(peek_read))
+        }
+        consumer
+            .peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } })
+    };
+    proof_decl! {
+        if seen.is_some() {
+            session.read_position_budget_bound(
+                create_open_invariant_credit(), &consumer, &head, &budget, &peek_read, start_peek, view@,
+            );
+            assert(false);
+        }
+        assert(first.is_none() && seen.is_none());
+        assert(peek_read.unavailable() && peek_read.position() == Some(0int));
+        session.consumer_head_ready_monotonic(&head, start_peek, view@);
+        let tracked idle = peek_idle;
+        let ghost before = view@;
+        let tracked observed;
+        let tracked next;
+        let tracked read;
+    }
+    let item = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(idle), Tracked(None)
+                => (_, _, Tracked(observed), Tracked(next), Tracked(read))
+        }
+        consumer.poll()
+    };
+    proof! {
+        if item.is_some() {
+            let tracked release = observed.tracked_unwrap();
+            session.bind_head_observation(&consumer, &release);
+            session.head_position_budget_bound(create_open_invariant_credit(), &head, &budget, &release, before);
+            assert(false);
+        }
+        assert(item.is_none());
+        assert(next.unwrap().published() == 0);
+        assert(read.issued_for(&consumer, before, view@));
+        assert(read.position() == Some(0int));
+        assert(!read.busy() && read.unavailable());
+    }
+}
+
+/// An idle single consumer sees no item before the first reservation.
+#[verus_verify(spinoff_prover)]
+fn a_fresh_single_consumer_peeks_and_polls_the_same_vacant_slot() {
+    proof_decl! {
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        let tracked cv;
+        let tracked start;
+    }
+    let (queue, _producer, mut consumer) = {
+        proof_with! { => (_, Tracked(cv), Tracked(start)) }
+        MpscQueue::<u64>::new_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (session, budget, _observer, head, startup) = queue.start_live_mp_growing(0, start);
+        session.bind_consumer(&queue, &consumer);
+        ThreadView::join_contains(cv@, startup@);
+        let tracked mut view = cv.join(startup);
+        consumer.mp_attached_later(cv@, view@);
+        session.consumer_head_ready_monotonic(&head, startup@, view@);
+        let ghost first = consumer;
+        let ghost before = view@;
+        let tracked peek;
+    }
+    {
+        let seen = {
+            proof_with! { Tracked(&mut view), Tracked(None) => (_, _, Tracked(peek)) }
+            consumer.peek()
+        };
+        proof! {
+            if seen.is_some() {
+                session.read_position_budget_bound(
+                    create_open_invariant_credit(), &first, &head, &budget, peek.tracked_borrow(), before, view@,
+                );
+                assert(false);
+            }
+            assert(seen.is_none() && peek.unwrap().unavailable());
+            assert(peek.unwrap().position() == Some(0int));
+        }
+    }
+    proof_decl! {
+        session.bind_same_consumer(&first, &consumer);
+        session.consumer_head_ready_monotonic(&head, before, view@);
+        let ghost after_peek = consumer;
+        let ghost taken_at = view@;
+        let tracked poll;
+    }
+    let item = {
+        proof_with! { Tracked(&mut view), Tracked(None) => (_, _, _, _, Tracked(poll)) }
+        consumer.poll()
+    };
+    proof! {
+        if item.is_some() {
+            session.read_position_budget_bound(
+                create_open_invariant_credit(), &after_peek, &head, &budget, poll.tracked_borrow(), taken_at, view@,
+            );
+            assert(false);
+        }
+        assert(item.is_none() && poll.unwrap().unavailable());
+        assert(poll.unwrap().position() == Some(0int));
+        assert(consumer.mp_consumed() == 0);
+    }
+}
+
+/// A held front leaves exactly one slot for a fill, even when the ring has padding.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(requires old(batch)@.len() == 3)]
+fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication(
+    batch: &mut Vec<u64>,
+) {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(2 < MAX_SIZE) by (compute);
+        let tracked cv;
+        let tracked start;
+        let ghost input = batch@;
+    }
+    let (queue, producer, mut consumer) = {
+        proof_with! { => (_, Tracked(cv), Tracked(start)) }
+        MpscQueue::<u64>::bounded_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (session, mut budget, obs, head, startup) =
+            queue.start_live_mp_bounded_with_handles(2, start, &consumer);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let tracked mut view = startup;
+        let ghost initial = view@;
+        let tracked zero;
+    }
+    let mut empty = Vec::<u64>::new();
+    let none = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(zero) }
+        producer.fill(&mut empty)
+    };
+    proof_decl! {
+        assert(none == 0 && zero.full_observation().is_none());
+        session.consumer_head_ready_monotonic(&head, initial, view@);
+        let ghost fresh = view@;
+        let tracked offer;
+    }
+    let sent = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(offer) }
+        producer.offer(11u64)
+    };
+    proof_decl! {
+        session.consumer_head_ready_monotonic(&head, fresh, view@);
+        if sent.is_err() {
+            session.offer_refusal_bound(create_open_invariant_credit(), &head, &budget, &offer, &obs, view@);
+            assert(false);
+        }
+        assert(sent.is_ok());
+        session.offer_position_budget_bound(create_open_invariant_credit(), &head, &budget, &offer, 11u64, view@);
+        assert(offer.slot_position() == 0);
+        let ghost published = view@;
+        ThreadView::join_contains(cv@, view@);
+        view = cv.join(view);
+        consumer.mp_attached_later(cv@, view@);
+        session.visible_offer(&consumer, &offer, 11u64, view@);
+        let ghost first = consumer;
+        let ghost before = view@;
+    }
+    {
+        let peeked = {
+            proof_with! { Tracked(&mut view), Tracked(Some(&offer)) => (_, _, _) }
+            consumer.peek()
+        };
+        proof! {
+            assert(peeked.is_some() && *peeked->Some_0 == 11u64);
+            assert(consumer.mp_held_item() == Some(11u64) && consumer.mp_consumed() == 0);
+        }
+    }
+    proof_decl! {
+        session.bind_same_consumer(&first, &consumer);
+        ThreadView::contains_trans(view@, before, published);
+        session.consumer_head_ready_monotonic(&head, published, view@);
+        session.observer_ready_monotonic(&obs, published, view@);
+        let ghost held = view@;
+        let tracked fill;
+    }
+    let moved = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(fill) }
+        producer.fill(batch)
+    };
+    proof_decl! {
+        session.consumer_head_ready_monotonic(&head, held, view@);
+        if moved < 3 {
+            session.fill_refusal_bound(create_open_invariant_credit(), &head, &budget, &fill, &obs, view@);
+            assert(moved > 0);
+        }
+        assert(moved > 0);
+        session.fill_behind_held_head(create_open_invariant_credit(), &consumer, held, &fill, moved as nat);
+        let ghost last = moved - 1;
+        session.fifo_order_offer_fill(create_open_invariant_credit(), &offer, 11u64, &fill, moved as nat);
+        assert(fill.slot_position(0) > offer.slot_position());
+        if moved > 1 {
+            assert(fill.slot_position(0) < fill.slot_position(last));
+            assert(false);
+        }
+        assert(moved == 1 && fill.slot_position(0) == 1);
+        assert(batch@ == input.skip(1));
+        assert(fill.full_observation() == Some((4int, 0int)));
+        session.fill_publication(&fill, 0, input[0]);
+        assert(fill.publication_at(0).contains(held));
+        let ghost filled = view@;
+        let tracked refused;
+    }
+    let back = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(refused) }
+        producer.offer(33u64)
+    };
+    proof_decl! {
+        if back.is_ok() {
+            session.offer_behind_held_head(create_open_invariant_credit(), &consumer, held, &refused, 33u64);
+            ThreadView::contains_refl(filled);
+            session.fifo_order_fill_offer(create_open_invariant_credit(), &fill, moved as nat, &refused, 33u64);
+            assert(false);
+        }
+        assert(back == Err(33u64));
+        session.consumer_head_ready_monotonic(&head, filled, view@);
+        session.offer_refusal_bound(create_open_invariant_credit(), &head, &budget, &refused, &obs, view@);
+        assert(refused.full_observation() == Some((4int, 0int)));
+        ThreadView::contains_trans(view@, filled, held);
+        ThreadView::contains_trans(view@, held, published);
+        consumer.mp_attached_later(held, view@);
+        session.visible_offer(&consumer, &offer, 11u64, view@);
+        let ghost full = consumer;
+        let ghost before_take = view@;
+        let tracked dequeue;
+    }
+    let polled = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&offer)) => (_, _, Tracked(dequeue), _, _) }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(polled == Some(11u64) && dequeue.unwrap().position() == 0);
+        assert(consumer.mp_consumed() == 1);
+        session.bind_same_consumer(&full, &consumer);
+        ThreadView::contains_trans(view@, before_take, filled);
+        ThreadView::contains_trans(view@, filled, fill.publication_at(0));
+        let tracked mut pubs = MpPublications::empty();
+        pubs.include_fill(create_open_invariant_credit(), &session, &consumer, &fill, 0, input[0], view@);
+        let ghost one_left = consumer;
+        let ghost trace;
+        let tracked receipts;
+        let tracked miss;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(Some(pubs)) => (_, Ghost(trace), _, Tracked(receipts), _, Tracked(miss))
+        }
+        consumer.drain(|_x: u64| {}, 1)
+    };
+    proof! {
+        assert(count == 1 && miss.is_none() && consumer.mp_consumed() == 2);
+        session.bind_same_consumer(&one_left, &consumer);
+        let tracked last = receipts.tracked_borrow(0);
+        session.bind_dequeue(&consumer, last);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), last, &fill, 0, input[0]);
+        assert(last.position() == 1 && trace.deliveries[0].1 == input[0]);
+        assert(view@.contains(last.published_view()) && last.published_view() == fill.publication_at(0));
+    }
+}
+
+#[verus_verify(spinoff_prover)]
+fn a_predicate_cannot_stop_on_an_empty_queue() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&consumer, initial.unwrap());
+        let tracked (session, budget, _obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let ghost before = view@;
+        let ghost stopped;
+        let tracked miss;
+        let tracked hit;
+        let tracked next;
+        let tracked deqs;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial), Tracked(None)
+                => (_, Tracked(deqs), _, _, Ghost(stopped), Tracked(next), Tracked(miss), Tracked(hit))
+        }
+        consumer.drain_while(
+            |_x: u64| {},
+            verus_exec_expr! { |_x: &u64| -> (stop: bool) ensures stop { true } },
+            1,
+        )
+    };
+    proof! {
+        if count > 0 {
+            assert(deqs[0].position() == 0);
+            assert(false);
+        }
+        if stopped.is_some() {
+            session.read_position_budget_bound(
+                create_open_invariant_credit(), &consumer, &head, &budget, hit.tracked_borrow(), before, view@,
+            );
+            assert(false);
+        }
+        assert(count == 0 && stopped.is_none() && hit.is_none());
+        assert(next.unwrap().published() == 0 && miss.unwrap().position() == Some(0int));
+    }
+}
+
+#[verus_verify(spinoff_prover)]
+fn a_consumer_reuses_the_release_acquired_by_peek_without_the_offer() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&consumer, initial.unwrap());
+        let tracked (session, mut budget, obs, _head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+    }
+    let sent = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => _ }
+        producer.offer(29u64)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        let ghost before = view@;
+        let tracked after;
+        let tracked peek;
+    }
+    let seen = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial), Tracked(None)
+                => (_, Tracked(after), Tracked(peek))
+        }
+        consumer.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (y: u64) ensures y == *x { *x } })
+    };
+    if seen.is_some() {
+        proof_decl! {
+            let tracked front = peek.project(create_open_invariant_credit(), &consumer, before, view@);
+            assert(front.slot_position() == after.unwrap().published());
+            let tracked mut pubs = MpPublications::empty();
+            pubs.include(create_open_invariant_credit(), &consumer, &front, view@);
+            assert(pubs.visible(&consumer, front.slot_position(), view@));
+            assert(pubs.item(front.slot_position()) == seen);
+            let tracked deq;
+            let tracked next;
+        }
+        let taken = {
+            proof_with! {
+                Tracked(&mut view), Tracked(None), Tracked(after), Tracked(Some(&front))
+                    => (_, Tracked(deq), _, Tracked(next), _)
+            }
+            consumer.poll()
+        };
+        proof! {
+            assert(taken == seen && taken.is_some());
+            assert(deq.unwrap().position() == front.slot_position());
+            assert(next.unwrap().published() == front.slot_position() + 1);
+        }
+    }
+}
+
+/// One publication remains at the front across peek and is removed exactly once.
+#[verus_verify(spinoff_prover)]
+fn a_peek_and_two_polls_deliver_a_single_publication_once() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&consumer, initial.unwrap());
+        let tracked (session, mut budget, obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let ghost fresh = view@;
+        let tracked receipt;
+    }
+    let sent = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(receipt) }
+        producer.offer(11u64)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        session.consumer_head_ready_monotonic(&head, fresh, view@);
+        session.offer_position_budget_bound(create_open_invariant_credit(), &head, &budget, &receipt, 11u64, view@);
+        assert(receipt.slot_position() == 0);
+        ThreadView::contains_refl(view@);
+        session.visible_offer(&consumer, &receipt, 11u64, view@);
+        let ghost published = view@;
+        let tracked after_peek;
+        let tracked read;
+    }
+    let first = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial), Tracked(Some(&receipt))
+                => (_, Tracked(after_peek), Tracked(read))
+        }
+        consumer.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (y: u64) ensures y == *x { *x } })
+    };
+    proof_decl! {
+        assert(first == Some(11u64) && after_peek.unwrap().published() == 0);
+        session.visible_offer(&consumer, &receipt, 11u64, view@);
+        session.acquired_offer(
+            create_open_invariant_credit(), &consumer, &read, &receipt, 11u64, published, view@,
+        );
+        assert(view@.contains(receipt.completed_at()) && view@.contains(receipt.started_at()));
+        let tracked from_peek = read.project(create_open_invariant_credit(), &consumer, published, view@);
+        assert(from_peek.slot_position() == 0 && from_peek.item() == Some(11u64));
+        let ghost peeked = view@;
+        let tracked after_take;
+        let tracked removed;
+    }
+    let taken = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(after_peek), Tracked(Some(&from_peek))
+                => (_, Tracked(removed), _, Tracked(after_take), _)
+        }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(taken == Some(11u64) && removed.unwrap().position() == 0);
+        assert(after_take.unwrap().published() == 1);
+        let tracked deq = removed.tracked_unwrap();
+        session.bind_dequeue(&consumer, &deq);
+        session.dequeued_matches_offer(create_open_invariant_credit(), &deq, &receipt, 11u64);
+        assert(view@.contains(deq.published_view()) && deq.published_view() == receipt.completed_at());
+        ThreadView::contains_trans(view@, peeked, published);
+        session.consumer_head_ready_monotonic(&head, published, view@);
+        let ghost emptied = view@;
+        let tracked observation;
+        let tracked final_idle;
+        let tracked last;
+    }
+    let again = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(after_take), Tracked(None)
+                => (_, _, Tracked(observation), Tracked(final_idle), Tracked(last))
+        }
+        consumer.poll()
+    };
+    proof! {
+        if again.is_some() {
+            let tracked head_read = observation.tracked_unwrap();
+            session.bind_head_observation(&consumer, &head_read);
+            session.head_position_budget_bound(create_open_invariant_credit(), &head, &budget, &head_read, emptied);
+            assert(false);
+        }
+        assert(again.is_none() && final_idle.unwrap().published() == 1);
+        assert(last.unavailable() && last.position() == Some(1int));
+    }
+}
+
+#[verus_verify(spinoff_prover)]
+#[verus_spec(requires old(batch)@.len() == 3)]
+fn a_multi_consumer_peeks_then_polls_each_fill_position(batch: &mut Vec<u64>) {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&consumer, initial.unwrap());
+        let tracked (session, mut budget, obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let ghost fresh = view@;
+        let ghost input = batch@;
+        let tracked fill;
+    }
+    let moved = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(fill) }
+        producer.fill(batch)
+    };
+    proof_decl! {
+        assert(moved == 3 && batch@.len() == 0);
+        session.consumer_head_ready_monotonic(&head, fresh, view@);
+        session.fill_position_budget_bound(create_open_invariant_credit(), &head, &budget, &fill, 3, view@);
+        assert(fill.slot_position(2) <= 2);
+        assert(0 <= fill.slot_position(0));
+        assert(fill.slot_position(0) < fill.slot_position(1));
+        assert(fill.slot_position(1) < fill.slot_position(2));
+        assert(fill.slot_position(0) == 0 && fill.slot_position(1) == 1 && fill.slot_position(2) == 2);
+        session.fill_publication(&fill, 0, input[0]);
+        session.fill_publication(&fill, 1, input[1]);
+        session.fill_publication(&fill, 2, input[2]);
+        let ghost filled = view@;
+        let tracked front = session.project_fill(create_open_invariant_credit(), &fill, 0, input[0]);
+        assert(!session.published_offer(&front, input[0]));
+        assert(!session.projects_fill(&front, &fill, 1, input[1]));
+        session.visible_fill(&consumer, &front, &fill, 0, input[0], view@);
+        let tracked peek;
+        let tracked after_peek;
+    }
+    let seen = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial), Tracked(Some(&front))
+                => (_, Tracked(after_peek), Tracked(peek))
+        }
+        consumer.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (y: u64) ensures y == *x { *x } })
+    };
+    proof_decl! {
+        assert(seen == Some(input[0]) && after_peek.unwrap().published() == 0);
+        session.acquired_fill_at(
+            create_open_invariant_credit(), &consumer, &peek, &fill, 0, input[0], filled, view@,
+        );
+        assert(view@.contains(fill.publication_at(0)) && view@.contains(fill.started_at()));
+        session.visible_fill(&consumer, &front, &fill, 0, input[0], view@);
+        let ghost prior0 = view@;
+        let tracked taken0;
+        let tracked next0;
+    }
+    let one = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(after_peek), Tracked(Some(&front))
+                => (_, Tracked(taken0), _, Tracked(next0), _)
+        }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(next0.unwrap().published() == 1);
+        assert(taken0.unwrap().position() == 0);
+        let tracked deq = taken0.tracked_unwrap();
+        session.bind_dequeue(&consumer, &deq);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), &deq, &fill, 0, input[0]);
+        assert(one == Some(input[0]) && deq.position() == 0);
+        assert(view@.contains(deq.published_view()) && deq.published_view() == fill.publication_at(0));
+        ThreadView::contains_trans(view@, prior0, filled);
+        ThreadView::contains_trans(view@, filled, fill.publication_at(1));
+        let tracked second = session.project_fill(create_open_invariant_credit(), &fill, 1, input[1]);
+        session.visible_fill(&consumer, &second, &fill, 1, input[1], view@);
+        let ghost prior1 = view@;
+        let tracked taken1;
+        let tracked next1;
+    }
+    let two = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(next0), Tracked(Some(&second))
+                => (_, Tracked(taken1), _, Tracked(next1), _)
+        }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(next1.unwrap().published() == 2);
+        assert(taken1.unwrap().position() == 1);
+        let tracked deq = taken1.tracked_unwrap();
+        session.bind_dequeue(&consumer, &deq);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), &deq, &fill, 1, input[1]);
+        assert(two == Some(input[1]) && deq.position() == 1);
+        assert(view@.contains(deq.published_view()) && deq.published_view() == fill.publication_at(1));
+        ThreadView::contains_trans(view@, prior1, filled);
+        ThreadView::contains_trans(view@, filled, fill.publication_at(2));
+        let tracked third = session.project_fill(create_open_invariant_credit(), &fill, 2, input[2]);
+        session.visible_fill(&consumer, &third, &fill, 2, input[2], view@);
+        let tracked taken2;
+        let tracked next2;
+    }
+    let three = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(next1), Tracked(Some(&third))
+                => (_, Tracked(taken2), _, Tracked(next2), _)
+        }
+        consumer.poll()
+    };
+    proof! {
+        assert(next2.unwrap().published() == 3);
+        assert(taken2.unwrap().position() == 2);
+        let tracked deq = taken2.tracked_unwrap();
+        session.bind_dequeue(&consumer, &deq);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), &deq, &fill, 2, input[2]);
+        assert(three == Some(input[2]) && deq.position() == 2);
+        assert(view@.contains(deq.published_view()) && deq.published_view() == fill.publication_at(2));
+    }
+}
+
+#[verus_verify(spinoff_prover)]
+#[verus_spec(requires old(batch)@.len() == 3)]
+fn a_single_consumer_peeks_then_polls_each_fill_position(batch: &mut Vec<u64>) {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked cv;
+    }
+    let (queue, producer, mut consumer) = {
+        proof_with! { => (_, Tracked(cv), Tracked(start)) }
+        MpscQueue::<u64>::new_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (session, mut budget, obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let ghost fresh = view@;
+        let ghost input = batch@;
+        let tracked fill;
+    }
+    let moved = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(fill) }
+        producer.fill(batch)
+    };
+    proof_decl! {
+        assert(moved == 3 && batch@.len() == 0);
+        session.consumer_head_ready_monotonic(&head, fresh, view@);
+        session.fill_position_budget_bound(create_open_invariant_credit(), &head, &budget, &fill, 3, view@);
+        assert(fill.slot_position(2) <= 2);
+        assert(0 <= fill.slot_position(0));
+        assert(fill.slot_position(0) < fill.slot_position(1));
+        assert(fill.slot_position(1) < fill.slot_position(2));
+        assert(fill.slot_position(0) == 0 && fill.slot_position(1) == 1 && fill.slot_position(2) == 2);
+        session.fill_publication(&fill, 0, input[0]);
+        session.fill_publication(&fill, 1, input[1]);
+        session.fill_publication(&fill, 2, input[2]);
+        let ghost filled = view@;
+        ThreadView::join_contains(cv@, view@);
+        view = cv.join(view);
+        consumer.mp_attached_later(cv@, view@);
+        ThreadView::contains_trans(view@, filled, fill.publication_at(0));
+        let ghost before = view@;
+        let ghost first = consumer;
+        let tracked front = session.project_fill(create_open_invariant_credit(), &fill, 0, input[0]);
+        assert(!session.published_offer(&front, input[0]));
+        assert(!session.projects_fill(&front, &fill, 1, input[1]));
+        session.visible_fill(&consumer, &front, &fill, 0, input[0], view@);
+        let tracked peek;
+    }
+    {
+        let seen = {
+            proof_with! { Tracked(&mut view), Tracked(Some(&front)) => (_, _, Tracked(peek)) }
+            consumer.peek()
+        };
+        proof! {
+            assert(seen.is_some() && *seen->Some_0 == input[0] && consumer.mp_consumed() == 0);
+            session.acquired_fill_at(
+                create_open_invariant_credit(), &first, peek.tracked_borrow(), &fill, 0, input[0], before, view@,
+            );
+            assert(view@.contains(fill.publication_at(0)) && view@.contains(fill.started_at()));
+        }
+    }
+    proof_decl! {
+        session.bind_same_consumer(&first, &consumer);
+        ThreadView::contains_trans(view@, before, filled);
+        let tracked seen_front = peek.tracked_unwrap();
+        seen_front.same_consumer(&first, &consumer, before, view@);
+        let tracked from_peek = seen_front.project(create_open_invariant_credit(), &consumer, before, view@);
+        assert(from_peek.slot_position() == 0 && from_peek.item() == Some(input[0]));
+        let ghost prior0 = view@;
+        let tracked taken0;
+        let ghost old0 = consumer;
+    }
+    let one = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&from_peek)) => (_, _, Tracked(taken0), _, _) }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(consumer.mp_consumed() == 1 && taken0.unwrap().position() == 0);
+        session.bind_same_consumer(&old0, &consumer);
+        let tracked deq = taken0.tracked_unwrap();
+        session.bind_dequeue(&consumer, &deq);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), &deq, &fill, 0, input[0]);
+        assert(one == Some(input[0]) && deq.position() == 0);
+        assert(view@.contains(deq.published_view()) && deq.published_view() == fill.publication_at(0));
+        ThreadView::contains_trans(view@, prior0, filled);
+        ThreadView::contains_trans(view@, filled, fill.publication_at(1));
+        let tracked second = session.project_fill(create_open_invariant_credit(), &fill, 1, input[1]);
+        session.visible_fill(&consumer, &second, &fill, 1, input[1], view@);
+        let ghost prior1 = view@;
+        let tracked taken1;
+        let ghost old1 = consumer;
+    }
+    let two = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&second)) => (_, _, Tracked(taken1), _, _) }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(consumer.mp_consumed() == 2 && taken1.unwrap().position() == 1);
+        session.bind_same_consumer(&old1, &consumer);
+        let tracked deq = taken1.tracked_unwrap();
+        session.bind_dequeue(&consumer, &deq);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), &deq, &fill, 1, input[1]);
+        assert(two == Some(input[1]) && deq.position() == 1);
+        assert(view@.contains(deq.published_view()) && deq.published_view() == fill.publication_at(1));
+        ThreadView::contains_trans(view@, prior1, filled);
+        ThreadView::contains_trans(view@, filled, fill.publication_at(2));
+        let tracked third = session.project_fill(create_open_invariant_credit(), &fill, 2, input[2]);
+        session.visible_fill(&consumer, &third, &fill, 2, input[2], view@);
+        let tracked taken2;
+        let ghost old2 = consumer;
+    }
+    let three = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&third)) => (_, _, Tracked(taken2), _, _) }
+        consumer.poll()
+    };
+    proof! {
+        assert(consumer.mp_consumed() == 3 && taken2.unwrap().position() == 2);
+        session.bind_same_consumer(&old2, &consumer);
+        let tracked deq = taken2.tracked_unwrap();
+        session.bind_dequeue(&consumer, &deq);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), &deq, &fill, 2, input[2]);
+        assert(three == Some(input[2]) && deq.position() == 2);
+        assert(view@.contains(deq.published_view()) && deq.published_view() == fill.publication_at(2));
+    }
+}
+
+/// A three-item fill crosses a link. Each dequeue authenticates its own release.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(requires old(batch)@.len() == 3)]
+fn a_drain_acquires_each_publication_from_a_fill(batch: &mut Vec<u64>) {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&consumer, initial.unwrap());
+        let tracked (session, mut budget, obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let ghost fresh = view@;
+        let ghost input = batch@;
+        let tracked fill;
+    }
+    let moved = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(fill) }
+        producer.fill(batch)
+    };
+    proof_decl! {
+        assert(moved == 3 && batch@.len() == 0);
+        session.consumer_head_ready_monotonic(&head, fresh, view@);
+        session.fill_position_budget_bound(create_open_invariant_credit(), &head, &budget, &fill, 3, view@);
+        assert(fill.slot_position(2) <= 2);
+        assert(0 <= fill.slot_position(0));
+        assert(fill.slot_position(0) < fill.slot_position(1));
+        assert(fill.slot_position(1) < fill.slot_position(2));
+        assert(fill.slot_position(0) == 0 && fill.slot_position(1) == 1 && fill.slot_position(2) == 2);
+        let tracked mut pubs = MpPublications::empty();
+        session.fill_publication(&fill, 0, input[0]);
+        pubs.include_fill(create_open_invariant_credit(), &session, &consumer, &fill, 0, input[0], view@);
+        session.fill_publication(&fill, 1, input[1]);
+        pubs.include_fill(create_open_invariant_credit(), &session, &consumer, &fill, 1, input[1], view@);
+        session.fill_publication(&fill, 2, input[2]);
+        pubs.include_fill(create_open_invariant_credit(), &session, &consumer, &fill, 2, input[2], view@);
+        let ghost visible = view@;
+        let tracked deqs;
+        let ghost items;
+        let tracked next;
+        let tracked miss;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial), Tracked(Some(pubs))
+                => (_, Tracked(deqs), _, Ghost(items), Tracked(next), Tracked(miss))
+        }
+        consumer.drain(|_x: u64| {}, 3)
+    };
+    proof! {
+        if count < 3 {
+            assert(pubs.visible(&consumer, count as int, visible));
+            assert(false);
+        }
+        assert(count == 3 && next.unwrap().published() == 3 && miss.is_none());
+        let tracked deq0 = deqs.tracked_borrow(0);
+        session.bind_dequeue(&consumer, deq0);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), deq0, &fill, 0, input[0]);
+        assert(items[0] == input[0] && view@.contains(fill.publication_at(0)));
+        let tracked deq1 = deqs.tracked_borrow(1);
+        session.bind_dequeue(&consumer, deq1);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), deq1, &fill, 1, input[1]);
+        assert(items[1] == input[1] && view@.contains(fill.publication_at(1)));
+        let tracked deq2 = deqs.tracked_borrow(2);
+        session.bind_dequeue(&consumer, deq2);
+        session.dequeued_matches_fill_at(create_open_invariant_credit(), deq2, &fill, 2, input[2]);
+        assert(items[2] == input[2] && view@.contains(fill.publication_at(2)));
+        assert(items =~= input);
+    }
+}
+
+/// An overlapping consumer may win the item or hold the claim while we read.
+#[verus_verify(spinoff_prover)]
+fn shared_reads_account_for_the_claim_and_the_observed_position() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+    }
+    let queue = {
+        proof_with! { Ghost(false) => (Tracked(start), _) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        let tracked (session, mut budget, obs, _head, mut view) =
+            queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let tracked offer;
+    }
+    let sent = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(offer) }
+        producer.offer(77u64)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        ThreadView::contains_refl(view@);
+        session.visible_offer(&consumer, &offer, 77u64, view@);
+        let ghost before = view@;
+        let tracked peek;
+    }
+    let seen = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(Some(&offer))
+                => (_, _, Tracked(peek))
+        }
+        consumer.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (y: u64) ensures y == *x { *x } })
+    };
+    proof_decl! {
+        assert(!(peek.busy() && peek.unavailable()));
+        assert(peek.issued_for(&consumer, before, view@));
+        assert(seen.is_none() == (peek.busy() || peek.unavailable()));
+        assert(peek.position() == Some(offer.slot_position()) ==> seen == Some(77u64));
+        session.visible_offer(&consumer, &offer, 77u64, view@);
+        let ghost after_peek = view@;
+        let tracked polled;
+        let tracked removed;
+    }
+    let taken = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(Some(&offer))
+                => (_, Tracked(removed), _, _, Tracked(polled))
+        }
+        consumer.poll()
+    };
+    proof! {
+        assert(!(polled.busy() && polled.unavailable()));
+        assert(taken.is_some() ==> polled.position() == Some(removed.unwrap().position()));
+        assert(polled.issued_for(&consumer, after_peek, view@));
+        assert(taken.is_none() == (polled.busy() || polled.unavailable()));
+        assert(polled.position() == Some(offer.slot_position()) ==> taken == Some(77u64));
+    }
+}
+
+/// A reader starting at the initial view can authenticate a hit without assuming visibility.
+#[verus_verify(spinoff_prover)]
+fn a_shared_read_acquires_the_publication_without_a_prior_join() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+    }
+    let queue = {
+        proof_with! { Ghost(false) => (Tracked(start), _) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        let tracked (session, mut budget, obs, _head, mut view) =
+            queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let tracked mut writer = view;
+        let tracked offer;
+    }
+    let sent = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut writer) => Tracked(offer) }
+        producer.offer(77u64)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        let ghost before = view@;
+        let tracked peek;
+    }
+    let seen = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None)
+                => (_, _, Tracked(peek))
+        }
+        consumer.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (y: u64) ensures y == *x { *x } })
+    };
+    proof_decl! {
+        assert(!(peek.busy() && peek.unavailable()));
+        assert(peek.issued_for(&consumer, before, view@));
+        assert(seen.is_none() == (peek.busy() || peek.unavailable()));
+        if seen.is_some() && peek.position() == Some(offer.slot_position()) {
+            session.acquired_offer(
+                create_open_invariant_credit(), &consumer, &peek, &offer, 77u64, before, view@,
+            );
+            assert(seen == Some(77u64));
+            assert(view@.contains(offer.completed_at()) && view@.contains(offer.started_at()));
+        }
+        let ghost after_peek = view@;
+        let tracked polled;
+        let tracked removed;
+    }
+    let taken = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None)
+                => (_, Tracked(removed), _, _, Tracked(polled))
+        }
+        consumer.poll()
+    };
+    proof! {
+        assert(!(polled.busy() && polled.unavailable()));
+        assert(taken.is_some() ==> polled.position() == Some(removed.unwrap().position()));
+        assert(polled.issued_for(&consumer, after_peek, view@));
+        assert(taken.is_none() == (polled.busy() || polled.unavailable()));
+        if taken.is_some() && polled.position() == Some(offer.slot_position()) {
+            session.acquired_offer(
+                create_open_invariant_credit(), &consumer, &polled, &offer, 77u64, after_peek, view@,
+            );
+            assert(taken == Some(77u64));
+            assert(view@.contains(offer.completed_at()) && view@.contains(offer.started_at()));
+        }
+    }
+}
 
 /// Exercises growing & bounded `SpmcQueue` and `PointerSpmcQueue` multi-consumer operations:
 /// `with_max_consume_batch`, `max_consume_batch`, `poll`, explicit-turbofish `peek_with::<u64>`,
@@ -95,7 +1165,7 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
 
     // Non-blocking poll on consumer #1: if Some, ticket >= 0 and agrees with e0 when ticket == 0.
     let polled = {
-        proof_with! { Tracked(&mut c_view) => (Tracked(d_poll_spsc), Tracked(_d_poll_mp), Tracked(_d_poll_head)) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(d_poll_spsc), Tracked(_d_poll_mp), Tracked(_d_poll_head), _, _) }
         consumer.poll()
     };
     proof! {
@@ -112,7 +1182,7 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
     // Explicit single-type-arg turbofish peek_with::<u64> on cloned consumer #2.
     proof_decl! { let ghost peek_obs; }
     let peeked = {
-        proof_with! { Tracked(&mut c_view) => Ghost(peek_obs) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(peek_obs), _, _) }
         consumer2
             .peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } })
     };
@@ -132,10 +1202,7 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
         let ghost dw_stopped;
     }
     let dw_count = {
-        proof_with! {
-            Tracked(&mut c_view)
-                => (Tracked(dw_spsc), Tracked(_dw_mp), Tracked(_dw_head), Ghost(dw_items), Ghost(dw_stopped))
-        }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(dw_spsc), Tracked(_dw_mp), Tracked(_dw_head), Ghost(dw_items), Ghost(dw_stopped), _, _, _) }
         consumer2.drain_while(
             |_x: u64| {},
             verus_exec_expr! { |x: &u64| -> (stop: bool) ensures stop == (*x >= 30) { *x >= 30 } },
@@ -163,7 +1230,7 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
         let ghost _dr_items;
     }
     let _dr = {
-        proof_with! { Tracked(&mut c_view) => (Tracked(_dr_spsc), Tracked(_dr_mp), Tracked(_dr_head), Ghost(_dr_items)) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_dr_spsc), Tracked(_dr_mp), Tracked(_dr_head), Ghost(_dr_items), _, _) }
         consumer.drain(|_x: u64| {}, 2)
     };
     proof_decl! {
@@ -173,17 +1240,17 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
         let ghost _da_items;
     }
     let _da = {
-        proof_with! { Tracked(&mut c_view) => (Tracked(_da_spsc), Tracked(_da_mp), Tracked(_da_head), Ghost(_da_items)) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_da_spsc), Tracked(_da_mp), Tracked(_da_head), Ghost(_da_items), _, _) }
         consumer.drain_all(|_x: u64| {})
     };
     let _cleared = {
-        proof_with! { => (_, _) }
+        proof_with! { Tracked(None) => (_, _) }
         consumer2.clear()
     };
 
     // 2. SpmcQueue::new(2).with_max_consume_batch(2) and bounded SpmcQueue with_max_consume_batch(2).
     let q_batch = {
-        proof_with! { => _ }
+        proof_with! { Ghost(false) => (_, _) }
         SpmcQueue::<u64>::new(2)
     }
     .with_max_consume_batch(2);
@@ -226,17 +1293,175 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
     };
     proof_decl! { let tracked mut pc_view = pc_view.join(pp_view); let ghost _pobs; }
     let _ppeek = {
-        proof_with! { Tracked(&mut pc_view) => Ghost(_pobs) }
+        proof_with! { Tracked(&mut pc_view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(_pobs), _, _) }
         pcons.peek_with::<bool>(verus_exec_expr! { |_x: &T| -> (res: bool) ensures res { true } })
     };
     let _pdr = {
-        proof_with! { Tracked(&mut pc_view) => (_, _, _, _) }
+        proof_with! { Tracked(&mut pc_view), Tracked(None), Tracked(None), Tracked(None) => (_, _, _, _, _, _) }
         pcons.drain_all(|_x: T| {})
     };
     let _pclr = {
-        proof_with! { => (_, _) }
+        proof_with! { Tracked(None) => (_, _) }
         pcons.clear()
     };
+}
+
+/// Two batches cross the successor link. The matching item stays at the head.
+#[verus_verify(spinoff_prover)]
+fn a_reserved_drain_returns_the_visible_prefix_before_the_matching_ticket() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial_idle;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial_idle)) }
+        MpmcQueue::<u64>::new(2)
+    }
+    .with_max_consume_batch(2);
+    let lim = queue.max_consume_batch();
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    proof_decl! {
+        assert(lim == 2);
+        assert(initial_idle.is_some() && initial_idle.unwrap().published() == 0);
+        queue.consumer_reservation(&consumer, initial_idle.unwrap());
+        let tracked (session, mut budget, obs, head, mut view) =
+            queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let tracked r0;
+        let tracked r1;
+        let tracked r2;
+        let tracked r3;
+    }
+    let o0 = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(r0) }
+        producer.offer(11u64)
+    };
+    let o1 = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(r1) }
+        producer.offer(22u64)
+    };
+    let o2 = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(r2) }
+        producer.offer(33u64)
+    };
+    let o3 = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(r3) }
+        producer.offer(44u64)
+    };
+    proof_decl! {
+        assert(o0 == Ok(()) && o1 == Ok(()) && o2 == Ok(()) && o3 == Ok(()));
+        ThreadView::contains_trans(view@, r2.completed_at(), r1.completed_at());
+        ThreadView::contains_trans(view@, r1.completed_at(), r0.completed_at());
+        ThreadView::contains_trans(view@, r0.completed_at(), r0.started_at());
+        session.consumer_head_ready_monotonic(&head, r0.started_at(), view@);
+        ThreadView::contains_refl(r0.completed_at());
+        ThreadView::contains_refl(r1.completed_at());
+        ThreadView::contains_refl(r2.completed_at());
+        session.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r0, 11u64, &r1, 22u64,
+        );
+        session.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r1, 22u64, &r2, 33u64,
+        );
+        session.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r2, 33u64, &r3, 44u64,
+        );
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &r3, 44u64, view@,
+        );
+        assert(r0.slot_position() == 0);
+        assert(r1.slot_position() == 1);
+        assert(r2.slot_position() == 2);
+        assert(r3.slot_position() == 3);
+        ThreadView::contains_refl(view@);
+        let tracked mut pubs = MpPublications::empty();
+        session.visible_offer(&consumer, &r0, 11u64, view@);
+        pubs.include(create_open_invariant_credit(), &consumer, &r0, view@);
+        session.visible_offer(&consumer, &r1, 22u64, view@);
+        pubs.include(create_open_invariant_credit(), &consumer, &r1, view@);
+        session.visible_offer(&consumer, &r2, 33u64, view@);
+        pubs.include(create_open_invariant_credit(), &consumer, &r2, view@);
+        session.visible_offer(&consumer, &r3, 44u64, view@);
+        pubs.include(create_open_invariant_credit(), &consumer, &r3, view@);
+        let ghost before = view@;
+        let tracked deqs;
+        let ghost items;
+        let ghost stopped;
+        let tracked next;
+        let tracked miss;
+        let tracked hit;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial_idle), Tracked(Some(pubs))
+                => (_, Tracked(deqs), _, Ghost(items), Ghost(stopped), Tracked(next), Tracked(miss), Tracked(hit))
+        }
+        consumer.drain_while(
+            |_x: u64| {},
+            verus_exec_expr! { |x: &u64| -> (stop: bool) ensures stop == (*x == 44) { *x == 44 } },
+            4,
+        )
+    };
+    proof_decl! {
+        if count < 4 {
+            assert(0 <= (count as int) < 4);
+            assert(pubs.visible(&consumer, count as int, before));
+            assert(miss.is_none());
+            assert(stopped.is_some());
+            assert(pubs.item(count as int) == stopped);
+            assert(stopped == Some(44u64));
+        }
+        if count == 4 {
+            let tracked last = deqs.tracked_borrow(3);
+            session.bind_dequeue(&consumer, last);
+            session.dequeued_matches_offer(create_open_invariant_credit(), last, &r3, 44u64);
+            assert(items[3] == 44u64);
+            assert(false);
+        }
+        assert(count == 3);
+        assert(next.unwrap().published() == 3);
+        assert(stopped == Some(44u64));
+        let tracked receipt_0 = deqs.tracked_borrow(0);
+        session.bind_dequeue(&consumer, receipt_0);
+        session.dequeued_matches_offer(create_open_invariant_credit(), deqs.tracked_borrow(0), &r0, 11u64);
+        assert(items[0] == 11u64);
+        let tracked receipt_1 = deqs.tracked_borrow(1);
+        session.bind_dequeue(&consumer, receipt_1);
+        session.dequeued_matches_offer(create_open_invariant_credit(), deqs.tracked_borrow(1), &r1, 22u64);
+        assert(items[1] == 22u64);
+        let tracked receipt_2 = deqs.tracked_borrow(2);
+        session.bind_dequeue(&consumer, receipt_2);
+        session.dequeued_matches_offer(create_open_invariant_credit(), deqs.tracked_borrow(2), &r2, 33u64);
+        assert(items[2] == 33u64);
+        assert(view@.contains(deqs[2].published_view()));
+        assert(deqs[2].published_view() == r2.completed_at());
+        let tracked retained = hit.tracked_unwrap();
+        assert(retained.position() == Some(3int) && retained.item() == Some(44u64));
+        session.acquired_offer(
+            create_open_invariant_credit(), &consumer, &retained, &r3, 44u64, before, view@,
+        );
+        let tracked from_stop = retained.project(create_open_invariant_credit(), &consumer, before, view@);
+        assert(view@.contains(from_stop.completed_at()));
+        let tracked released;
+    }
+    let matching = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(next), Tracked(Some(&from_stop))
+                => (_, _, _, Tracked(released), _)
+        }
+        consumer.poll()
+    };
+    proof! {
+        assert(matching == Some(44u64));
+        assert(released.unwrap().published() == 4);
+    }
 }
 
 /// Exercises growing & bounded `MpmcQueue` and `PointerMpmcQueue` multi-consumer operations:
@@ -246,15 +1471,17 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
 #[verus_verify(spinoff_prover)]
 fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: T, p1: T) {
     proof_decl! {
+        Multi::permits_shared_ownership();
         assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
         lemma_pow2_unfold(1);
         assert(pow2(1) == 2);
         rounded_power_of_two(2, 1);
         let tracked start;
+        let tracked initial_idle;
     }
-    // 1. Growing MpmcQueue with max_consume_batch == 2 (forces multiple lock-release batches on drain_while(limit=5)).
+    // Consumer positions stay exclusive through peek and two polls, then pass to shared handles.
     let queue = {
-        proof_with! { => Tracked(start) }
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial_idle)) }
         MpmcQueue::<u64>::new(2)
     }
     .with_max_consume_batch(2);
@@ -264,6 +1491,9 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
     let consumer2 = consumer.clone();
     proof_decl! {
         assert(lim == 2);
+        assert(initial_idle.is_some() && initial_idle.unwrap().published() == 0);
+        queue.consumer_reservation(&consumer, initial_idle.unwrap());
+        assert(consumer2 == consumer);
         let tracked (session, mut budget, mut obs, mut head, mut view) =
             queue.start_live_mp_growing(0, start);
         session.bind_producer(&queue, &producer);
@@ -296,92 +1526,171 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
         ThreadView::contains_trans(view@, r1.completed_at(), r0.completed_at());
         ThreadView::contains_trans(view@, r0.completed_at(), r0.started_at());
         session.consumer_head_ready_monotonic(&head, r0.started_at(), view@);
+        ThreadView::contains_refl(r0.completed_at());
+        ThreadView::contains_refl(r1.completed_at());
+        ThreadView::contains_refl(r2.completed_at());
+        session.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r0, 11u64, &r1, 22u64,
+        );
+        session.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r1, 22u64, &r2, 33u64,
+        );
+        session.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r2, 33u64, &r3, 44u64,
+        );
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &r3, 44u64, view@,
+        );
+        assert(r0.slot_position() == 0);
+        assert(r1.slot_position() == 1);
+        assert(r2.slot_position() == 2);
+        assert(r3.slot_position() == 3);
+        let ghost before_peek = view@;
+        session.visible_offer(&consumer, &r0, 11u64, view@);
+        let tracked peek_idle;
+        let ghost first_seen;
+    }
+    let first = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial_idle), Tracked(Some(&r0))
+                => (Ghost(first_seen), Tracked(peek_idle), _)
+        }
+        consumer
+            .peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } })
+    };
+    proof_decl! {
+        assert(first == Some(11u64));
+        assert(first_seen == Some(11u64));
+        assert(peek_idle.unwrap().published() == 0);
+        ThreadView::contains_trans(view@, before_peek, r0.completed_at());
+        session.visible_offer(&consumer, &r0, 11u64, view@);
+        session.observer_ready_monotonic(&obs, before_peek, view@);
+        session.consumer_head_ready_monotonic(&head, before_peek, view@);
         let ghost before_poll = view@;
+        let tracked first_idle;
         let tracked _p_spsc;
         let tracked p_deq_opt;
         let tracked p_head_opt;
     }
 
-    // Poll on consumer #1 -> authenticate item & replenish positive MpCycleBudget via pub APIs.
+    // Authenticate the public result and replenish the cycle budget from its head release.
     let c0 = {
-        proof_with! { Tracked(&mut view) => (Tracked(_p_spsc), Tracked(p_deq_opt), Tracked(p_head_opt)) }
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(peek_idle), Tracked(Some(&r0))
+                => (Tracked(_p_spsc), Tracked(p_deq_opt), Tracked(p_head_opt), Tracked(first_idle), _)
+        }
         consumer.poll()
     };
-    proof_decl! { let ghost after_poll = view@; }
-    if c0.is_some() {
-        proof_decl! {
-            let tracked deq0 = p_deq_opt.tracked_unwrap();
-            let tracked head_obs0 = p_head_opt.tracked_unwrap();
-            session.bind_dequeue(&consumer, &deq0);
-            session.bind_head_observation(&consumer, &head_obs0);
-            if deq0.position() == r0.slot_position() {
-                session.dequeued_matches_offer(create_open_invariant_credit(), &deq0, &r0, 11u64);
-                assert(c0 == Some(11u64));
-            }
-            let ghost f1 = head_obs0.position();
-            assert(f1 == 2 * (deq0.position() + 1) && f1 >= 2);
-            session.head_observation_after_observer(
-                create_open_invariant_credit(), &obs, &head_obs0, before_poll,
-            );
-            session.observer_ready_monotonic(&obs, before_poll, view@);
-            session.consumer_head_ready_monotonic(&head, before_poll, view@);
-            let tracked ho0_copy = session.clone_head_observation(
-                create_open_invariant_credit(), &head_obs0, &obs, view@,
-            );
-            obs = session.advance_observer(create_open_invariant_credit(), obs, ho0_copy, view@);
-            let ghost pre_budget = budget.remaining();
-            let tracked extra = session.slide_cycle_floor_sole(
-                create_open_invariant_credit(), &mut obs, &mut head, f1, view@,
-            );
-            assert(extra.remaining() == f1 as nat && extra.remaining() > 0);
-            budget.join_for(&session, extra);
-            assert(budget.remaining() == pre_budget + f1 as nat);
-            let ghost before_dw = view@;
-            let tracked _dw_spsc;
-            let tracked dw_mp;
-            let tracked dw_head_opt;
-            let ghost dw_items;
-            let ghost dw_stopped;
+    proof_decl! {
+        let ghost after_poll = view@;
+        assert(c0 == Some(11u64));
+        assert(first_idle.unwrap().published() == 1);
+        let tracked deq0 = p_deq_opt.tracked_unwrap();
+        let tracked head_obs0 = p_head_opt.tracked_unwrap();
+        session.bind_dequeue(&consumer, &deq0);
+        session.bind_head_observation(&consumer, &head_obs0);
+        assert(deq0.position() == r0.slot_position());
+        session.dequeued_matches_offer(create_open_invariant_credit(), &deq0, &r0, 11u64);
+        let ghost f1 = head_obs0.position();
+        assert(f1 == 2 * (deq0.position() + 1) && f1 >= 2);
+        session.head_observation_after_observer(
+            create_open_invariant_credit(), &obs, &head_obs0, before_poll,
+        );
+        session.observer_ready_monotonic(&obs, before_poll, view@);
+        session.consumer_head_ready_monotonic(&head, before_poll, view@);
+        let tracked ho0_copy = session.clone_head_observation(
+            create_open_invariant_credit(), &head_obs0, &obs, view@,
+        );
+        obs = session.advance_observer(create_open_invariant_credit(), obs, ho0_copy, view@);
+        let ghost pre_budget = budget.remaining();
+        let tracked extra = session.slide_cycle_floor_sole(
+            create_open_invariant_credit(), &mut obs, &mut head, f1, view@,
+        );
+        assert(extra.remaining() == f1 as nat && extra.remaining() > 0);
+        budget.join_for(&session, extra);
+        assert(budget.remaining() == pre_budget + f1 as nat);
+        ThreadView::contains_trans(view@, before_poll, before_peek);
+        ThreadView::contains_trans(view@, before_peek, r1.completed_at());
+        session.visible_offer(&consumer2, &r1, 22u64, view@);
+        let tracked second_idle;
+        let tracked second_receipt;
+    }
+    let second = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(first_idle), Tracked(Some(&r1))
+                => (_, Tracked(second_receipt), _, Tracked(second_idle), _)
         }
-        // Multi-batch drain_while on consumer #2 (max_consume_batch == 2, limit == 5):
-        // verifies strictly increasing positions across batches + inter-call head_observation_order!
-        let dw_n = {
-            proof_with! {
-                Tracked(&mut view)
-                    => (Tracked(_dw_spsc), Tracked(dw_mp), Tracked(dw_head_opt), Ghost(dw_items), Ghost(dw_stopped))
-            }
-            consumer2.drain_while(
-                |_x: u64| {},
-                verus_exec_expr! { |x: &u64| -> (stop: bool) ensures stop == (*x >= 44) { *x >= 44 } },
-                5,
-            )
-        };
-        proof! {
-            assert(dw_n <= 5 && dw_items.len() == dw_n as int);
-            if dw_n >= 2 {
-                assert(dw_mp[0].position() < dw_mp[1].position());
-                assert(dw_mp[0].item() == dw_items[0] && dw_mp[1].item() == dw_items[1]);
-            }
-            if dw_stopped is Some {
-                let ghost si = dw_stopped->Some_0;
-                assert(dw_n < 5 && si >= 44);
-            }
-            if dw_n > 0 {
-                let tracked ho_dw = dw_head_opt.tracked_unwrap();
-                session.bind_head_observation(&consumer2, &ho_dw);
-                ThreadView::contains_trans(ho_dw.release_before().unwrap(), after_poll, head_obs0.seen_at());
-                session.head_observation_order(create_open_invariant_credit(), &head_obs0, &ho_dw);
-                assert(head_obs0.position() <= ho_dw.prior_position().unwrap());
-                assert(ho_dw.prior_position().unwrap() <= 2 * dw_mp[0].position());
-                assert(deq0.position() < dw_mp[0].position());
-            }
+        consumer2.poll()
+    };
+    proof_decl! {
+        assert(second == Some(22u64));
+        assert(second_idle.unwrap().published() == 2);
+        let tracked deq1 = second_receipt.tracked_unwrap();
+        assert(deq1.position() == r1.slot_position());
+        session.bind_dequeue(&consumer2, &deq1);
+        session.dequeued_matches_offer(create_open_invariant_credit(), &deq1, &r1, 22u64);
+        session.observer_ready_monotonic(&obs, after_poll, view@);
+        let ghost after_second = view@;
+        let tracked last;
+    }
+    // Leave two deliverable items and a stop item for the next claim.
+    let offered = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(last) }
+        producer.offer(55u64)
+    };
+    proof_decl! {
+        assert(offered == Ok(()));
+        ThreadView::contains_trans(view@, after_second, after_poll);
+        let tracked sharing = consumer.share_consumption(
+            create_open_invariant_credit(), second_idle.tracked_unwrap(),
+        );
+        let tracked pass = sharing.borrow();
+        let ghost before_dw = view@;
+        let tracked _dw_spsc;
+        let tracked dw_mp;
+        let tracked dw_head_opt;
+        let ghost dw_items;
+        let ghost dw_stopped;
+        let tracked dw_hit;
+    }
+    let dw_n = {
+        proof_with! { Tracked(&mut view), Tracked(Some(pass)), Tracked(None), Tracked(None) => (Tracked(_dw_spsc), Tracked(dw_mp), Tracked(dw_head_opt), Ghost(dw_items), Ghost(dw_stopped), _, _, Tracked(dw_hit)) }
+        consumer2.drain_while(
+            |_x: u64| {},
+            verus_exec_expr! { |x: &u64| -> (stop: bool) ensures stop == (*x >= 55) { *x >= 55 } },
+            5,
+        )
+    };
+    proof! {
+        assert(dw_n <= 5 && dw_items.len() == dw_n as int);
+        if dw_n >= 2 {
+            assert(dw_mp[0].position() < dw_mp[1].position());
+            assert(dw_mp[0].item() == dw_items[0] && dw_mp[1].item() == dw_items[1]);
+        }
+        if dw_stopped is Some {
+            let ghost si = dw_stopped->Some_0;
+            assert(dw_n < 5 && si >= 55);
+            let tracked retained = dw_hit.tracked_unwrap();
+            assert(retained.item() == Some(si) && retained.position().is_some());
+            let tracked observed = retained.project(create_open_invariant_credit(), &consumer2, before_dw, view@);
+            assert(view@.contains(observed.completed_at()));
+        }
+        if dw_n > 0 {
+            let tracked ho_dw = dw_head_opt.tracked_unwrap();
+            session.bind_head_observation(&consumer2, &ho_dw);
+            ThreadView::contains_trans(ho_dw.release_before().unwrap(), before_dw, after_poll);
+            ThreadView::contains_trans(ho_dw.release_before().unwrap(), after_poll, head_obs0.seen_at());
+            session.head_observation_order(create_open_invariant_credit(), &head_obs0, &ho_dw);
+            assert(head_obs0.position() <= ho_dw.prior_position().unwrap());
+            assert(ho_dw.prior_position().unwrap() <= 2 * dw_mp[0].position());
+            assert(deq0.position() < dw_mp[0].position());
         }
     }
 
     // Explicit turbofish peek_with::<u64>, drain, drain_all, clear on MpmcQueue.
     proof_decl! { let ghost mp_peek_obs; }
     let mp_peeked = {
-        proof_with! { Tracked(&mut view) => Ghost(mp_peek_obs) }
+        proof_with! { Tracked(&mut view), Tracked(Some(pass)), Tracked(None), Tracked(None) => (Ghost(mp_peek_obs), _, _) }
         consumer
             .peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } })
     };
@@ -391,15 +1700,15 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
         }
     }
     let _dr = {
-        proof_with! { Tracked(&mut view) => (_, _, _, _) }
+        proof_with! { Tracked(&mut view), Tracked(Some(pass)), Tracked(None), Tracked(None) => (_, _, _, _, _, _) }
         consumer.drain(|_x: u64| {}, 2)
     };
     let _da = {
-        proof_with! { Tracked(&mut view) => (_, _, _, _) }
+        proof_with! { Tracked(&mut view), Tracked(Some(pass)), Tracked(None), Tracked(None) => (_, _, _, _, _, _) }
         consumer2.drain_all(|_x: u64| {})
     };
     let _clr = {
-        proof_with! { => (_, _) }
+        proof_with! { Tracked(Some(pass)) => (_, _) }
         consumer.clear()
     };
 
@@ -426,7 +1735,7 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
         bp.offer(77u64)
     };
     let _bpolled = {
-        proof_with! { Tracked(&mut bview) => (_, _, _) }
+        proof_with! { Tracked(&mut bview), Tracked(None), Tracked(None), Tracked(None) => (_, _, _, _, _) }
         bc.poll()
     };
 
@@ -453,19 +1762,19 @@ fn mpmc_multi_consumer_batching_and_budget_replenishment<T: CompactPointer>(p0: 
         pp.offer(p1)
     };
     let _ppk = {
-        proof_with! { Tracked(&mut pview) => Ghost(_pp_obs) }
+        proof_with! { Tracked(&mut pview), Tracked(None), Tracked(None), Tracked(None) => (Ghost(_pp_obs), _, _) }
         pc.peek_with::<bool>(verus_exec_expr! { |_x: &T| -> (res: bool) ensures res { true } })
     };
     let _ppoll = {
-        proof_with! { Tracked(&mut pview) => (_, _, _) }
+        proof_with! { Tracked(&mut pview), Tracked(None), Tracked(None), Tracked(None) => (_, _, _, _, _) }
         pc.poll()
     };
     let _pda = {
-        proof_with! { Tracked(&mut pview) => (_, _, _, _) }
+        proof_with! { Tracked(&mut pview), Tracked(None), Tracked(None), Tracked(None) => (_, _, _, _, _, _) }
         pc.drain_all(|_x: T| {})
     };
     let _pclr = {
-        proof_with! { => (_, _) }
+        proof_with! { Tracked(None) => (_, _) }
         pc.clear()
     };
 }
@@ -538,32 +1847,53 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
         ThreadView::contains_trans(view@, r0.completed_at(), r0.started_at());
         src_cons.mp_attached_later(r0.started_at(), view@);
         sess.consumer_head_ready_monotonic(&head, r0.started_at(), view@);
+        ThreadView::contains_refl(r0.completed_at());
+        ThreadView::contains_refl(r1.completed_at());
+        ThreadView::contains_refl(r2.completed_at());
+        ThreadView::contains_refl(r3.completed_at());
+        sess.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r0, 100u64, &r1, 200u64,
+        );
+        sess.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r1, 200u64, &r2, 300u64,
+        );
+        sess.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r2, 300u64, &r3, 400u64,
+        );
+        sess.fifo_order_offer_offer(
+            create_open_invariant_credit(), &r3, 400u64, &r4, 500u64,
+        );
+        sess.offer_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &r4, 500u64, view@,
+        );
+        assert(r0.slot_position() == 0);
+        assert(src_cons.mp_consumed() == 0);
+        sess.visible_offer(&src_cons, &r0, 100u64, view@);
         let ghost before_peek = view@;
     }
 
-    // Peek on MpscQueue consumer + authenticate held front via session.mp_held_matches_offer!
+    // The first visible ticket is returned without advancing the head.
     proof_decl! { let ghost c_before_peek = src_cons; }
     {
         let peeked = {
-            proof_with! { Tracked(&mut view) => (_, _) }
+            proof_with! { Tracked(&mut view), Tracked(Some(&r0)) => (_, _, _) }
             src_cons.peek()
         };
         proof! {
             sess.bind_same_consumer(&c_before_peek, &src_cons);
-            if peeked is Some {
-                assert(src_cons.mp_held_peek() && src_cons.mp_held_item() == Some(*peeked->Some_0));
-                if src_cons.mp_consumed() == r0.slot_position() {
-                    sess.mp_held_matches_offer(
-                        create_open_invariant_credit(), &src_cons, &r0, 100u64, view@,
-                    );
-                    assert(*peeked->Some_0 == 100u64);
-                }
-            }
+            assert(peeked.is_some() && *peeked->Some_0 == 100u64);
+            assert(src_cons.mp_consumed() == 0);
+            assert(src_cons.mp_held_peek() && src_cons.mp_held_item() == Some(*peeked->Some_0));
+            sess.mp_held_matches_offer(
+                create_open_invariant_credit(), &src_cons, &r0, 100u64, view@,
+            );
         }
     }
 
-    // Poll on MpscQueue consumer + replenish positive MpCycleBudget!
+    // The following poll consumes this same ticket and replenishes the budget.
     proof_decl! {
+        ThreadView::contains_trans(view@, before_peek, r0.completed_at());
+        sess.visible_offer(&src_cons, &r0, 100u64, view@);
         let ghost c_before_poll = src_cons;
         let ghost before_poll = view@;
         sess.observer_ready_monotonic(&obs, before_peek, before_poll);
@@ -574,32 +1904,108 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
         let tracked p_mp_head;
     }
     let polled = {
-        proof_with! { Tracked(&mut view) => (Tracked(_p_spsc), Tracked(_p_emp), Tracked(p_mp_deq), Tracked(p_mp_head)) }
+        proof_with! {
+            Tracked(&mut view), Tracked(Some(&r0))
+                => (Tracked(_p_spsc), Tracked(_p_emp), Tracked(p_mp_deq), Tracked(p_mp_head), _)
+        }
         src_cons.poll()
     };
-    proof! { sess.bind_same_consumer(&c_before_poll, &src_cons); }
-    if polled.is_some() {
-        proof! {
-            let tracked deq = p_mp_deq.tracked_unwrap();
-            let tracked ho = p_mp_head.tracked_unwrap();
-            sess.bind_dequeue(&src_cons, &deq);
-            sess.bind_head_observation(&src_cons, &ho);
-            assert(ho.position() == 2 * (deq.position() + 1) && ho.position() >= 2);
-            ThreadView::contains_refl(before_poll);
-            ThreadView::contains_refl(view@);
-            sess.head_observation_after_observer(create_open_invariant_credit(), &obs, &ho, before_poll);
-            sess.observer_ready_monotonic(&obs, before_poll, view@);
-            sess.consumer_head_ready_monotonic(&head, before_poll, view@);
-            let tracked ho_copy = sess.clone_head_observation(
-                create_open_invariant_credit(), &ho, &obs, view@,
-            );
-            obs = sess.advance_observer(create_open_invariant_credit(), obs, ho_copy, view@);
-            let tracked extra = sess.slide_cycle_floor_sole(
-                create_open_invariant_credit(), &mut obs, &mut head, ho.position(), view@,
-            );
-            assert(extra.remaining() == ho.position() as nat && extra.remaining() > 0);
-            budget.join_for(&sess, extra);
+    proof! {
+        assert(polled == Some(100u64));
+        assert(src_cons.mp_consumed() == 1);
+        assert(p_mp_deq.unwrap().position() == r0.slot_position());
+        sess.bind_same_consumer(&c_before_poll, &src_cons);
+        let tracked deq = p_mp_deq.tracked_unwrap();
+        let tracked ho = p_mp_head.tracked_unwrap();
+        sess.bind_dequeue(&src_cons, &deq);
+        sess.dequeued_matches_offer(create_open_invariant_credit(), &deq, &r0, 100u64);
+        assert(view@.contains(deq.published_view()));
+        sess.bind_head_observation(&src_cons, &ho);
+        assert(ho.position() == 2 * (deq.position() + 1) && ho.position() >= 2);
+        ThreadView::contains_refl(before_poll);
+        ThreadView::contains_refl(view@);
+        sess.head_observation_after_observer(create_open_invariant_credit(), &obs, &ho, before_poll);
+        sess.observer_ready_monotonic(&obs, before_poll, view@);
+        sess.consumer_head_ready_monotonic(&head, before_poll, view@);
+        let tracked ho_copy = sess.clone_head_observation(
+            create_open_invariant_credit(), &ho, &obs, view@,
+        );
+        obs = sess.advance_observer(create_open_invariant_credit(), obs, ho_copy, view@);
+        let tracked extra = sess.slide_cycle_floor_sole(
+            create_open_invariant_credit(), &mut obs, &mut head, ho.position(), view@,
+        );
+        assert(extra.remaining() == ho.position() as nat && extra.remaining() > 0);
+        budget.join_for(&sess, extra);
+    }
+
+    // Stop before the third ticket and authenticate the retained occurrence.
+    proof_decl! {
+        let ghost c_before_dw = src_cons;
+        let ghost before_dw = view@;
+        ThreadView::contains_trans(before_poll, before_peek, r1.completed_at());
+        ThreadView::contains_trans(before_poll, before_peek, r2.completed_at());
+        ThreadView::contains_trans(before_dw, before_poll, r1.completed_at());
+        ThreadView::contains_trans(before_dw, before_poll, r2.completed_at());
+        sess.visible_offer(&src_cons, &r1, 200u64, before_dw);
+        sess.visible_offer(&src_cons, &r2, 300u64, before_dw);
+        let tracked mut pubs = MpPublications::empty();
+        pubs.include(create_open_invariant_credit(), &src_cons, &r1, before_dw);
+        pubs.include(create_open_invariant_credit(), &src_cons, &r2, before_dw);
+        let ghost dw_tr;
+        let tracked dw_mp_deqs;
+        let tracked miss;
+        let tracked hit;
+    }
+    let dw_n = {
+        proof_with! {
+            Tracked(&mut view), Tracked(Some(pubs))
+                => (_, Ghost(dw_tr), _, Tracked(dw_mp_deqs), _, Tracked(miss), Tracked(hit))
         }
+        src_cons.drain_while(
+            |_x: u64| {},
+            verus_exec_expr! { |x: &u64| -> (stop: bool) ensures stop == (*x >= 300) { *x >= 300 } },
+            3,
+        )
+    };
+    proof! {
+        sess.bind_same_consumer(&c_before_dw, &src_cons);
+        if dw_n > 1 {
+            let tracked third = dw_mp_deqs.tracked_borrow(1);
+            sess.bind_dequeue(&src_cons, third);
+            sess.dequeued_matches_offer(create_open_invariant_credit(), third, &r2, 300u64);
+            assert(dw_tr.checked[1].1 == 300u64 && !dw_tr.checked[1].2);
+            let ghost v = choose |v: &u64| *v == dw_tr.checked[1].1
+                && #[trigger] call_ensures(dw_tr.checked[1].0, (v,), dw_tr.checked[1].2);
+            assert(false);
+        }
+        assert(pubs.visible(&c_before_dw, 1 + dw_n as int, before_dw));
+        assert(miss.is_none());
+        assert(dw_tr.checked.len() == dw_n as int + 1);
+        assert(src_cons.mp_held_peek() && src_cons.mp_held_item() == Some(dw_tr.checked[dw_n as int].1));
+        if dw_n == 0 {
+            sess.mp_held_matches_offer(create_open_invariant_credit(), &src_cons, &r1, 200u64, view@);
+            assert(dw_tr.checked[0].1 == 200u64 && dw_tr.checked[0].2);
+            let ghost v = choose |v: &u64| *v == dw_tr.checked[0].1
+                && #[trigger] call_ensures(dw_tr.checked[0].0, (v,), dw_tr.checked[0].2);
+            assert(false);
+        }
+        assert(dw_n == 1);
+        let tracked second = dw_mp_deqs.tracked_borrow(0);
+        sess.bind_dequeue(&src_cons, second);
+        sess.dequeued_matches_offer(create_open_invariant_credit(), second, &r1, 200u64);
+        assert(view@.contains(second.published_view()));
+        assert(dw_tr.deliveries[0].1 == 200u64);
+        sess.mp_held_matches_offer(create_open_invariant_credit(), &src_cons, &r2, 300u64, view@);
+        assert(view@.contains(r2.completed_at()) && view@.contains(r2.started_at()));
+        assert(dw_tr.checked[1].1 == 300u64);
+        assert(hit.unwrap().position() == Some(2int) && hit.unwrap().item() == Some(300u64));
+        sess.acquired_offer(
+            create_open_invariant_credit(), &c_before_dw, hit.tracked_borrow(), &r2, 300u64, before_dw, view@,
+        );
+        let tracked retained = hit.tracked_unwrap();
+        retained.same_consumer(&c_before_dw, &src_cons, before_dw, view@);
+        let tracked from_stop = retained.project(create_open_invariant_credit(), &src_cons, before_dw, view@);
+        assert(from_stop.slot_position() == 2 && from_stop.item() == Some(300u64));
     }
 
     // QueuedBatch::{of, next} on MpscQueue consumer.
@@ -613,39 +2019,6 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
         qb.next(&mut src_cons)
     };
     proof! { sess.bind_same_consumer(&c_before_qb, &src_cons); }
-
-    // drain_while on MpscQueue consumer + authenticate stopped front if stopped!
-    proof_decl! {
-        let ghost c_before_dw = src_cons;
-        let tracked _dw_spsc;
-        let ghost dw_tr;
-        let tracked _dw_emp;
-        let tracked dw_mp_deqs;
-        let tracked _dw_mp_head;
-    }
-    let dw_n = {
-        proof_with! {
-            Tracked(&mut view)
-                => (Tracked(_dw_spsc), Ghost(dw_tr), Tracked(_dw_emp), Tracked(dw_mp_deqs), Tracked(_dw_mp_head))
-        }
-        src_cons.drain_while(
-            |_x: u64| {},
-            verus_exec_expr! { |x: &u64| -> (stop: bool) ensures stop == (*x >= 300) { *x >= 300 } },
-            3,
-        )
-    };
-    proof! {
-        sess.bind_same_consumer(&c_before_dw, &src_cons);
-        if dw_tr.checked.len() == dw_n as int + 1 {
-            assert(src_cons.mp_held_peek() && src_cons.mp_held_item() == Some(dw_tr.checked[dw_n as int].1));
-            if src_cons.mp_consumed() == r2.slot_position() {
-                sess.mp_held_matches_offer(
-                    create_open_invariant_credit(), &src_cons, &r2, 300u64, view@,
-                );
-                assert(dw_tr.checked[dw_n as int].1 == 300u64);
-            }
-        }
-    }
 
     // Verified SinkPush<u64> for Producer<u64, Multi, TaggedSlot<u64>> via drain_to & drain_to_inspect!
     proof_decl! { let tracked dst_start; }
@@ -683,6 +2056,14 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     proof_decl! {
         let ghost moved1_items = Seq::new(moved1 as nat, |i: int| dt_mp_deqs[i].item());
         mp_producer_transfer_published_views(init_dst_prod, dst_prod, moved1_items, dt_tr, view@);
+        if moved1 > 0 {
+            let ghost last = moved1 - 1;
+            let ghost source = dt_mp_deqs[last].published_view();
+            let ghost target = dst_prod.mp_sink_receipt_at(init_dst_prod.mp_sink_count() as int + last).unwrap();
+            assert(view@.contains(source));
+            assert(target.started_at().contains(source));
+            assert(view@.contains(target.completed_at()));
+        }
         assert(dst_prod.mp_sink_count() == moved1 as nat);
         let ghost init_dst_prod2 = dst_prod;
         let tracked _dti_spsc;
@@ -702,6 +2083,15 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     proof_decl! {
         let ghost moved2_items = Seq::new(moved2 as nat, |i: int| dti_mp_deqs[i].item());
         mp_producer_transfer_publishes(init_dst_prod2, dst_prod, moved2_items);
+        mp_producer_transfer_published_views(init_dst_prod2, dst_prod, moved2_items, dti_tr, view@);
+        if moved2 > 0 {
+            let ghost last = moved2 - 1;
+            let ghost source = dti_mp_deqs[last].published_view();
+            let ghost target = dst_prod.mp_sink_receipt_at(init_dst_prod2.mp_sink_count() as int + last).unwrap();
+            assert(view@.contains(source));
+            assert(target.started_at().contains(source));
+            assert(view@.contains(target.completed_at()));
+        }
         assert(dst_prod.mp_sink_count() == (moved1 + moved2) as nat);
         let ghost pre_detach = dst_prod;
         if moved1 > 0 {
@@ -719,7 +2109,7 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
         let tracked _dst_poll_head;
     }
     let dst_item = {
-        proof_with! { Tracked(&mut view) => (Tracked(_dst_poll_spsc), Tracked(dst_poll_mp), Tracked(_dst_poll_head)) }
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_dst_poll_spsc), Tracked(dst_poll_mp), Tracked(_dst_poll_head), _, _) }
         dst_cons.poll()
     };
     proof! {
@@ -777,7 +2167,7 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     };
     proof! { bc.mp_attached_later(_br0.started_at(), bv@); }
     let _bpolled = {
-        proof_with! { Tracked(&mut bv) => (_, _, _, _) }
+        proof_with! { Tracked(&mut bv), Tracked(None) => (_, _, _, _, _) }
         bc.poll()
     };
 
@@ -841,5 +2231,240 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     {
         proof_with! { Tracked(&mut pv) => (_, _, _, _, _) }
         pc.clear();
+    }
+}
+
+/// A two-slot growing queue carries one data item per chunk. The next
+/// offer must preserve that item even when its ticket changes sign.
+#[verus_verify(spinoff_prover)]
+fn two_equal_publications_keep_their_order_across_the_signed_boundary() {
+    use crate::queues::MP_TICKET_PERIOD;
+
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked cv;
+    }
+    let (queue, producer, mut consumer) = {
+        proof_with! { => (_, Tracked(cv), Tracked(start)) }
+        MpscQueue::<u64>::new_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (session, mut budget, obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        assert(session.window() == 2);
+        let ghost activated = view@;
+        ThreadView::join_contains(cv@, activated);
+        view = cv.join(view);
+        consumer.mp_attached_later(cv@, view@);
+        session.observer_ready_monotonic(&obs, activated, view@);
+        session.consumer_head_ready_monotonic(&head, activated, view@);
+        let ghost fresh = view@;
+        let tracked first;
+    }
+    let inserted = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(first)
+        }
+        producer.offer(11u64)
+    };
+    proof_decl! {
+        consumer.mp_attached_later(fresh, view@);
+        assert(inserted == Ok(()));
+        session.consumer_head_ready_monotonic(&head, fresh, view@);
+        session.offer_position_budget_bound(create_open_invariant_credit(), &head, &budget, &first, 11u64, view@);
+        assert(first.slot_position() == 0);
+        ThreadView::contains_refl(view@);
+        let tracked mut front = first;
+    }
+    let mut n = 0u64;
+    #[verus_spec(
+        invariant
+            n <= 0x3fff_ffff_ffff_ffffu64,
+            session.matches_producer(&producer),
+            session.matches_consumer(&consumer),
+            consumer.mp_attached_at(view@),
+            consumer.mp_consumed() == n,
+            session.chunk_slots() == 2,
+            !session.is_bounded(),
+            session.window() == 2,
+            head.cycle_floor() == 0,
+            session.consumer_head_ready(&head, view@),
+            session.observer_ready(&obs, view@),
+            session.owns_budget(&budget),
+            budget.remaining() == MP_TICKET_PERIOD - 3 - 2 * (n as int + 1),
+            session.published_offer(&front, 11u64),
+            front.slot_position() == n,
+            view@.contains(front.completed_at()),
+        decreases 0x3fff_ffff_ffff_ffffint - n
+    )]
+    while n < 0x3fff_ffff_ffff_ffffu64 {
+        proof_decl! {
+            session.visible_offer(&consumer, &front, 11u64, view@);
+            let ghost ready = view@;
+            let ghost handle = consumer;
+            let tracked prior;
+            let tracked removed;
+        }
+        let item = {
+            proof_with! {
+                Tracked(&mut view), Tracked(Some(&front)) => (_, _, Tracked(removed), Tracked(prior), _)
+            }
+            consumer.poll()
+        };
+        proof_decl! {
+            assert(item == Some(11u64) && removed.unwrap().position() == n);
+            assert(consumer.mp_consumed() == n + 1);
+            session.bind_same_consumer(&handle, &consumer);
+            if n + 1 == 0x3fff_ffff_ffff_ffffint {
+                prior.unwrap().identify_ticket(&consumer, 0x7fff_ffff_ffff_fffei64);
+                assert(prior.unwrap().ticket() == i64::MAX - 1);
+            }
+            ThreadView::contains_trans(view@, ready, front.completed_at());
+            session.observer_ready_monotonic(&obs, ready, view@);
+            session.consumer_head_ready_monotonic(&head, ready, view@);
+            let ghost empty = view@;
+            let tracked next;
+        }
+        let sent = {
+            proof_with! {
+                Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(next)
+            }
+            producer.offer(11u64)
+        };
+        proof! {
+            assert(sent == Ok(()));
+            consumer.mp_attached_later(empty, view@);
+            session.consumer_head_ready_monotonic(&head, empty, view@);
+            session.offer_position_budget_bound(create_open_invariant_credit(), &head, &budget, &next, 11u64, view@);
+            session.fifo_order_offer_offer(create_open_invariant_credit(), &front, 11u64, &next, 11u64);
+            assert(next.slot_position() == n + 1);
+            ThreadView::contains_refl(view@);
+            front = next;
+        }
+        n += 1;
+    }
+    proof_decl! {
+        let ghost before = view@;
+        let tracked second;
+    }
+    let sent = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(second)
+        }
+        producer.offer(11u64)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        consumer.mp_attached_later(before, view@);
+        session.consumer_head_ready_monotonic(&head, before, view@);
+        session.offer_position_budget_bound(create_open_invariant_credit(), &head, &budget, &second, 11u64, view@);
+        session.fifo_order_offer_offer(create_open_invariant_credit(), &front, 11u64, &second, 11u64);
+        assert(front.slot_position() == 0x3fff_ffff_ffff_ffffint);
+        assert(second.slot_position() == 0x4000_0000_0000_0000int);
+        ThreadView::contains_trans(view@, before, front.completed_at());
+        session.visible_offer(&consumer, &front, 11u64, view@);
+        let ghost published = view@;
+        let ghost prior_peek = consumer;
+        let tracked inspected;
+    }
+    {
+        let peeked = {
+            proof_with! { Tracked(&mut view), Tracked(Some(&front)) => (_, _, Tracked(inspected)) }
+            consumer.peek()
+        };
+        proof! {
+            assert(peeked.is_some() && *peeked->Some_0 == 11u64);
+            assert(inspected.unwrap().position() == Some(front.slot_position()));
+        }
+    }
+    proof_decl! {
+        session.bind_same_consumer(&prior_peek, &consumer);
+        assert(consumer.mp_consumed() == front.slot_position());
+        session.consumer_head_ready_monotonic(&head, published, view@);
+        session.cross_chunk_order(
+            create_open_invariant_credit(), &consumer, view@, &head, &budget, &front, 11u64, &second, 11u64,
+        );
+        assert(front.generation() < second.generation());
+        let tracked read = inspected.tracked_unwrap();
+        read.same_consumer(&prior_peek, &consumer, published, view@);
+        let tracked from_peek = read.project(create_open_invariant_credit(), &consumer, published, view@);
+        let ghost looked = view@;
+        let tracked first_out;
+        let tracked at_wrap;
+        let ghost before_first = consumer;
+    }
+    let former = {
+        proof_with! {
+            Tracked(&mut view), Tracked(Some(&from_peek)) => (_, _, Tracked(first_out), Tracked(at_wrap), _)
+        }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(former == Some(11u64));
+        assert(first_out.unwrap().position() == front.slot_position());
+        assert(consumer.mp_consumed() == second.slot_position());
+        session.bind_same_consumer(&before_first, &consumer);
+        let tracked first_dequeue = first_out.tracked_borrow();
+        session.bind_dequeue(&consumer, first_dequeue);
+        session.dequeued_matches_offer(create_open_invariant_credit(), first_dequeue, &front, 11u64);
+        assert(first_dequeue.generation() == front.generation());
+        at_wrap.unwrap().identify_ticket(&consumer, i64::MIN);
+        assert(at_wrap.unwrap().ticket() == i64::MIN);
+        ThreadView::contains_trans(view@, looked, published);
+        session.visible_offer(&consumer, &second, 11u64, view@);
+        let ghost between = view@;
+        let tracked second_out;
+        let tracked past_wrap;
+        let ghost before_second = consumer;
+    }
+    let latter = {
+        proof_with! {
+            Tracked(&mut view), Tracked(Some(&second)) => (_, _, Tracked(second_out), Tracked(past_wrap), _)
+        }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(latter == Some(11u64));
+        assert(second_out.unwrap().position() == second.slot_position());
+        assert(first_out.unwrap().position() < second_out.unwrap().position());
+        past_wrap.unwrap().identify_ticket(&consumer, -9223372036854775806i64);
+        assert(past_wrap.unwrap().ticket() == i64::MIN + 2);
+        assert(consumer.mp_consumed() == second.slot_position() + 1);
+        session.bind_same_consumer(&before_second, &consumer);
+        let tracked second_dequeue = second_out.tracked_borrow();
+        session.bind_dequeue(&consumer, second_dequeue);
+        session.dequeued_matches_offer(create_open_invariant_credit(), second_dequeue, &second, 11u64);
+        assert(second_dequeue.generation() == second.generation());
+        assert(first_dequeue.generation() < second_dequeue.generation());
+        ThreadView::contains_trans(view@, between, published);
+        session.consumer_head_ready_monotonic(&head, published, view@);
+        let ghost empty = view@;
+        let tracked observation;
+        let ghost before_miss = consumer;
+        let tracked last;
+    }
+    let again = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None) => (_, _, _, Tracked(observation), Tracked(last))
+        }
+        consumer.poll()
+    };
+    proof! {
+        session.bind_same_consumer(&before_miss, &consumer);
+        if again.is_some() {
+            let tracked head_read = observation.tracked_unwrap();
+            session.bind_head_observation(&consumer, &head_read);
+            session.head_position_budget_bound(create_open_invariant_credit(), &head, &budget, &head_read, empty);
+            assert(false);
+        }
+        assert(again.is_none() && last.unwrap().unavailable());
+        assert(last.unwrap().position() == Some(second.slot_position() + 1));
+        assert(consumer.mp_consumed() == second.slot_position() + 1);
     }
 }

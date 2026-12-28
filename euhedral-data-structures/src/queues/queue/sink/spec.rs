@@ -580,6 +580,8 @@ pub proof fn mp_producer_transfer_published_views<T, S: SlotStorage<T>>(
             &&& initial.mp_sink_session().published_offer(&r, items[i])
             &&& r.item() == Some(items[i])
             &&& 0 <= r.slot_position()
+            &&& r.started_at() == trace.step_views[i].0
+            &&& r.completed_at() == trace.step_views[i].1
             &&& final_view.contains(r.completed_at())
         },
 {
@@ -621,6 +623,7 @@ proof fn mp_producer_transfer_publishes_trace<T, S: SlotStorage<T>>(
             &&& initial.mp_sink_session().published_offer(&r, items[i])
             &&& r.item() == Some(items[i])
             &&& 0 <= r.slot_position()
+            &&& r.started_at() == trace.step_views[i].0
             &&& r.completed_at() == trace.step_views[i].1
         },
     decreases items.len(),
@@ -652,6 +655,7 @@ proof fn mp_producer_transfer_publishes_trace<T, S: SlotStorage<T>>(
             &&& initial.mp_sink_session().published_offer(&r, items[i])
             &&& r.item() == Some(items[i])
             &&& 0 <= r.slot_position()
+            &&& r.started_at() == trace.step_views[i].0
             &&& r.completed_at() == trace.step_views[i].1
         } by {
             if i < n {

@@ -15,6 +15,8 @@ mod batch;
 mod construction;
 pub(super) mod consumer_claims;
 mod mpmc;
+#[cfg(verus_keep_ghost)]
+pub use mpmc::{MpPublications, MpRead};
 pub(super) mod role_types;
 pub(super) mod sink;
 mod spsc;

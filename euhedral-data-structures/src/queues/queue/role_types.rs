@@ -1,6 +1,8 @@
 // verus: proven
 //! Public queue and handle representations with the actual shared Core.
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod batch_state;
 mod bounded_consume;
 mod bounded_offer;
 mod bounded_peek;
@@ -12,9 +14,10 @@ pub(in crate::queues::queue) mod single_consumer;
 mod single_producer;
 mod spsc_drain;
 
-pub(in crate::queues) use multi_producer::MpSinkAttachment;
+use crate::queues::consumer_claim::{McClaimAttempt, McIdle};
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues) use multi_producer::session::McBatchState;
+pub(in crate::queues) use batch_state::McBatchState;
+pub(in crate::queues) use multi_producer::MpSinkAttachment;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use multi_producer::session::MpSinkAttachment as RawMpSinkAttachment;
 #[cfg(verus_keep_ghost)]
@@ -36,14 +39,16 @@ pub use single_producer::SpscEnqueue;
 use super::{Core, SlotStorage, TaggedSlot};
 use crate::queues::chunk::ReceiverFront;
 use crate::queues::chunk::spsc_ops_types::SpscActiveFront as ErasedSpscActiveFront;
-use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagRefused, FlagReleased};
+use crate::queues::consumer_claim::{Checkout, ConsumerRight, FlagReleased};
 #[cfg(verus_keep_ghost)]
-use crate::queues::consumer_claim::{belongs_to, claim_namespace};
+use crate::queues::consumer_claim::{FlagRefused, belongs_to, claim_namespace};
 use crate::queues::consumer_reader::ReaderLease;
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::GrowingStart;
 use crate::queues::erased_queue_types::ErasedMpActiveFront;
 use crate::queues::role_access::RoleRight;
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::multi_producer::live::ConsumerHeadTok;
 use crate::queues::{SpscEnqueueMap, WriterLease};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -52,9 +57,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
+#[cfg(verus_keep_ghost)]
+use vstd::shared::Shared;
 
 pub(super) mod sealed {
     use vstd::prelude::*;
@@ -230,6 +239,26 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures handle.shared_handle(),
     {}
 
+    pub closed spec fn shared_consumption(&self) -> bool {
+        self.arc().shared_consumption()
+    }
+
+    pub closed spec fn reserved_consumption(&self, idle: McIdle) -> bool {
+        self.arc().reserved_consumption(idle)
+    }
+
+    pub(in crate::queues) proof fn expose_consumption(&self)
+        ensures
+            self.shared_consumption() == self.arc().shared_consumption(),
+            forall |token: McIdle| #[trigger] self.reserved_consumption(token)
+                == self.arc().reserved_consumption(token),
+    {}
+
+    pub proof fn consumer_reservation(&self, handle: &Consumer<T, C, S>, idle: McIdle)
+        requires self.issued_consumer(handle), self.reserved_consumption(idle),
+        ensures handle.reserved_consumption(idle),
+    {}
+
     pub closed spec fn issued_consumer(&self, handle: &Consumer<T, C, S>) -> bool {
         &&& handle.arc() == self.arc()
         &&& if C::MULTI { handle.shared_handle() } else { self.consumer_here(handle) }
@@ -246,8 +275,63 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
 
     pub proof fn issued_consumer_shared(&self, handle: &Consumer<T, C, S>)
         requires C::MULTI, self.issued_consumer(handle),
-        ensures handle.shared_handle(),
+        ensures
+            handle.shared_handle(),
+            self.shared_consumption() == handle.permits_shared(None),
     {}
+
+    /// Two handles issued by this queue use the same checkout and release history.
+    pub proof fn issued_consumer_permissions(
+        &self, first: &Consumer<T, C, S>, other: &Consumer<T, C, S>,
+    )
+        requires self.issued_consumer(first), self.issued_consumer(other),
+        ensures
+            forall |extra: Option<&Checkout>|
+                #![trigger first.permits_shared(extra)]
+                #![trigger other.permits_shared(extra)]
+                first.permits_shared(extra) == other.permits_shared(extra),
+            forall |idle: McIdle|
+                #![trigger first.reserved_consumption(idle)]
+                #![trigger other.reserved_consumption(idle)]
+                first.reserved_consumption(idle) == other.reserved_consumption(idle),
+    {}
+
+    /// With both exclusive handles, the writer can be at most one requested capacity ahead.
+    pub proof fn bounded_spsc_window(
+        tracked &self,
+        tracked producer: &Producer<T, P, S>,
+        tracked consumer: &Consumer<T, C, S>,
+        writer_view: ThreadView,
+        reader_view: ThreadView,
+        tracked credit: OpenInvariantCredit,
+    )
+        requires
+            !P::MULTI && !C::MULTI,
+            self.requested_bounded_capacity().is_some(),
+            self.issued_producer(producer),
+            self.issued_consumer(consumer),
+            producer.spsc_attached_at(writer_view),
+            consumer.spsc_attached_at(reader_view),
+            consumer.can_release(reader_view),
+        ensures
+            consumer.spsc_ticket() <= producer.spsc_ticket()
+                <= consumer.spsc_ticket() + self.requested_bounded_capacity().unwrap() as int,
+            producer.spsc_head_floor() <= 2 * consumer.spsc_ticket(),
+        opens_invariants any
+    {
+        self.bind_arc();
+        producer.bind_custody();
+        consumer.bind_custody();
+        let ghost rid = self.arc().spsc_reader_id();
+        self.arc().without_mc_excludes_mc_enrolled(rid);
+        assert(self.arc().reader_enrolled(rid));
+        assert(self.arc().writer_enrolled(self.arc().spsc_writer_id()));
+        let tracked writer = producer.writer.borrow().tracked_borrow().borrow_progress();
+        let tracked lease = consumer.reader.borrow().tracked_borrow();
+        let ghost flag = self.arc().role_fields().consumer_flag();
+        let tracked reader = lease.borrow_physical(flag.id(), consumer.carried().unwrap().stamp());
+        (&*self.core).bounded_spsc_window(writer, reader, credit);
+    }
 
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
         self.arc().bounded_capacity()
@@ -728,6 +812,11 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         self.carried_writer().unwrap().progress().writer()@.end
     }
 
+    /// The writer's last acquired head in counter units.
+    pub closed spec fn spsc_head_floor(&self) -> int {
+        self.carried_writer().unwrap().progress().writer()@.floor.position
+    }
+
     pub(in crate::queues) proof fn expose_spsc_attached(&self, view: ThreadView)
         ensures
             self.spsc_attached_at(view) <==> (
@@ -737,6 +826,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
                 && self.carries_enrolled_writer()
             ),
             self.spsc_registry() == self.arc().spsc_registry_id(),
+            self.carried_writer() matches Some(lease) ==> self.spsc_head_floor() == lease.progress().writer()@.floor.position,
             self.carried_writer() matches Some(lease) ==> self.spsc_ticket() == lease.progress().writer()@.end,
     {}
 
@@ -924,11 +1014,60 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             self.requested_bounded_capacity() == self.arc().bounded_capacity(),
     {}
 
+    pub closed spec fn reserved_consumption(&self, idle: McIdle) -> bool {
+        self.arc().reserved_consumption(idle)
+    }
+
+    pub closed spec fn shared_consumption(&self) -> bool {
+        self.arc().shared_consumption()
+    }
+
+    pub closed spec fn permits_shared(&self, extra: Option<&Checkout>) -> bool {
+        self.arc().permits_shared(extra)
+    }
+
+    pub(in crate::queues) proof fn expose_consumption(&self, extra: Option<&Checkout>)
+        ensures
+            self.shared_consumption() == self.arc().shared_consumption(),
+            self.permits_shared(extra) == self.arc().permits_shared(extra),
+            forall |right: McIdle| #[trigger] self.reserved_consumption(right)
+                == self.arc().reserved_consumption(right),
+    {}
+
+    /// Permanently relinquishes the idle reservation. The proof token can be cloned or borrowed.
+    pub proof fn share_consumption(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked idle: McIdle,
+    ) -> (tracked shared: Shared<Checkout>)
+        requires self.reserved_consumption(idle),
+        ensures self.permits_shared(Some(&shared@)),
+        opens_invariants [claim_namespace()]
+    {
+        self.core.share_consumption(credit, idle)
+    }
+
     /// Takes the queue's multi-consumer claim, or returns the refusal of the claim flag.
     #[inline(always)]
-    pub(in crate::queues) fn try_take_claim(&self)
-        -> ((acquired, right, refused): (bool, Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>))
+    pub(in crate::queues) fn try_take_claim(
+        &self,
+        Tracked(extra): Tracked<Option<&Checkout>>,
+        Tracked(start): Tracked<ViewSeen>,
+        Tracked(idle): Tracked<Option<McIdle>>,
+    )
+        -> ((acquired, right, refused, exclusive): McClaimAttempt)
+        requires
+            idle.is_none() ==> self.permits_shared(extra),
+            idle matches Some(token) ==> self.reserved_consumption(token),
         ensures
+            exclusive@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& acquired
+                &&& exclusive@.unwrap().id() == self.arc().mc_lock_spec().checkout_id()
+                &&& exclusive@.unwrap()@.is_none()
+                &&& self.arc().mc_lock_spec().reader_role()
+                &&& right@.unwrap().2 matches Some(lease)
+                &&& lease.physical()@.published == token.published()
+            },
+            acquired ==> right@.unwrap().1@.contains(start@),
             acquired == right@.is_some(),
             acquired ==> belongs_to(right@.unwrap(), self.arc().claim_flag()),
             acquired ==> (forall|id: Loc| #[trigger] self.arc().mc_reader_enrolled(id) ==> {
@@ -941,15 +1080,31 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         opens_invariants [claim_namespace()]
         no_unwind
     {
-        self.core.try_take_claim()
+        self.core.try_take_claim(Tracked(extra), Tracked(start), Tracked(idle))
     }
 
     /// Releases the multi-consumer claim taken from this queue.
     #[inline(always)]
-    pub(in crate::queues) fn release_claim_right(&self, Tracked(right): Tracked<ConsumerRight>)
+    pub(in crate::queues) fn release_claim_right(
+        &self,
+        Tracked(right): Tracked<ConsumerRight>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(exclusive): Tracked<&mut Option<Checkout>>,
+    )
         -> (released: Tracked<FlagReleased>)
-        requires belongs_to(right, self.arc().claim_flag()),
+        requires
+            *old(exclusive) matches Some(pass) ==> self.arc().mc_lock_spec().reader_role()
+                && pass.id() == self.arc().mc_lock_spec().checkout_id() && pass@.is_none(),
+            old(view)@ == right.1@,
+            belongs_to(right, self.arc().claim_flag()),
         ensures
+            final(exclusive).is_some() == old(exclusive).is_some(),
+            *final(exclusive) matches Some(pass) ==> pass.id() == self.arc().mc_lock_spec().checkout_id()
+                && pass@ == Some((released@.store().timestamp, final(view)@)),
+            final(view)@.contains(old(view)@),
+            released@.history() == self.arc().mc_lock_spec().release_history(),
+            right.2 matches Some(lease) ==> released@.spsc_progress() matches Some(p)
+                && p.0 == lease.physical()@.published,
             released@.flag() == self.arc().claim_flag(), released@.cell() == self.arc().claim_cell(),
             released@.acquired() == right.0@.0,
             released@.store().timestamp > right.0@.0,
@@ -958,7 +1113,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         opens_invariants [claim_namespace()]
         no_unwind
     {
-        self.core.release_claim_right(Tracked(right))
+        self.core.release_claim_right(Tracked(right), Tracked(view), Tracked(exclusive))
     }
 
 
@@ -1691,6 +1846,21 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         }
     }
 
+    pub(in crate::queues) proof fn held_mp_head(
+        tracked &self, view: ThreadView,
+    ) -> (tracked head: &ConsumerHeadTok)
+        requires
+            self.mp_attached_at(view),
+            self.mp_held_item().is_some(),
+        ensures
+            head.id() == self.arc().mp_live_shared().constant().consumer_id,
+            head@.head_pos == 2 * self.mp_consumed(),
+            0 <= head@.head_pos,
+    {
+        let tracked active = self.mp_active.borrow().tracked_borrow();
+        &active.cursor.head_tok
+    }
+
     pub(in crate::queues) proof fn borrow_mp_held_receipt(
         tracked &self,
         view: ThreadView,
@@ -1704,6 +1874,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             ),
             receipt.1@.0 == self.mp_consumed(),
             Some(receipt.1@.3) == self.mp_held_item(),
+            view.contains(receipt.1@.4),
     {
         let tracked active = self.mp_active.borrow().tracked_borrow();
         let tracked h = active.held.tracked_borrow();

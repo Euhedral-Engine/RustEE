@@ -19,15 +19,17 @@ use super::super::unified_consumer::MpObserveStep;
 #[cfg(verus_keep_ghost)]
 use super::super::{EMPTY, FULL, LINK};
 #[cfg(verus_keep_ghost)]
+use super::mp_consume::open_pub_hint_facts;
+#[cfg(verus_keep_ghost)]
 use crate::queues::consumer_reader::PhysicalReader;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::RESIZING;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
-    ConsumerCursor, ConsumerHeadState, FrozenLinkHandoff, GenEntry, LiveKey, LiveMpOpt, LiveShared,
-    LiveSlots, LiveState, LiveStateParts, StagedNext, StagedNextParts, all_gen_fixed_map,
-    gen_entry_valid, gen_entry_valid_fields, live_inv, live_mp_inv_iff, mp_entry_right_monotonic,
-    mp_entry_right_valid, preserve_repacked_gen,
+    ConsumerCursor, ConsumerHeadState, ConsumerHeadTok, FrozenLinkHandoff, GenEntry, LiveKey,
+    LiveMpOpt, LiveShared, LiveSlots, LiveState, LiveStateParts, StagedNext, StagedNextParts,
+    all_gen_fixed_map, gen_entry_valid, gen_entry_valid_fields, live_inv, live_mp_inv_iff,
+    mp_entry_right_monotonic, mp_entry_right_valid, preserve_repacked_gen,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live_consumer_transitions::{
@@ -108,6 +110,89 @@ pub(in crate::queues) tracked struct MpTakenMeta<T, S: SlotStorage<T>> {
     pub ghost item: T,
     pub tracked share_guard: Released<ConsumerShare<T, S>>,
     pub tracked receipt: PubReceipt<T>,
+}
+
+/// An Acquire read of the vacant marker, issued at the physical front.
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(S)]
+pub tracked struct MpVacancy<T, S: SlotStorage<T>> {
+    ghost head: ConsumerHeadTok,
+    ghost position: int,
+    ghost generation_receipt: crate::queues::sp_access::verus::multi_producer::live::LiveGenReceipt<T, S>,
+    ghost slot: S,
+    ghost point: AtomicPointsTo<S::MarkerWord>,
+    ghost load: LoadData,
+    ghost before: ThreadView,
+    ghost after: ThreadView,
+    ghost phantom: core::marker::PhantomData<T>,
+}
+
+impl<T, S: SlotStorage<T>> MpVacancy<T, S> {
+    pub closed spec fn position(&self) -> int { self.position }
+
+    pub closed spec fn generation(&self) -> nat { self.generation_receipt.1@.0 }
+
+    pub closed spec fn observed_from(&self) -> ThreadView { self.before }
+
+    pub closed spec fn observed_at(&self) -> ThreadView { self.after }
+
+    pub(in crate::queues) closed spec fn observed(&self, key: LiveKey<T, S>) -> bool {
+        let meta = self.generation_receipt.1@.1;
+        let slots = meta.owner.1@.chunk_value().slot_values();
+        let index = meta.key.index(self.position);
+        &&& self.head.id() == key.consumer_id
+        &&& self.head@.gen_stamp == self.generation()
+        &&& self.head@.gen_consumed == self.position
+        &&& observations::gen_issued(self.generation_receipt, key.gen_log)
+        &&& meta.key.slots() == key.slots == slots.len()
+        &&& index < slots.len()
+        &&& self.slot == slots[index as int]
+        &&& self.point.loc() == self.slot.link_location()
+        &&& self.load.order == Ordering::Acquire
+        &&& load_acquire(
+            self.point, self.before, self.after, S::link_vacancy(), self.load.timestamp, self.load.message_view,
+        )
+        &&& self.after.contains(self.before)
+    }
+}
+
+proof fn record_vacancy<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, tracked cursor: &mut ConsumerCursor<T, S>,
+    slot: S, point: AtomicPointsTo<S::MarkerWord>, load: LoadData, before: ThreadView, after: ThreadView,
+)
+    requires
+        old(cursor).head_tok.id() == key.consumer_id,
+        observations::gen_issued(old(cursor).gen_receipt, key.gen_log),
+        old(cursor).gen_receipt.1@.0 == old(cursor).head_tok@.gen_stamp,
+        {
+            let meta = old(cursor).gen_receipt.1@.1;
+            let slots = meta.owner.1@.chunk_value().slot_values();
+            let index = meta.key.index(old(cursor).head_tok@.gen_consumed);
+            &&& meta.key.slots() == key.slots == slots.len()
+            &&& index < slots.len()
+            &&& slot == slots[index as int]
+        },
+        point.loc() == slot.link_location(),
+        load.order == Ordering::Acquire,
+        load_acquire(point, before, after, S::link_vacancy(), load.timestamp, load.message_view),
+        after.contains(before),
+    ensures
+        *final(cursor) == (ConsumerCursor { vacancy: final(cursor).vacancy, ..*old(cursor) }),
+        final(cursor).vacancy matches Some(read) && {
+            &&& read.observed(key)
+            &&& read.position() == old(cursor).head_tok@.gen_consumed
+            &&& read.generation() == old(cursor).head_tok@.gen_stamp
+            &&& read.observed_from() == before
+            &&& read.observed_at() == after
+        },
+{
+    cursor.vacancy = Some(MpVacancy {
+        head: cursor.head_tok,
+        position: cursor.head_tok@.gen_consumed,
+        generation_receipt: cursor.gen_receipt,
+        slot, point, load, before, after,
+        phantom: core::marker::PhantomData,
+    });
 }
 
 /// Metadata carried alongside a stationary bounded-MP loaned front slot.
@@ -313,6 +398,8 @@ pub(in crate::queues) open spec fn mp_held_entry_valid<T, S: SlotStorage<T>>(
     &&& h.receipt.1@.0 == h.pos
     &&& h.receipt.1@.1 == h.gen_stamp
     &&& h.receipt.1@.3 == h.item
+    &&& h.seen.contains(h.receipt.1@.4)
+    &&& view.contains(h.receipt.1@.4)
 }
 
 /// Monotonicity of `mp_held_entry_valid` under view extension.
@@ -333,6 +420,7 @@ pub(in crate::queues) proof fn mp_held_entry_valid_later<T, S: SlotStorage<T>>(
         mp_held_entry_valid(key, slot, slots, cursor, held, later, need_loan),
 {
     ThreadView::contains_trans(later, earlier, held.meta.seen);
+    ThreadView::contains_trans(later, earlier, held.meta.receipt.1@.4);
     ThreadView::contains_trans(later, earlier, cursor.reader@.floor);
     if !S::spsc_needs_word_loan() || need_loan {
         S::front_readable_valid_later(slot, held.readable, held.word_loan, earlier, later);
@@ -380,6 +468,7 @@ pub(in crate::queues) open spec fn mp_taken_entry_valid<T, S: SlotStorage<T>>(
     &&& tk.receipt.1@.0 == tk.pos
     &&& tk.receipt.1@.1 == tk.gen_stamp
     &&& tk.receipt.1@.3 == tk.item
+    &&& tk.seen.contains(tk.receipt.1@.4)
 }
 
 proof fn frozen_gen_facts<T, S: SlotStorage<T>>(
@@ -582,6 +671,11 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                     &&& lf.reader@ == cursor.reader@
                 }
                 &&& entry.link_word matches Some(lw) && lw.loc() == slot.link_location()
+                &&& (cursor.visible_front(key, before) ==> {
+                    &&& entry.link_handoff matches Some(parts)
+                    &&& entry.link_word.unwrap().get_timestamp(before) matches Some(f)
+                        && FrozenLinkHandoff::from_parts(parts).publication@.receipt().timestamp <= f
+                })
                 &&& !key.words.bounded()
             } else if ctx.kind == 1u8 {
                 let state = ctx.state;
@@ -616,6 +710,11 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                 &&& life.consumed == consumed
                 &&& life.points.contains_key(slot_idx)
                 &&& life.points[slot_idx].loc() == slot.link_location()
+                &&& (held.is_none() && cursor.visible_front(key, before) ==> {
+                    &&& life.messages[slot_idx] matches Some(msg)
+                    &&& S::is_payload_word(msg.word)
+                    &&& life.points[slot_idx].get_timestamp(before) matches Some(f) && msg.stamp <= f
+                })
                 &&& S::accepts(meta.key, slots)
                 &&& (held matches Some(h) ==> {
                     let pt = life.points[slot_idx];
@@ -630,6 +729,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                 &&& ctx.kind == 2u8
                 &&& ctx.entry.is_none()
                 &&& ctx.life.is_none()
+                &&& !cursor.visible_front(key, before)
                 &&& ctx.sn_parts matches Some(sn_parts) && {
                     let sn = StagedNext::from_parts(sn_parts);
                     let life = Life::from_parts(sn.life);
@@ -699,6 +799,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                 &&& out_held.is_none()
                 &&& out_link matches Some(ret)
                 &&& old_cursor.head_tok@.gen_stamp < new_cursor.head_tok@.gen_stamp
+                &&& new_cursor.expected == old_cursor.expected
                 &&& new_cursor.head_tok.id() == key.consumer_id
                 &&& new_cursor.head_tok@.head_tip == old_cursor.head_tok@.head_tip
                 &&& new_cursor.head_tok@.head_pos == old_cursor.head_tok@.head_pos
@@ -734,7 +835,14 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                 &&& old_held.is_none()
                 &&& out_held.is_none()
                 &&& out_link.is_none()
-                &&& new_cursor == old_cursor
+                &&& new_cursor == (ConsumerCursor { vacancy: new_cursor.vacancy, ..old_cursor })
+                &&& new_cursor.vacancy matches Some(read)
+                &&& read.observed(key)
+                &&& read.position() == old_cursor.head_tok@.gen_consumed
+                &&& read.generation() == old_cursor.head_tok@.gen_stamp
+                &&& read.observed_from() == before
+                &&& read.observed_at() == after
+                &&& !old_cursor.visible_front(key, before)
                 &&& mp_cursor_borrowed_any(key, new_cursor, share, None, after)
             }
         }
@@ -830,6 +938,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
             &&& after.contains(before)
             &&& item == meta.item
             &&& receipt == meta.receipt
+            &&& after.contains(receipt.1@.4)
             &&& observations::pub_issued(receipt, key.pub_log)
             &&& receipt.1@.0 == old_cursor.head_tok@.gen_consumed
             &&& receipt.1@.1 == old_cursor.head_tok@.gen_stamp
@@ -1153,6 +1262,9 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
         let ghost meta = cursor.gen_receipt.1@.1;
         let ghost slot_idx = meta.key.index(consumed);
         open_mp_consumer_gen(key, &state, cursor);
+        if held.is_none() && cursor.visible_front(key, before) {
+            open_pub_hint_facts(key, &state, cursor, cursor.expected.tracked_borrow(), before);
+        }
         if state.generations.contains_key(g) {
             let tracked mut entry = GenEntry::unpack(state.generations.tracked_remove(g));
             let ghost before_life = Life::from_parts(entry.life.unwrap());
@@ -1211,6 +1323,13 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                     }
                 };
                 assert(life.points[slot_idx] == full.points[slot_idx]);
+                if held.is_none() && cursor.visible_front(key, before) {
+                    S::accepts_implies_spsc_key(meta.key, slots);
+                    assert(full.marks.contains_key(consumed));
+                    assert(full.state(consumed) is Published);
+                    assert(full.live(consumed));
+                    assert((meta.key.full)(full.message(consumed).unwrap().word));
+                }
                 if let Some(h) = held {
                     S::accepts_implies_spsc_key(meta.key, slots);
                     assert(full.marks.contains_key(consumed) && full.state(consumed) is Loaned);
@@ -1451,12 +1570,25 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                 );
                 assert(word == S::link_vacancy());
                 mp_cursor_borrowed_any_later(key, *cursor, share, None, before, after@);
+                record_vacancy(key, cursor, *slot, pt_val, load, before, after@);
                 (
                     state.pack(),
                     MpObserveStep { reobserved: None, lent: None, link: None },
                 )
             } else if word == S::link_vacancy() {
+                if cursor.visible_front(key, before) {
+                    reveal(live_inv);
+                    reveal(gen_entry_valid_fields);
+                    let ghost e = GenEntry::from_parts(prior_state.generations[g]);
+                    let ghost link = FrozenLinkHandoff::from_parts(e.link_handoff.unwrap()).publication@;
+                    assert(pt_val == e.link_word.unwrap());
+                    assert(load.timestamp == link.receipt().timestamp);
+                    assert(word == link.marker());
+                    S::word_classified(word);
+                    assert(false);
+                }
                 mp_cursor_borrowed_any_later(key, *cursor, share, None, before, after@);
+                record_vacancy(key, cursor, *slot, pt_val, load, before, after@);
                 (
                     state.pack(),
                     MpObserveStep { reobserved: None, lent: None, link: None },
@@ -1492,6 +1624,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
             state.staged_next = Some(sn_parts);
             assert(state == prior_state);
             mp_cursor_borrowed_any_later(key, *cursor, share, None, before, after@);
+            record_vacancy(key, cursor, *slot, pt_val, load, before, after@);
             (
                 state.pack(),
                 MpObserveStep { reobserved: None, lent: None, link: None },
@@ -1522,6 +1655,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                     ThreadView::contains_trans(after@, before, old_meta.seen);
                     ThreadView::contains_trans(after@, before, cursor.reader@.floor);
                     ThreadView::contains_trans(after@, old_meta.seen, old_meta.msg.message);
+                    ThreadView::contains_trans(after@, old_meta.seen, old_meta.receipt.1@.4);
                     visible_front(
                         pt_val, full_before.empties[slot_idx], full_before.key.empty, cur_msg,
                         full_before.floor, after@,
@@ -1583,10 +1717,18 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
                         S::link_vacancy(), before_life.messages[slot_idx], word, load,
                     );
                     if word == S::link_vacancy() {
+                        if cursor.visible_front(key, before) {
+                            let ghost msg = before_life.messages[slot_idx].unwrap();
+                            assert(before_life.empties[slot_idx] < msg.stamp <= load.timestamp);
+                            assert(word == msg.word);
+                            S::word_classified(word);
+                            assert(false);
+                        }
                         entry.life = Some(life.pack());
                         state.generations.tracked_insert(g, entry.pack());
                         preserve_repacked_gen(key, prior_state, state, g);
                         mp_cursor_borrowed_any_later(key, *cursor, share, None, before, after@);
+                        record_vacancy(key, cursor, *slot, pt_val, load, before, after@);
                         (
                             state.pack(),
                             MpObserveStep { reobserved: None, lent: None, link: None },
@@ -1784,6 +1926,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
         S::accepts_implies_spsc_key(meta_f.key, slots);
         let tracked MpHeldMeta { share_guard, receipt, seen, msg, .. } = meta;
         ThreadView::contains_trans(after, start, seen);
+        ThreadView::contains_trans(after, seen, receipt.1@.4);
         ThreadView::contains_trans(after, seen, msg.message);
         ThreadView::contains_trans(after, msg.message, share_guard.0.thread_view());
         assert(lends(meta_f.owner, meta_f.share_id, slot_idx, share_guard, after));
@@ -1856,6 +1999,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
         let tracked MpHeldMeta { gen_stamp, pos, index, seen, msg, share_guard, receipt, .. } = meta;
         ThreadView::contains_trans(start, seen, cursor.reader@.floor);
         ThreadView::contains_trans(after, start, seen);
+        ThreadView::contains_trans(after, seen, receipt.1@.4);
         ThreadView::contains_trans(after, seen, msg.message);
         ThreadView::contains_trans(after, msg.message, share_guard.0.thread_view());
         assert(lends(meta_f.owner, meta_f.share_id, slot_idx, share_guard, after));
@@ -1920,6 +2064,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
         ThreadView::contains_trans(start, seen, cursor.reader@.floor);
         assert(release.message_view.contains(start));
         ThreadView::contains_trans(release.message_view, start, seen);
+        ThreadView::contains_trans(release.message_view, seen, receipt.1@.4);
         ThreadView::contains_trans(release.message_view, seen, share_guard.0.thread_view());
         assert(lends(meta_f.owner, meta_f.share_id, slot_idx, share_guard, release.message_view));
         life.republish_with_link(
@@ -2184,6 +2329,7 @@ pub(in crate::queues) proof fn retire_mp_transfer<T, S: SlotStorage<T>>(
         mp_taken_entry_valid(shared.constant(), slot, slots, *old(cursor), taken, taken.meta.item, view),
     ensures
         receipt == taken.meta.receipt,
+        view.contains(receipt.1@.4),
         observations::pub_issued(receipt, shared.constant().pub_log),
         receipt.1@.0 == old(cursor).head_tok@.gen_consumed,
         receipt.1@.1 == old(cursor).head_tok@.gen_stamp,
@@ -2217,6 +2363,7 @@ pub(in crate::queues) proof fn retire_mp_transfer<T, S: SlotStorage<T>>(
     let ghost g = cursor.head_tok@.gen_stamp;
     let ghost consumed = cursor.head_tok@.gen_consumed;
     let tracked UnifiedMpTaken { phantom: _, vacancy, meta } = taken;
+    ThreadView::contains_trans(view, meta.seen, meta.receipt.1@.4);
     let tracked MpTakenMeta { share_guard, receipt, .. } = meta;
     open_atomic_invariant_in_proof!(credit => shared.objective().inner() => mp_parts => {
         let tracked mut state = LiveState::unpack(mp_parts);

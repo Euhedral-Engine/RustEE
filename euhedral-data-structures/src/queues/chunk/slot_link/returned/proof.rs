@@ -108,6 +108,7 @@ impl<T, S: SlotStorage<T>> Prefix<T, S> {
         &&& super::authenticated::<T, S, Chunk<T, S>>(Some(self.shared.constant()), event, self.generation, p,
             self.batch.4[p].0.right().mark.id(), self.input[index], event.auth.0.1@.4)
         &&& seen.contains(event.auth.0.1@.4)
+        &&& event.auth.0.1@.4.contains(self.granted)
     }
 
     pub(in crate::queues) open spec fn valid(

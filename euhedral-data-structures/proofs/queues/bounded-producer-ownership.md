@@ -34,5 +34,9 @@ and unattached startup. The [bounded offer clients](../../tests/unit/queues/boun
 exercise the original writer through tagged and compact publication.
 The [flag clients](../../tests/unit/queues/core/actual_arc_role_control.rs)
 check writer identity, view coverage, and a fresh stamp on successful
-checkout. Verification of the public offer still needs to compose the
-Core path shared with growing queues.
+checkout. The [single-producer callers](../../tests/unit/queues/spsc_producer.rs)
+also use the public handles. In the three-item case they offer one item,
+fill two positions and retain the rest of the input. The next offer
+returns its original item. The short fill and the refusal both report
+the same observed tail and head. The producer still holds the same next
+ticket after refusal.

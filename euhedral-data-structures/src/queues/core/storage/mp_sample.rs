@@ -15,7 +15,7 @@ use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::sp_access::verus::ResizeClaim;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    CycleBudgetTok, budget_count, budget_id,
+    CycleBudgetTok, budget_count, budget_id, obs_floor,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
@@ -208,6 +208,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Some((tail, epoch, chunk)) => {
                     let s = sample@.unwrap();
                     &&& shared.constant().sample_ready(s, *obs, final(view)@)
+                    &&& s.tail.1@.0.observation().seen.contains(old(view)@)
+                    &&& s.tail.1@.1 - obs_floor(obs.token) < crate::queues::verus::sp_credit::TICKET_PERIOD
                     &&& tail == s.tail.1@.0.observation().ticket
                     &&& epoch == s.epoch.1@.0.observation().ticket
                     &&& chunk == s.chunk.1@.1

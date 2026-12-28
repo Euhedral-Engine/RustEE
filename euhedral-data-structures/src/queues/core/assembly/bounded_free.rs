@@ -77,6 +77,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 && old(self).role_fields().producer_flag().initial_reader_view().is_none()
                 && old(self).role_fields().producer_flag().initial_writer_start().is_none(),
         ensures
+            final(self).shared_consumption() == old(self).shared_consumption(),
+            final(self).mc_lock_spec() == old(self).mc_lock_spec(),
             final(self).starts_with_free_reader(capacity, attach, prepared@),
 
             final(self).ring_layout() == old(self).ring_layout(),

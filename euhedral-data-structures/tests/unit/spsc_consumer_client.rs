@@ -276,7 +276,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     {
         proof_decl! { let tracked pk0; let tracked empty0; }
         let peeked = {
-            proof_with! { Tracked(&mut c_view) => (Tracked(pk0), Tracked(empty0)) }
+            proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(pk0), Tracked(empty0), _) }
             consumer.peek()
         };
         proof! {
@@ -304,7 +304,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     {
         proof_decl! { let tracked pk1; let tracked _empty1; }
         let peeked2 = {
-            proof_with! { Tracked(&mut c_view) => (Tracked(pk1), Tracked(_empty1)) }
+            proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(pk1), Tracked(_empty1), _) }
             consumer.peek()
         };
         proof! { assert(peeked2.is_some()); }
@@ -326,7 +326,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     {
         proof_decl! { let tracked d0; let tracked _emp_poll; }
         let popped = {
-            proof_with! { Tracked(&mut c_view) => (Tracked(d0), Tracked(_emp_poll), _, _) }
+            proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(d0), Tracked(_emp_poll), _, _, _) }
             consumer.poll()
         };
         proof! {
@@ -363,7 +363,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
     };
     let dw_count = {
         proof_with! {
-            Tracked(&mut c_view) => (Tracked(dw_receipts), Ghost(dw_trace), Tracked(dw_empty), _, _)
+            Tracked(&mut c_view), Tracked(None) => (Tracked(dw_receipts), Ghost(dw_trace), Tracked(dw_empty), _, _, _, _)
         }
         consumer.drain_while(|_x: u64| {}, stop_at_30, 4)
     };
@@ -435,7 +435,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
         let tracked _emp3;
     }
     let after_stop = {
-        proof_with! { Tracked(&mut c_view) => (Tracked(d3), Tracked(_emp3), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(d3), Tracked(_emp3), _, _, _) }
         consumer.poll()
     };
     proof! {
@@ -458,7 +458,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
         let tracked d_empty;
     }
     let d_count = {
-        proof_with! { Tracked(&mut c_view) => (Tracked(d_receipts), Ghost(d_trace), Tracked(d_empty), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(d_receipts), Ghost(d_trace), Tracked(d_empty), _, _, _) }
         consumer.drain(|_x: u64| {}, 1)
     };
     proof! {
@@ -497,7 +497,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch() {
         let tracked _da_empty;
     }
     let _da_count = {
-        proof_with! { Tracked(&mut c_view) => (Tracked(da_receipts), Ghost(_da_trace), Tracked(_da_empty), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(da_receipts), Ghost(_da_trace), Tracked(_da_empty), _, _, _) }
         consumer.drain_all(|_x: u64| {})
     };
     proof_decl! {
@@ -562,7 +562,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
         {
             proof_decl! { let tracked bpk; let tracked bemp; }
             let peeked = {
-                proof_with! { Tracked(&mut bc_view) => (Tracked(bpk), Tracked(bemp)) }
+                proof_with! { Tracked(&mut bc_view), Tracked(None) => (Tracked(bpk), Tracked(bemp), _) }
                 bcons.peek()
             };
             proof! {
@@ -583,7 +583,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
         }
         proof_decl! { let ghost bcons1 = bcons; let tracked bdeq; let tracked _bemp2; }
         let polled = {
-            proof_with! { Tracked(&mut bc_view) => (Tracked(bdeq), Tracked(_bemp2), _, _) }
+            proof_with! { Tracked(&mut bc_view), Tracked(None) => (Tracked(bdeq), Tracked(_bemp2), _, _, _) }
             bcons.poll()
         };
         proof! {
@@ -648,7 +648,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
     {
         proof_decl! { let tracked ppk; let tracked pemp; }
         let peeked = {
-            proof_with! { Tracked(&mut pc_view) => (Tracked(ppk), Tracked(pemp)) }
+            proof_with! { Tracked(&mut pc_view), Tracked(None) => (Tracked(ppk), Tracked(pemp), _) }
             pcons.peek()
         };
         proof! {
@@ -670,7 +670,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
         let tracked _pemp2;
     }
     let got0 = {
-        proof_with! { Tracked(&mut pc_view) => (Tracked(pdeq0), Tracked(_pemp2), _, _) }
+        proof_with! { Tracked(&mut pc_view), Tracked(None) => (Tracked(pdeq0), Tracked(_pemp2), _, _, _) }
         pcons.poll()
     };
     proof! {
@@ -726,7 +726,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
     // 3. Checkout via Queue::new + try_consumer + attach_spsc_from_queue.
     proof_decl! { let tracked _gbirth; }
     let gqueue = {
-        proof_with! { => Tracked(_gbirth) }
+        proof_with! { Ghost(false) => (Tracked(_gbirth), _) }
         SpscQueue::<u64>::new(2)
     };
     proof_decl! { let tracked mut v = ViewSeen::new(); }
@@ -739,7 +739,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
         proof! { c_handle.attach_spsc_from_queue(&gqueue, v@); }
         proof_decl! { let tracked _r; let tracked _e; }
         let _ = {
-            proof_with! { Tracked(&mut v) => (Tracked(_r), Tracked(_e), _, _) }
+            proof_with! { Tracked(&mut v), Tracked(None) => (Tracked(_r), Tracked(_e), _, _, _) }
             c_handle.poll()
         };
         proof! { assert(c_handle.droppable(v@)); }
@@ -989,7 +989,7 @@ fn drain_to_all_verified_sinks_and_refusal_rollback() {
         let tracked dst_emp;
     }
     let dst_popped = {
-        proof_with! { Tracked(&mut joined_view) => (Tracked(dst_deq), Tracked(dst_emp), _, _) }
+        proof_with! { Tracked(&mut joined_view), Tracked(None) => (Tracked(dst_deq), Tracked(dst_emp), _, _, _) }
         dst_cons.poll()
     };
     proof! {
@@ -1074,7 +1074,7 @@ fn drain_to_all_verified_sinks_and_refusal_rollback() {
         let tracked _after_ref_emp;
     }
     let popped = {
-        proof_with! { Tracked(&mut joined_view) => (Tracked(after_ref_deq), Tracked(_after_ref_emp), _, _) }
+        proof_with! { Tracked(&mut joined_view), Tracked(None) => (Tracked(after_ref_deq), Tracked(_after_ref_emp), _, _, _) }
         consumer.poll()
     };
     proof! {
@@ -1158,7 +1158,7 @@ fn spsc_consumer_release_handoff_preserves_peeked_front() {
     {
         proof_decl! { let tracked pk0; let tracked emp0; }
         let peeked = {
-            proof_with! { Tracked(&mut c_view) => (Tracked(pk0), Tracked(emp0)) }
+            proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(pk0), Tracked(emp0), _) }
             consumer.peek()
         };
         proof! {
@@ -1211,7 +1211,7 @@ fn spsc_consumer_release_handoff_preserves_peeked_front() {
     }
     proof_decl! { let tracked deq; let tracked _emp; }
     let polled = {
-        proof_with! { Tracked(&mut c_view) => (Tracked(deq), Tracked(_emp), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(deq), Tracked(_emp), _, _, _) }
         c2.poll()
     };
     proof! {

@@ -280,7 +280,7 @@ proof fn open_consumer_entry_facts<T, S: SlotStorage<T>>(
 }
 
 #[verifier::spinoff_prover]
-proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
+pub(super) proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
     key: LiveKey<T, S>,
     tracked state: &LiveState<T, S>,
     tracked cursor: &ConsumerCursor<T, S>,
@@ -291,14 +291,15 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
         live_inv(key, *state),
         cursor.head_tok.id() == key.consumer_id,
         state.consumer_auth@ == cursor.head_tok@,
-        state.generations.contains_key(cursor.head_tok@.gen_stamp),
-        cursor.reader.id() == GenEntry::from_parts(state.generations[cursor.head_tok@.gen_stamp]).fixed@.key.reader,
+        state.generations.contains_key(cursor.head_tok@.gen_stamp) ==>
+            cursor.reader.id() == GenEntry::from_parts(state.generations[cursor.head_tok@.gen_stamp]).fixed@.key.reader,
         cursor.reader@.hold == Hold::Free,
         before.contains(cursor.reader@.floor),
         observations::pub_issued(*pr, key.pub_log),
         pr.1@.0 == cursor.head_tok@.gen_consumed,
         before.contains(pr.1@.4),
     ensures
+        state.generations.contains_key(cursor.head_tok@.gen_stamp),
         ({
             let g = cursor.head_tok@.gen_stamp;
             let consumed = cursor.head_tok@.gen_consumed;
@@ -307,7 +308,16 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
             &&& eg.life.is_some()
             &&& ({
                 let life = Life::from_parts(eg.life.unwrap());
-                &&& (life.frozen == Some(consumed) ==> (eg.link_handoff matches Some(lh) ==> FrozenLinkHandoff::from_parts(lh).next_gen == pr.1@.1))
+                &&& (life.frozen == Some(consumed) ==> {
+                    &&& eg.link_handoff matches Some(parts)
+                    &&& eg.link_word matches Some(lw)
+                    &&& ({
+                        let handoff = FrozenLinkHandoff::from_parts(parts);
+                        &&& handoff.next_gen == pr.1@.1
+                        &&& lw.get_timestamp(before) matches Some(f)
+                            && handoff.publication@.receipt().timestamp <= f
+                    })
+                })
                 &&& (life.frozen != Some(consumed) ==> {
                     let full = life.with_link_word(eg.link_point@);
                     &&& g == pr.1@.1
@@ -326,11 +336,27 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
     reveal(gen_entry_valid_fields);
     let ghost g = cursor.head_tok@.gen_stamp;
     let ghost consumed = cursor.head_tok@.gen_consumed;
+    observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, pr, state.pub_table@);
+    // A staged successor starts after every existing publication.
+    if !state.generations.contains_key(g) {
+        let active = state.ledger@.generation_at(state.tails@.tip());
+        let gp = pr.1@.1;
+        assert(state.generations.contains_key(gp));
+        assert(gen_entry_valid(key, *state, gp));
+        assert(gp <= active < g);
+        let published = GenEntry::from_parts(state.generations[gp]);
+        assert(published.retired.is_some());
+        assert(consumed < gen_frozen(published).unwrap());
+        assert(gen_frozen(GenEntry::from_parts(state.generations[active])) == Some(consumed));
+        if gp < active {
+            assert(gen_frozen(published).unwrap() <= GenEntry::from_parts(state.generations[active]).fixed@.key.first);
+        }
+        assert(false);
+    }
     let ghost eg = GenEntry::from_parts(state.generations[g]);
     assert(gen_entry_valid(key, *state, g));
     let ghost life = Life::from_parts(eg.life.unwrap());
     let ghost slot = eg.fixed@.key.index(consumed);
-    observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, pr, state.pub_table@);
     assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()));
     let ghost (g_pr, _, it, pv) = state.pub_table@[consumed];
     assert(g_pr == pr.1@.1 && it == pr.1@.3 && pv == pr.1@.4);
@@ -355,6 +381,8 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
             assert(false);
         }
         assert(g < g_pr);
+        assert(g < state.ledger@.generation_at(state.tails@.tip()));
+        assert(eg.link_handoff.is_some());
         if let Some(lh_p) = eg.link_handoff {
             let ghost g_next = FrozenLinkHandoff::from_parts(lh_p).next_gen;
             assert(g < state.ledger@.generation_at(state.tails@.tip()));
@@ -368,6 +396,11 @@ proof fn open_pub_hint_facts<T, S: SlotStorage<T>>(
                 assert(false);
             }
             assert(g_next == g_pr);
+            let grant = Life::from_parts(eg_next.life.unwrap()).marks[consumed]@.granted;
+            let msg = FrozenLinkHandoff::from_parts(lh_p).publication@.receipt().message_view;
+            ThreadView::contains_trans(before, pv, grant);
+            ThreadView::contains_trans(before, grant, msg);
+            eg.link_word.unwrap().get_timestamp_monotonic(before, msg);
         }
     } else {
         if g < g_pr {

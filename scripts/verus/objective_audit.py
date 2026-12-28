@@ -48,6 +48,9 @@ CORE_STORAGE_TYPES = {
         "<u64,crate::queues::chunk::TaggedSlot<u64>,crate::queues::chunk::Chunk<u64,crate::queues::chunk::TaggedSlot<u64>>>",
     "euhedral_data_structures::queues::chunk::unified_consumer::proof_types::UnifiedObserveOut":
         "<u64,crate::queues::chunk::TaggedSlot<u64>,crate::queues::chunk::Chunk<u64,crate::queues::chunk::TaggedSlot<u64>>>",
+    "euhedral_data_structures::queues::queue::role_types::batch_state::McBatchState":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::consumer_claim::McIdle": "",
     "euhedral_data_structures::queues::core::assembly::activation::BoundedStart":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::activation::GrowingDetached":
