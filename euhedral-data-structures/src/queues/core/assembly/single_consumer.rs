@@ -52,7 +52,7 @@ use crate::queues::queue::sink::{SinkSpec, TransferTrace, sink_transferred};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
     ConsumerCursor as MpConsumerCursor, ConsumerHeadState, ConsumerHeadTok, HeadRead, LiveOptInv,
-    mp_entry_right_monotonic,
+    clone_publication, mp_entry_right_monotonic, visible_at,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt, StartBound};
@@ -1056,6 +1056,19 @@ trait ScDrainSlotAttempt<T, S: SlotStorage<T>> {
             },
             !(core.consumer_mode() is LiveMp) ==> old(mp_receipts).dom().is_empty(),
         ensures
+            core.consumer_mode() is LiveMp && old(active).mp.unwrap().cursor.visible_front(
+                core.mp_live_shared().constant(), old(view)@,
+            ) ==> res.0 != 3u8 && (res.0 == 0u8 ==> final(active).mp.unwrap().cursor.visible_front(
+                core.mp_live_shared().constant(), final(view)@,
+            )),
+            core.consumer_mode() is LiveMp && res.0 == 3u8 ==> {
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(core.mp_live_shared().constant())
+                &&& read.position() == orig_published + *old(total) as int
+                &&& read.observed_from() == old(view)@
+                &&& read.observed_at() == final(view)@
+            },
             final(view)@.contains(old(view)@),
             final(head_cursor).valid(),
             final(head_cursor).at(*final(head)),
@@ -1448,6 +1461,16 @@ trait ScDrainStep<T, S: SlotStorage<T>> {
             },
             !(core.consumer_mode() is LiveMp) ==> old(mp_receipts).dom().is_empty(),
         ensures
+            core.consumer_mode() is LiveMp && res.1@ is Empty ==> {
+                let key = core.mp_live_shared().constant();
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& !old(active).mp.unwrap().cursor.visible_front(key, old(view)@)
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(key)
+                &&& read.position() == orig_published + *old(total) as int
+                &&& read.observed_from().contains(old(view)@)
+                &&& read.observed_at() == final(view)@
+            },
             final(view)@.contains(old(view)@),
             final(head_cursor).valid(),
             final(head_cursor).at(*final(head)),
@@ -2918,7 +2941,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[verus_spec(total =>
         with Tracked(active): Tracked<&mut UnifiedActiveFront<T, S>>,
             Tracked(reader): Tracked<&mut Option<PhysicalReader>>,
-            Tracked(view): Tracked<&mut ViewSeen>
+            Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(prefix): Tracked<Option<&Map<int, PubReceipt<T>>>>
             -> out: (
                 Tracked<Map<int, SpscClaimed<S>>>,
                 Ghost<SpscDrainTrace<T, F, G>>,
@@ -2937,6 +2961,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
         ensures
+            self.consumer_mode() is LiveMp && total < limit && out.1@.checked.len() == total as int ==> {
+                let key = self.mp_live_shared().constant();
+                let pos = unified_front_ticket(self, *old(active), *old(reader)) + total as int;
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& !visible_at(prefix, key, pos, old(view)@)
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(key)
+                &&& read.position() == pos
+                &&& read.observed_from().contains(old(view)@)
+                &&& final(view)@.contains(read.observed_at())
+            },
             final(view)@.contains(old(view)@),
             unified_consumer_active(self, *final(active), *final(reader), final(view)@, false),
             total <= limit,
@@ -3221,6 +3256,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         &&& !reader.unwrap()@.republished
                     },
                 ensures
+                    mode is LiveMp && total < limit && checked.len() == total as int ==> {
+                        let key = self.mp_live_shared().constant();
+                        let cursor = active.mp.unwrap().cursor;
+                        &&& !visible_at(prefix, key, orig_pub + total as int, orig_view)
+                        &&& cursor.vacancy matches Some(read)
+                        &&& read.observed(key)
+                        &&& read.position() == orig_pub + total as int
+                        &&& read.observed_from().contains(orig_view)
+                        &&& read.observed_at() == view@
+                    },
                     (mode is Spsc) ==> (empty_obs.is_some() <==> (total < limit && checked.len() == total as int)),
                     !(mode is Spsc) ==> empty_obs.is_none(),
                     (limit > 0 && orig_front_ready) ==> (total > 0 || checked.len() == 1),
@@ -3228,6 +3273,22 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 decreases limit - total,
             {
                 let ghost iter_view = view@;
+                proof {
+                    if mode is LiveMp {
+                        let key = self.mp_live_shared().constant();
+                        let pos = orig_pub + total as int;
+                        if visible_at(prefix, key, pos, orig_view) {
+                            let tracked proto = self.borrow_mp_protocol();
+                            let tracked entries = prefix.tracked_unwrap();
+                            let tracked pr = clone_publication(
+                                proto.shared.borrow(), create_open_invariant_credit(), entries.tracked_borrow(pos),
+                            );
+                            ThreadView::contains_trans(view@, orig_view, pr.1@.4);
+                            active.mp.tracked_borrow_mut().cursor.expected = Some(pr);
+                            assert(active.mp.unwrap().cursor.visible_front(key, view@));
+                        }
+                    }
+                }
                 let ghost iter_total = total;
                 // SAFETY: The sole consumer owns the active cursor.
                 let (more, _step, _step_empty) = unsafe {
@@ -3247,6 +3308,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     }
                     match _step@ {
                         DrainStep::Empty => {
+                            if mode is LiveMp {
+                                let read = active.mp.unwrap().cursor.vacancy.unwrap();
+                                ThreadView::contains_trans(read.observed_from(), iter_view, orig_view);
+                            }
                             if mode is Spsc {
                                 let tracked e = _step_empty.get().tracked_unwrap();
                                 ThreadView::contains_trans(e.observed_from(), iter_view, orig_view);
@@ -3302,10 +3367,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     mp_cursor_before_finish = Some(cursor);
                     mp_held_saved = held;
                     let tracked MpConsumerCursor {
-                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _, vacancy: _,
+                        head_tok, share, reader: mp_rd, entry, give, head_chunk, gen_receipt, expected: _, vacancy,
                     } = cursor;
                     mp_tok_opt = Some(head_tok);
-                    mp_cursor_rest = Some((share, mp_rd, entry, give, head_chunk, gen_receipt));
+                    mp_cursor_rest = Some((share, mp_rd, entry, give, head_chunk, gen_receipt, vacancy));
                 }
                 ConsumerMode::BoundedMp => {}
             }
@@ -3361,10 +3426,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 }
                 ConsumerMode::LiveMp => {
                     let tracked hr = head_read_opt.tracked_unwrap();
-                    let tracked (share, mp_rd, entry, give, head_chunk, gen_receipt) =
+                    let tracked (share, mp_rd, entry, give, head_chunk, gen_receipt, vacancy) =
                         mp_cursor_rest.tracked_unwrap();
                     let tracked new_cur = MpConsumerCursor {
-                        head_tok: mp_tok_opt.tracked_unwrap(), expected: None, vacancy: None,
+                        head_tok: mp_tok_opt.tracked_unwrap(), expected: None, vacancy,
                         share, reader: mp_rd, entry, give, head_chunk, gen_receipt,
                     };
                     mp_cursor_after_head_commit(
@@ -3916,6 +3981,8 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
             let tracked claims = _claims.get();
             let tracked mp_receipts = _mp_receipts.get();
             let ghost orig_pub = _orig_published@;
+            let ghost visible = core.consumer_mode() is LiveMp
+                && active.mp.unwrap().cursor.visible_front(core.mp_live_shared().constant(), view@);
             let ghost start_view = view@;
             let ghost start_head = *head;
             let ghost start_total = *total;
@@ -3935,6 +4002,8 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
         verus_exec_expr! {
             loop
                 invariant_except_break
+                    visible ==> core.consumer_mode() is LiveMp
+                        && active.mp.unwrap().cursor.visible_front(core.mp_live_shared().constant(), view@),
                     *head == start_head,
                     *total == start_total,
                     *consume == start_consume,
@@ -4037,6 +4106,15 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
                         && !unified_held_some(core, *active)
                         && !unified_front_ready(core, *active, *reader),
                     !result.0 ==> *total == start_total,
+                    core.consumer_mode() is LiveMp && result.1@ is Empty ==> {
+                        let cursor = active.mp.unwrap().cursor;
+                        &&& !visible
+                        &&& cursor.vacancy matches Some(read)
+                        &&& read.observed(core.mp_live_shared().constant())
+                        &&& read.position() == orig_pub + *total as int
+                        &&& read.observed_from().contains(start_view)
+                        &&& read.observed_at() == view@
+                    },
                     start_front_ready ==> !(result.1@ is Empty),
                     result.1@ is Empty ==> {
                         &&& *consume == start_consume
@@ -5810,6 +5888,9 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
                         });
                     } else {
                         let tracked fcur = out_mp_cursor.tracked_unwrap();
+                        if fcur.expected.is_some() && iter_view.contains(fcur.expected.unwrap().1@.4) {
+                            ThreadView::contains_trans(view@, iter_view, fcur.expected.unwrap().1@.4);
+                        }
                         active.mp = Some(MpActiveFront {
                             cursor: fcur,
                             held: None,

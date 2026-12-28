@@ -1,7 +1,7 @@
 // verus: proven
 //! The slot ledger in the objective pairs accepted by a shared invariant.
 
-use super::life::{Life, LifeKey, Mark, Reader};
+use super::life::{Life, LifeKey, Mark, Reader, SlotRight};
 use super::tickets::{Ticket, TicketInstance, TicketNext};
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use vstd::invariant::InvariantPredicate;
@@ -65,6 +65,35 @@ impl<R, E, V> Life<R, E, V> {
     pub(in crate::queues) closed spec fn from_parts(parts: LifeParts<R, E, V>) -> Self {
         let ((snapshot, (next, tickets)), ((reader, (marks, shelved)), ((records, links), (vacant, points)))) = parts;
         Self { next, tickets, reader, marks, shelved, records, links, vacant, points, ..snapshot@ }
+    }
+
+    /// A grant that is still held names a claimed slot in this generation.
+    pub(in crate::queues) proof fn pending_in_parts(
+        tracked parts: &LifeParts<R, E, V>,
+        tracked instance: &TicketInstance,
+        tracked right: &SlotRight,
+        link: Option<AtomicPointsTo<V>>,
+    )
+        requires
+            Self::from_parts(*parts).valid_with_link(link),
+            Self::from_parts(*parts).instance == *instance,
+            right.ticket.instance_id() == instance.id(),
+        ensures ({
+            let life = Self::from_parts(*parts);
+            &&& life.key.first <= right.position < life.end
+            &&& life.marks.contains_key(right.position)
+            &&& life.state(right.position) is Claimed
+        }),
+    {
+        use_type_invariant(right);
+        let ghost p = right.position;
+        let ghost full = Self::from_parts(*parts).with_link_word(link);
+        assert(full.valid());
+        instance.in_range(right.ticket.element(), &parts.0.1.0, &right.ticket);
+        assert(full.tickets.contains_key(p));
+        let tracked ticket = parts.0.1.1.tracked_borrow(p);
+        instance.agrees(right.ticket.element(), ticket.element(), &right.ticket, ticket);
+        parts.1.0.1.0.tracked_borrow(p).agree(&right.mark);
     }
 
     pub(in crate::queues) proof fn borrow_reader_parts(tracked parts: &LifeParts<R, E, V>)

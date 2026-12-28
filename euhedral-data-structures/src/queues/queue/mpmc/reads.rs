@@ -2,8 +2,10 @@
 //! Observations made at a multi-producer queue's consumer position.
 
 use super::{Consumer, Multi, SlotStorage};
+use super::{MpOfferReceipt, Role};
 use crate::queues::chunk::mp_consumer_window::MpVacancy;
 use crate::queues::consumer_claim::FlagRefused;
+use crate::queues::sp_access::verus::multi_producer::live::{clone_publication, visible_at};
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;
@@ -11,6 +13,61 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use group_thread_view_axioms;
+
+/// Publication receipts indexed by the winning reservation position.
+#[verifier::reject_recursive_types(T)]
+pub tracked struct MpPublications<T> {
+    pub(in crate::queues::queue) tracked entries: Map<int, PubReceipt<T>>,
+}
+
+impl<T> MpPublications<T> {
+    pub proof fn empty() -> (tracked out: Self) {
+        Self { entries: Map::tracked_empty() }
+    }
+
+    pub closed spec fn visible<C: Role, S: SlotStorage<T>>(
+        &self, consumer: &Consumer<T, C, S>, pos: int, view: ThreadView,
+    ) -> bool {
+        visible_at(Some(&self.entries), consumer.arc().mp_live_shared().constant(), pos, view)
+    }
+
+    pub closed spec fn item(&self, pos: int) -> Option<T> {
+        if self.entries.contains_key(pos) { Some(self.entries[pos].1@.3) } else { None }
+    }
+
+    pub(in crate::queues::queue) proof fn expose_visibility<C: Role, S: SlotStorage<T>>(
+        &self, consumer: &Consumer<T, C, S>, pos: int, view: ThreadView,
+    )
+        ensures
+            self.item(pos) == if self.entries.contains_key(pos) { Some(self.entries[pos].1@.3) } else { None },
+            self.visible(consumer, pos, view)
+                == visible_at(Some(&self.entries), consumer.arc().mp_live_shared().constant(), pos, view),
+    {}
+
+    /// Retains a receipt without consuming the offer used for later FIFO comparisons.
+    pub proof fn include<C: Role, S: SlotStorage<T>>(
+        tracked &mut self, tracked credit: vstd::invariant::OpenInvariantCredit,
+        tracked consumer: &Consumer<T, C, S>,
+        tracked offer: &MpOfferReceipt<T, S>, view: ThreadView,
+    )
+        requires offer.visible_to(consumer, view),
+        ensures
+            final(self).visible(consumer, offer.slot_position(), view),
+            final(self).item(offer.slot_position()) == offer.item(),
+            forall |pos: int| pos != offer.slot_position() ==> #[trigger] final(self).item(pos) == old(self).item(pos),
+            forall |pos: int| #[trigger] old(self).visible(consumer, pos, view)
+                ==> final(self).visible(consumer, pos, view),
+        opens_invariants any
+    {
+        offer.expose_visible(consumer, view);
+        consumer.bind_arc();
+        let tracked proto = consumer.core.borrow_mp_protocol();
+        let tracked pr = clone_publication(
+            proto.shared.borrow(), credit, offer.pub_receipt.tracked_borrow(),
+        );
+        self.entries.tracked_insert(offer.slot_position(), pr);
+    }
+}
 
 /// One front observation. A refused attempt has no position. A successful claim
 /// identifies the observed ticket and carries either its publication or its vacant read.
@@ -23,6 +80,38 @@ pub tracked struct MpRead<T, S: SlotStorage<T>> {
 }
 
 impl<T, S: SlotStorage<T>> MpRead<T, S> {
+    pub(super) proof fn expose_stop<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, start: ThreadView, after: ThreadView,
+    )
+        requires
+            self.issued_for(consumer, start, after),
+            start.contains(before),
+            self.item().is_none(),
+        ensures self.stopped_during(consumer, before, after),
+    {}
+
+    /// A short batch can see a claimed consumer, or an unpublished slot.
+    pub closed spec fn stopped_during<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        &&& self.item().is_none()
+        &&& self.busy() == self.position().is_none()
+        &&& self.busy() != self.unavailable()
+        &&& exists |start: ThreadView| start.contains(before)
+            && #[trigger] self.issued_for(consumer, start, after)
+    }
+
+    pub(in crate::queues) proof fn publication<'a, C: Role>(
+        tracked &'a self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    ) -> (tracked publication: &'a PubReceipt<T>)
+        requires self.issued_for(consumer, before, after), self.item().is_some(),
+        ensures
+            self.position() == Some(publication.1@.0),
+            observations::pub_issued(*publication, consumer.arc().mp_live_shared().constant().pub_log),
+    {
+        self.published.tracked_borrow()
+    }
+
     pub closed spec fn busy(&self) -> bool { self.refused.is_some() }
 
     pub closed spec fn unavailable(&self) -> bool { self.vacant.is_some() }
@@ -39,14 +128,14 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
 
     /// A failed claim observed a held flag. An empty read is an Acquire of
     /// the vacant word in the active generation at this logical head.
-    pub closed spec fn issued_for(
-        &self, consumer: &Consumer<T, Multi, S>, before: ThreadView, after: ThreadView,
+    pub closed spec fn issued_for<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
     ) -> bool {
         self.valid_observation(consumer, before, after)
     }
 
-    pub(super) open spec fn valid_observation(
-        &self, consumer: &Consumer<T, Multi, S>, before: ThreadView, after: ThreadView,
+    pub(super) open spec fn valid_observation<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
     ) -> bool {
         let core = consumer.arc();
         let key = core.mp_live_shared().constant();
@@ -58,6 +147,26 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
             && read.observed_from().contains(before) && after.contains(read.observed_at()))
         &&& (self.published matches Some(entry) ==> observations::pub_issued(entry, key.pub_log))
     }
+
+    pub(in crate::queues::queue) proof fn single<C: Role>(
+        consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView, pos: int,
+        tracked vacant: Option<MpVacancy<T, S>>, tracked published: Option<PubReceipt<T>>,
+    ) -> (tracked read: Self)
+        requires
+            consumer.arc().mp_attached(),
+            vacant.is_some() == published.is_none(),
+            vacant matches Some(v) ==> v.observed(consumer.arc().mp_live_shared().constant())
+                && v.position() == pos && v.observed_from().contains(before) && after.contains(v.observed_at()),
+            published matches Some(pr) ==> observations::pub_issued(pr, consumer.arc().mp_live_shared().constant().pub_log)
+                && pr.1@.0 == pos,
+        ensures
+            read.issued_for(consumer, before, after), !read.busy(), read.position() == Some(pos),
+            read.unavailable() == vacant.is_some(),
+            read.item() == if let Some(pr) = published { Some(pr.1@.3) } else { None },
+    {
+        Self { refused: None, vacant, published }
+    }
+
 
     pub(super) proof fn expose(
         &self, consumer: &Consumer<T, Multi, S>, before: ThreadView, after: ThreadView,

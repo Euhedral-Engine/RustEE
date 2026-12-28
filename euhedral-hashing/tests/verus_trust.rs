@@ -126,6 +126,43 @@ struct Checked {
     lists: BTreeMap<String, String>,
 }
 
+const QUEUE_CORE: &str = "euhedral-data-structures/src/queues/core.rs";
+const PENDING_CLIENT: &str = "euhedral-data-structures/tests/unit/queues/core/pending.rs";
+const PENDING_MOUNT: &str =
+    "#[cfg(verus_keep_ghost)]\n#[path = \"../../tests/unit/queues/core/pending.rs\"]\nmod pending;";
+
+#[derive(Clone, Copy)]
+struct TestMounts {
+    unit_test_line: Option<usize>,
+    pending_path_token: Option<usize>,
+}
+
+/// Check the literal as well as the token position because tokenization drops string contents.
+fn pending_mount(source: &Source, body: &[Token], sources: &[Source]) -> Option<usize> {
+    if source.path != QUEUE_CORE || label(&source.text).0 != Label::Proven {
+        return None;
+    }
+    let mut clients = sources.iter().filter(|s| s.path == PENDING_CLIENT);
+    let client = clients.next()?;
+    if clients.next().is_some() || label(&client.text).0 != Label::Proven {
+        return None;
+    }
+    let mount = tokens(PENDING_MOUNT);
+    let start = rules::unconditional_item_start(body, &mount)?;
+    let line = body[start].line;
+    let exact = source
+        .text
+        .lines()
+        .skip(line - 1)
+        .take(3)
+        .eq(PENDING_MOUNT.lines());
+    if !exact || !rules::unconditional_private_module(body, PENDING_MOUNT) {
+        return None;
+    }
+    let offset = mount.iter().position(|token| token.text == "path")?;
+    Some(start + offset)
+}
+
 /// Checks `sources` against their labels and the manifests (`manifests`: (member, text) for every member) against the
 /// crate rule, and renders the file lists.
 fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]) -> Checked {
@@ -148,13 +185,29 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             tokens,
         ));
         lines.extend(sync_trust_problems(&source.path, tokens));
+        let pending_path_token = if source.path == QUEUE_CORE {
+            let mount = pending_mount(source, tokens, sources);
+            if mount.is_none() {
+                lines.push((
+                    1,
+                    "queue reservation client must be mounted exactly once with its proven label"
+                        .to_owned(),
+                ));
+            }
+            mount
+        } else {
+            None
+        };
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,
                 tokens,
                 is_ghost_only(&source.path, &ghost),
                 !source.path.starts_with(VSTD_EXEMPT),
-                unit_test_mount(source),
+                Some(TestMounts {
+                    unit_test_line: unit_test_mount(source),
+                    pending_path_token,
+                }),
             )),
             Label::Plain => lines.extend(plain_problems(tokens)),
             Label::Trusted => {}
@@ -508,6 +561,61 @@ fn the_committed_file_lists_match_the_labels() {
 const PROVEN: &str = concat!("// verus", ": proven\n");
 const TRUSTED: &str = concat!("// verus", ": trusted\n");
 const MANIFEST: &str = "[package]\nname = \"c\"\n[dependencies]\nvstd = \"=1.0.0\"\n";
+
+#[test]
+fn the_queue_reservation_client_keeps_its_private_proven_mount() {
+    let checked = |path: &str, body: &str, client: Option<&str>| {
+        let member = "euhedral-data-structures".to_owned();
+        let mut sources = vec![Source {
+            path: path.to_owned(),
+            member: member.clone(),
+            text: format!("{PROVEN}{body}"),
+        }];
+        if let Some(text) = client {
+            sources.push(Source {
+                path: PENDING_CLIENT.to_owned(),
+                member: member.clone(),
+                text: text.to_owned(),
+            });
+        }
+        check("", &[(member, MANIFEST.to_owned())], &sources).problems
+    };
+    let clean = checked(QUEUE_CORE, PENDING_MOUNT, Some(PROVEN));
+    assert!(
+        !names(&clean, "reservation client") && !names(&clean, "other source"),
+        "{clean:?}"
+    );
+    for changed in [
+        PENDING_MOUNT.replace("mod pending", "mod renamed"),
+        PENDING_MOUNT.replace("mod pending", "pub mod pending"),
+        PENDING_MOUNT.replace("pending.rs", "other.rs"),
+        PENDING_MOUNT.replace("verus_keep_ghost", "test"),
+        PENDING_MOUNT.replace("#[cfg(verus_keep_ghost)]\n", ""),
+        format!("mod inner {{\n{PENDING_MOUNT}\n}}"),
+        format!("{PENDING_MOUNT}\n{PENDING_MOUNT}"),
+        String::new(),
+    ] {
+        let problems = checked(QUEUE_CORE, &changed, Some(PROVEN));
+        assert!(
+            names(&problems, "reservation client"),
+            "{changed}: {problems:?}"
+        );
+    }
+    for client in [None, Some(TRUSTED), Some("")] {
+        assert!(names(
+            &checked(QUEUE_CORE, PENDING_MOUNT, client),
+            "reservation client"
+        ));
+    }
+    assert!(names(
+        &checked(
+            "euhedral-data-structures/src/queues/other.rs",
+            PENDING_MOUNT,
+            Some(PROVEN)
+        ),
+        "other source"
+    ));
+}
 
 /// The problems of a one-crate workspace `c` with `manifest` and `files` (path below `c/`, text).
 fn problems_of(root_manifest: &str, manifest: &str, files: &[(&str, &str)]) -> Vec<String> {

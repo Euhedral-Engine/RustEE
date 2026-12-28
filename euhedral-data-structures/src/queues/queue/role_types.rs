@@ -1,6 +1,8 @@
 // verus: proven
 //! Public queue and handle representations with the actual shared Core.
 
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) mod batch_state;
 mod bounded_consume;
 mod bounded_offer;
 mod bounded_peek;
@@ -13,9 +15,9 @@ mod single_producer;
 mod spsc_drain;
 
 use crate::queues::consumer_claim::{McClaimAttempt, McIdle};
-pub(in crate::queues) use multi_producer::MpSinkAttachment;
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues) use multi_producer::session::McBatchState;
+pub(in crate::queues) use batch_state::McBatchState;
+pub(in crate::queues) use multi_producer::MpSinkAttachment;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use multi_producer::session::MpSinkAttachment as RawMpSinkAttachment;
 #[cfg(verus_keep_ghost)]

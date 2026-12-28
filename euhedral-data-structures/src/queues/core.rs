@@ -310,6 +310,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/core/pending.rs"]
+mod pending;
+
 #[cfg(test)]
 #[path = "../../tests/unit/queues/core.rs"]
 mod tests;

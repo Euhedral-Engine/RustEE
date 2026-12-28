@@ -99,7 +99,7 @@ pub(in crate::queues) mod erased_queue_types {
     use core::marker::PhantomData;
 
     pub(in crate::queues) type UnifiedActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
-    pub(in crate::queues) type ErasedMcBatchState = ();
+    pub(in crate::queues) type ErasedMcBatchState<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type MpSinkAttachment<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedRecyclerRing<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedCoreMpProtocol<T, S> = PhantomData<fn() -> (T, S)>;
@@ -130,9 +130,9 @@ pub use partitioned::{
 pub use partitioned::{PartitionedMpAccess, PartitionedMpHeads};
 pub use plain_queue::PlainQueue;
 #[cfg(verus_keep_ghost)]
-pub use queue::MpRead;
-#[cfg(verus_keep_ghost)]
 pub use queue::consumer_claims::ClearReceipt;
+#[cfg(verus_keep_ghost)]
+pub use queue::{MpPublications, MpRead};
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/actual_arc_role_control.rs"]
 mod actual_arc_role_control;
@@ -200,6 +200,10 @@ const _: fn() = || {
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
         crate::queues::chunk::Chunk<u64, crate::queues::chunk::TaggedSlot<u64>>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::queue::role_types::batch_state::McBatchState<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::consumer_claim::McIdle as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::BoundedStart<

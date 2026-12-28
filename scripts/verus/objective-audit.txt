@@ -301,6 +301,7 @@ euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs DrainHis
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs PrefixDrain objective
 euhedral-data-structures/src/queues/queue/consumer_claims.rs ClearReceipt objective
+euhedral-data-structures/src/queues/queue/mpmc/reads.rs MpPublications objective
 euhedral-data-structures/src/queues/queue/mpmc/reads.rs MpRead objective
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Claim contains-negative
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Progress objective
@@ -756,7 +757,7 @@ euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs MpActiveFront c
 euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs MpConsumerParkKey objective
 euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs MpStartBundle contains-negative
 euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs UnifiedActiveFront contains-negative
-euhedral-data-structures/src/queues/queue/role_types/multi_producer/session.rs McBatchState objective
+euhedral-data-structures/src/queues/queue/role_types/batch_state.rs McBatchState contains-negative
 euhedral-data-structures/src/queues/queue/role_types/multi_producer/session.rs MpDequeue objective
 euhedral-data-structures/src/queues/queue/role_types/multi_producer/session.rs MpSinkAttachment objective
 euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live.rs LiveShared objective

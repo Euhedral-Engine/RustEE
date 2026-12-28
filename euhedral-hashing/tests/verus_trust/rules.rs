@@ -10,6 +10,7 @@
 //!
 //! A trusted file may hold anything.
 
+use super::TestMounts;
 use super::head_release;
 use super::sha256::sha256;
 use super::tokens::{Token, is_ident_start};
@@ -212,8 +213,9 @@ pub(super) fn proven_problems(
     tokens: &[Token],
     ghost_only: bool,
     listed_vstd: bool,
-    unit_test_mount: Option<usize>,
+    mounts: Option<TestMounts>,
 ) -> Vec<(usize, String)> {
+    let unit_test_mount = mounts.and_then(|m| m.unit_test_line);
     let text = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
@@ -413,7 +415,8 @@ pub(super) fn proven_problems(
         } else if (name == "path"
             && before(at, 1) == "["
             && text(at + 1) == "="
-            && unit_test_mount.map(|line| line + 1) != Some(token.line))
+            && unit_test_mount.map(|line| line + 1) != Some(token.line)
+            && mounts.and_then(|m| m.pending_path_token) != Some(at))
             || (name.starts_with("include") && text(at + 1) == "!")
         {
             add(

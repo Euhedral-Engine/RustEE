@@ -20,7 +20,8 @@ use crate::queues::sp_access::verus::multi_producer::live::{
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
     head_bound_order as live_head_bound_order, head_read_budget_upper_bound,
-    leave_observer as live_leave_observer, reclaim_observer_share as live_reclaim_observer_share,
+    leave_observer as live_leave_observer, publication_budget_bound,
+    reclaim_observer_share as live_reclaim_observer_share,
     slide_cycle_floor_pair as live_slide_cycle_floor_pair,
     slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_budget_upper_bound,
 };
@@ -65,13 +66,6 @@ pub(in crate::queues) tracked struct MpSinkAttachment<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked budget: MpCycleBudget,
     pub(in crate::queues) tracked receipts: Map<int, MpOfferReceipt<T, S>>,
     pub(in crate::queues) ghost count: nat,
-}
-
-/// Erased cross-batch proof state threaded across multi-consumer `drain_while` lock acquisitions.
-pub(in crate::queues) tracked struct McBatchState {
-    pub(in crate::queues) tracked last_rel: Option<crate::queues::consumer_claim::FlagReleased>,
-    pub(in crate::queues) tracked mp_first_bound: Option<StartBound>,
-    pub(in crate::queues) tracked mp_last_read: Option<HeadRead>,
 }
 
 /// Renewable per-observation cycle budget for multi-producer claims and resizes.
@@ -1083,6 +1077,65 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, er);
     }
 
+    /// A peek or poll that saw an item used a position reserved by a producer.
+    pub proof fn read_position_budget_bound<C: Role>(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        consumer: &Consumer<T, C, S>, tracked head: &MpConsumerHead<T, S>,
+        tracked budget: &MpCycleBudget, tracked read: &crate::queues::MpRead<T, S>,
+        before: ThreadView, after: ThreadView,
+    )
+        requires
+            self.matches_consumer(consumer),
+            self.consumer_head_ready(head, before),
+            self.owns_budget(budget),
+            read.issued_for(consumer, before, after),
+            read.item().is_some(),
+        ensures
+            read.position().is_some(),
+            2 * (read.position().unwrap() + 1) <= head.cycle_floor()
+                + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int),
+        opens_invariants [self.namespace()]
+    {
+        let tracked pub_read = read.publication(consumer, before, after);
+        publication_budget_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, pub_read);
+    }
+
+    /// Bounds a reservation before the producer publishes its item.
+    pub(in crate::queues) proof fn reservation_budget_bound(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked head: &MpConsumerHead<T, S>, tracked budget: &MpCycleBudget,
+        tracked read: &TailRead, view: ThreadView,
+    )
+        requires
+            self.consumer_head_ready(head, view),
+            self.owns_budget(budget),
+            observations::issued(*read, self.shared@.constant().tail_reads),
+        ensures
+            read.1@.1 <= head.cycle_floor()
+                + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int),
+        opens_invariants [self.namespace()]
+    {
+        tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, read);
+    }
+
+    pub(in crate::queues) proof fn expose_consumer_publications<C: Role>(
+        &self, consumer: &Consumer<T, C, S>,
+    )
+        requires self.matches_consumer(consumer),
+        ensures
+            consumer.arc().mp_attached(),
+            consumer.arc().mp_live_shared().constant().pub_log == self.shared@.constant().pub_log,
+    {}
+
+    pub(in crate::queues) proof fn expose_dequeued_publication(
+        &self, deq: &MpDequeue<T, S>,
+    )
+        requires self.dequeued(deq),
+        ensures
+            observations::pub_issued(deq.receipt, self.shared@.constant().pub_log),
+            deq.receipt.1@.0 == deq.position(),
+    {}
+
     /// Bounds a head observation by the positions already reserved by producers.
     pub proof fn head_position_budget_bound(
         tracked &self,
@@ -1174,7 +1227,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         MpHeadObservation { inner: head_read, prior_bound: None }
     }
 
-    pub(super) proof fn open_producer_call(
+    pub(in crate::queues) proof fn open_producer_call(
         &self,
         producer: &Producer<T, Multi, S>,
         observer: &MpCycleObserver,
@@ -1200,7 +1253,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.shared@.constant().words.bounded() == self.is_bounded(),
     {}
 
-    pub(super) proof fn close_offer_call(
+    pub(in crate::queues) proof fn close_offer_call(
         &self,
         observer: &MpCycleObserver,
         budget: &MpCycleBudget,
@@ -1249,6 +1302,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             receipt.completed_at() == end_view,
             result.is_ok() ==> {
                 &&& self.published_offer(&receipt, item)
+                &&& receipt.slot_position() == published_pos(event.unwrap())
                 &&& 0 <= receipt.slot_position()
                 &&& receipt.item() == Some(item)
             },

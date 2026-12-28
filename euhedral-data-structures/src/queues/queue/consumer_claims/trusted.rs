@@ -248,7 +248,7 @@ impl<T, S: SlotStorage<T>> DiscardClaimed<T, S> for Consumer<T, Multi, S> {
         // SAFETY: the held claim keeps this caller the exclusive consumer throughout the drain.
         unsafe {
             proof_with! {
-                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view)
+                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(None)
                 => (_, _, _, _, _)
             }
             consumer

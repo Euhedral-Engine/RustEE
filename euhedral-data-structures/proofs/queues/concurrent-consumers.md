@@ -65,8 +65,8 @@ implicit Drop execution during unwinding remain trusted in
 A growing multi-producer queue can issue a [linear permission](../../src/queues/consumer_claim.rs)
 at construction. It names the consumer flag's free write and the head recorded
 at that write. While a caller holds the permission, every multi-consumer handle,
-including a clone, needs it to win a claim. Clear and shared drain need the
-shared permission instead. A caller can give up the linear permission once
+including a clone, needs it to win a claim. Clear requires the shared
+permission. A caller can give up the linear permission once
 to let every handle share access. Queues constructed for sharing start with
 that access.
 
@@ -89,6 +89,20 @@ offers, peeks at the first item and polls the first two items through different
 handles. The argument uses the returned positions, the caller's accumulated
 view and the linear permission. It then offers another item and shares
 consumption before draining.
+
+A drain can carry the same exclusive permission between batches. Each
+completed claim returns it at the next position. A shared drain can lose
+the next claim and return a shorter batch. For either mode, a short
+multi-producer drain records the failed claim, an observed vacancy, or a
+matching stop item. A caller can collect visible publication receipts by
+position. While the consumer has exclusive access, these receipts rule
+out a vacancy within that prefix and identify the first stop item.
+
+The [paused reservation](../../tests/unit/queues/core/pending.rs) keeps
+the first grant while a peer publishes the next item. The live grant and
+a publication for its position cannot coexist. Peek and poll return empty
+at zero, and drain takes nothing. Once the first producer publishes, that
+same consumer receives both items in reservation order.
 
 ## Single-consumer head
 
