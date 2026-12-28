@@ -110,9 +110,12 @@ updated cursor. If another callback is offered while the first is pending,
 registration observes the occupant, preserves its value and id, and
 returns the second value untouched. Neither registration invokes a runner.
 
-The first fire carries this same cursor through publication, claims the
-slot and runs exactly the callback identified by the cursor. The hook then
-supports ordinary shared calls. The client checks acceptance, refusal,
+The first fire and later shared calls use the same
+[fire operation](../../src/sync/completion_hook/registration.rs).
+The [swap](../../src/sync/completion_hook/fired.rs) that writes the
+fired flag also exchanges the exclusive proof permission for shared
+access. On that first call the cursor forces a successful claim. The
+shared delivery path runs exactly the callback the cursor identified. The client checks acceptance, refusal,
 the identity and unique run of the winner, and an empty repeat. This proof
 needs no assumption about a later snapshot. Distinct submissions can
 carry equal values.
