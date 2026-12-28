@@ -79,18 +79,26 @@ the supplied callback forward unchanged across misses. Queue-wide drains,
 polls and peeks can move to another partition after a miss while preserving
 FIFO in each partition.
 
-Queue-wide size is a saturating sum of sampled partition sizes. At rest it
-counts items up to that limit when each partition is within its
-[idle-size bounds](sizing-and-indexing.md#idle-queue-size). During concurrent activity, the samples can
-come from different times, and a nonzero sample can include an unpublished
-reservation. The emptiness report checks whether each size estimate is zero.
-The pool limit a partition reports is a proven read of the limit its recycler
-stores, which the constructors set to the requested value.
-Each partition uses the ordinary head and tail samples. The partition
-adapter records the returned number and queue identity. It currently
-discards the proof of the individual reads and supplies no idle rights.
-The aggregate proof therefore covers the sum of the reported values and
-the traversal order. It leaves the exact idle total open.
+Each visited partition contributes its actual head and tail observations
+and the view after both loads. The next visit starts in that view. A
+targeted query outside the configured range leaves the view unchanged.
+The total saturates at the largest `u64`, and an emptiness scan stops
+at the first nonzero sample. With activity on other threads these samples
+can describe different moments, even within one partition. A nonzero
+sample can include an unpublished reservation.
+
+A caller that holds [idle positions](sizing-and-indexing.md#idle-queue-size) within
+the distance bound for every partition gets the exact count at each
+visit. The aggregate is the same saturating sum of those counts. A
+targeted query needs evidence only for its selected partition. At startup
+the unspent reservation budgets suffice for the multi-producer queues.
+After an offer, the receipt names the actual publication, start view
+and completion view. The caller can combine that receipt with the
+selected single reader and the remaining reservation budget.
+
+The pool limit a partition reports is the value its recycler stores.
+The constructor sets that value to the requested limit.
+
 Readiness decisions in poll, peek and
 drain come from the selected consumer's actual operation.
 

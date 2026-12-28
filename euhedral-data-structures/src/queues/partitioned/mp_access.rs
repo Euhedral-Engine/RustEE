@@ -301,6 +301,7 @@ proof fn activate_mp_prefix<T, C: Role, S: SlotStorage<T>>(
                 &&& out.0.sessions[i].matches_queue(&queues[i])
                 &&& !out.0.sessions[i].is_bounded()
                 &&& out.0.sessions[i].window() == 2 * (queues[i].configured_ring_slots() as int - 1)
+                &&& out.0.sessions[i].window() <= 2 * MAX_SIZE
                 &&& out.0.sessions[i].owns_budget(&out.0.budgets[i])
                 &&& out.0.budgets[i].remaining() == (MP_TICKET_PERIOD - 1 - out.0.sessions[i].window()) as nat
                 &&& out.0.budgets[i].remaining() >= PartitionedMpAccess::<T, S>::initial_budget_floor()
@@ -387,6 +388,7 @@ proof fn activate_mp_prefix<T, C: Role, S: SlotStorage<T>>(
                 &&& access.sessions[i].matches_queue(&queues[i])
                 &&& !access.sessions[i].is_bounded()
                 &&& access.sessions[i].window() == 2 * (queues[i].configured_ring_slots() as int - 1)
+                &&& access.sessions[i].window() <= 2 * MAX_SIZE
                 &&& access.sessions[i].owns_budget(&access.budgets[i])
                 &&& access.budgets[i].remaining() == (MP_TICKET_PERIOD - 1 - access.sessions[i].window()) as nat
                 &&& access.budgets[i].remaining() >= PartitionedMpAccess::<T, S>::initial_budget_floor()
@@ -439,6 +441,7 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedQueue<T, Multi, C, S> {
                 &&& (#[trigger] out.0.budgets[i]).remaining()
                     == (MP_TICKET_PERIOD - 1 - out.0.sessions[i].window()) as nat
                 &&& out.0.budgets[i].remaining() >= 2
+                &&& out.0.sessions[i].tail_ceiling(&out.1.heads[i], &out.0.budgets[i]) == 0
                 &&& out.0.observers[i].is_initial()
                 &&& out.0.observers[i].is_sole()
                 &&& out.0.observers[i].floor() == 0
@@ -446,7 +449,13 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedQueue<T, Multi, C, S> {
     {
         let ghost n = self.configured().len() as int;
         assert(PartitionedMpAccess::<T, S>::initial_budget_floor() >= 2) by (compute);
-        activate_mp_prefix(self.configured(), max_pooled, &mut births, n)
+        let tracked (mp, heads, view) = activate_mp_prefix(self.configured(), max_pooled, &mut births, n);
+        assert(MP_TICKET_PERIOD - 1 - 2 * MAX_SIZE >= 0) by (compute);
+        assert forall|i: int| #![trigger mp.budgets[i]] 0 <= i < n implies
+            mp.sessions[i].tail_ceiling(&heads.heads[i], &mp.budgets[i]) == 0 by {
+            assert(mp.sessions[i].window() <= 2 * MAX_SIZE);
+        };
+        (mp, heads, view)
     }
 }
 

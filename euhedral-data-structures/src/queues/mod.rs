@@ -67,6 +67,7 @@ pub(in crate::queues) mod erased_queue_types {
         McBatchState as ErasedMcBatchState, RawMpSinkAttachment as MpSinkAttachment,
     };
     pub(in crate::queues) use super::queue::sink::TransferBound;
+    pub(in crate::queues) use super::sp_access::verus::{IdleSize, SizeObservation};
     pub(in crate::queues) type ErasedRecyclerRing<T, S> =
         vstd::shared::Shared<super::verus::chunk_window::RingInvariant<super::chunk::Chunk<T, S>>>;
     pub(in crate::queues) type ErasedCoreMpProtocol<T, S> =
@@ -101,6 +102,8 @@ pub(in crate::queues) mod erased_queue_types {
 
     pub(in crate::queues) type UnifiedActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedMcBatchState<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type IdleSize<'a> = PhantomData<&'a ()>;
+    pub(in crate::queues) type SizeObservation = ();
     pub(in crate::queues) type TransferBound<'a, T, S> = PhantomData<(&'a (), fn() -> (T, S))>;
     pub(in crate::queues) type MpSinkAttachment<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedRecyclerRing<T, S> = PhantomData<fn() -> (T, S)>;

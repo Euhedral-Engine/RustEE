@@ -76,6 +76,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             idle matches Some(bound) ==> sampled@.positions(*bound),
             idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
             empty == (sampled@.count() == 0),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> sampled@.count() == bound.count(),
             idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> empty == (bound.count() == 0),
         opens_invariants any
         no_unwind

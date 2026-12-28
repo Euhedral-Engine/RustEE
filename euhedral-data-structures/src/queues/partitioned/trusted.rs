@@ -14,6 +14,7 @@ use super::drains::callbacks_ready;
 #[cfg(verus_keep_ghost)]
 use super::layout::DispatchIssuer;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
+use crate::queues::erased_queue_types::{IdleSize, SizeObservation};
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
@@ -242,7 +243,7 @@ impl<C> CallbackHistory<C> {
 type ObservedDrain<P> = (u64, Ghost<PartitionEvent<P>>);
 type ObservedPoll<T, P> = (Option<T>, Ghost<(P, Option<T>)>);
 pub(super) type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T, Result<(), T>)>);
-type QueueSample<R, Q> = (R, Ghost<(Q, R)>);
+type QueueSample<R, Q> = (R, Ghost<(Q, R)>, Ghost<SizeObservation>);
 type ObservedPeek<T, P> = (Option<T>, Ghost<P>);
 type BorrowedPeek<'a, T, P> = ObservedPeek<&'a T, (P, Option<T>)>;
 type CallbackPeek<R, F, P> = ObservedPeek<R, (P, F, Option<R>)>;
@@ -369,19 +370,50 @@ trait PartitionOps {
             observation@ == (*consumer, result),
         opens_invariants any;
 
-    fn queue_size_op<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
-        -> ((size, observation): QueueSample<u64, Queue<T, P, C, S>>)
-        requires queue.spsc_ready() || queue.mp_ready(),
+    fn queue_size_op<T, P: Role, C: Role, S: SlotStorage<T>>(
+        queue: &Queue<T, P, C, S>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(bound): Tracked<Option<&IdleSize>>,
+    ) -> ((size, observation, sample): QueueSample<u64, Queue<T, P, C, S>>)
+        requires
+            queue.spsc_ready() || queue.mp_ready(),
+            bound matches Some(idle) ==> queue.size_ready(*idle, old(view)@),
         ensures
             observation@ == (*queue, size),
+            queue.sampled_size(sample@, old(view)@, final(view)@),
+            final(view)@.contains(old(view)@),
+            size == sample@.count(),
+            bound matches Some(idle) ==> {
+                &&& sample@.positions(*idle)
+                &&& sample@.in_range(idle.count()) ==> sample@.count() == idle.count()
+            },
+            !sample@.is_bounded() ==> sample@.window() == 2 * (queue.configured_ring_slots() as int - 1),
+            sample@.is_bounded() == queue.requested_bounded_capacity().is_some(),
+            bound matches Some(idle) ==> sample@.is_bounded() ==> sample@.in_range(idle.count()),
             size < (1u64 << 63),
         opens_invariants any
         no_unwind;
 
-    fn queue_is_empty_op<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
-        -> ((empty, observation): QueueSample<bool, Queue<T, P, C, S>>)
-        requires queue.spsc_ready() || queue.mp_ready(),
-        ensures observation@ == (*queue, empty),
+    fn queue_is_empty_op<T, P: Role, C: Role, S: SlotStorage<T>>(
+        queue: &Queue<T, P, C, S>,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(bound): Tracked<Option<&IdleSize>>,
+    ) -> ((empty, observation, sample): QueueSample<bool, Queue<T, P, C, S>>)
+        requires
+            queue.spsc_ready() || queue.mp_ready(),
+            bound matches Some(idle) ==> queue.size_ready(*idle, old(view)@),
+        ensures
+            observation@ == (*queue, empty),
+            queue.sampled_size(sample@, old(view)@, final(view)@),
+            final(view)@.contains(old(view)@),
+            empty == (sample@.count() == 0),
+            bound matches Some(idle) ==> {
+                &&& sample@.positions(*idle)
+                &&& sample@.in_range(idle.count()) ==> sample@.count() == idle.count()
+            },
+            !sample@.is_bounded() ==> sample@.window() == 2 * (queue.configured_ring_slots() as int - 1),
+            sample@.is_bounded() == queue.requested_bounded_capacity().is_some(),
+            bound matches Some(idle) ==> sample@.is_bounded() ==> sample@.in_range(idle.count()),
         opens_invariants any
         no_unwind;
 
@@ -628,23 +660,54 @@ pub(super) fn poll_multi<T, S: SlotStorage<T>>(
 }
 
 #[inline]
-pub(super) fn queue_size<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
-    -> ((size, observation): QueueSample<u64, Queue<T, P, C, S>>)
-    requires queue.spsc_ready() || queue.mp_ready(),
+pub(super) fn queue_size<T, P: Role, C: Role, S: SlotStorage<T>>(
+    queue: &Queue<T, P, C, S>,
+    Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(bound): Tracked<Option<&IdleSize>>,
+) -> ((size, observation, sample): QueueSample<u64, Queue<T, P, C, S>>)
+    requires
+        queue.spsc_ready() || queue.mp_ready(),
+        bound matches Some(idle) ==> queue.size_ready(*idle, old(view)@),
     ensures
         observation@ == (*queue, size),
+        queue.sampled_size(sample@, old(view)@, final(view)@),
+        final(view)@.contains(old(view)@),
+        size == sample@.count(),
+        bound matches Some(idle) ==> {
+            &&& sample@.positions(*idle)
+            &&& sample@.in_range(idle.count()) ==> sample@.count() == idle.count()
+        },
+        !sample@.is_bounded() ==> sample@.window() == 2 * (queue.configured_ring_slots() as int - 1),
+        sample@.is_bounded() == queue.requested_bounded_capacity().is_some(),
+        bound matches Some(idle) ==> sample@.is_bounded() ==> sample@.in_range(idle.count()),
         size < (1u64 << 63),
 {
-    PartitionBridge::queue_size_op(queue)
+    PartitionBridge::queue_size_op(queue, Tracked(view), Tracked(bound))
 }
 
 #[inline]
-pub(super) fn queue_is_empty<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
-    -> ((empty, observation): QueueSample<bool, Queue<T, P, C, S>>)
-    requires queue.spsc_ready() || queue.mp_ready(),
-    ensures observation@ == (*queue, empty),
+pub(super) fn queue_is_empty<T, P: Role, C: Role, S: SlotStorage<T>>(
+    queue: &Queue<T, P, C, S>,
+    Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(bound): Tracked<Option<&IdleSize>>,
+) -> ((empty, observation, sample): QueueSample<bool, Queue<T, P, C, S>>)
+    requires
+        queue.spsc_ready() || queue.mp_ready(),
+        bound matches Some(idle) ==> queue.size_ready(*idle, old(view)@),
+    ensures
+        observation@ == (*queue, empty),
+        queue.sampled_size(sample@, old(view)@, final(view)@),
+        final(view)@.contains(old(view)@),
+        empty == (sample@.count() == 0),
+        bound matches Some(idle) ==> {
+            &&& sample@.positions(*idle)
+            &&& sample@.in_range(idle.count()) ==> sample@.count() == idle.count()
+        },
+        !sample@.is_bounded() ==> sample@.window() == 2 * (queue.configured_ring_slots() as int - 1),
+        sample@.is_bounded() == queue.requested_bounded_capacity().is_some(),
+        bound matches Some(idle) ==> sample@.is_bounded() ==> sample@.in_range(idle.count()),
 {
-    PartitionBridge::queue_is_empty_op(queue)
+    PartitionBridge::queue_is_empty_op(queue, Tracked(view), Tracked(bound))
 }
 
 #[inline]
@@ -943,25 +1006,43 @@ impl PartitionOps for PartitionBridge {
     #[inline(always)]
     fn queue_size_op<T, P: Role, C: Role, S: SlotStorage<T>>(
         queue: &Queue<T, P, C, S>,
+        _view: Tracked<&mut ViewSeen>,
+        _bound: Tracked<Option<&IdleSize>>,
     ) -> QueueSample<u64, Queue<T, P, C, S>> {
-        proof_decl! { let tracked mut view = ViewSeen::new(); }
+        proof_decl! {
+            let tracked view = _view.get();
+            let ghost sample;
+        }
         let size = {
-            proof_with! { Tracked(&mut view), Tracked(None) => _ }
+            proof_with! { Tracked(view), _bound => Ghost(sample) }
             queue.size_long()
         };
-        (size, verus_exec_expr! { Ghost((*queue, size)) })
+        (
+            size,
+            verus_exec_expr! { Ghost((*queue, size)) },
+            verus_exec_expr! { Ghost(sample) },
+        )
     }
 
     #[inline(always)]
     fn queue_is_empty_op<T, P: Role, C: Role, S: SlotStorage<T>>(
         queue: &Queue<T, P, C, S>,
+        _view: Tracked<&mut ViewSeen>,
+        _bound: Tracked<Option<&IdleSize>>,
     ) -> QueueSample<bool, Queue<T, P, C, S>> {
-        proof_decl! { let tracked mut view = ViewSeen::new(); }
+        proof_decl! {
+            let tracked view = _view.get();
+            let ghost sample;
+        }
         let empty = {
-            proof_with! { Tracked(&mut view), Tracked(None) => _ }
+            proof_with! { Tracked(view), _bound => Ghost(sample) }
             queue.is_empty()
         };
-        (empty, verus_exec_expr! { Ghost((*queue, empty)) })
+        (
+            empty,
+            verus_exec_expr! { Ghost((*queue, empty)) },
+            verus_exec_expr! { Ghost(sample) },
+        )
     }
 
     #[inline(always)]

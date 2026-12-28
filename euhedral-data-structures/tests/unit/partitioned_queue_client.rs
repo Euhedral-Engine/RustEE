@@ -7,11 +7,14 @@
 //! callback receipt, clear receipt, and live multi-producer session verified here relies solely on
 //! `crate::queues::*` public exports.
 
+use crate::queues::partitioned::sample_sum;
 use crate::queues::{
     CompactPointer, Dispatch, PartitionedMpAccess, PartitionedMpmcQueue, PartitionedMpscQueue,
     PartitionedPointerMpmcQueue, PartitionedPointerMpscQueue, PartitionedPointerSpmcQueue,
     PartitionedPointerSpscQueue, PartitionedSpmcQueue, PartitionedSpscQueue, Queue,
 };
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
 /// Exercises `PartitionedSpscQueue<u64>` and `PartitionedPointerSpscQueue<T>` through
@@ -52,24 +55,25 @@ fn partitioned_spsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
     let iter_p0 = iter.next();
     let iter_p1 = iter.next();
     let iter_end = iter.next();
+    proof_decl! { let tracked mut measurements = ViewSeen::new(); }
     let sz0 = {
-        proof_with! { => _ }
+        proof_with! { Tracked(&mut measurements), Tracked(None) => (_, _) }
         queue.size(0)
     };
     let sz_oob = {
-        proof_with! { => _ }
+        proof_with! { Tracked(&mut measurements), Tracked(None) => (_, _) }
         queue.size(5)
     };
     let empty0 = {
-        proof_with! { => _ }
+        proof_with! { Tracked(&mut measurements), Tracked(None) => (_, _) }
         queue.is_empty_partition(0)
     };
     let total_sz = {
-        proof_with! { => _ }
+        proof_with! { Tracked(&mut measurements), Tracked(None) => (_, _) }
         queue.size_long()
     };
     let _all_empty = {
-        proof_with! { => _ }
+        proof_with! { Tracked(&mut measurements), Tracked(None) => (_, _) }
         queue.is_empty()
     };
     proof! {
@@ -568,6 +572,177 @@ fn partitioned_mpsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
     proof! { assert(pr0 == Ok::<(), T>(()) && pr1 == Ok::<(), T>(())); }
 }
 
+/// Each partition still has its complete reservation budget. No exclusive
+/// consumer is needed to prove an exact zero or a missing targeted visit.
+#[verus_verify(spinoff_prover)]
+fn two_fresh_partitions_contribute_two_empty_measurements() {
+    proof_decl! { let tracked births; }
+    let queue = {
+        proof_with! { => Tracked(births) }
+        PartitionedMpmcQueue::<u64>::with_partitions(2, 4)
+    };
+    proof_decl! {
+        let tracked (mp, heads, mut view) = queue.start_live_mp(0, births);
+        let ghost start = view@;
+        assert(heads.heads.contains_key(0) && heads.heads.contains_key(1));
+        let tracked zero = mp.sessions[0].initial_size(
+            &queue.configured()[0], heads.heads.tracked_borrow(0), mp.budgets.tracked_borrow(0), view@,
+        );
+        let tracked one = mp.sessions[1].initial_size(
+            &queue.configured()[1], heads.heads.tracked_borrow(1), mp.budgets.tracked_borrow(1), view@,
+        );
+        let tracked mut idle = Map::tracked_empty();
+        idle.tracked_insert(0, zero);
+        idle.tracked_insert(1, one);
+        assert(queue.sizes_ready(&idle, view@));
+        let ghost observed;
+        let ghost measured;
+    }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&idle)) => (Ghost(observed), Ghost(measured)) }
+        queue.size_long()
+    };
+    proof_decl! {
+        assert(measured.len() == 2);
+        assert(measured[0].0.count() == 0 && measured[1].0.count() == 0);
+        assert(observed[0].1 == 0 && observed[1].1 == 0);
+        reveal_with_fuel(sample_sum, 3);
+        assert(observed.drop_last().last() == observed[0]);
+        assert(total == 0);
+        assert(queue.configured()[1].sampled_size(measured[1].0, measured[0].1, view@));
+        queue.configured()[0].size_ready_later(idle[0], start, view@);
+        queue.configured()[1].size_ready_later(idle[1], start, view@);
+        let ghost reads;
+    }
+    let empty = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&idle)) => (_, Ghost(reads)) }
+        queue.is_empty()
+    };
+    proof_decl! {
+        assert(empty && reads.len() == 2);
+        let ghost before = view@;
+        let ghost none;
+    }
+    let missing = {
+        proof_with! { Tracked(&mut view), Tracked(None) => (_, Ghost(none)) }
+        queue.size(2)
+    };
+    proof! { assert(missing.is_none() && none.is_none() && before == view@); }
+}
+
+/// An accepted offer in the second partition contributes one reservation
+/// and stops the emptiness scan at the second visit.
+#[verus_verify(spinoff_prover)]
+fn a_partition_offer_counts_once_and_ends_the_empty_scan() {
+    proof_decl! {
+        crate::queues::Single::requires_exclusive_ownership();
+        crate::queues::Multi::permits_shared_ownership();
+        let tracked births;
+        let tracked histories;
+    }
+    let (queue, producer, consumer) = {
+        proof_with! { => (Tracked(histories), Tracked(births)) }
+        PartitionedMpscQueue::<u64>::with_partitions_and_handles(2, 4)
+    };
+    proof_decl! {
+        let tracked checkout = consumer.borrow_checkout_view();
+        assert(consumer.consumer_partitions()[1].mp_consumed() == 0);
+        assert(consumer.consumer_partitions()[1].mp_attached_at(consumer.acquired_views()[1]@));
+        let ghost taken = consumer.acquired_views()[1]@;
+        let tracked (mut history, _) = histories;
+        let tracked (mut mp, heads, mut view) = queue.start_live_mp(0, births);
+        assert(mp.sessions[0].tail_ceiling(&heads.heads[0], &mp.budgets[0]) == 0);
+        assert(mp.sessions[1].tail_ceiling(&heads.heads[1], &mp.budgets[1]) == 0);
+        mp.bind_producers(queue.configured(), producer.producer_partitions(), view@);
+        assert(mp.budgets[0].remaining() >= 2 && mp.budgets[1].remaining() >= 2);
+        assert(mp.has_budget(1, 2));
+        let ghost start = view@;
+        let tracked granted;
+    }
+    let mut readers = consumer.into_partitions();
+    let second = readers.pop().unwrap();
+    let sent = {
+        proof_with! { Tracked(&mut history), Tracked(&mut mp), Tracked(&mut view) => (_, Tracked(granted)) }
+        producer.offer_to(1, 42)
+    };
+    proof_decl! {
+        assert(sent == Ok(()));
+        let tracked offer = granted.tracked_unwrap();
+        assert(offer.item() == Some(42u64) && offer.started_at() == start && offer.completed_at() == view@);
+        let ghost published = view@;
+        ThreadView::join_contains(checkout@, published);
+        view = checkout.join(view);
+        ThreadView::contains_trans(view@, published, start);
+        ThreadView::contains_trans(view@, checkout@, taken);
+        let tracked session = mp.sessions.tracked_borrow(1);
+        let tracked head = heads.heads.tracked_borrow(1);
+        let tracked budget = mp.budgets.tracked_borrow(1);
+        session.consumer_head_ready_monotonic(head, start, view@);
+        session.bind_consumer(&queue.configured()[1], &second);
+        second.mp_attached_later(taken, view@);
+        assert(second.mp_consumed() == 0);
+        session.offer_position_budget_bound(create_open_invariant_credit(), head, budget, &offer, 42u64, view@);
+        assert(offer.slot_position() == 0);
+        let tracked one = session.size_after_offer(&second, head, budget, &offer, 42u64, view@);
+        ThreadView::contains_refl(view@);
+        queue.configured()[1].issued_size_rights(&producer.producer_partitions()[1], &second, one, view@, view@);
+        mp.sessions[0].consumer_head_ready_monotonic(&heads.heads[0], start, view@);
+        let tracked zero = mp.sessions[0].initial_size(
+            &queue.configured()[0], heads.heads.tracked_borrow(0), mp.budgets.tracked_borrow(0), view@,
+        );
+        let tracked mut idle = Map::tracked_empty();
+        idle.tracked_insert(0, zero);
+        idle.tracked_insert(1, one);
+        let ghost ready = view@;
+        assert(queue.sizes_ready(&idle, ready));
+        let ghost measured;
+        let ghost observed;
+    }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&idle)) => (Ghost(observed), Ghost(measured)) }
+        queue.size_long()
+    };
+    proof_decl! {
+        assert(measured.len() == 2 && observed[0].1 == 0 && observed[1].1 == 1);
+        reveal_with_fuel(sample_sum, 3);
+        assert(observed.drop_last().last() == observed[0]);
+        assert(total == 1);
+        queue.configured()[0].size_ready_later(idle[0], ready, view@);
+        queue.configured()[1].size_ready_later(idle[1], ready, view@);
+        let ghost after_total = view@;
+        let ghost scanned;
+        let ghost reads;
+    }
+    let empty = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&idle)) => (Ghost(scanned), Ghost(reads)) }
+        queue.is_empty()
+    };
+    proof_decl! {
+        assert(idle[1].count() == 1);
+        assert(!empty);
+        assert(0 < reads.len() <= 2);
+        assert(reads[0].0.count() == 0 && scanned[0].1);
+        assert(!empty && reads.len() == 2);
+        assert(reads[0].0.count() == 0 && reads[1].0.count() == 1);
+        queue.configured()[1].size_ready_later(idle[1], after_total, view@);
+        let ghost visit;
+        let ghost later = view@;
+    }
+    let target = {
+        proof_with! { Tracked(&mut view), Tracked(Some(idle.tracked_borrow(1))) => (_, Ghost(visit)) }
+        queue.size(1)
+    };
+    proof_decl! {
+        assert(target == Some(1u64) && visit.unwrap().positions(idle[1]));
+        queue.configured()[1].size_ready_later(idle[1], later, view@);
+    }
+    let targeted_empty = {
+        proof_with! { Tracked(&mut view), Tracked(Some(idle.tracked_borrow(1))) => (_, _) }
+        queue.is_empty_partition(1)
+    };
+    proof! { assert(targeted_empty == Some(false)); }
+}
+
 /// Exercises `PartitionedMpmcQueue<u64>` and `PartitionedPointerMpmcQueue<T>`:
 /// `with_pool_and_handles`, `new_with_handles`, `start_live_mp`, cloned multi-producers and
 /// cloned multi-consumers, `offer_to`, `offer`, `peek_with::<R>`, `peek_partition_with::<R>`,
@@ -613,11 +788,11 @@ fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
         producer2.offer(9)
     };
     let _sz = {
-        proof_with! { => _ }
+        proof_with! { Tracked(&mut view), Tracked(None) => (_, _) }
         queue.size_long()
     };
     let _empty = {
-        proof_with! { => _ }
+        proof_with! { Tracked(&mut view), Tracked(None) => (_, _) }
         queue.is_empty()
     };
     let look = verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } };

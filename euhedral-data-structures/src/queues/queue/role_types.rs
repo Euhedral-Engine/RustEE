@@ -430,6 +430,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         idle
     }
 
+    /// A later Acquire can use the same borrowed idle positions.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn size_ready_later(&self, idle: IdleSize, before: ThreadView, after: ThreadView)
+        requires self.size_ready(idle, before), after.contains(before),
+        ensures self.size_ready(idle, after),
+    {
+        ThreadView::contains_trans(after, before, idle.ready);
+    }
+
     /// Identify the queue and the window used by this producer's sample.
     #[cfg(verus_keep_ghost)]
     pub proof fn producer_sample(

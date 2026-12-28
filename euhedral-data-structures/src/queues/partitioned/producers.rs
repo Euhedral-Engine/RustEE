@@ -382,6 +382,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
                 &&& receipt@ matches Some(r)
                     && final(mp).sessions[partition as int].published_offer(&r, item)
                     && 0 <= r.slot_position()
+                    && r.started_at() == old(view)@
+                    && r.completed_at() == final(view)@
                     && r.item() == Some(item)
             },
             forall|i: int| i != partition as int ==>
@@ -473,6 +475,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             receipt@ matches Some(r)
                 && final(mp).sessions[out.1@.unwrap().0 as int].published_offer(&r, item)
                 && 0 <= r.slot_position()
+                && r.started_at() == old(view)@
+                && r.completed_at() == final(view)@
                 && r.item() == Some(item),
         opens_invariants any
     )]
@@ -545,6 +549,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
                 &&& out.1@ matches Some(r)
                     && final(mp).sessions[partition as int].published_offer(&r, item)
                     && 0 <= r.slot_position()
+                    && r.started_at() == old(view)@
+                    && r.completed_at() == final(view)@
                     && r.item() == Some(item)
             },
             forall|i: int| i != partition as int ==>
@@ -601,6 +607,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             out.1@ matches Some(r)
                 && final(mp).sessions[out.0@.unwrap().0 as int].published_offer(&r, item)
                 && 0 <= r.slot_position()
+                && r.started_at() == old(view)@
+                && r.completed_at() == final(view)@
                 && r.item() == Some(item),
         opens_invariants any
     )]
@@ -648,6 +656,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             out.1@ matches Some(r)
                 && final(mp).sessions[out.0@.1.unwrap().0 as int].published_offer(&r, item)
                 && 0 <= r.slot_position()
+                && r.started_at() == old(view)@
+                && r.completed_at() == final(view)@
                 && r.item() == Some(item),
         opens_invariants any
     )]
