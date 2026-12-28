@@ -1230,6 +1230,278 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
     }
 
     #[verifier::spinoff_prover]
+    proof fn finish_claim_cas_claim_view(
+    key: BoundedMpKey<T, S>,
+    words: super::state::CounterWords,
+    meta: super::state::CounterMeta,
+    life: MpLife<T, S>,
+    rp: crate::queues::consumer_reader::ReaderProgress,
+    es: nat,
+    epoch_pos: int,
+    epoch_sample: EpochSample,
+    old_view: ThreadView,
+    new_view: ThreadView,
+)
+    requires
+        key.key_valid(),
+        counter_words_inv(key, words, meta, life, rp),
+        life.valid(),
+        life.key == key.life_key,
+        0 <= rp.published <= life.consumed,
+        ({
+            let ((_, _), ((epoch_pt, Ghost(epochs)), _)) = words;
+            &&& epochs.positions().contains_key(es)
+            &&& epochs.positions()[es] == epoch_pos
+            &&& epoch_pt.hist().contains_timestamp(es)
+            &&& epoch_pt.hist().thread_view(es) == epoch_sample.evidence.observation().message
+            &&& old_view.contains(epoch_sample.evidence.observation().seen)
+            &&& epoch_sample.evidence.observation().seen.contains(epoch_sample.evidence.observation().message)
+            &&& new_view.contains(old_view)
+            &&& new_view.contains(key.base_view)
+            &&& 2 * life.end + 2 <= epoch_pos
+        }),
+    ensures
+        life.end - life.consumed < key.capacity as int,
+        key.life_key.index(life.end) < key.slots.len(),
+        new_view.contains(life.next_seen()),
+{
+    reveal(counter_words_inv);
+    let ((_, _), ((epoch_pt, Ghost(epochs)), head_parts)) = words;
+    let head = HeadRight::from_parts(head_parts);
+    let (Ghost(epoch_source), _) = meta;
+    let ghost p = life.end;
+    key.life_key.index_is_mod(p);
+    assert(epoch_source.contains_key(es));
+    match epoch_source[es] {
+        None => {
+            assert(epoch_pos == key.window_width());
+            assert(2 * (p + 1) <= 2 * key.capacity as int);
+            assert(p - life.consumed < key.capacity as int);
+            assert(p < key.slots.len());
+            life.first_round_seen();
+            ThreadView::contains_trans(new_view, key.base_view, key.life_key.initial);
+        }
+        Some(h) => {
+            assert(head.positions().contains_key(h));
+            assert(epoch_pos == head.positions()[h] + key.window_width());
+            assert(head.word().hist().contains_timestamp(h));
+            assert(h <= head.tip());
+            if h < head.tip() {
+                assert(head.positions()[h] <= head.positions()[head.tip()]);
+            }
+            assert(head.positions()[h] <= 2 * rp.published);
+            assert(2 * (p + 1) <= 2 * life.consumed + 2 * key.capacity as int);
+            assert(p - life.consumed < key.capacity as int);
+            if p < key.slots.len() {
+                life.first_round_seen();
+                ThreadView::contains_trans(new_view, key.base_view, key.life_key.initial);
+            } else {
+                life.next_slot_is_vacant();
+                let ghost slot_i = key.life_key.index(p);
+                key.life_key.index_is_mod(p);
+                assert(slot_i < key.slots.len());
+                life.slot_words(slot_i);
+                let ghost q = p - key.slots.len();
+                assert(life.vacated[slot_i].ticket == q);
+                assert(0 <= q);
+                assert(2 * q < head.positions()[h]);
+                let ghost ret = SlotRetirement {
+                    loc: key.life_key.cells[slot_i as int],
+                    ticket: q,
+                    clear: life.empties[slot_i],
+                    seen: life.vacated[slot_i].seen,
+                };
+                assert(head.word().hist().thread_view(h).contains(ret.seen));
+                ThreadView::contains_trans(old_view, epoch_sample.evidence.observation().seen, epoch_sample.evidence.observation().message);
+                ThreadView::contains_trans(old_view, epoch_pt.hist().thread_view(es), head.word().hist().thread_view(h));
+                ThreadView::contains_trans(old_view, head.word().hist().thread_view(h), ret.seen);
+                ThreadView::contains_trans(new_view, old_view, ret.seen);
+            }
+        }
+    }
+}
+
+    #[verifier::spinoff_prover]
+    proof fn finish_claim_cas_counter_words_inv(
+    key: BoundedMpKey<T, S>,
+    old_tail_pt: AtomicPointsTo<i64>,
+    old_tails: MpTailHistory,
+    tail_pt: AtomicPointsTo<i64>,
+    tails: MpTailHistory,
+    epoch_pt: AtomicPointsTo<i64>,
+    epochs: MpEpochHistory,
+    head_parts: crate::queues::sp_access::verus::HeadParts,
+    epoch_source: Map<nat, Option<nat>>,
+    old_grant_tail: Map<int, nat>,
+    grant_tail: Map<int, nat>,
+    tail_cover: nat,
+    old_life: MpLife<T, S>,
+    life: MpLife<T, S>,
+    rp: crate::queues::consumer_reader::ReaderProgress,
+    p: int,
+    tail_pos: int,
+    write_stamp: nat,
+    tail_val: i64,
+    next_tail: i64,
+    old_view: ThreadView,
+    new_view: ThreadView,
+    event: UpdateData,
+)
+    requires
+        counter_words_inv(
+            key,
+            ((old_tail_pt, Ghost(old_tails)), ((epoch_pt, Ghost(epochs)), head_parts)),
+            (Ghost(epoch_source), (Ghost(old_grant_tail), Ghost(tail_cover))),
+            old_life,
+            rp,
+        ),
+        p == old_life.end,
+        tail_pos == 2 * p,
+        write_stamp == old_tails.tip() + 1,
+        event.load_timestamp == old_tails.tip(),
+        update_success(old_tail_pt, tail_pt, old_view, new_view, tail_val, next_tail, Ordering::AcqRel, event),
+        tails.valid(tail_pt),
+        tails.tip() == write_stamp,
+        tails.positions() == old_tails.positions().insert(write_stamp, tail_pos + 2),
+        coherent(tails, tail_pt, epochs, epoch_pt, key.window_width()),
+        head_covered(tails, tail_pt, HeadRight::from_parts(head_parts)),
+        next_tail & RESIZING == 0,
+        event.store_message_view.contains(key.base_view),
+        new_view.contains(event.store_message_view),
+        life.end == p + 1,
+        life.consumed == old_life.consumed,
+        life.floor == old_life.floor,
+        life.vacated == old_life.vacated,
+        life.empties == old_life.empties,
+        life.marks.contains_key(p),
+        life.marks[p]@.granted == new_view,
+        forall|q: int| 0 <= q < p ==> (
+            #[trigger] old_life.marks.contains_key(q)
+            && life.marks.contains_key(q)
+            && life.marks[q] == old_life.marks[q]
+        ),
+        grant_tail == old_grant_tail.insert(p, write_stamp),
+    ensures
+        counter_words_inv(
+            key,
+            ((tail_pt, Ghost(tails)), ((epoch_pt, Ghost(epochs)), head_parts)),
+            (Ghost(epoch_source), (Ghost(grant_tail), Ghost(tail_cover))),
+            life,
+            rp,
+        ),
+{
+    let ghost old_meta = (Ghost(epoch_source), (Ghost(old_grant_tail), Ghost(tail_cover)));
+    assert(counter_words_inv(
+        key,
+        ((old_tail_pt, Ghost(old_tails)), ((epoch_pt, Ghost(epochs)), head_parts)),
+        old_meta,
+        old_life,
+        rp,
+    ));
+    reveal(counter_words_inv);
+    let head = HeadRight::from_parts(head_parts);
+    old_tails.positions_cover(old_tail_pt);
+    assert(old_tail_pt.hist().contains_timestamp(tail_cover));
+    assert(tail_cover != write_stamp);
+    assert(tail_pt.hist().contains_timestamp(tail_cover));
+    assert(tails.positions().contains_key(tail_cover));
+    assert(tails.positions()[tail_cover] == old_tails.positions()[tail_cover]);
+    assert(tail_pt.hist().value(tail_cover) == old_tail_pt.hist().value(tail_cover));
+    assert(tail_pt.hist().thread_view(tail_cover) == old_tail_pt.hist().thread_view(tail_cover));
+    assert(tails.positions()[tails.tip()] == 2 * life.end);
+    assert forall|s: nat| #[trigger] tails.positions().contains_key(s) implies {
+        &&& tail_pt.hist().value(s) & RESIZING == 0
+        &&& tail_pt.hist().thread_view(s).contains(key.base_view)
+        &&& 0 <= tails.positions()[s]
+        &&& tails.positions()[s] % 2 == 0
+    } by {
+        if s == write_stamp {
+            assert(tail_pt.hist().value(s) == next_tail);
+            assert(tail_pt.hist().thread_view(s) == event.store_message_view);
+        } else {
+            assert(old_tails.positions().contains_key(s));
+            assert(old_tail_pt.hist().contains_timestamp(s));
+            assert(tail_pt.hist().value(s) == old_tail_pt.hist().value(s));
+            assert(tail_pt.hist().thread_view(s) == old_tail_pt.hist().thread_view(s));
+        }
+    };
+    assert forall|q: int|
+        #![trigger grant_tail.contains_key(q)]
+        #![trigger grant_tail[q]]
+        0 <= q < life.end implies {
+        &&& grant_tail.contains_key(q)
+        &&& tails.positions().contains_key(grant_tail[q])
+        &&& tails.positions()[grant_tail[q]] == 2 * (q + 1)
+        &&& tail_pt.hist().value(grant_tail[q]) & RESIZING == 0
+        &&& life.marks[q]@.granted.contains(tail_pt.hist().thread_view(grant_tail[q]))
+    } by {
+        if q == p {
+            assert(grant_tail[p] == write_stamp);
+            assert(tail_pt.hist().value(write_stamp) == next_tail);
+            assert(tail_pt.hist().thread_view(write_stamp) == event.store_message_view);
+            assert(life.marks[p]@.granted == new_view);
+            assert(new_view.contains(event.store_message_view));
+        } else {
+            assert(0 <= q < old_life.end);
+            assert(old_meta.1.0@.contains_key(q));
+            let w = old_meta.1.0@[q];
+            assert(old_grant_tail.contains_key(q));
+            assert(grant_tail[q] == w);
+            assert(old_tails.positions().contains_key(w));
+            assert(old_tail_pt.hist().contains_timestamp(w));
+            assert(w != write_stamp);
+            assert(tail_pt.hist().value(w) == old_tail_pt.hist().value(w));
+            assert(tail_pt.hist().thread_view(w) == old_tail_pt.hist().thread_view(w));
+            assert(old_life.marks.contains_key(q));
+            assert(life.marks[q] == old_life.marks[q]);
+        }
+    };
+    assert forall|i: usize| i < key.slots.len() && life.vacated.contains_key(i) && life.vacated[i].ticket >= 0 implies
+        crate::queues::verus::bounded_reuse_view::head_carries(head, SlotRetirement {
+            loc: key.life_key.cells[i as int],
+            ticket: (#[trigger] life.vacated[i]).ticket,
+            clear: life.empties[i],
+            seen: life.vacated[i].seen,
+        })
+    by {
+        assert(life.vacated[i] == old_life.vacated[i]);
+        assert(life.empties[i] == old_life.empties[i]);
+    };
+    assert(tail_step_bounded(tails)) by {
+        let base = choose|base: nat| #[trigger] old_tails.positions().contains_key(base)
+            && old_tails.positions()[base] == 0
+            && forall|s: nat| #[trigger] old_tails.positions().contains_key(s) ==> base <= s;
+        assert(tails.positions().contains_key(base));
+        assert(base != write_stamp);
+        assert(tails.positions()[base] == 0);
+        assert forall|s: nat| #[trigger] tails.positions().contains_key(s) implies base <= s by {
+            if s == write_stamp {
+                assert(old_tails.positions().contains_key(old_tails.tip()));
+                assert(base <= old_tails.tip());
+            } else {
+                assert(old_tails.positions().contains_key(s));
+            }
+        };
+        assert forall|s: nat| #[trigger] tails.positions().contains_key(s)
+            && tails.positions().contains_key(s + 1)
+            implies 1 <= tails.positions()[s + 1] - tails.positions()[s] <= 2 by {
+            if s + 1 == write_stamp {
+                assert(s == old_tails.tip());
+                assert(tails.positions()[s] == tail_pos);
+                assert(tails.positions()[write_stamp] == tail_pos + 2);
+            } else {
+                tails.positions_cover(tail_pt);
+                assert(tail_pt.hist().contains_timestamp(s + 1));
+                assert(s + 1 <= tails.tip());
+                assert(s != write_stamp);
+                assert(old_tails.positions().contains_key(s));
+                assert(old_tails.positions().contains_key(s + 1));
+            }
+        };
+    };
+}
+
+    #[verifier::spinoff_prover]
     pub(in crate::queues) proof fn finish_claim_cas(
         tracked &self,
         tracked rest: TailCasRest<T, S>,
@@ -1298,20 +1570,20 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
              (life_parts, (life_reader, consumer_auth))),
         ) = rest;
         let ghost old_tails = tails;
+        let ghost old_words = ((old_tail_pt, Ghost(old_tails)), ((epoch_pt, Ghost(epochs)), head_parts));
+        let ghost old_meta = (Ghost(epoch_source), (Ghost(grant_tail), Ghost(tail_cover)));
         expose_pred(
             key,
             (
                 ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
                 (
-                    (((old_tail_pt, Ghost(old_tails)), ((epoch_pt, Ghost(epochs)), head_parts)),
-                     ((tail_log, (epoch_log, head_log)), (Ghost(epoch_source), (Ghost(grant_tail), Ghost(tail_cover))))),
+                    (old_words, ((tail_log, (epoch_log, head_log)), old_meta)),
                     (life_parts, (life_reader, consumer_auth)),
                 ),
             ),
         );
         reveal(life_inv);
         reveal(ledger_inv);
-        reveal(counter_words_inv);
         let tracked mut next_life_parts = life_parts;
         let ghost mut next_tails = old_tails;
         let tracked mut claim_out: Option<ClaimReceipt<T, S>> = None;
@@ -1320,6 +1592,25 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             let ghost head = HeadRight::from_parts(head_parts);
             let ghost rp = consumer_auth@;
             let tracked mut life = Life::unpack(next_life_parts, self.life_instance.clone());
+            let ghost old_life = life;
+
+            assert({
+                &&& old_tail_pt.loc() == key.tail_loc
+                &&& epoch_pt.loc() == key.epoch_loc
+                &&& head.word().loc() == key.head_loc
+                &&& old_tails.valid(old_tail_pt)
+                &&& epochs.valid(epoch_pt)
+                &&& head.valid()
+                &&& coherent(old_tails, old_tail_pt, epochs, epoch_pt, key.window_width())
+                &&& head_covered(old_tails, old_tail_pt, head)
+                &&& old_tails.positions()[old_tails.tip()] == 2 * life.end
+                &&& old_tail_pt.hist().value(old_tails.tip()) & RESIZING == 0
+                &&& old_tails.positions()[old_tails.tip()] % 2 == 0
+            }) by {
+                reveal(counter_words_inv);
+                assert(life == Life::from_parts(life_parts));
+                old_tails.positions_cover(old_tail_pt);
+            };
 
             counter_log_authenticate(&mut tail_log, &self.tail_log, tail_snap, old_tail_pt, old_tails.positions(), None);
             counter_log_authenticate(&mut epoch_log, &self.epoch_log, &epoch_sample.snap, epoch_pt, epochs.positions(), Some(epoch_source));
@@ -1348,12 +1639,15 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             assert(tail_pos + 2 <= epoch_pos);
 
             assert(INCREMENT == 2i64) by (compute);
-            assert(RESIZING == 1i64) by (compute);
             exact_wrapping_credit(tail_val, tail_val, INCREMENT, tail_pos, tail_pos);
-            assert(represents(next_tail, tail_pos + 2));
+            assert(represents(next_tail, tail_pos + 2) && next_tail & RESIZING == 0) by {
+                assert(RESIZING == 1i64) by (compute);
+                assert(tail_val & 1i64 == 0);
+                assert(next_tail == wrapping_add(tail_val, 2i64));
+                assert(next_tail & 1i64 == 0) by (bit_vector)
+                    requires tail_val & 1i64 == 0, next_tail == wrapping_add(tail_val, 2i64);
+            };
             assert((tail_pos + 2) % 2 == 0);
-            assert(next_tail & RESIZING == 0) by (bit_vector)
-                requires tail_val & 1i64 == 0, next_tail == wrapping_add(tail_val, 2i64);
 
             let ghost write_stamp = event.load_timestamp + 1;
             tails.append(old_tail_pt, tail_pt, next_tail, event, tail_pos + 2);
@@ -1374,54 +1668,9 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             ThreadView::contains_trans(new_view, old_view, key.base_view);
 
             let ghost p = life.end;
-            assert(epoch_source.contains_key(es));
-            match epoch_source[es] {
-                None => {
-                    assert(epoch_pos == key.window_width());
-                    assert(2 * (p + 1) <= 2 * key.capacity as int);
-                    assert(p - life.consumed < key.capacity as int);
-                    assert(p < key.slots.len());
-                    life.first_round_seen();
-                    ThreadView::contains_trans(new_view, key.base_view, key.life_key.initial);
-                }
-                Some(h) => {
-                    assert(head.positions().contains_key(h));
-                    assert(epoch_pos == head.positions()[h] + key.window_width());
-                    assert(head.word().hist().contains_timestamp(h));
-                    assert(h <= head.tip());
-                    if h < head.tip() {
-                        assert(head.positions()[h] <= head.positions()[head.tip()]);
-                    }
-                    assert(head.positions()[h] <= 2 * rp.published);
-                    assert(2 * (p + 1) <= 2 * life.consumed + 2 * key.capacity as int);
-                    assert(p - life.consumed < key.capacity as int);
-                    if p < key.slots.len() {
-                        life.first_round_seen();
-                        ThreadView::contains_trans(new_view, key.base_view, key.life_key.initial);
-                    } else {
-                        life.next_slot_is_vacant();
-                        let ghost slot_i = key.life_key.index(p);
-                        key.life_key.index_is_mod(p);
-                        assert(slot_i < key.slots.len());
-                        life.slot_words(slot_i);
-                        let ghost q = p - key.slots.len();
-                        assert(life.vacated[slot_i].ticket == q);
-                        assert(0 <= q);
-                        assert(2 * q < head.positions()[h]);
-                        let ghost ret = SlotRetirement {
-                            loc: key.life_key.cells[slot_i as int],
-                            ticket: q,
-                            clear: life.empties[slot_i],
-                            seen: life.vacated[slot_i].seen,
-                        };
-                        assert(head.word().hist().thread_view(h).contains(ret.seen));
-                        ThreadView::contains_trans(old_view, epoch_sample.evidence.observation().seen, epoch_sample.evidence.observation().message);
-                        ThreadView::contains_trans(old_view, epoch_pt.hist().thread_view(es), head.word().hist().thread_view(h));
-                        ThreadView::contains_trans(old_view, head.word().hist().thread_view(h), ret.seen);
-                        ThreadView::contains_trans(new_view, old_view, ret.seen);
-                    }
-                }
-            }
+            Self::finish_claim_cas_claim_view(
+                key, old_words, old_meta, life, rp, es, epoch_pos, *epoch_sample, old_view, new_view,
+            );
 
             let ghost before_win = full_window(key, life, items);
             let tracked occ_owned = owned_opt.tracked_take();
@@ -1448,7 +1697,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
                 assert(fw.slots.len() == reserved_win.slots.len());
                 assert forall|i: int| 0 <= i < fw.slots.len() implies fw.slots[i] == reserved_win.slots[i] by {
                     if i < before_win.slots.len() {
-                        assert(life.marks[life.consumed + i] == life.marks[life.consumed + i]);
+                        assert(life.marks[life.consumed + i] == old_life.marks[life.consumed + i]);
                         assert(items[life.consumed + i] == before_win.slots[i].item);
                     } else {
                         assert(life.consumed + i == p);
@@ -1463,124 +1712,11 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
 
             let ghost old_grant_tail = grant_tail;
             grant_tail = old_grant_tail.insert(p, write_stamp);
-            old_tails.positions_cover(old_tail_pt);
-            assert(old_tail_pt.hist().contains_timestamp(tail_cover));
-            assert(tail_cover != write_stamp);
-            assert(tail_pt.hist().contains_timestamp(tail_cover));
-            assert(tails.positions().contains_key(tail_cover));
-            assert(tails.positions()[tail_cover] == old_tails.positions()[tail_cover]);
-            assert(tail_pt.hist().value(tail_cover) == old_tail_pt.hist().value(tail_cover));
-            assert(tail_pt.hist().thread_view(tail_cover) == old_tail_pt.hist().thread_view(tail_cover));
-            assert(tails.positions()[tails.tip()] == 2 * life.end);
-            assert forall|s: nat| #[trigger] tails.positions().contains_key(s) implies {
-                &&& tail_pt.hist().value(s) & RESIZING == 0
-                &&& tail_pt.hist().thread_view(s).contains(key.base_view)
-                &&& 0 <= tails.positions()[s]
-                &&& tails.positions()[s] % 2 == 0
-            } by {
-                if s == write_stamp {
-                    assert(tail_pt.hist().value(s) == next_tail);
-                    assert(tail_pt.hist().thread_view(s) == event.store_message_view);
-                } else {
-                    assert(old_tails.positions().contains_key(s));
-                    assert(old_tail_pt.hist().contains_timestamp(s));
-                    assert(tail_pt.hist().value(s) == old_tail_pt.hist().value(s));
-                    assert(tail_pt.hist().thread_view(s) == old_tail_pt.hist().thread_view(s));
-                }
-            };
-            assert forall|q: int|
-                #![trigger grant_tail.contains_key(q)]
-                #![trigger grant_tail[q]]
-                0 <= q < life.end implies {
-                &&& grant_tail.contains_key(q)
-                &&& tails.positions().contains_key(grant_tail[q])
-                &&& tails.positions()[grant_tail[q]] == 2 * (q + 1)
-                &&& tail_pt.hist().value(grant_tail[q]) & RESIZING == 0
-                &&& life.marks[q]@.granted.contains(tail_pt.hist().thread_view(grant_tail[q]))
-            } by {
-                if q == p {
-                    assert(grant_tail[p] == write_stamp);
-                    assert(tail_pt.hist().value(write_stamp) == next_tail);
-                    assert(tail_pt.hist().thread_view(write_stamp) == event.store_message_view);
-                    assert(life.marks[p]@.granted == new_view);
-                    assert(new_view.contains(event.store_message_view));
-                } else {
-                    assert(0 <= q < p);
-                    assert(old_grant_tail.contains_key(q));
-                    let w = old_grant_tail[q];
-                    assert(grant_tail[q] == w);
-                    assert(old_tails.positions().contains_key(w));
-                    assert(old_tail_pt.hist().contains_timestamp(w));
-                    assert(w != write_stamp);
-                    assert(tail_pt.hist().value(w) == old_tail_pt.hist().value(w));
-                    assert(tail_pt.hist().thread_view(w) == old_tail_pt.hist().thread_view(w));
-                    assert(Life::from_parts(life_parts).marks.contains_key(q));
-                    assert(life.marks[q] == Life::from_parts(life_parts).marks[q]);
-                }
-            };
-            assert forall|i: usize| i < key.slots.len() && life.vacated.contains_key(i) && life.vacated[i].ticket >= 0 implies
-                crate::queues::verus::bounded_reuse_view::head_carries(head, SlotRetirement {
-                    loc: key.life_key.cells[i as int],
-                    ticket: (#[trigger] life.vacated[i]).ticket,
-                    clear: life.empties[i],
-                    seen: life.vacated[i].seen,
-                })
-            by {
-                assert(life.vacated[i] == Life::from_parts(life_parts).vacated[i]);
-                assert(life.empties[i] == Life::from_parts(life_parts).empties[i]);
-            };
-            assert(tail_pt.loc() == key.tail_loc);
-            assert(epoch_pt.loc() == key.epoch_loc);
-            assert(head.word().loc() == key.head_loc);
-            assert(tails.valid(tail_pt));
-            assert(tail_step_bounded(tails)) by {
-                let base = choose|base: nat| #[trigger] old_tails.positions().contains_key(base)
-                    && old_tails.positions()[base] == 0
-                    && forall|s: nat| #[trigger] old_tails.positions().contains_key(s) ==> base <= s;
-                assert(tails.positions().contains_key(base));
-                assert(base != write_stamp);
-                assert(tails.positions()[base] == 0);
-                assert forall|s: nat| #[trigger] tails.positions().contains_key(s) implies base <= s by {
-                    if s == write_stamp {
-                        assert(old_tails.positions().contains_key(old_tails.tip()));
-                        assert(base <= old_tails.tip());
-                    } else {
-                        assert(old_tails.positions().contains_key(s));
-                    }
-                };
-                assert forall|s: nat| #[trigger] tails.positions().contains_key(s)
-                    && tails.positions().contains_key(s + 1)
-                    implies 1 <= tails.positions()[s + 1] - tails.positions()[s] <= 2 by {
-                    if s + 1 == write_stamp {
-                        assert(s == old_tails.tip());
-                        assert(tails.positions()[s] == tail_pos);
-                        assert(tails.positions()[write_stamp] == tail_pos + 2);
-                    } else {
-                        tails.positions_cover(tail_pt);
-                        assert(tail_pt.hist().contains_timestamp(s + 1));
-                        assert(s + 1 <= tails.tip());
-                        assert(s != write_stamp);
-                        assert(old_tails.positions().contains_key(s));
-                        assert(old_tails.positions().contains_key(s + 1));
-                    }
-                };
-            };
-            assert(epochs.valid(epoch_pt));
-            assert(head.valid());
-            assert(coherent(tails, tail_pt, epochs, epoch_pt, key.window_width()));
-            assert(head_covered(tails, tail_pt, head));
-            assert(tails.positions()[tails.tip()] == 2 * life.end);
-            assert(head.positions()[head.tip()] == 2 * rp.published);
-            assert(sees_latest(head.word(), rp.seen, head.tip()));
-            assert(2 * life.consumed <= tails.positions()[tail_cover]);
-            assert(life.floor.contains(tail_pt.hist().thread_view(tail_cover)));
-            assert(counter_words_inv(
-                key,
-                ((tail_pt, Ghost(tails)), ((epoch_pt, Ghost(epochs)), head_parts)),
-                (Ghost(epoch_source), (Ghost(grant_tail), Ghost(tail_cover))),
-                life,
-                rp,
-            ));
+            Self::finish_claim_cas_counter_words_inv(
+                key, old_tail_pt, old_tails, tail_pt, tails, epoch_pt, epochs, head_parts,
+                epoch_source, old_grant_tail, grant_tail, tail_cover, old_life, life, rp,
+                p, tail_pos, write_stamp, tail_val, next_tail, old_view, new_view, event,
+            );
             counter_log_preserve(
                 tail_log, self.tail_log,
                 old_tail_pt, old_tails.positions(), None,
