@@ -694,7 +694,7 @@ fn bounded_and_pooled_spsc_tagged_and_pointer_consumer<T: CompactPointer>(a: T, 
     }
     let moved = {
         proof_with! {
-            Tracked(&mut pc_view), Tracked(None) => (Tracked(pt_receipts), Ghost(_pt_trace), Tracked(pt_empty), _, _, _)
+            Tracked(&mut pc_view), Tracked(None), Tracked(None) => (Tracked(pt_receipts), Ghost(_pt_trace), Tracked(pt_empty), _, _, _, _)
         }
         pcons.drain_to(&mut dst_vec, 2)
     };
@@ -854,7 +854,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     }
     proof_decl! { let ghost before_vec_push = consumer; }
     let n_vec = {
-        proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(rec_vec), Ghost(_tr_vec), Tracked(emp_vec), _, _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None) => (Tracked(rec_vec), Ghost(_tr_vec), Tracked(emp_vec), _, _, _, _) }
         consumer.drain_to(&mut vec_sink, 1)
     };
     proof! { consumer.same_handle_preserves_consumer(&before_vec_push, &queue); }
@@ -887,7 +887,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     proof_decl! { let ghost before_deque_push = consumer; }
     let n_deque = {
         proof_with! {
-            Tracked(&mut c_view), Tracked(None) => (Tracked(rec_deque), Ghost(_tr_deque), Ghost(ins_deque), Tracked(emp_deque), _, _, _)
+            Tracked(&mut c_view), Tracked(None), Tracked(None) => (Tracked(rec_deque), Ghost(_tr_deque), Ghost(ins_deque), Tracked(emp_deque), _, _, _, _)
         }
         consumer.drain_to_inspect(&mut deque_sink, |_x: &u64| {}, 1)
     };
@@ -922,7 +922,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     }
     proof_decl! { let ghost before_plain_push = consumer; }
     let n_plain = {
-        proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(rec_plain), Ghost(tr_plain), Tracked(emp_plain), _, _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None) => (Tracked(rec_plain), Ghost(tr_plain), Tracked(emp_plain), _, _, _, _) }
         consumer.drain_to(&mut plain_sink, 1)
     };
     proof! { consumer.same_handle_preserves_consumer(&before_plain_push, &queue); }
@@ -982,7 +982,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     }
     proof_decl! { let ghost before_prod_push = consumer; }
     let n_prod = {
-        proof_with! { Tracked(&mut joined_view), Tracked(None) => (Tracked(rec_prod), Ghost(tr_prod), Tracked(emp_prod), _, _, _) }
+        proof_with! { Tracked(&mut joined_view), Tracked(None), Tracked(None) => (Tracked(rec_prod), Ghost(tr_prod), Tracked(emp_prod), _, _, _, _) }
         consumer.drain_to(&mut dst_prod, 1)
     };
     proof! { consumer.same_handle_preserves_consumer(&before_prod_push, &queue); }
@@ -1033,7 +1033,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
 
     // 5. Custom RefusingSink<u64> (max_accept = 1) via drain_to_inspect:
     //    unconditionally accepts 500u64, inspects and refuses 600u64, leaves 600u64 ready at head,
-    //    and immediate consumer.poll() unconditionally returns Some(600u64).
+    //    and the bounded producer below also refuses it.
     let mut refusing_sink = RefusingSink::<u64> {
         max_accept: 1,
         accepted: Vec::new(),
@@ -1055,7 +1055,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
     }
     let n_ref = {
         proof_with! {
-            Tracked(&mut joined_view), Tracked(Some(&remaining)) => (Tracked(rec_ref), Ghost(tr_ref), Ghost(ins_ref), Tracked(emp_ref), _, _, _)
+            Tracked(&mut joined_view), Tracked(Some(&remaining)), Tracked(None) => (Tracked(rec_ref), Ghost(tr_ref), Ghost(ins_ref), Tracked(emp_ref), _, _, _, _)
         }
         consumer.drain_to_inspect(&mut refusing_sink, |_x: &u64| {}, limit)
     };
@@ -1077,6 +1077,7 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
             assert(false);
         }
         assert(tr_ref.refused.is_some());
+        assert(tr_ref.refused.unwrap().1.contains(tr_ref.step_views[0].1));
         let tracked d4 = rec_ref.tracked_borrow(0);
         d4.agrees_with(&e4);
         assert(ref_items =~= seq![500u64]);
@@ -1095,13 +1096,66 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
         assert(consumer.spsc_ticket() == 5);
     }
 
+    // 6. Bounded capacity-1 Producer sink (fallible built-in producer sink).
+    proof! { assert(1 < MAX_SIZE) by (compute); }
+    proof_decl! {
+        let tracked mut bounded_p_view;
+        let tracked bounded_c_view;
+        let tracked _bounded_birth;
+    }
+    let (bounded_q, mut bounded_prod, bounded_cons) = {
+        proof_with! { => (Tracked(bounded_p_view), Tracked(bounded_c_view), Tracked(_bounded_birth)) }
+        SpscQueue::<u64>::bounded_with_handles(1)
+    };
+    proof_decl! {
+        let ghost birth = bounded_prod;
+        let tracked _fill_r;
+    }
+    let sent = {
+        proof_with! { Tracked(&mut bounded_p_view) => Tracked(_fill_r) }
+        bounded_prod.offer(999)
+    };
+    proof_decl! {
+        assert(sent.is_ok() && bounded_prod.spsc_ticket() == 1);
+        bounded_prod.same_handle_preserves_producer(&birth, &bounded_q);
+        let tracked mut b_view = joined_view.join(bounded_p_view);
+        ThreadView::join_contains(joined_view@, bounded_p_view@);
+        consumer.spsc_attached_later(joined_view@, b_view@);
+        bounded_prod.spsc_attached_later(bounded_p_view@, b_view@);
+        let ghost init_bounded = bounded_prod;
+        let tracked rec_bprod;
+        let ghost tr_bprod;
+        let tracked _emp_bprod;
+    }
+    let n_bprod = {
+        proof_with! { Tracked(&mut b_view), Tracked(None), Tracked(None) => (Tracked(rec_bprod), Ghost(tr_bprod), Tracked(_emp_bprod), _, _, _, _) }
+        consumer.drain_to(&mut bounded_prod, 4)
+    };
+    proof! {
+        let ghost b_items = Seq::new(n_bprod as nat, |i: int| rec_bprod[i].item());
+        producer_transfer_advances(init_bounded, bounded_prod, b_items);
+        producer_transfer_published_views(init_bounded, bounded_prod, b_items, tr_bprod, b_view@);
+        bounded_prod.same_handle_preserves_producer(&init_bounded, &bounded_q);
+        bounded_q.bounded_spsc_window(
+            &bounded_prod, &bounded_cons, b_view@, bounded_c_view@, vstd::invariant::create_open_invariant_credit(),
+        );
+        assert(n_bprod == 0 && tr_bprod.refused.is_some());
+        let ghost refusal = tr_bprod.refused.unwrap();
+        assert(bounded_prod.observed_full(refusal.1, refusal.2));
+        assert(bounded_prod.full_observation() == Some((2int, 0int)));
+        assert(consumer.spsc_front_ready() && consumer.spsc_ticket() == 5);
+        ThreadView::contains_refl(b_view@);
+        bounded_prod.spsc_attached_later(b_view@, b_view@);
+        assert(bounded_prod.droppable(b_view@));
+    }
+
     // Immediate poll unconditionally yields the refused front item 600u64 via spsc_front_ready().
     proof_decl! {
         let tracked after_ref_deq;
         let tracked _after_ref_emp;
     }
     let popped = {
-        proof_with! { Tracked(&mut joined_view), Tracked(None) => (Tracked(after_ref_deq), Tracked(_after_ref_emp), _, _, _) }
+        proof_with! { Tracked(&mut b_view), Tracked(None) => (Tracked(after_ref_deq), Tracked(_after_ref_emp), _, _, _) }
         consumer.poll()
     };
     proof! {
@@ -1110,45 +1164,6 @@ fn a_partial_transfer_leaves_the_refused_occurrence_at_the_source(limit: u64) {
         d5.agrees_with(&e5);
         assert(popped == Some(600u64));
         assert(consumer.spsc_ticket() == 6);
-    }
-
-    // 6. Bounded capacity-1 Producer sink (fallible built-in producer sink).
-    proof! { assert(1 < MAX_SIZE) by (compute); }
-    proof_decl! {
-        let tracked mut bounded_p_view;
-        let tracked _bounded_c_view;
-        let tracked _bounded_birth;
-    }
-    let (_bounded_q, mut bounded_prod, _bounded_cons) = {
-        proof_with! { => (Tracked(bounded_p_view), Tracked(_bounded_c_view), Tracked(_bounded_birth)) }
-        SpscQueue::<u64>::bounded_with_handles(1)
-    };
-    proof_decl! { let tracked _fill_r; }
-    let _ = {
-        proof_with! { Tracked(&mut bounded_p_view) => Tracked(_fill_r) }
-        bounded_prod.offer(999)
-    };
-    proof_decl! {
-        let tracked mut b_view = joined_view.join(bounded_p_view);
-        ThreadView::join_contains(joined_view@, bounded_p_view@);
-        consumer.spsc_attached_later(joined_view@, b_view@);
-        bounded_prod.spsc_attached_later(bounded_p_view@, b_view@);
-        let ghost init_bounded = bounded_prod;
-        let tracked rec_bprod;
-        let ghost _tr_bprod;
-        let tracked _emp_bprod;
-    }
-    let n_bprod = {
-        proof_with! { Tracked(&mut b_view), Tracked(None) => (Tracked(rec_bprod), Ghost(_tr_bprod), Tracked(_emp_bprod), _, _, _) }
-        consumer.drain_to(&mut bounded_prod, 4)
-    };
-    proof! {
-        let ghost b_items = Seq::new(n_bprod as nat, |i: int| rec_bprod[i].item());
-        producer_transfer_advances(init_bounded, bounded_prod, b_items);
-        assert(bounded_prod.spsc_ticket() == init_bounded.spsc_ticket() + n_bprod as int);
-        ThreadView::contains_refl(b_view@);
-        bounded_prod.spsc_attached_later(b_view@, b_view@);
-        assert(bounded_prod.droppable(b_view@));
     }
 }
 

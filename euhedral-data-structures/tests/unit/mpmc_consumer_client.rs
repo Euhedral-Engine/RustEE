@@ -11,6 +11,7 @@ use crate::queues::{
     CompactPointer, MpPublications, MpmcQueue, MpscQueue, Multi, PointerMpmcQueue,
     PointerMpscQueue, PointerSpmcQueue, QueuedBatch, Single, SpmcQueue, SpscQueue,
     mp_producer_transfer_published_views, mp_producer_transfer_publishes,
+    producer_transfer_published_views,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::arithmetic::power2::lemma_pow2_unfold;
@@ -306,8 +307,8 @@ fn a_partially_consumed_source_transfers_its_last_item_with_a_maximum_limit(a: u
         let tracked stop;
     }
     let moved = {
-        proof_with! { Tracked(&mut view), Tracked(Some(&bound))
-        => (Tracked(claims), Ghost(trace), _, Tracked(stop), _, _, _) }
+        proof_with! { Tracked(&mut view), Tracked(Some(&bound)), Tracked(None)
+        => (Tracked(claims), Ghost(trace), _, Tracked(stop), _, _, _, _) }
         source.drain_to_inspect(&mut sink, |_x: &u64| {}, u64::MAX)
     };
     proof_decl! {
@@ -334,7 +335,7 @@ fn a_partially_consumed_source_transfers_its_last_item_with_a_maximum_limit(a: u
         let tracked missed;
     }
     let zero = {
-        proof_with! { Tracked(&mut view), Tracked(Some(&at_end)) => (_, Ghost(again), Tracked(missed), _, _, _) }
+        proof_with! { Tracked(&mut view), Tracked(Some(&at_end)), Tracked(None) => (_, Ghost(again), Tracked(missed), _, _, _, _) }
         source.drain_to(&mut sink, u64::MAX)
     };
     proof! {
@@ -344,9 +345,169 @@ fn a_partially_consumed_source_transfers_its_last_item_with_a_maximum_limit(a: u
     }
 }
 
+#[verus_verify(spinoff_prover)]
+fn transfer_orders_publications_and_the_final_refusal(a: u64, b: u64, single_sink: bool) {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked mut pv;
+        let tracked cv;
+    }
+    let (queue, mut writer, mut source) = {
+        proof_with! { => (Tracked(pv), Tracked(cv), _) }
+        SpscQueue::<u64>::new_with_handles(2)
+    };
+    let mut values = Vec::new();
+    values.push(a);
+    values.push(b);
+    proof_decl! {
+        let ghost birth = writer;
+        let tracked offers;
+    }
+    let count = {
+        proof_with! { Tracked(&mut pv) => Tracked(offers) }
+        writer.fill(&mut values)
+    };
+    proof_decl! {
+        assert(count == 2);
+        writer.same_handle_preserves_producer(&birth, &queue);
+        let tracked item_a = offers.tracked_borrow(0);
+        let tracked item_b = offers.tracked_borrow(1);
+        let ghost after_b = pv@;
+        ThreadView::join_contains(cv@, pv@);
+        let tracked mut view = cv.join(pv);
+        source.spsc_attached_later(cv@, view@);
+        ThreadView::contains_trans(view@, after_b, item_a.published_view());
+        ThreadView::contains_trans(view@, after_b, item_b.published_view());
+        let ghost after_fill = view@;
+        let tracked bound = queue.spsc_transfer_bound(&writer, &source, after_b);
+        assert(bound.available() == 2);
+    }
+    if single_sink {
+        proof_decl! {
+            assert(1 < MAX_SIZE) by (compute);
+            let tracked sink_view;
+            let tracked claims;
+            let ghost trace;
+            let tracked stop;
+            let tracked reader_view;
+        }
+        let (target, mut sink, reader) = {
+            proof_with! { => (Tracked(sink_view), Tracked(reader_view), _) }
+            SpscQueue::<u64>::bounded_with_handles(1)
+        };
+        proof_decl! {
+            ThreadView::join_contains(view@, sink_view@);
+            view = view.join(sink_view);
+            source.spsc_attached_later(after_fill, view@);
+            sink.spsc_attached_later(sink_view@, view@);
+            ThreadView::contains_trans(view@, after_fill, item_a.published_view());
+            ThreadView::contains_trans(view@, after_fill, item_b.published_view());
+            let ghost initial = sink;
+            let ghost start_view = view@;
+        }
+        let moved = {
+            proof_with! { Tracked(&mut view), Tracked(Some(&bound)), Tracked(None)
+            => (Tracked(claims), Ghost(trace), Tracked(stop), _, _, _, _) }
+            source.drain_to(&mut sink, u64::MAX)
+        };
+        proof! {
+            let ghost items = Seq::new(moved as nat, |i: int| claims[i].item());
+            producer_transfer_published_views(initial, sink, items, trace, view@);
+            sink.same_handle_preserves_producer(&initial, &target);
+            target.bounded_spsc_window(&sink, &reader, view@, reader_view@, create_open_invariant_credit());
+            if moved == 0 {
+                assert(trace.refused.is_none());
+                stop.tracked_borrow().excludes_visible(item_a, start_view);
+                assert(false);
+            }
+            assert(moved == 1 && source.spsc_ticket() == 1);
+            if trace.refused.is_none() {
+                stop.tracked_borrow().excludes_visible(item_b, start_view);
+                assert(false);
+            }
+            claims.tracked_borrow(0).agrees_with(item_a);
+            assert(sink.enqueued_ticket(0).unwrap().item() == a);
+            assert(trace.refused.unwrap().0 == b && source.spsc_front_ready());
+            assert(trace.refused.unwrap().1.contains(trace.step_views[0].1));
+            assert(sink.observed_full(trace.refused.unwrap().1, trace.refused.unwrap().2));
+            assert(sink.full_observation() == Some((2int, 0int)));
+        }
+        return;
+    }
+    proof_decl! {
+        let tracked start;
+        let tracked claims;
+        let ghost trace;
+        let tracked stop;
+    }
+    let (target, mut sink, _) = {
+        proof_with! { => (_, _, Tracked(start)) }
+        MpmcQueue::<u64>::new_with_handles(2)
+    };
+    let peer = target.producer();
+    proof_decl! {
+        let tracked (session, mut budget, observer, _, startup) = target.start_live_mp_growing(0, start);
+        session.bind_producer(&target, &sink);
+        session.bind_producer(&target, &peer);
+        ThreadView::join_contains(view@, startup@);
+        let tracked mut view = view.join(startup);
+        source.spsc_attached_later(after_fill, view@);
+        ThreadView::contains_trans(view@, after_fill, item_a.published_view());
+        ThreadView::contains_trans(view@, after_fill, item_b.published_view());
+        session.observer_ready_monotonic(&observer, startup@, view@);
+        let tracked (observer, other) = session.enter_peer_observer(create_open_invariant_credit(), observer, view@);
+        let tracked credits = budget.split_for(&session, 4);
+        assert(budget.remaining() >= 2);
+        sink.shared_handle_has_no_mp_sink();
+        sink.attach_mp_sink(session, observer, credits, view@);
+        assert(sink.mp_sink_session().matches_producer(&peer));
+        assert(sink.mp_sink_session().observer_ready(&other, view@));
+        assert(sink.mp_sink_session().owns_budget(&budget));
+        let ghost initial = sink;
+        let ghost start_view = view@;
+    }
+    let moved = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&bound)), Tracked(None)
+        => (Tracked(claims), Ghost(trace), _, Tracked(stop), _, _, _, _) }
+        source.drain_to_inspect(&mut sink, |_x: &u64| {}, u64::MAX)
+    };
+    proof_decl! {
+        let ghost items = Seq::new(moved as nat, |i: int| claims[i].item());
+        mp_producer_transfer_published_views(initial, sink, items, trace, view@);
+        assert(trace.refused.is_none());
+        if moved == 0 {
+            stop.tracked_borrow().excludes_visible(item_a, start_view);
+            assert(false);
+        }
+        if moved == 1 {
+            stop.tracked_borrow().excludes_visible(item_b, start_view);
+            assert(false);
+        }
+        assert(moved == 2 && source.spsc_ticket() == 2);
+        claims.tracked_borrow(0).agrees_with(item_a);
+        claims.tracked_borrow(1).agrees_with(item_b);
+        assert(sink.mp_sink_count() == 2 && sink.mp_sink_budget() == 0);
+        assert(items[0] == a && items[1] == b);
+        let tracked r0 = sink.borrow_mp_sink_receipt(0);
+        let tracked r1 = sink.borrow_mp_sink_receipt(1);
+        assert(r0.item() == Some(a) && r1.item() == Some(b));
+        assert(initial.mp_sink_session().published_offer(r0, a));
+        assert(initial.mp_sink_session().published_offer(r1, b));
+        assert(r0.started_at().contains(start_view));
+        assert(r1.started_at().contains(r0.completed_at()));
+        sink.mp_sink_order(create_open_invariant_credit(), 0, 1, view@);
+        assert(r0.slot_position() < r1.slot_position());
+    }
+}
+
 /// A producer can still spend separate credits while the transfer holds its upper bound.
 #[verus_verify(spinoff_prover)]
-fn a_transfer_accounts_for_an_outstanding_producer_share() {
+fn a_transfer_accounts_for_an_outstanding_producer_share(inspect: bool) {
     proof_decl! {
         Single::requires_exclusive_ownership();
         Multi::permits_shared_ownership();
@@ -389,6 +550,102 @@ fn a_transfer_accounts_for_an_outstanding_producer_share() {
         view = cv.join(view);
         source.mp_attached_later(cv@, view@);
         session.visible_offer(&source, &first, 55u64, view@);
+        let tracked (destination, credits, obs, _, init) = target.start_live_mp_growing(0, target_start);
+        destination.bind_producer(&target, &sink);
+        let ghost after_offer = view@;
+        ThreadView::join_contains(view@, init@);
+        view = view.join(init);
+        source.mp_attached_later(after_offer, view@);
+        destination.observer_ready_monotonic(&obs, init@, view@);
+        sink.shared_handle_has_no_mp_sink();
+        sink.attach_mp_sink(destination, obs, credits, view@);
+        let ghost initial = sink;
+        let ghost held = source;
+        assert(!source.mp_held_peek());
+        ThreadView::contains_trans(view@, after_offer, first.completed_at());
+        session.visible_offer(&source, &first, 55u64, view@);
+        let tracked mut prefix = MpPublications::empty();
+        prefix.include(create_open_invariant_credit(), &source, &first, view@);
+        assert(prefix.visible(&source, 0, view@));
+        let tracked miss;
+        let ghost entrance = view@;
+        let ghost trace;
+        let tracked rcpts;
+    }
+    let moved = if inspect {
+        proof_with! { Tracked(&mut view), Tracked(Some(&bound)), Tracked(Some(&prefix))
+        => (_, Ghost(trace), _, _, Tracked(rcpts), _, _, Tracked(miss)) }
+        source.drain_to_inspect(&mut sink, |_x: &u64| {}, u64::MAX)
+    } else {
+        proof_with! { Tracked(&mut view), Tracked(Some(&bound)), Tracked(Some(&prefix))
+        => (_, Ghost(trace), _, Tracked(rcpts), _, _, Tracked(miss)) }
+        source.drain_to(&mut sink, u64::MAX)
+    };
+    proof! {
+        let ghost items = Seq::new(moved as nat, |i: int| rcpts[i].item());
+        mp_producer_transfer_published_views(initial, sink, items, trace, view@);
+        assert(trace.refused.is_none());
+        if moved == 0 {
+            assert(!prefix.visible(&held, 0, entrance));
+            assert(false);
+        }
+        assert(moved == 1 && source.mp_consumed() == 1);
+        session.bind_same_consumer(&held, &source);
+        let tracked taken = rcpts.tracked_borrow(0);
+        session.bind_dequeue(&source, taken);
+        session.dequeued_matches_offer(create_open_invariant_credit(), taken, &first, 55u64);
+        assert(miss.unwrap().unavailable() && miss.unwrap().position() == Some(1int));
+        assert(miss.unwrap().issued_for(&held, entrance, view@));
+        assert(sink.mp_sink_count() == 1);
+        assert(sink.mp_sink_receipt_at(0).unwrap().item() == Some(55u64));
+    }
+}
+
+#[verus_verify(spinoff_prover)]
+fn a_fresh_bounded_sink_accepts_the_held_front() {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked cv;
+        let tracked target_start;
+    }
+    let (queue, writer, mut source) = {
+        proof_with! { => (_, Tracked(cv), Tracked(start)) }
+        MpscQueue::<u64>::new_with_handles(2)
+    };
+    proof! { assert(1 < MAX_SIZE) by (compute); }
+    let (target, mut sink, reader) = {
+        proof_with! { => (_, _, Tracked(target_start)) }
+        MpscQueue::<u64>::bounded_with_handles(1)
+    };
+    proof_decl! {
+        let tracked (session, mut budget, observer, head, startup) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &writer);
+        session.bind_consumer(&queue, &source);
+        let tracked mut share = budget.split_for(&session, 2);
+        let tracked bound = session.mp_transfer_bound(&source, &head, &budget, startup@);
+        assert(bound.available() == 1);
+        let tracked mut view = startup;
+        let tracked first;
+    }
+    let sent = {
+        proof_with! { Tracked(&session), Tracked(&observer), Tracked(&mut share), Tracked(&mut view) => Tracked(first) }
+        writer.offer(55u64)
+    };
+    proof_decl! {
+        assert(sent.is_ok() && share.remaining() == 0);
+        session.consumer_head_ready_monotonic(&head, first.started_at(), view@);
+        session.offer_position_budget_bound(create_open_invariant_credit(), &head, &budget, &first, 55u64, view@);
+        assert(first.slot_position() == 0);
+        ThreadView::join_contains(cv@, view@);
+        view = cv.join(view);
+        source.mp_attached_later(cv@, view@);
+        session.visible_offer(&source, &first, 55u64, view@);
         let ghost before = source;
     }
     {
@@ -402,13 +659,15 @@ fn a_transfer_accounts_for_an_outstanding_producer_share() {
         session.bind_same_consumer(&before, &source);
         assert(source.mp_held_peek() && source.mp_consumed() == 0);
         bound.after_mp_peek(&before, &source, view@);
-        let tracked (destination, credits, obs, _, init) = target.start_live_mp_growing(0, target_start);
+        let tracked (destination, credits, obs, floor, init) = target.start_live_mp_bounded_with_handles(1, target_start, &reader);
         destination.bind_producer(&target, &sink);
         let ghost after_peek = view@;
         ThreadView::join_contains(view@, init@);
         view = view.join(init);
         source.mp_attached_later(after_peek, view@);
         destination.observer_ready_monotonic(&obs, init@, view@);
+        destination.consumer_head_ready_monotonic(&floor, init@, view@);
+        let ghost entry = view@;
         sink.shared_handle_has_no_mp_sink();
         sink.attach_mp_sink(destination, obs, credits, view@);
         let ghost initial = sink;
@@ -417,34 +676,39 @@ fn a_transfer_accounts_for_an_outstanding_producer_share() {
         let tracked rcpts;
     }
     let moved = {
-        proof_with! { Tracked(&mut view), Tracked(Some(&bound)) => (_, Ghost(trace), _, Tracked(rcpts), _, _) }
+        proof_with! { Tracked(&mut view), Tracked(Some(&bound)), Tracked(None) => (_, Ghost(trace), _, Tracked(rcpts), _, _, _) }
         source.drain_to(&mut sink, u64::MAX)
     };
     proof! {
-        if moved == 0 {
-            assert(trace.refused.is_none());
+        let ghost items = Seq::new(moved as nat, |i: int| rcpts[i].item());
+        mp_producer_transfer_published_views(initial, sink, items, trace, view@);
+        if trace.refused.is_some() {
+            assert(moved == 0);
+            sink.mp_sink_session().consumer_head_ready_monotonic(&floor, entry, view@);
+            sink.mp_sink_refusal_bound(create_open_invariant_credit(), &floor, view@);
+            let ghost sample = sink.mp_sink_refusal().unwrap().full_observation().unwrap();
+            assert(sample.0 <= 0 && sample.1 >= 0 && sample.0 - sample.1 == 2);
             assert(false);
         }
+        assert(trace.refused.is_none());
         assert(moved == 1 && source.mp_consumed() == 1);
         session.bind_same_consumer(&held, &source);
         let tracked taken = rcpts.tracked_borrow(0);
         session.bind_dequeue(&source, taken);
         session.dequeued_matches_offer(create_open_invariant_credit(), taken, &first, 55u64);
-        let ghost items = Seq::new(moved as nat, |i: int| rcpts[i].item());
-        mp_producer_transfer_published_views(initial, sink, items, trace, view@);
         assert(sink.mp_sink_count() == 1);
         assert(sink.mp_sink_receipt_at(0).unwrap().item() == Some(55u64));
     }
 }
 
-/// The destination has room for one item and already holds it. A rollback
-/// must preserve the second of two equal source items at position one.
+/// Either the destination starts full or its first push fills it.
+/// In both cases the second of two equal source items stays at position one.
 #[verus_verify(spinoff_prover)]
-fn a_full_destination_returns_the_refused_occurrence_to_the_source() {
+fn a_full_destination_returns_the_refused_occurrence_to_the_source(partial: bool) {
     proof_decl! {
         Single::requires_exclusive_ownership();
         Multi::permits_shared_ownership();
-        assert(1 < MAX_SIZE) by (compute);
+        assert(2 < MAX_SIZE) by (compute);
         assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
         lemma_pow2_unfold(1);
         assert(pow2(1) == 2);
@@ -458,13 +722,14 @@ fn a_full_destination_returns_the_refused_occurrence_to_the_source() {
         proof_with! { => (_, Tracked(source_cv), Tracked(source_start)) }
         MpscQueue::<u64>::new_with_handles(2)
     };
+    let capacity = if partial { 2 } else { 1 };
     let (target, mut sink, mut reader) = {
         proof_with! { => (_, Tracked(target_cv), Tracked(target_start)) }
-        MpscQueue::<u64>::bounded_with_handles(1)
+        MpscQueue::<u64>::bounded_with_handles(capacity)
     };
     proof_decl! {
         let tracked (dest, mut credits, observer, floor, mut view) =
-            target.start_live_mp_bounded_with_handles(1, target_start, &reader);
+            target.start_live_mp_bounded_with_handles(capacity as u64, target_start, &reader);
         dest.bind_producer(&target, &sink);
         dest.bind_consumer(&target, &reader);
         let ghost initial = view@;
@@ -532,38 +797,53 @@ fn a_full_destination_returns_the_refused_occurrence_to_the_source() {
         session.visible_offer(&source, &first, 7u64, src@);
         let ghost both = src@;
         let ghost original = source;
-        let tracked deq;
     }
-    let removed = {
-        proof_with! { Tracked(&mut src), Tracked(Some(&first)) => (_, _, Tracked(deq), _, _) }
-        source.poll()
-    };
-    proof_decl! {
-        assert(removed == Some(7u64) && deq.unwrap().position() == 0);
-        session.bind_same_consumer(&original, &source);
-        ThreadView::contains_trans(src@, both, second.completed_at());
-        session.visible_offer(&source, &second, 7u64, src@);
-        let ghost after = source;
-    }
-    {
+    if !partial {
+        proof_decl! { let tracked deq; }
+        let removed = {
+            proof_with! { Tracked(&mut src), Tracked(Some(&first)) => (_, _, Tracked(deq), _, _) }
+            source.poll()
+        };
+        proof_decl! {
+            assert(removed == Some(7u64) && deq.unwrap().position() == 0);
+            session.bind_same_consumer(&original, &source);
+            ThreadView::contains_trans(src@, both, second.completed_at());
+            session.visible_offer(&source, &second, 7u64, src@);
+            let ghost after = source;
+            let ghost before_peek = src@;
+        }
         let seen = {
             proof_with! { Tracked(&mut src), Tracked(Some(&second)) => (_, _, _) }
             source.peek()
         };
         proof! { assert(seen.is_some() && *seen->Some_0 == 7u64); }
+        proof! {
+            session.bind_same_consumer(&after, &source);
+            assert(source.mp_consumed() == 1 && source.mp_held_peek());
+            ThreadView::contains_trans(src@, before_peek, second.completed_at());
+        }
     }
     proof_decl! {
-        session.bind_same_consumer(&after, &source);
-        assert(source.mp_consumed() == 1 && source.mp_held_peek());
         let tracked bound = session.mp_transfer_bound(&source, &head, &budget, second.completed_at());
-        assert(bound.available() == 1);
+        assert(bound.available() == capacity);
         ThreadView::join_contains(view@, src@);
         view = view.join(src);
         source.mp_attached_later(src@, view@);
         dest.observer_ready_monotonic(&observer, held, view@);
         sink.shared_handle_has_no_mp_sink();
-        let tracked one = credits.split_for(&dest, 2);
-        sink.attach_mp_sink(dest, observer, one, view@);
+        ThreadView::contains_trans(view@, held, occupied.completed_at());
+        dest.consumer_head_ready_monotonic(&floor, occupied.completed_at(), view@);
+        let tracked available = if partial { credits } else { credits.split_for(&dest, 2) };
+        sink.attach_mp_sink(dest, observer, available, view@);
+        let tracked mut prefix = MpPublications::empty();
+        if partial {
+            ThreadView::contains_trans(view@, src@, first.completed_at());
+            session.visible_offer(&source, &first, 7u64, view@);
+            prefix.include(create_open_invariant_credit(), &source, &first, view@);
+        }
+        ThreadView::contains_trans(view@, src@, second.completed_at());
+        session.visible_offer(&source, &second, 7u64, view@);
+        prefix.include(create_open_invariant_credit(), &source, &second, view@);
         let ghost original_sink = sink;
         let ghost before = source;
         let ghost start = view@;
@@ -574,27 +854,53 @@ fn a_full_destination_returns_the_refused_occurrence_to_the_source() {
     }
     let moved = {
         proof_with! {
-            Tracked(&mut view), Tracked(Some(&bound))
-                => (_, Ghost(trace), Ghost(inspections), _, Tracked(deqs), _, Tracked(rollback))
+            Tracked(&mut view), Tracked(Some(&bound)), Tracked(Some(&prefix))
+                => (_, Ghost(trace), Ghost(inspections), _, Tracked(deqs), _, Tracked(rollback), _)
         }
         source.drain_to_inspect(&mut sink, |_x: &u64| {}, u64::MAX)
     };
     proof_decl! {
         let ghost items = Seq::new(moved as nat, |i: int| deqs[i].item());
         mp_producer_transfer_published_views(original_sink, sink, items, trace, view@);
-        if moved > 0 {
-            assert(moved == 1);
-            let ghost idx = original_sink.mp_sink_count() as int + (moved - 1) as int;
-            assert(sink.mp_sink_receipt_at(idx).is_some());
+        if moved >= capacity as u64 {
+            assert(moved == capacity as u64);
+            if partial {
+                sink.mp_sink_order(create_open_invariant_credit(), 0, 1, view@);
+            }
             let tracked (destination, _, _, receipts) = sink.detach_mp_sink();
-            let tracked candidate = receipts.tracked_borrow(idx);
-            destination.offer_behind_held_head(create_open_invariant_credit(), &reader, held, candidate, items[0]);
+            let tracked candidate = receipts.tracked_borrow(0);
             destination.distinct_offer_positions(create_open_invariant_credit(), &mut occupied, 99u64, candidate, items[0]);
+            let ghost last = moved - 1;
+            destination.offer_behind_held_head(
+                create_open_invariant_credit(), &reader, held, receipts.tracked_borrow(last), items[last],
+            );
             assert(false);
         }
-        assert(moved == 0 && trace.refused.is_some());
-        assert(sink.mp_sink_count() == 0 && sink.mp_sink_budget() == 2);
-        assert(source.mp_consumed() == 1 && inspections.inspected.len() == 1);
+        assert(trace.refused.is_some());
+        if partial {
+            sink.mp_sink_session().consumer_head_ready_monotonic(&floor, start, view@);
+            sink.mp_sink_refusal_bound(create_open_invariant_credit(), &floor, view@);
+            assert(moved == 1);
+            session.bind_same_consumer(&before, &source);
+            let tracked accepted = deqs.tracked_borrow(0);
+            session.bind_dequeue(&source, accepted);
+            session.dequeued_matches_offer(create_open_invariant_credit(), accepted, &first, 7u64);
+            let ghost prior = sink.mp_sink_receipt_at(0).unwrap();
+            assert(sink.mp_sink_refusal().unwrap().started_at().contains(prior.completed_at()));
+            assert(prior.item() == Some(7u64));
+            assert(sink.mp_sink_refusal().unwrap().full_observation() == Some((4int, 0int)));
+        } else {
+            assert(moved == 0 && sink.mp_sink_budget() == 2);
+        }
+        let ghost refused = sink.mp_sink_refusal().unwrap();
+        assert(!refused.accepted());
+        assert(refused.started_at() == trace.refused.unwrap().1);
+        assert(refused.started_at().contains(start));
+        assert(refused.completed_at() == trace.refused.unwrap().2);
+        assert(sink.mp_sink_session().refused_offer(&refused, &sink.mp_sink_observer()));
+        assert(refused.full_observation().is_some());
+        assert(sink.mp_sink_count() == moved);
+        assert(source.mp_consumed() == 1 && inspections.inspected.len() == capacity);
         let tracked hit = rollback.tracked_unwrap();
         assert(hit.position() == Some(1int));
         session.acquired_offer(create_open_invariant_credit(), &before, &hit, &second, 7u64, start, view@);
@@ -2453,7 +2759,7 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     }
     let moved1 = {
         proof_with! {
-            Tracked(&mut view), Tracked(None) => (Tracked(_dt_spsc), Ghost(dt_tr), Tracked(_dt_emp), Tracked(dt_mp_deqs), Tracked(_dt_mp_head), _)
+            Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(_dt_spsc), Ghost(dt_tr), Tracked(_dt_emp), Tracked(dt_mp_deqs), Tracked(_dt_mp_head), _, _)
         }
         src_cons.drain_to(&mut dst_prod, 2)
     };
@@ -2479,7 +2785,7 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     }
     let moved2 = {
         proof_with! {
-            Tracked(&mut view), Tracked(None) => (Tracked(_dti_spsc), Ghost(dti_tr), Ghost(dti_ins), Tracked(_dti_emp), Tracked(dti_mp_deqs), Tracked(_dti_mp_head), _)
+            Tracked(&mut view), Tracked(None), Tracked(None) => (Tracked(_dti_spsc), Ghost(dti_tr), Ghost(dti_ins), Tracked(_dti_emp), Tracked(dti_mp_deqs), Tracked(_dti_mp_head), _, _)
         }
         src_cons.drain_to_inspect(&mut dst_prod, |_x: &u64| {}, 2)
     };
@@ -2628,7 +2934,7 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
         pdst_prod.mp_sink_ready_later(_pr0.started_at(), pv@);
     }
     let _pmoved = {
-        proof_with! { Tracked(&mut pv), Tracked(None) => (_, _, _, _, _, _) }
+        proof_with! { Tracked(&mut pv), Tracked(None), Tracked(None) => (_, _, _, _, _, _, _) }
         pc.drain_to(&mut pdst_prod, 2)
     };
     {

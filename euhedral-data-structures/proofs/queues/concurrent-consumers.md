@@ -89,7 +89,10 @@ consumer started without a view of the publication. If the slot was
 borrowed and returned, the replacement message carries the original
 release. The same ordering holds for each item of a drain. A transfer
 to another producer acquires the input publication before starting the
-output offer.
+output offer. Each push starts with a view that includes the end of
+every earlier push, even when the final push refuses. For a multi-producer
+destination this orders the accepted reservation positions. Other producers
+may reserve positions between them.
 
 A fill can publish one item while the next is still pending. The release
 for each accepted item covers the producer's view on entry. The final
@@ -164,6 +167,17 @@ the proof matches the inspected value to the receipt before rollback.
 For a multi-producer source the caller also receives the publication
 observed before the push. It identifies the rolled-back position even
 when adjacent items compare equal.
+
+A short transfer without a refusal returns the unavailable slot observation
+for the next source ticket. The multi-producer proof checks this against the
+same visible publications as a drain. Following a LINK preserves the ticket
+and the publication evidence.
+
+Both producer sinks preserve the full-window observation from a refused
+offer. The sample describes the check made during that push. Space may
+have opened since then. At construction the head is zero. A sole writer,
+or a multi-producer caller holding every producer credit, cannot observe a
+full window on its first push into a fresh positive-capacity queue.
 
 A slot Acquire determines whether the current item is available. The
 consumer leaves a published front queued on `peek` or `peek_with` and

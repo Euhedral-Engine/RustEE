@@ -280,8 +280,11 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Single, S> {
         _old_view: ThreadView,
         new_view: ThreadView,
     ) -> bool {
+        &&& new_self.full_observation().is_none()
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
+        &&& (old_self.requested_bounded_capacity().is_some() ==>
+            old_self.spsc_head_floor() <= new_self.spsc_head_floor())
         &&& new_self.spsc_registry() == old_self.spsc_registry()
         &&& new_self.spsc_ticket() == old_self.spsc_ticket() + 1
         &&& (forall |t: int| t != old_self.spsc_ticket() ==>
@@ -298,12 +301,20 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Single, S> {
         old_self: &Self,
         new_self: &Self,
         _item: T,
-        _old_view: ThreadView,
-        _new_view: ThreadView,
+        old_view: ThreadView,
+        new_view: ThreadView,
     ) -> bool {
         &&& old_self.requested_bounded_capacity().is_some()
+        &&& new_self.observed_full(old_view, new_view)
+        &&& new_self.full_observation() matches Some((tail, head)) && {
+            &&& head == new_self.spsc_head_floor()
+            &&& tail == 2 * new_self.spsc_ticket()
+            &&& tail - head == 2 * old_self.requested_bounded_capacity().unwrap() as int
+        }
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
+        &&& (old_self.requested_bounded_capacity().is_some() ==>
+            old_self.spsc_head_floor() <= new_self.spsc_head_floor())
         &&& new_self.spsc_registry() == old_self.spsc_registry()
         &&& new_self.spsc_ticket() == old_self.spsc_ticket()
         &&& (forall |t: int| #[trigger] new_self.enqueued_ticket(t)
@@ -341,6 +352,7 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Multi, S> {
     ) -> bool {
         &&& old_self.mp_sink_attached()
         &&& new_self.mp_sink_attached()
+        &&& new_self.mp_sink_refusal().is_none()
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
         &&& new_self.mp_sink_session() == old_self.mp_sink_session()
@@ -363,12 +375,18 @@ impl<T, S: SlotStorage<T>> SinkSpec<T> for Producer<T, Multi, S> {
         old_self: &Self,
         new_self: &Self,
         _item: T,
-        _old_view: ThreadView,
-        _new_view: ThreadView,
+        old_view: ThreadView,
+        new_view: ThreadView,
     ) -> bool {
         &&& old_self.mp_sink_attached()
         &&& new_self.mp_sink_attached()
         &&& old_self.mp_sink_session().is_bounded()
+        &&& new_self.mp_sink_refusal() matches Some(r) && {
+            &&& old_self.mp_sink_session().refused_offer(&r, &old_self.mp_sink_observer())
+            &&& !r.accepted() && r.item().is_none() && r.full_observation().is_some()
+            &&& r.started_at() == old_view
+            &&& r.completed_at() == new_view
+        }
         &&& new_self.same_handle_as(old_self)
         &&& new_self.requested_bounded_capacity() == old_self.requested_bounded_capacity()
         &&& new_self.mp_sink_session() == old_self.mp_sink_session()
@@ -544,6 +562,7 @@ pub proof fn producer_transfer_advances<T, S: SlotStorage<T>>(
     ensures
         final_sink.same_handle_as(&initial),
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        initial.requested_bounded_capacity().is_some() ==> initial.spsc_head_floor() <= final_sink.spsc_head_floor(),
         final_sink.spsc_registry() == initial.spsc_registry(),
         final_sink.spsc_ticket() == initial.spsc_ticket() + items.len(),
         forall |t: int| !(initial.spsc_ticket() <= t < initial.spsc_ticket() + items.len()) ==>
@@ -575,8 +594,18 @@ pub proof fn producer_transfer_published_views<T, S: SlotStorage<T>>(
         forall |i: int| 0 <= i < items.len() ==>
             final_view.contains((#[trigger] trace.step_views[i]).1),
     ensures
+        trace.refused matches Some((_, before, after)) ==> {
+            &&& final_sink.observed_full(before, after)
+            &&& final_sink.full_observation() matches Some((tail, head))
+            &&& head == final_sink.spsc_head_floor()
+            &&& tail == 2 * final_sink.spsc_ticket()
+            &&& initial.requested_bounded_capacity() matches Some(capacity)
+            &&& tail - head == 2 * capacity as int
+        },
+        trace.refused.is_none() && items.len() > 0 ==> final_sink.full_observation().is_none(),
         final_sink.same_handle_as(&initial),
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        initial.requested_bounded_capacity().is_some() ==> initial.spsc_head_floor() <= final_sink.spsc_head_floor(),
         final_sink.spsc_registry() == initial.spsc_registry(),
         final_sink.spsc_ticket() == initial.spsc_ticket() + items.len(),
         forall |t: int| !(initial.spsc_ticket() <= t < initial.spsc_ticket() + items.len()) ==>
@@ -591,6 +620,13 @@ pub proof fn producer_transfer_published_views<T, S: SlotStorage<T>>(
         },
 {
     producer_transfer_advances_trace(initial, final_sink, items, trace);
+    if items.len() > 0 {
+        let last = (items.len() - 1) as int;
+        let step = trace.step_views[last];
+        assert(Producer::<T, Single, S>::sink_accepted(
+            &trace.states[last], &trace.states[last + 1], items[last], step.0, step.1,
+        ));
+    }
     assert forall |i: int| 0 <= i < items.len() implies {
         let enq_opt = #[trigger] final_sink.enqueued_ticket(initial.spsc_ticket() + i);
         &&& enq_opt matches Some(enq)
@@ -614,6 +650,7 @@ proof fn producer_transfer_advances_trace<T, S: SlotStorage<T>>(
     ensures
         final_sink.same_handle_as(&initial),
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
+        initial.requested_bounded_capacity().is_some() ==> initial.spsc_head_floor() <= final_sink.spsc_head_floor(),
         final_sink.spsc_registry() == initial.spsc_registry(),
         final_sink.spsc_ticket() == initial.spsc_ticket() + items.len(),
         forall |t: int| !(initial.spsc_ticket() <= t < initial.spsc_ticket() + items.len()) ==>
@@ -719,6 +756,15 @@ pub proof fn mp_producer_transfer_published_views<T, S: SlotStorage<T>>(
         forall |i: int| 0 <= i < items.len() ==>
             final_view.contains((#[trigger] trace.step_views[i]).1),
     ensures
+        !initial.mp_sink_session().is_bounded() ==> trace.refused.is_none(),
+        trace.refused matches Some((_, before, after)) ==> {
+            &&& final_sink.mp_sink_refusal() matches Some(r)
+            &&& initial.mp_sink_session().refused_offer(&r, &initial.mp_sink_observer())
+            &&& !r.accepted() && r.item().is_none() && r.full_observation().is_some()
+            &&& r.started_at() == before
+            &&& r.completed_at() == after
+        },
+        trace.refused.is_none() && items.len() > 0 ==> final_sink.mp_sink_refusal().is_none(),
         final_sink.mp_sink_attached(),
         final_sink.same_handle_as(&initial),
         final_sink.requested_bounded_capacity() == initial.requested_bounded_capacity(),
@@ -741,6 +787,13 @@ pub proof fn mp_producer_transfer_published_views<T, S: SlotStorage<T>>(
         },
 {
     mp_producer_transfer_publishes_trace(initial, final_sink, items, trace);
+    if items.len() > 0 {
+        let last = (items.len() - 1) as int;
+        let step = trace.step_views[last];
+        assert(Producer::<T, Multi, S>::sink_accepted(
+            &trace.states[last], &trace.states[last + 1], items[last], step.0, step.1,
+        ));
+    }
     assert forall |i: int| 0 <= i < items.len() implies {
         let r_opt = #[trigger] final_sink.mp_sink_receipt_at(initial.mp_sink_count() as int + i);
         &&& r_opt matches Some(r)

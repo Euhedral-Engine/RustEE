@@ -67,6 +67,7 @@ pub(in crate::queues) tracked struct MpSinkAttachment<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked observer: MpCycleObserver,
     pub(in crate::queues) tracked budget: MpCycleBudget,
     pub(in crate::queues) tracked receipts: Map<int, MpOfferReceipt<T, S>>,
+    pub(in crate::queues) tracked refusal: Option<MpOfferReceipt<T, S>>,
     pub(in crate::queues) ghost count: nat,
 }
 

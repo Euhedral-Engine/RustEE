@@ -102,10 +102,13 @@ pub open spec fn sink_transferred<T, K: SinkSpec<T>>(
             &trace.states[i], &trace.states[i + 1], items[i], step_view.0, step_view.1,
         )
     }
+    &&& forall |i: int, j: int| 0 <= i < j < items.len() ==>
+        (#[trigger] trace.step_views[j]).0.contains((#[trigger] trace.step_views[i]).1)
     &&& match trace.refused {
         None => trace.states[items.len() as int] == final_sink,
         Some((item, v0, v1)) => {
             &&& v1.contains(v0)
+            &&& forall |i: int| 0 <= i < items.len() ==> v0.contains((#[trigger] trace.step_views[i]).1)
             &&& K::sink_refused(&trace.states[items.len() as int], &final_sink, item, v0, v1)
         }
     }
