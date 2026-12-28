@@ -416,7 +416,7 @@ pub(super) fn proven_problems(
             && before(at, 1) == "["
             && text(at + 1) == "="
             && unit_test_mount.map(|line| line + 1) != Some(token.line)
-            && mounts.and_then(|m| m.pending_path_token) != Some(at))
+            && mounts.and_then(|m| m.proof_path_token) != Some(at))
             || (name.starts_with("include") && text(at + 1) == "!")
         {
             add(

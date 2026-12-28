@@ -12,7 +12,12 @@ pub(super) struct Source {
 }
 
 pub(super) fn workspace() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    // Cargo can reuse this binary from another checkout in a shared target directory.
+    // Use the running package path when supplied. Bazel also supports the compiled path.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    manifest.join("..")
 }
 
 /// Read source with the committed line endings so CRLF checkouts hash the same bytes.

@@ -31,11 +31,18 @@ check the assumptions and whether each contract states the public behavior.
 The general build switches are `#[cfg(verus_keep_ghost)]` and the
 lint-only `cfg_attr(not(doc), allow(...))`. An ordinary unit test uses
 `#[cfg(test)]` followed by its `#[path]` at the end of its module.
-The [queue core](../../euhedral-data-structures/src/queues/core.rs)
-also mounts the [pending publication caller](../../euhedral-data-structures/tests/unit/queues/core/pending.rs)
-under `#[cfg(verus_keep_ghost)]`. The check requires that exact mount
-once and a proven label on both files. Release verification includes
-the caller even when ordinary unit tests are disabled.
+Two queue modules mount private proof callers under
+`#[cfg(verus_keep_ghost)]`. The [queue core](../../euhedral-data-structures/src/queues/core.rs)
+mounts the [pending publication caller](../../euhedral-data-structures/tests/unit/queues/core/pending.rs).
+The [partition dispatcher](../../euhedral-data-structures/src/queues/partitioned.rs)
+mounts the [clear callers](../../euhedral-data-structures/tests/unit/queues/partitioned/clear.rs).
+The check requires each exact private declaration once in its own module
+and a proven label on both the module and the caller. Release verification
+includes these callers even when ordinary unit tests are disabled.
+
+The source and lock checks use the running package's manifest directory
+when Cargo supplies it. A shared build directory can reuse a test binary
+compiled in a different checkout.
 
 Verus-only source in a `verus/` folder or under the ghost switch uses
 specifications, proofs or `tokenized_state_machine!`. Modules under that
@@ -350,7 +357,10 @@ and references to local macros that define functions. It checks nested
 definitions in expression blocks and in signatures, including const
 arguments and array lengths. An inactive list element ends at its own
 boundary. A macro definition contributes functions at each active call.
-An unaccounted token or indirect template reference fails the check.
+A trailing optional group can supply arguments inside a signature or
+call. Each active invocation still needs its own method bodies. The
+checker rejects optional items, conditional attributes supplied by such
+a group, unaccounted tokens and indirect template references.
 
 For an external stub produced by `#[verus_spec]`, the full path, including
 the implementation number, identifies one `_VERUS_VERIFIED_` twin.

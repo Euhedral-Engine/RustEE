@@ -55,7 +55,12 @@ const LOCK_TYPES: &[&str] = &[
 ];
 
 fn workspace() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    // Cargo can reuse this binary from another checkout in a shared target directory.
+    // Use the running package path when supplied. Bazel also supports the compiled path.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    manifest.join("..")
 }
 
 /// Whether `path` is test code, which the scanner skips. A `testing` module is not: it may ship behind a feature, and
