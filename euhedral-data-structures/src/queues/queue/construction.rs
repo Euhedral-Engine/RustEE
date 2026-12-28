@@ -910,6 +910,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         with -> seen: (Tracked<ViewSeen>, Tracked<ViewSeen>, Tracked<BoundedHandleStart<T, S>>)
         requires 1 <= capacity < MAX_SIZE,
         ensures
+            out.0.shared_consumption(),
             out.0.issued_producer(&out.1),
             out.0.issued_consumer(&out.2),
             P::MULTI ==> out.1.shared_handle(),

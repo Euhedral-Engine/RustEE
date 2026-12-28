@@ -18,6 +18,63 @@ use vstd::arithmetic::power2::pow2;
 use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
+#[verus_verify(spinoff_prover)]
+fn newly_issued_consumers_use_the_same_reservation_and_shared_pass() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (_, Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let first = queue.consumer();
+    let alias = queue.consumer();
+    proof_decl! {
+        queue.consumer_reservation(&first, initial.unwrap());
+        queue.issued_consumer_permissions(&first, &alias);
+        queue.issued_consumer_shared(&alias);
+        assert(alias.reserved_consumption(initial.unwrap()));
+        assert(!alias.permits_shared(None));
+        let tracked sharing = alias.share_consumption(
+            create_open_invariant_credit(), initial.tracked_unwrap(),
+        );
+        let tracked pass = sharing.borrow();
+    }
+    let later = queue.consumer();
+    proof! {
+        queue.issued_consumer_permissions(&first, &later);
+        assert(first.permits_shared(Some(pass)));
+        assert(later.permits_shared(Some(pass)));
+    }
+    let _cleared = {
+        proof_with! { Tracked(Some(pass)) => (_, _) }
+        later.clear()
+    };
+}
+
+#[verus_verify(spinoff_prover)]
+fn bounded_handles_share_access_with_later_consumers() {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(4 < MAX_SIZE) by (compute);
+    }
+    let (queue, _producer, first) = {
+        proof_with! { => (_, _, _) }
+        MpmcQueue::<u64>::bounded_with_handles(4)
+    };
+    let later = queue.consumer();
+    proof! {
+        assert(queue.shared_consumption());
+        assert(first.permits_shared(None));
+        assert(later.permits_shared(None));
+    }
+    let _cleared = {
+        proof_with! { Tracked(None) => (_, _) }
+        later.clear()
+    };
+}
+
 /// Exercises growing & bounded `SpmcQueue` and `PointerSpmcQueue` multi-consumer operations:
 /// `with_max_consume_batch`, `max_consume_batch`, `poll`, explicit-turbofish `peek_with::<u64>`,
 /// `drain`, `drain_while` (strictly increasing tickets + `call_ensures` + stopped front witness),

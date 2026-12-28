@@ -274,7 +274,23 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         requires C::MULTI, self.issued_consumer(handle),
         ensures
             handle.shared_handle(),
-            self.shared_consumption() ==> handle.permits_shared(None),
+            self.shared_consumption() == handle.permits_shared(None),
+    {}
+
+    /// Two handles issued by this queue use the same checkout and release history.
+    pub proof fn issued_consumer_permissions(
+        &self, first: &Consumer<T, C, S>, other: &Consumer<T, C, S>,
+    )
+        requires self.issued_consumer(first), self.issued_consumer(other),
+        ensures
+            forall |extra: Option<&Checkout>|
+                #![trigger first.permits_shared(extra)]
+                #![trigger other.permits_shared(extra)]
+                first.permits_shared(extra) == other.permits_shared(extra),
+            forall |idle: McIdle|
+                #![trigger first.reserved_consumption(idle)]
+                #![trigger other.reserved_consumption(idle)]
+                first.reserved_consumption(idle) == other.reserved_consumption(idle),
     {}
 
     pub closed spec fn requested_bounded_capacity(&self) -> Option<u64> {
