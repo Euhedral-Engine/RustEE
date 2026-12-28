@@ -77,7 +77,7 @@ impl TaggedActorEffect {
             ChainEdit::Push(_) => {
                 let prior = prior_access.unwrap();
                 &&& self.single.is_none() && self.batch.is_none()
-                &&& prior.advanced(self.access.unwrap(), ordinal, prior.count(ordinal) + 1)
+                &&& prior.advanced(self.access.unwrap(), ordinal, 1int)
             },
             ChainEdit::Pop(_, _) => {
                 let actor = self.single.unwrap();
@@ -85,7 +85,7 @@ impl TaggedActorEffect {
                 &&& self.single.is_some() && self.batch.is_none()
                 &&& returning(catalog, current, actor)
                 &&& prior.private() ==> prior.count(ordinal) > 0
-                &&& prior.advanced(self.access.unwrap(), ordinal, (prior.count(ordinal) - 1) as nat)
+                &&& prior.advanced(self.access.unwrap(), ordinal, -1int)
             },
             ChainEdit::Detach => {
                 let actors = self.batch.unwrap();
@@ -93,7 +93,7 @@ impl TaggedActorEffect {
                 &&& self.single.is_none() && self.batch.is_some() && actors.dom().len() == previous_len
                 &&& actors_accounted(catalog, capacity, ActorPhase::Detached(ordinal, selector, revision), actors)
                 &&& prior.private() ==> prior.count(ordinal) == previous_len
-                &&& prior.advanced(self.access.unwrap(), ordinal, 0nat)
+                &&& prior.advanced(self.access.unwrap(), ordinal, -(previous_len as int))
             },
         }
     }

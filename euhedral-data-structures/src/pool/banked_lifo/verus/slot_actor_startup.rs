@@ -150,7 +150,7 @@ impl RosterStartup {
             final(self).unbound(), final(self).catalog() == old(self).catalog(),
             final(self).pending() == old(self).pending().remove(ordinal),
             old(self).access_state().advanced(final(self).access_state(), ordinal,
-                if permits.is_some() { catalog.capacity() as nat } else { 0nat }),
+                if permits.is_some() { catalog.capacity() as int } else { 0int }),
             registered_roster(*catalog, ordinal, selector, parked.0, parked.1),
             parked.0.dom() == if permits.is_some() { Set::<nat>::range(0, catalog.capacity() as nat) }
                 else { Set::<nat>::empty() },

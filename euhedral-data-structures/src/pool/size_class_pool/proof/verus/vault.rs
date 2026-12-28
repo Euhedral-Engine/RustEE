@@ -19,7 +19,8 @@ use super::super::super::value_slots::{PublishedValue, ValueSlots};
 use super::custody::{PairChain, SlotPair, chain_values, successor};
 use super::vault_storage::vault_storage;
 use crate::pool::banked_lifo::dispatch::{
-    OwnedChain, RosterAccess, SlotAttachment, slot_attachment, successor as chain_successor,
+    Balance, OwnedChain, RosterAccess, RosterGroup, SlotAttachment, add, adjust, slot_attachment,
+    successor as chain_successor, total, total_changed, total_prefix,
 };
 
 euhedral_weak_memory::objective_tokens!(value_history {
@@ -29,7 +30,9 @@ euhedral_weak_memory::objective_tokens!(value_history {
     live,
     withdrawn,
     private_live,
-    shared_mode
+    shared_mode,
+    group,
+    workers
 });
 
 tokenized_state_machine! {
@@ -51,11 +54,28 @@ tokenized_state_machine! {
             pub private_live: Option<Map<nat, (nat, nat, u64)>>,
             #[sharding(persistent_map)]
             pub shared_mode: Map<(), ()>,
+            #[sharding(option)]
+            pub group: Option<(nat, Ledger)>,
+            #[sharding(map)]
+            pub workers: Map<nat, Ledger>,
         }
 
         #[invariant]
         pub fn mode_exclusive(&self) -> bool {
-            self.private_live.is_some() == !self.shared_mode.dom().contains(())
+            &&& self.private_live.is_some() == (!self.shared_mode.dom().contains(()) && self.group.is_none())
+            &&& self.group.is_some() ==> !self.shared_mode.dom().contains(())
+        }
+
+        #[invariant]
+        pub fn scoped_tallies(&self) -> bool {
+            if self.group.is_some() {
+                let (n, base) = self.group.unwrap();
+                &&& self.workers.dom() == Set::<nat>::range(0, n)
+                &&& forall|key: LedgerKey|
+                    base(key) + total(self.workers, n, key) == #[trigger] tally(self.live, key)
+            } else {
+                self.workers.dom().is_empty()
+            }
         }
 
         #[invariant]
@@ -115,7 +135,83 @@ tokenized_state_machine! {
                 init withdrawn = Set::empty();
                 init private_live = Some(Map::empty());
                 init shared_mode = Map::empty();
+                init group = None;
+                init workers = Map::empty();
             }
+        }
+
+        transition! {
+            start_scope(known: LiveEntries) {
+                remove private_live -= Some(known);
+                add group += Some((0nat, |key: LedgerKey| tally(known, key)));
+            }
+        }
+
+        transition! {
+            fork_scope(n: nat, base: Ledger) {
+                remove group -= Some((n, base));
+                add group += Some((n + 1, base));
+                add workers += [n => |_key: LedgerKey| 0int];
+            }
+        }
+
+        transition! {
+            join_scope(n: nat, base: Ledger, delta: Ledger) {
+                remove group -= Some((n + 1, base));
+                remove workers -= [n => delta];
+                add group += Some((n, add(base, delta)));
+            }
+        }
+
+        transition! {
+            finish_scope(base: Ledger) {
+                remove group -= Some((0nat, base));
+                let known = recovered(base);
+                assert(matches_ledger(known, base) && forall|slot: nat| #[trigger] known.dom().contains(slot) ==>
+                    slot < pre.capacity && known[slot].1 < pre.classes) by {
+                    recover_live(pre, base);
+                };
+                add private_live += Some(known);
+            }
+        }
+
+        property! {
+            incompatible_worker(known: LiveEntries, id: nat, delta: Ledger) {
+                have private_live >= Some(known);
+                have workers >= [id => delta];
+                assert(false);
+            }
+        }
+
+        #[inductive(start_scope)]
+        fn start_scope_inductive(pre: Self, post: Self, known: LiveEntries) {
+            assert(post.workers.dom() =~= Set::<nat>::range(0, 0));
+            assert forall|key: LedgerKey|
+                tally(known, key) + total(post.workers, 0, key) == #[trigger] tally(post.live, key) by {}
+        }
+
+        #[inductive(fork_scope)]
+        fn fork_scope_inductive(pre: Self, post: Self, n: nat, base: Ledger) {
+            assert(post.workers.dom() =~= Set::<nat>::range(0, n + 1));
+            assert forall|key: LedgerKey|
+                base(key) + total(post.workers, n + 1, key) == #[trigger] tally(post.live, key) by {
+                total_prefix(pre.workers, post.workers, n, key);
+            }
+        }
+
+        #[inductive(join_scope)]
+        fn join_scope_inductive(pre: Self, post: Self, n: nat, base: Ledger, delta: Ledger) {
+            assert(post.workers.dom() =~= Set::<nat>::range(0, n));
+            assert forall|key: LedgerKey|
+                add(base, delta)(key) + total(post.workers, n, key) == #[trigger] tally(post.live, key) by {
+                total_prefix(pre.workers, post.workers, n, key);
+            }
+        }
+
+        #[inductive(finish_scope)]
+        fn finish_scope_inductive(pre: Self, post: Self, base: Ledger) {
+            recover_live(pre, base);
+            assert(post.workers =~= Map::empty());
         }
 
         transition! {
@@ -143,6 +239,18 @@ tokenized_state_machine! {
         }
 
         transition! {
+            deposit_scoped(slot: nat, class: nat, value: u64, worker: nat, balance: Ledger) {
+                require(slot < pre.capacity && class < pre.classes && !pre.live.dom().contains(slot));
+                remove workers -= [worker => balance];
+                add workers += [worker => record_change(balance, slot, pre.next_stamp, class, value, 1int)];
+                let stamp = pre.next_stamp;
+                update next_stamp = stamp + 1;
+                add records (union)= set { (stamp, slot, class, value) };
+                update live = pre.live.insert(slot, (stamp, class, value));
+            }
+        }
+
+        transition! {
             withdraw_private(slot: nat, stamp: nat, class: nat, value: u64, known: Map<nat, (nat, nat, u64)>) {
                 require(pre.live.dom().contains(slot) && pre.live[slot] == (stamp, class, value));
                 remove private_live -= Some(known);
@@ -159,6 +267,17 @@ tokenized_state_machine! {
             withdraw_shared(slot: nat, stamp: nat, class: nat, value: u64) {
                 require(pre.live.dom().contains(slot) && pre.live[slot] == (stamp, class, value));
                 have shared_mode >= [() => ()];
+                update live = pre.live.remove(slot);
+                add withdrawn += set { stamp };
+                add records (union)= set { (stamp, slot, class, value) };
+            }
+        }
+
+        transition! {
+            withdraw_scoped(slot: nat, stamp: nat, class: nat, value: u64, worker: nat, balance: Ledger) {
+                require(pre.live.dom().contains(slot) && pre.live[slot] == (stamp, class, value));
+                remove workers -= [worker => balance];
+                add workers += [worker => record_change(balance, slot, stamp, class, value, -1int)];
                 update live = pre.live.remove(slot);
                 add withdrawn += set { stamp };
                 add records (union)= set { (stamp, slot, class, value) };
@@ -202,97 +321,25 @@ tokenized_state_machine! {
         fn deposit_private_inductive(
             pre: Self, post: Self, slot: nat, class: nat, value: u64, known: Map<nat, (nat, nat, u64)>,
         ) {
-            let stamp = pre.next_stamp;
-            assert(post.live =~= known.insert(slot, (stamp, class, value)));
-            assert forall|s: nat| #[trigger] post.live.dom().contains(s) implies {
-                let entry = post.live[s];
-                &&& s < post.capacity
-                &&& entry.0 < post.next_stamp
-                &&& entry.1 < post.classes
-                &&& post.records.contains((entry.0, s, entry.1, entry.2))
-                &&& !post.withdrawn.contains(entry.0)
-            } by {
-                if s != slot {
-                    assert(pre.live.dom().contains(s));
-                    assert(post.live[s] == pre.live[s]);
-                }
-            };
-            assert forall|s1: nat, s2: nat|
-                #[trigger] post.live.dom().contains(s1) && #[trigger] post.live.dom().contains(s2)
-                    && post.live[s1].0 == post.live[s2].0
-                implies s1 == s2 by {
-                if s1 != slot && s2 != slot {
-                    assert(pre.live.dom().contains(s1) && pre.live.dom().contains(s2));
-                } else if s1 == slot && s2 != slot {
-                    assert(pre.live.dom().contains(s2));
-                    assert(pre.live[s2].0 < stamp);
-                } else if s2 == slot && s1 != slot {
-                    assert(pre.live.dom().contains(s1));
-                    assert(pre.live[s1].0 < stamp);
-                }
-            };
-            assert forall|r1: (nat, nat, nat, u64), r2: (nat, nat, nat, u64)|
-                #[trigger] post.records.contains(r1) && #[trigger] post.records.contains(r2)
-                    && r1.0 == r2.0
-                implies r1 == r2 by {
-                if !pre.records.contains(r1) {
-                    assert(r1 == (stamp, slot, class, value));
-                    if pre.records.contains(r2) {
-                        assert(r2.0 < stamp);
-                    }
-                } else if !pre.records.contains(r2) {
-                    assert(r2 == (stamp, slot, class, value));
-                    assert(r1.0 < stamp);
-                }
-            };
+            certify_deposit(pre, post, slot, class, value);
         }
 
         #[inductive(deposit_shared)]
         fn deposit_shared_inductive(
             pre: Self, post: Self, slot: nat, class: nat, value: u64,
         ) {
-            let stamp = pre.next_stamp;
-            assert forall|s: nat| #[trigger] post.live.dom().contains(s) implies {
-                let entry = post.live[s];
-                &&& s < post.capacity
-                &&& entry.0 < post.next_stamp
-                &&& entry.1 < post.classes
-                &&& post.records.contains((entry.0, s, entry.1, entry.2))
-                &&& !post.withdrawn.contains(entry.0)
-            } by {
-                if s != slot {
-                    assert(pre.live.dom().contains(s));
-                    assert(post.live[s] == pre.live[s]);
-                }
-            };
-            assert forall|s1: nat, s2: nat|
-                #[trigger] post.live.dom().contains(s1) && #[trigger] post.live.dom().contains(s2)
-                    && post.live[s1].0 == post.live[s2].0
-                implies s1 == s2 by {
-                if s1 != slot && s2 != slot {
-                    assert(pre.live.dom().contains(s1) && pre.live.dom().contains(s2));
-                } else if s1 == slot && s2 != slot {
-                    assert(pre.live.dom().contains(s2));
-                    assert(pre.live[s2].0 < stamp);
-                } else if s2 == slot && s1 != slot {
-                    assert(pre.live.dom().contains(s1));
-                    assert(pre.live[s1].0 < stamp);
-                }
-            };
-            assert forall|r1: (nat, nat, nat, u64), r2: (nat, nat, nat, u64)|
-                #[trigger] post.records.contains(r1) && #[trigger] post.records.contains(r2)
-                    && r1.0 == r2.0
-                implies r1 == r2 by {
-                if !pre.records.contains(r1) {
-                    assert(r1 == (stamp, slot, class, value));
-                    if pre.records.contains(r2) {
-                        assert(r2.0 < stamp);
-                    }
-                } else if !pre.records.contains(r2) {
-                    assert(r2 == (stamp, slot, class, value));
-                    assert(r1.0 < stamp);
-                }
-            };
+            certify_deposit(pre, post, slot, class, value);
+        }
+
+        #[inductive(deposit_scoped)]
+        fn deposit_scoped_inductive(
+            pre: Self, post: Self, slot: nat, class: nat, value: u64,
+            worker: nat, balance: Ledger,
+        ) {
+            certify_deposit(pre, post, slot, class, value);
+            let next = record_change(balance, slot, pre.next_stamp, class, value, 1int);
+            assert(post.workers =~= pre.workers.insert(worker, next));
+            certify_tally_change(pre, post, worker, slot, pre.next_stamp, class, value, 1int);
         }
 
         #[inductive(withdraw_private)]
@@ -300,39 +347,25 @@ tokenized_state_machine! {
             pre: Self, post: Self, slot: nat, stamp: nat, class: nat, value: u64,
             known: Map<nat, (nat, nat, u64)>,
         ) {
-            assert(post.live =~= known.remove(slot));
-            assert(post.records =~= pre.records);
-            assert forall|s: nat| #[trigger] post.live.dom().contains(s) implies {
-                let entry = post.live[s];
-                &&& s < post.capacity
-                &&& entry.0 < post.next_stamp
-                &&& entry.1 < post.classes
-                &&& post.records.contains((entry.0, s, entry.1, entry.2))
-                &&& !post.withdrawn.contains(entry.0)
-            } by {
-                assert(pre.live.dom().contains(s));
-                assert(s != slot);
-                assert(pre.live[s].0 != stamp);
-            };
+            certify_withdraw(pre, post, slot, stamp, class, value);
         }
 
         #[inductive(withdraw_shared)]
         fn withdraw_shared_inductive(
             pre: Self, post: Self, slot: nat, stamp: nat, class: nat, value: u64,
         ) {
-            assert(post.records =~= pre.records);
-            assert forall|s: nat| #[trigger] post.live.dom().contains(s) implies {
-                let entry = post.live[s];
-                &&& s < post.capacity
-                &&& entry.0 < post.next_stamp
-                &&& entry.1 < post.classes
-                &&& post.records.contains((entry.0, s, entry.1, entry.2))
-                &&& !post.withdrawn.contains(entry.0)
-            } by {
-                assert(pre.live.dom().contains(s));
-                assert(s != slot);
-                assert(pre.live[s].0 != stamp);
-            };
+            certify_withdraw(pre, post, slot, stamp, class, value);
+        }
+
+        #[inductive(withdraw_scoped)]
+        fn withdraw_scoped_inductive(
+            pre: Self, post: Self, slot: nat, stamp: nat, class: nat, value: u64,
+            worker: nat, balance: Ledger,
+        ) {
+            certify_withdraw(pre, post, slot, stamp, class, value);
+            let next = record_change(balance, slot, stamp, class, value, -1int);
+            assert(post.workers =~= pre.workers.insert(worker, next));
+            certify_tally_change(pre, post, worker, slot, stamp, class, value, -1int);
         }
 
         #[inductive(publish)]
@@ -341,6 +374,185 @@ tokenized_state_machine! {
 }
 
 verus! {
+
+
+pub type LiveEntries = Map<nat, (nat, nat, u64)>;
+
+/// None counts a class. Some counts one (slot, stamp, value) within that class.
+pub type LedgerKey = (nat, Option<(nat, nat, u64)>);
+pub type Ledger = Balance<LedgerKey>;
+
+pub open spec fn tally(live: LiveEntries, key: LedgerKey) -> int {
+    match key.1 {
+        None => class_slots_of(live, key.0).len() as int,
+        Some((slot, stamp, value)) =>
+            if live.dom().contains(slot) && live[slot] == (stamp, key.0, value) { 1 } else { 0 },
+    }
+}
+
+pub open spec fn matches_ledger(live: LiveEntries, ledger: Ledger) -> bool {
+    forall|key: LedgerKey| #[trigger] tally(live, key) == ledger(key)
+}
+
+pub open spec fn recovered(ledger: Ledger) -> LiveEntries {
+    choose|live: LiveEntries| matches_ledger(live, ledger)
+}
+
+pub open spec fn record_change(
+    before: Ledger, slot: nat, stamp: nat, class: nat, value: u64, amount: int,
+) -> Ledger {
+    adjust(adjust(before, (class, None), amount), (class, Some((slot, stamp, value))), amount)
+}
+
+proof fn recover_live(pre: value_history::State, base: Ledger)
+    requires pre.scoped_tallies(), pre.group == Some((0nat, base)),
+    ensures recovered(base) == pre.live, matches_ledger(pre.live, base),
+{
+    assert forall|key: LedgerKey| #[trigger] tally(pre.live, key) == base(key) by {
+        assert(total(pre.workers, 0, key) == 0);
+    }
+    assert(matches_ledger(pre.live, base));
+    assert(exists|live: LiveEntries| matches_ledger(live, base));
+    let result = recovered(base);
+    assert(matches_ledger(result, base));
+    assert(result =~= pre.live) by {
+        assert forall|slot: nat| #[trigger] result.dom().contains(slot) || #[trigger] pre.live.dom().contains(slot)
+            implies result.dom().contains(slot) && pre.live.dom().contains(slot) && result[slot] == pre.live[slot] by {
+            let (stamp, class, value) = if pre.live.dom().contains(slot) { pre.live[slot] } else { result[slot] };
+            let key = (class, Some((slot, stamp, value)));
+            assert(tally(pre.live, key) == tally(result, key));
+        }
+    };
+}
+
+proof fn certify_tally_change(
+    pre: value_history::State, post: value_history::State,
+    worker: nat, slot: nat, stamp: nat, class: nat, value: u64, amount: int,
+)
+    requires
+        pre.scoped_tallies(), pre.workers.dom().contains(worker), post.group == pre.group,
+        post.workers == pre.workers.insert(worker,
+            record_change(pre.workers[worker], slot, stamp, class, value, amount)),
+        if amount == 1 {
+            &&& !pre.live.dom().contains(slot)
+            &&& post.live == pre.live.insert(slot, (stamp, class, value))
+        } else {
+            &&& amount == -1
+            &&& pre.live.dom().contains(slot) && pre.live[slot] == (stamp, class, value)
+            &&& post.live == pre.live.remove(slot)
+        },
+    ensures post.scoped_tallies(),
+{
+    let (n, base) = pre.group.unwrap();
+    let next = record_change(pre.workers[worker], slot, stamp, class, value, amount);
+    assert(post.workers.dom() =~= pre.workers.dom());
+    assert forall|key: LedgerKey|
+        base(key) + total(post.workers, n, key) == #[trigger] tally(post.live, key) by {
+        total_changed(pre.workers, n, worker, next, key);
+        assert(tally(pre.live, key) == base(key) + total(pre.workers, n, key));
+        if key.1.is_none() {
+            let before = class_slots_of(pre.live, key.0);
+            let after = class_slots_of(post.live, key.0);
+            if key.0 != class {
+                assert(before =~= after);
+            } else if amount == 1 {
+                assert(!before.contains(slot));
+                assert(after =~= before.insert(slot));
+            } else {
+                assert(before.contains(slot));
+                assert(after =~= before.remove(slot));
+            }
+        }
+    }
+}
+
+proof fn certify_deposit(
+    pre: value_history::State, post: value_history::State,
+    slot: nat, class: nat, value: u64,
+)
+    requires
+        pre.live_valid(), pre.live_stamps_unique(), pre.record_stamp_functional(),
+        pre.withdrawn_bounded(), pre.records_bounded(), slot < pre.capacity, class < pre.classes,
+        pre.capacity == post.capacity, pre.classes == post.classes,
+        !pre.live.dom().contains(slot),
+        post.next_stamp == pre.next_stamp + 1,
+        post.records == pre.records.insert((pre.next_stamp, slot, class, value)),
+        post.withdrawn == pre.withdrawn,
+        post.live == pre.live.insert(slot, (pre.next_stamp, class, value)),
+    ensures post.live_valid(), post.live_stamps_unique(), post.record_stamp_functional(),
+{
+    let stamp = pre.next_stamp;
+    assert forall|s: nat| #[trigger] post.live.dom().contains(s) implies {
+        let entry = post.live[s];
+        &&& s < post.capacity
+        &&& entry.0 < post.next_stamp
+        &&& entry.1 < post.classes
+        &&& post.records.contains((entry.0, s, entry.1, entry.2))
+        &&& !post.withdrawn.contains(entry.0)
+    } by {
+        if s != slot {
+            assert(pre.live.dom().contains(s));
+            assert(post.live[s] == pre.live[s]);
+        }
+    };
+    assert forall|s1: nat, s2: nat|
+        #[trigger] post.live.dom().contains(s1) && #[trigger] post.live.dom().contains(s2)
+            && post.live[s1].0 == post.live[s2].0
+        implies s1 == s2 by {
+        if s1 != slot && s2 != slot {
+            assert(pre.live.dom().contains(s1) && pre.live.dom().contains(s2));
+        } else if s1 == slot && s2 != slot {
+            assert(pre.live.dom().contains(s2));
+            assert(pre.live[s2].0 < stamp);
+        } else if s2 == slot && s1 != slot {
+            assert(pre.live.dom().contains(s1));
+            assert(pre.live[s1].0 < stamp);
+        }
+    };
+    assert forall|r1: (nat, nat, nat, u64), r2: (nat, nat, nat, u64)|
+        #[trigger] post.records.contains(r1) && #[trigger] post.records.contains(r2)
+            && r1.0 == r2.0
+        implies r1 == r2 by {
+        if !pre.records.contains(r1) {
+            assert(r1 == (stamp, slot, class, value));
+            if pre.records.contains(r2) {
+                assert(r2.0 < stamp);
+            }
+        } else if !pre.records.contains(r2) {
+            assert(r2 == (stamp, slot, class, value));
+            assert(r1.0 < stamp);
+        }
+    };
+}
+
+proof fn certify_withdraw(
+    pre: value_history::State, post: value_history::State,
+    slot: nat, stamp: nat, class: nat, value: u64,
+)
+    requires
+        pre.live_valid(), pre.live_stamps_unique(),
+        pre.capacity == post.capacity, pre.classes == post.classes,
+        pre.live.dom().contains(slot), pre.live[slot] == (stamp, class, value),
+        post.next_stamp == pre.next_stamp,
+        post.records == pre.records.insert((stamp, slot, class, value)),
+        post.withdrawn == pre.withdrawn.insert(stamp),
+        post.live == pre.live.remove(slot),
+    ensures post.live_valid(), post.records == pre.records,
+{
+    assert(post.records =~= pre.records);
+    assert forall|s: nat| #[trigger] post.live.dom().contains(s) implies {
+        let entry = post.live[s];
+        &&& s < post.capacity
+        &&& entry.0 < post.next_stamp
+        &&& entry.1 < post.classes
+        &&& post.records.contains((entry.0, s, entry.1, entry.2))
+        &&& !post.withdrawn.contains(entry.0)
+    } by {
+        assert(pre.live.dom().contains(s));
+        assert(s != slot);
+        assert(pre.live[s].0 != stamp);
+    };
+}
 
 /// Live slots currently stored in `class`.
 pub open spec fn class_slots_of(live: Map<nat, (nat, nat, u64)>, class: nat) -> Set<nat> {
@@ -555,15 +767,297 @@ impl WithdrawnEntry {
     }
 }
 
+pub open spec fn drain_changes(
+    before: Ledger, class: nat, length: nat, entries: Map<nat, WithdrawnEntry>,
+) -> Ledger {
+    |key: LedgerKey| before(key) - if key.0 != class { 0int } else {
+        match key.1 {
+            None => length as int,
+            Some((slot, stamp, value)) => if entries.dom().contains(slot)
+                && entries[slot].stamp() == stamp && entries[slot].value() == value { 1int } else { 0int },
+        }
+    }
+}
+
+proof fn empty_drain(before: Ledger, class: nat)
+    ensures drain_changes(before, class, 0, Map::empty()) == before,
+{
+    assert(drain_changes(before, class, 0, Map::empty()) =~= before);
+}
+
+proof fn extend_drain(
+    before: Ledger, slot: nat, entry: WithdrawnEntry,
+    class: nat, length: nat, entries: Map<nat, WithdrawnEntry>,
+)
+    requires !entries.dom().contains(slot),
+    ensures
+        drain_changes(record_change(before, slot, entry.stamp(), class, entry.value(), -1),
+            class, length, entries)
+        == drain_changes(before, class, length + 1, entries.insert(slot, entry)),
+{
+    let head = record_change(before, slot, entry.stamp(), class, entry.value(), -1);
+    assert(drain_changes(head, class, length, entries)
+        =~= drain_changes(before, class, length + 1, entries.insert(slot, entry)));
+}
+
+/// Authority retained by the owner while workers hold linear access.
+pub tracked struct SizeClassPoolGroup {
+    tracked history: value_history::Instance,
+    tracked token: value_history::group,
+    tracked roster: RosterGroup,
+}
+
+impl SizeClassPoolGroup {
+    pub closed spec fn vault_id(self) -> InstanceId { self.history.id() }
+
+    pub closed spec fn roster_id(self) -> InstanceId { self.roster.id() }
+
+    pub closed spec fn classes(self) -> nat { self.history.classes() }
+
+    pub closed spec fn capacity(self) -> nat { self.history.capacity() }
+
+    pub closed spec fn active(self) -> nat { self.token.value().0 }
+
+    pub closed spec fn balance(self) -> Ledger { self.token.value().1 }
+
+    pub closed spec fn valid(self) -> bool {
+        &&& self.token.instance_id() == self.vault_id()
+        &&& self.roster.valid()
+        &&& self.roster.head_count() == self.classes()
+        &&& self.roster.active() == self.active()
+        &&& forall|c: nat| c < self.classes() ==>
+            self.roster.balance()(c) == #[trigger] self.balance()((c, None))
+    }
+
+    pub open spec fn same_pool(self, next: Self) -> bool {
+        &&& next.valid()
+        &&& next.vault_id() == self.vault_id()
+        &&& next.roster_id() == self.roster_id()
+        &&& next.classes() == self.classes()
+        &&& next.capacity() == self.capacity()
+    }
+
+    /// Issue a distinct permission, initially with no publication or withdrawal.
+    pub proof fn fork(tracked self) -> (tracked pair: (Self, SizeClassPoolAccess))
+        requires self.valid(),
+        ensures
+            self.same_pool(pair.0), pair.0.active() == self.active() + 1,
+            pair.0.balance() == self.balance(),
+            pair.1.valid(), pair.1.scoped(), !pair.1.private(),
+            pair.1.vault_id() == self.vault_id(), pair.1.roster_id() == self.roster_id(),
+            pair.1.classes() == self.classes(), pair.1.capacity() == self.capacity(),
+            pair.1.participant() == self.active(),
+            forall|key: LedgerKey| #[trigger] pair.1.changes()(key) == 0,
+    {
+        let tracked Self { history, token, roster } = self;
+        let tracked (roster, participant) = roster.fork();
+        let tracked (Tracked(token), Tracked(worker)) =
+            history.fork_scope(token.value().0, token.value().1, token);
+        let tracked access = SizeClassPoolAccess {
+            history: history.clone(), private: None, shared: None, worker: Some(worker), roster: participant,
+        };
+        let tracked next = Self { history, token, roster };
+        assert forall|c: nat| c < next.classes() implies
+            next.roster.balance()(c) == #[trigger] next.balance()((c, None)) by {
+            assert(self.roster.balance()(c) == self.balance()((c, None)));
+        }
+        (next, access)
+    }
+
+    /// Join in reverse issuance order, including signed changes across different workers.
+    pub proof fn join(tracked self, tracked participant: SizeClassPoolAccess) -> (tracked next: Self)
+        requires
+            self.valid(), participant.valid(), participant.scoped(),
+            participant.vault_id() == self.vault_id(), participant.roster_id() == self.roster_id(),
+            participant.participant() + 1 == self.active(), participant.classes() == self.classes(),
+        ensures
+            self.same_pool(next), next.active() + 1 == self.active(),
+            next.balance() == add(self.balance(), participant.changes()),
+            forall|key: LedgerKey| #[trigger] next.balance()(key) == self.balance()(key) + participant.changes()(key),
+    {
+        let tracked Self { history, token, roster } = self;
+        let tracked roster = roster.join(participant.roster);
+        let tracked worker = participant.worker.tracked_unwrap();
+        let tracked token = history.join_scope(worker.key(), token.value().1, worker.value(), token, worker);
+        let tracked next = Self { history, token, roster };
+        assert forall|c: nat| c < next.classes() implies
+            next.roster.balance()(c) == #[trigger] next.balance()((c, None)) by {
+            assert(self.roster.balance()(c) == self.balance()((c, None)));
+            assert(participant.roster.changes()(c) == participant.changes()((c, None)));
+        }
+        next
+    }
+
+    /// Recover the exact live map after every outstanding permission has returned.
+    pub proof fn finish(tracked self) -> (tracked access: SizeClassPoolAccess)
+        requires self.valid(), self.active() == 0,
+        ensures
+            access.valid(), access.private(), !access.scoped(),
+            access.vault_id() == self.vault_id(), access.roster_id() == self.roster_id(),
+            access.classes() == self.classes(), access.capacity() == self.capacity(),
+            matches_ledger(access.live_entries(), self.balance()),
+            forall|c: nat| c < self.classes() ==>
+                #[trigger] access.class_count(c) == self.balance()((c, None)),
+    {
+        let tracked Self { history, token, roster } = self;
+        let tracked counts = roster.finish();
+        let tracked live = history.finish_scope(token.value().1, token);
+        assert forall|c: nat| c < self.classes() implies
+            counts.count(c) == #[trigger] class_slots_of(live.value(), c).len()
+            && self.balance()((c, None)) == class_slots_of(live.value(), c).len() by {
+            assert(tally(live.value(), (c, None)) == self.balance()((c, None)));
+        }
+        SizeClassPoolAccess { history, private: Some(live), shared: None, worker: None, roster: counts }
+    }
+
+    pub open spec fn accepts(self, i: nat, worker: SizeClassPoolAccess) -> bool {
+        &&& worker.valid() && worker.scoped() && !worker.private()
+        &&& worker.vault_id() == self.vault_id() && worker.roster_id() == self.roster_id()
+        &&& worker.capacity() == self.capacity() && worker.classes() == self.classes()
+        &&& worker.participant() == i
+    }
+
+    pub open spec fn all_workers(self, workers: Map<nat, SizeClassPoolAccess>) -> bool {
+        &&& workers.dom() == Set::<nat>::range(0, self.active())
+        &&& forall|i: nat| i < self.active() ==> self.accepts(i, #[trigger] workers[i])
+    }
+
+    /// Issue precisely n independent permissions for a new group.
+    pub proof fn fork_many(tracked self, n: nat) -> (tracked issued: (Self, Map<nat, SizeClassPoolAccess>))
+        requires self.valid(), self.active() == 0,
+        ensures
+            self.same_pool(issued.0), issued.0.active() == n, issued.0.balance() == self.balance(),
+            issued.0.all_workers(issued.1),
+            forall|i: nat, key: LedgerKey| i < n ==> #[trigger] issued.1[i].changes()(key) == 0,
+        decreases n,
+    {
+        if n == 0 {
+            assert(Set::<nat>::range(0, 0) =~= Set::empty());
+            return (self, Map::tracked_empty());
+        }
+        let last = (n - 1) as nat;
+        let tracked (group, mut workers) = self.fork_many(last);
+        let tracked (next, worker) = group.fork();
+        let ghost before = workers;
+        workers.tracked_insert(last, worker);
+        assert(workers.dom() =~= Set::<nat>::range(0, n));
+        assert forall|i: nat| i < n implies next.accepts(i, #[trigger] workers[i]) by {
+            if i != last {
+                assert(group.accepts(i, before[i]));
+            }
+        }
+        (next, workers)
+    }
+
+    /// Contributions are measured from the values held when this group started.
+    pub open spec fn outstanding(self, workers: Map<nat, SizeClassPoolAccess>, key: LedgerKey) -> int {
+        let deltas = Map::new(workers.dom(), |i: nat| workers[i].changes());
+        self.balance()(key) + total(deltas, self.active(), key)
+    }
+
+    pub proof fn join_all(tracked self, tracked mut workers: Map<nat, SizeClassPoolAccess>)
+        -> (tracked access: SizeClassPoolAccess)
+        requires self.valid(), self.all_workers(workers),
+        ensures
+            access.valid(), access.private(), !access.scoped(),
+            access.vault_id() == self.vault_id(), access.roster_id() == self.roster_id(),
+            access.classes() == self.classes(), access.capacity() == self.capacity(),
+            forall|key: LedgerKey| #[trigger] tally(access.live_entries(), key) == self.outstanding(workers, key),
+            forall|key: LedgerKey| (forall|i: nat| i < self.active() ==>
+                #[trigger] workers[i].changes()(key) == 0)
+                ==> #[trigger] tally(access.live_entries(), key) == self.balance()(key),
+        decreases self.active(),
+    {
+        if self.active() == 0 {
+            return self.finish();
+        }
+        let last = (self.active() - 1) as nat;
+        let ghost before = workers;
+        let tracked worker = workers.tracked_remove(last);
+        let tracked next = self.join(worker);
+        assert(workers.dom() =~= Set::<nat>::range(0, last));
+        assert forall|i: nat| i < last implies next.accepts(i, #[trigger] workers[i]) by {
+            assert(self.accepts(i, before[i]));
+        }
+        assert forall|key: LedgerKey| #[trigger] self.outstanding(before, key) == next.outstanding(workers, key) by {
+            let all = Map::new(before.dom(), |i: nat| before[i].changes());
+            let rest = Map::new(workers.dom(), |i: nat| workers[i].changes());
+            total_prefix(all, rest, last, key);
+            assert(all[last](key) == worker.changes()(key));
+        }
+        let tracked access = next.join_all(workers);
+        assert forall|key: LedgerKey| (forall|i: nat| i < self.active() ==>
+            #[trigger] before[i].changes()(key) == 0)
+            implies #[trigger] tally(access.live_entries(), key) == self.balance()(key) by {
+            assert(before[last].changes()(key) == 0);
+            assert forall|i: nat| i < last implies #[trigger] workers[i].changes()(key) == 0 by {
+                assert(before[i].changes()(key) == 0);
+            }
+        }
+        access
+    }
+}
+
 /// Private-to-shared access permission for `SizeClassPool`.
 pub tracked struct SizeClassPoolAccess {
     tracked history: value_history::Instance,
     tracked private: Option<value_history::private_live>,
     tracked shared: Option<value_history::shared_mode>,
+    tracked worker: Option<value_history::workers>,
     tracked roster: RosterAccess,
 }
 
 impl SizeClassPoolAccess {
+    pub closed spec fn has_worker(self) -> bool { self.worker.is_some() }
+
+    pub open spec fn scoped(self) -> bool { !self.private() && self.has_worker() }
+
+    pub closed spec fn participant(self) -> nat { self.worker.unwrap().key() }
+
+    pub closed spec fn changes(self) -> Ledger { self.worker.unwrap().value() }
+
+    pub open spec fn same_worker(self, next: Self) -> bool {
+        &&& self.scoped() == next.scoped()
+        &&& self.scoped() ==> self.participant() == next.participant()
+    }
+
+    pub open spec fn changed(
+        self, next: Self, slot: nat, stamp: nat, class: nat, value: u64, amount: int,
+    ) -> bool {
+        &&& self.same_worker(next)
+        &&& self.scoped() ==> next.changes() == record_change(self.changes(), slot, stamp, class, value, amount)
+    }
+
+    pub open spec fn drained(
+        self, next: Self, class: nat, length: nat, entries: Map<nat, WithdrawnEntry>,
+    ) -> bool {
+        &&& self.same_worker(next)
+        &&& self.scoped() ==> next.changes() == drain_changes(self.changes(), class, length, entries)
+    }
+
+    /// Suspend private use until the group has collected every issued permission.
+    pub proof fn start_scope(tracked self) -> (tracked group: SizeClassPoolGroup)
+        requires self.valid(), self.private(),
+        ensures
+            group.valid(), group.active() == 0,
+            group.vault_id() == self.vault_id(), group.roster_id() == self.roster_id(),
+            group.classes() == self.classes(), group.capacity() == self.capacity(),
+            matches_ledger(self.live_entries(), group.balance()),
+            group.balance() == (|key: LedgerKey| tally(self.live_entries(), key)),
+            self.live_entries().dom().is_empty() ==> forall|key: LedgerKey| #[trigger] group.balance()(key) == 0,
+    {
+        let tracked Self { history, private, roster, .. } = self;
+        let tracked live = private.tracked_unwrap();
+        let tracked token = history.start_scope(live.value(), live);
+        if live.value().dom().is_empty() {
+            assert forall|key: LedgerKey| #[trigger] tally(live.value(), key) == 0 by {
+                assert(class_slots_of(live.value(), key.0) =~= Set::empty());
+            }
+        }
+        let tracked roster = RosterGroup::start(roster);
+        SizeClassPoolGroup { history, token, roster }
+    }
+
     pub closed spec fn vault_id(self) -> InstanceId { self.history.id() }
 
     pub closed spec fn roster_id(self) -> InstanceId { self.roster.id() }
@@ -599,7 +1093,8 @@ impl SizeClassPoolAccess {
     }
 
     pub(in crate::pool::size_class_pool) closed spec fn vault_valid(self) -> bool {
-        &&& self.private.is_some() == self.shared.is_none()
+        &&& self.private.is_some() == (self.shared.is_none() && self.worker.is_none())
+        &&& self.worker.is_some() ==> self.shared.is_none() && self.worker.unwrap().instance_id() == self.vault_id()
         &&& self.roster.head_count() == self.history.classes()
         &&& self.private.is_some() ==> {
             let token = self.private.unwrap();
@@ -617,6 +1112,12 @@ impl SizeClassPoolAccess {
     pub closed spec fn valid(self) -> bool {
         &&& self.vault_valid()
         &&& self.roster.valid()
+        &&& self.roster.scoped() == self.scoped()
+        &&& self.scoped() ==> {
+            &&& self.roster.participant() == self.participant()
+            &&& forall|c: nat| c < self.classes() ==>
+                self.roster.changes()(c) == #[trigger] self.changes()((c, None))
+        }
         &&& self.roster.private() == self.private.is_some()
         &&& self.roster.head_count() == self.history.classes()
         &&& self.private.is_some() ==> {
@@ -645,11 +1146,13 @@ impl SizeClassPoolAccess {
         &&& other.capacity() == self.capacity()
         &&& other.classes() == self.classes()
         &&& other.private() == self.private()
+        &&& self.same_worker(other)
     }
 
     pub open spec fn after_push(
         self, next: Self, slot: nat, stamp: nat, class: nat, value: u64,
     ) -> bool {
+        &&& self.changed(next, slot, stamp, class, value, 1)
         &&& self.same_pool(next)
         &&& self.private() ==> {
             &&& !self.live_entries().dom().contains(slot)
@@ -660,6 +1163,7 @@ impl SizeClassPoolAccess {
     pub open spec fn after_pop(
         self, next: Self, slot: nat, stamp: nat, class: nat, value: u64,
     ) -> bool {
+        &&& self.changed(next, slot, stamp, class, value, -1)
         &&& self.same_pool(next)
         &&& self.private() ==> {
             &&& self.live_entries().dom().contains(slot)
@@ -671,6 +1175,7 @@ impl SizeClassPoolAccess {
     pub open spec fn after_drain(
         self, next: Self, class: nat, order: Seq<u32>, entries: Map<nat, WithdrawnEntry>,
     ) -> bool {
+        &&& self.drained(next, class, order.len(), entries)
         &&& self.same_pool(next)
         &&& self.private() ==> {
             &&& order.len() == self.class_count(class)
@@ -695,16 +1200,16 @@ impl SizeClassPoolAccess {
 
     /// Permanently transitions from private mode into shared mode and splits into two handles.
     pub proof fn share(tracked self) -> (tracked pair: (Self, Self))
-        requires self.valid(),
+        requires self.valid(), !self.scoped(),
         ensures
             pair.0.valid(), pair.1.valid(),
-            !pair.0.private(), !pair.1.private(),
+            !pair.0.private(), !pair.1.private(), !pair.0.scoped(), !pair.1.scoped(),
             pair.0.vault_id() == self.vault_id(), pair.1.vault_id() == self.vault_id(),
             pair.0.roster_id() == self.roster_id(), pair.1.roster_id() == self.roster_id(),
             pair.0.capacity() == self.capacity(), pair.1.capacity() == self.capacity(),
             pair.0.classes() == self.classes(), pair.1.classes() == self.classes(),
     {
-        let tracked Self { history, private, shared, roster } = self;
+        let tracked Self { history, private, shared, roster, .. } = self;
         let tracked shared_tok = if private.is_some() {
             let tracked known = private.tracked_unwrap();
             history.publish(known.value(), known)
@@ -715,12 +1220,14 @@ impl SizeClassPoolAccess {
         let tracked right = Self {
             history: history.clone(),
             private: None,
+            worker: None,
             shared: Some(shared_tok.clone()),
             roster: right_roster,
         };
         let tracked left = Self {
             history,
             private: None,
+            worker: None,
             shared: Some(shared_tok),
             roster: left_roster,
         };
@@ -729,12 +1236,12 @@ impl SizeClassPoolAccess {
 
     /// Clones a shared access handle.
     pub proof fn clone_shared(tracked &self) -> (tracked peer: Self)
-        requires self.valid(), !self.private(),
+        requires self.valid(), !self.private(), !self.scoped(),
         ensures peer == *self,
     {
         let tracked right = self.shared.tracked_borrow().clone();
         let tracked roster = self.roster.clone_shared();
-        Self { history: self.history.clone(), private: None, shared: Some(right), roster }
+        Self { history: self.history.clone(), private: None, shared: Some(right), worker: None, roster }
     }
 
     /// A private access handle cannot coexist with a shared access handle for the same pool.
@@ -746,8 +1253,12 @@ impl SizeClassPoolAccess {
         ensures false,
     {
         let tracked p = self.private.tracked_borrow();
-        let tracked s = other.shared.tracked_borrow();
-        self.history.incompatible(p.value(), p, s);
+        if other.scoped() {
+            let tracked worker = other.worker.tracked_borrow();
+            self.history.incompatible_worker(p.value(), worker.key(), worker.value(), p, worker);
+        } else {
+            self.history.incompatible(p.value(), p, other.shared.tracked_borrow());
+        }
     }
 
     /// In private mode, a class has count 0 iff no live entries belong to it.
@@ -791,6 +1302,7 @@ impl SizeClassPoolAccess {
         &&& self.history == other.history
         &&& self.private == other.private
         &&& self.shared == other.shared
+        &&& self.worker == other.worker
     }
 
     pub(in crate::pool::size_class_pool) proof fn same_vault_parts_trans(a: Self, b: Self, c: Self)
@@ -807,6 +1319,7 @@ impl SizeClassPoolAccess {
             out.private() == old(self).private(),
             out.head_count() == old(self).classes(),
             final(self).same_vault_parts(*old(self)),
+            old(self).same_worker(*final(self)), final(self).changes() == old(self).changes(),
             final(self).vault_valid(),
             final(self).vault_id() == old(self).vault_id(),
             final(self).roster_id() == old(self).roster_id(),
@@ -831,6 +1344,7 @@ impl SizeClassPoolAccess {
             roster.private() == old(self).private(),
         ensures
             final(self).same_vault_parts(*old(self)),
+            old(self).same_worker(*final(self)), final(self).changes() == old(self).changes(),
             final(self).vault_valid(),
             final(self).roster_state() == roster,
             final(self).vault_id() == old(self).vault_id(),
@@ -860,11 +1374,12 @@ impl SizeClassPoolAccess {
             after.roster_id() == before.roster_id(),
             after.capacity() == before.capacity(),
             after.classes() == before.classes(),
+            before.changed(after, slot, stamp, class, value, 1),
             after.private() == before.private(),
             slot < before.capacity(),
             class < before.classes(),
             before.roster_state().advanced(
-                after.roster_state(), class, before.roster_state().count(class) + 1,
+                after.roster_state(), class, 1int,
             ),
             before.private() ==> {
                 &&& !before.live_entries().dom().contains(slot)
@@ -900,11 +1415,12 @@ impl SizeClassPoolAccess {
             after.roster_id() == before.roster_id(),
             after.capacity() == before.capacity(),
             after.classes() == before.classes(),
+            before.changed(after, slot, stamp, class, value, -1),
             after.private() == before.private(),
             class < before.classes(),
             before.private() ==> before.roster_state().count(class) > 0,
             before.roster_state().advanced(
-                after.roster_state(), class, (before.roster_state().count(class) - 1) as nat,
+                after.roster_state(), class, -1int,
             ),
             before.private() ==> {
                 &&& before.live_entries().dom().contains(slot)
@@ -931,6 +1447,12 @@ impl SizeClassPoolAccess {
         }
     }
 
+    pub(in crate::pool::size_class_pool) proof fn drain_empty(self, class: nat)
+        ensures self.drained(self, class, 0, Map::empty()),
+    {
+        empty_drain(self.changes(), class);
+    }
+
     pub(in crate::pool::size_class_pool) proof fn rebalance_after_drain(
         before: Self,
         after: Self,
@@ -946,13 +1468,14 @@ impl SizeClassPoolAccess {
             after.roster_id() == before.roster_id(),
             after.capacity() == before.capacity(),
             after.classes() == before.classes(),
+            before.drained(after, class, order.len(), entries),
             after.private() == before.private(),
             class < before.classes(),
             order.no_duplicates(),
             forall|slot: nat| #[trigger] dom.contains(slot) <==> slot < EMPTY_INDEX && order.contains(slot as u32),
             forall|at: int| 0 <= at < order.len() ==> (#[trigger] order[at]) < EMPTY_INDEX,
             before.private() ==> before.roster_state().count(class) == order.len(),
-            before.roster_state().advanced(after.roster_state(), class, 0nat),
+            before.roster_state().advanced(after.roster_state(), class, -(order.len() as int)),
             before.private() ==> {
                 &&& forall|at: int| 0 <= at < order.len() ==> {
                     let slot = (#[trigger] order[at]) as nat;
@@ -1115,7 +1638,7 @@ impl ValueVault {
             out.0.namespace() == namespace,
             out.1.starts(out.0.history_id(), roster.id(), value_locs.len(), classes),
     {
-        let tracked (Tracked(hist_inst), Tracked(next_stamp), Tracked(_recs), Tracked(live), Tracked(_withdrawn), Tracked(priv_live), Tracked(_shared)) =
+        let tracked (Tracked(hist_inst), Tracked(next_stamp), Tracked(_recs), Tracked(live), Tracked(_withdrawn), Tracked(priv_live), Tracked(_shared), _, _) =
             value_history::Instance::initialize(value_locs.len(), classes);
         let tracked (Tracked(store_inst), Tracked(resident)) =
             vault_storage::Instance::initialize(Map::tracked_empty());
@@ -1129,6 +1652,7 @@ impl ValueVault {
             history: hist_inst,
             private: priv_live,
             shared: None,
+            worker: None,
             roster,
         };
         assert forall|c: nat| c < classes implies
@@ -1168,6 +1692,7 @@ impl ValueVault {
             out.1.slot() == slot,
             out.1.class() == class,
             out.1.value() == value,
+            old(access).changed(*final(access), slot as nat, out.1.stamp(), class as nat, value, 1),
             final(access).vault_valid(),
             final(access).vault_id() == old(access).vault_id(),
             final(access).roster_id() == old(access).roster_id(),
@@ -1201,6 +1726,15 @@ impl ValueVault {
                     slot as nat, class as nat, value, priv_tok.value(), &mut next_stamp, &mut live, priv_tok,
                 );
                 access.private = Some(updated_priv);
+                rec
+            } else if access.worker.is_some() {
+                let tracked mut taken = None;
+                tracked_swap(&mut taken, &mut access.worker);
+                let tracked worker = taken.tracked_unwrap();
+                let tracked (Tracked(rec), Tracked(updated)) = hist_inst.deposit_scoped(
+                    slot as nat, class as nat, value, worker.key(), worker.value(), &mut next_stamp, &mut live, worker,
+                );
+                access.worker = Some(updated);
                 rec
             } else {
                 hist_inst.deposit_shared(
@@ -1242,6 +1776,7 @@ impl ValueVault {
             out.1.stamp() == ticket.value().0,
             out.1.slot() == slot,
             out.1.class() == class,
+            old(access).changed(*final(access), slot as nat, out.1.stamp(), class as nat, out.1.value(), -1),
             final(access).vault_valid(),
             final(access).vault_id() == old(access).vault_id(),
             final(access).roster_id() == old(access).roster_id(),
@@ -1273,6 +1808,15 @@ impl ValueVault {
                     slot as nat, stamp, class as nat, val, priv_tok.value(), &mut live, priv_tok,
                 );
                 access.private = Some(updated_priv);
+                (r, w)
+            } else if access.worker.is_some() {
+                let tracked mut taken = None;
+                tracked_swap(&mut taken, &mut access.worker);
+                let tracked worker = taken.tracked_unwrap();
+                let tracked (Tracked(r), Tracked(w), Tracked(updated)) = hist_inst.withdraw_scoped(
+                    slot as nat, stamp, class as nat, val, worker.key(), worker.value(), &mut live, worker,
+                );
+                access.worker = Some(updated);
                 (r, w)
             } else {
                 let tracked (Tracked(r), Tracked(w)) = hist_inst.withdraw_shared(
@@ -1320,6 +1864,7 @@ impl ValueVault {
             out.1.slot() == slot,
             out.1.class() == class,
             out.1.value() == out.0.value.lease.value_owner().value,
+            old(access).changed(*final(access), slot as nat, out.1.stamp(), class as nat, out.1.value(), -1),
             final(access).vault_valid(),
             final(access).vault_id() == old(access).vault_id(),
             final(access).roster_id() == old(access).roster_id(),
@@ -1347,6 +1892,15 @@ impl ValueVault {
                 slot as nat, stamp, class as nat, val, priv_tok.value(), &mut state.1.0.1.1, priv_tok,
             );
             access.private = Some(updated_priv);
+            (r, w)
+        } else if access.worker.is_some() {
+            let tracked mut taken = None;
+            tracked_swap(&mut taken, &mut access.worker);
+            let tracked worker = taken.tracked_unwrap();
+            let tracked (Tracked(r), Tracked(w), Tracked(updated)) = state.1.0.0.withdraw_scoped(
+                slot as nat, stamp, class as nat, val, worker.key(), worker.value(), &mut state.1.0.1.1, worker,
+            );
+            access.worker = Some(updated);
             (r, w)
         } else {
             let tracked (Tracked(r), Tracked(w)) = state.1.0.0.withdraw_shared(
@@ -1403,6 +1957,7 @@ impl ValueVault {
                 &&& e.value() == out.0.pairs[slot].value.lease.value_owner().value
                 &&& e.value() == chain_values(out.0)[at]
             },
+            old(access).drained(*final(access), class as nat, chain.order.len(), out.1),
             final(access).vault_valid(),
             final(access).vault_id() == old(access).vault_id(),
             final(access).roster_id() == old(access).roster_id(),
@@ -1426,6 +1981,7 @@ impl ValueVault {
             if access.private() {
                 assert(access.live_entries().remove_keys(Set::empty()) =~= access.live_entries());
             }
+            empty_drain(access.changes(), class as nat);
             let tracked pairs = PairChain {
                 pairs: Map::tracked_empty(),
                 order: Seq::empty(),
@@ -1497,6 +2053,9 @@ impl ValueVault {
             key, slots, bitmap_ns, class, view, rest_chain, state, access,
         );
         rest_pairs.pairs.tracked_insert(slot as nat, head_pair);
+        if access.scoped() {
+            extend_drain(old(access).changes(), slot as nat, entry, class as nat, tail_order.len(), rest_entries);
+        }
         rest_entries.tracked_insert(slot as nat, entry);
         let tracked full_pairs = PairChain {
             pairs: rest_pairs.pairs,
@@ -1600,6 +2159,7 @@ impl ValueVault {
                 &&& e.value() == out.0.pairs[slot].value.lease.value_owner().value
                 &&& e.value() == chain_values(out.0)[at]
             },
+            old(access).drained(*final(access), class as nat, chain.order.len(), out.1),
             final(access).vault_valid(),
             final(access).vault_id() == old(access).vault_id(),
             final(access).roster_id() == old(access).roster_id(),

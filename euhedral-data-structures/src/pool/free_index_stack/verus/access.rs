@@ -159,7 +159,7 @@ impl FreeIndexAccess {
 
     pub(in crate::pool) closed spec fn bitmap_valid(self) -> bool {
         &&& self.bitmap_tokens_valid()
-        &&& self.roster.valid()
+        &&& self.roster.valid() && !self.roster.scoped()
         &&& self.roster.private() == self.private()
         &&& self.roster.head_count() == 1
     }
@@ -280,7 +280,7 @@ impl FreeIndexAccess {
         requires old(self).bitmap_valid(),
         ensures
             out == old(self).roster_state(),
-            out.valid(), out.id() == old(self).roster_id(),
+            out.valid(), !out.scoped(), out.id() == old(self).roster_id(),
             out.head_count() == 1, out.private() == old(self).private(),
             final(self).bitmap_tokens_valid(),
             final(self).bitmap_tokens() == old(self).bitmap_tokens(),
@@ -299,7 +299,7 @@ impl FreeIndexAccess {
         requires
             old(self).bitmap_tokens_valid(),
             old(self).roster_state().head_count() == 1,
-            value.valid(), value.id() == old(self).roster_id(),
+            value.valid(), !value.scoped(), value.id() == old(self).roster_id(),
             value.head_count() == 1, value.private() == old(self).private(),
         ensures
             final(self).bitmap_valid(),
@@ -408,7 +408,7 @@ impl FreeIndexAccess {
             if accepted {
                 &&& next.bitmap_tokens() == mid.bitmap_tokens()
                 &&& next.id() == self.id()
-                &&& self.roster_state().advanced(next.roster_state(), 0, self.roster_state().count(0) + 1)
+                &&& self.roster_state().advanced(next.roster_state(), 0, 1int)
             } else {
                 next == mid
             },
@@ -451,7 +451,7 @@ impl FreeIndexAccess {
             mid.bitmap_tokens() == self.bitmap_tokens(),
             mid.id() == self.id(),
             self.private() ==> self.roster_state().count(0) > 0,
-            self.roster_state().advanced(mid.roster_state(), 0, (self.roster_state().count(0) - 1) as nat),
+            self.roster_state().advanced(mid.roster_state(), 0, -1int),
             mid.bitmap_after_checkout(next, idx, self.capacity()),
         ensures
             self.after_checkout(next, idx, self.capacity()),

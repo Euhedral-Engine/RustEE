@@ -88,8 +88,7 @@ impl BankedLifo {
             input.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
         ensures
             final(view)@.contains(result@.1@), result@.1@.contains(old(view)@),
-            old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
-                old(access).count(head.fast.tagged.actor_registration().1) + 1),
+            old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 1int),
             self.push_retries(head, slot, input, old(view)@, result@.0@, result@.2@, result@.1@),
             self.holds_slot(slot, result@.2@, ActorPhase::Reserved(slot), result@.1@),
             result@.2@.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), result@.1@),

@@ -47,7 +47,7 @@ impl BankedLifo {
             } else {
                 let chain = outcome@.chain.unwrap();
                 &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == chain.order.len()
-                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 0nat)
+                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -(chain.order.len() as int))
                 &&& chain.order.len() > 0
                 &&& chain.order.len() <= self.capacity()
                 &&& top(chain.order) == first

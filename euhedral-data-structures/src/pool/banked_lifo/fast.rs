@@ -128,7 +128,7 @@ impl FastHead {
             final(rosters).unbound(), final(rosters).catalog() == catalog.id(),
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
             old(rosters).access_state().advanced(final(rosters).access_state(), ordinal,
-                if actors.is_some() { catalog.capacity() as nat } else { 0nat }),
+                if actors.is_some() { catalog.capacity() as int } else { 0int }),
             initialized@.1@.bound(catalog.id(), ordinal, head.tagged.history_id(), chain.order.len()),
             head.tagged.actor_registration() == (catalog.id(), ordinal),
             head.tagged.attachment() == attachment,

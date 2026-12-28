@@ -63,8 +63,7 @@ impl BankedLifo {
         ensures
             final(view)@.contains(old(view)@),
             if pushed {
-                old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
-                    old(access).count(head.fast.tagged.actor_registration().1) + 1)
+                old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 1int)
             } else {
                 *final(access) == *old(access)
             },

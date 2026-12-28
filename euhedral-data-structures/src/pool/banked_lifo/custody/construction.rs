@@ -162,7 +162,7 @@ impl BankedLifo {
     ) -> Result<Self, StorageError> {
         proof_decl! {
             let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
-            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), _, _, Tracked(parked), Tracked(enrolled), Tracked(heads), Tracked(raw_census), Tracked(private_count), _) =
+            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), _, _, Tracked(parked), Tracked(enrolled), Tracked(heads), Tracked(raw_census), Tracked(private_count), _, _, _) =
                 SlotActorCatalog::new(capacity, head_count);
             let tracked backing = BackingPred::initialize(budget.id(), super::super::trusted::startup::backing_namespace(record_ns, epoch_ns),
                 catalog.clone(), raw_census, enrolled);
@@ -270,7 +270,7 @@ impl BankedLifo {
             final(rosters).unbound(), final(rosters).catalog() == self.slot_actor_id(),
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
             old(rosters).access_state().advanced(final(rosters).access_state(), ordinal,
-                if full { self.capacity() as nat } else { 0nat }),
+                if full { self.capacity() as int } else { 0int }),
             head.actor_ordinal() == ordinal,
             built@.2@.bound(self.slot_actor_id(), ordinal, head.selector_identity().1,
                 if full { self.capacity() as nat } else { 0nat }),

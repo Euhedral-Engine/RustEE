@@ -63,8 +63,7 @@ impl BankedLifo {
             claimed == receipt@.3.is_some(),
             if claimed {
                 &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
-                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
-                    (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
+                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -1int)
             } else {
                 *final(access) == *old(access)
             },
@@ -198,7 +197,7 @@ impl BankedLifo {
             final(view)@.contains(old(view)@), closed == receipt@.1.is_some(), closed == receipt@.2.is_some(),
             if closed {
                 &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == prior.0
-                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 0nat)
+                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -(prior.0 as int))
             } else {
                 *final(access) == *old(access)
             },

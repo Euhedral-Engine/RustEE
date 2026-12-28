@@ -9,8 +9,8 @@ use vstd::tokens::InstanceId;
 
 use super::backings::{MemberId, MemberKey};
 use super::slot_actors::{
-    ActorPhase, EnrolledActors, HeadActors, HeadRoster, HeadRosterValue, ParkedActors,
-    RawActorRight, SlotActor, SlotActorCatalog, members_of, slot_actors,
+    ActorPhase, Balance, EnrolledActors, HeadActors, HeadRoster, HeadRosterValue, ParkedActors,
+    RawActorRight, SlotActor, SlotActorCatalog, add, adjust, members_of, slot_actors,
 };
 use super::{ActorPermitMap, UniqueKeyValueToken};
 
@@ -25,9 +25,96 @@ pub(in crate::pool) tracked struct RosterAccess {
     tracked instance: SlotActorCatalog,
     tracked private: Option<slot_actors::private_count>,
     tracked shared: Option<slot_actors::shared_access>,
+    tracked worker: Option<slot_actors::workers>,
+}
+
+/// The last outstanding participant must return its own linear ledger to join.
+pub(in crate::pool) tracked struct RosterGroup {
+    tracked instance: SlotActorCatalog,
+    tracked token: slot_actors::group,
+}
+
+impl RosterGroup {
+    pub(in crate::pool) closed spec fn id(self) -> InstanceId { self.instance.id() }
+
+    pub(in crate::pool) closed spec fn head_count(self) -> nat { self.instance.head_count() }
+
+    pub(in crate::pool) closed spec fn valid(self) -> bool { self.token.instance_id() == self.id() }
+
+    pub(in crate::pool) closed spec fn active(self) -> nat { self.token.value().0 }
+
+    pub(in crate::pool) closed spec fn balance(self) -> Balance<nat> { self.token.value().1 }
+
+    pub(in crate::pool) proof fn start(tracked source: RosterAccess) -> (tracked group: Self)
+        requires source.valid(), source.private(),
+        ensures
+            group.valid(), group.active() == 0, group.id() == source.id(),
+            group.head_count() == source.head_count(),
+            forall|head: nat| head < source.head_count() ==> #[trigger] group.balance()(head) == source.count(head),
+    {
+        let tracked RosterAccess { instance, private, .. } = source;
+        let tracked counts = private.tracked_unwrap();
+        let tracked token = instance.start_scope(counts.value(), counts);
+        Self { instance, token }
+    }
+
+    pub(in crate::pool) proof fn fork(tracked self) -> (tracked pair: (Self, RosterAccess))
+        requires self.valid(),
+        ensures
+            pair.0.valid(), pair.0.id() == self.id(), pair.0.head_count() == self.head_count(),
+            pair.0.active() == self.active() + 1, pair.0.balance() == self.balance(),
+            pair.1.valid(), pair.1.scoped(), !pair.1.private(),
+            pair.1.id() == self.id(), pair.1.head_count() == self.head_count(),
+            pair.1.participant() == self.active(),
+            forall|head: nat| #[trigger] pair.1.changes()(head) == 0,
+    {
+        let tracked Self { instance, token } = self;
+        let tracked (Tracked(token), Tracked(worker)) =
+            instance.fork_scope(token.value().0, token.value().1, token);
+        let tracked participant = RosterAccess {
+            instance: instance.clone(), private: None, shared: None, worker: Some(worker),
+        };
+        (Self { instance, token }, participant)
+    }
+
+    pub(in crate::pool) proof fn join(tracked self, tracked participant: RosterAccess) -> (tracked next: Self)
+        requires
+            self.valid(), participant.valid(), participant.scoped(),
+            participant.id() == self.id(), participant.participant() + 1 == self.active(),
+        ensures
+            next.valid(), next.id() == self.id(), next.head_count() == self.head_count(),
+            next.active() + 1 == self.active(),
+            next.balance() == add(self.balance(), participant.changes()),
+    {
+        let tracked Self { instance, token } = self;
+        let tracked worker = participant.worker.tracked_unwrap();
+        let tracked token = instance.join_scope(worker.key(), token.value().1, worker.value(), token, worker);
+        Self { instance, token }
+    }
+
+    pub(in crate::pool) proof fn finish(tracked self) -> (tracked access: RosterAccess)
+        requires self.valid(), self.active() == 0,
+        ensures
+            access.valid(), access.private(), access.id() == self.id(),
+            access.head_count() == self.head_count(),
+            forall|head: nat| head < self.head_count() ==>
+                #[trigger] access.count(head) == self.balance()(head) as nat,
+    {
+        let tracked Self { instance, token } = self;
+        let tracked counts = instance.finish_scope(token.value().1, token);
+        RosterAccess::start(instance, Some(counts))
+    }
 }
 
 impl RosterAccess {
+    pub(in crate::pool) closed spec fn has_worker(self) -> bool { self.worker.is_some() }
+
+    pub(in crate::pool) open spec fn scoped(self) -> bool { !self.private() && self.has_worker() }
+
+    pub(in crate::pool) closed spec fn participant(self) -> nat { self.worker.unwrap().key() }
+
+    pub(in crate::pool) closed spec fn changes(self) -> Balance<nat> { self.worker.unwrap().value() }
+
     pub(in crate::pool) closed spec fn private(self) -> bool { self.private.is_some() }
 
     pub(in crate::pool) closed spec fn id(self) -> InstanceId { self.instance.id() }
@@ -35,7 +122,8 @@ impl RosterAccess {
     pub(in crate::pool) closed spec fn head_count(self) -> nat { self.instance.head_count() }
 
     pub(in crate::pool) closed spec fn valid(self) -> bool {
-        &&& self.private.is_some() == self.shared.is_none()
+        &&& self.private.is_some() == (self.shared.is_none() && self.worker.is_none())
+        &&& self.worker.is_some() ==> self.shared.is_none() && self.worker.unwrap().instance_id() == self.id()
         &&& self.private.is_some() ==> {
             let token = self.private.unwrap();
             &&& token.instance_id() == self.id()
@@ -54,18 +142,21 @@ impl RosterAccess {
         self.counts()[head]
     }
 
-    pub(in crate::pool) open spec fn advanced(self, next: Self, head: nat, count: nat) -> bool {
-        &&& next.valid() && next.id() == self.id() && next.head_count() == self.head_count()
-        &&& next.private() == self.private()
+    pub(in crate::pool) open spec fn advanced(self, next: Self, head: nat, change: int) -> bool {
+        &&& self.same_mode(next)
         &&& self.private() ==> {
             &&& self.counts().dom().contains(head)
-            &&& next.counts() == self.counts().insert(head, count)
+            &&& self.count(head) + change >= 0
+            &&& next.counts() == self.counts().insert(head, (self.count(head) + change) as nat)
         }
+        &&& self.scoped() ==> next.changes() == adjust(self.changes(), head, change)
     }
 
     pub(in crate::pool) open spec fn same_mode(self, next: Self) -> bool {
         &&& next.valid() && next.id() == self.id() && next.head_count() == self.head_count()
         &&& next.private() == self.private()
+        &&& next.scoped() == self.scoped()
+        &&& self.scoped() ==> next.participant() == self.participant()
     }
 
     pub(in crate::pool) proof fn start(
@@ -80,33 +171,34 @@ impl RosterAccess {
             access.head_count() == instance.head_count(),
             access.counts() == private.unwrap().value(),
     {
-        Self { instance, private, shared: None }
+        Self { instance, private, shared: None, worker: None }
     }
 
     pub(in crate::pool) proof fn share(tracked self) -> (tracked pair: (Self, Self))
-        requires self.valid(),
+        requires self.valid(), !self.scoped(),
         ensures
             pair.0.valid(), pair.1.valid(), !pair.0.private(), !pair.1.private(),
+            !pair.0.scoped(), !pair.1.scoped(),
             pair.0.id() == self.id(), pair.1.id() == self.id(),
             pair.0.head_count() == self.head_count(), pair.1.head_count() == self.head_count(),
     {
-        let tracked Self { instance, private, shared } = self;
+        let tracked Self { instance, private, shared, .. } = self;
         let tracked right = if private.is_some() {
             let tracked known = private.tracked_unwrap();
             instance.share_access(known.value(), known)
         } else {
             shared.tracked_unwrap()
         };
-        let tracked peer = Self { instance: instance.clone(), private: None, shared: Some(right.clone()) };
-        (Self { instance, private: None, shared: Some(right) }, peer)
+        let tracked peer = Self { instance: instance.clone(), private: None, shared: Some(right.clone()), worker: None };
+        (Self { instance, private: None, shared: Some(right), worker: None }, peer)
     }
 
     pub(in crate::pool) proof fn clone_shared(tracked &self) -> (tracked peer: Self)
-        requires self.valid(), !self.private(),
+        requires self.valid(), !self.private(), !self.scoped(),
         ensures peer == *self,
     {
         let tracked right = self.shared.tracked_borrow().clone();
-        Self { instance: self.instance.clone(), private: None, shared: Some(right) }
+        Self { instance: self.instance.clone(), private: None, shared: Some(right), worker: None }
     }
 
     pub(in crate::pool) proof fn take_out(tracked &mut self) -> (tracked out: Self)
@@ -116,9 +208,11 @@ impl RosterAccess {
     {
         let tracked mut private = None;
         let tracked mut shared = None;
+        let tracked mut worker = None;
         tracked_swap(&mut private, &mut self.private);
         tracked_swap(&mut shared, &mut self.shared);
-        Self { instance: self.instance.clone(), private, shared }
+        tracked_swap(&mut worker, &mut self.worker);
+        Self { instance: self.instance.clone(), private, shared, worker }
     }
 
     pub(in crate::pool) proof fn put_back(tracked &mut self, tracked value: Self)
@@ -126,10 +220,11 @@ impl RosterAccess {
             value.head_count() == old(self).head_count(),
         ensures *final(self) == value,
     {
-        let tracked Self { mut instance, mut private, mut shared } = value;
+        let tracked Self { mut instance, mut private, mut shared, mut worker } = value;
         tracked_swap(&mut self.instance, &mut instance);
         tracked_swap(&mut self.private, &mut private);
         tracked_swap(&mut self.shared, &mut shared);
+        tracked_swap(&mut self.worker, &mut worker);
     }
 
     pub(in crate::pool::banked_lifo) proof fn observe_empty(
@@ -267,7 +362,7 @@ impl slot_actors::Instance {
     ) -> (tracked parked: (HeadActors, HeadRoster))
         requires
             old(census).instance_id() == self.id(),
-            old(access).valid(), old(access).id() == self.id(),
+            old(access).valid(), old(access).private(), old(access).id() == self.id(),
             ticket.instance_id() == self.id() && ticket.key() == head,
             ticket.value() == HeadRosterValue::bound(selector, Set::empty()),
             old(access).private() ==> old(access).counts().dom().contains(head) && old(access).count(head) == 0,
@@ -283,7 +378,7 @@ impl slot_actors::Instance {
         ensures
             roster_matches(*self, head, parked.0, *final(census)),
             registered_roster(*self, head, selector, parked.0, parked.1),
-            old(access).advanced(*final(access), head, actors.dom().len()),
+            old(access).advanced(*final(access), head, actors.dom().len() as int),
             parked.0.dom() == actors.dom(),
             forall|id: nat| !actors.dom().contains(id)
                 ==> #[trigger] final(census).value().get(id) == old(census).value().get(id),
@@ -337,7 +432,7 @@ impl slot_actors::Instance {
         ensures
             roster_matches(*self, head, *final(parked), *final(census)),
             registered_roster(*self, head, selector, *final(parked), next),
-            old(access).advanced(*final(access), head, old(access).count(head) + 1),
+            old(access).advanced(*final(access), head, 1int),
             old(access).private() ==> old(access).count(head) == old(parked).dom().len(),
             final(census).value() == old(census).value().insert(actor.key(), head),
             final(parked).dom() == old(parked).dom().insert(actor.key()),
@@ -360,6 +455,14 @@ impl slot_actors::Instance {
                 self.publish_private(id, slot, head, selector, parked.dom(), counts.value(), actor, &idle, census, ticket, counts);
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
+            (published, next)
+        } else if access.worker.is_some() {
+            let tracked mut taken = None;
+            tracked_swap(&mut taken, &mut access.worker);
+            let tracked worker = taken.tracked_unwrap();
+            let tracked (Tracked(published), Tracked(next), Tracked(updated)) =
+                self.publish_scoped(id, slot, head, selector, parked.dom(), worker.key(), worker.value(), actor, &idle, census, ticket, worker);
+            access.worker = Some(updated);
             (published, next)
         } else {
             let tracked (Tracked(published), Tracked(next)) =
@@ -413,7 +516,7 @@ impl slot_actors::Instance {
             roster_matches(*self, head, *final(parked), *final(census)),
             registered_roster(*self, head, selector, *final(parked), result.2),
             old(access).private() ==> old(access).count(head) == old(parked).dom().len() && old(access).count(head) > 0,
-            old(access).advanced(*final(access), head, (old(access).count(head) - 1) as nat),
+            old(access).advanced(*final(access), head, -1int),
             final(census).value() == old(census).value().remove(result.0.key()),
             old(parked).dom().contains(result.0.key()), result.0.key() < self.capacity(),
             *final(parked) == old(parked).remove(result.0.key()),
@@ -443,6 +546,14 @@ impl slot_actors::Instance {
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
             (granted, direct, next)
+        } else if access.worker.is_some() {
+            let tracked mut taken = None;
+            tracked_swap(&mut taken, &mut access.worker);
+            let tracked worker = taken.tracked_unwrap();
+            let tracked (Tracked(granted), Tracked(direct), Tracked(next), Tracked(updated)) =
+                self.grant_pop_scoped(actor.key(), head, selector, members, member, worker.key(), worker.value(), actor, census, enrolled, ticket, worker);
+            access.worker = Some(updated);
+            (granted, direct, next)
         } else {
             let tracked (Tracked(granted), Tracked(direct), Tracked(next)) =
                 self.grant_pop_shared(actor.key(), head, selector, members, member, actor, census, enrolled, ticket, access.shared.tracked_borrow());
@@ -465,7 +576,7 @@ impl slot_actors::Instance {
             roster_matches(*self, head, *final(parked), *final(census)),
             registered_roster(*self, head, selector, *final(parked), result.2),
             old(access).private() ==> old(access).count(head) == old(parked).dom().len() && old(access).count(head) > 0,
-            old(access).advanced(*final(access), head, (old(access).count(head) - 1) as nat),
+            old(access).advanced(*final(access), head, -1int),
             final(census).value() == old(census).value().remove(result.0.key()),
             old(parked).dom().contains(result.0.key()),
             *final(parked) == old(parked).remove(result.0.key()),
@@ -486,6 +597,14 @@ impl slot_actors::Instance {
                 self.remove_ready_private(actor.key(), head, selector, members, slot, counts.value(), actor, census, ticket, counts);
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
+            (returning, next)
+        } else if access.worker.is_some() {
+            let tracked mut taken = None;
+            tracked_swap(&mut taken, &mut access.worker);
+            let tracked worker = taken.tracked_unwrap();
+            let tracked (Tracked(returning), Tracked(next), Tracked(updated)) =
+                self.remove_ready_scoped(actor.key(), head, selector, members, slot, worker.key(), worker.value(), actor, census, ticket, worker);
+            access.worker = Some(updated);
             (returning, next)
         } else {
             let tracked (Tracked(returning), Tracked(next)) =
@@ -508,7 +627,7 @@ impl slot_actors::Instance {
         ensures
             actors_held_in(*self, ActorPhase::for_member(member), drained.0),
             old(access).private() ==> old(access).count(head) == parked.dom().len(),
-            old(access).advanced(*final(access), head, 0nat),
+            old(access).advanced(*final(access), head, -(parked.dom().len() as int)),
             final(enrolled).instance_id() == self.id(),
             final(enrolled).value() == old(enrolled).value().union_prefer_right(Map::new(parked.dom(), |_id: nat| member)),
             parked.dom().disjoint(old(enrolled).value().dom()),
@@ -537,6 +656,14 @@ impl slot_actors::Instance {
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
             (granted, next)
+        } else if access.worker.is_some() {
+            let tracked mut taken = None;
+            tracked_swap(&mut taken, &mut access.worker);
+            let tracked worker = taken.tracked_unwrap();
+            let tracked (Tracked(granted), Tracked(next), Tracked(updated)) =
+                self.grant_drain_batch_scoped(head, selector, ids, member, worker.key(), worker.value(), actors, census, enrolled, ticket, worker);
+            access.worker = Some(updated);
+            (granted, next)
         } else {
             let tracked (Tracked(granted), Tracked(next)) =
                 self.grant_drain_batch_shared(head, selector, ids, member, actors, census, enrolled, ticket, access.shared.tracked_borrow());
@@ -560,7 +687,7 @@ impl slot_actors::Instance {
         ensures
             actors_held_in(*self, phase, drained.0),
             old(access).private() ==> old(access).count(head) == parked.dom().len(),
-            old(access).advanced(*final(access), head, 0nat),
+            old(access).advanced(*final(access), head, -(parked.dom().len() as int)),
             drained.0.dom() == parked.dom(),
             drained.1.instance_id() == self.id() && drained.1.key() == head,
             drained.1.value() == HeadRosterValue::bound(selector, Set::empty()),
@@ -584,6 +711,14 @@ impl slot_actors::Instance {
                 self.grant_batch_private(head, selector, ids, phase, counts.value(), actors, census, ticket, counts);
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
+            (granted, next)
+        } else if access.worker.is_some() {
+            let tracked mut taken = None;
+            tracked_swap(&mut taken, &mut access.worker);
+            let tracked worker = taken.tracked_unwrap();
+            let tracked (Tracked(granted), Tracked(next), Tracked(updated)) =
+                self.grant_batch_scoped(head, selector, ids, phase, worker.key(), worker.value(), actors, census, ticket, worker);
+            access.worker = Some(updated);
             (granted, next)
         } else {
             let tracked (Tracked(granted), Tracked(next)) =

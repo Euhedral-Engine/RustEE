@@ -10,7 +10,9 @@ use super::trusted::active_chain::{EpochRegistration, root_epoch};
 #[cfg(verus_keep_ghost)]
 pub(in crate::pool) use super::trusted::chain::{OwnedChain, successor, top};
 #[cfg(verus_keep_ghost)]
-pub(in crate::pool) use super::trusted::slot_actors::RosterAccess;
+pub(in crate::pool) use super::trusted::slot_actors::{
+    Balance, RosterAccess, RosterGroup, add, adjust, total, total_changed, total_prefix,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::CohortReady;
 #[cfg(verus_keep_ghost)]
@@ -282,8 +284,7 @@ impl BankedLifo {
             receipt@.0.is_some() == result.is_some(),
             result.is_some() ==> {
                 &&& old(access).private() ==> old(access).count(head.actor_ordinal()) > 0
-                &&& old(access).advanced(*final(access), head.actor_ordinal(),
-                    (old(access).count(head.actor_ordinal()) - 1) as nat)
+                &&& old(access).advanced(*final(access), head.actor_ordinal(), -1int)
                 &&& self.holds_slot(result.unwrap(), receipt@.0.unwrap(),
                     ActorPhase::Returning(result.unwrap()), final(view)@)
                 &&& receipt@.0.unwrap().0.attached_to(
@@ -355,7 +356,7 @@ impl BankedLifo {
             input.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
         ensures
             final(view)@.contains(old(view)@),
-            old(access).advanced(*final(access), head.actor_ordinal(), old(access).count(head.actor_ordinal()) + 1),
+            old(access).advanced(*final(access), head.actor_ordinal(), 1int),
             witnessed_push(result@, self, head, slot, input, old(view)@, final(view)@), installed_slot(result@) == slot,
     )]
     #[allow(
@@ -425,7 +426,7 @@ impl BankedLifo {
             } else {
                 let chain = receipt@.0.unwrap();
                 &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == chain.order.len()
-                &&& old(access).advanced(*final(access), head.actor_ordinal(), 0nat)
+                &&& old(access).advanced(*final(access), head.actor_ordinal(), -(chain.order.len() as int))
                 &&& chain.order.len() > 0 && chain.order.len() <= self.capacity()
                 &&& chain.order[0] == first && first < self.capacity()
                 &&& chain.valid(self.link_directory(), final(view)@)
@@ -567,7 +568,7 @@ impl BankedLifo {
             receipt@.1.is_some() == out.is_err(),
             match out {
                 Ok(()) => {
-                    &&& old(access).advanced(*final(access), head.actor_ordinal(), old(access).count(head.actor_ordinal()) + 1)
+                    &&& old(access).advanced(*final(access), head.actor_ordinal(), 1int)
                     &&& head.inserted(slot, receipt@.0, old(view)@, final(view)@)
                 },
                 Err(word) => {
@@ -626,8 +627,7 @@ impl BankedLifo {
                         let slot = index.unwrap();
                         let owner = receipt@.1.unwrap().0;
                         &&& old(access).private() ==> old(access).count(head.actor_ordinal()) > 0
-                        &&& old(access).advanced(*final(access), head.actor_ordinal(),
-                            (old(access).count(head.actor_ordinal()) - 1) as nat)
+                        &&& old(access).advanced(*final(access), head.actor_ordinal(), -1int)
                         &&& self.holds_slot(slot, receipt@.1.unwrap(), ActorPhase::Returning(slot), final(view)@)
                         &&& owner.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                         &&& head.installed_successor(receipt@.0, owner)

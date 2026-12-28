@@ -526,6 +526,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             final(view)@.contains(old(view)@),
             self.ready(max_entries, base, final(view)@, *startup),
             receipt@.order.no_duplicates(),
+            forall|slot: nat| #[trigger] receipt@.entries.dom().contains(slot) <==>
+                slot < EMPTY_INDEX && receipt@.order.contains(slot as u32),
             receipt@.values.len() == receipt@.order.len(),
             receipt@.delivered == receipt@.values,
             receipt@.order.len() <= self.slots(),
@@ -603,6 +605,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 access.put_roster(roster_access);
                 SizeClassPoolAccess::same_vault_parts_trans(*access, mid_access, initial_access);
                 access.eq_from_parts(initial_access);
+                initial_access.drain_empty(class as nat);
                 if initial_access.private() {
                     initial_access.class_count_zero_iff_empty(class as nat);
                     assert(initial_access.live_entries().remove_keys(initial_access.class_slots(class as nat))
@@ -632,6 +635,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             ThreadView::contains_refl(after_detach);
             assert(guard.next == chain_top(pairs.order));
             assert(values.len() == order.len());
+            assert forall|slot: nat| #[trigger] entries.dom().contains(slot) <==>
+                slot < EMPTY_INDEX && order.contains(slot as u32) by {}
             assert(order.len() <= self.slots());
             let tracked walked;
         }

@@ -193,6 +193,7 @@ euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs DrainReceip
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs PopReceipt objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs PushReceipt objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs SizeClassPoolAccess objective
+euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs SizeClassPoolGroup objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs ValuePublication objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs ValueVault objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs WithdrawnEntry objective
@@ -200,6 +201,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ActorPhase ob
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs HeadRosterValue objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs RawLane objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_roster.rs RosterAccess objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_roster.rs RosterGroup objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_startup.rs InitialHeadActors objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_startup.rs RosterStartup objective
 euhedral-data-structures/src/pool/banked_lifo/verus/tagged_actors.rs TaggedActorEdit objective

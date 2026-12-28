@@ -111,18 +111,18 @@ impl CohortActorEffect {
         &&& match action {
             CohortAction::Push => {
                 let prior = prior_access.unwrap();
-                &&& prior.advanced(self.access.unwrap(), ordinal, prior.count(ordinal) + 1)
+                &&& prior.advanced(self.access.unwrap(), ordinal, 1int)
                 &&& prior.private() ==> prior.count(ordinal) == available
             },
             CohortAction::Admit => {
                 let prior = prior_access.unwrap();
                 &&& prior.private() ==> prior.count(ordinal) == available && prior.count(ordinal) > 0
-                &&& prior.advanced(self.access.unwrap(), ordinal, (prior.count(ordinal) - 1) as nat)
+                &&& prior.advanced(self.access.unwrap(), ordinal, -1int)
             },
             CohortAction::Drain => {
                 let prior = prior_access.unwrap();
                 &&& prior.private() ==> prior.count(ordinal) == available
-                &&& prior.advanced(self.access.unwrap(), ordinal, 0nat)
+                &&& prior.advanced(self.access.unwrap(), ordinal, -(available as int))
             },
             _ => self.access == prior_access,
         }

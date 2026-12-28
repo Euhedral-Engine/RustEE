@@ -35,8 +35,8 @@ pub use available_slots::{CreditCall, CreditReceipt, CreditRequest, SlotReturn};
 pub use construction::{SizeClassPoolInitial, class_link_namespace};
 #[cfg(verus_keep_ghost)]
 pub use proof::{
-    DrainReceipt, PopReceipt, PushReceipt, ReturnRights, SizeClassPoolAccess, ValuePublication,
-    WithdrawnEntry, class_slots_of,
+    DrainReceipt, LedgerKey, PopReceipt, PushReceipt, ReturnRights, SizeClassPoolAccess,
+    SizeClassPoolGroup, ValuePublication, WithdrawnEntry, class_slots_of, tally,
 };
 
 verus! {

@@ -246,7 +246,8 @@ withdrawal history (`value_history`):
   (`live_bound`), slot reuse, and duplicate-value draining. Calling
   `SizeClassPoolAccess::share` permanently transitions the permission into
   shared concurrent mode, where distinct withdrawals still prove distinct
-  publication stamps and exact class/value agreement.
+  publication stamps and exact class/value agreement. Those permissions can
+  be cloned without limit. They cannot return to private mode.
 
 - `SizeClassPool::MAX_ENTRIES` is a dual-mode constant equal to the open
   specification `SizeClassPool::supported_entries()`, so external callers can
@@ -278,6 +279,39 @@ together equal the original three publication stamps. The caller also
 checks a second class and both final empty results. A separate client
 with three shared handles checks distinct stamps for successful concurrent
 withdrawals.
+
+## Joining workers
+
+A private owner can call `start_scope` and issue any number of independent
+permissions with `fork` or `fork_many`. Each belongs to one group and one
+participant. `join` takes them back in reverse issuance order. `join_all`
+takes a map of every outstanding participant. `finish` recovers private
+access only when all participants have returned. Losing one permission
+prevents recovery. These operations erase from native builds.
+
+A participant records signed changes so it can take a value published
+by another participant. For each class, the head roster counts available
+slots at successful head updates. The vault counts deposited values and
+also records one unit per exact slot, publication stamp, class and value.
+Each count equals the owner's balance plus all outstanding changes. A
+successful push adds one, a successful pop subtracts one and a drain
+subtracts every detached occurrence. A refusal or empty result leaves
+the permission unchanged.
+
+These two counts can differ during a call. A writer deposits before the
+head update. A reader acquires the head before taking its payload. The
+permission stays with that call through completion, including normal
+callback delivery. Its class changes must agree again before the caller
+can join it. With no outstanding workers, the summed occurrence counts
+identify exactly the vault's live map, and the roster agrees with its
+class sizes. An idle drain therefore returns every remaining occurrence
+of that class once, preserving the others.
+
+The constructor clients use different worker permissions to publish
+equal values, then join before checking two positive pops and a positive
+drain. A separate writer, reader and drainer account for one publication
+across their public calls and a final idle drain. Their combined removal
+count is exactly one, with the same stamp and value.
 
 Remaining gaps: multi-element LIFO ordering in private mode beyond
 single-element and duplicate-value sets, system-wide lock-free progress,

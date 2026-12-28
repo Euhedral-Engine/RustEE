@@ -163,7 +163,7 @@ impl BankedLifo {
                     &&& receipt@.5.access.is_some()
                     &&& actors.access.unwrap().advanced(receipt@.5.access.unwrap(),
                         tagged.actor_registration().1,
-                        actors.access.unwrap().count(tagged.actor_registration().1) + 1)
+                        1int)
                     &&& receipt@.4.is_some() == (previous.1 != self.encoding.empty_id())
                     &&& receipt@.4.is_some() ==> {
                         let debt = receipt@.4.unwrap();

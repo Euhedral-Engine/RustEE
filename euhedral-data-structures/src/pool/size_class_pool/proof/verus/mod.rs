@@ -13,7 +13,10 @@ pub(in crate::pool::size_class_pool) use custody::{
     receipts_ready, skip_step, top, values_step,
 };
 pub(in crate::pool::size_class_pool) use vault::ValueVault;
-pub use vault::{SizeClassPoolAccess, ValuePublication, WithdrawnEntry, class_slots_of};
+pub use vault::{
+    LedgerKey, SizeClassPoolAccess, SizeClassPoolGroup, ValuePublication, WithdrawnEntry,
+    class_slots_of, tally,
+};
 
 use super::super::{
     CreditCall, CreditReceipt, CreditRequest, SizeClassPool, SizeClassPoolInitial, SlotReturn,

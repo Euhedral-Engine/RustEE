@@ -121,8 +121,7 @@ impl BankedLifo {
                 },
                 AdmitStep::Removed(slot) => {
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
-                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
-                        (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
+                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -1int)
                     &&& outcome@.empty.is_none()
                     &&& outcome@.removed.is_some()
                     &&& outcome@.retained.is_none()
@@ -132,8 +131,7 @@ impl BankedLifo {
                 },
                 AdmitStep::Retained(epoch_id) => {
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
-                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
-                        (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
+                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -1int)
                     &&& outcome@.empty.is_none()
                     &&& outcome@.removed.is_none()
                     &&& outcome@.retained.is_some()

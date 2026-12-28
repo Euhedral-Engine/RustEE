@@ -39,8 +39,7 @@ impl BankedLifo {
             match result {
                 Some(slot) => {
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
-                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
-                        (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
+                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -1int)
                     &&& self.holds_slot(slot, outcome@.custody.unwrap(), ActorPhase::Returning(slot), final(view)@)
                     &&& outcome@.custody.unwrap().0.attached_to(
                         self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
@@ -70,8 +69,7 @@ impl BankedLifo {
             ensures
                 retained_opt.is_some() && retained_opt.unwrap().valid(self, head, epoch_id, view@),
                 old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0,
-                old(access).advanced(*access, head.fast.tagged.actor_registration().1,
-                    (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat),
+                old(access).advanced(*access, head.fast.tagged.actor_registration().1, -1int),
         ))]
         loop {
             proof_decl! {
@@ -127,8 +125,7 @@ impl BankedLifo {
                 view@.contains(entered),
                 self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, view@),
                 old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0,
-                old(access).advanced(*access, head.fast.tagged.actor_registration().1,
-                    (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat),
+                old(access).advanced(*access, head.fast.tagged.actor_registration().1, -1int),
             invariant_except_break
                 state.valid(self, head, epoch_id, view@),
             ensures

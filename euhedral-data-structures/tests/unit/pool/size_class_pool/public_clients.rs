@@ -2,7 +2,9 @@
 #![cfg(verus_keep_ghost)]
 //! Checked external-style public clients for SizeClassPool starting strictly from public constructors.
 
-use crate::pool::size_class_pool::{CreditRequest, SizeClassPool, SizeClassPoolCapacityError};
+use crate::pool::size_class_pool::{
+    CreditRequest, LedgerKey, SizeClassPool, SizeClassPoolCapacityError, class_slots_of, tally,
+};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
@@ -494,7 +496,7 @@ pub(super) fn default_drains_duplicates_and_preserves_other_classes(
 /// Three equal values have distinct publication stamps across two pops and a drain.
 #[verus_verify]
 #[verus_spec(out =>
-    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(peers): Ghost<nat>
     ensures out == (Some(value), Some(value), None, Some(other), None),
 )]
 pub(super) fn equal_values_survive_two_pops_and_a_drain(
@@ -517,7 +519,10 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let tracked (mut view, mut startup) = created;
         pool.project_started(cap, base, view@, startup);
         let ghost before_take = startup;
-        let tracked mut access = startup.take_access();
+        let tracked access = startup.take_access();
+        let tracked (group, idle) = access.start_scope().fork_many(peers);
+        let tracked (group, mut left) = group.fork();
+        let tracked (group, mut right) = group.fork();
         pool.ready_after_take_access(cap, base, view@, before_take, startup);
         let ghost before = startup;
         let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
@@ -525,7 +530,7 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let tracked receipt;
     }
     let accepted = {
-        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut left), Tracked(call) => Tracked(receipt) }
         pool.push(0, value)
     };
     proof_decl! {
@@ -542,7 +547,7 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let tracked receipt;
     }
     let accepted = {
-        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut right), Tracked(call) => Tracked(receipt) }
         pool.push(0, value)
     };
     proof_decl! {
@@ -559,7 +564,7 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let tracked receipt;
     }
     let accepted = {
-        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut left), Tracked(call) => Tracked(receipt) }
         pool.push(0, value)
     };
     proof_decl! {
@@ -576,7 +581,7 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         let tracked receipt;
     }
     let accepted = {
-        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut right), Tracked(call) => Tracked(receipt) }
         pool.push(1, other)
     };
     proof_decl! {
@@ -587,6 +592,27 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
         assert(accepted.is_ok());
         let ghost slot4 = receipt.slot.unwrap() as nat;
         let ghost stamp4 = receipt.publication.unwrap().stamp();
+        let tracked group = group.join(right);
+        let tracked group = group.join(left);
+        assert(group.all_workers(idle));
+        let tracked mut access = group.join_all(idle);
+        let ghost live = access.live_entries();
+        assert forall|key: LedgerKey| #[trigger] tally(live, key) == group.balance()(key) by {
+            assert forall|i: nat| i < peers implies #[trigger] idle[i].changes()(key) == 0 by {}
+        }
+        assert(tally(live, (0, None)) == 3);
+        assert(tally(live, (1, None)) == 1);
+        assert(tally(live, (0, Some((slot1, stamp1, value)))) == 1);
+        assert(tally(live, (0, Some((slot2, stamp2, value)))) == 1);
+        assert(tally(live, (0, Some((slot3, stamp3, value)))) == 1);
+        assert(tally(live, (1, Some((slot4, stamp4, other)))) == 1);
+        assert forall|slot: nat| #[trigger] live.dom().contains(slot) implies
+            slot == slot1 || slot == slot2 || slot == slot3 || slot == slot4 by {
+            let stamp = live[slot].0;
+            let class = live[slot].1;
+            let payload = live[slot].2;
+            assert(tally(live, (class, Some((slot, stamp, payload)))) == 1);
+        }
         assert(access.class_slots(0) =~= set![slot1, slot2, slot3]);
         assert(access.class_count(0) == 3);
         access.unique_class_entry(1, slot4);
@@ -678,6 +704,126 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
     (first, second, empty, isolated, last)
 }
 
+/// A return, a pop and a drain may belong to three different callers.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    ensures out.is_some() ==> out == Some(value),
+)]
+pub(super) fn every_publication_survives_until_one_withdrawal(value: u64) -> Option<u64> {
+    proof_decl! { let tracked created; }
+    let pool = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(created) }
+        SizeClassPool::<1>::new()
+    };
+    proof_decl! {
+        let ghost cap = SizeClassPool::<1>::DEFAULT_MAX_ENTRIES;
+        let tracked (mut view, mut startup) = created;
+        pool.project_started(cap, base, view@, startup);
+        let ghost before = startup;
+        let tracked access = startup.take_access();
+        pool.ready_after_take_access(cap, base, view@, before, startup);
+        let tracked (group, mut writer) = access.start_scope().fork();
+        let tracked (group, mut reader) = group.fork();
+        let tracked (group, mut drainer) = group.fork();
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked pushed;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut writer), Tracked(call) => Tracked(pushed) }
+        pool.push(0, value)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, pushed.credit.tracked_borrow());
+            assert(false);
+        }
+        let ghost slot = pushed.slot.unwrap() as nat;
+        let ghost stamp = pushed.publication.unwrap().stamp();
+        let ghost key = (0nat, Some((slot, stamp, value)));
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked popped;
+    }
+    let result = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut reader), Tracked(rights) => Tracked(popped) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, cap as nat);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked batch;
+    }
+    let sink = verus_exec_expr! { |_v: u64| {} };
+    {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut drainer), Tracked(rights) => Tracked(batch) }
+        pool.drain_class(0, sink);
+    }
+    proof_decl! {
+        let tracked group = group.join(drainer).join(reader).join(writer);
+        let tracked mut access = group.finish();
+        let ghost live = access.live_entries();
+        let ghost from_pop = result.is_some() as int;
+        assert(access.class_count(0) + from_pop + batch.delivered.len() == 1);
+        assert(tally(live, key) == group.balance()(key));
+        if result.is_some() || batch.order.len() > 0 {
+            access.class_count_zero_iff_empty(0);
+            assert(access.class_slots(0).is_empty());
+            assert(!access.class_slots(0).contains(slot));
+            assert(tally(live, key) == 0);
+            if result.is_some() {
+                assert(batch.order.len() == 0);
+                assert(!batch.entries.dom().contains(slot));
+                assert(result == Some(value));
+                assert(popped.entry.unwrap().stamp() == stamp);
+            } else {
+                assert(batch.order.len() == 1);
+                assert(batch.entries.dom().contains(slot));
+                assert(batch.order.contains(slot as u32));
+                assert(batch.order[0] as nat == slot);
+                assert(batch.entries[slot].stamp() == stamp);
+                assert(batch.delivered =~= seq![value]);
+            }
+        } else {
+            assert(!batch.entries.dom().contains(slot));
+            assert(tally(live, key) == 1);
+            assert(live[slot] == (stamp, 0nat, value));
+        }
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked idle;
+    }
+    let sink = verus_exec_expr! { |_v: u64| {} };
+    {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(idle) }
+        pool.drain_class(0, sink);
+    }
+    proof! {
+        assert(from_pop + batch.delivered.len() + idle.delivered.len() == 1);
+        if idle.order.len() > 0 {
+            let s = idle.order[0] as nat;
+            assert(live.dom().contains(s));
+            assert(live[s].1 == 0);
+            assert(class_slots_of(live, 0).contains(s));
+            assert(class_slots_of(live, 0).contains(slot));
+            assert(class_slots_of(live, 0).len() == 1);
+            assert(s == slot) by {
+                let rest = class_slots_of(live, 0).remove(slot);
+                assert(rest.len() == 0 && rest.is_empty());
+            }
+            assert(idle.entries[s].stamp() == stamp);
+            assert(idle.delivered =~= seq![value]);
+        }
+        assert(access.class_slots(0).is_empty());
+    }
+    result
+}
+
 /// Shared concurrent access (`access.share()`): every popped or drained entry carries a linear
 /// `WithdrawnEntry` for the exact requested class with pairwise distinct stamps.
 #[verus_verify]
@@ -714,6 +860,8 @@ pub(super) fn shared_concurrent_distinct_withdrawals(
         pool.ready_after_take_access(limit, base, view@, before_take, startup);
         let tracked (mut peer_a, peer_rest) = private_access.share();
         let tracked (mut peer_b, mut peer_c) = peer_rest.share();
+        let tracked clone = peer_c.clone_shared();
+        assert(clone == peer_c);
 
         let ghost before_c = startup;
         let tracked push_call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
