@@ -68,18 +68,27 @@ role can end the visit and leave budget for later partitions.
 
 A [targeted drain](../../src/queues/partitioned/targeted.rs) records the actual
 consumer, requested budget, and callback arguments sent to that consumer.
-Poll records each attempt and returns the first successful result. A poll
-request is created only for an in-range partition and consumed by its poll. Checked
-poll, peek, clear, and targeted drain calls refuse an absent partition before
-dispatch. A poll or peek can miss a partition whose front slot is still
-unpublished. A multi-consumer attempt can also miss a busy partition.
+Poll, peek, clear, and targeted drain calls refuse an absent partition before
+dispatch.
+
+A poll scan stops at its first hit. Each [visit](../../src/queues/verus/partitioned.rs)
+identifies the partition's consumer, its position if acquired, and the views
+before and after the operation. A hit carries the actual item and its publication
+release. A miss carries either the observation of a vacant front slot or a
+refused multi-consumer claim. A single consumer advances its cursor exactly
+once on a hit and leaves it in place on a miss. The scan leaves every unvisited
+handle unchanged. When a caller supplies a visible multi-producer publication
+for an acquired position, the poll must return that item. A later publication
+in the same partition cannot satisfy a gap at the front.
+
+A peek can also miss an unpublished slot or a busy consumer claim.
 A queue-wide single-consumer peek checks in order and reads again
 from the first partition that reported a value. A multi-consumer peek passes
 the supplied callback forward unchanged across misses. Queue-wide drains,
 polls and peeks can move to another partition after a miss while preserving
 FIFO in each partition.
 
-Each visited partition contributes its actual head and tail observations
+For size and emptiness queries, each visited partition contributes its head and tail observations
 and the view after both loads. The next visit starts in that view. A
 targeted query outside the configured range leaves the view unchanged.
 The total saturates at the largest `u64`, and an emptiness scan stops

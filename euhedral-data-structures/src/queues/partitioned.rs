@@ -8,6 +8,8 @@ use super::queue::{Consumer, Multi, Producer, Queue, Role, Single};
 use crate::atomics::thread_random;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::thread_random::RandomStep;
+#[cfg(verus_keep_ghost)]
+pub use crate::queues::verus::partitioned::PartitionPoll;
 pub use drains::PartitionedConsumer;
 #[cfg(verus_keep_ghost)]
 pub use layout::sample_sum;
