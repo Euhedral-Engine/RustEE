@@ -13,7 +13,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::role_types::single_consumer::{
-    SpscDequeue, append_dequeue_map_increasing, wrap_dequeue_map,
+    SpscDequeue, SpscEmptyFront, SpscRollback, append_dequeue_map_increasing, wrap_dequeue_map,
 };
 #[cfg(verus_keep_ghost)]
 use super::role_types::{
@@ -511,6 +511,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             idle.is_none() ==> self.permits_shared(extra),
             front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
         ensures
+            self.spsc_ready() ==> {
+                let read = out.4@;
+                &&& read.spsc_observed(self, old(view)@, final(view)@, result)
+                &&& (idle matches Some(token) ==> read.position() == Some(token.published()))
+            },
             self.mp_ready() ==> {
                 let read = out.4@;
                 &&& read.issued_for(self, old(view)@, final(view)@)
@@ -545,6 +550,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     &&& out.0@ matches Some(deq)
                     &&& deq.registry() == self.spsc_registry()
                     &&& 0 <= deq.ticket()
+                    &&& out.4@.position() == Some(deq.ticket())
+                    &&& out.4@.published_view() == Some(deq.published_view())
+                    &&& final(view)@.contains(deq.published_view())
                     &&& deq.item() == v
                 })
                 &&& (self.mp_ready() ==> {
@@ -578,6 +586,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             let tracked right_opt;
             let tracked mut vacant = None;
             let tracked mut published = None;
+            let tracked mut sp_empty: Option<SpscEmptyFront> = None;
+            let tracked mut sp_hit: Option<SpscRollback<T, S>> = None;
             let tracked _refused;
             let tracked mut out_spsc: Option<SpscDequeue<T, S>> = None;
             let tracked mut out_mp: Option<MpDequeue<T, S>> = None;
@@ -612,7 +622,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     }
                 }
                 let tracked raw_claim;
-                let tracked _raw_empty;
+                let tracked raw_empty;
                 let tracked raw_mp;
                 let tracked raw_head;
             }
@@ -620,7 +630,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             let item = unsafe {
                 proof_with! {
                     Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view)
-                    => (Tracked(raw_claim), Tracked(_raw_empty), Tracked(raw_mp), Tracked(raw_head))
+                    => (Tracked(raw_claim), Tracked(raw_empty), Tracked(raw_mp), Tracked(raw_head))
                 }
                 self.core.sc_poll()
             };
@@ -647,6 +657,17 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         vacant = Some(read);
                     }
                 }
+                if self.spsc_ready() {
+                    if item.is_some() {
+                        let tracked registry = self.core.borrow_unified_invs().5.tracked_unwrap();
+                        let tracked publication = raw_claim.tracked_borrow();
+                        sp_hit = Some(SpscRollback::wrap(publication.observe(registry)));
+                    } else {
+                        let tracked empty = raw_empty.tracked_unwrap();
+                        ThreadView::contains_trans(empty.observed_from(), after_lock, orig_view);
+                        sp_empty = Some(SpscEmptyFront::wrap(empty));
+                    }
+                }
                 ThreadView::contains_trans(after_poll, after_lock, claim@.2);
                 let tracked p1 = create_open_invariant_credit();
                 let tracked p2 = create_open_invariant_credit();
@@ -668,6 +689,12 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     assert(next.unwrap().published() == orig_head + (if item.is_some() { 1int } else { 0int }));
                 }
                 ThreadView::contains_trans(view@, op_view@, after_poll);
+                if let Some(empty) = &sp_empty {
+                    ThreadView::contains_trans(view@, after_poll, empty.observed_from());
+                }
+                if let Some(hit) = &sp_hit {
+                    ThreadView::contains_trans(view@, after_poll, hit.published_view());
+                }
                 if let Some(pr) = &published {
                     ThreadView::contains_trans(view@, after_poll, pr.1@.4);
                 }
@@ -689,7 +716,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             None
         };
         proof_decl! {
-            let tracked read = MpRead { refused: _refused, vacant, published };
+            let tracked read = MpRead { refused: _refused, vacant, published, sp_empty, sp_hit };
             read.expose(self, orig_view, view@);
         }
         proof_with! { |= (Tracked(out_spsc), Tracked(out_mp), Tracked(out_head), Tracked(next), Tracked(read)) }
@@ -711,6 +738,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            self.spsc_ready() ==> {
+                let read = out.2@;
+                &&& read.spsc_observed(self, old(view)@, final(view)@, out.0@)
+                &&& (idle matches Some(token) ==> read.position() == Some(token.published()))
+            },
             self.mp_ready() ==> {
                 let read = out.2@;
                 &&& read.issued_for(self, old(view)@, final(view)@)
@@ -756,7 +788,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             let tracked right_opt;
             let tracked mut vacant = None;
             let tracked mut published = None;
+            let tracked mut sp_empty: Option<SpscEmptyFront> = None;
+            let tracked mut sp_hit: Option<SpscRollback<T, S>> = None;
             let tracked _refused;
+            let tracked raw_empty;
             let ghost mut obs: Option<T> = None;
         }
         let acquired = {
@@ -792,7 +827,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             let outcome = unsafe {
                 proof_with! {
                     Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view)
-                    => Ghost(obs)
+                    => (Ghost(obs), Tracked(raw_empty))
                 }
                 self.core.sc_peek_with(look)
             };
@@ -819,6 +854,17 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         vacant = Some(read);
                     }
                 }
+                if self.spsc_ready() {
+                    if outcome.is_ok() {
+                        let tracked registry = self.core.borrow_unified_invs().5.tracked_unwrap();
+                        let tracked publication = &active.spsc.tracked_borrow().held.tracked_borrow().front.claim;
+                        sp_hit = Some(SpscRollback::wrap(publication.observe(registry)));
+                    } else {
+                        let tracked empty = raw_empty.tracked_unwrap();
+                        ThreadView::contains_trans(empty.observed_from(), after_lock, orig_view);
+                        sp_empty = Some(SpscEmptyFront::wrap(empty));
+                    }
+                }
                 ThreadView::contains_trans(after_peek, after_lock, claim@.2);
                 if (&*self.core).consumer_mode() is LiveMp {
                     ThreadView::contains_trans(after_peek, after_lock, reader.unwrap()@.seen);
@@ -843,6 +889,12 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                     assert(next.unwrap().published() == orig_head);
                 }
                 ThreadView::contains_trans(view@, op_view@, after_peek);
+                if let Some(empty) = &sp_empty {
+                    ThreadView::contains_trans(view@, after_peek, empty.observed_from());
+                }
+                if let Some(hit) = &sp_hit {
+                    ThreadView::contains_trans(view@, after_peek, hit.published_view());
+                }
                 if let Some(pr) = &published {
                     ThreadView::contains_trans(view@, after_peek, pr.1@.4);
                 }
@@ -854,7 +906,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             Err(look)
         };
         proof_decl! {
-            let tracked read = MpRead { refused: _refused, vacant, published };
+            let tracked read = MpRead { refused: _refused, vacant, published, sp_empty, sp_hit };
             read.expose(self, orig_view, view@);
         }
         proof_with! { |= (Ghost(obs), Tracked(next), Tracked(read)) }
@@ -876,6 +928,11 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             front matches Some(offer) ==> self.mp_ready() && offer.visible_to(self, old(view)@),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            self.spsc_ready() ==> {
+                let read = out.2@;
+                &&& read.spsc_observed(self, old(view)@, final(view)@, out.0@)
+                &&& (idle matches Some(token) ==> read.position() == Some(token.published()))
+            },
             self.mp_ready() ==> {
                 let read = out.2@;
                 &&& read.issued_for(self, old(view)@, final(view)@)
@@ -1632,7 +1689,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                     ThreadView::contains_trans(view@, start_view, rel.store().message_view);
                 }
                 if consumer.mp_ready() {
-                    let tracked read = MpRead { refused: _refused, vacant: None, published: None };
+                    let tracked read = MpRead { refused: _refused, vacant: None, published: None, sp_empty: None, sp_hit: None };
                     read.expose(consumer, start_view, view@);
                     assert(read.issued_for(consumer, start_view, view@));
                     read.expose_stop(consumer, orig_view, start_view, view@);
@@ -1705,7 +1762,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                 let tracked receipt = clone_publication(
                     proto.shared.borrow(), create_open_invariant_credit(), &held.meta.receipt,
                 );
-                state.stopped = Some(MpRead { refused: None, vacant: None, published: Some(receipt) });
+                state.stopped = Some(MpRead { refused: None, vacant: None, published: Some(receipt), sp_empty: None, sp_hit: None });
                 if visible_at(prefix, consumer.arc().mp_live_shared().constant(), pos, orig_view) {
                     authenticate_pub_unique(
                         proto.shared.borrow(), create_open_invariant_credit(),
@@ -1722,7 +1779,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                         ThreadView::contains_trans(after_lock, orig_view, entries[pos].1@.4);
                     }
                 }
-                state.miss = Some(MpRead { refused: None, vacant: Some(vacant), published: None });
+                state.miss = Some(MpRead { refused: None, vacant: Some(vacant), published: None, sp_empty: None, sp_hit: None });
             }
             ThreadView::contains_trans(after_drain, after_lock, claim@.2);
             let tracked p1 = create_open_invariant_credit();

@@ -2231,6 +2231,112 @@ fn a_reserved_reader_counts_single_producer_publications_across_a_link() {
     }
 }
 
+/// Equal values in the first chunk and its successor identify distinct releases.
+/// The second checkout relies only on the prior peek and uninterrupted access.
+#[verus_verify(spinoff_prover)]
+fn an_exclusive_peek_keeps_the_second_equal_publication_for_another_consumer_handle() {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        let tracked mut view;
+        let tracked checkout;
+        let tracked receipt0;
+        let tracked receipt1;
+    }
+    let (queue, mut writer, consumer) = {
+        proof_with! { Ghost(true) => (Tracked(view), _, _, Tracked(checkout)) }
+        SpmcQueue::<u64>::new_with_handles(2)
+    };
+    let alias = queue.consumer();
+    let first = {
+        proof_with! { Tracked(&mut view) => Tracked(receipt0) }
+        writer.offer(7)
+    };
+    proof_decl! { let ghost published0 = view@; }
+    let second = {
+        proof_with! { Tracked(&mut view) => Tracked(receipt1) }
+        writer.offer(7)
+    };
+    proof_decl! {
+        assert(first.is_ok() && second.is_ok());
+        let tracked enq0 = receipt0.tracked_unwrap();
+        let tracked enq1 = receipt1.tracked_unwrap();
+        queue.issued_consumer_permissions(&consumer, &alias);
+        assert(consumer.spsc_ready() && alias.spsc_ready());
+        assert(enq0.ticket() == 0 && enq1.ticket() == 1);
+        let ghost before = view@;
+        ThreadView::contains_trans(before, published0, enq0.published_view());
+        let tracked first_poll;
+        let tracked d0;
+        let tracked next;
+    }
+    let taken = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(checkout), Tracked(None)
+            => (Tracked(d0), _, _, Tracked(next), Tracked(first_poll))
+        }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(first_poll.position() == Some(0int));
+        if taken.is_none() {
+            let tracked empty = first_poll.spsc_empty(&consumer, before, view@);
+            empty.excludes_visible(&enq0, before);
+            assert(false);
+        }
+        d0.tracked_borrow().agrees_with(&enq0);
+        assert(taken == Some(7u64));
+        let ghost after_first = view@;
+        ThreadView::contains_trans(after_first, before, enq1.published_view());
+        let tracked peek;
+        let tracked reserved;
+    }
+    let seen = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(next), Tracked(None)
+            => (_, Tracked(reserved), Tracked(peek))
+        }
+        alias.peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (v: u64) ensures v == *x { *x } })
+    };
+    proof_decl! {
+        let ghost after_peek = view@;
+        assert(peek.position() == Some(1int));
+        if seen.is_none() {
+            let tracked empty = peek.spsc_empty(&alias, after_first, after_peek);
+            empty.excludes_visible(&enq1, after_first);
+            assert(false);
+        }
+        let tracked hit = peek.spsc_publication(&alias, after_first, after_peek);
+        hit.agrees_with(&enq1);
+        assert(hit.ticket() != enq0.ticket());
+        assert(seen == Some(7u64));
+        let tracked poll;
+        let tracked d1;
+        let tracked end;
+    }
+    let last = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(reserved), Tracked(None)
+            => (Tracked(d1), _, _, Tracked(end), Tracked(poll))
+        }
+        consumer.poll()
+    };
+    proof! {
+        assert(poll.position() == Some(hit.ticket()));
+        if last.is_none() {
+            let tracked empty = poll.spsc_empty(&consumer, after_peek, view@);
+            empty.excludes_retained(hit);
+            ThreadView::contains_trans(empty.observed_from(), after_peek, hit.published_view());
+            assert(false);
+        }
+        let tracked removed = d1.tracked_unwrap();
+        hit.agrees_with_dequeue(&removed);
+        assert(last == seen && removed.ticket() == 1);
+        assert(view@.contains(hit.published_view()));
+        assert(end.unwrap().published() == 2);
+    }
+}
+
 /// Exercises growing & bounded `SpmcQueue` and `PointerSpmcQueue` multi-consumer operations:
 /// `with_max_consume_batch`, `max_consume_batch`, `poll`, explicit-turbofish `peek_with::<u64>`,
 /// `drain`, `drain_while` (strictly increasing tickets + `call_ensures` + stopped front witness),
@@ -2311,13 +2417,21 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
         assert(q_sz < (1u64 << 63) && c_sz < (1u64 << 63));
     }
 
-    // Non-blocking poll on consumer #1: if Some, ticket >= 0 and agrees with e0 when ticket == 0.
+    // An unreserved consumer may encounter either a busy claim or a vacant front.
+    proof_decl! { let ghost before_poll = c_view@; let tracked read; }
     let polled = {
-        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(d_poll_spsc), Tracked(_d_poll_mp), Tracked(_d_poll_head), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(d_poll_spsc), Tracked(_d_poll_mp), Tracked(_d_poll_head), _, Tracked(read)) }
         consumer.poll()
     };
     proof! {
-        if polled.is_some() {
+        assert(read.spsc_issued_for(&consumer, before_poll, c_view@));
+        if polled.is_none() {
+            assert(read.busy() != read.unavailable());
+            if !read.busy() {
+                let tracked empty = read.spsc_empty(&consumer, before_poll, c_view@);
+                assert(read.position() == Some(empty.ticket()));
+            }
+        } else {
             let tracked d0 = d_poll_spsc.tracked_unwrap();
             assert(d0.registry() == queue.spsc_registry() && 0 <= d0.ticket());
             if d0.ticket() == 0 {
@@ -2328,14 +2442,24 @@ fn spmc_tagged_and_pointer_multi_consumer<T: CompactPointer>(p0: T, p1: T) {
     }
 
     // Explicit single-type-arg turbofish peek_with::<u64> on cloned consumer #2.
-    proof_decl! { let ghost peek_obs; }
+    proof_decl! {
+        let ghost peek_obs;
+        let ghost before_peek = c_view@;
+        let tracked peek;
+    }
     let peeked = {
-        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(peek_obs), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None), Tracked(None), Tracked(None) => (Ghost(peek_obs), _, Tracked(peek)) }
         consumer2
             .peek_with::<u64>(verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } })
     };
     proof! {
-        if peeked is Some {
+        assert(peek.spsc_issued_for(&consumer2, before_peek, c_view@));
+        if peeked.is_none() {
+            assert(peek.busy() != peek.unavailable());
+        } else {
+            let tracked hit = peek.spsc_publication(&consumer2, before_peek, c_view@);
+            assert(peeked == Some(hit.item()));
+            assert(c_view@.contains(hit.published_view()));
             let ghost r = peeked->Some_0;
             assert(peek_obs matches Some(item) && r == item);
         }

@@ -18,13 +18,54 @@ use vstd::tokens::ValueToken;
 
 verus! {
 
+// Every release fixes one typed record. The untyped ticket log pins its
+// instance id, so a reader can carry a copy even after returning a peek loan.
+tokenized_state_machine! { fixed_publication<T> {
+    fields {
+        #[sharding(persistent_option)]
+        pub frozen: Option<Ghost<T>>,
+    }
+    init! {
+        publish(data: T) {
+            init frozen = Some(Ghost(data));
+        }
+    }
+}}
+
+type Fixed<T> = fixed_publication::frozen<T>;
+type Sealed<R, V> = ViewAt<Fixed<Publication<R, V>>>;
+
+// Agreement is checked inside the joined view. It yields only equality of
+// the two immutable records, never a permission or a memory observation.
+proof fn agree_fixed<T>(tracked a: &ViewAt<Fixed<T>>, tracked b: &ViewAt<Fixed<T>>)
+    requires a.value().instance_id() == b.value().instance_id(),
+    ensures a.value().value() == b.value().value(),
+{
+    let tracked pair = ViewAt::join_tup(*a, *b);
+    let tracked compare = proof_fn[Once] |tracked q: (Fixed<T>, Fixed<T>)| -> tracked ()
+        requires q.0.instance_id() == q.1.instance_id(),
+        ensures q.0.value() == q.1.value(),
+    {
+        q.0.agree(&q.1);
+    };
+    let tracked _eq = pair.apply_fn(compare);
+}
+
+proof fn new_fixed<T>(x: T) -> (tracked out: ViewAt<Fixed<T>>)
+    ensures out.value().value()@ == x,
+{
+    let tracked (_, Tracked(token)) = fixed_publication::Instance::publish(x);
+    let tracked (w, _) = ViewAt::new(token.tracked_unwrap());
+    w
+}
+
 tokenized_state_machine! { publication_tickets {
     fields {
         #[sharding(variable)]
         pub next: int,
 
         #[sharding(persistent_set)]
-        pub issued: Set<(int, Ghost<(Loc, Loc, Loc)>, ThreadView)>,
+        pub issued: Set<(int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)>,
 
         #[sharding(variable)]
         pub recorded_empties: Set<(int, ThreadView)>,
@@ -43,7 +84,7 @@ tokenized_state_machine! { publication_tickets {
     }
 
     transition! {
-        append(ticket: int, identity: Ghost<(Loc, Loc, Loc)>, pub_view: ThreadView) {
+        append(ticket: int, identity: Ghost<(Loc, Loc, Loc, InstanceId)>, pub_view: ThreadView) {
             require ticket == pre.next;
             require forall |v: ThreadView| #[trigger] pre.recorded_empties.contains((ticket, v)) ==>
                 !v.contains(pub_view);
@@ -61,7 +102,7 @@ tokenized_state_machine! { publication_tickets {
     }
 
     transition! {
-        record_empty_published(ticket: int, identity: Ghost<(Loc, Loc, Loc)>, pub_view: ThreadView, obs_view: ThreadView) {
+        record_empty_published(ticket: int, identity: Ghost<(Loc, Loc, Loc, InstanceId)>, pub_view: ThreadView, obs_view: ThreadView) {
             have issued >= set { (ticket, identity, pub_view) };
             require !obs_view.contains(pub_view);
             update recorded_empties = pre.recorded_empties.insert((ticket, obs_view));
@@ -70,7 +111,7 @@ tokenized_state_machine! { publication_tickets {
     }
 
     property! {
-        agrees(a: (int, Ghost<(Loc, Loc, Loc)>, ThreadView), b: (int, Ghost<(Loc, Loc, Loc)>, ThreadView)) {
+        agrees(a: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView), b: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)) {
             have issued >= set { a };
             have issued >= set { b };
             assert a.0 == b.0 ==> a == b;
@@ -78,7 +119,7 @@ tokenized_state_machine! { publication_tickets {
     }
 
     property! {
-        empty_excludes_published(e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc)>, ThreadView)) {
+        empty_excludes_published(e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)) {
             have empty_views >= set { e };
             have issued >= set { p };
             assert e.0 == p.0 ==> !e.1.contains(p.2);
@@ -88,13 +129,13 @@ tokenized_state_machine! { publication_tickets {
     #[invariant]
     pub fn issued_in_range(&self) -> bool {
         &&& 0 <= self.next
-        &&& forall |entry: (int, Ghost<(Loc, Loc, Loc)>, ThreadView)| #[trigger] self.issued.contains(entry) ==>
+        &&& forall |entry: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)| #[trigger] self.issued.contains(entry) ==>
             0 <= entry.0 < self.next
     }
 
     #[invariant]
     pub fn unique_ticket(&self) -> bool {
-        forall |a: (int, Ghost<(Loc, Loc, Loc)>, ThreadView), b: (int, Ghost<(Loc, Loc, Loc)>, ThreadView)|
+        forall |a: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView), b: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)|
             #![trigger self.issued.contains(a), self.issued.contains(b)]
             self.issued.contains(a) && self.issued.contains(b) && a.0 == b.0 ==> a == b
     }
@@ -107,7 +148,7 @@ tokenized_state_machine! { publication_tickets {
 
     #[invariant]
     pub fn empty_before_publication(&self) -> bool {
-        forall |e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc)>, ThreadView)|
+        forall |e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)|
             #![trigger self.recorded_empties.contains(e), self.issued.contains(p)]
             self.recorded_empties.contains(e) && self.issued.contains(p) && e.0 == p.0 ==>
                 !e.1.contains(p.2)
@@ -117,8 +158,8 @@ tokenized_state_machine! { publication_tickets {
     fn initialize_inductive(post: Self) {}
 
     #[inductive(append)]
-    fn append_inductive(pre: Self, post: Self, ticket: int, identity: Ghost<(Loc, Loc, Loc)>, pub_view: ThreadView) {
-        assert forall |e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc)>, ThreadView)|
+    fn append_inductive(pre: Self, post: Self, ticket: int, identity: Ghost<(Loc, Loc, Loc, InstanceId)>, pub_view: ThreadView) {
+        assert forall |e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)|
             #![trigger post.recorded_empties.contains(e), post.issued.contains(p)]
             post.recorded_empties.contains(e) && post.issued.contains(p) && e.0 == p.0 implies
             !e.1.contains(p.2) by {
@@ -132,7 +173,7 @@ tokenized_state_machine! { publication_tickets {
 
     #[inductive(record_empty)]
     fn record_empty_inductive(pre: Self, post: Self, ticket: int, obs_view: ThreadView) {
-        assert forall |e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc)>, ThreadView)|
+        assert forall |e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)|
             #![trigger post.recorded_empties.contains(e), post.issued.contains(p)]
             post.recorded_empties.contains(e) && post.issued.contains(p) && e.0 == p.0 implies
             !e.1.contains(p.2) by {
@@ -145,9 +186,9 @@ tokenized_state_machine! { publication_tickets {
 
     #[inductive(record_empty_published)]
     fn record_empty_published_inductive(
-        pre: Self, post: Self, ticket: int, identity: Ghost<(Loc, Loc, Loc)>, pub_view: ThreadView, obs_view: ThreadView,
+        pre: Self, post: Self, ticket: int, identity: Ghost<(Loc, Loc, Loc, InstanceId)>, pub_view: ThreadView, obs_view: ThreadView,
     ) {
-        assert forall |e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc)>, ThreadView)|
+        assert forall |e: (int, ThreadView), p: (int, Ghost<(Loc, Loc, Loc, InstanceId)>, ThreadView)|
             #![trigger post.recorded_empties.contains(e), post.issued.contains(p)]
             post.recorded_empties.contains(e) && post.issued.contains(p) && e.0 == p.0 implies
             !e.1.contains(p.2) by {
@@ -184,7 +225,7 @@ pub(in crate::queues) type StoredPublication<R, V> = (
 // agreements let a retained witness match either endpoint independently.
 type RecordPair<R, V> = (GhostVarAuth<Publication<R, V>>, GhostVar<Publication<R, V>>);
 type Companion<R, V> = (
-    GhostVarAuth<Publication<R, V>>,
+    (GhostVarAuth<Publication<R, V>>, Sealed<R, V>),
     (Option<RecordPair<R, V>>, Option<ViewAt<Shared<RecordPair<R, V>>>>),
 );
 
@@ -193,6 +234,7 @@ pub tracked struct EnqueuedPublication<R, V> {
     ticket: publication_tickets::issued,
     snapshot: GhostVar<Publication<R, V>>,
     retained: GhostVar<Publication<R, V>>,
+    fixed: Sealed<R, V>,
 }
 
 pub(in crate::queues) tracked struct ClaimedPublication<R, V> {
@@ -206,7 +248,8 @@ pub(in crate::queues) tracked struct ClaimedPublication<R, V> {
 pub(in crate::queues) tracked struct RetainedPublication<R, V> {
     instance: PublicationInstance,
     ticket: publication_tickets::issued,
-    receipt: Shared<RecordPair<R, V>>,
+    receipt: Option<Shared<RecordPair<R, V>>>,
+    fixed: Sealed<R, V>,
 }
 
 /// Authenticated witness that the queue observed an unpublished front at `ticket` from `observed_from`.
@@ -230,11 +273,13 @@ pub(in crate::queues) open spec fn registry_matches(
 }
 
 pub(in crate::queues) open spec fn matches_companion<R, V>(
-    c: Companion<R, V>, ids: (Loc, Loc, Loc), record: Publication<R, V>,
+    c: Companion<R, V>, ids: (Loc, Loc, Loc, InstanceId), record: Publication<R, V>,
 ) -> bool {
     let pair = if c.1.0.is_some() { c.1.0.unwrap() } else { c.1.1.unwrap().value()@ };
     &&& c.1.0.is_some() != c.1.1.is_some()
-    &&& c.0.id() == ids.1 && c.0@ == record
+    &&& c.0.0.id() == ids.1 && c.0.0@ == record
+    &&& c.0.1.value().instance_id() == ids.3
+    &&& c.0.1.value().value()@ == record
     &&& pair.1.id() == ids.1 && pair.1@ == record
     &&& pair.0.id() == ids.2 && pair.0@ == record
 }
@@ -284,6 +329,8 @@ impl<R, V> EnqueuedPublication<R, V> {
             && self.ticket.element().2 == self.snapshot@.message.message
             && self.ticket.element().1@.2 == self.retained.id()
             && self.retained@ == self.snapshot@
+            && self.ticket.element().1@.3 == self.fixed.value().instance_id()
+            && self.fixed.value().value()@ == self.snapshot@
     }
 }
 
@@ -295,6 +342,19 @@ impl EmptyObservation {
     #[verifier::type_invariant]
     spec fn authentic(&self) -> bool {
         self.instance.id() == self.witness.instance_id()
+    }
+
+    pub(in crate::queues) proof fn excludes_retained<R, V>(
+        tracked &self, tracked hit: &RetainedPublication<R, V>,
+    )
+        requires self.registry() == hit.registry(), self.ticket() == hit.record().ticket,
+        ensures !self.observed_from().contains(hit.record().message.message),
+    {
+        use_type_invariant(self);
+        use_type_invariant(hit);
+        hit.instance.empty_excludes_published(
+            self.witness.element(), hit.ticket.element(), &hit.ticket, &self.witness,
+        );
     }
 
     pub(in crate::queues) proof fn excludes_published<R, V>(
@@ -339,6 +399,19 @@ impl<R, V> ClaimedPublication<R, V> {
         }
     }
 
+    /// A shared consumer can release its claim without publishing the slot again.
+    pub(in crate::queues) proof fn observe(
+        tracked &self, tracked instance: &PublicationInstance,
+    ) -> (tracked out: RetainedPublication<R, V>)
+        requires self.registry() == instance.id(),
+        ensures out.record() == self.record(), out.registry() == self.registry(),
+    {
+        use_type_invariant(self);
+        RetainedPublication {
+            instance: instance.clone(), ticket: self.ticket, receipt: None, fixed: self.companion.0.1,
+        }
+    }
+
     /// Seal a read-only copy before the rollback release. A later refusal
     /// recovers that same agreement under the acquired republication.
     pub(in crate::queues) proof fn retain(
@@ -367,8 +440,11 @@ impl<R, V> ClaimedPublication<R, V> {
         *view = later;
         ThreadView::contains_refl(view@);
         let tracked companion = (claimed, (None, Some(seal)));
+        let tracked fixed = companion.0.1;
         let tracked restored = ClaimedPublication { ticket, snapshot, companion };
-        (restored, RetainedPublication { instance: instance.clone(), ticket, receipt: pair })
+        (restored, RetainedPublication {
+            instance: instance.clone(), ticket, receipt: Some(pair), fixed,
+        })
     }
 
     pub(in crate::queues) proof fn agrees_with(tracked &self, tracked other: &EnqueuedPublication<R, V>)
@@ -386,15 +462,19 @@ impl<R, V> ClaimedPublication<R, V> {
 
 impl<R, V> RetainedPublication<R, V> {
     pub(in crate::queues) closed spec fn registry(&self) -> InstanceId { self.ticket.instance_id() }
-    pub(in crate::queues) closed spec fn record(&self) -> Publication<R, V> { self.receipt@.0@ }
+    pub(in crate::queues) closed spec fn record(&self) -> Publication<R, V> { self.fixed.value().value()@ }
 
     #[verifier::type_invariant]
     spec fn authentic(&self) -> bool {
         &&& self.instance.id() == self.registry()
         &&& self.ticket.element().0 == self.record().ticket
-        &&& self.ticket.element().1@.2 == self.receipt@.0.id()
-        &&& self.ticket.element().1@.1 == self.receipt@.1.id()
-        &&& self.receipt@.1@ == self.record()
+        &&& self.ticket.element().1@.3 == self.fixed.value().instance_id()
+        &&& (self.receipt matches Some(r) ==> {
+            &&& self.ticket.element().1@.2 == r@.0.id()
+            &&& self.ticket.element().1@.1 == r@.1.id()
+            &&& r@.0@ == self.record()
+            &&& r@.1@ == self.record()
+        })
         &&& self.ticket.element().2 == self.record().message.message
     }
 
@@ -405,7 +485,11 @@ impl<R, V> RetainedPublication<R, V> {
         use_type_invariant(self);
         use_type_invariant(other);
         self.instance.agrees(self.ticket.element(), other.ticket.element(), &self.ticket, &other.ticket);
-        self.receipt.borrow().0.agree(&other.retained);
+        if self.receipt.is_some() {
+            self.receipt.tracked_borrow().borrow().0.agree(&other.retained);
+        } else {
+            agree_fixed(&self.fixed, &other.fixed);
+        }
     }
 
     pub(in crate::queues) proof fn agrees_with_claim(tracked &self, tracked other: &ClaimedPublication<R, V>)
@@ -415,7 +499,11 @@ impl<R, V> RetainedPublication<R, V> {
         use_type_invariant(self);
         use_type_invariant(other);
         self.instance.agrees(self.ticket.element(), other.ticket.element(), &self.ticket, &other.ticket);
-        other.companion.0.agree(&self.receipt.borrow().1);
+        if self.receipt.is_some() {
+            other.companion.0.0.agree(&self.receipt.tracked_borrow().borrow().1);
+        } else {
+            agree_fixed(&self.fixed, &other.companion.0.1);
+        }
     }
 }
 
@@ -464,11 +552,13 @@ pub(in crate::queues) proof fn record_publication<R, V>(
     let tracked (auth, snapshot) = GhostVarAuth::new(record);
     let tracked (claimed, retained_reader) = GhostVarAuth::new(record);
     let tracked (retained_writer, retained) = GhostVarAuth::new(record);
+    let tracked fixed = new_fixed(record);
     let tracked ticket = instance.append(
-        record.ticket, Ghost((auth.id(), claimed.id(), retained_writer.id())), record.message.message, &mut registry.0, &registry.1,
+        record.ticket, Ghost((auth.id(), claimed.id(), retained_writer.id(), fixed.value().instance_id())),
+        record.message.message, &mut registry.0, &registry.1,
     );
-    let tracked companion = (claimed, (Some((retained_writer, retained_reader)), None));
-    ((ticket, (auth, companion)), EnqueuedPublication { instance: instance.clone(), ticket, snapshot, retained })
+    let tracked companion = ((claimed, fixed), (Some((retained_writer, retained_reader)), None));
+    ((ticket, (auth, companion)), EnqueuedPublication { instance: instance.clone(), ticket, snapshot, retained, fixed })
 }
 
 pub(in crate::queues) proof fn record_empty_unpublished(

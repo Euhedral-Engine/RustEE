@@ -1,5 +1,5 @@
 // verus: proven
-//! Observations made at a multi-producer queue's consumer position.
+//! Observations made at a queue's consumer position.
 
 use super::{Consumer, Multi, SlotStorage};
 use super::{MpOfferReceipt, Role};
@@ -7,7 +7,7 @@ use crate::queues::chunk::mp_consumer_window::MpVacancy;
 use crate::queues::consumer_claim::FlagRefused;
 use crate::queues::sp_access::verus::multi_producer::live::{clone_publication, visible_at};
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt};
-use crate::queues::{MpFillReceipt, MpLiveSession};
+use crate::queues::{MpFillReceipt, MpLiveSession, SpscEmptyFront, SpscRollback};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use std::marker::PhantomData;
 use vstd::prelude::*;
@@ -107,6 +107,8 @@ pub tracked struct MpRead<T, S: SlotStorage<T>> {
     pub(super) tracked refused: Option<FlagRefused>,
     pub(super) tracked vacant: Option<MpVacancy<T, S>>,
     pub(super) tracked published: Option<PubReceipt<T>>,
+    pub(super) tracked sp_empty: Option<SpscEmptyFront>,
+    pub(super) tracked sp_hit: Option<SpscRollback<T, S>>,
 }
 
 impl<T, S: SlotStorage<T>> MpRead<T, S> {
@@ -157,7 +159,9 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
 
     /// The release acquired by a hit, even if the producer has discarded its receipt.
     pub closed spec fn published_view(&self) -> Option<ThreadView> {
-        if let Some(entry) = self.published { Some(entry.1@.4) } else { None }
+        if let Some(entry) = self.published { Some(entry.1@.4) }
+        else if let Some(hit) = self.sp_hit { Some(hit.published_view()) }
+        else { None }
     }
 
     /// Carry an acquired release through another read or a batch on this queue.
@@ -200,16 +204,83 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
 
     pub closed spec fn busy(&self) -> bool { self.refused.is_some() }
 
-    pub closed spec fn unavailable(&self) -> bool { self.vacant.is_some() }
+    pub closed spec fn unavailable(&self) -> bool { self.vacant.is_some() || self.sp_empty.is_some() }
 
     pub closed spec fn position(&self) -> Option<int> {
         if let Some(read) = self.vacant { Some(read.position()) }
         else if let Some(entry) = self.published { Some(entry.1@.0) }
+        else if let Some(empty) = self.sp_empty { Some(empty.ticket()) }
+        else if let Some(hit) = self.sp_hit { Some(hit.ticket()) }
         else { None }
     }
 
     pub closed spec fn item(&self) -> Option<T> {
-        if let Some(entry) = self.published { Some(entry.1@.3) } else { None }
+        if let Some(entry) = self.published { Some(entry.1@.3) }
+        else if let Some(hit) = self.sp_hit { Some(hit.item()) }
+        else { None }
+    }
+
+    /// The busy case records the failed lock attempt. A claimed single-producer
+    /// front instead carries its empty observation or its typed publication.
+    pub closed spec fn spsc_issued_for<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        self.valid_spsc(consumer, before, after)
+    }
+
+    pub(super) open spec fn valid_spsc<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    ) -> bool {
+        let core = consumer.arc();
+        &&& consumer.spsc_ready()
+        &&& self.vacant.is_none() && self.published.is_none()
+        &&& self.refused.is_some() as int + self.sp_empty.is_some() as int + self.sp_hit.is_some() as int == 1
+        &&& (self.refused matches Some(r) ==> r.flag() == core.claim_flag()
+            && r.cell() == core.claim_cell() && r.attempted(before, after))
+        &&& (self.sp_empty matches Some(e) ==> e.registry() == consumer.spsc_registry()
+            && e.observed_from().contains(before) && after.contains(e.observed_from()))
+        &&& (self.sp_hit matches Some(hit) ==> hit.registry() == consumer.spsc_registry()
+            && after.contains(hit.published_view()))
+    }
+
+    /// A single-producer outcome is distinct from an MP publication projection.
+    pub open spec fn spsc_observed<C: Role>(
+        &self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView, item: Option<T>,
+    ) -> bool {
+        &&& self.spsc_issued_for(consumer, before, after)
+        &&& self.item() == item
+        &&& self.busy() == self.position().is_none()
+        &&& !(self.busy() && self.unavailable())
+        &&& item.is_none() == (self.busy() || self.unavailable())
+        &&& self.published_view().is_some() == item.is_some()
+        &&& (self.published_view() matches Some(release) ==> after.contains(release))
+    }
+
+    pub proof fn spsc_empty<'a, C: Role>(
+        tracked &'a self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    ) -> (tracked empty: &'a SpscEmptyFront)
+        requires self.spsc_issued_for(consumer, before, after), self.unavailable(),
+        ensures
+            empty.registry() == consumer.spsc_registry(),
+            self.position() == Some(empty.ticket()),
+            empty.observed_from().contains(before),
+            after.contains(empty.observed_from()),
+    {
+        self.sp_empty.tracked_borrow()
+    }
+
+    pub proof fn spsc_publication<'a, C: Role>(
+        tracked &'a self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
+    ) -> (tracked hit: &'a SpscRollback<T, S>)
+        requires self.spsc_issued_for(consumer, before, after), self.item().is_some(),
+        ensures
+            hit.registry() == consumer.spsc_registry(),
+            self.position() == Some(hit.ticket()),
+            self.item() == Some(hit.item()),
+            self.published_view() == Some(hit.published_view()),
+            after.contains(hit.published_view()),
+    {
+        self.sp_hit.tracked_borrow()
     }
 
     /// A failed claim observed a held flag. An empty read is an Acquire of
@@ -226,6 +297,7 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
         let core = consumer.arc();
         let key = core.mp_live_shared().constant();
         &&& core.mp_attached()
+        &&& self.sp_empty.is_none() && self.sp_hit.is_none()
         &&& self.refused.is_some() as int + self.vacant.is_some() as int + self.published.is_some() as int == 1
         &&& (self.refused matches Some(r) ==> r.flag() == core.claim_flag()
             && r.cell() == core.claim_cell() && r.attempted(before, after))
@@ -252,7 +324,7 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
             read.published_view() == if let Some(pr) = published { Some(pr.1@.4) } else { None },
             read.item() == if let Some(pr) = published { Some(pr.1@.3) } else { None },
     {
-        Self { refused: None, vacant, published }
+        Self { refused: None, vacant, published, sp_empty: None, sp_hit: None }
     }
 
 
@@ -261,11 +333,21 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
     )
         ensures
             self.valid_observation(consumer, before, after) ==> self.issued_for(consumer, before, after),
-            self.unavailable() == self.vacant.is_some(),
+            self.valid_spsc(consumer, before, after) ==> self.spsc_observed(
+                consumer, before, after, if let Some(hit) = self.sp_hit { Some(hit.item()) } else { None },
+            ),
+            self.published_view() == if let Some(entry) = self.published { Some(entry.1@.4) }
+                else if let Some(hit) = self.sp_hit { Some(hit.published_view()) }
+                else { None },
+            self.unavailable() == (self.vacant.is_some() || self.sp_empty.is_some()),
             self.busy() == self.refused.is_some(),
-            self.item() == if let Some(entry) = self.published { Some(entry.1@.3) } else { None },
+            self.item() == if let Some(entry) = self.published { Some(entry.1@.3) }
+                else if let Some(hit) = self.sp_hit { Some(hit.item()) }
+                else { None },
             self.position() == if let Some(read) = self.vacant { Some(read.position()) }
                 else if let Some(entry) = self.published { Some(entry.1@.0) }
+                else if let Some(empty) = self.sp_empty { Some(empty.ticket()) }
+                else if let Some(hit) = self.sp_hit { Some(hit.ticket()) }
                 else { None },
     {}
 }
