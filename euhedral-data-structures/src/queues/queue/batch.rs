@@ -353,11 +353,12 @@ impl QueuedBatch {
             }
             let item = {
                 proof_with! {
-                    Tracked(view) => (
+                    Tracked(view), Tracked(None) => (
                         Tracked(poll_receipt),
                         Tracked(poll_empty),
                         Tracked(poll_mp_deq),
                         Tracked(poll_mp_head),
+                        _,
                     )
                 }
                 consumer.poll()

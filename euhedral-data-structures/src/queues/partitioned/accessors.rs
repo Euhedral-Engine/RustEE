@@ -684,6 +684,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 IteratorSpec::remaining(&iter) == configured.skip(lookups.len() as int).as_ref(),
                 self.consumer_partitions() == configured,
                 self.consumers@ == configured,
+                forall |i: int| 0 <= i < configured.len() ==> (#[trigger] configured[i]).permits_shared(None),
                 callback == Some(look),
                 forall|value: &T| #[trigger] call_requires(look, (value,)),
                 forall|i: int| 0 <= i < lookups.len() ==>
@@ -948,7 +949,9 @@ fn clear_partition_set<T, S: SlotStorage<T>>(
     consumers: &[Consumer<T, Multi, S>],
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
 ) -> ((cleared, observation, receipt): SetCleared<T, S>)
-    requires old(history).handles() == consumers@,
+    requires
+        old(history).handles() == consumers@,
+        forall |i: int| 0 <= i < consumers@.len() ==> (#[trigger] consumers@[i]).permits_shared(None),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::ClearAll {
@@ -961,7 +964,7 @@ fn clear_partition_set<T, S: SlotStorage<T>>(
         receipt@.backs_all(consumers@, cleared, observation@),
 {
     let ghost target = (history.identity(), history.events().len(), true);
-    let (cleared, Ghost(actions), Tracked(mut receipt)) = clear_all(consumers, Ghost(Some(target)));
+    let (cleared, Ghost(actions), Tracked(mut receipt)) = clear_all(consumers, Ghost(Some(target)), Tracked(None));
     proof { history.append_clear_all(cleared, actions, &mut receipt); }
     (cleared, Ghost(actions), Tracked(receipt))
 }
@@ -976,7 +979,7 @@ fn clear_multi<T, S: SlotStorage<T>>(
     consumer: &Consumer<T, Multi, S>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
 ) -> ((cleared, observation, receipt): SingleCleared<T, S>)
-    requires old(history).handles().contains(*consumer),
+    requires consumer.permits_shared(None), old(history).handles().contains(*consumer),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Clear {
@@ -987,7 +990,7 @@ fn clear_multi<T, S: SlotStorage<T>>(
         receipt@.backs(*consumer, cleared),
 {
     let ghost target = (history.identity(), history.events().len(), false);
-    let (cleared, _observed, Tracked(mut receipt)) = consumer.clear_single_for(Ghost(Some(target)));
+    let (cleared, _observed, Tracked(mut receipt)) = consumer.clear_single_for(Ghost(Some(target)), Tracked(None));
     proof { history.append_clear(*consumer, cleared, &mut receipt); }
     (cleared, Ghost(*consumer), Tracked(receipt))
 }

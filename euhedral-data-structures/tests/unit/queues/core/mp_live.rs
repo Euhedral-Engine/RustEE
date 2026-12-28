@@ -185,6 +185,9 @@ fn unbounded_offer_and_fill_grow_across_generations_with_peer_observer<T, S: Slo
         assert(fill_receipt.slot_position(0) < fill_receipt.slot_position(1));
         assert(fill_receipt.slot_position(1) < fill_receipt.slot_position(2));
         assert(fill_receipt.slot_position(2) < fill_receipt.slot_position(3));
+        session.fill_publication(&fill_receipt, 3, incoming[3]);
+        assert(peer_view@.contains(fill_receipt.publication_at(3)));
+        assert(fill_receipt.publication_at(3).contains(fill_receipt.started_at()));
     }
 }
 
@@ -209,10 +212,11 @@ fn bounded_offer_and_fill_preserve_item_and_suffix_on_refusal<T, S: SlotStorage<
         Queue::<T, Multi, Multi, S>::bounded_with_handles(2)
     };
     proof_decl! {
-        let tracked (session, mut budget, obs, _head, mut view) =
+        let tracked (session, mut budget, obs, head, mut view) =
             queue.start_live_mp_bounded_with_handles(2, start, &consumer);
         session.bind_producer(&queue, &producer);
         let ghost pre_offer_budget = budget.remaining();
+        let ghost before = view@;
         let tracked offer_receipt;
         let tracked fill_receipt;
     }
@@ -223,19 +227,19 @@ fn bounded_offer_and_fill_preserve_item_and_suffix_on_refusal<T, S: SlotStorage<
         }
         producer.offer(item)
     };
-    proof! {
-        match &offer_res {
-            Ok(()) => {
-                assert(offer_receipt.accepted());
-                assert(session.published_offer(&offer_receipt, item));
-                assert(budget.remaining() == pre_offer_budget - 2);
-            },
-            Err(back) => {
-                assert(!offer_receipt.accepted());
-                assert(*back == item);
-                assert(budget.remaining() == pre_offer_budget);
-            },
+    proof_decl! {
+        session.consumer_head_ready_monotonic(&head, before, view@);
+        if offer_res.is_err() {
+            session.offer_refusal_bound(
+                create_open_invariant_credit(), &head, &budget, &offer_receipt, &obs, view@,
+            );
+            assert(false);
         }
+        assert(offer_res.is_ok());
+        assert(offer_receipt.accepted());
+        assert(session.published_offer(&offer_receipt, item));
+        assert(budget.remaining() == pre_offer_budget - 2);
+        let ghost offered = view@;
     }
     let moved = {
         proof_with! {
@@ -245,9 +249,23 @@ fn bounded_offer_and_fill_preserve_item_and_suffix_on_refusal<T, S: SlotStorage<
         producer.fill(items)
     };
     proof! {
-        assert(0 <= moved <= 3);
+        session.consumer_head_ready_monotonic(&head, offered, view@);
+        if moved < 3 {
+            session.fill_refusal_bound(
+                create_open_invariant_credit(), &head, &budget, &fill_receipt, &obs, view@,
+            );
+            let ghost samples = fill_receipt.full_observation().unwrap();
+            assert(samples.0 - samples.1 == 4);
+        }
+        assert(1 <= moved <= 3);
         assert(items@ == incoming.skip(moved as int));
         assert(MpFillReceipt::<T, S>::preserves_capacity(before_items, *items));
+        if moved > 0 {
+            let ghost last = moved - 1;
+            session.fill_publication(&fill_receipt, last, incoming[last]);
+            assert(view@.contains(fill_receipt.publication_at(last)));
+            assert(fill_receipt.publication_at(last).contains(fill_receipt.started_at()));
+        }
         if moved >= 1 {
             assert(session.published_fill_at(&fill_receipt, 0, incoming[0]));
         }
@@ -273,7 +291,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<T, S>::new_growing(2, 0, false, false)
     };
     let core = &raw_core;
@@ -376,7 +394,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
     let moved_b = unsafe {
         proof_with! { Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&peer_obs),
         Tracked(&mut peer_budget), Tracked(&mut witness), Tracked(&mut peer_seen)
-        => (Tracked(peer_receipts), _, _) }
+        => (Tracked(peer_receipts), _, _, _) }
         peer.mp_fill(peer_items)
     };
     proof_decl! {
@@ -559,7 +577,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<T, S>::new_growing(2, 0, false, false)
     };
     let core = &raw_core;
@@ -627,6 +645,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
                 successor, successor_stamp, key, (Some(original), Ghost(original)), consumer_share.id(), life, seen,
             );
         let tracked mut cursor = ConsumerCursor {
+            expected: None, vacancy: None,
             head_tok: consumer_tok,
             share: Some(consumer_share),
             reader,
@@ -650,7 +669,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
         proof_with! {
             Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&obs),
             Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen)
-            => (Tracked(ev0_opt), _, Tracked(er0_opt))
+            => (Tracked(ev0_opt), _, Tracked(er0_opt), _)
         }
         core.mp_offer(x0)
     };
@@ -671,7 +690,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
         proof_with! {
             Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&obs),
             Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen)
-            => (Tracked(ev1_opt), Tracked(sb1_opt), Tracked(er1_opt))
+            => (Tracked(ev1_opt), Tracked(sb1_opt), Tracked(er1_opt), _)
         }
         core.mp_offer(x1)
     };
@@ -1116,6 +1135,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<T, S: LiveConsum
                 key, (None, Ghost(original)), consumer_share.id(), life, seen,
             );
         let tracked mut cursor = ConsumerCursor {
+            expected: None, vacancy: None,
             head_tok: consumer_tok,
             share: Some(consumer_share),
             reader,

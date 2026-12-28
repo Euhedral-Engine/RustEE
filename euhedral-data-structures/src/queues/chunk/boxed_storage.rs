@@ -312,6 +312,11 @@ pub(in crate::queues) mod spsc_ops_types {
             <S as FrontWord>::Record,
             <S as super::super::link_clear::LinkWord>::MarkerWord,
         >;
+    pub(in crate::queues) type SpscRetained<S> =
+        crate::queues::verus::publication_registry::RetainedPublication<
+            <S as FrontWord>::Record,
+            <S as super::super::link_clear::LinkWord>::MarkerWord,
+        >;
     pub(in crate::queues) use crate::queues::core::assembly::growing_protocol::{
         BoundedSpscMeta, GrowingHandoffExtra, GrowingSpscProtocol,
     };
@@ -365,6 +370,7 @@ pub(in crate::queues) mod spsc_ops_types {
     pub(in crate::queues) type SpscActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type SpscHeadCursor = PhantomData<fn()>;
     pub(in crate::queues) type SpscClaimed<S> = PhantomData<fn() -> S>;
+    pub(in crate::queues) type SpscRetained<S> = PhantomData<fn() -> S>;
     pub(in crate::queues) type GrowingSpscProtocol<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type GrowingHandoffExtra<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type SpscHandoffLoan<L> = PhantomData<fn() -> L>;

@@ -3,7 +3,7 @@
 
 #[cfg(verus_keep_ghost)]
 use super::super::consumer_claim::claim_namespace;
-use super::super::consumer_claim::{FlagRefused, FlagReleased};
+use super::super::consumer_claim::{Checkout, FlagRefused, FlagReleased};
 use super::{Consumer, Multi, SlotStorage};
 use std::mem::replace;
 pub(in crate::queues) use trusted::singleton;
@@ -203,8 +203,10 @@ impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
     }
 
     #[inline]
-    fn acquire(&mut self) -> ((attempts, refused): ClaimAttempts<T, S>)
+    fn acquire(&mut self, Tracked(extra): Tracked<Option<&Checkout>>) -> ((attempts, refused): ClaimAttempts<T, S>)
         requires old(self).valid(), old(self).count() == Some(0),
+            forall |i: int| 0 <= i < old(self).consumers().len()
+                ==> (#[trigger] old(self).consumers()[i]).permits_shared(extra),
         ensures
             final(self).valid(),
             final(self).count().is_some(),
@@ -228,12 +230,13 @@ impl<'a, T, S: SlotStorage<T>> ConsumerClaims<'a, T, S> {
                 self.count() == Some(claimed),
                 self.consumers() == consumers@,
                 consumers@ == old(self).consumers(),
+                forall |i: int| 0 <= i < consumers@.len() ==> (#[trigger] consumers@[i]).permits_shared(extra),
                 len == consumers@.len(),
                 claimed == attempts.len() <= len,
                 forall|i: int| 0 <= i < attempts.len() ==> (#[trigger] attempts[i]) == (consumers@[i], true),
             decreases len - claimed,
         {
-            let (acquired, Tracked(token), Tracked(refused)) = retain_claim(&consumers[claimed]);
+            let (acquired, Tracked(token), Tracked(refused)) = retain_claim(&consumers[claimed], Tracked(extra));
             proof { attempts = attempts.push((consumers@[claimed as int], acquired)); }
             if !acquired {
                 return (Ghost(attempts), Tracked(refused));
@@ -398,8 +401,10 @@ pub(in crate::queues) type ClearReceived<T, S> = (
 #[inline]
 pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
     consumers: &[Consumer<T, Multi, S>], Ghost(destination): Ghost<Option<ClearDestination>>,
+    Tracked(extra): Tracked<Option<&Checkout>>,
 )
     -> ((cleared, observed, receipt): ClearReceived<T, S>)
+    requires forall |i: int| 0 <= i < consumers@.len() ==> (#[trigger] consumers@[i]).permits_shared(extra),
     ensures
         destination matches Some(target) ==> receipt@.pending(target),
         clear_observed(consumers@, cleared, observed@),
@@ -407,7 +412,7 @@ pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
     opens_invariants any
 {
     let mut claims = ConsumerClaims::new(consumers);
-    let (Ghost(attempts), Tracked(refused)) = claims.acquire();
+    let (Ghost(attempts), Tracked(refused)) = claims.acquire(Tracked(extra));
     let ghost acquired = claims._tokens@.unwrap();
     let count = match &claims.prefix {
         Some(prefix) => prefix.claimed,
@@ -429,18 +434,22 @@ pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
 
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     #[inline]
-    pub(crate) fn clear_single_evidence(&self) -> ((cleared, observed, receipt): ClearReceived<T, S>)
+    pub(crate) fn clear_single_evidence(&self, Tracked(extra): Tracked<Option<&Checkout>>) -> ((cleared, observed, receipt): ClearReceived<T, S>)
+        requires self.permits_shared(extra),
         ensures
             observed@.0 == seq![(*self, cleared)],
             cleared ==> observed@.1 == seq![*self] && observed@.2 == seq![*self],
             !cleared ==> observed@.1.len() == 0 && observed@.2.len() == 0,
             receipt@.backs(*self, cleared),
     {
-        self.clear_single_for(Ghost(None))
+        self.clear_single_for(Ghost(None), Tracked(extra))
     }
 
     #[inline]
-    pub(in crate::queues) fn clear_single_for(&self, Ghost(destination): Ghost<Option<ClearDestination>>) -> ((cleared, observed, receipt): ClearReceived<T, S>)
+    pub(in crate::queues) fn clear_single_for(
+        &self, Ghost(destination): Ghost<Option<ClearDestination>>, Tracked(extra): Tracked<Option<&Checkout>>,
+    ) -> ((cleared, observed, receipt): ClearReceived<T, S>)
+        requires self.permits_shared(extra),
         ensures
             destination matches Some(target) ==> receipt@.pending(target),
             observed@.0 == seq![(*self, cleared)],
@@ -450,7 +459,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     {
         let consumers = singleton(self);
         proof { assert(consumers@ =~= seq![*self]); }
-        clear_all(consumers, Ghost(destination))
+        clear_all(consumers, Ghost(destination), Tracked(extra))
     }
 }
 
@@ -462,7 +471,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// ends the drain and leaves later items queued.
     /// Returns false without draining if a consumer is active.
     #[verus_spec(cleared =>
-        with -> evidence: (Ghost<ClearObservation<Self>>, Tracked<ClearReceipt<T, S>>)
+        with Tracked(extra): Tracked<Option<&Checkout>> -> evidence: (Ghost<ClearObservation<Self>>, Tracked<ClearReceipt<T, S>>)
+        requires self.permits_shared(extra),
         ensures
             evidence.0@.0 == seq![(*self, cleared)],
             cleared ==> evidence.0@.1 == seq![*self] && evidence.0@.2 == seq![*self],
@@ -471,7 +481,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     )]
     #[inline]
     pub fn clear(&self) -> bool {
-        let (cleared, _observed, _receipt) = self.clear_single_evidence();
+        let (cleared, _observed, _receipt) =
+            verus_exec_expr! { self.clear_single_evidence(Tracked(extra)) };
         proof_with! { |= (_observed, _receipt) }
         cleared
     }

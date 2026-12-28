@@ -2,7 +2,10 @@
 //! Custody of the bounded single producer's writer and entry cache.
 
 use super::bounded_physical::live::PhysicalWriter;
-use crate::queues::sp_access::verus::EntryCache;
+use super::bounded_reuse_view::covers_head_message;
+use super::sp_credit::represents;
+use crate::queues::sp_access::verus::{EntryCache, HeadFloor, HeadRight};
+use euhedral_weak_memory::atomic_weak::{LoadData, load_acquire};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
 use vstd::cell::CellId;
 use vstd::prelude::*;
@@ -107,10 +110,43 @@ impl WriterState {
     }
 }
 
+/// The acquire that found the current window exhausted.
+pub(in crate::queues) tracked struct SpscRefusal {
+    pub(in crate::queues) ghost observed: (HeadRight, HeadFloor, LoadData),
+    pub(in crate::queues) ghost wire: i64,
+    pub(in crate::queues) ghost before: ThreadView,
+}
+
+impl SpscRefusal {
+    #[verifier::opaque]
+    pub(in crate::queues) open spec fn read_at(
+        self, head: CellId,
+    ) -> bool {
+        let (history, floor, read) = self.observed;
+        &&& history.valid()
+        &&& history.word().loc() == head
+        &&& floor.stamp == read.timestamp
+        &&& covers_head_message(history, floor)
+        &&& represents(self.wire, floor.position)
+        &&& load_acquire(history.word(), self.before, floor.seen, self.wire, read.timestamp, read.message_view)
+    }
+
+    pub(in crate::queues) open spec fn full(
+        self, head: CellId, tail: int, capacity: Option<u64>, start: ThreadView, end: ThreadView,
+    ) -> bool {
+        &&& capacity matches Some(size)
+        &&& self.observed.1.position + 2 * size as int == tail
+        &&& self.read_at(head)
+        &&& self.before.contains(start)
+        &&& end.contains(self.observed.1.seen)
+    }
+}
+
 pub(in crate::queues) tracked struct WriterLease {
     ghost flag: Loc,
     ghost stamp: nat,
     tracked progress: WriterState,
+    tracked refusal: Option<SpscRefusal>,
 }
 
 impl WriterLease {
@@ -129,7 +165,20 @@ impl WriterLease {
         requires state.valid(),
         ensures lease.matches(flag, stamp), lease.progress() == state,
     {
-        Self { flag, stamp, progress: state }
+        Self::finish(flag, stamp, state, None)
+    }
+
+    pub(in crate::queues) closed spec fn refusal(self) -> Option<SpscRefusal> {
+        self.refusal
+    }
+
+    pub(in crate::queues) proof fn finish(
+        flag: Loc, stamp: nat, tracked state: WriterState, tracked refusal: Option<SpscRefusal>,
+    ) -> (tracked lease: Self)
+        requires state.valid(),
+        ensures lease.matches(flag, stamp), lease.progress() == state, lease.refusal() == refusal,
+    {
+        Self { flag, stamp, progress: state, refusal }
     }
 
     pub(in crate::queues) proof fn valid_progress(&self, flag: Loc, stamp: nat)

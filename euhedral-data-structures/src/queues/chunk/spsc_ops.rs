@@ -960,6 +960,8 @@ pub(in crate::queues) trait SpscSlotSpec<T>: sealed::Sealed + returned::Payload<
             entry.claim.record().cell == entry.point.loc(),
             Self::item(entry.claim.record().payload) == Self::spsc_readable_item(entry.readable),
             (!entry.was_republished ==> entry.claim.record().message == entry.message),
+            entry.message.message.contains(entry.claim.record().message.message),
+            entry.claim.ready(entry.message.message),
             (Self::spsc_payload_word())(entry.message.word),
             entry.message.word != Self::link_vacancy(),
             front_history(entry.point, entry.empty_stamp, Self::link_vacancy(), Some(entry.message)),

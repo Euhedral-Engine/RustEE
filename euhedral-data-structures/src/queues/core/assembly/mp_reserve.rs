@@ -18,18 +18,18 @@ use crate::queues::chunk::vacancy::{live_accepts, live_required_view};
 use crate::queues::queue_utils::{MAX_SIZE, RESIZING};
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    CycleBudgetTok, budget_count, budget_id,
+    CycleBudgetTok, budget_count, budget_id, obs_floor,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
-    CycleObserver, LiveBatch, LiveSample, LiveShared, LiveWitness, witness_id,
+    CycleObserver, FullSample, LiveBatch, LiveSample, LiveShared, LiveWitness, witness_id,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::observations::{self, StartBound, TailRead};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::chunk_window::RingInvariant;
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::sp_credit::represents;
+use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
@@ -253,6 +253,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Tracked<Option<LiveBatch<T, S>>>,
                 Tracked<Option<StartBound>>,
                 Tracked<Option<TailRead>>,
+                Tracked<Option<FullSample>>,
             )
         requires
             self.live_mp_ready(shared, ring),
@@ -260,6 +261,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             shared.constant().observer_ready(*obs, old(view)@),
             shared.constant().sample_ready(sample, *obs, old(view)@),
             old(view)@.contains(call_start_view),
+            sample.tail.1@.0.observation().seen.contains(call_start_view),
+            sample.tail.1@.1 - obs_floor(obs.token) < TICKET_PERIOD,
             call_start_view.contains(shared.constant().base),
             budget_id(*old(budget)) == shared.constant().cycle.id(),
             budget_count(*old(budget)) >= INCREMENT as nat,
@@ -303,6 +306,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& er.1@.1 == sample.tail.1@.1 + RESIZING
                 },
                 RenewOutcome::Full => {
+                    &&& out.4@ matches Some(full)
+                    &&& full.issued(shared.constant(), *obs, call_start_view, final(view)@)
+                    &&& full.tail == sample.tail
                     &&& out.0@.is_none() && out.1@.is_none() && out.2@.is_none() && out.3@.is_none()
                     &&& shared.constant().words.bounded()
                     &&& budget_count(*final(budget)) == budget_count(*old(budget))
@@ -330,9 +336,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         };
         proof_decl! {
             let ghost after_head = view@;
-            ThreadView::contains_trans(after_head, start_view, sample.epoch.1@.0.observation().seen);
             ThreadView::contains_trans(after_head, start_view, sample.chunk.1@.2);
             ThreadView::contains_trans(after_head, start_view, call_start_view);
+            ThreadView::contains_trans(after_head, start_view, sample.epoch.1@.0.observation().seen);
+            ThreadView::contains_trans(after_head, sample.epoch.1@.0.observation().seen, sample.tail.1@.0.observation().seen);
         }
         let used = mp_used(tail, head);
         let window = padded_get(&self.config).window();
@@ -346,12 +353,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 if !full {
                     // Another producer advanced tail before the consumer passed this sample.
                     return {
-                        proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Tracked(None)) }
+                        proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Tracked(None), Tracked(None)) }
                         RenewOutcome::Retry
                     };
                 }
+                proof_decl! {
+                    let tracked refusal = FullSample { tail: sample.tail, head: head_read };
+                }
                 return {
-                    proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Tracked(None)) }
+                    proof_with! {
+                        |= (Tracked(None), Tracked(None), Tracked(None), Tracked(None), Tracked(Some(refusal)))
+                    }
                     RenewOutcome::Full
                 };
             }
@@ -370,13 +382,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             } {
                 proof_decl! { ThreadView::contains_trans(view@, after_head, start_view); }
                 return {
-                    proof_with! { |= (Tracked(None), Tracked(batch_opt), Tracked(sb_opt), Tracked(end_read_opt)) }
+                    proof_with! { |= (Tracked(None), Tracked(batch_opt), Tracked(sb_opt), Tracked(end_read_opt), Tracked(None)) }
                     RenewOutcome::Resized(next_chunk, tail)
                 };
             }
             proof_decl! { ThreadView::contains_trans(view@, after_head, start_view); }
             return {
-                proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Tracked(None)) }
+                proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Tracked(None), Tracked(None)) }
                 RenewOutcome::Retry
             };
         }
@@ -390,7 +402,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         proof_decl! { ThreadView::contains_trans(view@, after_head, start_view); }
         if refresh.is_err() {
             return {
-                proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Tracked(None)) }
+                proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Tracked(None), Tracked(None)) }
                 RenewOutcome::Retry
             };
         }
@@ -402,7 +414,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ThreadView::contains_refl(view@);
             let tracked refreshed = LiveSample { tail: tail_read, epoch: er, chunk: chunk_read };
         }
-        proof_with! { |= (Tracked(Some(refreshed)), Tracked(None), Tracked(None), Tracked(None)) }
+        proof_with! { |= (Tracked(Some(refreshed)), Tracked(None), Tracked(None), Tracked(None), Tracked(None)) }
         RenewOutcome::Renewed(next_epoch)
     }
 
@@ -509,6 +521,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Tracked<Option<LiveBatch<T, S>>>,
                 Tracked<Option<StartBound>>,
                 Tracked<Option<TailRead>>,
+                Tracked<Option<FullSample>>,
             )
         requires
             self.live_mp_ready(shared, ring),
@@ -533,6 +546,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let sb = out.1@.unwrap();
                     let er = out.2@.unwrap();
                     &&& out.0@.is_some() && out.1@.is_some() && out.2@.is_some()
+                    &&& out.3@.is_none()
                     &&& 0 < count <= wanted && count % 2 == 0
                     &&& (SINGLE ==> count == INCREMENT)
                     &&& budget_count(*final(budget)) == budget_count(*old(budget)) - count as nat
@@ -549,6 +563,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& b.0.interval().3 - RESIZING <= er.1@.1 <= b.0.interval().3
                 },
                 Reservation::Full => {
+                    &&& out.3@ matches Some(full)
+                    &&& full.issued(shared.constant(), *obs, old(view)@, final(view)@)
+                    &&& (after_tail matches Some(pr) ==> pr.1@.1 <= full.tail.1@.1)
                     &&& out.0@.is_none() && out.1@.is_none() && out.2@.is_none()
                     &&& shared.constant().words.bounded()
                     &&& budget_count(*final(budget)) == budget_count(*old(budget))
@@ -616,6 +633,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             };
             proof_decl! {
                 let tracked mut sample = sample_opt.tracked_unwrap();
+                ThreadView::contains_trans(sample.tail.1@.0.observation().seen, iter_view, start_view);
             }
             // The CAS below checks that the sampled ticket still owns the chunk.
             let mut limit = epoch;
@@ -626,11 +644,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let tracked resized_batch;
                     let tracked resized_sb;
                     let tracked resized_end;
+                    let tracked refusal;
                 }
                 let outcome = unsafe {
                     proof_with! { Tracked(shared), Tracked(ring), Tracked(obs), Tracked(&mut *budget),
                     Tracked(&mut *witness), Tracked(sample), Ghost(start_view), Tracked(&mut *view)
-                    => (Tracked(renewed_sample), Tracked(resized_batch), Tracked(resized_sb), Tracked(resized_end)) }
+                    => (Tracked(renewed_sample), Tracked(resized_batch), Tracked(resized_sb), Tracked(resized_end), Tracked(refusal)) }
                     self.mp_try_renew_or_refuse(tail, epoch, chunk)
                 };
                 proof_decl! {
@@ -646,7 +665,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     }
                     RenewOutcome::Resized(next_chunk, reserved_tail) => {
                         return {
-                            proof_with! { |= (Tracked(resized_batch), Tracked(resized_sb), Tracked(resized_end)) }
+                            proof_with! { |= (Tracked(resized_batch), Tracked(resized_sb), Tracked(resized_end), Tracked(None)) }
                             Reservation::Reserved {
                                 chunk: next_chunk,
                                 tail: reserved_tail,
@@ -656,7 +675,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     }
                     RenewOutcome::Full => {
                         return {
-                            proof_with! { |= (Tracked(None), Tracked(None), Tracked(None)) }
+                            proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Tracked(refusal)) }
                             Reservation::Full
                         };
                     }
@@ -686,7 +705,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
             if let Some((chunk, tail, count)) = claimed {
                 return {
-                    proof_with! { |= (Tracked(claim_batch), Tracked(claim_sb), Tracked(claim_end)) }
+                    proof_with! { |= (Tracked(claim_batch), Tracked(claim_sb), Tracked(claim_end), Tracked(None)) }
                     Reservation::Reserved { chunk, tail, count }
                 };
             }
@@ -712,6 +731,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Tracked<Option<Published<S, Chunk<T, S>>>>,
                 Tracked<Option<StartBound>>,
                 Tracked<Option<TailRead>>,
+                Tracked<Option<FullSample>>,
             )
         requires
             self.live_mp_ready(shared, ring),
@@ -729,6 +749,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             out.0@.is_some() == result.is_ok(),
             out.1@.is_some() == result.is_ok(),
             out.2@.is_some() == result.is_ok(),
+            out.3@.is_some() == result.is_err(),
+            out.3@ matches Some(full) ==> full.issued(shared.constant(), *obs, old(view)@, final(view)@),
             match result {
                 Ok(()) => {
                     let sent = out.0@.unwrap();
@@ -767,11 +789,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked batch_opt;
             let tracked sb_opt;
             let tracked end_read_opt;
+            let tracked refusal;
         }
         let reserved = unsafe {
             proof_with! { Tracked(shared), Tracked(ring), Tracked(obs), Tracked(None),
             Tracked(&mut *budget), Tracked(&mut *witness), Tracked(&mut *view)
-            => (Tracked(batch_opt), Tracked(sb_opt), Tracked(end_read_opt)) }
+            => (Tracked(batch_opt), Tracked(sb_opt), Tracked(end_read_opt), Tracked(refusal)) }
             self.mp_reserve::<true>(INCREMENT)
         };
         match reserved {
@@ -792,11 +815,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         ThreadView::contains_trans(view@, after_reserve, obs.anchor.unwrap().1@.0.observation().seen);
                     }
                 }
-                proof_with! { |= (Tracked(Some(sent)), Tracked(sb_opt), Tracked(end_read_opt)) }
+                proof_with! { |= (Tracked(Some(sent)), Tracked(sb_opt), Tracked(end_read_opt), Tracked(None)) }
                 result
             }
             Reservation::Full => {
-                proof_with! { |= (Tracked(None), Tracked(None), Tracked(None)) }
+                proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Tracked(refusal)) }
                 Err(item)
             }
         }
@@ -820,6 +843,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Tracked<Map<int, Published<S, Chunk<T, S>>>>,
                 Tracked<Option<StartBound>>,
                 Tracked<Option<TailRead>>,
+                Tracked<Option<FullSample>>,
             )
         requires
             self.live_mp_ready(shared, ring),
@@ -834,6 +858,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             shared.constant().observer_ready(*obs, final(view)@),
             budget_id(*final(budget)) == shared.constant().cycle.id(),
             0 <= moved <= old(items)@.len(),
+            out.3@.is_some() == (moved < old(items)@.len()),
+            out.3@ matches Some(full) ==> {
+                &&& full.issued(shared.constant(), *obs, old(view)@, final(view)@)
+                &&& (out.2@ matches Some(er) ==> er.1@.1 <= full.tail.1@.1)
+            },
             !shared.constant().words.bounded() ==> moved == old(items)@.len(),
             final(items)@ == old(items)@.skip(moved as int),
             allocated_capacity(*final(items)) == allocated_capacity(*old(items)),
@@ -849,6 +878,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& sent.auth.0.1@.0 == p
                 &&& sent.auth.0.1@.3 == old(items)@[i]
                 &&& final(view)@.contains(sent.auth.0.1@.4)
+                &&& sent.auth.0.1@.4.contains(old(view)@)
                 &&& sent.auth.1.instance_id() == shared.constant().pub_slots.id()
                 &&& sent.auth.1.element() == p
             },
@@ -872,7 +902,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         if items.is_empty() {
             proof! { assert(old(items)@.skip(0) =~= old(items)@); }
             return {
-                proof_with! { |= (Tracked(Map::tracked_empty()), Tracked(None), Tracked(None)) }
+                proof_with! { |= (Tracked(Map::tracked_empty()), Tracked(None), Tracked(None), Tracked(None)) }
                 0
             };
         }
@@ -887,6 +917,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let tracked mut all_receipts: Map<int, Published<S, Chunk<T, S>>> = Map::tracked_empty();
             let tracked mut first_start_bound: Option<StartBound> = None;
             let tracked mut last_tail: Option<TailRead> = None;
+            let tracked mut stopped: Option<FullSample> = None;
             let ghost mut last_end_pos: int = 0;
         }
         let mut drain = VecPrefixDrain::new(items);
@@ -939,6 +970,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& sent.auth.0.1@.0 == p
                     &&& sent.auth.0.1@.3 == incoming[i]
                     &&& view@.contains(sent.auth.0.1@.4)
+                    &&& sent.auth.0.1@.4.contains(start_view)
                     &&& sent.auth.1.instance_id() == shared.constant().pub_slots.id()
                     &&& sent.auth.1.element() == p
                     &&& 2 * p + 2 <= last_end_pos
@@ -948,8 +980,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 INCREMENT == 2, RESIZING == 1,
             invariant_except_break
                 drain.cursor() == 0 ==> view@ == start_view,
+                stopped.is_none(),
             ensures
                 !shared.constant().words.bounded() ==> drain.pending().len() == 0,
+                stopped.is_some() == (drain.pending().len() > 0),
+                stopped matches Some(full) ==> {
+                    &&& full.issued(shared.constant(), *obs, start_view, view@)
+                    &&& (last_tail matches Some(er) ==> er.1@.1 <= full.tail.1@.1)
+                },
             decreases incoming.len() - drain.cursor(),
         ))]
         while drain.remaining() > 0 {
@@ -961,6 +999,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let tracked batch_opt;
                 let tracked sb_opt;
                 let tracked end_read_opt;
+                let tracked refusal;
                 let tracked after_ref = match &last_tail {
                     Some(lt) => Some(lt),
                     None => None,
@@ -969,12 +1008,16 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let reserved = unsafe {
                 proof_with! { Tracked(shared), Tracked(ring), Tracked(obs), Tracked(after_ref),
                 Tracked(&mut *budget), Tracked(&mut *witness), Tracked(&mut *view)
-                => (Tracked(batch_opt), Tracked(sb_opt), Tracked(end_read_opt)) }
+                => (Tracked(batch_opt), Tracked(sb_opt), Tracked(end_read_opt), Tracked(refusal)) }
                 self.mp_reserve::<false>(wanted)
             };
             proof_decl! {
                 let ghost after_reserve = view@;
                 ThreadView::contains_trans(after_reserve, iter_view, start_view);
+                if let Some(full) = &refusal {
+                    ThreadView::contains_trans(full.tail.1@.0.observation().seen, iter_view, start_view);
+                }
+                stopped = refusal;
             }
             match reserved {
                 Reservation::Full => break,
@@ -1035,6 +1078,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             &&& sent.auth.0.1@.0 == p
                             &&& sent.auth.0.1@.3 == incoming[i]
                             &&& view@.contains(sent.auth.0.1@.4)
+                            &&& sent.auth.0.1@.4.contains(start_view)
                             &&& sent.auth.1.instance_id() == shared.constant().pub_slots.id()
                             &&& sent.auth.1.element() == p
                             &&& 2 * p + 2 <= last_end_pos
@@ -1047,6 +1091,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             } else {
                                 assert(batch_receipts.contains_key(i));
                                 assert(all_receipts[i] == batch_receipts[i]);
+                                ThreadView::contains_trans(batch_receipts[i].auth.0.1@.4, after_reserve, start_view);
                                 let offset = i - prev_cursor as int;
                                 let p = batch_start / 2 + offset;
                                 assert(published_pos(batch_receipts[i]) == p);
@@ -1088,7 +1133,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         let taken = drain.taken();
         drain.close();
-        proof_with! { |= (Tracked(all_receipts), Tracked(first_start_bound), Tracked(last_tail)) }
+        proof_with! { |= (Tracked(all_receipts), Tracked(first_start_bound), Tracked(last_tail), Tracked(stopped)) }
         taken
     }
 }

@@ -66,6 +66,7 @@ pub(in crate::queues) mod erased_queue_types {
     pub(in crate::queues) use super::queue::role_types::{
         McBatchState as ErasedMcBatchState, RawMpSinkAttachment as MpSinkAttachment,
     };
+    pub(in crate::queues) use super::queue::sink::TransferBound;
     pub(in crate::queues) type ErasedRecyclerRing<T, S> =
         vstd::shared::Shared<super::verus::chunk_window::RingInvariant<super::chunk::Chunk<T, S>>>;
     pub(in crate::queues) type ErasedCoreMpProtocol<T, S> =
@@ -99,7 +100,8 @@ pub(in crate::queues) mod erased_queue_types {
     use core::marker::PhantomData;
 
     pub(in crate::queues) type UnifiedActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
-    pub(in crate::queues) type ErasedMcBatchState = ();
+    pub(in crate::queues) type ErasedMcBatchState<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type TransferBound<'a, T, S> = PhantomData<(&'a (), fn() -> (T, S))>;
     pub(in crate::queues) type MpSinkAttachment<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedRecyclerRing<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedCoreMpProtocol<T, S> = PhantomData<fn() -> (T, S)>;
@@ -118,7 +120,7 @@ pub(in crate::queues) mod erased_queue_types {
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 pub use consumer_claim::{
-    Checkout, FlagRefused, FlagReleased, claim_namespace as consumer_claim_namespace,
+    Checkout, FlagRefused, FlagReleased, McIdle, claim_namespace as consumer_claim_namespace,
 };
 pub use partitioned::{
     Dispatch, DispatchHistory, PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue,
@@ -131,6 +133,8 @@ pub use partitioned::{PartitionedMpAccess, PartitionedMpHeads};
 pub use plain_queue::PlainQueue;
 #[cfg(verus_keep_ghost)]
 pub use queue::consumer_claims::ClearReceipt;
+#[cfg(verus_keep_ghost)]
+pub use queue::{MpPublications, MpRead};
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/actual_arc_role_control.rs"]
 mod actual_arc_role_control;
@@ -160,10 +164,11 @@ pub use queue::role_types::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt, SpscConsumeTrace,
     SpscDequeue, SpscDrainTrace, SpscEmptyFront, SpscEnqueue, SpscInspectTrace, SpscPeek,
+    SpscRollback,
 };
 #[cfg(verus_keep_ghost)]
 pub use queue::sink::{
-    SinkPush, SinkSpec, TransferTrace, mp_producer_transfer_published_views,
+    SinkPush, SinkSpec, TransferBound, TransferTrace, mp_producer_transfer_published_views,
     mp_producer_transfer_publishes, plain_queue_transfer_appends, producer_transfer_advances,
     producer_transfer_published_views, sink_has_budget, sink_transferred, sink_transferred_from,
     vec_deque_transfer_appends, vec_transfer_appends,
@@ -199,6 +204,11 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
         crate::queues::chunk::Chunk<u64, crate::queues::chunk::TaggedSlot<u64>>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::queue::role_types::batch_state::McBatchState<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::consumer_claim::McIdle as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::BoundedStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,

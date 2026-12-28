@@ -372,9 +372,9 @@ fn the_parked_front_and_the_later_chunk_reach_cleanup<T, S: SingleFinal<T>>(
         let tracked writer;
     }
     let mut core = {
-        proof_with! { Ghost(false), Ghost(true), Ghost(false) =>
+        proof_with! { Ghost(false), Ghost(true), Ghost(false), Ghost(false) =>
             (Tracked(producer), Tracked(writer_view), Tracked(consumer), Tracked(reader_view),
-             Tracked(reader), Tracked(writer), _, _, _)
+             Tracked(reader), Tracked(writer), _, _, _, _)
         }
         Core::<T, S>::new_growing(2, 0, true, true)
     };
@@ -395,17 +395,17 @@ fn the_parked_front_and_the_later_chunk_reach_cleanup<T, S: SingleFinal<T>>(
     // SAFETY: The initial producer role and its successive writer states
     // authorize exactly these three calls. The consumer has not run yet.
     let _one = unsafe {
-        proof_with! { Tracked(state), Tracked(role), Tracked(&mut writer_view) => (Tracked(w1), Tracked(p1), Tracked(sent)) }
+        proof_with! { Tracked(state), Tracked(role), Tracked(&mut writer_view) => (Tracked(w1), Tracked(p1), Tracked(sent), _) }
         core.sp_offer(first)
     };
     // SAFETY: The preceding call returned the same producer role.
     let _two = unsafe {
-        proof_with! { Tracked(w1), Tracked(p1), Tracked(&mut writer_view) => (Tracked(w2), Tracked(p2), _) }
+        proof_with! { Tracked(w1), Tracked(p1), Tracked(&mut writer_view) => (Tracked(w2), Tracked(p2), _, _) }
         core.sp_offer(second)
     };
     // SAFETY: The preceding call returned the same producer role.
     let _three = unsafe {
-        proof_with! { Tracked(w2), Tracked(p2), Tracked(&mut writer_view) => (Tracked(w3), _, _) }
+        proof_with! { Tracked(w2), Tracked(p2), Tracked(&mut writer_view) => (Tracked(w3), _, _, _) }
         core.sp_offer(third)
     };
     proof_decl! {

@@ -45,6 +45,13 @@ before entry and credit reuse afterward.
   the exact credit for its Acquire sample. A positive result publishes
   the calculated epoch and keeps the accepted sample as its next
   origin. A refusal leaves the epoch and cached origin intact.
+- A failed bounded offer and a short fill retain the acquired head and
+  the writer's logical tail. Their distance is twice the requested
+  capacity, even if the ring has extra slots. Space may become available
+  after the sample. A successful offer or a complete fill clears the
+  previous refusal. The [bounded client](../../tests/unit/queues/spsc_producer.rs)
+  borrows both handles to prove the accepted prefix and the exact suffix
+  left with the caller.
 - Initialization binds the producer's tail and epoch histories to the
   queue's head and configured window. The producer reads the latest
   tail and epoch writes when its view covers both timestamps. A

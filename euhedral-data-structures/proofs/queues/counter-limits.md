@@ -21,17 +21,39 @@ OS preemption is extremely unlikely to delay its CAS for centuries.
 A read can already be stale, so the proof counts advances from the
 observed write instead of timing the pause.
 
-The [reservation proof](multi-producer-resize.md) and the stationary bounded
-multi-producer protocol (`src/queues/verus/bounded_mp/`) rely on these
-per-observation bounds, discharged at the exact executable atomic operations in
-[counter_limits.rs](../../src/queues/sp_access/native/counter_limits.rs):
-`load_tail_obs`, `load_epoch_obs`, and `load_head_obs` mint linear tracked
-observation tokens (`LiveTailObs`, `LiveEpochObs`, and `LiveHeadObs`, with no
-`Copy`, `Clone`, or `proof` constructors), and `tail_cas_no_wrap`,
-`epoch_renewal_cas_no_wrap`, and `bounded_refusal_head_no_wrap` consume those
-tokens by value under same-queue `coherent`, `head_covered`,
-`tail_step_bounded`, and `epoch_grounded` premises. The queue does not enforce
-these bounds at runtime. Safe operation outside the bounds remains unproved.
+The [live reservation protocol](multi-producer-resize.md) uses
+[shared samples](../../src/queues/sp_access/native/shared_sample.rs) and
+[atomic updates](../../src/queues/sp_access/native/live_ops.rs). Its
+[cycle budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
+limits the distance between the tail and the oldest active observer.
+The proof accounts for the window as well as outstanding reservations.
+Advancing the observation floor returns credit.
+
+The separate [stationary bounded protocol](../../src/queues/sp_access/native/bounded_mp.rs)
+uses six [trusted wrappers](../../src/queues/sp_access/native/counter_limits.rs).
+The loads of tail, epoch and head each return a linear observation token.
+The tail CAS, epoch renewal CAS and refusal check consume the corresponding
+tokens. Their contracts assume the distance limits at those operations
+under the same queue's history conditions. Neither protocol adds a
+runtime check for these limits. Behavior beyond them remains unproved.
+
+## Signed wrap with a live predecessor
+
+A [verified caller](../../tests/unit/mpmc_consumer_client.rs) starts with a
+two-slot growing queue, a multi-producer handle and a single consumer.
+Induction on successful offers and polls reaches the last even positive
+head ticket. Each iteration leaves one published item in the queue.
+The caller retains the remaining counter credit throughout.
+
+The producer publishes a second copy of the same value. The two
+positions together exceed the chunk window. A head renewal cannot grant
+that much space while the original item remains first. The
+[generation proof](../../src/queues/sp_access/verus/multi_producer/live.rs)
+uses the actual publication records and the active epoch to establish
+that the second generation is later. Peek leaves the first position
+intact. The two polls authenticate their respective generation and
+position as the signed head moves from `i64::MAX - 1` to `i64::MIN`
+and then `i64::MIN + 2`. A final poll finds the next position empty.
 
 ## Observed head distance
 
@@ -74,11 +96,20 @@ The checked comparison establishes `T - H >= W` and a residue of `W`
 modulo `P`. If the backward distance is below `P`, then `T - H = W`.
 An observed distance above `W` retries. Refusal performs no CAS, so the
 two CAS recurrence bounds cannot establish this read-distance condition.
-The whole-queue proof still needs to bound the backward distance. The
-producer may refuse when its observations show no free slot. A consumer
-can be publishing newly freed space or can advance after the sample.
-The observations need not witness a simultaneous full state during the
-call. They do not establish when a previous head advance becomes visible.
+The [live queue protocol](../../src/queues/sp_access/verus/multi_producer/live.rs)
+uses the observer's lower bound on the sampled head and its limit on
+tail advances. These bounds exclude a backward distance of a full
+period. The [refusal path](../../src/queues/core/assembly/mp_reserve.rs)
+keeps both sampled writes and their views. The
+[public receipts](../../src/queues/queue/role_types/multi_producer/session.rs)
+therefore give the exact distance `W` on a bounded offer refusal or the
+stop that ends a short fill. This argument assumes the stated limits for
+each observation. It gives no bound on the lifetime of the queue.
+
+A producer can refuse while a consumer is publishing free space.
+The consumer may also advance after the sample. The observations do
+not establish that the queue remained full or when a head advance
+became visible to another thread.
 
 ## Storage and head visibility
 

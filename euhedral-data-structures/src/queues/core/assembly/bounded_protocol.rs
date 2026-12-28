@@ -794,6 +794,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             },
             (!attach && producer.is_some()) ==> start.reader_authority().is_none(),
         ensures
+            final(self).shared_consumption() == old(self).shared_consumption(),
+            final(self).mc_lock_spec() == old(self).mc_lock_spec(),
             final(self).starts_with_handles(capacity, attach, prepared@.0),
             !attach ==> prepared@.0.detached.unwrap().has_unpacked_slots() == producer.is_none(),
             attach && S::parking_id(final(self).bounded_state()).is_some()

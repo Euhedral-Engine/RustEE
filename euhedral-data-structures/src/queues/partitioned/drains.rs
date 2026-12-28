@@ -180,7 +180,9 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
 
     #[verifier::prophetic]
     closed spec fn ready(&self) -> bool {
-        callbacks_ready::<T, C, F>(self.consume, self.stop)
+        &&& forall |i: int| 0 <= i < self.consumers@.len() ==>
+            (#[trigger] self.consumers@[i]).permits_shared(None)
+        &&& callbacks_ready::<T, C, F>(self.consume, self.stop)
     }
 
     #[inline]

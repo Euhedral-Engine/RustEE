@@ -12,7 +12,7 @@ use super::chunk::{Chunk, ChunkPool, SlotStorage, TaggedSlot};
 use super::consumer_claim::{self, ConsumerLock, QueueClaim};
 #[cfg(verus_keep_ghost)]
 use super::consumer_claim::{
-    ConsumerRight, FlagRefused, FlagReleased, belongs_to, claim_namespace,
+    Checkout, ConsumerRight, FlagRefused, FlagReleased, McIdle, belongs_to, claim_namespace,
 };
 use super::core_config::Config;
 use super::role_access::RoleFlags;
@@ -114,9 +114,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[inline(always)]
     #[verus_spec(acquired =>
         with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(extra): Tracked<Option<&Checkout>>,
+            Tracked(idle): Tracked<Option<McIdle>>,
             Tracked(prev_release): Tracked<Option<&FlagReleased>>
-            -> out: (Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>)
+            -> out: (Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>, Tracked<Option<Checkout>>)
         requires
+            idle.is_none() ==> self.permits_shared(extra),
+            idle matches Some(token) ==> self.mc_lock_spec().reader_role()
+                && token.valid(self.mc_lock_spec().checkout_id(), self.mc_lock_spec().release_history()),
             prev_release matches Some(rel) ==> {
                 &&& rel.flag() == self.claim_flag()
                 &&& rel.history() == self.claim_history()
@@ -124,6 +129,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& old(view)@.contains(rel.store().message_view)
             },
         ensures
+            out.2@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& acquired
+                &&& out.2@.unwrap().id() == self.mc_lock_spec().checkout_id()
+                &&& out.2@.unwrap()@.is_none()
+                &&& out.0@.unwrap().2 matches Some(lease)
+                &&& lease.physical()@.published == token.published()
+            },
             final(view)@.contains(old(view)@),
             acquired == out.0@.is_some(),
             acquired ==> (out.0@ matches Some(right) && {
@@ -143,22 +156,26 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     )
                 ))
             }),
+            acquired == out.1@.is_none(),
             !acquired ==> (out.1@ matches Some(refusal)
-                && refusal.flag() == self.claim_flag() && refusal.cell() == self.claim_cell()),
+                && refusal.flag() == self.claim_flag() && refusal.cell() == self.claim_cell()
+                && refusal.attempted(old(view)@, final(view)@)),
         opens_invariants [claim_namespace()]
         no_unwind
     )]
     pub(in crate::queues) fn try_acquire_consumer_lock_at(&self) -> bool {
         proof_decl! {
-            let tracked (shared, receipt) = self.borrow_mc_lock_parts();
+            let tracked (local, receipt) = self.borrow_mc_lock_parts();
+            let tracked shared = if local.is_some() { local } else { extra };
             let tracked right;
             let tracked refused;
+            let tracked exclusive;
         }
         let acquired = {
-            proof_with! { Tracked(view), Tracked(shared), Tracked(receipt), Tracked(prev_release) => (Tracked(right), Tracked(refused)) }
+            proof_with! { Tracked(view), Tracked(shared), Tracked(receipt), Tracked(idle), Tracked(prev_release) => (Tracked(right), Tracked(refused), Tracked(exclusive)) }
             consumer_claim::try_acquire_claim_at(self.mc_lock_ref())
         };
-        proof_with! { |= (Tracked(right), Tracked(refused)) }
+        proof_with! { |= (Tracked(right), Tracked(refused), Tracked(exclusive)) }
         acquired
     }
 
@@ -168,9 +185,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         ensures
             !guard.active(),
             guard.id() == self.claim_flag(),
+            guard.checkout_id() == self.mc_lock_spec().checkout_id(),
+            guard.reader_role() == self.mc_lock_spec().reader_role(),
             guard.flag_cell() == self.claim_cell(),
             guard.namespace() == claim_namespace(),
             guard.release_history() == self.claim_history(),
+            guard.release_history() == self.mc_lock_spec().release_history(),
             self.has_mc_consumer_protocol() ==> guard.monotonic_reader(),
         opens_invariants none
         no_unwind
@@ -190,6 +210,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     )]
     #[verus_spec(guard =>
         with -> refused: Tracked<Option<FlagRefused>>
+        requires self.shared_consumption(),
         ensures
             guard is Some ==> {
                 let lock = guard.unwrap();
@@ -232,7 +253,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     )]
     #[verus_spec(result =>
         with -> outcome: (Ghost<bool>, Tracked<Option<FlagReleased>>, Tracked<Option<FlagRefused>>)
-        requires use_lock.requires(()),
+        requires self.shared_consumption(), use_lock.requires(()),
         ensures
             outcome.0@ ==> {
                 &&& call_ensures(use_lock, (), result)
@@ -288,6 +309,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         result
     }
 }
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/core/pending.rs"]
+mod pending;
 
 #[cfg(test)]
 #[path = "../../tests/unit/queues/core.rs"]
