@@ -295,15 +295,13 @@ impl<N: Linked> TakeAllStack<N> {
             let tracked retained: Option<StackAccess<'static>>;
         }
         proof! {
-            match _decision.get() {
-                Ok(reset) => {
-                    token = Some(reset);
-                    retained = None;
-                }
-                Err(owner) => {
-                    token = None;
-                    retained = Some(owner);
-                }
+            let tracked outcome = _decision.get();
+            if outcome.is_ok() {
+                token = Some(outcome.tracked_unwrap());
+                retained = None;
+            } else {
+                token = None;
+                retained = Some(outcome.tracked_unwrap_err());
             }
         }
         let decision = verus_exec_expr! { Tracked(token) };

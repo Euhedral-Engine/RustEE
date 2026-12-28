@@ -3622,6 +3622,7 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
     const LEAF: &str = "euhedral-data-structures/src/queues/chunk/retirement/slots.rs";
     const CORE_DROP: &str = "euhedral-data-structures/src/queues/core/trusted_drop.rs";
     const RECOVERY: &str = "euhedral-data-structures/src/queues/chunk/raw_owner.rs";
+    const TRAVERSAL: &str = "euhedral-data-structures/src/queues/core/storage/reclamation.rs";
     let (_, _, sources) = read_workspace();
     for (path, before, after, diagnostic) in [
         (
@@ -3789,9 +3790,27 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             CORE_DROP,
+            "unsafe { self.consumer.reclaim_remaining() };",
+            "",
+            "cleanup effects",
+        ),
+        (
+            TRAVERSAL,
             "chunk = next;",
             "std::mem::forget(_boxed); chunk = next;",
-            "cleanup effects",
+            "queue allocation traversal",
+        ),
+        (
+            TRAVERSAL,
+            "decreases order.len() - index",
+            "decreases order.len()",
+            "queue allocation traversal",
+        ),
+        (
+            TRAVERSAL,
+            "self.read_chunk()",
+            "std::ptr::null_mut()",
+            "queue allocation traversal",
         ),
         (
             RECOVERY,

@@ -116,3 +116,120 @@ unsafe fn the_first_return_stages_the_predecessor_in_the_capacity_one_recycler(
         assert(seen@.contains(events.after_entry));
     }
 }
+
+/// The real cursor, two separate boxes and the recorded relaxed store drive the native walk.
+#[verus_verify]
+fn the_final_owner_recovers_both_allocations_in_link_order() {
+    use crate::queues::chunk::raw_owner::borrow_raw;
+    use crate::queues::core::ConsumerState;
+    use crate::queues::core_config::Config;
+    use crate::queues::queue_utils::rounded_power_of_two;
+    use crate::queues::sp_access::QueueWord;
+    use vstd::arithmetic::power2::lemma_pow2_unfold;
+    use vstd::arithmetic::power2::pow2;
+
+    proof_decl! {
+        let tracked mut entry;
+        let tracked entered;
+        let tracked mut next;
+        let tracked initial;
+        let ghost empty;
+        let tracked first_view;
+        let tracked first_lease;
+        let tracked last;
+        let tracked terminal;
+        let ghost end;
+        let tracked second_view;
+        let tracked second_lease;
+    }
+    let first = {
+        proof_with! { => (Tracked(entry), Tracked(entered), _, Tracked(next), Tracked(initial), Ghost(empty)) }
+        Chunk::<u64>::new(2)
+    };
+    let config = Config::new(2);
+    proof! {
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        rounded_power_of_two(2, 1);
+        ThreadView::contains_refl(entered@);
+        assert(config.credit_window() == 2);
+    }
+    let (_, head, _) = {
+        proof_with! { Tracked(&mut entry), Tracked(entered) => (_, _, _, _) }
+        QueueWord::new_tickets(&config)
+    };
+    let first_owner = {
+        proof_with! { => Tracked(first_view) }
+        DetachedChunk::from_box(first)
+    };
+    let first_ptr = {
+        proof_with! { => Tracked(first_lease) }
+        first_owner.into_raw_parts()
+    };
+    proof_decl! { let tracked cursor; }
+    let consumer = {
+        proof_with! { => Tracked(cursor) }
+        ConsumerState::new(head, first_ptr)
+    };
+    let second = {
+        proof_with! { => (_, _, _, Tracked(last), Tracked(terminal), Ghost(end)) }
+        Chunk::<u64>::new(2)
+    };
+    let second_owner = {
+        proof_with! { => Tracked(second_view) }
+        DetachedChunk::from_box(second)
+    };
+    let second_ptr = {
+        proof_with! { => Tracked(second_lease) }
+        second_owner.into_raw_parts()
+    };
+    proof_decl! {
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        let tracked mut seen = first_view.join(initial).join(terminal);
+        let ghost prior = seen@;
+        next.get_timestamp_monotonic(prior, initial@);
+        let tracked staged;
+        let ghost write;
+    }
+    {
+        // SAFETY: The first allocation stays owned until the borrow ends.
+        let chunk = verus_exec_expr! { unsafe { borrow_raw(first_ptr, Tracked(&first_lease), Tracked(&seen)) } };
+        proof_with! {
+            Tracked(&mut next), Tracked(&mut seen), Tracked(second_lease), Tracked(second_view),
+            Tracked(None), Ghost(first_lease.chunk_value().physical_slot(1).1), Ghost(empty)
+            => (Tracked(staged), _, Ghost(write))
+        }
+        chunk.successor().stage(second_ptr);
+    }
+    proof_decl! {
+        broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+        broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+        ThreadView::contains_refl(seen@);
+        let tracked successor = staged.into_mp_lease(next, seen);
+        ThreadView::contains_trans(seen@, prior, terminal@);
+        ThreadView::contains_trans(seen@, prior, first_view@);
+        last.get_timestamp_monotonic(seen@, terminal@);
+        assert(last.hist().is_max_timestamp(end));
+        let ghost order = seq![first_ptr, second_ptr];
+        let tracked mut links = Map::tracked_empty();
+        links.tracked_insert(0int, (first_lease, next, Ghost(write.timestamp)));
+        links.tracked_insert(1int, (successor, last, Ghost(end)));
+        assert(ConsumerState::<Chunk<u64>>::remaining_chain(order, 0, links, seen@));
+        let ghost reads;
+    }
+    // SAFETY: The cursor and both complete allocation rights are held by this caller.
+    unsafe {
+        proof_with! { Tracked(cursor), Ghost(order), Tracked(links), Tracked(&mut seen) => Ghost(reads) }
+        consumer.reclaim_remaining()
+    }
+    proof! {
+        assert(reads.len() == 2);
+        assert(reads[0].0 == first_ptr && reads[0].1 == second_ptr);
+        assert(reads[0].2.timestamp == write.timestamp);
+        assert(reads[1].0 == second_ptr && reads[1].1 == ptr::null_mut::<Chunk<u64>>());
+        assert(reads[1].2.timestamp == end);
+        assert(reads[0].3.successor_location() != reads[1].3.successor_location());
+        assert(reads[0].3 == first_lease.chunk_value());
+        assert(reads[1].3 == second_lease.chunk_value());
+    }
+}

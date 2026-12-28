@@ -28,12 +28,12 @@ payload. It forgets the final secondary payload to
 avoid another destructor call. The boundary relies on Rust's unwind and
 destructor dispatch and allocates no storage on the successful path. Rust's
 panic hook still runs for caught panics. Automatic concurrent queue destruction
-uses the native chunk chain and one in-place scan per chunk. The source audit
-pins that dispatch and the native panic operations. It also
-pins that `clear_remaining` discards the remaining items before it resumes: `resume`
-requires only a caught payload, so a caller that skips the discard is refused by that
-rule, not by the proof. A disposal receipt names the value it was made for; a second,
-equal value is not told apart from it.
+follows the chunk chain and uses one in-place scan per chunk. The source
+audit pins the destructor dispatch and the native panic operations. It
+also checks that `clear_remaining` discards the remaining items before
+resuming the panic. The contract of `resume` requires only a caught
+payload. A disposal receipt records a value and cannot distinguish two
+equal values on its own.
 
 A new concurrent queue Core has a single adoption permission bound to its
 actual head-chunk cell and a fresh lifecycle location. The ordinary queue
@@ -91,6 +91,28 @@ enqueue. A receipt records a destructor invocation even if the destructor
 panicked and cleanup caught the panic. The bounded ring likewise accounts
 for each remaining lease and returns a drop receipt for a refused box.
 
+## Walking the last owner's chain
+
+The [cleanup loop](../../src/queues/core/storage/reclamation.rs) starts
+at the consumer's actual cursor. The last owner supplies the cursor
+permission, one live allocation and successor word per position, and a
+view covering all initializations and the latest successor writes. Each
+iteration removes one allocation permission. It recovers the original
+box, reads its successor with Relaxed ordering and advances to that
+address. The view excludes every earlier successor write. On normal
+return the record of reads covers the entire supplied sequence in order
+and the cursor is null. Each recovered box leaves scope before the next
+iteration.
+
+The [two-chunk caller](../../tests/unit/queues/core/raw_chunk_retirement.rs)
+allocates both chunks, creates the consumer cursor and writes the
+successor through the queue's staging operation. It checks the recorded
+addresses, the exact recovered chunks, the timestamp of the staged
+write and the final null read. The exclusive successor permissions
+also prove that different positions name different successor cells.
+Staging the successor is sufficient for this exclusive walk. An active
+consumer must first observe the corresponding link marker.
+
 ## Connection to automatic destruction
 
 `RoleFlags::withdraw_free_roles` takes the flag invariants apart and returns
@@ -99,9 +121,12 @@ view private. The checked client assumes `visible_in` for both roles.
 Withdrawal alone does not establish that the destructor sees those views.
 `teardown_bounded` uses those roles to install the terminal permissions in
 the original first chunk. The checked client scans the chunk explicitly
-and returns the empty allocation. The native `Drop for Core` path still
-needs a verified connection to role withdrawal, the scan and final
-deallocation.
+and returns the empty allocation. The native `Drop for Core` calls the
+checked walk. The source audit checks that it calls the walk after
+lifecycle retirement and that no recovered box is forgotten. Rust's
+destructor dispatch and deallocation remain native. Proving a traversal
+from final ownership does not supply the terminal slot permissions to
+each chunk's destructor.
 
 The caller must establish that both flags are free and their roles belong
 to the protocol. A parked compact claim also needs the flag and parking
