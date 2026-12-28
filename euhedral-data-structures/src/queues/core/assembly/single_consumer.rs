@@ -675,7 +675,7 @@ ghost enum DrainStep<T, F, G> {
 
 type DrainStepResult<T, F, G> = (bool, Ghost<DrainStep<T, F, G>>, Tracked<Option<SpscEmptyObs>>);
 type DrainAttemptResult<T, F, G> = (u8, Ghost<DrainStep<T, F, G>>, Tracked<Option<SpscEmptyObs>>);
-type PeekWithAttemptResult<T, R, F> = (Option<Result<R, F>>, Option<F>, Ghost<Option<T>>);
+type PeekWithAttemptResult<T, R, F> = (Option<Result<R, F>>, Option<F>, Ghost<Option<T>>, Tracked<Option<SpscEmptyObs>>);
 type TransferStepResult<T, I> = (
     bool,
     Ghost<TransferStep<T>>,
@@ -809,6 +809,7 @@ trait ScPollSlotAttempt<T, S: SlotStorage<T>> {
                     &&& res.2@ matches Some(c)
                     &&& c.registry() == core.spsc_registry_id()
                     &&& c.record().ticket == orig_pub
+                    &&& final(view)@.contains(c.record().message.message)
                     &&& S::item(c.record().payload) == res.1.unwrap()
                 })
                 &&& (core.consumer_mode() is LiveMp ==> {
@@ -930,6 +931,20 @@ trait ScPeekWithAttempt<T, S: SlotStorage<T>> {
                     && final(view)@.contains(h.meta.receipt.1@.4)
                     && h.meta.receipt.1@.0 == orig_pub
                     && h.meta.receipt.1@.3 == h.meta.item)
+            },
+            core.consumer_mode() is Spsc && (res.0 matches Some(Ok(_))) ==> {
+                &&& final(active).spsc.unwrap().held matches Some(hf)
+                &&& res.2@ == Some(S::item(hf.front.claim.record().payload))
+                &&& hf.front.claim.registry() == core.spsc_registry_id()
+                &&& hf.front.claim.record().ticket == orig_pub
+                &&& final(view)@.contains(hf.front.claim.record().message.message)
+            },
+            core.consumer_mode() is Spsc && (res.0 matches Some(Err(_))) ==> {
+                &&& res.3@ matches Some(e)
+                &&& e.registry() == core.spsc_registry_id()
+                &&& e.ticket() == orig_pub
+                &&& e.observed_from().contains(old(view)@)
+                &&& final(view)@.contains(e.observed_from())
             },
             core.consumer_mode() is LiveMp && (res.0 matches Some(Err(_))) ==> {
                 let cursor = final(active).mp.unwrap().cursor;
@@ -1189,6 +1204,7 @@ trait ScDrainSlotAttempt<T, S: SlotStorage<T>> {
                     let c = #[trigger] final(claims)[i];
                     &&& c.registry() == core.spsc_registry_id()
                     &&& c.record().ticket == orig_published + i
+                    &&& (*old(total) as int <= i ==> final(view)@.contains(c.record().message.message))
                 })
             },
             !(core.consumer_mode() is Spsc) ==> final(claims).dom().is_empty(),
@@ -1616,6 +1632,7 @@ trait ScDrainStep<T, S: SlotStorage<T>> {
                     let c = #[trigger] final(claims)[i];
                     &&& c.registry() == core.spsc_registry_id()
                     &&& c.record().ticket == orig_published + i
+                    &&& (*old(total) as int <= i ==> final(view)@.contains(c.record().message.message))
                 })
             },
             !(core.consumer_mode() is Spsc) ==> final(claims).dom().is_empty(),
@@ -2235,6 +2252,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         &&& out.0@ matches Some(c)
                         &&& c.registry() == self.spsc_registry_id()
                         &&& c.record().ticket == orig_pub
+                        &&& final(view)@.contains(c.record().message.message)
                         &&& S::item(c.record().payload) == v
                     }
                     None => {
@@ -2435,6 +2453,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                                 &&& out_claim matches Some(c)
                                 &&& c.registry() == self.spsc_registry_id()
                                 &&& c.record().ticket == orig_pub
+                                &&& view@.contains(c.record().message.message)
                                 &&& S::item(c.record().payload) == v
                             }
                             None => {
@@ -2558,6 +2577,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             }
             proof! {
                 ThreadView::contains_trans(view@, after_take, orig_view);
+                if let Some(c) = &out_claim {
+                    ThreadView::contains_trans(view@, after_take, c.record().message.message);
+                }
                 if let Some(r) = &out_mp_rcpt {
                     ThreadView::contains_trans(view@, after_take, r.1@.4);
                 }
@@ -2887,7 +2909,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(active): Tracked<&mut UnifiedActiveFront<T, S>>,
             Tracked(reader): Tracked<&mut Option<PhysicalReader>>,
             Tracked(view): Tracked<&mut ViewSeen>
-            -> observed: Ghost<Option<T>>
+            -> observed: (Ghost<Option<T>>, Tracked<Option<SpscEmptyObs>>)
         requires
             unified_consumer_active(self, *old(active), *old(reader), old(view)@, false),
             self.consumer_mode() is Spsc ==>
@@ -2898,6 +2920,20 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.consumer_mode() is BoundedMp ==> old(reader).unwrap()@.at_published_head(),
             forall |x: &T| #[trigger] call_requires(look, (x,)),
         ensures
+            self.consumer_mode() is Spsc && result.is_ok() ==> {
+                &&& final(active).spsc.unwrap().held matches Some(hf)
+                &&& observed.0@ == Some(S::item(hf.front.claim.record().payload))
+                &&& hf.front.claim.registry() == self.spsc_registry_id()
+                &&& hf.front.claim.record().ticket == old(reader).unwrap()@.published
+                &&& final(view)@.contains(hf.front.claim.record().message.message)
+            },
+            self.consumer_mode() is Spsc && result.is_err() ==> {
+                &&& observed.1@ matches Some(e)
+                &&& e.registry() == self.spsc_registry_id()
+                &&& e.ticket() == old(reader).unwrap()@.published
+                &&& e.observed_from().contains(old(view)@)
+                &&& final(view)@.contains(e.observed_from())
+            },
             self.consumer_mode() is LiveMp && result.is_err() ==> {
                 let cursor = final(active).mp.unwrap().cursor;
                 &&& cursor.vacancy matches Some(read)
@@ -2939,15 +2975,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.consumer_mode() is LiveMp && result.is_ok() ==> {
                 let front = final(active).mp.unwrap();
                 &&& front.held matches Some(h)
-                &&& observed@ == Some(h.meta.item)
+                &&& observed.0@ == Some(h.meta.item)
                 &&& h.meta.pos == front.cursor.head_tok@.gen_consumed
                 &&& observations::pub_issued(h.meta.receipt, self.mp_live_shared().constant().pub_log)
                 &&& final(view)@.contains(h.meta.receipt.1@.4)
                 &&& h.meta.receipt.1@.0 == h.meta.pos
                 &&& h.meta.receipt.1@.3 == h.meta.item
             },
-            observed@.is_some() == result.is_ok(),
-            result matches Ok(r) ==> observed@ matches Some(item)
+            observed.0@.is_some() == result.is_ok(),
+            result matches Ok(r) ==> observed.0@ matches Some(item)
                 && (exists |v: &T| *v == item && #[trigger] call_ensures(look, (v,), r)),
             result matches Err(back) ==> back == look,
         opens_invariants any
@@ -3012,6 +3048,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             let ghost slot_idx = self.slot_index(head);
             let ghost mut crossed = false;
             let ghost mut out_obs: Option<T> = None;
+            let tracked mut out_empty: Option<EmptyObservation> = None;
         }
         let mut cur_look = look;
         let result: Result<R, F>;
@@ -3024,6 +3061,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     unified_front_ticket(self, *active, *reader) == orig_pub,
                     cur_look == orig_look,
                     out_obs.is_none(),
+                    out_empty.is_none(),
                     mode is Spsc ==> {
                         let r = reader.unwrap();
                         &&& r.id() == orig_reader.unwrap().id()
@@ -3064,6 +3102,20 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     view@.contains(orig_view),
                     forall |x: &T| #[trigger] call_requires(orig_look, (x,)),
                 ensures
+                    mode is Spsc && result.is_ok() ==> {
+                        &&& active.spsc.unwrap().held matches Some(hf)
+                        &&& out_obs == Some(S::item(hf.front.claim.record().payload))
+                        &&& hf.front.claim.registry() == self.spsc_registry_id()
+                        &&& hf.front.claim.record().ticket == orig_pub
+                        &&& view@.contains(hf.front.claim.record().message.message)
+                    },
+                    mode is Spsc && result.is_err() ==> {
+                        &&& out_empty matches Some(e)
+                        &&& e.registry() == self.spsc_registry_id()
+                        &&& e.ticket() == orig_pub
+                        &&& e.observed_from().contains(orig_view)
+                        &&& view@.contains(e.observed_from())
+                    },
                     mode is LiveMp && result.is_err() ==> {
                         let cursor = active.mp.unwrap().cursor;
                         &&& cursor.vacancy matches Some(read)
@@ -3115,7 +3167,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             {
                 let ghost iter_view = view@;
                 // SAFETY: The sole consumer owns its active cursor at `head`.
-                let (done_res, retry_look, _step_obs) = unsafe {
+                let (done_res, retry_look, _step_obs, _step_empty) = unsafe {
                     Self::sc_peek_with_attempt(
                         self, head, cur_look, Tracked(&mut *active), Tracked(&mut *reader),
                         Tracked(&mut *view), Ghost(orig_pub), Ghost(crossed),
@@ -3126,7 +3178,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     ThreadView::contains_trans(view@, iter_view, orig_view);
                 }
                 if done_res.is_some() {
-                    proof { out_obs = _step_obs@; }
+                    proof {
+                        out_obs = _step_obs@;
+                        out_empty = _step_empty.get();
+                        if mode is Spsc && done_res.unwrap().is_err() {
+                            ThreadView::contains_trans(out_empty.unwrap().observed_from(), iter_view, orig_view);
+                        }
+                    }
                     result = done_res.unwrap();
                     break;
                 }
@@ -3134,7 +3192,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 proof { crossed = true; }
             }
         }
-        proof_with! { |= Ghost(out_obs) }
+        proof_with! { |= (Ghost(out_obs), Tracked(out_empty)) }
         result
     }
 
@@ -3203,6 +3261,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let c = #[trigger] out.0@[i];
                     &&& c.registry() == self.spsc_registry_id()
                     &&& c.record().ticket == orig_pub + i
+                    &&& final(view)@.contains(c.record().message.message)
                 })
             },
             !(self.consumer_mode() is Spsc) ==> out.0@.dom().is_empty(),
@@ -3402,6 +3461,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             let c = #[trigger] claims[i];
                             &&& c.registry() == self.spsc_registry_id()
                             &&& c.record().ticket == orig_pub + i
+                            &&& view@.contains(c.record().message.message)
                         })
                     },
                     !(mode is Spsc) ==> claims.dom().is_empty(),
@@ -3514,6 +3574,14 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     )
                 };
                 proof {
+                    if mode is Spsc {
+                        assert forall |i: int| 0 <= i < total as int implies
+                            view@.contains((#[trigger] claims[i]).record().message.message) by {
+                            if i < iter_total as int {
+                                ThreadView::contains_trans(view@, iter_view, claims[i].record().message.message);
+                            }
+                        };
+                    }
                     if mode is LiveMp {
                         assert forall |i: int| 0 <= i < total as int implies
                             view@.contains((#[trigger] mp_receipts[i]).1@.4) by {
@@ -3610,6 +3678,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof_decl! {
             let tracked mut out_mp_head: Option<(HeadRead, StartBound)> = None;
+            if mode is Spsc {
+                assert forall |i: int| 0 <= i < total as int implies
+                    view@.contains((#[trigger] claims[i]).record().message.message) by {
+                    ThreadView::contains_trans(view@, before_finish, claims[i].record().message.message);
+                };
+            }
             if mode is LiveMp {
                 assert forall |i: int| 0 <= i < total as int implies
                     view@.contains((#[trigger] mp_receipts[i]).1@.4) by {
@@ -4521,6 +4595,7 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
                             let c = #[trigger] claims[i];
                             &&& c.registry() == core.spsc_registry_id()
                             &&& c.record().ticket == orig_pub + i
+                            &&& (start_total as int <= i ==> view@.contains(c.record().message.message))
                         })
                     },
                     !(mode is Spsc) ==> claims.dom().is_empty(),
@@ -5063,6 +5138,10 @@ impl<T, S: SlotStorage<T>> ScPollSlotAttempt<T, S> for Core<T, S> {
                         ConsumerMode::Spsc => {
                             let tracked hf = obs.spsc.tracked_unwrap().full.tracked_unwrap();
                             let tracked reg = spsc_reg_opt.tracked_unwrap();
+                            S::spsc_parked_front_facts(
+                                iter_slots, reg.id(), reader.unwrap()@.claim.unwrap(), after_obs, hf.front,
+                            );
+                            ThreadView::contains_trans(after_obs, hf.front.message.message, hf.front.claim.record().message.message);
                             S::spsc_parked_front_claim_facts(
                                 iter_slots, reg.id(), reader.unwrap()@.claim.unwrap(), after_obs, hf.front,
                             );
@@ -5132,6 +5211,7 @@ impl<T, S: SlotStorage<T>> ScPollSlotAttempt<T, S> for Core<T, S> {
                                 cursor: cursor_out,
                                 held: None,
                             });
+                            ThreadView::contains_trans(view@, after_obs, take_out.spsc.unwrap().record().message.message);
                             out_claim_val = take_out.spsc;
                         }
                         ConsumerMode::LiveMp => {
@@ -5519,6 +5599,10 @@ impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
                             ConsumerMode::Spsc => {
                                 let tracked reg = spsc_reg_opt.tracked_unwrap();
                                 let tracked hf = spsc_hf.tracked_borrow();
+                                S::spsc_parked_front_facts(
+                                    iter_slots, reg.id(), reader.unwrap()@.claim.unwrap(), view_ref@, hf.front,
+                                );
+                                ThreadView::contains_trans(view_ref@, hf.front.message.message, hf.front.claim.record().message.message);
                                 S::spsc_parked_front_claim_facts(
                                     iter_slots, reg.id(), reader.unwrap()@.claim.unwrap(), view_ref@, hf.front,
                                 );
@@ -5612,6 +5696,11 @@ impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
                     }
                     let tracked rel_credit = create_open_invariant_credit();
                     core.release_unified_peek_loan(&mut *active, &mut *reader, &mut *view, rel_credit, true);
+                    if mode is Spsc {
+                        ThreadView::contains_trans(
+                            view@, after_obs, active.spsc.unwrap().held.unwrap().front.claim.record().message.message,
+                        );
+                    }
                     ThreadView::contains_trans(view@, after_obs, iter_view);
                     assert(*look_witness == peeked_item && call_ensures(orig_look, (look_witness,), r));
                 }
@@ -5620,6 +5709,7 @@ impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
                     Some(Ok(r)),
                     None,
                     verus_exec_expr! { Ghost(Some(peeked_item)) },
+                    verus_exec_expr! { Tracked(None) },
                 );
                 proof! {
                     let ghost done_r = out.0->Some_0->Ok_0;
@@ -5717,13 +5807,20 @@ impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
                         });
                     }
                 }
-                (None, Some(look), verus_exec_expr! { Ghost(None) })
+                (
+                    None,
+                    Some(look),
+                    verus_exec_expr! { Ghost(None) },
+                    verus_exec_expr! { Tracked(None) },
+                )
             }
             _ => {
                 proof_decl! {
                     let tracked _obs_val = _obs.get();
+                    let tracked mut out_empty: Option<EmptyObservation> = None;
                     match mode {
                         ConsumerMode::Spsc => {
+                            out_empty = _obs_val.spsc.tracked_unwrap().empty;
                             let tracked cursor_out = if !core.configuration().bounded_mode() {
                                 let tracked (head_chunk, share, marker, entry_seen, instance, give, Ghost(c_seen)) =
                                     spsc_cursor_rest.tracked_unwrap();
@@ -5756,7 +5853,12 @@ impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
                         }
                     }
                 }
-                (Some(Err(look)), None, verus_exec_expr! { Ghost(None) })
+                (
+                    Some(Err(look)),
+                    None,
+                    verus_exec_expr! { Ghost(None) },
+                    verus_exec_expr! { Tracked(out_empty) },
+                )
             }
         }
     }
@@ -6114,6 +6216,12 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
                             S::spsc_parked_front_claim_facts(
                                 iter_slots, reg.id(), reader.unwrap()@.claim.unwrap(), after_obs, hf.front,
                             );
+                            S::spsc_parked_front_facts(
+                                iter_slots, reg.id(), reader.unwrap()@.claim.unwrap(), after_obs, hf.front,
+                            );
+                            ThreadView::contains_trans(
+                                after_obs, hf.front.message.message, hf.front.claim.record().message.message,
+                            );
                             let tracked restore_credit = create_open_invariant_credit();
                             if core.configuration().bounded_mode() {
                                 S::restore_held_word_spsc(
@@ -6198,6 +6306,7 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
                             let tracked cl = take_out.spsc.tracked_unwrap();
                             assert(cl.registry() == core.spsc_registry_id());
                             assert(cl.record().ticket == orig_ticket);
+                            ThreadView::contains_trans(view@, after_obs, cl.record().message.message);
                             claims.tracked_insert(cur_total as int, cl);
                         }
                         ConsumerMode::LiveMp => {

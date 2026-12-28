@@ -45,6 +45,16 @@ impl SpscEmptyFront {
         Self { inner }
     }
 
+    /// An earlier hit at the same ticket suffices even if the writer is gone.
+    pub proof fn excludes_retained<T, S: SlotStorage<T>>(
+        tracked &self, tracked hit: &SpscRollback<T, S>,
+    )
+        requires self.registry() == hit.registry(), self.ticket() == hit.ticket(),
+        ensures !self.observed_from().contains(hit.published_view()),
+    {
+        self.inner.excludes_retained(&hit.inner);
+    }
+
     /// An empty observation at `ticket` rules out `observed_from()` covering `enq.published_view()`.
     pub proof fn excludes_published<T, S: SlotStorage<T>>(
         tracked &self,
@@ -157,7 +167,7 @@ impl<T, S: SlotStorage<T>> SpscDequeue<T, S> {
     }
 }
 
-/// The source publication retained at the front when the destination refused it.
+/// The publication observed by a shared reader or retained when a destination refused it.
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
 pub tracked struct SpscRollback<T, S: SlotStorage<T>> {
