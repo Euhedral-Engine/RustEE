@@ -153,7 +153,9 @@ fn the_arc_owned_slot_can_be_borrowed_while_its_invariant_is_closed<T: CompactPo
         permitted.covers_later(readable.stamp(), first.after, seen@);
     }
     {
-        let item = {
+        // SAFETY: The consumer handoff covers the previous clear.
+        // The acquired item and word remain on loan during this borrow.
+        let item = unsafe {
             proof_with! { Tracked(&readable), Tracked(permitted), Tracked(&*seen) }
             slot.peek_payload()
         };

@@ -408,36 +408,10 @@ pub(in crate::queues) proof fn growing_reobserve_front<R: Objective, E: Objectiv
     assert(rl.all_points()[idx] == rl.points[idx]);
     assert((key.claim_history)(rl.points[idx]) == reader@.claim.unwrap().history);
     let ghost inst = rl.instance;
-    parts.lives.tracked_insert(rgen, (rl.pack(), (Ghost((inst, rmeta@.share_id, rmeta@.marker_claim)), rl_reader)));
-    assert(parts.lives.dom() =~= orig.lives.dom());
-    assert(life_of(parts, rgen) == rl);
-    assert(parts.lives[rgen].1 == orig.lives[rgen].1);
-    let ghost wgen = parts.writer_meta@.generation;
-    assert forall |g: nat| rgen <= g < wgen implies
-        #[trigger] handoff_meta_matches(key, parts, g, parts.handoff_meta@[g]) by {
-        assert(handoff_meta_matches(key, orig, g, orig.handoff_meta@[g]));
-        assert(life_of(parts, g) == life_of(orig, g));
-        assert(life_of(parts, (g + 1) as nat) == life_of(orig, (g + 1) as nat));
-    };
-    assert forall |g: nat| rgen <= g <= wgen implies
-        #[trigger] growing_life_valid(key, parts, g) by {
-        assert(growing_life_valid(key, orig, g));
-        assert(parts.lives.contains_key(g));
-        assert(parts.lives[g].1 == orig.lives[g].1);
-        assert(life_of(parts, g) == life_of(orig, g));
-        assert(parts.retired[g] == orig.retired[g]);
-        assert(parts.entry_bounds[g] == orig.entry_bounds[g]);
-        assert(parts.journal == orig.journal);
-        assert(parts.head == orig.head);
-        assert(parts.writer == orig.writer);
-        assert(parts.front_republished == orig.front_republished);
-        assert(parts.reader_meta == orig.reader_meta);
-        assert(parts.writer_meta == orig.writer_meta);
-        if g < wgen {
-            assert(life_of(parts, (g + 1) as nat) == life_of(orig, (g + 1) as nat));
-        }
-    };
-    assert(growing_writer_valid(key, parts));
+    let tracked restored = rl.repack_unchanged(before_rl_parts);
+    parts.lives.tracked_insert(rgen, (restored, (Ghost((inst, rmeta@.share_id, rmeta@.marker_claim)), rl_reader)));
+    assert(parts.lives == orig.lives);
+    assert(parts == orig);
     parts
 }
 

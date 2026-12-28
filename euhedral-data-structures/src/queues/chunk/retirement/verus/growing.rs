@@ -70,7 +70,7 @@ pub(in crate::queues::chunk) proof fn tagged_packet<T, A>(
     assert(same_layout(key, scan, marker));
     let tracked (allocation, parts) = withdraw(key, scan, marker, life, link, reader, seen);
     assert(remaining_from(scan, parts, 0, None));
-    let tracked terminal = pack_tagged_scan(slots, scan, parts, view);
+    let tracked terminal = pack_tagged_scan(slots, scan, parts, view, None);
     assert(TaggedSlot::<T>::items(terminal).dom() =~= original.records.dom());
     (allocation, terminal)
 }

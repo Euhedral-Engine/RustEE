@@ -504,6 +504,8 @@ pub(in crate::queues) trait SpscConsumerOps<T>: SpscConsumerProof<T> + SpscSlotO
     /// # Safety
     ///
     /// The caller must hold the sole consumer role and keep the slot's chunk and front claim live for `'a`.
+    /// Acquire the current publication and inherit all previous clears before borrowing.
+    /// Keep the word unchanged through the last use of the reference.
     #[allow(
         clippy::too_many_arguments,
         reason = "ghost witnesses erase from native Rust"
@@ -531,6 +533,8 @@ pub(in crate::queues) trait SpscConsumerOps<T>: SpscConsumerProof<T> + SpscSlotO
     /// # Safety
     ///
     /// The caller must hold exclusive consumer access and keep the slot's chunk and front custody live for `'a`.
+    /// Acquire the current publication and inherit all previous clears before borrowing.
+    /// Keep the slot unchanged through the last use of the reference.
     unsafe fn peek_front_readable<'a>(
         &'a self,
         Tracked(readable): Tracked<&'a Self::FrontReadable>,
@@ -2805,8 +2809,12 @@ impl<T: CompactPointer> SpscConsumerOps<T> for PointerSlot<T> {
                 wl_ref.growing.tracked_borrow()
             };
         }
-        proof_with! { Tracked(&held.front.readable), Tracked(point_ref), Tracked(view) }
-        self.peek_payload()
+        // SAFETY: The loan excludes reuse. The consumer inherited earlier
+        // clears and acquired the publication before taking the loan.
+        unsafe {
+            proof_with! { Tracked(&held.front.readable), Tracked(point_ref), Tracked(view) }
+            self.peek_payload()
+        }
     }
 
     #[inline(always)]
@@ -2822,8 +2830,12 @@ impl<T: CompactPointer> SpscConsumerOps<T> for PointerSlot<T> {
             let tracked view = _view.get();
             expose_compact_spsc_spec::<T>(Seq::empty());
         }
-        proof_with! { Tracked(readable), Tracked(point_ref), Tracked(view) }
-        self.peek_payload()
+        // SAFETY: The loan excludes reuse. The consumer inherited earlier
+        // clears and acquired the publication before taking the loan.
+        unsafe {
+            proof_with! { Tracked(readable), Tracked(point_ref), Tracked(view) }
+            self.peek_payload()
+        }
     }
 
     #[inline(always)]

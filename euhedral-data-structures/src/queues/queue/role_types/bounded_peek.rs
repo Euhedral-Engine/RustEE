@@ -42,7 +42,8 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
     ///
     /// # Safety
     ///
-    /// The handle must own the sole reader of its attached stationary bounded queue.
+    /// This handle must be the sole reader of its stationary bounded queue and inherit any
+    /// earlier consumer's clears. Hold that role without reentry until the borrow ends.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -163,7 +164,8 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
                 let tracked front = self.front.borrow().tracked_borrow();
                 let tracked reader = self.reader.borrow().tracked_borrow().borrow_physical(flag.id(), role.stamp());
             }
-            // SAFETY: The slot and the retained word both borrow this sole receiver.
+            // SAFETY: The sole receiver kept the view after prior clears and
+            // acquired the publication. Its loan prevents reuse during the borrow.
             let item = unsafe {
                 proof_with! { Tracked(front), Tracked(reader), Tracked(&*view) }
                 slot.peek_retained()
@@ -180,7 +182,8 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
     ///
     /// # Safety
     ///
-    /// The handle must own the sole reader of its attached stationary bounded queue.
+    /// This handle must be the sole reader of its stationary bounded queue and inherit any
+    /// earlier consumer's clears. Hold that role without reentry until the borrow ends.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -277,7 +280,8 @@ impl<T: CompactPointer> Consumer<T, Single, PointerSlot<T>> {
             let tracked front = self.front.borrow().tracked_borrow();
             let tracked reader = self.reader.borrow().tracked_borrow().borrow_physical(flag.id(), role.stamp());
         }
-        // SAFETY: The slot and the retained word both borrow this sole receiver.
+        // SAFETY: The sole receiver kept the view after prior clears and
+        // acquired the publication. Its loan prevents reuse during the borrow.
         let item = unsafe {
             proof_with! { Tracked(front), Tracked(reader), Tracked(&*view) }
             slot.unwrap().peek_retained()

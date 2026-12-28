@@ -52,11 +52,21 @@ clears it and returns the histories of all vacant slots with the
 predecessor. A later checkout retains those histories. Disposal ends
 that chunk's use.
 
-The [native borrow](../../../euhedral-weak-memory/PROOFS.md) relies on
-Rust's ordering of the actual handoffs. The verifier checks the message
-history and the transfer of the full post-clear view at the handoff.
-The stored message of a relaxed clear can be smaller than that view.
-It cannot establish the complete order of native writes by itself.
+For an unchanged handle, the same consumer keeps the view across
+calls. After a [single-role handoff](single-role-handles.md), a successful
+Acquire on the role flag observes the former consumer's Release. With
+[multiple consumers](concurrent-consumers.md), the next successful
+lock holder acquires the release of its predecessor. A failed claim
+permits no access to the front. During growth the consumer acquires
+the link before changing chunks.
+
+The [compact borrow](../../src/queues/chunk/compact_payload.rs) requires
+all earlier writes to happen before the plain read. Reuse must follow
+the last use of the reference. The verifier checks the message history
+and transfer of the post-clear view. A relaxed clear can publish a
+smaller message. The [native ordering obligation](../../../euhedral-weak-memory/PROOFS.md)
+therefore applies at each call that borrows a compact word, including
+a callback that inspects the front during a drain or transfer.
 
 ## Storage dispatch
 

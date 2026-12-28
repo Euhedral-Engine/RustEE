@@ -2084,8 +2084,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ///
     /// # Safety
     ///
-    /// At most one thread may call the `sc_*` methods at a time, and the references they return must
-    /// not be used after the next `sc_*` call.
+    /// Hold the sole consumer role for the entire operation, including callbacks. Do not reenter
+    /// the consumer on this queue. End all borrows of front items, including returned references,
+    /// before another consumer operation, handoff, or slot reuse. On a handoff, the previous
+    /// consumer's accesses, including clears, must happen before the new consumer's accesses.
     #[inline]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(result =>
@@ -2757,7 +2759,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     }
                 };
             }
-            // SAFETY: `readable_ref`, `word_loan_ref`, and `view_ref` stay live for `'a`.
+            // SAFETY: The consumer carries prior clears and acquired this
+            // publication. The lease and word loan stay live for `'a`.
             let item = verus_exec_expr! { unsafe {
                 slot.peek_front_readable(
                     Tracked(readable_ref), Tracked(word_loan_ref), Tracked(view_ref),
@@ -3055,6 +3058,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ///
     /// As for [`sc_poll`](Self::sc_poll).
     #[inline]
+    #[verus_verify(rlimit(24))]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(total =>
         with Tracked(active): Tracked<&mut UnifiedActiveFront<T, S>>,
@@ -5470,7 +5474,8 @@ impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
                             }
                         };
                     }
-                    // SAFETY: `readable_ref`, `word_loan_ref`, and `view_ref` stay live through `look`.
+                    // SAFETY: The consumer carries prior clears and acquired this
+                    // publication. The lease and word loan stay live through `look`.
                     let item_ref = verus_exec_expr! { unsafe {
                         slot.peek_front_readable(
                             Tracked(readable_ref), Tracked(word_loan_ref), Tracked(view_ref),
@@ -5935,7 +5940,8 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
                             }
                         };
                     }
-                    // SAFETY: `readable_ref`, `word_loan_ref`, and `view_ref` stay live through `stop`.
+                    // SAFETY: The consumer carries prior clears and acquired this
+                    // publication. The lease and word loan stay live through `stop`.
                     let item_ref = verus_exec_expr! { unsafe {
                         slot.peek_front_readable(
                             Tracked(readable_ref), Tracked(word_loan_ref), Tracked(view_ref),
@@ -6574,7 +6580,8 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
                             }
                         };
                     }
-                    // SAFETY: `readable_ref`, `word_loan_ref`, and `view_ref` stay live through `inspect`.
+                    // SAFETY: The consumer carries prior clears and acquired this
+                    // publication. The lease and word loan stay live through `inspect`.
                     let item_ref = verus_exec_expr! { unsafe {
                         slot.peek_front_readable(
                             Tracked(readable_ref), Tracked(word_loan_ref), Tracked(view_ref),

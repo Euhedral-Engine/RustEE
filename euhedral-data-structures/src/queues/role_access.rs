@@ -520,6 +520,18 @@ impl RoleFlags {
             producer matches Some(e) ==> e.id() == old(self).producer_flag().enrollment_id() && e@.is_some(),
             consumer matches Some(e) ==> e.id() == old(self).consumer_flag().enrollment_id() && e@.is_some(),
         ensures
+            final(self).producer_flag().enrollment_id() == old(self).producer_flag().enrollment_id(),
+            final(self).consumer_flag().enrollment_id() == old(self).consumer_flag().enrollment_id(),
+            !final(self).producer_flag().ready(), !final(self).consumer_flag().ready(),
+            roles.0@.holds_writer_role() == producer.is_some(),
+            roles.1@.holds_reader_role() == consumer.is_some(),
+            roles.0@.flag() == old(self).producer_flag().id(),
+            roles.1@.flag() == old(self).consumer_flag().id(),
+            producer matches Some(e) ==> !roles.0@.locked() ==> Some(roles.0@.writer_id()) == e@,
+            consumer matches Some(e) ==> !roles.1@.locked() ==> {
+                &&& Some(roles.1@.reader_id()) == e@
+                &&& roles.1@.parking() == e.parking_id()
+            },
             withdrawn(old(self).producer_claim(), final(self).producer_claim(), producer, roles.0@),
             withdrawn(old(self).consumer_claim(), final(self).consumer_claim(), consumer, roles.1@),
             final(self).producer_flag().reader_head() == old(self).producer_flag().reader_head(),
