@@ -1460,7 +1460,7 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
 #[test]
 fn the_atomic_effect_audit_requires_the_recorded_primitive_sites() {
     let path = "euhedral-data-structures/src/atomics/atomic_long.rs";
-    let retry = fs::read_to_string(workspace().join(path)).unwrap();
+    let retry = read_source(&workspace().join(path));
     let check = |body: &str| atomic_effect_problems(path, &tokens(body));
     assert!(check(&retry).is_empty());
     for changed in [
@@ -1493,7 +1493,7 @@ fn atomic_retries_call_the_original_callback_once_per_attempt() {
         ("atomic_double.rs", ["previous", "previous, value"]),
     ] {
         let path = format!("euhedral-data-structures/src/atomics/{file}");
-        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let source = read_source(&workspace().join(&path));
         let check = |body: &str| atomic_effect_problems(&path, &tokens(body));
         assert!(check(&source).is_empty());
         for arguments in arguments {
@@ -1513,7 +1513,7 @@ fn atomic_retries_call_the_original_callback_once_per_attempt() {
 #[test]
 fn an_object_pool_owner_closes_its_gate_once_on_drop() {
     let path = "euhedral-data-structures/src/pool/mod.rs";
-    let owner = fs::read_to_string(workspace().join(path)).unwrap();
+    let owner = read_source(&workspace().join(path));
     let check = |body: &str| pool_effect_problems(path, &tokens(body));
     assert!(check(&owner).is_empty());
     for changed in [
@@ -1535,9 +1535,7 @@ fn an_object_pool_owner_closes_its_gate_once_on_drop() {
 #[test]
 fn native_pool_drop_impls_are_required_in_every_build() {
     let path = "euhedral-data-structures/src/pool/mod.rs";
-    let source = fs::read_to_string(workspace().join(path))
-        .unwrap()
-        .replace("\r\n", "\n");
+    let source = read_source(&workspace().join(path));
     for (owner, cleanup) in [
         ("ReturnOwner", "close"),
         ("CheckoutBuffer", "discard"),
@@ -1568,7 +1566,7 @@ fn native_pool_drop_impls_are_required_in_every_build() {
 #[test]
 fn object_pool_checkout_audit_checks_factory_and_poll_dispatch() {
     let path = "euhedral-data-structures/src/pool/object.rs";
-    let source = fs::read_to_string(workspace().join(path)).unwrap();
+    let source = read_source(&workspace().join(path));
     let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
     for checkout in [&source, &crlf] {
         check_object_pool_checkout_dispatch(path, checkout);
@@ -1609,7 +1607,7 @@ fn check_object_pool_checkout_dispatch(path: &str, checkout: &str) {
 #[test]
 fn object_pool_recycler_audit_checks_upgrade_and_admission() {
     let path = "euhedral-data-structures/src/pool/recycler.rs";
-    let source = fs::read_to_string(workspace().join(path)).unwrap();
+    let source = read_source(&workspace().join(path));
     let check = |body: &str| pool_effect_problems(path, &tokens(body));
     assert!(check(&source).is_empty());
     for (original, replacement, method) in [
@@ -1692,7 +1690,7 @@ fn native_queue_cleanup_requires_unconditional_destructors() {
         ),
     ] {
         let path = format!("euhedral-data-structures/src/queues/{file}");
-        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let source = read_source(&workspace().join(&path));
         let check = |body: &str| cleanup_effect_problems(&path, &tokens(body));
         assert!(check(&source).is_empty());
         for head in heads {
