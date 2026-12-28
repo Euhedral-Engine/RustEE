@@ -163,21 +163,21 @@ receipt for the slot it popped, and the remaining chain keeps its other pairs.
 Plain pop and drain call these proofs in place of the same operations in the
 same order.
 
-The [drain walk](../../src/pool/size_class_pool/settle.rs) repeats the drain
-step while the cursor names a pair. Every pair of the detached chain is
-read and returned once, in chain order, and each return leaves its receipt.
-The cursor names the first pair not yet returned at each loop head, and the
-proof asserts that again directly before each callback call. Code placed
-between that assertion and the call is outside what the proof can see, so the
-cursor during the callback rests on those two lines being adjacent. The callback
-is called after the slot return, with the value recorded in the pair, and
-the proof states that `call_ensures(f, (receipt@.values[k],), ())` holds for
-every index `k` of the detached chain in chain order. A call that is skipped
-leaves its entry unproven.
-Verus does not count calls of a mutable closure, so a second call of the
-callback for the same pair is not excluded by the proof; that rests on the
-single call in the source. The proof assumes the callback may be called
-with every value, which a plain closure meets.
+The [drain walk](../../src/pool/size_class_pool/settle.rs) returns one
+slot per iteration. It advances the cursor before delivering that slot's
+value. The delivery helper appends one entry to the callback history and
+establishes the callback postcondition for the delivered value. On normal
+return the history equals the detached chain's value sequence, including
+repeated values. Each entry corresponds to a separate slot and return
+receipt. Callers can use the length of `DrainReceipt::delivered` as the
+callback count.
+
+Verus checks the history updates, the values and the order. A mutable
+closure's postcondition alone cannot distinguish two identical calls.
+The [source check](../../../euhedral-hashing/tests/verus_trust/rules.rs)
+requires a single invocation inside the helper, one delivery immediately
+after each slot return, and forwarding of the original closure to the
+walk. The callback must accept every value.
 
 The unwind walk, in the same file, is what the drain guard runs when the
 callback unwinds. It starts at the first pair not yet returned and returns
@@ -260,6 +260,11 @@ withdrawal history (`value_history`):
   `recycled_refusal_bound`, and `unspent_recycled_refusal_bound`. In private
   mode, `drain_class` requires only `access.class_count(class)` return rights.
 
+`Default::default` retains the same startup permission as `new` in an
+erased field. A verified owner can take it once with
+`take_default_startup`. The pool's storage, ledger and initial view stay
+bound to that permission.
+
 [External public clients](../../tests/unit/pool/size_class_pool/public_clients.rs)
 start strictly from public constructors (`with_max_entries`, `new`, `default`)
 with only public imports from `crate::pool::size_class_pool` and prove
@@ -267,8 +272,12 @@ capacity-limit rejection (`0`, `usize::MAX`, `req > MAX_ENTRIES`),
 private round-trip across two classes (`0u64` and `u64::MAX`), invalid-class
 refusal, full-capacity refusal (`max_entries == 1`), zero-class behavior
 (`CLASSES == 0`), true 1-slot reuse after both `pop` and `drain_class`,
-duplicate-value draining, and shared concurrent distinct withdrawals across
-pops and drains.
+duplicate-value draining on the default pool, and three equal values
+withdrawn by two pops and a drain. Those three stamps are distinct and
+together equal the original three publication stamps. The caller also
+checks a second class and both final empty results. A separate client
+with three shared handles checks distinct stamps for successful concurrent
+withdrawals.
 
 Remaining gaps: multi-element LIFO ordering in private mode beyond
 single-element and duplicate-value sets, system-wide lock-free progress,

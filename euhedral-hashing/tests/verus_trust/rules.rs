@@ -706,6 +706,29 @@ fn exact_effect_sites(body: &[Token], effects: &[&str]) -> bool {
     count_calls(body) == covered
 }
 
+/// The walk forwards each slot once. Its only build switch is the checked loop contract.
+fn one_delivery_per_step(tokens: &[Token]) -> bool {
+    let Some(body) = method_body(tokens, "drain_walk") else {
+        return false;
+    };
+    let attribute = super::tokens::tokens("#[cfg_attr(verus_keep_ghost, verus_spec(invariant");
+    let Some(start) = unique_item_start(body, &attribute) else {
+        return false;
+    };
+    let end = close_of(body, start + 1);
+    let native = super::tokens::tokens(
+        "while *next != EMPTY_INDEX {
+            let value = { self.walk_step(next) };
+            { deliver(&mut f, value); }
+        }
+        ()",
+    );
+    executable_pool_tokens(&body[..start]).next().is_none()
+        && body.get(end + 1..).is_some_and(|rest| {
+            executable_pool_tokens(rest).eq(native.iter().map(|token| token.text.as_str()))
+        })
+}
+
 /// Check the native destructor dispatch and the pool's narrow cleanup and queue call sites.
 pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/pool/") else {
@@ -775,6 +798,28 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
     }
 
     let methods: &[(&str, &str)] = match file {
+        "size_class_pool/dispatch.rs" => &[(
+            "drain_class",
+            "let Some(head) = self.find_class_head(class) else { return { () }; };
+             let next = { self.lifo.detach(head) };
+             let mut guard = DrainGuard { pool: self, next };
+             { self.drain_walk(&mut guard.next, f); }
+             ()",
+        )],
+        "size_class_pool/settle.rs" => {
+            let mut problems = required_effects(
+                tokens,
+                &[("deliver", "callback(value);")],
+                "size-class drain",
+            );
+            if !one_delivery_per_step(tokens) {
+                problems.push((
+                    1,
+                    "size-class drain: drain_walk must deliver each returned value once".to_owned(),
+                ));
+            }
+            return problems;
+        }
         "queue_boundary.rs" => &[
             (
                 "bounded_pair",

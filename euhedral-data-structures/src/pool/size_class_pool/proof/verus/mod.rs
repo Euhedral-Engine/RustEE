@@ -60,6 +60,7 @@ pub tracked struct PopReceipt {
 pub tracked struct DrainReceipt {
     pub ghost order: Seq<u32>,
     pub ghost values: Seq<u64>,
+    pub ghost delivered: Seq<u64>,
     pub tracked entries: Map<nat, WithdrawnEntry>,
     pub tracked returns: Map<nat, SlotReturn>,
     pub tracked rights: ReturnRights,

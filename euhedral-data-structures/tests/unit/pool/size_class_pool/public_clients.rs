@@ -369,26 +369,20 @@ pub(super) fn private_full_capacity_and_zero_classes(
     Some((p1, p2, pop1, pop2, p0, pop0))
 }
 
-/// Default constructors (`SizeClassPool::new` and `Default::default`), duplicate payloads drained
-/// from one class while preserving another class intact.
+/// Draining duplicate values from a default pool leaves another class intact.
 #[verus_verify]
 #[verus_spec(out =>
-    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
     ensures out == (SizeClassPool::<2>::DEFAULT_MAX_ENTRIES, None, Some(other)),
 )]
-pub(super) fn private_new_default_and_drain_duplicates(
+pub(super) fn default_drains_duplicates_and_preserves_other_classes(
     dup: u64,
     other: u64,
 ) -> (usize, Option<u64>, Option<u64>) {
-    let default_pool = SizeClassPool::<2>::default();
-    let default_cap = default_pool.max_entries();
-
-    proof_decl! { let tracked created; }
-    let pool = {
-        proof_with! { Ghost(base), Tracked(initial) => Tracked(created) }
-        SizeClassPool::<2>::new()
-    };
+    let mut pool = SizeClassPool::<2>::default();
+    let default_cap = pool.max_entries();
+    proof_decl! { let tracked created = pool.take_default_startup(); }
     proof_decl! {
+        let ghost base = 0int;
         let ghost cap = SizeClassPool::<2>::DEFAULT_MAX_ENTRIES;
         let tracked (mut view, mut startup) = created;
         pool.project_started(cap, base, view@, startup);
@@ -467,6 +461,7 @@ pub(super) fn private_new_default_and_drain_duplicates(
         assert(d1 == s1 as nat || d1 == s2 as nat);
         assert(drain_receipt.values[0] == dup && drain_receipt.values[1] == dup);
         assert(drain_receipt.values =~= seq![dup, dup]);
+        assert(drain_receipt.delivered =~= seq![dup, dup]);
         let tracked mut e0 = drain_receipt.entries.tracked_remove(d0);
         let tracked e1 = drain_receipt.entries.tracked_remove(d1);
         e0.distinct_from(&e1);
@@ -494,6 +489,193 @@ pub(super) fn private_new_default_and_drain_duplicates(
         assert(pop_other == Some(other));
     }
     (default_cap, pop_after_drain, pop_other)
+}
+
+/// Three equal values have distinct publication stamps across two pops and a drain.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    ensures out == (Some(value), Some(value), None, Some(other), None),
+)]
+pub(super) fn equal_values_survive_two_pops_and_a_drain(
+    value: u64,
+    other: u64,
+) -> (
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+) {
+    proof_decl! { let tracked created; }
+    let pool = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(created) }
+        SizeClassPool::<2>::new()
+    };
+    proof_decl! {
+        let ghost cap = SizeClassPool::<2>::DEFAULT_MAX_ENTRIES;
+        let tracked (mut view, mut startup) = created;
+        pool.project_started(cap, base, view@, startup);
+        let ghost before_take = startup;
+        let tracked mut access = startup.take_access();
+        pool.ready_after_take_access(cap, base, view@, before_take, startup);
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(0, value)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        let ghost slot1 = receipt.slot.unwrap() as nat;
+        let ghost stamp1 = receipt.publication.unwrap().stamp();
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(0, value)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        let ghost slot2 = receipt.slot.unwrap() as nat;
+        let ghost stamp2 = receipt.publication.unwrap().stamp();
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(0, value)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        let ghost slot3 = receipt.slot.unwrap() as nat;
+        let ghost stamp3 = receipt.publication.unwrap().stamp();
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(call) => Tracked(receipt) }
+        pool.push(1, other)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted.is_ok());
+        let ghost slot4 = receipt.slot.unwrap() as nat;
+        let ghost stamp4 = receipt.publication.unwrap().stamp();
+        assert(access.class_slots(0) =~= set![slot1, slot2, slot3]);
+        assert(access.class_count(0) == 3);
+        access.unique_class_entry(1, slot4);
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 5);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost before_first = access.class_slots(0);
+        let tracked first_receipt;
+    }
+    let first = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(first_receipt) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        assert(first == Some(value));
+        let ghost first_slot = first_receipt.entry.unwrap().slot() as nat;
+        assert(before_first.contains(first_slot));
+        assert(access.class_slots(0) =~= before_first.remove(first_slot));
+        assert(access.class_count(0) == 2);
+        let ghost before_second = access.class_slots(0);
+        let tracked second_receipt;
+    }
+    let second = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(first_receipt.rights) => Tracked(second_receipt) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        assert(second == Some(value));
+        let ghost second_slot = second_receipt.entry.unwrap().slot() as nat;
+        assert(before_second.contains(second_slot));
+        assert(access.class_slots(0) =~= before_second.remove(second_slot));
+        assert(access.class_count(0) == 1);
+        let ghost remaining = access.live_entries();
+        let tracked mut drain;
+    }
+    let sink = verus_exec_expr! { |_v: u64| {} };
+    {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(second_receipt.rights) => Tracked(drain) }
+        pool.drain_class(0, sink);
+    }
+    proof_decl! {
+        assert(drain.order.len() == 1);
+        let ghost final_slot = drain.order[0] as nat;
+        assert(remaining.dom().contains(final_slot));
+        assert(remaining[final_slot].1 == 0);
+        assert(remaining[final_slot].2 == value);
+        assert(drain.values[0] == value);
+        assert(drain.values =~= seq![value]);
+        assert(drain.delivered =~= seq![value]);
+        let tracked mut e1 = first_receipt.entry.tracked_unwrap();
+        let tracked mut e2 = second_receipt.entry.tracked_unwrap();
+        let tracked e3 = drain.entries.tracked_remove(drain.order[0] as nat);
+        e1.distinct_from(&e2);
+        e1.distinct_from(&e3);
+        e2.distinct_from(&e3);
+        assert(set![e1.stamp(), e2.stamp(), e3.stamp()] =~= set![stamp1, stamp2, stamp3]);
+        assert(e1.stamp() != e2.stamp() && e1.stamp() != e3.stamp() && e2.stamp() != e3.stamp());
+        access.unique_class_entry(1, slot4);
+        access.class_count_zero_iff_empty(0);
+        let tracked empty_receipt;
+    }
+    let empty = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(drain.rights) => Tracked(empty_receipt) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        assert(empty.is_none());
+        let tracked isolated_receipt;
+    }
+    let isolated = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(empty_receipt.rights) => Tracked(isolated_receipt) }
+        pool.pop(1)
+    };
+    proof_decl! {
+        assert(isolated == Some(other));
+        assert(isolated_receipt.entry.unwrap().stamp() == stamp4);
+        assert(access.live_entries() =~= Map::empty());
+        assert(access.class_slots(1) =~= Set::empty());
+        access.class_count_zero_iff_empty(1);
+        let tracked last_receipt;
+    }
+    let last = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(isolated_receipt.rights) => Tracked(last_receipt) }
+        pool.pop(1)
+    };
+    proof_decl! {
+        assert(last.is_none());
+    }
+    (first, second, empty, isolated, last)
 }
 
 /// Shared concurrent access (`access.share()`): every popped or drained entry carries a linear
@@ -543,6 +725,26 @@ pub(super) fn shared_concurrent_distinct_withdrawals(
         pool.push(c1, v)
     };
     proof_decl! {
+        let ghost before_c = startup;
+        let tracked push_call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(limit, base, view@, before_c, startup);
+        let tracked push_receipt;
+    }
+    let _pushed = {
+        proof_with! { Ghost(limit), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut peer_b), Tracked(push_call) => Tracked(push_receipt) }
+        pool.push(c2, v)
+    };
+    proof_decl! {
+        let ghost before_c = startup;
+        let tracked push_call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(limit, base, view@, before_c, startup);
+        let tracked push_receipt;
+    }
+    let _pushed = {
+        proof_with! { Ghost(limit), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut peer_c), Tracked(push_call) => Tracked(push_receipt) }
+        pool.push(c1, v)
+    };
+    proof_decl! {
         let ghost before_r1 = startup;
         let tracked r1 = pool.issue_return_rights(base, &mut startup, 1);
         pool.ready_after_update(limit, base, view@, before_r1, startup);
@@ -576,7 +778,7 @@ pub(super) fn shared_concurrent_distinct_withdrawals(
     proof! {
         if first.is_some() && second.is_some() {
             let tracked mut ea = pop1_receipt.entry.tracked_unwrap();
-            let tracked eb = pop2_receipt.entry.tracked_unwrap();
+            let tracked mut eb = pop2_receipt.entry.tracked_unwrap();
             ea.distinct_from(&eb);
             assert(ea.class() == c1 && ea.value() == first.unwrap());
             assert(eb.class() == c2 && eb.value() == second.unwrap());
@@ -585,6 +787,7 @@ pub(super) fn shared_concurrent_distinct_withdrawals(
                 let ghost slot0 = drain_receipt.order[0] as nat;
                 let tracked ed = drain_receipt.entries.tracked_remove(slot0);
                 ea.distinct_from(&ed);
+                eb.distinct_from(&ed);
                 assert(ed.class() == c1 && ed.value() == drain_receipt.values[0]);
                 assert(ea.stamp() != ed.stamp());
             }

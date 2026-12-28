@@ -7,6 +7,7 @@
 
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
 use super::EMPTY_INDEX;
@@ -60,6 +61,8 @@ pub struct SizeClassPool<const CLASSES: usize> {
     slots: ValueSlots,
     #[allow(dead_code, reason = "value vault is used only in proofs")]
     vault: Tracked<drain_guard::ValueVault>,
+    #[allow(dead_code, reason = "Default cannot return proof rights separately")]
+    default_startup: Tracked<Option<(ViewSeen, construction::SizeClassPoolInitial)>>,
 }
 
 const MAX_CLASS_ENTRIES: usize = SizeClassPool::<0>::MAX_ENTRIES;

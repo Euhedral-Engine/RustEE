@@ -527,6 +527,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.ready(max_entries, base, final(view)@, *startup),
             receipt@.order.no_duplicates(),
             receipt@.values.len() == receipt@.order.len(),
+            receipt@.delivered == receipt@.values,
             receipt@.order.len() <= self.slots(),
             receipt@.rights.valid_for(self.credit_id()),
             receipt@.rights.next_id() == rights.next_id() + receipt@.order.len(),
@@ -568,6 +569,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                     let tracked empty = DrainReceipt {
                         order: Seq::empty(),
                         values: Seq::empty(),
+                        delivered: Seq::empty(),
                         entries: Map::tracked_empty(),
                         returns: Map::tracked_empty(),
                         rights,
@@ -641,7 +643,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.drain_walk(&mut guard.next, f);
         }
         proof_decl! {
-            let tracked (returns, remaining) = walked;
+            let tracked (returns, remaining, delivered) = walked;
             ThreadView::contains_trans(view@, after_detach, before_view);
             self.carry_ready(max_entries, base, before_view, view@, *startup);
             assert(receipts_ready(order, rights.next_id(), order.len() as int, returns, self.credit_id()));
@@ -665,7 +667,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 assert(order.contains(order[k]));
                 assert(returns.dom().contains((rights.next_id() + k) as nat));
             };
-            let tracked receipt = DrainReceipt { order, values, entries, returns, rights: remaining };
+            let tracked receipt = DrainReceipt { order, values, delivered, entries, returns, rights: remaining };
         }
         proof_with! { |= Tracked(receipt) }
         ()
@@ -675,11 +677,24 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 #[verus_verify]
 impl<const CLASSES: usize> Default for SizeClassPool<CLASSES> {
     #[verus_spec(pool =>
-        ensures pool.slots() == Self::DEFAULT_MAX_ENTRIES,
+        ensures pool.slots() == Self::DEFAULT_MAX_ENTRIES, pool.has_default_startup(),
     )]
     fn default() -> Self {
-        proof_decl! { let tracked _construction; }
-        proof_with! { Ghost(0), Tracked(ViewSeen::new()) => Tracked(_construction) }
-        Self::new()
+        proof_decl! { let tracked built; }
+        #[allow(
+            unused_mut,
+            reason = "the default constructor stores erased startup rights"
+        )]
+        let mut pool = {
+            proof_with! { Ghost(0), Tracked(ViewSeen::new()) => Tracked(built) }
+            Self::new()
+        };
+        proof! {
+            let before = pool;
+            let initial = built;
+            *pool.default_startup.borrow_mut() = Some(built);
+            pool.preserve_default_startup(before, initial.0@, initial.1);
+        }
+        pool
     }
 }

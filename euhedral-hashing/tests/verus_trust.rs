@@ -111,7 +111,7 @@ const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
     (
         SIZE_CLASS_CONSTRUCTION,
         Label::Proven,
-        "91b11f6640adc51cd682e6abbf055102a44e3a4532fc260a74348917e700d9d1",
+        "8a07b6e27f639e3364263a15b805aecc9910dc04d706c03069bb44f5c8c72a5e",
     ),
     (
         SIZE_CLASS_ARRAY_ADAPTER,
@@ -707,23 +707,17 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         assert!(names(&check_retry(metadata_path, &wrong), "unchecked code"));
     }
     let settle_path = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
-    let settle = "impl SizeClassPool { fn drain_walk() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant chain.valid(), decreases chain.len()))] while *next != EMPTY_INDEX {} } }";
+    let source = read_source(&workspace().join(settle_path));
+    let settle = source.strip_prefix(PROVEN).unwrap();
+    assert!(settle.contains("fn drain_walk"));
+    assert!(settle.contains("fn unwind_walk"));
     assert!(check_retry(settle_path, settle).is_empty());
-    assert!(
-        check_retry(
-            settle_path,
-            &settle.replace("fn drain_walk", "fn unwind_walk")
-        )
-        .is_empty()
-    );
     for wrong in [
-        settle.replace("fn drain_walk", "fn walk_step"),
+        settle.replace("fn drain_walk", "fn other_walk"),
+        settle.replace("fn unwind_walk", "fn other_walk"),
         settle.replace("*next != EMPTY_INDEX", "*next != 0"),
         settle.replace("while *next != EMPTY_INDEX", "loop"),
-        settle.replace(
-            "verus_spec(invariant",
-            "verus_spec(assume(false), invariant",
-        ),
+        settle.replace("invariant\n", "assume(false), invariant\n"),
     ] {
         assert!(names(&check_retry(settle_path, &wrong), "build switch"));
     }
@@ -1052,6 +1046,34 @@ fn size_class_drain_guard_keeps_its_pinned_unwind_boundary() {
         assert!(check_guard(&changed).contains(&format!(
             "{SIZE_CLASS_DRAIN_GUARD}:1: size-class drain guard: audited source differs from its pin"
         )));
+    }
+}
+
+#[test]
+fn size_class_drain_forwards_each_returned_value_once() {
+    let root = workspace();
+    for (file, operation, call) in [
+        (
+            "dispatch",
+            "drain_class",
+            "self.drain_walk(&mut guard.next, f);",
+        ),
+        ("settle", "drain_walk", "deliver(&mut f, value);"),
+        ("settle", "deliver", "callback(value);"),
+    ] {
+        let path = format!("euhedral-data-structures/src/pool/size_class_pool/{file}.rs");
+        let source = read_source(&root.join(&path));
+        let check = |text: &str| pool_effect_problems(&path, &tokens(text));
+        assert!(check(&source).is_empty());
+        assert_eq!(source.matches(call).count(), 1);
+        for replacement in [String::new(), call.repeat(2), "callback(0);".to_owned()] {
+            let changed = source.replacen(call, &replacement, 1);
+            assert!(
+                check(&changed)
+                    .iter()
+                    .any(|(_, reason)| reason.contains(operation))
+            );
+        }
     }
 }
 
