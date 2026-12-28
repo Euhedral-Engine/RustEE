@@ -55,8 +55,8 @@ use front_selection::{
 pub(in crate::queues) use link_clear::LinkWord;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use retirement::verus::{
-    chain as retirement_chain, generation as retirement_generation, single as retirement_single,
-    single_chain as retirement_single_chain,
+    bounded as retirement_bounded, chain as retirement_chain, generation as retirement_generation,
+    single as retirement_single, single_chain as retirement_single_chain,
 };
 use reuse::ring_length;
 use ring::Ring;

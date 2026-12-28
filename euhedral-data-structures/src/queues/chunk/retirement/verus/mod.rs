@@ -1,6 +1,7 @@
 // verus: proven
 //! Recover a tagged predecessor's vacant slots at the consumer's LINK read.
 
+pub(in crate::queues) mod bounded;
 pub(in crate::queues) mod chain;
 pub(in crate::queues) mod generation;
 pub(in crate::queues::chunk) mod growing;

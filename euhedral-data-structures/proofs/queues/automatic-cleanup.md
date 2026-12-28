@@ -66,22 +66,27 @@ consumer supplies its physical reader with no outstanding word loan.
 Together their views cover the initialization of the slots, prior clears
 and every remaining publication's Release view.
 
-An idle reader leaves every item in the publication window. After a compact
-peek, the claimed front sits one ticket before that window. Its slot still
-holds the published word, but the reader has moved the only readable lease
-into the queue's parking slot. The consumer flag carries a receipt for that
-slot. Teardown checks the receipt against the reader, flag and parking
-identity and recovers the claim and lease. The claim identifies the
-original enqueue in the registry. The lease stays under the destructor's
-receiving view until the scan reaches its slot.
+An idle reader leaves every item in the publication window. A peek can
+park a claim without advancing the published head. The
+[bounded withdrawal](../../src/queues/chunk/retirement/verus/bounded.rs)
+recovers that claim from the shared cursor for both tagged and compact
+slots. The lease belongs to the ticket immediately before the remaining
+window. The recorded publication, slot word and ticket must agree.
 
-The [bounded scan clients](../../tests/unit/queues/chunk/terminal_scan.rs)
-check the terminal permissions for the recovered slot sequence. Every slot
-has a word permission and either a vacancy or a publication. At the claimed
-ticket the scan checks the exact word history, timestamp and publication
-view and uses the held lease. It takes all other payload rights from the
-window. Each step removes one slot and its right. After the final slot
-there are no remaining rights or held lease.
+A separate compact read path parks the readable in a dedicated slot
+and leaves a receipt in the consumer flag. The receipt identifies the
+reader, flag and parking slot. This case excludes a second lease on the
+shared cursor. Either way the lease stays under the final owner's view
+until the scan reaches its slot.
+
+The [bounded clients](../../tests/unit/queues/chunk/terminal_scan.rs)
+start a two-place queue, offer two arbitrary values and peek. Both
+offers succeed. The peek must return the first value. With the claim
+parked, withdrawal recovers both values at their original tickets,
+even when they compare equal. For an arbitrary interval the scan takes
+one word and either a vacancy or a payload at each step. At the claimed
+ticket it checks the word history, timestamp and publication view and
+uses the held lease. The remaining payloads come from the window.
 
 The scan returns a map from ticket to `Dropped` receipt. Its domain runs
 from the published consumer head to the producer end, excluding the end.
@@ -184,16 +189,13 @@ the disposal receipts when called with those permissions. The native
 boundary still has to supply the last owner's view and recover the
 permissions from the shared queue.
 
-The caller must establish that both flags are free and their roles belong
-to the protocol. A parked compact claim also needs the flag and parking
-identities. The caller's view must cover the last writes to both flags,
-startup views where present, and the initial allocation. The proof does
-not derive those facts from the last `Arc` release and acquire fence.
-Bounded tagged teardown accepts an unclaimed reader. Multi-role queues
-without enrolled single roles do not use this bounded protocol. For growing
-single-producer queues, the checked flag withdrawal derives the identities
-and leaves the freedom of the roles and visibility of their releases
-as obligations of the final owner.
+For enrolled single roles, the flag withdrawal identifies the queue's
+writer and reader. The caller must establish that the flags are free
+and cover the last writes to both flags, the startup views where present,
+and the initial allocation. The separate compact path also relies on
+matching flag and parking identities. The last `Arc` release and acquire
+fence are outside this proof. Multi-role queues without enrolled single
+roles use a different protocol.
 
 The [compiled regressions](../../tests/automatic_cleanup.rs) check exact
 destructor calls across chunks, partitions, and the object pool's separate

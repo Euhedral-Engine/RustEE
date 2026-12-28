@@ -619,6 +619,15 @@ impl<T: CompactPointer> CompactBoundedState<T> {
         &self.slots
     }
 
+    /// Recover the queue's physical interval after the last borrow ends.
+    pub(in crate::queues::chunk) proof fn into_slots(tracked self)
+        -> (tracked out: PhysicalInvariant<PublicationParts<T>, (), *mut u8>)
+        requires self.matches_physical_slots(),
+        ensures out.is_bounded(), out.constant() == self.shared_key(), out.namespace() == self.namespace(),
+    {
+        self.slots
+    }
+
     /// The slots' shared custody of a protocol that matches its physical slots, without a core.
     pub(in crate::queues::chunk) proof fn borrow_slots_physical<'a>(
         tracked &'a self,
