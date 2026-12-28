@@ -342,7 +342,7 @@ impl BankedLifo {
                 && actor.unwrap().value().can_sponsor_record(),
         ensures
             source.authority_visible(view), source.candidate == actor,
-            source.history.is_none(), source.floor.is_none(), source.winner.is_none(), source.backing.namespace() == self.backing_namespace(),
+            source.history.is_none(), source.floor.is_none(), source.previous_scan.is_none(), source.winner.is_none(), source.backing.namespace() == self.backing_namespace(),
             *source.records == self.free_records, *source.epochs == self.free_epochs,
             source.registered(self.free_records.start_id(), self.free_epochs.keys(), self.slot_actor_id(),
                 self.capacity(), head.cohort_namespace(), self.backing_id(), self.debt_id()),
@@ -353,7 +353,7 @@ impl BankedLifo {
         CensusSource {
             records: &self.free_records, epochs: &self.free_epochs, roster,
             backing: self.allocator_backing(), debts: self.allocator_debts(),
-            candidate: actor, sponsor: None, survivor: None, history: None, floor: None, completed: None,
+            candidate: actor, sponsor: None, survivor: None, history: None, floor: None, previous_scan: None, completed: None,
             holder: None, raw: None, rejected: None, proposal: None, payment: None, winner: None,
         }
     }

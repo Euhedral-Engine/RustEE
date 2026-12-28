@@ -323,11 +323,12 @@ impl TaggedHead {
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
             Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>,
-            Tracked(access): Tracked<Option<&RosterAccess>>
+            Tracked(access): Tracked<Option<&RosterAccess>>, Tracked(prior): Tracked<Option<&CohortRoots::messages>>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
             access.is_some() ==> access.unwrap().valid() && access.unwrap().id() == self.actor_registration().0,
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
+            prior.is_some() ==> prior.unwrap().instance_id() == self.record_log_id(),
             census.is_some() ==> {
                 &&& recheck.is_none()
                 &&& census.unwrap().authority_visible(old(vs)@)
@@ -372,6 +373,7 @@ impl TaggedHead {
             evidence@.message.key() == evidence@.event.load_timestamp,
             evidence@.stored.instance_id() == self.record_log_id(),
             evidence@.stored.key() == evidence@.event.load_timestamp + 1,
+            prior.is_some() ==> prior.unwrap().key() < evidence@.stored.key(),
             floor.is_some() ==> {
                 let preceding = floor.unwrap();
                 &&& preceding.key() <= evidence@.message.key()
@@ -425,7 +427,7 @@ impl TaggedHead {
     pub(in crate::pool::banked_lifo) fn current(&self) -> u64 {
         proof_decl! { let tracked evidence; }
         let word = {
-            proof_with! { Tracked(vs), Tracked(ready), Tracked(floor), Tracked(recheck), Ghost(expected), Tracked(census), Tracked(access) => Tracked(evidence) }
+            proof_with! { Tracked(vs), Tracked(ready), Tracked(floor), Tracked(recheck), Ghost(expected), Tracked(census), Tracked(access), Tracked(prior) => Tracked(evidence) }
             self.sample_cohort(Ordering::Acquire)
         };
         proof_with! { |= Tracked(evidence) }
@@ -441,11 +443,12 @@ impl TaggedHead {
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
             Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>,
-            Tracked(access): Tracked<Option<&RosterAccess>>
+            Tracked(access): Tracked<Option<&RosterAccess>>, Tracked(prior): Tracked<Option<&CohortRoots::messages>>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
             access.is_some() ==> access.unwrap().valid() && access.unwrap().id() == self.actor_registration().0,
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
+            prior.is_some() ==> prior.unwrap().instance_id() == self.record_log_id(),
             census.is_some() ==> {
                 &&& recheck.is_none()
                 &&& census.unwrap().authority_visible(old(vs)@)
@@ -491,6 +494,7 @@ impl TaggedHead {
             evidence@.message.key() == evidence@.event.load_timestamp,
             evidence@.stored.instance_id() == self.record_log_id(),
             evidence@.stored.key() == evidence@.event.load_timestamp + 1,
+            prior.is_some() ==> prior.unwrap().key() < evidence@.stored.key(),
             floor.is_some() ==> {
                 let preceding = floor.unwrap();
                 &&& preceding.key() <= evidence@.message.key()
@@ -567,7 +571,7 @@ impl TaggedHead {
                     let tracked roots = self.record_roots.borrow();
                     ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
                     assert(vs@.contains(before.hist().thread_view(step.load_timestamp))) by {};
-                    let tracked (read, departure) = self.sample_departure(&held, floor, before, step.load_timestamp, vs@);
+                    let tracked (read, departure) = self.sample_departure(&held, floor, prior, before, step.load_timestamp, vs@);
                     let ghost preceding = held;
                     let tracked messages = advance_cohort(roots, self.invariant@.constant(),
                         before, &point, &mut held, preceding, word, word, step);

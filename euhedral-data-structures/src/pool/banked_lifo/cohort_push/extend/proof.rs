@@ -19,6 +19,8 @@ pub(in crate::pool::banked_lifo) tracked struct ExtendedPush {
     pub tracked payment: DebtSettlementReceipt,
     pub ghost paid: ThreadView,
     pub ghost allocation: RecordAllocation,
+    pub tracked miss: Option<crate::pool::banked_lifo::trusted::quota::MissInterval>,
+    pub tracked failed: Option<crate::pool::banked_lifo::trusted::CohortRoots::messages>,
     pub ghost census: crate::pool::banked_lifo::tagged::census::CohortCensus,
     pub ghost reserved: ThreadView,
     pub ghost released_from: ThreadView,

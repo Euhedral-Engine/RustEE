@@ -211,6 +211,9 @@ pub(super) fn checkout_between_accepted_returns(
     proof_decl! {
         assert(first);
         let ghost first_out = view@;
+        stack.bound_publication_delays(idx, first, first_in, first_out, first_receipt);
+        let ghost (failed, edits, held, claims) = first_receipt.publication_delays();
+        assert(failed <= edits + held + 2 * claims);
         let tracked refused;
     }
     let duplicate = {
@@ -219,6 +222,8 @@ pub(super) fn checkout_between_accepted_returns(
     };
     proof_decl! {
         assert(!duplicate);
+        stack.bound_publication_delays(idx, duplicate, first_out, view@, refused);
+        assert(refused.publication_delays() == (0nat, 0nat, 0nat, 0nat));
         assert(refused.checked_out() == Some(false));
         assert(refused.before_bits() == refused.after_bits());
         let ghost checkout_in = view@;

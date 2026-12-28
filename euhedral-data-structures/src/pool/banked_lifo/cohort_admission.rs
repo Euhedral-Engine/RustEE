@@ -36,6 +36,14 @@ use super::trusted::slot_actors::{
 #[cfg(verus_keep_ghost)]
 use super::trusted::tagged_actors::SlotActors;
 
+#[cfg(verus_keep_ghost)]
+pub(super) mod proof;
+
+#[cfg(verus_keep_ghost)]
+pub(super) use progress::{AdmissionLoss, recorded_losses};
+#[cfg(verus_keep_ghost)]
+pub(super) use proof::verus::progress;
+
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};

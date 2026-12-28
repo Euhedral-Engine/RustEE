@@ -226,6 +226,29 @@ impl FreeIndexStack {
         }
     }
 
+    /// Each retry needs a selector edit or a physical bitmap change.
+    /// A preexisting occupation permits its return. A new claim permits
+    /// at most two changes. Refusal does not enter the publication loop.
+    pub proof fn bound_publication_delays(
+        &self, idx: u32, accepted: bool, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPush<'_>,
+    )
+        requires self.pushed(idx, accepted, invoked, returned, receipt),
+        ensures
+            !accepted ==> receipt.publication_delays() == (0nat, 0nat, 0nat, 0nat),
+            ({
+                let (attempts, edits, initial, claims) = receipt.publication_delays();
+                attempts <= edits + initial + 2 * claims
+            }),
+        opens_invariants none
+    {
+        receipt.identify_delays();
+        if accepted {
+            let (reserved, pushed) = receipt.publication.unwrap();
+            crate::pool::banked_lifo::dispatch::project_delays(
+                pushed, &self.lifo, &padded_inner(self.head), idx, reserved, receipt.checked, returned);
+        }
+    }
+
     /// Projects the public bitmap-log and physical-history fields of a push receipt.
     pub proof fn project_pushed(
         &self, idx: u32, accepted: bool, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPush<'_>,

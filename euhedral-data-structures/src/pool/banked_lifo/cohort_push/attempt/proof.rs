@@ -19,6 +19,9 @@ verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct PushAttempt<'a> {
     pub tracked initial: CohortSample,
+    pub ghost history: (crate::pool::banked_lifo::cohort_admission::progress::Flights,
+        Map<nat, crate::pool::banked_lifo::trusted::root_records::CohortMessage>),
+    pub tracked delay: Option<crate::pool::banked_lifo::cohort_admission::progress::Delay>,
     pub ghost sampled: ThreadView,
     pub ghost pair: (u32, usize),
     pub ghost pin: Option<CohortPin<'a>>,

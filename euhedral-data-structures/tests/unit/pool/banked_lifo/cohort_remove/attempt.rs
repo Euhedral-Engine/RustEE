@@ -136,7 +136,7 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
     }
     let result = {
         proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(None),
-        Tracked(None), Tracked(commit), Ghost(None), Tracked(direct), Tracked(roster), Ghost(link_ns) => Tracked(removal) }
+        Tracked(None), Tracked(commit), Ghost(None), Tracked(direct), Tracked(roster), Ghost(link_ns), Tracked(None) => Tracked(removal) }
         pool.remove_pinned(head, expected, available, id, epoch)
     };
     proof_decl! { let tracked owner = removal.owner; }
@@ -241,7 +241,7 @@ pub(in crate::pool::banked_lifo) fn first_loop_removal(
     }
     let result = {
         proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked(member), Tracked(raw),
-        Tracked(counter), Tracked(commit), Ghost(actor), Tracked(sponsor), Tracked(roster), Ghost(link_ns) => Tracked(removal) }
+        Tracked(counter), Tracked(commit), Ghost(actor), Tracked(sponsor), Tracked(roster), Ghost(link_ns), Tracked(None) => Tracked(removal) }
         pool.remove_pinned(head, expected, available, id, epoch)
     };
     proof_decl! {
@@ -356,7 +356,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         let tracked initial;
     }
     let expected = {
-        proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(None), Tracked(None) => Tracked(initial) }
+        proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(None), Tracked(None), Tracked(None) => Tracked(initial) }
         head.fast.tagged.current()
     };
     let (available, id) = pool.encoding.unpack(expected);
@@ -434,7 +434,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
     }
     let result = {
         proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(&observed), Tracked((ticket, handle)), Tracked(Some(raw)),
-        Tracked(Some(pin.count)), Tracked(commit), Ghost(Some(sponsor.key())), Tracked(direct), Tracked(roster), Ghost(link_ns) => Tracked(removal) }
+        Tracked(Some(pin.count)), Tracked(commit), Ghost(Some(sponsor.key())), Tracked(direct), Tracked(roster), Ghost(link_ns), Tracked(None) => Tracked(removal) }
         pool.remove_pinned(head, expected, available, id, epoch)
     };
     proof_with! { |= Tracked(Some(removal)) }

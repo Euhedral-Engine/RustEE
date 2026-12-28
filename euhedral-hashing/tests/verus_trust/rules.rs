@@ -4496,7 +4496,7 @@ fn push_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
     let (_, open, end) = method_bounds(tokens, "push_cohort", None)?;
     let body = tokens.get(open + 1..end)?;
     let resume = super::tokens::tokens(
-        "retries = retries.push((before, prior, attempt)); held = attempt.retry.tracked_unwrap(); } }",
+        "retries = retries.push((before, prior, attempt)); prefix = self.record_delay(head, prefix, attempt.delay.tracked_unwrap()); held = attempt.retry.tracked_unwrap(); } }",
     );
     (owner < attribute
         && end < close_of(tokens, owner)

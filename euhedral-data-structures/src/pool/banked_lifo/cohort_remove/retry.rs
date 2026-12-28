@@ -58,12 +58,14 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) fn pop_cohort(&self, head: &LifoHead) -> Option<u32> {
         proof_decl! {
             let ghost entered = view@;
+            let tracked mut losses = Map::tracked_empty();
             let tracked mut retained_opt: Option<RetainedPop<'_>> = None;
         }
         let epoch_id;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 entered == old(view)@,
+                head.awaiting_admission(losses, view@),
                 view@.contains(entered),
                 self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, view@),
             invariant_except_break
@@ -98,6 +100,9 @@ impl BankedLifo {
                 }
                 AdmitStep::Retry => {
                     proof! {
+                        head.project_cohort(self, link_ns);
+                        head.append_loss(&mut losses, attempt.loss.tracked_unwrap(), before, view@,
+                            super::super::trusted::create_open_invariant_credit());
                         self.carry_cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, before, view@);
                     }
                 }
@@ -111,6 +116,7 @@ impl BankedLifo {
                 AdmitStep::Retained(id) => {
                     proof! {
                         self.carry_cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, before, view@);
+                        head.preserve_losses(losses, before, view@);
                         retained_opt = attempt.retained;
                     }
                     epoch_id = id;
@@ -120,6 +126,8 @@ impl BankedLifo {
         }
         proof_decl! {
             let tracked mut state = retained_opt.tracked_unwrap();
+            let tracked mut prefix: super::super::cohort_admission::progress::Flights = (Map::tracked_empty(), None);
+            let ghost mut attempts = 0nat;
             let tracked mut detached_opt: Option<RetainedPop<'_>> = None;
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -131,6 +139,8 @@ impl BankedLifo {
                 old(access).advanced(*access, head.fast.tagged.actor_registration().1, -1int),
             invariant_except_break
                 state.valid(self, head, epoch_id, view@),
+                self.ordered_prefix(head, prefix),
+                super::super::cohort_admission::progress::retries(prefix) == attempts,
             ensures
                 detached_opt.is_some()
                     && detached_opt.unwrap().valid(self, head, epoch_id, view@)
@@ -143,13 +153,19 @@ impl BankedLifo {
             }
             let step = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
-                Tracked(roster), Tracked(state), Ghost(link_ns) => Tracked(attempt) }
+                Tracked(roster), Tracked(state), Ghost(link_ns), Tracked(&prefix) => Tracked(attempt) }
                 self.try_retry_pop(head, epoch_id)
             };
             match step {
                 RetryStep::Retry => {
                     proof! {
                         self.carry_cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, before, view@);
+                        head.project_cohort(self, link_ns);
+                        self.record_allocation_range(*ready);
+                        prefix = self.record_delay(head, prefix, attempt.delay.tracked_unwrap());
+                        attempts = attempts + 1;
+                        let log = self.count_delays(head, &prefix, super::super::trusted::create_open_invariant_credit());
+                        assert(self.bounds_delays(head, (prefix, log), attempts));
                         state = attempt.retained.tracked_unwrap();
                     }
                 }

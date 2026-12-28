@@ -2,7 +2,11 @@
 //! Reading the cohort and its available actors before a push.
 
 #[cfg(verus_keep_ghost)]
+use super::super::cohort_admission::progress::Flights;
+#[cfg(verus_keep_ghost)]
 use super::super::encoding::FIRST_EPOCH;
+#[cfg(verus_keep_ghost)]
+use super::super::tagged::census::CensusSource;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::root_records::CohortSample;
 #[cfg(verus_keep_ghost)]
@@ -26,9 +30,10 @@ impl BankedLifo {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(roster): Tracked<&RosterInvariant>,
-            Tracked(actor): Tracked<&SlotActor>, Ghost(slot): Ghost<u32>, Ghost(link_ns): Ghost<int>
+            Tracked(actor): Tracked<&SlotActor>, Ghost(slot): Ghost<u32>, Ghost(link_ns): Ghost<int>, Tracked(prefix): Tracked<&Flights>
             -> sample: Tracked<CohortSample>
         requires
+            self.ordered_prefix(head, *prefix),
             head.uses(self, link_ns), head.record_operations_ready(self, *ready),
             self.storage_ready(*ready), head.census_ready(self, *roster),
             cohort.instance_id() == head.fast.tagged.history_id(),
@@ -45,6 +50,10 @@ impl BankedLifo {
                 &&& word == self.encoding.word(available, id)
                 &&& (id == self.encoding.empty_id()) == (word == self.encoding.word(0, self.encoding.empty_id()))
                 &&& available < self.capacity()
+                &&& prefix.0.len() > 0 ==> prefix.0[(prefix.0.len()-1) as nat].1.key() < stored.key()
+                &&& prefix.1.is_some() ==> prefix.1.unwrap().1.key() <= census.records().key()
+                &&& sample@.after.get_timestamp(final(view)@).is_some()
+                &&& sample@.after.get_timestamp(final(view)@).unwrap() >= stored.key()
                 &&& sample@.census.is_some() && census.root() == stored
                 &&& census.head() == (self.slot_actor_id(), tagged.actor_registration().1, tagged.history_id())
                 &&& census.available().len() == available && !census.parked().dom().contains(actor.key())
@@ -77,11 +86,13 @@ impl BankedLifo {
             head.project_record_operations(self, *ready);
             self.record_allocation_range(*ready);
             let tracked source = self.push_source(head, *ready, roster, Some(actor), link_ns, view@);
+            let tracked prior = self.previous_delay(head, prefix);
+            let tracked source = CensusSource { floor: prior.1, ..source };
             let tracked sampled;
         }
         let word = {
-            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None),
-            Ghost(arbitrary()), Tracked(Some(source)), Tracked(None) => Tracked(sampled) }
+            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(prior.0), Tracked(None),
+            Ghost(arbitrary()), Tracked(Some(source)), Tracked(None), Tracked(None) => Tracked(sampled) }
             head.fast.tagged.current()
         };
         let (available, id) = self.encoding.unpack(word);

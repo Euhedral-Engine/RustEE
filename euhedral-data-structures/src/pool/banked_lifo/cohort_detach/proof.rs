@@ -31,6 +31,7 @@ pub(in crate::pool) open spec fn returning_actors(
 }
 
 pub(super) tracked struct DetachAttempt {
+    pub tracked loss: Option<super::super::cohort_admission::AdmissionLoss>,
     pub tracked empty: Option<CohortEmptySample>,
     pub tracked chain: Option<OwnedChain>,
     pub tracked actors: Option<Map<nat, (SlotActor, RawActorRight)>>,
