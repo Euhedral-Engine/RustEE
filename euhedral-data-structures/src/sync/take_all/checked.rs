@@ -109,7 +109,7 @@ impl<N: Linked> TakenState<N> {
             owns_link(handed_back@.unwrap().0),
             handed_back@.unwrap().0.0@ == old(self).link_binding(old(self).order().last()),
             handed_back@.unwrap().0.0@.node == node.as_ptr(),
-            handed_back@.unwrap().1@.contains(handed_back@.unwrap().0.1.thread_view()),
+            handed_back@.unwrap().1@.contains(handed_back@.unwrap().0.1.0.thread_view()),
             final(self).order() == old(self).order().drop_last(),
         no_unwind
     {
@@ -228,7 +228,7 @@ impl<N: Linked> Taken<N> {
                 &&& owns_link(handed_back@.unwrap().0)
                 &&& handed_back@.unwrap().0.0@ == old(self).link_binding(old(self).order().last())
                 &&& handed_back@.unwrap().0.0@.node == node.unwrap().as_ptr()
-                &&& handed_back@.unwrap().1@.contains(handed_back@.unwrap().0.1.thread_view())
+                &&& handed_back@.unwrap().1@.contains(handed_back@.unwrap().0.1.0.thread_view())
                 &&& final(self).order() == old(self).order().drop_last()
             } else {
                 &&& node.is_none()
@@ -251,7 +251,11 @@ impl<N: Linked> Taken<N> {
         }
         // SAFETY: The winning seal gave this caller the list and the node stays valid until yielded.
         let link = unsafe {
-            raw::borrow_link(node, Tracked(self.state.links.0.borrow().tracked_borrow().1.tracked_borrow(address)))
+            raw::borrow_link(
+                node,
+                Tracked(self.state.links.0.borrow().tracked_borrow().1.tracked_borrow(address)),
+                Tracked(&self.state.links.0.borrow().tracked_borrow().2),
+            )
         };
         self.state.advance(node, link)
     }
@@ -282,7 +286,7 @@ impl<N: Linked> Iterator for Taken<N> {
 }
 
 #[inline]
-pub(super) fn sealed<N>(head: &Head<N>, Tracked(prior): Tracked<Option<(ViewSeen, Seal)>>, Tracked(permit): Tracked<&mut StackAccess<'_>>)
+pub(super) fn sealed<N: Linked>(head: &Head<N>, Tracked(prior): Tracked<Option<(ViewSeen, Seal)>>, Tracked(permit): Tracked<&mut StackAccess<'_>>)
     -> ((reason, read, receipt, observed): SealedObservation<N>)
     requires
         head.wf(),
@@ -338,7 +342,7 @@ pub(super) fn sealed<N>(head: &Head<N>, Tracked(prior): Tracked<Option<(ViewSeen
 }
 
 #[inline]
-pub(super) fn reopen<N>(
+pub(super) fn reopen<N: Linked>(
     head: &Head<N>, reset: Tracked<Reset>, old_view: Tracked<ViewSeen>,
 ) -> ((ordered, written, seen, start): ReopenOutcome)
     requires
@@ -382,7 +386,7 @@ pub(super) unsafe fn push<N: Linked>(
         node.as_ptr().addr() >= 4,
         owns_link(initial@),
         initial@.0@.node == node.as_ptr(),
-        caller@.contains(initial@.1.thread_view()),
+        caller@.contains(initial@.1.0.thread_view()),
     ensures
         attempted@.0 == old(permit).publication(),
         !fresh.registered(head.order_id()) ==> result.is_err() && !attempted@.1,
@@ -418,7 +422,7 @@ pub(super) unsafe fn push<N: Linked>(
             &&& owns_link(returned)
             &&& returned.0 == initial@.0
             &&& next_pointer(returned) == next_pointer(initial@)
-            &&& seen@.contains(returned.1.thread_view())
+            &&& seen@.contains(returned.1.0.thread_view())
             &&& !attempted@.1 ==> returned == initial@
         },
     opens_invariants any
@@ -450,7 +454,7 @@ pub(super) unsafe fn push<N: Linked>(
         return (Err(reason), Tracked(None), Tracked(Some((receipt, initial.get(), view))), Ghost((publication, false)));
     }
     // SAFETY: The caller's lease keeps the node and its stable link alive.
-    let link = unsafe { raw::borrow_link(node, Tracked(initial.borrow())) };
+    let link = unsafe { raw::borrow_link(node, Tracked(initial.borrow()), Tracked(&view)) };
     // SAFETY: The newly acquired lease is private to this push.
     let (saved, mut lease, Tracked(saved_view)) = unsafe { link.read_link(initial, Tracked(view)) };
     proof {
@@ -482,7 +486,7 @@ pub(super) unsafe fn push<N: Linked>(
             saved == next_pointer(initial@),
             lease@.0@.node == node.as_ptr(),
             lease@.0@.cell == link.id(),
-            view@.contains(lease@.1.thread_view()),
+            view@.contains(lease@.1.0.thread_view()),
             _offer@.instance_id() == head.order_id(),
             _offer@.element() == (node.as_ptr().addr(), link.id()),
     {
@@ -495,7 +499,7 @@ pub(super) unsafe fn push<N: Linked>(
             assert(_written@.0@.node == node.as_ptr());
             assert(_written@.0@.cell == link.id());
             assert(next_pointer(_written@) == source.0);
-            assert(view@ == _written@.1.thread_view());
+            assert(view@ == _written@.1.0.thread_view());
             ThreadView::contains_refl(view@);
             assert(_offer@.instance_id() == head.order_id());
             assert(_offer@.element() == (node.as_ptr().addr(), _written@.0@.cell));

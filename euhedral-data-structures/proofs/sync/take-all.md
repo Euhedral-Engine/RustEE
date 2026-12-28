@@ -16,10 +16,15 @@ with the original link value. Each failed exchange retains the reservation.
 A pusher that has already written the link restores its previous value on
 refusal. The closing thread never waits for a reservation.
 
-A reservation is proof evidence for the unsafe caller's exclusive ownership
-of a live, stationary node. A checked preparation reserves the address and
-link together. It cannot reserve an address or link already in the list or
-in another pending offer. A caller that has recovered a node and observed
+The [node lease](../../src/sync/take_all/verus/links.rs) carries ownership of
+the allocation. The pointer comes from that allocation. The
+[link selector](../../src/sync/take_all/link_access.rs) identifies the
+field of its stored value. Binding requires the full permission for that
+field and visibility of both initializations. Each transfer preserves
+the allocation, field identity, and visibility needed for the next access.
+
+A checked preparation reserves the address and link together. It cannot
+reserve an address or link already in the list or in another pending offer. A caller that has recovered a node and observed
 the closing write can present that receipt to prove an immediate refusal
 without reserving it again. Preparation and receipts add no runtime checks.
 
@@ -62,11 +67,13 @@ handoff, a competing close with an outstanding push, and ordered checkout.
 The general handoff result connects the push result to the winning list
 even when a different closer took the chain.
 
-The [Rust boundary](../../src/sync/take_all/raw.rs) checks the native
-alignment requirement at compile time and borrows the field identified by
-the caller's unsafe link contract. Verified storage must have a live address
-outside the reserved sentinel range. The allocation contract guarantees a
-nonzero pointer and leaves alignment to the storage provider. The owner is
-responsible for keeping the node alive, making its link accessor stable, and
-ordering transfers before and after reuse. The proof covers returned
-operations. A weak exchange can retry indefinitely under interference.
+The verified construction uses the crate's boxed storage permission.
+The [Rust boundary](../../src/sync/take_all/raw.rs) checks alignment at
+compile time and borrows the selected field of a live node. The allocation
+contract guarantees a nonzero pointer. The storage provider must establish
+that an aligned address lies outside the reserved sentinel range. Native
+callers using other storage must keep the node stationary and live, use
+the same private field throughout, and order transfers before and after
+reuse. In particular, this proof does not establish the lifetime of a
+node in an external graph pool. A weak exchange can retry indefinitely
+under interference.

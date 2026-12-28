@@ -473,7 +473,7 @@ impl<N: Linked> TakeAllStack<N> {
             node.as_ptr().addr() >= 4,
             owns_link(lease),
             lease.0@.node == node.as_ptr(),
-            seen@.contains(lease.1.thread_view()),
+            seen@.contains(lease.1.0.thread_view()),
         ensures
             outcome@.2@.0 == old(permit).publication(),
             !fresh.registered(self.order_id()) ==> result.is_err() && !outcome@.2@.1,
@@ -509,7 +509,7 @@ impl<N: Linked> TakeAllStack<N> {
                 &&& owns_link(returned)
                 &&& returned.0 == lease.0
                 &&& next_pointer(returned) == next_pointer(lease)
-                &&& after@.contains(returned.1.thread_view())
+                &&& after@.contains(returned.1.0.thread_view())
                 &&& !outcome@.2@.1 ==> returned == lease
             },
         opens_invariants any

@@ -15,13 +15,6 @@ use super::links::owns_link;
 
 verus! {
 
-#[cfg(verus_keep_ghost)]
-#[verifier::external_trait_specification]
-pub trait ExLinked: Sized {
-    type ExternalTraitSpecificationFor: Linked;
-    fn link(&self) -> &Link<Self>;
-}
-
 /// Enforces the four-byte node alignment requirement at compile time.
 #[inline(always)]
 #[verifier::external_body]
@@ -38,13 +31,13 @@ pub(super) fn assert_node_alignment<N>()
 }
 
 #[verifier::reject_recursive_types(N)]
-pub(super) struct Access<'a, N> {
+pub(super) struct Access<'a, N: Linked> {
     head: &'a Head<N>,
     #[allow(dead_code, reason = "epoch custody is erased")]
     epoch: Tracked<Option<EpochUse>>,
 }
 
-impl<'a, N> Access<'a, N> {
+impl<'a, N: Linked> Access<'a, N> {
     pub closed spec fn valid(&self) -> bool {
         self.epoch@.is_some()
     }
@@ -106,7 +99,7 @@ impl<'a, N> Access<'a, N> {
 
 /// Entering borrows the exact generation supplied by construction or checkout.
 #[inline(always)]
-pub(super) fn begin<'a, N>(
+pub(super) fn begin<'a, N: Linked>(
     head: &'a Head<N>, Tracked(permit): Tracked<&mut StackAccess<'_>>,
 ) -> ((access, seen): (Access<'a, N>, Tracked<ViewSeen>))
     requires head.wf(), old(permit).beginning(head.access_id()),
@@ -134,8 +127,12 @@ pub(super) fn begin<'a, N>(
 pub(super) unsafe fn borrow_link<'a, N: Linked>(
     node: NonNull<N>,
     Tracked(lease): Tracked<&LinkLease<N>>,
+    Tracked(seen): Tracked<&ViewSeen>,
 ) -> (link: &'a Link<N>)
-    requires owns_link(*lease), lease.0@.node == node.as_ptr(),
+    requires
+        owns_link(*lease),
+        lease.0@.node == node.as_ptr(),
+        seen@.contains(lease.1.0.thread_view()),
     ensures link.id() == lease.0@.cell,
     opens_invariants any
 {
@@ -145,7 +142,7 @@ pub(super) unsafe fn borrow_link<'a, N: Linked>(
 
 } // verus!
 
-impl<N> Drop for Access<'_, N> {
+impl<N: Linked> Drop for Access<'_, N> {
     #[inline(always)]
     fn drop(&mut self) {
         self.close();

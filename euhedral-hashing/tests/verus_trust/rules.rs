@@ -1674,7 +1674,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             } }",
         )],
         "sync/take_all/raw.rs" => &[(
-            "impl<N> Drop for Access<'_, N> {",
+            "impl<N: Linked> Drop for Access<'_, N> {",
             "#[inline(always)]
             fn drop(&mut self) {
                 self.close();

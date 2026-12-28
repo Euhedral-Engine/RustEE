@@ -142,7 +142,7 @@ pub use head_state::{pointer_origins, sealed_address};
 #[cfg(verus_keep_ghost)]
 pub use link_word::LinkWord;
 #[cfg(verus_keep_ghost)]
-pub use links::{LinkBinding, LinkLease, next_pointer, owns_link};
+pub use links::{LinkBinding, LinkLease, NodeLease, next_pointer, owns_link};
 #[cfg(verus_keep_ghost)]
 pub use order::SealRecord;
 #[cfg(verus_keep_ghost)]
@@ -242,16 +242,7 @@ unsafe impl<N> Send for LinkWord<N> {}
 // SAFETY: Sharing the word grants neither permission.
 unsafe impl<N> Sync for LinkWord<N> {}
 
-/// A node of a [`TakeAllStack`].
-///
-/// # Safety
-///
-/// [`link`](Self::link) always returns the same link for this node alone. No other node shares it,
-/// and only the stack uses it. The pushing and sealing threads can both call `link`.
-pub unsafe trait Linked: Sized {
-    /// The node's link to the next node of the stack it is in.
-    fn link(&self) -> &Link<Self>;
-}
+pub use link_access::Linked;
 
 verus! {
 

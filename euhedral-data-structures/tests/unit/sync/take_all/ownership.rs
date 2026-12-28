@@ -2,10 +2,10 @@
 #![cfg(verus_keep_ghost)]
 //! An intrusive node retains its own link across a push, seal and ordered reuse.
 
-use crate::box_lease::{self, BoxLease};
+use crate::box_lease;
 use crate::sync::owned::OwnedPermission;
 use crate::sync::take_all::{
-    FreshLink, Link, LinkLease, LinkWord, Linked, next_pointer, owns_link,
+    FreshLink, Link, LinkBinding, LinkLease, LinkWord, Linked, NodeLease, next_pointer, owns_link,
 };
 use core::ptr::{self, NonNull};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -23,24 +23,26 @@ pub struct Waiter {
 
 // SAFETY: The link is a field of each waiter and has no other user.
 unsafe impl Linked for Waiter {
+    open spec fn link_id(&self) -> vstd::resource::Loc {
+        self.link.id()
+    }
+
     fn link(&self) -> (field: &Link<Self>)
-        ensures field.id() == self.link.id(),
     {
         &self.link
     }
 }
 
-type Allocation = (BoxLease<Waiter>, LinkLease<Waiter>, ViewSeen);
+type Allocation = (Ghost<LinkBinding<Waiter>>, LinkLease<Waiter>, ViewSeen);
 
 spec fn bound(node: NonNull<Waiter>, allocation: Allocation) -> bool {
     let (live, lease, seen) = allocation;
-    &&& live.pointer() == node.as_ptr()
+    &&& live@.node == node.as_ptr()
     &&& node.as_ptr().addr() != 0
     &&& owns_link(lease)
-    &&& lease.0@.node == live.pointer()
-    &&& lease.0@.cell == live.value().link.id()
-    &&& seen@.contains(lease.1.thread_view())
-    &&& seen@.contains(live.initialized_at())
+    &&& lease.0@ == live@
+    &&& lease.0@.cell == lease.1.1.value().value().link.id()
+    &&& seen@.contains(lease.1.0.thread_view())
 }
 
 } // verus!
@@ -69,15 +71,16 @@ fn waiter(use_default: bool) -> NonNull<Waiter> {
     let value = Waiter { link };
     let field = value.link();
     proof! { assert(field.id() == created.0.id()); }
+    proof! { broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms; }
     let (pointer, live, seen) = box_lease::allocate(value);
     let node = NonNull::new(pointer).unwrap();
     proof_decl! {
         let tracked (permission, initialized) = created;
-        let tracked live = live.get();
+        let tracked live = NodeLease::from_storage(live.get());
         let tracked seen = seen.get();
-        let tracked lease = live.value().link.bind_lease(pointer, permission);
         let tracked joined = initialized.join(seen);
-        let tracked allocation: Allocation = (live, lease, joined);
+        let tracked (lease, ready) = live.value().link.bind_lease(live, permission, joined);
+        let tracked allocation: Allocation = (Ghost(lease.0@), lease, ready);
     }
     proof! {
         broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
@@ -165,7 +168,7 @@ fn push_take_and_reuse(node: NonNull<Waiter>, use_default: bool) -> Option<NonNu
         stack.winning_chain_contains(&admission, &receipt, taken.pointers(), node.as_ptr());
         assert(taken.pointers()[node.as_ptr().addr()] == node.as_ptr());
         assert(taken.order().to_set().contains(node.as_ptr().addr()));
-        assert(taken.link_binding(node.as_ptr().addr()).cell == live.value().link.id());
+        assert(taken.link_binding(node.as_ptr().addr()).cell == live@.cell);
     }
     proof_decl! { let tracked retained: Option<StackAccess<'static>>; }
     let before_return = {
@@ -178,10 +181,10 @@ fn push_take_and_reuse(node: NonNull<Waiter>, use_default: bool) -> Option<NonNu
     let exhausted = taken.next();
     proof! {
         assert(first.is_some());
-        assert(first.unwrap().as_ptr() == live.pointer());
+        assert(first.unwrap().as_ptr() == live@.node);
         assert(handoff@.is_some());
         assert(handoff@.unwrap().0.0@.node == node.as_ptr());
-        assert(handoff@.unwrap().0.0@.cell == live.value().link.id());
+        assert(handoff@.unwrap().0.0@.cell == live@.cell);
         assert(exhausted.is_none());
     }
     proof_decl! {
@@ -191,7 +194,7 @@ fn push_take_and_reuse(node: NonNull<Waiter>, use_default: bool) -> Option<NonNu
         let tracked refused: Push;
     }
     proof! {
-        ThreadView::contains_trans(joined@, acquired@, held.1.thread_view());
+        ThreadView::contains_trans(joined@, acquired@, held.1.0.thread_view());
         stack.seen_monotonic(published@, joined@, receipt.element().stamp);
     }
     // SAFETY: The winning traversal handed this exact node back before this call.
@@ -302,8 +305,7 @@ fn push_take_and_reuse(node: NonNull<Waiter>, use_default: bool) -> Option<NonNu
         let tracked released: Allocation = (live, returned, combined);
     }
     proof! {
-        ThreadView::contains_trans(combined@, seen@, live.initialized_at());
-        ThreadView::contains_trans(combined@, after@, returned.1.thread_view());
+        ThreadView::contains_trans(combined@, after@, returned.1.0.thread_view());
     }
     proof_with! { |= Tracked(released) }
     first
@@ -372,12 +374,34 @@ fn close_before_publication(node: NonNull<Waiter>) -> Result<(), Sealed> {
         let tracked released: Allocation = (live, returned, combined);
     }
     proof! {
-        ThreadView::contains_trans(combined@, seen@, live.initialized_at());
-        ThreadView::contains_trans(combined@, after@, returned.1.thread_view());
+        ThreadView::contains_trans(combined@, after@, returned.1.0.thread_view());
     }
     proof_with! { |= Tracked(released) }
     result
 }
+
+verus! {
+
+unsafe fn recover_box(
+    pointer: *mut Waiter, Tracked(lease): Tracked<LinkLease<Waiter>>, Tracked(seen): Tracked<ViewSeen>,
+) -> (value: Box<Waiter>)
+    requires
+        owns_link(lease),
+        pointer.addr() != 0,
+        pointer == lease.0@.node,
+        seen@.contains(lease.1.0.thread_view()),
+    ensures *value == lease.1.1.value().value(),
+    opens_invariants none
+    no_unwind
+{
+    let tracked (node, permission) = Link::unbind_lease(lease, seen);
+    let tracked storage = node.into_storage();
+    proof { ThreadView::contains_trans(seen@, permission.thread_view(), storage.initialized_at()); }
+    // SAFETY: The returned node owns its storage and has no outstanding native borrows.
+    unsafe { box_lease::into_box(pointer, Tracked(storage), Tracked(seen)) }
+}
+
+} // verus!
 
 #[verus_verify]
 #[verus_spec(result =>
@@ -393,7 +417,7 @@ fn constructed_waiter(use_default: bool, close_first: bool) -> (usize, Option<Bo
     let pointer = node.as_ptr();
     if pointer.addr() < 4 {
         // SAFETY: No push has seen this allocation.
-        let _owned = verus_exec_expr! { unsafe { box_lease::into_box(pointer, Tracked(input.0), Tracked(input.2)) } };
+        let _owned = verus_exec_expr! { unsafe { recover_box(pointer, Tracked(input.1), Tracked(input.2)) } };
         return (pointer.addr(), None);
     }
     proof_decl! { let tracked released: Allocation; }
@@ -410,7 +434,7 @@ fn constructed_waiter(use_default: bool, close_first: bool) -> (usize, Option<Bo
     };
     proof! { assert(recovered.unwrap().as_ptr() == pointer); }
     // SAFETY: Each path recovered the original node with its exclusive lease.
-    let owned = verus_exec_expr! { unsafe { box_lease::into_box(recovered.unwrap().as_ptr(), Tracked(released.0), Tracked(released.2)) } };
+    let owned = verus_exec_expr! { unsafe { recover_box(recovered.unwrap().as_ptr(), Tracked(released.1), Tracked(released.2)) } };
     (pointer.addr(), Some(owned))
 }
 
@@ -430,7 +454,7 @@ unsafe fn check_handoff<N: Linked>(
         fresh@.binding() == input@.0@, fresh@.registered(head.order_id()),
         old(permit).prepared(head.access_id(), (node.as_ptr().addr(), input@.0@.cell)),
         node.as_ptr().addr() >= 4, owns_link(input@),
-        input@.0@.node == node.as_ptr(), seen@@.contains(input@.1.thread_view()),
+        input@.0@.node == node.as_ptr(), seen@@.contains(input@.1.0.thread_view()),
     ensures
         final(permit).ready(head.access_id()),
         final(permit).same_run(*old(permit)),
@@ -467,7 +491,7 @@ unsafe fn check_handoff<N: Linked>(
             assert(result.unwrap_err() == receipt@.element().reason);
             assert(owns_link(returned) && returned.0@ == binding);
             assert(next_pointer(returned) == original);
-            assert(ready@.contains(returned.1.thread_view()));
+            assert(ready@.contains(returned.1.0.thread_view()));
         }
         if winner@.is_none() {
             assert(list.order() =~= Seq::empty());

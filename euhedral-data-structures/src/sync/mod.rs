@@ -65,8 +65,8 @@ pub use owned::OwnedPermission;
 #[cfg(verus_keep_ghost)]
 pub use take_all::{
     Admission, EpochPublication, FreshLink, HandedBack, HeadRead, HeadVersion, LinkBinding,
-    LinkLease, LinkWord, Loans as StackLoans, Refusal, Reset, Seal, SealAttempt, SealRecord,
-    StackAccess, Winner, next_pointer, owns_link, pointer_origins, sealed_address,
+    LinkLease, LinkWord, Loans as StackLoans, NodeLease, Refusal, Reset, Seal, SealAttempt,
+    SealRecord, StackAccess, Winner, next_pointer, owns_link, pointer_origins, sealed_address,
     version as head_version,
 };
 #[cfg(verus_keep_ghost)]

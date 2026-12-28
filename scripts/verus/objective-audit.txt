@@ -516,6 +516,7 @@ euhedral-data-structures/src/sync/take_all/verus/epochs.rs EpochPublication obje
 euhedral-data-structures/src/sync/take_all/verus/epochs.rs HeadVersion objective
 euhedral-data-structures/src/sync/take_all/verus/head_state.rs HeadFacts objective
 euhedral-data-structures/src/sync/take_all/verus/links.rs LinkBinding objective
+euhedral-data-structures/src/sync/take_all/verus/links.rs NodeLease objective
 euhedral-data-structures/src/sync/take_all/verus/order.rs SealRecord objective
 euhedral-data-structures/src/sync/take_all/verus/order.rs StackState objective
 euhedral-data-structures/src/sync/take_all/verus/permission.rs Generation objective

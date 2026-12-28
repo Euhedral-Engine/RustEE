@@ -13,7 +13,6 @@ use vstd::open_atomic_invariant;
 use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
-use super::Sealed;
 use super::checked::HandedBack;
 #[cfg(verus_keep_ghost)]
 use super::epoch_access::EpochAccess;
@@ -33,6 +32,7 @@ use super::order::StackOrder;
 #[cfg(verus_keep_ghost)]
 use super::permission::{Authority, Generation, Snapshot, issued};
 use super::types::StackAccess;
+use super::{Linked, Sealed};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
 #[cfg(verus_keep_ghost)]
@@ -56,7 +56,7 @@ pub tracked struct FreshLink<N> {
     tracked closed: Option<Seal>,
 }
 
-impl<N> FreshLink<N> {
+impl<N: Linked> FreshLink<N> {
     pub closed spec fn binding(self) -> LinkBinding<N> { self.binding }
 
     pub closed spec fn registered(self, order: InstanceId) -> bool {
@@ -132,7 +132,7 @@ pub(super) struct Head<N> {
     epochs: Tracked<EpochInstance>,
 }
 
-impl<N> Head<N> {
+impl<N: Linked> Head<N> {
     pub closed spec fn wf(&self) -> bool {
         &&& self.inv@.constant().0 == self.atomic.loc()
         &&& self.inv@.constant().1 == self.order@.id()
@@ -679,7 +679,7 @@ impl<N> Head<N> {
                 &&& request.0@.unwrap().1.0@.node == replacement
                 &&& owns_link(request.0@.unwrap().1)
                 &&& next_pointer(request.0@.unwrap().1) == source.0
-                &&& old(view)@.contains(request.0@.unwrap().1.1.thread_view())
+                &&& old(view)@.contains(request.0@.unwrap().1.1.0.thread_view())
                 &&& success == Ordering::Release
             },
         ensures
@@ -830,8 +830,8 @@ impl<N> Head<N> {
                             let tracked (offer, lease) = offered.tracked_unwrap();
                             let link = lease.0@.cell;
                             self.order.borrow().pending_offer(replacement.addr(), link, &state.0.1.0.0, &offer, &state.0.1.0.1.0);
-                            ThreadView::contains_trans(view@, earlier_view, lease.1.thread_view());
-                            ThreadView::contains_trans(update.store_message_view, view@, lease.1.thread_view());
+                            ThreadView::contains_trans(view@, earlier_view, lease.1.0.thread_view());
+                            ThreadView::contains_trans(update.store_message_view, view@, lease.1.0.thread_view());
                             ThreadView::contains_strict_contains(update.store_message_view, update.load_message_view);
                             add_link(
                                 state.1.0, earlier_order.pushed, earlier.pointers, self.null(),

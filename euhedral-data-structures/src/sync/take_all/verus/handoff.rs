@@ -27,7 +27,7 @@ impl<N: Linked> IteratorSpecImpl for Taken<N> {
     open spec fn peek(&self, _index: int) -> Option<NonNull<N>> { None }
 }
 
-pub(super) proof fn winning_chain_contains<N>(
+pub(super) proof fn winning_chain_contains<N: Linked>(
     tracked head: &Head<N>,
     tracked entry: &Admission,
     tracked seal: &Seal,

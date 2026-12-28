@@ -57,7 +57,7 @@ pub type HeadState<N> = (
 pub type HeadInvariant<N> = ObjectiveInvariant<HeadKey<N>, HeadState<N>, HeadPredicate>;
 pub struct HeadPredicate;
 
-impl<N> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPredicate {
+impl<N: super::Linked> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPredicate {
     open spec fn inv(key: HeadKey<N>, state: HeadState<N>) -> bool {
         let ((atomic, ((order, (offers, next_seal)), (versions, (epoch_state, facts)))), (leases, (authority, reset_owner))) = state;
         let ((publication, next), ((active, frozen), pending)) = epoch_state;
