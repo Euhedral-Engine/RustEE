@@ -260,11 +260,7 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
         },
     ensures
         ({
-            let new_item = if mode is Spsc {
-                S::item(claims[iter_total as int].record().payload)
-            } else {
-                mp_receipts[iter_total as int].1@.3
-            };
+            let new_item = new_ins.1;
             let next_states = prior_states.push(new_sink);
             let next_views = prior_views.push((accepted_before, accepted_after));
             let next_items = prior_items.push(new_item);
@@ -302,11 +298,7 @@ proof fn sc_transfer_step_accepted_proof<T, S: SlotStorage<T>, K: SinkSpec<T>, I
             })
         }),
 {
-    let new_item = if mode is Spsc {
-        S::item(claims[iter_total as int].record().payload)
-    } else {
-        mp_receipts[iter_total as int].1@.3
-    };
+    let new_item = new_ins.1;
     extend_sink_transferred_accepted(
         orig_sink, prev_sink, new_sink,
         prior_items, prior_states, prior_views,
@@ -2536,6 +2528,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     ConsumerMode::LiveMp => {
                         let tracked h = active_ref.mp.tracked_borrow().held.tracked_borrow();
                         h.meta.point.get_timestamp_monotonic(view_ref@, h.meta.seen);
+                        h.meta.point.covers_later(h.meta.msg.stamp, h.meta.seen, view_ref@);
                         ThreadView::contains_trans(view_ref@, h.meta.seen, h.meta.msg.message);
                         let tracked wl: Option<&'a AtomicPointsTo<S::MarkerWord>> = match &h.word_loan {
                             Some(pt) => Some(pt),
@@ -4922,6 +4915,7 @@ impl<T, S: SlotStorage<T>> ScPeekWithAttempt<T, S> for Core<T, S> {
                             ConsumerMode::LiveMp => {
                                 let tracked h = mp_h.tracked_borrow();
                                 h.meta.point.get_timestamp_monotonic(view_ref@, h.meta.seen);
+                                h.meta.point.covers_later(h.meta.msg.stamp, h.meta.seen, view_ref@);
                                 ThreadView::contains_trans(view_ref@, h.meta.seen, h.meta.msg.message);
                                 let tracked wl: Option<&AtomicPointsTo<S::MarkerWord>> = match &h.word_loan {
                                     Some(pt) => Some(pt),
@@ -5383,6 +5377,7 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
                             ConsumerMode::LiveMp => {
                                 let tracked h = mp_h.tracked_borrow();
                                 h.meta.point.get_timestamp_monotonic(view_ref@, h.meta.seen);
+                                h.meta.point.covers_later(h.meta.msg.stamp, h.meta.seen, view_ref@);
                                 ThreadView::contains_trans(view_ref@, h.meta.seen, h.meta.msg.message);
                                 let tracked wl: Option<&AtomicPointsTo<S::MarkerWord>> = match &h.word_loan {
                                     Some(pt) => Some(pt),
@@ -5992,6 +5987,7 @@ impl<T, S: SlotStorage<T>> ScTransferSlotAttempt<T, S> for Core<T, S> {
                             ConsumerMode::LiveMp => {
                                 let tracked h = mp_h.tracked_borrow();
                                 h.meta.point.get_timestamp_monotonic(view_ref@, h.meta.seen);
+                                h.meta.point.covers_later(h.meta.msg.stamp, h.meta.seen, view_ref@);
                                 ThreadView::contains_trans(view_ref@, h.meta.seen, h.meta.msg.message);
                                 let tracked wl: Option<&AtomicPointsTo<S::MarkerWord>> = match &h.word_loan {
                                     Some(pt) => Some(pt),

@@ -149,6 +149,8 @@ fn the_arc_owned_slot_can_be_borrowed_while_its_invariant_is_closed<T: CompactPo
         assert(acquire.message_view == enqueue.record().message.message);
         assert(seen@.contains(before_acquire));
         permitted.get_timestamp_monotonic(seen@, before_acquire);
+        ThreadView::contains_trans(seen@, before_acquire, initial_seen);
+        permitted.covers_later(readable.stamp(), first.after, seen@);
     }
     {
         let item = {

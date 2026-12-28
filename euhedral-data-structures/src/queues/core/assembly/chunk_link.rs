@@ -70,6 +70,7 @@ pub(in crate::queues) proof fn slot_right<T, S: SlotStorage<T>>(
         built.0.vacant_at(chunk, index as int, built.1@),
         sees_latest(built.0.tag, seen, built.1@),
         seen.contains(built.0.tag.hist().thread_view(built.1@)),
+        built.0.tag.covers_messages(built.1@, seen),
 {
     let tracked (cell, tag, stamp) = S::slot_parts(chunk.slot_values(), index, slot, seen);
     (SlotRight { phantom: core::marker::PhantomData, cell, tag }, stamp)

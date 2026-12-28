@@ -105,6 +105,7 @@ impl<T, S: SlotStorage<T>> MpCrossLinkRetirement<T, S> {
             &&& (#[trigger] self.old_pts[i]).loc() == slots[i as int].link_location()
             &&& seen_at(self.old_pts[i], self.old_floor, self.old_empties[i])
             &&& self.old_floor.contains(self.old_pts[i].hist().thread_view(self.old_empties[i]))
+            &&& self.old_pts[i].covers_messages(self.old_empties[i], self.old_floor)
             &&& crate::queues::verus::front_history::front_history(
                 self.old_pts[i], self.old_empties[i], S::link_vacancy(), None,
             )
@@ -112,6 +113,7 @@ impl<T, S: SlotStorage<T>> MpCrossLinkRetirement<T, S> {
         &&& self.link_word.loc() == slots[self.link_slot as int].link_location()
         &&& self.load.order == Ordering::Acquire
         &&& self.link_word.hist().is_max_timestamp(self.load.timestamp)
+        &&& self.link_word.covers_messages(self.load.timestamp, view)
         &&& self.link_word.get_timestamp(view) matches Some(lf) && self.load.timestamp <= lf
         &&& self.link_word.hist().get(self.load.timestamp) matches Some((w, mv))
             && S::is_link(w) && mv == self.load.message_view
@@ -2443,6 +2445,7 @@ pub(in crate::queues) proof fn commit_cross_link_and_retire<T, S: SlotStorage<T>
         &&& pub_msg.contains(prior.tail.hist().thread_view(cover_ts))
         &&& full_old.valid()
         &&& seen_at(lp_pt, l_old.floor, l_old.empties[link_slot])
+        &&& lp_pt.covers_messages(l_old.empties[link_slot], l_old.floor)
         &&& crate::queues::verus::front_history::front_history(
             lp_pt, l_old.empties[link_slot], S::link_vacancy(), None,
         )
@@ -2509,6 +2512,9 @@ pub(in crate::queues) proof fn commit_cross_link_and_retire<T, S: SlotStorage<T>
     ThreadView::contains_trans(after_view@, before_acq, cursor.give.unwrap()@.view);
     lh.successor.get_timestamp_monotonic(after_view@, lh.succ_stored_at);
     link_word.get_timestamp_monotonic(after_view@, pub_msg);
+    eg_before.link_point@.unwrap().covers_publication(
+        link_word, empty_link_ts, old_floor, val, load.timestamp, pub_msg, after_view@,
+    );
     let tracked old_entry_right = cursor.entry.tracked_take();
     mp_entry_right_monotonic(old_entry_right, old_meta, key.words.head(), before_acq, after_view@);
     assert(forall |i: usize| i < key.slots && i != link_slot ==>

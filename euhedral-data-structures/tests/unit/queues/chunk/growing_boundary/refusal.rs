@@ -43,10 +43,12 @@ fn refusal_preserves_the_sink_return(first: *mut u8, second: *mut u8, link: *mut
     let empty = ptr::null_mut::<u8>();
     let (word, Tracked(point), Tracked(mut view), Ghost(empty_stamp)) =
         PAtomicWeakPtr::new(empty);
+    let ghost created = view@;
     let tracked (vacancy, mut payload) = GhostVarAuth::new(None::<*mut u8>);
     let tracked (vacancy, mut view) = ViewAt::new_incl(vacancy, view);
     let tracked (tickets, next) = empty_tickets(0);
     let ghost initial_view = view@;
+    proof { point.covers_initial(empty_stamp, empty, created, initial_view); }
     let tracked (auth, mut reader) = GhostVarAuth::new(
         Reader { consumed: 0, floor: initial_view, hold: Hold::Free, taken: None::<Payload>, lent: None::<Payload> },
     );
@@ -244,6 +246,7 @@ fn refusal_preserves_the_sink_return(first: *mut u8, second: *mut u8, link: *mut
 
 fn tagged_link_transfers_the_frozen_position() {
     let (word, Tracked(point), Tracked(mut view), Ghost(empty_stamp)) = PAtomicWeakU8::new(EMPTY);
+    proof { point.covers_initial(empty_stamp, EMPTY, view@, view@); }
     let tracked (tickets, next) = empty_tickets(0);
     let ghost initial = view@;
     let tracked (auth, reader) = GhostVarAuth::new(
@@ -301,6 +304,9 @@ fn producers_preserve_the_outstanding_loan() {
         p0.get_timestamp_monotonic(initial, v0@);
         p1.get_timestamp_monotonic(initial, v1@);
         p2.get_timestamp_monotonic(initial, v2@);
+        p0.covers_initial(t0, EMPTY, v0@, initial);
+        p1.covers_initial(t1, EMPTY, v1@, initial);
+        p2.covers_initial(t2, EMPTY, v2@, initial);
     }
     let tracked (tickets, next) = empty_tickets(0);
     let tracked (auth, mut reader) = GhostVarAuth::new(

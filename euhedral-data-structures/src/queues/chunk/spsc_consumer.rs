@@ -60,7 +60,7 @@ use crate::queues::verus::bounded_physical::live::{
     LiveInterval, claimed_front, receive_live_spsc, retire_taken_live_spsc,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::front_history::{FrontMessage, front_history};
+use crate::queues::verus::front_history::{FrontMessage, front_history, visible_front};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_physical::life::{Handoff, Life, Reader as LifeReader, seen_at};
 #[cfg(verus_keep_ghost)]
@@ -199,6 +199,7 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> + SlotSpec<T> 
             word_loan matches Some(wpt) ==> wpt == point,
             Self::spsc_needs_word_loan() ==> sees_latest(point, view, msg.stamp),
             Self::spsc_needs_word_loan() ==> view.contains(msg.message),
+            Self::spsc_needs_word_loan() ==> point.covers_messages(msg.stamp, view),
         ensures
             Self::front_readable_valid(slot, readable, word_loan, view),
             Self::spsc_readable_item(readable) == item;
@@ -266,6 +267,7 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> + SlotSpec<T> 
                 &&& (#[trigger] points[i]).loc() == slots[i as int].link_location()
                 &&& seen_at(points[i], floor, empties[i])
                 &&& floor.contains(points[i].hist().thread_view(empties[i]))
+                &&& points[i].covers_messages(empties[i], floor)
                 &&& front_history(points[i], empties[i], Self::link_vacancy(), None)
             },
         ensures
@@ -372,6 +374,7 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> + SlotSpec<T> 
                 &&& (#[trigger] handoff.points[i]).loc() == slots[i as int].link_location()
                 &&& seen_at(handoff.points[i], handoff.consumer, handoff.empties[i])
                 &&& handoff.consumer.contains(handoff.points[i].hist().thread_view(handoff.empties[i]))
+                &&& handoff.points[i].covers_messages(handoff.empties[i], handoff.consumer)
                 &&& front_history(
                     handoff.points[i], handoff.empties[i], Self::link_vacancy(),
                     if i == index { Some(handoff.message) } else { None },
@@ -413,7 +416,8 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> + SlotSpec<T> 
                 Self::item(entry.claim.record().payload),
             ),
             sees_latest(entry.point, pv, entry.message.stamp),
-            pv.contains(entry.message.message);
+            pv.contains(entry.message.message),
+            Self::spsc_needs_word_loan() ==> entry.point.covers_messages(entry.message.stamp, pv);
 
     /// Resumes a legacy marked `ParkingReceipt` (bounded `PointerSlot`) into a unified `SpscHeldFront`.
     proof fn resume_legacy_parking_spsc(
@@ -891,6 +895,7 @@ pub(super) proof fn finish_compact_observe_bounded<T: CompactPointer>(
         pt_val.get_timestamp_monotonic(after@, before);
         ThreadView::contains_trans(after@, before, hf.seen);
         ThreadView::contains_trans(after@, hf.seen, hf.message.message);
+        hf.point.covers_later(hf.message.stamp, hf.seen, after@);
         prove_compact_parked_front(slots, registry.id(), reader@.claim.unwrap(), after@, updated);
         let tracked (next_live, wl) = if for_peek {
             let tracked (rest, loan) = withdraw(bkey, live, reader);
@@ -1318,6 +1323,7 @@ pub(super) proof fn finish_compact_observe_growing_held<T: CompactPointer>(
     hf.point.get_timestamp_monotonic(after@, before);
     ThreadView::contains_trans(after@, before, hf.seen);
     ThreadView::contains_trans(after@, hf.seen, hf.message.message);
+    hf.point.covers_later(hf.message.stamp, hf.seen, after@);
     prove_compact_parked_front(slots, registry.id(), reader@.claim.unwrap(), after@, updated);
     let tracked (final_parts, wl) = if for_peek {
         let tracked (rest, wp) = growing_withdraw_front_word(
@@ -1493,6 +1499,9 @@ pub(super) proof fn finish_compact_observe_growing_fresh<T: CompactPointer>(
             reader, rm, read, before, after@, loaded,
         );
         assert(before_rl.key.index(ticket) == idx);
+        visible_front(
+            pt, empty_stamp, before_rl.key.empty, msg, before_rl.floor, after@,
+        );
         let tracked pub_val = CompactPublication::unpack_recorded(slots, idx, rec, pt, msg);
         let tracked readable = pub_val.access(slot, pt, after);
         returned::expose_compact_item(claim.record().payload);
@@ -1886,6 +1895,7 @@ impl<T: CompactPointer> SpscConsumerProof<T> for PointerSlot<T> {
         &&& word_loan matches Some(pt)
         &&& readable.matches(slot, pt)
         &&& sees_latest(pt, view, readable.stamp())
+        &&& pt.covers_messages(readable.stamp(), view)
         &&& view.contains(readable.required_view())
     }
 
@@ -1898,6 +1908,7 @@ impl<T: CompactPointer> SpscConsumerProof<T> for PointerSlot<T> {
     ) {
         let pt = word_loan.unwrap();
         pt.get_timestamp_monotonic(later, earlier);
+        pt.covers_later(readable.stamp(), earlier, later);
         ThreadView::contains_trans(later, earlier, readable.required_view());
     }
 
@@ -2012,6 +2023,7 @@ impl<T: CompactPointer> SpscConsumerProof<T> for PointerSlot<T> {
     ) {
         expose_compact_spsc_spec::<T>(slots);
         compact_parked_front_facts(slots, registry, fc, pv, entry);
+        entry.point.covers_later(entry.message.stamp, entry.seen, pv);
         returned::expose_compact_item(entry.claim.record().payload);
         entry.point.get_timestamp_monotonic(pv, entry.seen);
         ThreadView::contains_trans(pv, entry.seen, entry.message.message);
@@ -2091,6 +2103,7 @@ pub(in crate::queues::chunk) proof fn expose_compact_front_readable<T: CompactPo
             word_loan matches Some(pt)
             && readable.matches(slot, pt)
             && sees_latest(pt, view, readable.stamp())
+            && pt.covers_messages(readable.stamp(), view)
             && view.contains(readable.required_view())
         ),
 {}
@@ -2659,6 +2672,7 @@ impl<T: CompactPointer> SpscConsumerOps<T> for PointerSlot<T> {
                             pt_val.get_timestamp_monotonic(view@, before);
                             ThreadView::contains_trans(view@, before, hf.seen);
                             ThreadView::contains_trans(view@, hf.seen, hf.message.message);
+                            hf.point.covers_later(hf.message.stamp, hf.seen, view@);
                             prove_compact_parked_front(slots, registry.id(), reader@.claim.unwrap(), view@, updated);
                             let tracked (next_live, wl) = if for_peek {
                                 let tracked (rest, loan) = withdraw(bkey, live, reader);
@@ -2777,6 +2791,7 @@ impl<T: CompactPointer> SpscConsumerOps<T> for PointerSlot<T> {
             compact_parked_front_facts(slots, registry, reader@.claim.unwrap(), view@, held.front);
             returned::expose_compact_item(held.front.claim.record().payload);
             held.front.point.get_timestamp_monotonic(view@, held.front.seen);
+            held.front.point.covers_later(held.front.message.stamp, held.front.seen, view@);
             ThreadView::contains_trans(view@, held.front.seen, held.front.message.message);
             let tracked wl_ref = held.word_loan.tracked_borrow();
             let tracked point_ref: &'a AtomicPointsTo<*mut u8> = if wl_ref.bounded.is_some() {

@@ -21,9 +21,11 @@ pub use completion::DrainReceipt;
 pub(super) use completion::{JoinReceipt, MembershipObservation, ReleaseReceipt};
 
 mod completion {
+    #[cfg(verus_keep_ghost)]
+    use super::super::specifications::thread_id;
     use super::{Arc, Registration, Registrations, Waiters};
     #[cfg(verus_keep_ghost)]
-    use super::{Loc, same_registration};
+    use super::{Loc, Thread, same_registration, same_thread_spec};
     #[cfg(verus_keep_ghost)]
     use crate::sync::lifecycle::mutex_value;
     use std::sync::MutexGuard;
@@ -66,7 +68,7 @@ mod completion {
             ensures
                 out.1@.owner() == self.owner(),
                 out.1@.checked() == *registration,
-                out.1@.listed() == out.0,
+                out.1@.listed() == out.0, out.1@.snapshot() == self.after(), out.1@.precise(),
                 out.0 == exists|index: int| 0 <= index < self.after().len()
                     && same_registration(#[trigger] self.after()[index], *registration),
         {
@@ -79,7 +81,9 @@ mod completion {
                     assert(same_registration(self.after()[index as int], *registration));
                 }
             }
-            (listed, Tracked(MembershipObservation { owner: self.owner(), checked: *registration, listed }))
+            (listed, Tracked(MembershipObservation {
+                owner: self.owner(), checked: *registration, listed, snapshot: self.after(),
+            }))
         }
     }
 
@@ -88,9 +92,19 @@ mod completion {
         ghost owner: Waiters,
         ghost checked: Arc<Registration>,
         ghost listed: bool,
+        ghost snapshot: Seq<Arc<Registration>>,
     }
 
     impl MembershipObservation {
+        pub(in crate::sync::waiters) closed spec fn snapshot(&self) -> Seq<Arc<Registration>> {
+            self.snapshot
+        }
+
+        pub(in crate::sync::waiters) open spec fn precise(&self) -> bool {
+            self.listed() == (exists|i: int| 0 <= i < self.snapshot().len()
+                && same_registration(#[trigger] self.snapshot()[i], self.checked()))
+        }
+
         pub(in crate::sync::waiters) closed spec fn owner(&self) -> Waiters {
             self.owner
         }
@@ -138,13 +152,20 @@ mod completion {
             self.before
         }
 
+        /// The thread and registration generation for each entry in the locked snapshot.
+        pub closed spec fn targets(&self) -> Seq<(int, Loc)> {
+            self.before.map_values(|entry: Arc<Registration>| (thread_id(entry.thread), entry.generation()))
+        }
+
         pub closed spec fn before(&self) -> Seq<usize> {
             self.before.map_values(|entry: Arc<Registration>| entry.id())
         }
 
         pub(in crate::sync::waiters::registrations) proof fn identify_entries(&self, entries: Seq<Arc<Registration>>)
             requires entries == self.entries(),
-            ensures self.before() == entries.map_values(|entry: Arc<Registration>| entry.id()),
+            ensures
+                self.before() == entries.map_values(|entry: Arc<Registration>| entry.id()),
+                self.targets() == entries.map_values(|entry: Arc<Registration>| (thread_id(entry.thread), entry.generation())),
         {}
     }
 
@@ -163,7 +184,7 @@ mod completion {
         ) -> (tracked receipt: Self)
             ensures
                 receipt.owner() == end.owner(),
-                receipt.before() == end.before(),
+                receipt.before() == end.before(), receipt.after() == end.after(),
                 receipt.entry() == entry,
                 receipt.inserted() == inserted,
                 receipt.precise() == (end.after() == (if inserted { end.before().push(entry) } else { end.before() })
@@ -176,9 +197,46 @@ mod completion {
             self.before
         }
 
-        pub(in crate::sync::waiters) closed spec fn precise(&self) -> bool {
-            self.after == (if self.inserted { self.before.push(self.entry) } else { self.before })
-                && self.after.contains(self.entry)
+        pub(in crate::sync::waiters) closed spec fn after(&self) -> Seq<Arc<Registration>> {
+            self.after
+        }
+
+        pub(in crate::sync::waiters) open spec fn for_thread(&self, thread: Thread) -> bool {
+            &&& same_thread_spec(self.entry().thread, thread)
+            &&& self.inserted() == !(exists|i: int| 0 <= i < self.before().len()
+                && same_thread_spec(#[trigger] self.before()[i].thread, thread))
+            &&& forall|i: int| 0 <= i < self.before().len()
+                && same_thread_spec(#[trigger] self.before()[i].thread, thread)
+                ==> self.entry() == self.before()[i]
+        }
+
+        pub(in crate::sync::waiters::registrations) proof fn identify(&self, thread: Thread)
+            requires
+                self.precise(), Registrations::unique(self.after()), same_thread_spec(self.entry().thread, thread),
+            ensures self.for_thread(thread),
+        {
+            assert(self.after.contains(self.entry));
+            let position = choose|i: int| 0 <= i < self.after.len() && self.after[i] == self.entry;
+            let candidate = if self.inserted { self.before.len() as int } else { position };
+            assert(self.after[candidate] == self.entry);
+            assert forall|i: int| 0 <= i < self.before.len()
+                && same_thread_spec(#[trigger] self.before[i].thread, thread)
+                implies !self.inserted && self.before[i] == self.entry by {
+                assert(self.after[i] == self.before[i]);
+                if i < candidate {
+                    assert(!same_thread_spec(self.after[i].thread, self.after[candidate].thread));
+                } else if candidate < i {
+                    assert(!same_thread_spec(self.after[candidate].thread, self.after[i].thread));
+                }
+            }
+            if !self.inserted {
+                assert(same_thread_spec(self.before[position].thread, thread));
+            }
+        }
+
+        pub(in crate::sync::waiters) open spec fn precise(&self) -> bool {
+            self.after() == (if self.inserted() { self.before().push(self.entry()) } else { self.before() })
+                && self.after().contains(self.entry())
         }
 
         pub(in crate::sync::waiters) closed spec fn owner(&self) -> Waiters {
@@ -210,8 +268,11 @@ mod completion {
             ensures
                 receipt.owner() == end.owner(),
                 receipt.generation() == target.generation(),
+                receipt.target() == target,
                 receipt.before() == end.before(),
                 receipt.after() == end.after(),
+                receipt.absent() == (forall|i: int| 0 <= i < end.after().len()
+                    ==> !same_registration(#[trigger] end.after()[i], target)),
                 receipt.precise() == (match removed {
                     Some(index) => 0 <= index < end.before().len()
                         && same_registration(end.before()[index], target)
@@ -228,6 +289,15 @@ mod completion {
             self.owner
         }
 
+        pub(in crate::sync::waiters) closed spec fn target(&self) -> Arc<Registration> {
+            self.target
+        }
+
+        pub(in crate::sync::waiters) open spec fn absent(&self) -> bool {
+            forall|i: int| 0 <= i < self.after().len()
+                ==> !same_registration(#[trigger] self.after()[i], self.target())
+        }
+
         pub(in crate::sync::waiters) closed spec fn generation(&self) -> Loc {
             self.target.generation()
         }
@@ -240,14 +310,18 @@ mod completion {
             self.after
         }
 
-        pub(in crate::sync::waiters) closed spec fn precise(&self) -> bool {
-            match self.removed {
-                Some(index) => 0 <= index < self.before.len()
-                    && same_registration(self.before[index], self.target)
-                    && self.after == self.before.remove(index),
-                None => self.after == self.before
-                    && (forall|index: int| 0 <= index < self.before.len()
-                        ==> !same_registration(#[trigger] self.before[index], self.target)),
+        pub(in crate::sync::waiters) closed spec fn removed(&self) -> Option<int> {
+            self.removed
+        }
+
+        pub(in crate::sync::waiters) open spec fn precise(&self) -> bool {
+            match self.removed() {
+                Some(index) => 0 <= index < self.before().len()
+                    && same_registration(self.before()[index], self.target())
+                    && self.after() == self.before().remove(index),
+                None => self.after() == self.before()
+                    && (forall|index: int| 0 <= index < self.before().len()
+                        ==> !same_registration(#[trigger] self.before()[index], self.target())),
             }
         }
     }
@@ -308,7 +382,8 @@ mod acquisition {
                     out.2@.entry() == out.0,
                     out.2@.inserted() == out.1,
                     out.2@.before() == self.before(),
-                    out.2@.precise(),
+                    out.2@.precise(), out.2@.for_thread(*thread),
+                    Registrations::unique(out.2@.after()),
                     out.3@.is_some() == out.1,
                     out.3@.is_some() ==> out.3@.unwrap().generation() == out.0.generation(),
             {
@@ -321,6 +396,7 @@ mod acquisition {
                 let (entry, inserted, authority) = list.register(thread);
                 let _end = ListEnd::freeze(guard, Ghost(owner), Ghost(before));
                 let tracked joined = JoinReceipt::from_end(&_end, entry, inserted);
+                proof { joined.identify(*thread); }
                 (entry, inserted, Tracked(joined), authority)
             }
 
@@ -328,6 +404,8 @@ mod acquisition {
                 ensures
                     receipt@.drain().owner() == *self.owner(),
                     receipt@.drain().entries() == self.before(),
+                    receipt@.entries() == self.before(),
+                    receipt@.calls() == receipt@.drain().targets(),
                     receipt@.notified() == receipt@.drain().before(),
                     receipt@.drain().unique_threads(),
                     receipt@.drain().cleared(),
@@ -341,7 +419,7 @@ mod acquisition {
                 ensures
                     out.1@.owner() == *self.owner(),
                     out.1@.checked() == *registration,
-                    out.1@.listed() == out.0,
+                    out.1@.listed() == out.0, out.1@.snapshot() == self.before(), out.1@.precise(),
                     out.0 == exists|index: int| 0 <= index < self.before().len()
                         && same_registration(#[trigger] self.before()[index], *registration),
             {
@@ -360,7 +438,8 @@ mod acquisition {
                 requires authority.generation() == registration.generation(),
                 ensures
                     receipt@.owner() == *self.owner(),
-                    receipt@.generation() == registration.generation(),
+                    receipt@.generation() == registration.generation(), receipt@.target() == *registration,
+                    receipt@.absent(),
                     receipt@.precise(),
                     receipt@.before() == self.before(),
             {
@@ -452,6 +531,10 @@ mod acquisition {
 mod progress {
     #[cfg(verus_keep_ghost)]
     use super::super::notification::UnparkObservation;
+    #[cfg(verus_keep_ghost)]
+    use super::super::specifications::thread_id;
+    #[cfg(verus_keep_ghost)]
+    use super::Loc;
     use super::{DrainReceipt, Registration};
     use std::sync::Arc;
     use vstd::prelude::*;
@@ -482,7 +565,9 @@ mod progress {
 
         pub(super) proof fn finish(tracked self, drain: DrainReceipt) -> (receipt: WakeReceipt)
             requires self.entries() == drain.entries(),
-            ensures receipt.drain() == drain, receipt.notified() == drain.before(),
+            ensures
+                receipt.drain() == drain, receipt.notified() == drain.before(),
+                receipt.entries() == self.entries(), receipt.calls() == drain.targets(),
         {
             drain.identify_entries(self.notified);
             WakeReceipt { drain, notified: self.notified }
@@ -500,6 +585,15 @@ mod progress {
             self.drain
         }
 
+        pub(in crate::sync::waiters) closed spec fn entries(&self) -> Seq<Arc<Registration>> {
+            self.notified
+        }
+
+        /// The exact thread and registration generation passed to each unpark.
+        pub closed spec fn calls(&self) -> Seq<(int, Loc)> {
+            self.notified.map_values(|entry: Arc<Registration>| (thread_id(entry.thread), entry.generation()))
+        }
+
         pub closed spec fn notified(&self) -> Seq<usize> {
             self.notified.map_values(|entry: Arc<Registration>| entry.id())
         }
@@ -510,7 +604,7 @@ mod progress {
 
 verus! {
 
-pub(super) closed spec fn same_registration(left: Arc<Registration>, right: Arc<Registration>) -> bool {
+pub(super) open spec fn same_registration(left: Arc<Registration>, right: Arc<Registration>) -> bool {
     left.generation() == right.generation() && left.id() == right.id()
         && same_thread_spec(left.thread, right.thread)
 }
@@ -662,7 +756,10 @@ impl Registrations {
         Tracked(initial): Tracked<WakeRemaining>,
     ) -> (receipt: Ghost<WakeReceipt>)
         requires entries@ == drain.entries(), drain.unique_threads(), initial.entries() == entries@,
-        ensures receipt@.drain() == drain, receipt@.notified() == drain.before(), receipt@.drain().unique_threads(),
+        ensures
+            receipt@.drain() == drain, receipt@.notified() == drain.before(),
+            receipt@.entries() == entries@, receipt@.drain().unique_threads(),
+            receipt@.calls() == drain.targets(),
     {
         let tracked mut pending = initial;
         let mut index = 0;
@@ -798,6 +895,7 @@ impl Waiters {
         ensures
             wake@.drain().owner() == *self,
             wake@.notified() == wake@.drain().before(),
+            wake@.calls() == wake@.drain().targets(),
             wake@.drain().unique_threads(),
             wake@.drain().cleared(),
     )]

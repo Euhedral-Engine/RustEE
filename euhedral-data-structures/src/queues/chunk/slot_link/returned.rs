@@ -887,10 +887,12 @@ impl<T> Payload<T> for TaggedSlot<T> {
             &&& crate::queues::verus::front_history::front_history(points[i], empties[i], gkey.empty, None)
             &&& crate::queues::verus::growing_physical::life::seen_at(points[i], gkey.initial, empties[i])
             &&& gkey.initial.contains(points[i].hist().thread_view(empties[i]))
+            &&& points[i].covers_messages(empties[i], gkey.initial)
         } by {
             assert(values.contains_key(i));
             let _ = values[i];
             points[i].get_timestamp_monotonic(initial, after_split);
+            points[i].covers_later(empties[i], after_split, initial);
             ThreadView::contains_trans(initial, after_split, points[i].hist().thread_view(empties[i]));
         };
         let tracked life = Life::begin(gkey, inst, next, reader_auth, guarded_vacant, points, empties);
@@ -1151,9 +1153,11 @@ impl<T: CompactPointer> Payload<T> for PointerSlot<T> {
             &&& crate::queues::verus::front_history::front_history(points[i], empties[i], gkey.empty, None)
             &&& crate::queues::verus::growing_physical::life::seen_at(points[i], gkey.initial, empties[i])
             &&& gkey.initial.contains(points[i].hist().thread_view(empties[i]))
+            &&& points[i].covers_messages(empties[i], gkey.initial)
         } by {
             assert(points[i].loc() == slots[i as int].ptr.loc());
             points[i].get_timestamp_monotonic(initial, before_dist);
+            points[i].covers_later(empties[i], before_dist, initial);
             ThreadView::contains_trans(initial, before_dist, points[i].hist().thread_view(empties[i]));
         };
         let tracked life = Life::begin(gkey, inst, next, reader_auth, guarded_vacant, points, empties);

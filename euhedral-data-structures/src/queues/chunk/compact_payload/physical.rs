@@ -91,6 +91,7 @@ pub(in crate::queues) closed spec fn compact_parked_front_valid<T: CompactPointe
     &&& front_history(entry.point, entry.empty_stamp, ptr::null_mut::<u8>(), Some(entry.message))
     &&& sees_latest(entry.point, entry.seen, entry.message.stamp)
     &&& entry.seen.contains(entry.message.message)
+    &&& entry.point.covers_messages(entry.message.stamp, entry.seen)
     &&& pv.contains(entry.seen)
 }
 
@@ -141,6 +142,7 @@ pub(in crate::queues::chunk) proof fn prove_compact_parked_front<T: CompactPoint
         front_history(entry.point, entry.empty_stamp, ptr::null_mut::<u8>(), Some(entry.message)),
         sees_latest(entry.point, entry.seen, entry.message.stamp),
         entry.seen.contains(entry.message.message),
+        entry.point.covers_messages(entry.message.stamp, entry.seen),
         pv.contains(entry.seen),
     ensures
         compact_parked_front_valid(slots, registry, fc, pv, entry),
@@ -178,6 +180,7 @@ pub(in crate::queues::chunk) proof fn compact_parked_front_facts<T: CompactPoint
         front_history(entry.point, entry.empty_stamp, ptr::null_mut::<u8>(), Some(entry.message)),
         sees_latest(entry.point, entry.seen, entry.message.stamp),
         entry.seen.contains(entry.message.message),
+        entry.point.covers_messages(entry.message.stamp, entry.seen),
         pv.contains(entry.seen),
 {}
 

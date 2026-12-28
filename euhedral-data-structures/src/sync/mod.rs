@@ -21,6 +21,12 @@ pub mod claim_cell;
 pub mod completion_hook;
 pub mod lifecycle;
 pub mod mailbox;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/sync/lifecycle/guards.rs"]
+mod ordered_guards;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/sync/owned/handoff.rs"]
+mod ordered_owned;
 pub mod owned;
 pub mod take_all;
 pub mod waiters;
@@ -71,5 +77,5 @@ pub use take_all::{
 };
 #[cfg(verus_keep_ghost)]
 pub use waiters::{
-    ConditionObservation, DeadlineObservation, DrainReceipt, WakeReceipt, clock_tick,
+    ConditionObservation, DeadlineObservation, DrainReceipt, WaitExit, WakeReceipt, clock_tick,
 };

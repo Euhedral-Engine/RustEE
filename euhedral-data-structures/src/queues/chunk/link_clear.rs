@@ -50,10 +50,12 @@ pub trait LinkClearance: LinkWord {
             old(tag).hist().get(acquired.timestamp)
                 matches Some((word, seen)) && Self::is_link(word) && seen == acquired.message_view,
             old(view)@.contains(acquired.message_view),
+            old(tag).covers_messages(acquired.timestamp, old(view)@),
         ensures
             store_relaxed(*old(tag), *final(tag), old(view)@, final(view)@, Self::link_vacancy(),
                 cleared@.timestamp, cleared@.message_view),
             cleared@.order == Ordering::Relaxed,
+            final(tag).covers_messages(cleared@.timestamp, final(view)@),
             acquired.timestamp < cleared@.timestamp,
             final(tag).loc() == self.link_location(),
             final(tag).hist().get_value(cleared@.timestamp) == Some(Self::link_vacancy()),
@@ -188,6 +190,8 @@ impl<T> LinkClearance for TaggedSlot<T> {
         }
         proof_decl! {
             published_latest(before.0, *tag, before.1, view@, EMPTY, _acquired@.timestamp, write);
+            before.0.covers_retirement(*tag, _acquired@.timestamp, before.1, view@,
+                EMPTY, write.timestamp, write.message_view);
         }
         verus_exec_expr! { Ghost(write) }
     }
@@ -214,6 +218,8 @@ impl<T: CompactPointer> LinkClearance for PointerSlot<T> {
         }
         proof_decl! {
             published_latest(before.0, *tag, before.1, view@, ptr::null_mut(), _acquired@.timestamp, write);
+            before.0.covers_retirement(*tag, _acquired@.timestamp, before.1, view@,
+                ptr::null_mut(), write.timestamp, write.message_view);
         }
         verus_exec_expr! { Ghost(write) }
     }

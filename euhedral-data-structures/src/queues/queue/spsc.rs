@@ -786,6 +786,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                         self.mp_active.borrow().tracked_borrow();
                     let tracked h = active_ref.held.tracked_borrow();
                     h.meta.point.get_timestamp_monotonic(view_ref@, h.meta.seen);
+                    h.meta.point.covers_later(h.meta.msg.stamp, h.meta.seen, view_ref@);
                     ThreadView::contains_trans(view_ref@, h.meta.seen, h.meta.msg.message);
                     let tracked wl: Option<&'a AtomicPointsTo<S::MarkerWord>> = match &h.word_loan {
                         Some(pt) => Some(pt),

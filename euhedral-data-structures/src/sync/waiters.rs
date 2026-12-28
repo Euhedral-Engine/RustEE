@@ -10,9 +10,15 @@ use registrations::{Registrations, RemovalAuthority};
 #[cfg(verus_keep_ghost)]
 pub use attempt::ConditionObservation;
 #[cfg(verus_keep_ghost)]
+pub use exit::WaitExit;
+#[cfg(verus_keep_ghost)]
 pub use registrations::{DrainReceipt, WakeReceipt};
 
 mod attempt;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/sync/waiters/completion.rs"]
+mod completion;
+mod exit;
 mod registrations;
 #[cfg(verus_keep_ghost)]
 #[path = "waiters/verus/specifications.rs"]

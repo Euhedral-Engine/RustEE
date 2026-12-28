@@ -126,9 +126,10 @@ recycling end-to-end inside Verus.
 Both native slot layouts dispatch through the checked
 [tag operations](../../src/queues/chunk/slot_link.rs) and unified SPSC slot
 operations in [spsc_ops.rs](../../src/queues/chunk/spsc_ops.rs) and
-[spsc_consumer.rs](../../src/queues/chunk/spsc_consumer.rs). Compact peek keeps
-the word history borrowed while the pointer word is shared; Core orders writes
-before and after the borrow through the slot and role handoffs. The compact
+[spsc_consumer.rs](../../src/queues/chunk/spsc_consumer.rs). [Compact peek](slot-payload-ownership.md)
+borrows the word history for the returned reference's lifetime. Each
+front acquire carries the earlier slot messages. The slot and role
+handoffs must order native writes around the borrow. The compact
 pointer contract permits shared access in place while preserving the word,
 provenance, and ownership for removal. Exclusive slot cleanup consumes the tag
 history before borrowing the same word mutably. The native rotation is
