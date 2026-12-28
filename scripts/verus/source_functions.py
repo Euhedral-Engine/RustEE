@@ -23,8 +23,13 @@ class Definition:
     mode: str
     position: tuple
     attribute: tuple | None
-    declaration: bool
+    body: tuple | None
     derived: bool = False
+    templated: bool = False
+
+    @property
+    def declaration(self):
+        return self.body is None
 
     @property
     def container(self):
@@ -34,6 +39,40 @@ class Definition:
 DERIVED = {"Clone": "clone", "Debug": "fmt", "PartialEq": "eq", "Eq": "assert_fields_are_eq"}
 
 
+ITEM_STARTS = frozenset(
+    [
+        "#",
+        "fn",
+        "proof",
+        "spec",
+        "unsafe",
+        "type",
+        "const",
+        "open",
+        "closed",
+        "async",
+        "extern",
+        "broadcast",
+        "exec",
+        "pub",
+        "trait",
+        "impl",
+        "mod",
+        "static",
+        "struct",
+        "enum",
+        "union",
+        "macro",
+        "macro_rules",
+        "global",
+        "assume_specification",
+        "axiom",
+        "use",
+        "uninterp",
+    ]
+)
+
+
 def terminator(tokens, ends, at, stop):
     """Skip parameters and attributes, including semicolons in array types."""
     while at < stop and tokens[at] not in (";", "{"):
@@ -41,6 +80,22 @@ def terminator(tokens, ends, at, stop):
     if at == stop:
         raise ValueError(f"unresolved item before token {stop}")
     return at
+
+
+def function_end(tokens, ends, at, stop):
+    """Separate blocks in a contract from the final block preceding the next item."""
+    end = terminator(tokens, ends, at, stop)
+    if not any(
+        token in ("requires", "ensures", "decreases", "recommends", "returns", "opens_invariants")
+        for token in tokens[at:end]
+    ):
+        return end
+    while tokens[end] == "{":
+        following = ends[end] + 1
+        if following == stop or tokens[following] in ITEM_STARTS or macro_head(tokens, following, stop):
+            break
+        end = terminator(tokens, ends, following, stop)
+    return end
 
 
 def template(tokens, ends, at):
@@ -71,6 +126,10 @@ def source_functions(text, module, machines):
         line = bisect_right(lines, offsets[at])
         return line, offsets[at] - lines[line - 1] + 1
 
+    def extent(start, end):
+        row, column = position(end)
+        return position(start), (row, column + len(tokens[end]))
+
     def function(at, stop, owner, parent, arguments, attributes, attribute):
         name = tokens[at + 1].removeprefix("r#")
         if name == "$" and arguments:
@@ -83,32 +142,13 @@ def source_functions(text, module, machines):
             mode = "Spec"
         elif tokens[at - 1] == "proof" or (owner in machines and "inductive" in attrs):
             mode = "Proof"
-        end = terminator(tokens, ends, at, stop)
-        if parent not in ("", "impl"):
-            # A trait contract can contain several match and if blocks before its semicolon.
-            while tokens[end] == "{" and ends[end] + 1 < stop:
-                following = ends[end] + 1
-                if tokens[following] in (
-                    "#",
-                    "fn",
-                    "proof",
-                    "spec",
-                    "unsafe",
-                    "type",
-                    "const",
-                    "open",
-                    "closed",
-                    "async",
-                    "extern",
-                    "broadcast",
-                    "exec",
-                ):
-                    break
-                end = terminator(tokens, ends, following, stop)
-        declaration = tokens[end] == ";"
-        if declaration and parent in ("", "impl"):
+        end = function_end(tokens, ends, at, stop)
+        body = extent(end, ends[end]) if tokens[end] == "{" else None
+        if body is None and parent in ("", "impl"):
             raise ValueError(f"unresolved body for {owner}::{name}")
-        return Definition(owner, parent, name, mode, position(at), attribute, declaration), end
+        return Definition(
+            owner, parent, name, mode, position(at), attribute, body, templated=arguments is not None
+        ), end
 
     def scope(start, stop, owner, parent="", arguments=None, outer_templates=None):
         if not active_scope(tokens, ends, start):
@@ -124,12 +164,12 @@ def source_functions(text, module, machines):
                 end = ends[at + 1]
                 attr = tokens[at + 2 : end]
                 if attr[:1] == ["verus_spec"]:
-                    attribute = position(at)
+                    attribute = extent(at, end)
                 if attr[:2] == ["derive", "("]:
                     for i in range(at + 4, end - 1):
                         if name := DERIVED.get(tokens[i]):
                             derives.append(
-                                Definition(owner, "impl", name, "Exec", position(i), None, False, derived=True)
+                                Definition(owner, "impl", name, "Exec", position(i), None, extent(i, i), derived=True)
                             )
                 attributes.append(attr)
                 at = end + 1
@@ -176,10 +216,15 @@ def source_functions(text, module, machines):
                     else:
                         yield from scope(first, end, owner, parent, arguments, templates)
                 at = end + 1
-            elif token in (";", "{"):
-                if token == "{" and "fn" in tokens[at + 1 : ends[at]]:
-                    yield from scope(at + 1, ends[at], owner, arguments=arguments)
-                at = ends.get(at, at) + 1
+            elif at in ends:
+                # An item can be inside a block passed as an argument or array element.
+                if any(t == "fn" or t in templates for t in tokens[at + 1 : ends[at]]):
+                    yield from scope(at + 1, ends[at], owner, arguments=arguments, outer_templates=templates)
+                at = ends[at] + 1
+                if token != "{":
+                    continue
+            elif token == ";":
+                at += 1
             else:
                 at = ends.get(at, at) + 1
                 continue

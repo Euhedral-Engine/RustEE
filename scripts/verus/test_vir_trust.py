@@ -15,8 +15,14 @@ import vir_trust  # noqa: E402
 CRATE = "euhedral_data_structures"
 MODULE = "euhedral_data_structures::atomics::plant"
 PLANTED = (pathlib.Path(__file__).resolve().parent / "testdata" / "vir_planted.vir").read_text()
-BODY = '(@@ "c/src/m.rs:1:8: 1:10 (#0)" (> Block () None) (Typ Datatype (Dt Tuple 0) () ()))'
 PLANT_FILE = "euhedral-data-structures/src/atomics/plant.rs"
+
+
+def block(span, source="c/src/m.rs"):
+    return f'(@@ "{source}:{span}" (> Block () None) (Typ Datatype (Dt Tuple 0) () ()))'
+
+
+BODY = block("1:8: 1:10 (#0)")
 
 
 def proven(path=PLANT_FILE, module=MODULE, text="fn f() {}"):
@@ -42,6 +48,8 @@ def generated_method(source, call, module):
 
 def root_function(crate, mode, body, source=None):
     source = source or f"{crate}/src/m.rs"
+    if body == BODY:
+        body = block("1:14: 1:16 (#0)" if mode == "Proof" else "1:8: 1:10 (#0)", source)
     return (
         f'(@ "{source}:1:1: 1:19 (#0)" '
         f'(Function :name (Fun :path {crate}::t%m::f) :owning_module {crate}::t%m :mode {mode} :body {body}))\n'
@@ -61,18 +69,113 @@ class SourceCoverage(unittest.TestCase):
         files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
         return vir_trust.check({"c": log}, files, {"c"})
 
+    def test_a_trait_default_before_an_item_macro_keeps_its_own_body(self):
+        source = """fn anchor() {}
+macro_rules! required { () => { fn required(&self); }; }
+trait Slot { fn ready(&self) -> bool { true } required!(); }"""
+        anchor = function("c::t%m::anchor", self.MODULE, body=block("1:13: 1:15 (#0)"))
+        body = block("3:38: 3:46 (#0)")
+        ready = function("c::t%m::t%Slot::ready", self.MODULE, span="3:14: 3:37 (#0)", body=body)
+        for missing in ("", ready.replace(body, "None")):
+            with self.subTest(missing=missing):
+                self.assertTrue(self.check(source, anchor + missing))
+        self.assertEqual(self.check(source, anchor + ready), [])
+
+    def test_a_function_in_an_argument_block_needs_its_own_record(self):
+        for argument in ("{ fn local() {} local() }", "[{ fn local() {} local() }]"):
+            with self.subTest(argument=argument):
+                source = f"fn anchor() {{ drop({argument}); }}"
+                anchor = function("c::t%m::anchor", self.MODULE, body=block(f"1:13: 1:{len(source) + 1} (#0)"))
+                start = source.index("fn local") + 1
+                opening = source.index("{}") + 1
+                local = function(
+                    "c::t%m::local", self.MODULE, span=f"1:{start}: 1:{opening - 1} (#0)",
+                    body=block(f"1:{opening}: 1:{opening + 2} (#0)"),
+                )
+                self.assertTrue(self.check(source, anchor))
+                self.assertEqual(self.check(source, anchor + local), [])
+
+    def test_repeated_template_methods_keep_distinct_expansions_and_pair_within_each(self):
+        source = """macro_rules! methods {
+    ($ty:ty) => {
+        impl $ty {
+            #[verus_spec()]
+            fn drain(&self) {}
+            fn drain_all(&self) {}
+        }
+    };
+}
+methods!(Single);
+methods!(Multi);"""
+        prefix = "c::t%m::impl&%4::"
+        stub = function(prefix + "drain", self.MODULE, True, span="5:13: 5:28 (#7)")
+        twin = function(
+            prefix + "_VERUS_VERIFIED_drain", self.MODULE, span="5:13: 5:28 (#7)", body=block("5:29: 5:31 (#7)")
+        )
+        direct = function(prefix + "drain_all", self.MODULE, span="6:13: 6:32 (#7)", body=block("6:33: 6:35 (#7)"))
+        first = stub + twin + direct
+        second = first.replace("impl&%4", "impl&%5").replace("#7", "#8")
+        self.assertEqual(self.check(source, first + second), [])
+        for changed in (
+            first.replace("#7", "#8"),
+            stub + twin.replace("#7", "#8") + direct,
+            stub.replace("#7", "#8") + twin + direct,
+            (stub + twin).replace("#7", "#9") + direct,
+            first.replace("#7", "#0"),
+            first.replace("5:29: 5:31 (#7)", "5:29: 5:31 (#8)"),
+            first.replace("5:29: 5:31", "6:33: 6:35"),
+        ):
+            with self.subTest(changed=changed):
+                self.assertTrue(self.check(source, changed + second))
+
+    def test_a_split_signature_keeps_the_implementation_block_at_its_original_span(self):
+        source = "fn anchor() {}\n#[verus_spec()]\nfn work() {}"
+        anchor = function("c::t%m::anchor", self.MODULE, body=block("1:13: 1:15 (#0)"))
+        stub = function("c::t%m::work", self.MODULE, True, span="3:1: 3:10 (#0)")
+        origin = block("3:11: 3:13 (#0)")
+        twin = function("c::t%m::_VERUS_VERIFIED_work", self.MODULE, span="2:1: 2:16 (#85)", body=origin)
+        self.assertEqual(self.check(source, anchor + stub + twin), [])
+        for body in (
+            block("3:11: 3:13 (#0)", "c/src/other.rs"),
+            block("1:13: 1:15 (#0)"),
+            block("3:11: 3:12 (#0)"),
+            block("3:10: 3:13 (#0)"),
+            block("3:11: 3:13 (#85)"),
+            block("span"),
+            origin.replace("> Block", "> NoBody"),
+        ):
+            with self.subTest(body=body):
+                self.assertTrue(self.check(source, anchor + stub + twin.replace(origin, body)))
+
+    def test_a_diverging_block_retains_its_source_span_inside_the_conversion(self):
+        source = "fn halt() -> ! { loop {} }"
+        span = f"1:16: 1:{len(source) + 1} (#0)"
+        inner = block(span)
+        body = f'(@@ "c/src/m.rs:{span}" (> NeverToAny {inner}) (Typ Decorate Never))'
+        record = function("c::t%m::halt", self.MODULE, span="1:1: 1:15 (#0)", body=body)
+        self.assertEqual(self.check(source, record), [])
+        for changed in (
+            record.replace(inner, block(span, "c/src/other.rs")),
+            record.replace("1:16:", "1:17:", 1),
+            record.replace("NeverToAny", "NoBody"),
+            record.replace("> Block", "> NoBody"),
+        ):
+            with self.subTest(changed=changed):
+                self.assertTrue(self.check(source, changed))
+
     def test_a_verified_twin_has_its_stubs_body_mode_implementation_and_origin(self):
         source = "fn anchor() {}\nimpl A {\n#[verus_spec(with -> proof: Ghost<bool>)]\nfn enter() {}\n}"
-        anchor = function("c::t%m::anchor", self.MODULE)
+        anchor = function("c::t%m::anchor", self.MODULE, body=block("1:13: 1:15 (#0)"))
         name = "c::t%m::impl&%4::"
         stub = function(name + "enter", self.MODULE, external_body=True, span="4:1: 4:11 (#0)")
-        twin = function(name + "_VERUS_VERIFIED_enter", self.MODULE, span="3:1: 3:42 (#85)")
+        body = block("4:12: 4:14 (#0)")
+        twin = function(name + "_VERUS_VERIFIED_enter", self.MODULE, span="3:1: 3:42 (#85)", body=body)
         self.assertEqual(self.check(source, anchor + stub + twin), [])
         for suspect in (
-            stub + twin.replace(f":mode Exec :body {BODY}", ""),
-            stub + twin.replace(BODY, "None"),
-            stub + twin.replace(BODY, "()"),
-            stub + twin.replace(BODY, "(Block)"),
+            stub + twin.replace(f":mode Exec :body {body}", ""),
+            stub + twin.replace(body, "None"),
+            stub + twin.replace(body, "()"),
+            stub + twin.replace(body, "(Block)"),
             stub + twin.replace(":mode Exec", ":mode Proof"),
             (stub + twin).replace(":mode Exec", ":mode Proof"),
             stub + twin.replace(":owning_module c::t%m", ":owning_module c::t%other"),
@@ -101,18 +204,20 @@ verus! {
 }
 const DOC: &str = r#"fn ignored() {}"#;
 """
-        a = function("c::t%m::impl&%2::get", self.MODULE, span="3:14: 3:31 (#0)")
-        b = function("c::t%m::impl&%4::get", self.MODULE, mode="Proof", span="6:15: 7:23 (#0)")
+        a = function("c::t%m::impl&%2::get", self.MODULE, span="3:14: 3:31 (#0)", body=block("3:32: 3:34 (#0)"))
+        b = function("c::t%m::impl&%4::get", self.MODULE, mode="Proof", span="6:15: 7:23 (#0)", body=block("7:24: 7:26 (#0)"))
         self.assertEqual(self.check(source, a + b), [])
-        for log in (a, b, a + b.replace("6:15: 7:23", "3:14: 3:31"), a + b.replace(BODY, "None")):
+        for log in (a, b, a + b.replace("6:15: 7:23", "3:14: 3:31"), a + b.replace(block("7:24: 7:26 (#0)"), "None")):
             with self.subTest(log=log):
                 self.assertTrue(self.check(source, log))
 
     def test_a_mounted_definition_requires_a_record_even_beside_a_verified_neighbor(self):
         source = "proof fn first() {}\nproof fn second() {}"
         path = "c/tests/unit/m.rs"
-        first = function("c::t%m::first", self.MODULE, mode="Proof").replace("c/src/m.rs", path)
+        first = function("c::t%m::first", self.MODULE, mode="Proof", body=block("1:18: 1:20 (#0)"))
+        first = first.replace("c/src/m.rs", path)
         second = first.replace("first", "second").replace(":1:1: 1:20", ":2:1: 2:20")
+        second = second.replace("1:18: 1:20", "2:19: 2:21")
         files = {"c": [vir_trust.ProvenFile(path, "c::m", source, requires_body=True)]}
         self.assertEqual(vir_trust.check({"c": first + second}, files, {"c"}), [])
         self.assertTrue(vir_trust.check({"c": first}, files, {"c"}))
@@ -126,10 +231,10 @@ const DOC: &str = r#"fn ignored() {}"#;
     fn ready(&self) -> bool { true }
 }
 fn anchor() {}"""
-        anchor = function("c::t%m::anchor", self.MODULE, span="8:1: 8:12 (#0)")
+        anchor = function("c::t%m::anchor", self.MODULE, span="8:1: 8:12 (#0)", body=block("8:13: 8:15 (#0)"))
         declaration = function("c::t%m::t%Slot::settle", self.MODULE, mode="Proof", body="None", span="3:11: 5:6 (#0)")
-        default = function("c::t%m::t%Slot::ready", self.MODULE, span="6:5: 6:29 (#0)")
-        inherited = default.replace("t%Slot::ready", "default%impl&%2%%%ready").replace(BODY, "None")
+        default = function("c::t%m::t%Slot::ready", self.MODULE, span="6:5: 6:29 (#0)", body=block("6:29: 6:37 (#0)"))
+        inherited = default.replace("t%Slot::ready", "default%impl&%2%%%ready").replace(block("6:29: 6:37 (#0)"), "None")
         inherited = inherited.replace(
             ":mode Exec",
             ":kind (FunctionKind TraitMethodImpl :method (Fun :path c::t%m::t%Slot::ready) "
@@ -139,7 +244,7 @@ fn anchor() {}"""
         self.assertEqual(self.check(source, anchor + declaration + default + inherited), [])
         for log in (
             declaration + inherited,
-            default.replace(BODY, "None"),
+            default.replace(block("6:29: 6:37 (#0)"), "None"),
             default + inherited.replace("ready", "other"),
             default + inherited.replace(":impl_path c::t%m::impl&%2", ":impl_path c::t%m::impl&%1"),
         ):
@@ -155,8 +260,8 @@ methods!(A, get);
 methods!(B, get);
 #[cfg(test)]
 methods!(C, take);"""
-        a = function("c::t%m::impl&%0::get", self.MODULE, span="2:42: 2:57 (#7)")
-        b = function("c::t%m::impl&%1::get", self.MODULE, span="2:42: 2:57 (#8)")
+        a = function("c::t%m::impl&%0::get", self.MODULE, span="2:42: 2:57 (#7)", body=block("2:59: 2:61 (#7)"))
+        b = function("c::t%m::impl&%1::get", self.MODULE, span="2:42: 2:57 (#8)", body=block("2:59: 2:61 (#8)"))
         self.assertEqual(self.check(source, a + b), [])
         self.assertTrue(self.check(source, a))
 
@@ -165,9 +270,9 @@ methods!(C, take);"""
         source = "use verus_state_machines_macros::tokenized_state_machine;\n" + call
         module = "c::t%m::t%M"
         generated = generated_method(source, call, module)
-        proof = function(module + "::impl&%1::start_inductive", module, mode="Proof", span="2:52: 2:72 (#0)")
+        proof = function(module + "::impl&%1::start_inductive", module, mode="Proof", span="2:52: 2:72 (#0)", body=block("2:73: 2:75 (#0)"))
         self.assertEqual(self.check(source, generated + proof), [])
-        self.assertTrue(self.check(source, generated + proof.replace(BODY, "None")))
+        self.assertTrue(self.check(source, generated + proof.replace(block("2:73: 2:75 (#0)"), "None")))
         self.assertTrue(self.check(source, generated.replace("(#9)", "(#0)") + proof))
 
     def test_unspanned_machine_projections_need_generated_variants_of_the_same_field(self):
@@ -194,8 +299,8 @@ methods!(C, take);"""
 
     def test_an_implementation_cannot_be_replaced_by_an_unrelated_generated_body(self):
         source = "#[derive(Debug)]\nstruct Slot;\nimpl Slot { fn ready(&self) {} }"
-        derived = function("c::t%m::impl&%0::fmt", self.MODULE, span="1:10: 1:15 (#17)")
-        method = function("c::t%m::impl&%1::ready", self.MODULE, span="3:13: 3:28 (#0)")
+        derived = function("c::t%m::impl&%0::fmt", self.MODULE, span="1:10: 1:15 (#17)", body=block("1:10: 1:15 (#17)"))
+        method = function("c::t%m::impl&%1::ready", self.MODULE, span="3:13: 3:28 (#0)", body=block("3:29: 3:31 (#0)"))
         self.assertEqual(self.check(source, derived + method), [])
         self.assertTrue(self.check(source, derived))
         self.assertTrue(self.check(source, derived.replace("fmt", "unknown") + method))
@@ -222,17 +327,18 @@ class MountedProofClients(unittest.TestCase):
         return path
 
     def client_record(self, source, module):
+        body = block("1:19: 1:21 (#0)", "c/" + source)
         return (
             f'(@ "c/src/queues/../../{source}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::client) '
-            f':owning_module {module} :mode Proof :body {BODY}))\n'
+            f':owning_module {module} :mode Proof :body {body}))\n'
         )
 
     def nested_clients(self):
         child = "tests/unit/queues/core/scan.rs"
         grandchild = "tests/unit/queues/core/scan/packet.rs"
         self.write("verus-files.toml", f'proven = ["{self.CLIENT}", "{child}", "{grandchild}"]\n')
-        self.write(self.CLIENT, "mod scan; proof fn client() {}")
-        self.write(child, "mod packet; proof fn client() {}")
+        self.write(self.CLIENT, "proof fn client() {} mod scan;")
+        self.write(child, "proof fn client() {} mod packet;")
         self.write(grandchild, "proof fn client() {}")
         proven, sourced = vir_trust.read_proven(self.root)
         records = [
@@ -246,7 +352,7 @@ class MountedProofClients(unittest.TestCase):
         proven, sourced, records = self.nested_clients()
         self.assertEqual(vir_trust.check({"c": "".join(records)}, proven, {"c"}, sourced), [])
         for index, client in enumerate(proven["c"]):
-            for missing in ("", records[index].replace(f":body {BODY}", ":body None")):
+            for missing in ("", records[index].replace(block("1:19: 1:21 (#0)", client.path), "None")):
                 with self.subTest(client=client.path, missing=missing):
                     incomplete = records.copy()
                     incomplete[index] = missing
@@ -278,8 +384,10 @@ class MountedProofClients(unittest.TestCase):
             file = proven["c"][-1]
             for mode in ("Exec", "Proof"):
                 record = records[-1].replace(":mode Proof", f":mode {mode}")
+                client_body = block("1:19: 1:21 (#0)", file.path)
+                extra_body = block("2:18: 2:20 (#0)" if mode == "Proof" else "2:12: 2:14 (#0)", file.path)
                 stub = record.replace("::client)", "::extra)").replace(
-                    f":body {BODY}", ":attrs (FunctionAttrs :is_external_body true) :body None"
+                    f":body {client_body}", ":attrs (FunctionAttrs :is_external_body true) :body None"
                 )
                 twin = record.replace("::client)", "::_VERUS_VERIFIED_extra)")
                 extra = "fn extra() {}" if mode == "Exec" else "proof fn extra() {}"
@@ -288,7 +396,7 @@ class MountedProofClients(unittest.TestCase):
                 )
                 proven = {"c": [*proven["c"][:-1], updated]}
                 stub = stub.replace(":1:1: 1:21", ":2:1: 2:21")
-                twin = twin.replace(":1:1: 1:21", ":2:1: 2:21")
+                twin = twin.replace(":1:1: 1:21", ":2:1: 2:21").replace(client_body, extra_body)
                 opposite = "Proof" if mode == "Exec" else "Exec"
                 mixed_twin = twin.replace(f":mode {mode}", f":mode {opposite}")
                 mixed_stub = stub.replace(f":mode {mode}", f":mode {opposite}")
@@ -304,9 +412,9 @@ class MountedProofClients(unittest.TestCase):
                     mixed_stub + twin,
                     mixed_stub + mixed_twin,
                     twin + spec_twin,
-                    twin + twin.replace(f":body {BODY}", ":body None"),
-                    twin.replace(f":body {BODY}", ":body None"),
-                    twin.replace(f":body {BODY}", ":body ()"),
+                    twin + twin.replace(f":body {extra_body}", ":body None"),
+                    twin.replace(f":body {extra_body}", ":body None"),
+                    twin.replace(f":body {extra_body}", ":body ()"),
                     spec_twin,
                     spec_twin.replace("queues/core/", "unknown/").replace(
                         f":owning_module {file.module}", ":owning_module c::other"
@@ -330,7 +438,7 @@ class MountedProofClients(unittest.TestCase):
         self.assertEqual(vir_trust.check({"c": body}, proven, {"c"}, sourced), [])
         for wrong in (
             "",
-            body.replace(f":body {BODY}", ":body None"),
+            body.replace(block("1:19: 1:21 (#0)", path), "None"),
             body.replace(self.MODULE + "::client", "c::queues::other::client"),
             body.replace(span, "c/src/queues/mod.rs"),
         ):
@@ -347,23 +455,26 @@ class MountedProofClients(unittest.TestCase):
             prefix = "proof " if mode == "Proof" else ""
             self.write(self.CLIENT, prefix + "fn client() {}")
             proven, sourced = vir_trust.read_proven(self.root)
+            client_body = block("1:19: 1:21 (#0)" if mode == "Proof" else "1:13: 1:15 (#0)", path)
             honest = (
                 f'(@ "{path}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::client) '
-                f':owning_module {module} :mode {mode} :body {BODY}))\n'
+                f':owning_module {module} :mode {mode} :body {client_body}))\n'
             )
             self.assertEqual(vir_trust.check({"c": honest}, proven, {"c"}, sourced), [])
             impl_method = (
                 f'(@ "{path}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::impl&%0::method) '
-                f':owning_module {module} :mode {mode} :body {BODY}))\n'
+                f':owning_module {module} :mode {mode} :body {client_body}))\n'
             )
             impl_stub = impl_method.replace("::method)", "::extra)").replace(
-                f":body {BODY}", ":attrs (FunctionAttrs :is_external_body true) :body None"
+                f":body {client_body}", ":attrs (FunctionAttrs :is_external_body true) :body None"
             )
             impl_twin = impl_method.replace("::method)", "::_VERUS_VERIFIED_extra)")
             self.write(self.CLIENT, "impl C {\n" + prefix + "fn method() {}\n" + prefix + "fn extra() {}\n}")
             methods, _ = vir_trust.read_proven(self.root)
-            log = (impl_method.replace(":1:1: 1:21", ":2:1: 2:21")
-                   + (impl_stub + impl_twin).replace(":1:1: 1:21", ":3:1: 3:21"))
+            method_body = block("2:19: 2:21 (#0)" if mode == "Proof" else "2:13: 2:15 (#0)", path)
+            extra_body = block("3:18: 3:20 (#0)" if mode == "Proof" else "3:12: 3:14 (#0)", path)
+            log = impl_method.replace(":1:1: 1:21", ":2:1: 2:21").replace(client_body, method_body)
+            log += (impl_stub + impl_twin).replace(":1:1: 1:21", ":3:1: 3:21").replace(client_body, extra_body)
             self.assertEqual(vir_trust.check({"c": log}, methods, {"c"}, sourced), [])
             bad_sub = impl_method.replace("::impl&%0::method)", "::sub::method)")
             self.assertTrue(vir_trust.check({"c": honest + bad_sub}, proven, {"c"}, sourced))
@@ -460,7 +571,7 @@ class GenericMachine(unittest.TestCase):
         source = self.IMPORT + call
         span = f"c/src/m.rs:2:1: 2:{len(call) + 1} (#77)"
         honest = self.output(span, "issue", external=True)
-        honest += function(self.OWNER + "::impl&%1::issue_asserts", self.OWNER, span="2:39: 2:59 (#0)")
+        honest += function(self.OWNER + "::impl&%1::issue_asserts", self.OWNER, span="2:39: 2:59 (#0)", body=block("2:59: 2:72 (#0)"))
         self.assertEqual(self.check(source, honest), [])
         for suspect in (
             self.output(span.replace("#77", "#0")),
@@ -797,7 +908,7 @@ class VirTrust(unittest.TestCase):
 
     def test_a_verus_spec_stub_passes_only_beside_its_verified_twin(self):
         stub = function("c::t%m::impl&%4::enter", "c::t%m", external_body=True)
-        twin = function("c::t%m::impl&%4::_VERUS_VERIFIED_enter", "c::t%m")
+        twin = function("c::t%m::impl&%4::_VERUS_VERIFIED_enter", "c::t%m", body=block("1:21: 1:23 (#0)"))
         files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "impl C { fn enter() {} }")]}
         self.assertEqual(vir_trust.check({"c": stub + twin}, files), [])
         self.assertEqual(
@@ -806,7 +917,7 @@ class VirTrust(unittest.TestCase):
         )
 
     def test_what_a_state_machine_writes_belongs_to_the_machine(self):
-        log = function("c::t%m::lemma", "c::t%m", mode="Proof", span="3:7: 3:17 (#0)")
+        log = function("c::t%m::lemma", "c::t%m", mode="Proof", span="3:7: 3:17 (#0)", body=block("3:18: 3:20 (#0)"))
         machine = (
             "use verus_state_machines_macros::tokenized_state_machine;\n"
             "tokenized_state_machine!(Machine { fields {} })\nproof fn lemma() {}"
@@ -901,7 +1012,7 @@ class VirTrust(unittest.TestCase):
             fn f() {}
             verify! { machine! { Example {} } }
         """
-        log = function("c::t%m::f", "c::t%m", span="5:13: 5:19 (#0)")
+        log = function("c::t%m::f", "c::t%m", span="5:13: 5:19 (#0)", body=block("5:20: 5:22 (#0)"))
         log += generated_method(source, "machine! { Example {} }", "c::t%m::t%Example")
         files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
         self.assertEqual(vir_trust.check({"c": log}, files), [])
@@ -1107,7 +1218,7 @@ class VirTrust(unittest.TestCase):
             "src/lib.rs": "c", "src/m.rs": "c::m",
             "src/active.rs": "c::m::alt", "src/declared.rs": "c::m::raw_path",
         })
-        log = function("c::t%m::f", "c::t%m", span="2:13: 2:19 (#0)")
+        log = function("c::t%m::f", "c::t%m", span="2:13: 2:19 (#0)", body=block("2:20: 2:22 (#0)"))
         log += function("c::t%m::t%alt::trusted_body", "c::t%m::t%alt", external_body=True).replace(
             "c/src/m.rs", "c/src/active.rs"
         )

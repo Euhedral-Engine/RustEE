@@ -547,31 +547,62 @@ EXPANSION = re.compile(r'"([^"]+:\d+:\d+: \d+:\d+) \(#([1-9][0-9]*)\)"')
 
 
 @dataclass(frozen=True)
+class Span:
+    source: str
+    bounds: tuple
+    context: int
+
+
+def parse_span(text):
+    match = re.fullmatch(r'"([^"]+):([1-9]\d*):([1-9]\d*): ([1-9]\d*):([1-9]\d*) \(#(0|[1-9]\d*)\)"', text)
+    if not match:
+        return None
+    row, col, last_row, last_col, context = map(int, match.groups()[1:])
+    # Mounted files retain the relative #[path] spelling.
+    return Span(posixpath.normpath(match[1]), ((row, col), (last_row, last_col)), context)
+
+
+@dataclass(frozen=True)
 class Record:
     source: str
     path: str
     owner: str | None
     mode: str
-    has_body: bool
+    body: Span | None
     external: bool
-    start: tuple
-    end: tuple
+    signature: Span | None
     inherited: str | None
 
-    def covers(self, position):
-        return self.start <= position < self.end
+    @property
+    def has_body(self):
+        return self.body is not None
+
+    def matches(self, definition):
+        if not self.signature or self.owner != definition.module or self.mode != definition.mode:
+            return False
+        start, end = self.signature.bounds
+        return start <= definition.position < end and bool(self.signature.context) == (
+            definition.templated or definition.derived
+        )
 
     def matches_twin(self, stub, definition):
-        return (self.owner == stub.owner and self.mode == stub.mode
-                and (self.covers(definition.position) or self.start == definition.attribute))
+        if not self.signature or self.owner != stub.owner or self.mode != stub.mode:
+            return False
+        # With a split signature Verus spans the attribute, but the block keeps the stub's context.
+        if not definition.templated and self.signature.bounds == definition.attribute:
+            return self.signature.context != 0
+        return self.signature == stub.signature
 
 
 def executable_body(body):
-    """The pinned printer emits a spanned expression and its type, even for an empty block."""
+    """The pinned printer emits a typed block, sometimes coerced from the never type."""
     match body:
-        case ["@@", str(), [">", str(), *_], ["Typ", str(), *_]]:
-            return True
-    return False
+        case ["@@", str(span), [">", "NeverToAny", ["@@", inner, *rest]], ["Typ", "Decorate", *_]] if span == inner:
+            body = ["@@", inner, *rest]
+    match body:
+        case ["@@", str(span), [">", "Block", list(), _], ["Typ", str(), *_]]:
+            return parse_span(span)
+    return None
 
 
 def inherited_method(function, path, module):
@@ -604,21 +635,16 @@ def function_paths(items, crate):
         if path is not None and path.startswith(crate + "::"):
             name = module_name(path)
             file = item[1].strip('"').split(":", 1)[0]
-            # Verus retains the relative #[path] spelling in mounted source spans.
             source = posixpath.normpath(file)
             files.add(source)
             mode = field(function, ":mode")
             body = field(function, ":body")
             external = field(field(function, ":attrs") or [], ":is_external_body") == "true"
-            has_body = mode in ("Exec", "Proof") and not external and executable_body(body)
+            block = executable_body(body) if mode in ("Exec", "Proof") and not external else None
             owning_module = field(function, ":owning_module")
             owner_name = module_name(owning_module) if isinstance(owning_module, str) else None
-            start = end = ()
-            if span := re.search(r':(\d+):(\d+): (\d+):(\d+) \(#\d+\)"$', item[1]):
-                row, col, last_row, last_col = map(int, span.groups())
-                start, end = (row, col), (last_row, last_col)
             inherited = inherited_method(function, path, owning_module)
-            records.append(Record(source, name, owner_name, mode, has_body, external, start, end, inherited))
+            records.append(Record(source, name, owner_name, mode, block, external, parse_span(item[1]), inherited))
             # Only a unique function from a single compiler expansion can belong to a machine.
             # Source-written proofs inside the invocation have their own spans.
             if name in paths:
@@ -697,14 +723,14 @@ def check_definitions(file, records):
 
     covered = set()
     defaults = set()
+    impl_contexts = {}
     for definition, count in file.functions.items():
         if definition.mode == "Spec":
             continue
         parent = definition.container
         matches = [
             r for r in by_name[parent, definition.name]
-            if r.mode == definition.mode and r.owner == definition.module
-            and r.covers(definition.position) and r.path not in covered
+            if r.matches(definition) and r.path not in covered
         ]
         if (definition.declaration or definition.derived) and not matches:
             # Native trait declarations and compiler derives need not emit a function.
@@ -715,7 +741,14 @@ def check_definitions(file, records):
                 f"record(s) for `{parent}::{definition.name}`, found {len(matches)}"
             )
             continue
+        if len({record.signature.context for record in matches}) != count:
+            problems.append(f"{file.path}: repeated expansion for `{parent}::{definition.name}`")
         for record in matches:
+            context = record.signature.context
+            if definition.templated and definition.parent == "impl":
+                implementation = record.path.rpartition("::")[0]
+                if impl_contexts.setdefault(implementation, context) != context:
+                    problems.append(f"{file.path}: inconsistent expansion for `{implementation}`")
             covered.add(record.path)
             if definition.declaration:
                 if record.external or record.has_body:
@@ -731,15 +764,17 @@ def check_definitions(file, records):
                 covered.add(twin)
             if not checked.has_body:
                 problems.append(f"{file.path}: no {record.mode} body for `{record.path}`")
+            elif checked.body != Span(file.path, definition.body, context):
+                problems.append(f"{file.path}: wrong {record.mode} body origin for `{record.path}`")
             elif definition.parent not in ("", "impl"):
                 # A generated default points to the trait method's own signature or attribute.
                 for method in (record, checked):
-                    defaults.add((method.path, method.mode, method.start, method.end))
+                    defaults.add((method.path, method.mode, method.signature))
 
     for record in records:
         if record.path in covered:
             continue
-        if not record.external and (record.inherited, record.mode, record.start, record.end) in defaults:
+        if not record.external and (record.inherited, record.mode, record.signature) in defaults:
             continue
         if record.external or STUB in record.path or record.mode != "Spec":
             problems.append(f"{file.path}: unresolved VIR function `{record.path}`")

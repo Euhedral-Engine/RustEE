@@ -280,18 +280,26 @@ in that log. It follows the release module tree and configuration, tokenizes
 multiline declarations and counts each invocation of a supported local
 single-arm method macro. A match needs the right source file, module, name,
 mode and source position. A trait signature ending in a semicolon supplies
-no implementation. A trait default needs a body at the trait, even if
-Verus also emits bodyless entries for implementations that inherit it.
-The standard iterator size hint can be inherited from the standard library.
+no implementation. A default method needs its own body even when an item
+macro follows it or an implementation inherits it. The standard iterator
+size hint can be inherited from the standard library. The scanner descends
+into blocks in arguments and array elements to find nested definitions.
 
 For an external stub produced by `#[verus_spec]`, the full path, including
 the implementation number, identifies one `_VERUS_VERIFIED_` twin.
-Its mode must match the stub and its origin must cover the same function
-or start at its specification attribute. Both direct definitions and
-these twins require a typed VIR expression for the body. A duplicate
-path, unmatched stub or missing definition fails the check. The check
-also rejects unchecked bodies, assumptions and external specifications
-outside the recognized exceptions.
+The mode and signature span must match. When the verifier splits a
+signature, the twin instead spans the exact specification attribute in
+a compiler expansion. Each repeated template method needs a distinct
+expansion per invocation. Methods in one generated implementation share
+that expansion.
+
+The typed VIR block for a function or method must span its source braces
+in the original file and compiler context, including when the
+signature was split. The pinned printer can wrap a block that never returns
+in a conversion at the same span. A derived method instead spans the
+derive name. A duplicate path, unmatched stub or missing definition fails
+the check. The check also rejects unchecked bodies, assumptions and
+external specifications outside the recognized exceptions.
 
 Generated state-machine token methods need the exact source span of a
 recognized invocation and a unique path in one compiler expansion.
@@ -305,10 +313,11 @@ Handwritten inductive lemmas keep their own source spans. The
 
 The comparison checks representation in the release log. The source scanner
 handles the Rust and Verus forms used here, including common derive methods,
-without independently expanding arbitrary macros. It does not require a body
-for each spec function, audit restrictions on associated types, or establish
-a separate solver verdict for each function. The verifier reports aggregate
-results for each crate.
+without independently expanding arbitrary macros. The span checks rely on
+the verifier's log and do not authenticate an expression's contents.
+The comparison does not require a body for each spec function, audit
+restrictions on associated types, or establish a separate solver verdict
+for each function. The verifier reports aggregate results for each crate.
 
 The audit recognizes the pinned verifier's inferred resolution records for enum moves. In the
 named pool, cleanup, and completion methods, these records must test the exact enum variant, resolve its
