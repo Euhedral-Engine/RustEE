@@ -140,7 +140,7 @@ struct TagPred;
 impl InvariantPredicate<Key, Contents> for TagPred {
     closed spec fn inv(key: Key, contents: Contents) -> bool {
         let (((pt, (((permit, recent), ledger), stored)), cohort), held_actors) = contents;
-        let actors = held_actors.1.value().unwrap();
+        let actors = held_actors.1.roster().unwrap();
         let history = pt.hist();
         let last = last_of(pt, key.1);
         &&& pt.loc() == key.0
@@ -149,7 +149,10 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& stored.instance_id() == key.6
         &&& cohort_valid(key, cohort)
         &&& held_actors.0.id() == key.16.2 && held_actors.1.instance_id() == key.16.2
-        &&& held_actors.1.value().is_some()
+        &&& held_actors.1.roster().is_some()
+        &&& held_actors.1.closing_at(cohort.0, cohort_encoding(key.2), last_of(cohort.0, key.8))
+        &&& held_actors.1.covers(key.13, key.16.1,
+            if stored.value().is_some() { None } else { cohort.1.1.value().root }, cohort.1.1.value().publication())
         &&& actors.0.id() == key.16.0 && actors.0.capacity() == key.2
         &&& registered_roster(actors.0, key.16.1, key.4, actors.1, actors.2)
         &&& records_order(actors, key.16.1, if stored.value().is_some() { stored.value().unwrap().order }
@@ -364,15 +367,14 @@ impl TaggedHead {
         let head = key.16.1;
         let tracked restored;
         open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
-            let tracked ((tagged, cohort), (storage, mut stored)) = contents;
-            let tracked actors = storage.take(stored.value().unwrap(), &mut stored);
+            let tracked ((tagged, cohort), (storage, stored)) = contents;
+            let tracked actors = storage.read(&stored);
             let order = actors.3.value();
             if access.scoped() {
                 access.inspect_order(head, &actors.3);
             } else {
                 access.observe_order(head, &actors.3);
             }
-            storage.put(actors, &mut stored, actors);
             let tracked (point, (ledger, mut links)) = tagged;
             let tracked (root, ((mut rooted, started), records)) = cohort;
             if links.value().is_some() {
@@ -430,11 +432,10 @@ impl TaggedHead {
         let head = key.16.1;
         let order = access.order(head);
         open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
-            let tracked ((tagged, cohort), (storage, mut stored)) = contents;
-            let tracked actors = storage.take(stored.value().unwrap(), &mut stored);
+            let tracked ((tagged, cohort), (storage, stored)) = contents;
+            let tracked actors = storage.read(&stored);
             access.observe_order(head, &actors.3);
             access.observe_count(head, &actors.2);
-            storage.put(actors, &mut stored, actors);
             let tracked (point, (ledger, mut links)) = tagged;
             let tracked (root, ((mut rooted, started), records)) = cohort;
             if links.value().is_some() {
@@ -687,8 +688,8 @@ impl TaggedHead {
                 }
                 assert(cohort_record_history(cohort_point, records.value(), cohort_first, inline));
             }
-            let tracked roster = actors.into_state(actor_catalog, ordinal, stamp_log.id(), chain.order.len());
-            let tracked (Tracked(actor_custody), Tracked(held_actors)) = head_actor_storage::Instance::initialize(roster, Some(roster));
+            let tracked (roster, closure) = actors.into_state(actor_catalog, ordinal, stamp_log.id(), chain.order.len());
+            let tracked (actor_custody, held_actors) = head_actor_storage::Instance::initialize(roster, closure);
             let tracked invariant = Inv::new(
                 (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, inline, registry, record_roots.id(), rooted_chain.id(), backing, debt, epochs, (actor_catalog, ordinal, actor_custody.id(), attachment)),
                 (((pt, (((Some(active), ((Some(published), None), (None, None))), ledger), stored)),

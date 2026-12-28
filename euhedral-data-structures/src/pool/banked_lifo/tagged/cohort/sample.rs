@@ -139,6 +139,7 @@ impl TaggedHead {
                     && snapshot.1.at(source, head, self.capacity(), pair.0, snapshot.0)
             },
             snapshot.1.observes_pin(pin),
+            snapshot.1.ready_to_allocate() ==> snapshot.1.witnessed_roles(self.capacity()),
         opens_invariants iset![self.namespace()].union(source.pin_spaces(pin))
     {
         let tracked invariant = self.invariant.borrow();
@@ -551,6 +552,7 @@ impl TaggedHead {
             let tracked epoch_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let ghost previous_contents = contents;
                 let tracked ((tagged, (mut point, mut held)), mut actors) = contents;
                 let ghost original_actors = actors;
                 let ghost before = point;
@@ -592,12 +594,9 @@ impl TaggedHead {
                         if acc.private() {
                             let pair = sampled_availability(self.invariant@.constant(), (point, held), word, step.load_timestamp + 1);
                             if pair.0 == 0 {
-                                let tracked (storage, mut roster) = actors;
-                                let tracked held_actors = storage.take(roster.value().unwrap(), &mut roster);
-                                assert(held_actors.1.dom().is_empty());
+                                let tracked held_actors = actors.0.read(&actors.1);
+                                assert(held_actors.1.actors().dom().is_empty());
                                 acc.observe_empty(self.actor_registration().1, &held_actors.2);
-                                storage.put(held_actors, &mut roster, held_actors);
-                                actors = (storage, roster);
                             }
                             assert forall|id: usize| encoding.valid(0, id) && #[trigger] encoding.word(0, id) == word
                                 implies acc.count(self.actor_registration().1) == 0 by {
@@ -608,10 +607,15 @@ impl TaggedHead {
                     assert(actors.0 == original_actors.0);
                     assert(actors.1.instance_id() == original_actors.1.instance_id());
                     assert(actors.1.value() == original_actors.1.value());
+                    assert(actors.1 == original_actors.1);
+                    actors.1.forward_closure(before, point, encoding, step.load_timestamp, step.store_message_view);
+                    assert(actors.1.closing_at(point, encoding, last_of(point, self.invariant@.constant().8)));
                     evidence = CohortSample {
                         message: messages.0, stored: messages.1, debt, census, departed: departure, before, after: point, event: step,
                     };
                     contents = ((tagged, (point, held)), actors);
+                    super::verus::comparison_history::preserve_selector(
+                        self.invariant@.constant(), previous_contents, contents);
                 }
             });
             result

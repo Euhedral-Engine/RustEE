@@ -903,7 +903,7 @@ impl Record {
             backing.namespace() != custody.namespace(), backing.constant().1 == custody.constant().2,
             commit.value().units.is_some() ==> actor.is_some(),
             actor.is_some() ==> actor.unwrap().instance_id() == backing.constant().2
-                && actor.unwrap().value().can_pay_debt(),
+                && actor.unwrap().value().may_pay(commit.key()),
             attempt.instance_id() == self.debt_source(),
             attempt.value().birth == access.snapshot().unwrap().birth, attempt.value().record == self.key(),
             attempt.value().value != NO_DEBT as u64,

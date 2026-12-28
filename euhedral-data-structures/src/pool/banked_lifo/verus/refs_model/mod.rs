@@ -1158,13 +1158,13 @@ impl DebtDraft {
     }
 }
 
-pub(in crate::pool::banked_lifo) tracked struct DebtAcknowledgment {
-    pub(in crate::pool::banked_lifo) tracked model: ref_model::Instance,
-    pub(in crate::pool::banked_lifo) tracked paid: ref_model::acknowledged,
+pub tracked struct DebtAcknowledgment {
+    pub tracked model: ref_model::Instance,
+    pub tracked paid: ref_model::acknowledged,
 }
 
 impl DebtAcknowledgment {
-    pub(in crate::pool::banked_lifo) open spec fn matches(self, key: (InstanceId, nat)) -> bool {
+    pub open spec fn matches(self, key: (InstanceId, nat)) -> bool {
         self.model.id() == key.0 && self.paid.instance_id() == key.0 && self.paid.element() == key.1
     }
 }

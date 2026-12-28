@@ -14,11 +14,11 @@ use super::trusted::cohort_actors::{CohortActorEdit, CohortActorEffect};
 #[cfg(verus_keep_ghost)]
 use super::trusted::debt_calls::DebtCommitted;
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{ReferenceUnits, carries_raw};
+use super::trusted::refs_model::{DebtAcknowledgment, ReferenceUnits, carries_raw};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
     CohortAction, CohortCas, CohortRecords, RootProposal, candidate_key, debt_on_head,
-    registered_epoch, registered_publication,
+    has_predecessor, registered_epoch, registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::word::UNINITIALIZED;
@@ -112,7 +112,7 @@ impl BankedLifo {
             Tracked(proposal): Tracked<RootProposal>, Tracked(edit): Tracked<RootEdit>,
             Tracked(pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>,
-            Tracked(candidate_count): Tracked<&ReferenceCount>
+            Tracked(candidate_count): Tracked<&ReferenceCount>, Tracked(winner): Tracked<Option<&DebtAcknowledgment>>
             -> receipt: Tracked<(CohortCas, Option<RootProposal>, Option<RootEdit>, Option<ReferenceUnits>,
                 Option<DebtCommitted>, CohortActorEffect, Option<CandidateLoan>)>
         requires
@@ -122,6 +122,8 @@ impl BankedLifo {
             candidate_count.key() == proposal.0.value().binding.key,
             candidate_count.namespace() != head.fast.tagged.namespace(),
             candidate_count.namespace() != self.free_records.inventory_namespace(),
+            pin.is_some() && has_predecessor(pin.unwrap().1.publication.value())
+                ==> winner.is_some() && winner.unwrap().matches((pin.unwrap().1.publication.instance_id(), pin.unwrap().1.birth)),
             self.push_comparison_input(head, expected, next, old(view)@, link_ns,
                 previous, following, proposal, edit, pin, catalog, actors, loan),
         ensures
@@ -214,7 +216,7 @@ impl BankedLifo {
         let result = {
             proof_with! { Tracked(view), Tracked(Some(proposal)), Tracked(None), Tracked(None),
             Ghost(previous), Ghost(following), Ghost(CohortAction::Push), Tracked(edit),
-            Tracked(backing), Tracked(debts), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(Some((inventory, loan, candidate_count))), Tracked(None) => Tracked(changed) }
+            Tracked(backing), Tracked(debts), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(Some((inventory, loan, candidate_count))), Tracked(None), Tracked(winner) => Tracked(changed) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {

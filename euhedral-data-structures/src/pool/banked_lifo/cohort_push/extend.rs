@@ -98,6 +98,7 @@ impl BankedLifo {
             let scan = receipt.allocation;
             &&& receipt.handoff.is_none() && receipt.revision.is_none()
             &&& !pushed && scan.sweep.is_some() && receipt.released_from == receipt.reserved
+            &&& receipt.census.retry_cause(&self.free_records, pin.sample.unwrap().message, scan.sweep.unwrap())
             &&& receipt.retry.unwrap().0 == owner
             &&& self.free_records.missed(bound, ceil_words(bound as nat), scan.inspected)
             &&& self.free_records.completed(bound, scan.inspected, scan.sweep.unwrap())
@@ -190,6 +191,7 @@ impl BankedLifo {
         requires
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *authority),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
+            self.quota_layout(self.capacity()),
             self.extension_settlement_input(id, ready, pin, actor, slot, available, old(view)@),
             tag(mark.element().1.word) == COHORT, head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
             head.initial_epoch.initial_seen(old(view)@),
@@ -317,6 +319,14 @@ impl BankedLifo {
         }
         let Some(proposed) = proposed else {
             proof_decl! {
+                if snapshot.1.unchanged_since(paid.observed.message) {
+                    snapshot.1.predecessors().project(snapshot.0, snapshot.1.records(), source.debts.constant());
+                    assert(snapshot.1.ready_to_allocate());
+                    assert(snapshot.1.charge((paid.actor.key(), 1nat)).is_some() ==>
+                        snapshot.1.charge((paid.actor.key(), 1nat)) == snapshot.1.structural());
+                }
+                self.explain_record_miss(&snapshot.1, source, paid.observed.message, pair,
+                    (available, id), (available + 1) as u32, Some(paid.actor.key()), allocation);
                 FreeIds::compose_floors(*floor, *current_floor, allocation.sweep.unwrap().first);
                 let ghost active = if id == FIRST_EPOCH { None } else { Some(paid.actor.key()) };
                 let tracked released;
@@ -329,6 +339,7 @@ impl BankedLifo {
                 current.point.get_timestamp_monotonic(view@, compared_from);
                 current.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), before, view@);
                 let tracked missed = ExtendedPush {
+                    census: snapshot.1,
                     payment: paid.payment, paid: before, allocation, reserved, link: None, compared_from, settlement: None,
                     retry: Some((current, attempt.2.tracked_unwrap(), raw)), revision: None, handoff: None, released_from: compared_from,
                     decrement: released.0@.0, returned: released.0@.1, predecessor_revision: released.2,
@@ -353,10 +364,11 @@ impl BankedLifo {
             } else { None };
             let tracked catalog = if guarded.is_some() { Some(self.slot_actor_catalog()) } else { None };
             let tracked settled;
+            let tracked winner = paid.payment.borrow_acknowledgment();
         }
         let pushed = {
             proof_with! { Tracked(&mut *view), Ghost(link_ns), Ghost((available, id)), Tracked(proposal), Tracked(edit),
-            Tracked(guarded), Tracked(catalog), Tracked(actors), Tracked(loan), Tracked(ready), Tracked(counter) => Tracked(settled) }
+            Tracked(guarded), Tracked(catalog), Tracked(actors), Tracked(loan), Tracked(ready), Tracked(counter), Tracked(winner) => Tracked(settled) }
             self.settle_push(head, expected, available + 1, proposed)
         };
         proof_decl! {
@@ -366,6 +378,7 @@ impl BankedLifo {
         if pushed {
             proof_decl! {
                 let tracked receipt = ExtendedPush {
+                    census: snapshot.1,
                     payment: paid.payment, paid: before, allocation, reserved, link, compared_from, settlement,
                     retry: None, revision: None, handoff: None, released_from: view@,
                     decrement: None, returned: None, predecessor_revision: None,
@@ -391,6 +404,7 @@ impl BankedLifo {
             retry.point.get_timestamp_monotonic(view@, compared_from);
             retry.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), compared_from, view@);
             let tracked receipt = ExtendedPush {
+                    census: snapshot.1,
                 payment: paid.payment, paid: before, allocation, reserved, link, compared_from, settlement,
                 retry: Some((retry, returned_actor, raw)), revision: settled.revision, handoff: settled.handoff, released_from,
                 decrement: released.0@.0, returned: released.0@.1, predecessor_revision: released.2,

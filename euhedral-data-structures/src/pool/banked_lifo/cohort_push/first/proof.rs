@@ -15,6 +15,7 @@ verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct FirstPush {
     pub ghost allocation: RecordAllocation,
+    pub ghost census: crate::pool::banked_lifo::tagged::census::CohortCensus,
     pub ghost reserved: ThreadView,
     pub ghost retries: Seq<(WordObservation, WordObservation)>,
     pub ghost last_scan: ThreadView,

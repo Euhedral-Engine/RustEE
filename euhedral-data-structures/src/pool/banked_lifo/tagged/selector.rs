@@ -150,9 +150,9 @@ impl TaggedHead {
             },
             actor_edit.accepts(edit, self.actor_registration().0, self.capacity(), self.namespace(), new as u32),
             actors.1.instance_id() == actors.0.id(),
-            actors.1.value().is_some(),
+            actors.1.roster().is_some(), actors.1.lease().is_none(),
             {
-                let roster = actors.1.value().unwrap();
+                let roster = actors.1.roster().unwrap();
                 &&& roster.0.id() == self.actor_registration().0 && roster.0.capacity() == self.capacity()
                 &&& registered_roster(roster.0, self.actor_registration().1, self.history_id(), roster.1, roster.2)
                 &&& records_order(roster, self.actor_registration().1, stored.value().unwrap().order)
@@ -161,10 +161,11 @@ impl TaggedHead {
         ensures
             changed.0.instance_id() == stored.instance_id(), changed.0.value().is_some(),
             changed.1.0 == actors.0 && changed.1.1.instance_id() == actors.1.instance_id(),
-            changed.1.1.value().is_some(),
+            changed.1.1.roster().is_some(), changed.1.1.lease().is_none(),
+            changed.1.1.closure() == actors.1.closure(),
             {
                 let chain = changed.0.value().unwrap();
-                let roster = changed.1.1.value().unwrap();
+                let roster = changed.1.1.roster().unwrap();
                 let successor = chain.top_publication();
                 &&& chain.valid(self.directory(), published) && top(chain.order) == new as u32
                 &&& chain.attached(self.attachment(), self.actor_registration().1, published)
@@ -227,7 +228,7 @@ impl TaggedHead {
             let tracked authority = actor_edit.authority.tracked_unwrap();
             let tracked access = actor_edit.access.tracked_unwrap();
             let tracked (storage, mut roster) = actors;
-            let tracked held = storage.take(roster.value().unwrap(), &mut roster);
+            let tracked (held, closure) = storage.take(&mut roster);
             let tracked applied_actors;
             open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
                 applied_actors = apply_tagged_actors(original_edit, self.actor_registration().1,
@@ -235,11 +236,11 @@ impl TaggedHead {
                     actor_edit.incoming, access);
             });
             let tracked (next_actors, changed) = applied_actors;
-            storage.put(next_actors, &mut roster, next_actors);
+            storage.put(&mut roster, next_actors, closure);
             actors = (storage, roster);
             actor_effect = changed;
         }
-        assert(actors.1.value().unwrap().1.dom().len() == applied.order.len());
+        assert(actors.1.roster().unwrap().1.dom().len() == applied.order.len());
         applied.publish_top(self.directory(), published);
         self.chain_storage.borrow().put(applied, &mut stored, applied.owners);
         (stored, actors, effect, actor_effect)
@@ -418,11 +419,11 @@ impl TaggedHead {
                         if let Some(acc) = access {
                             if acc.private() {
                                 let tracked (storage, mut roster) = actors;
-                                let tracked held = storage.take(roster.value().unwrap(), &mut roster);
+                                let tracked (held, closure) = storage.take(&mut roster);
                                 assert(stored.value().unwrap().order.len() == 0);
                                 assert(held.1.dom().is_empty());
                                 acc.observe_empty(self.actor_registration().1, &held.2);
-                                storage.put(held, &mut roster, held);
+                                storage.put(&mut roster, held, closure);
                                 actors = (storage, roster);
                             }
                         }

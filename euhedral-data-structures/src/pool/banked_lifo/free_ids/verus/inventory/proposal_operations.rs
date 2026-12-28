@@ -157,6 +157,35 @@ impl Inventory {
         }
     }
 
+    /// No current occupation has already been returned. Any matching
+    /// retirement therefore paid the principal without converting its pin.
+    proof fn check_retirements(
+        tracked &self, tracked current: &bitmap_inventory::current, tracked backing: &BackingState,
+    )
+        requires self.valid(), current.instance_id() == self.id(),
+            backing.1.1.1.1.0.instance_id() == backing.0.id(),
+        ensures backing.1.1.1.1.0.value().retirements_at(Revision { inventory: self.id(), snapshot: current.value() }),
+    {
+        let tracked census = &backing.1.1.1.1.0;
+        let book = census.value();
+        let revision = Revision { inventory: self.id(), snapshot: current.value() };
+        if !book.retirements_at(revision) {
+            let key = choose|key: nat| #[trigger] book.retired_roots.dom().contains(key) && {
+                let receipt = book.retired_roots[key].0;
+                revision.has_occupation(receipt.occupation())
+                    && (!book.covered(receipt.principal()) || book.conversions.dom().contains(receipt.publication()))
+            };
+            let tracked pair = backing.0.retirement_at(key, census);
+            let receipt = pair.0;
+            if receipt.returned_at().is_some() {
+                let tracked retired = pair.0.returned();
+                self.excludes_retired(current, receipt.occupation(), retired);
+            }
+            backing.0.unconverted(census, &pair.1);
+            assert(false);
+        }
+    }
+
     proof fn excludes_retired(
         tracked &self, tracked current: &bitmap_inventory::current, slot: OccupationId,
         tracked retired: &bitmap_inventory::samples,
@@ -341,7 +370,10 @@ impl Inventory {
                 Revision::of(observed.records()).has_occupation(done.units().occupation()) ==>
                     backing.1.1.1.1.0.value().covered(CountDebit::predecessor(done.units()))
             },
+            backing.1.1.1.1.0.value().retirements_at(Revision::of(observed.records())),
             observed.accounts() == backing.1.1.1.1.0.value().accounts,
+            forall|index: nat| #[trigger] observed.installed().dom().contains(index)
+                ==> backing.1.1.1.1.0.value().identifies(observed.installed()[index].identity),
             observed.accounts_raw(backing.1.1.1.0.value()),
             observed.records().instance_id() == self.id(),
             observed.records().key() == observed.records().value().revision,
@@ -365,6 +397,7 @@ impl Inventory {
             let tracked sample = self.machine.sample_current(&state.0);
             let tracked proposals = state.1.0.1.tracked_borrow();
             observed = ProposalCustody::sampled_positions(proposals, backing, catalog, parked, sample, proposal);
+            self.check_retirements(&state.0, backing);
             self.member_charges(&state.0, backing, backing.1.0.value().assigned.dom());
             let bad = debts.discharged.dom().filter(|key: DebtKey| {
                 let done = debts.discharged[key];
@@ -392,10 +425,10 @@ impl Inventory {
             // generation. Its sample precludes this one still being installed.
             if !observed.accounts_raw(raw.lanes) {
                 let index = choose|index: nat| #[trigger] installed.dom().contains(index)
-                    && exists|actor: nat| #[trigger] observed.accounts()[installed[index].identity.key()].raw.contains(actor)
+                    && exists|actor: nat| #[trigger] observed.accounts()[installed[index].identity.value().2].raw.contains(actor)
                         && !observed.lane_at(index, actor, raw.lanes);
                 let slot = installed[index].occupation;
-                let id = installed[index].identity.key();
+                let id = installed[index].identity.value().2;
                 let actor = choose|actor: nat| #[trigger] observed.accounts()[id].raw.contains(actor)
                     && !observed.lane_at(index, actor, raw.lanes);
                 assert(observed.installed_at_revision());
@@ -457,14 +490,17 @@ impl Inventory {
             identity.value().0 == proposal.occupation(),
             cas.roots.is_some() && cas.roots.unwrap().1.value().identity == Some(identity.value().1),
             self.valid(), self.owns_proposal(proposal),
-            BackingPred::well_formed(*old(backing), self.proposal_registry().unwrap().1),
+            BackingPred::moving_well(*old(backing), self.proposal_registry().unwrap().1),
             (live.instance_id(), live.key(), live.value()) == (
                 proposal.occupation().inventory, proposal.occupation().index, proposal.occupation().birth,
             ),
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
-        ensures actor.instance_id() == old(backing).0.catalog(), actor.value().can_pay_debt(),
+        ensures
+            final(backing).1.1.1.1.0.value().moving == old(backing).1.1.1.1.0.value().moving,
+            actor.instance_id() == old(backing).0.catalog(), actor.value().can_pay_debt(),
+            actor.value().can_sponsor_record(),
             actor == proposal.actor(),
-            BackingPred::well_formed(*final(backing), self.proposal_registry().unwrap().1), final(backing).0 == old(backing).0,
+            BackingPred::moving_well(*final(backing), self.proposal_registry().unwrap().1), final(backing).0 == old(backing).0,
         opens_invariants [self.namespace()]
     {
         let tracked actor;

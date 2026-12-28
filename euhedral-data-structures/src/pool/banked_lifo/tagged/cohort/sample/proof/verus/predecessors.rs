@@ -9,7 +9,7 @@ use vstd::tokens::InstanceId;
 use crate::pool::banked_lifo::tagged::cohort::verus::CensusAnchor;
 use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::backings::{
-    BackingPred, BackingState, CountDebit, FirstPosition, FirstPositionKind,
+    AccountBook, BackingPred, BackingState, CountDebit, FirstPosition, FirstPositionKind,
 };
 use crate::pool::banked_lifo::trusted::debt_calls::{
     DebtCommitted, DebtCustody, DebtDischarged, DebtInvariant, DebtKey, DebtLedger, DebtPayment,
@@ -269,6 +269,44 @@ impl PredecessorCensus {
 
     pub(super) closed spec fn pending(self) -> bool { self.records.is_none() }
 
+    pub(super) open spec fn witnessed_replacements(
+        ledger: DebtLedger, book: AccountBook,
+    ) -> bool {
+        forall|serial: nat| #[trigger] book.replacements.dom().contains(serial) ==> {
+            let swap = book.replacements[serial];
+            let key = swap.commit.key();
+            &&& ledger.origins.get(key) == Some(swap.commit.value())
+            &&& book.winners.dom().contains(key) ==> ledger.paid.dom().contains(key)
+        }
+    }
+
+    proof fn replacements(tracked state: &DebtState, tracked backing: &BackingState)
+        requires
+            state.0.id() == state.1.0.instance_id(), state.1.1.value() == state.0.id(),
+            state.1.1.instance_id() == backing.0.id(), backing.1.1.1.1.0.instance_id() == backing.0.id(),
+        ensures Self::witnessed_replacements(state.1.0.value(), backing.1.1.1.1.0.value()),
+    {
+        let tracked census = &backing.1.1.1.1.0;
+        let book = census.value();
+        let ledger = state.1.0.value();
+        if !Self::witnessed_replacements(ledger, book) {
+            let serial = choose|serial: nat| #[trigger] book.replacements.dom().contains(serial) && {
+                let swap = book.replacements[serial];
+                let key = swap.commit.key();
+                ||| ledger.origins.get(key) != Some(swap.commit.value())
+                ||| book.winners.dom().contains(key) && !ledger.paid.dom().contains(key)
+            };
+            let tracked commit = backing.0.replacement_at(serial, state.0.id(), census, &state.1.1);
+            DebtCustody::confirm(state, commit);
+            let key = commit.key();
+            if book.winners.dom().contains(key) {
+                let tracked receipt = backing.0.winner_at(key, census);
+                DebtCustody::acknowledged(state, key, receipt);
+            }
+            assert(false);
+        }
+    }
+
     pub(super) proof fn read(
         tracked anchor: &CensusAnchor,
         tracked debts: &DebtInvariant, tracked current: Option<&DebtCommitted>,
@@ -290,6 +328,7 @@ impl PredecessorCensus {
                 &&& paid.is_some() ==> paid.unwrap().instance_id() == debts.constant().1
             },
         ensures
+            Self::witnessed_replacements(observed.0.ledger(), backing.1.1.1.1.0.value()),
             observed.0.selected(anchor.root(), debts.constant()),
             observed.0.pending(), observed.0.root() == anchor.root(),
             forall|key: DebtKey| #[trigger] observed.0.ledger().discharged.dom().contains(key) ==> {
@@ -318,6 +357,7 @@ impl PredecessorCensus {
         let tracked receipts;
         open_atomic_invariant_in_proof!(credit => debts.inner() => state => {
             DebtCustody::project_ledger(&state);
+            Self::replacements(&state, backing);
             DebtCustody::unparked_payers(&state, backing, catalog, parked, state.1.0.value().paying.dom());
             if current.is_some() {
                 let tracked commit = current.tracked_unwrap();

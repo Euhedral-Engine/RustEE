@@ -68,6 +68,9 @@ euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtOrigin obj
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtSettlement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RecordAccount objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RootPlan objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs SelectedRoot objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs Replacement objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs RootAllocation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/operations.rs RawAccounts objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings/mod.rs CountDebit objective
@@ -209,6 +212,8 @@ euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs SizeClass
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs ValuePublication objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs ValueVault objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/vault.rs WithdrawnEntry objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_custody.rs AvailableActors objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ClosingRole objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ActorPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs HeadRosterValue objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs OrderObservation objective

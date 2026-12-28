@@ -243,6 +243,7 @@ impl BankedLifo {
                 &&& receipt@.allocation_views.0.contains(old(view)@)
                 &&& final(view)@ == receipt@.allocation_views.1
                 &&& scan.sweep.is_some()
+                &&& receipt@.census.retry_cause(&self.free_records, *observed, scan.sweep.unwrap())
                 &&& self.free_records.missed(bound, ceil_words(bound as nat), scan.inspected)
                 &&& scan.inspected.dom() == Set::<nat>::range(0, ceil_words(bound as nat))
                 &&& self.free_records.completed(bound, scan.inspected, scan.sweep.unwrap())
@@ -388,6 +389,7 @@ impl BankedLifo {
             self.epoch_allocation_range(*ready);
             let tracked records = ready.borrow_records();
             let tracked epochs = ready.borrow_epochs();
+            self.record_quota(*ready);
             let ghost entered = view@;
             if raw.is_some() {
                 carries_raw_single(raw.unwrap().token.multiset(), actor);
@@ -479,6 +481,11 @@ impl BankedLifo {
         }
         let Some(proposed) = proposal else {
             proof! {
+                if snapshot.1.unchanged_since(*observed) {
+                    snapshot.1.predecessors().project(snapshot.0, snapshot.1.records(), census.debts.constant());
+                    assert(snapshot.1.ready_to_allocate());
+                }
+                self.explain_record_miss(&snapshot.1, census, *observed, pair, (available, id), available, None, allocation);
                 if vacant.is_some() {
                     FreeIds::compose_floors(vacant.unwrap(), *current_floor, allocation.sweep.unwrap().first);
                     let occupation = settlement.trace().returned.unwrap().0.occupation;
@@ -487,6 +494,7 @@ impl BankedLifo {
             }
             return {
                 proof_decl! { let tracked result = CohortRemoval {
+                    census: snapshot.1,
                     settlement,
                     actor: prepared.5, transferred_candidate: None, retired_candidate: None, retainer: None, owner: None, retry: Some((backed, pinned)), epoch_permit: None, raw_permit: None, settled: None,
                     comparison: None, allocation, missed_words: prepared.3, allocation_views, proposed: None, compared: None, release: None,
@@ -538,11 +546,12 @@ impl BankedLifo {
                 assert(false);
             }
         }
+        proof_decl! { let tracked winner = settlement.borrow_acknowledgment(); }
         let changed = {
             proof_with! { Tracked(&mut *view), Tracked(Some(candidate)), Tracked(dependency), Tracked(member_counter),
             Ghost((available, id)), Ghost((available, proposed)), Ghost(CohortAction::Remove),
             Tracked(edit), Tracked(backing), Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()),
-            Tracked(Some((inventory, loan, candidate_count))), Tracked(None) => Tracked(compared) }
+            Tracked(Some((inventory, loan, candidate_count))), Tracked(None), Tracked(winner) => Tracked(compared) }
             head.fast.tagged.compare_cohort(expected, replacement)
         };
         proof_decl! { let ghost after_cas = view@; let ghost pair = Some((before_cas, after_cas)); }
@@ -572,6 +581,7 @@ impl BankedLifo {
                 owner.point.get_timestamp_monotonic(view@, after_cas);
                 owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), after_cas, view@);
                 let tracked result = CohortRemoval {
+                    census: snapshot.1,
                     settlement,
                     actor: Some(released.3), transferred_candidate: None, retired_candidate: None, retainer: None, owner: effect.owner, retry: None, epoch_permit: permit, raw_permit: released.1, settled: released.2,
                     comparison: Some(compared.0), allocation, missed_words: None, allocation_views, proposed: proposed_origin, compared: pair,
@@ -602,6 +612,7 @@ impl BankedLifo {
                     retainer.project(decrement, (self.slot_actor_id(), self.capacity()), (available + 1) as u64);
                 }
                 let tracked result = CohortRemoval {
+                    census: snapshot.1,
                     settlement,
                     actor: Some(released.4), transferred_candidate: released.3, retired_candidate: released.1, retainer: released.2@, owner: None, retry: Some((retry, pinned)),
                     epoch_permit: None, raw_permit: None, settled: None, comparison: Some(compared.0),

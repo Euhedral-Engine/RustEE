@@ -64,7 +64,7 @@ impl DebtCustody {
             commit.value().units.is_some() ==> actor.is_some(),
             old(backing).0.id() == old(state).0.backing(), old(backing).1.0.instance_id() == old(backing).0.id(),
             BackingPred::catalog_matches(*old(backing)), BackingPred::accounts_rejected(*old(backing)),
-            actor.is_some() ==> actor.unwrap().value().can_pay_debt() && actor.unwrap().instance_id() == old(backing).0.catalog(),
+            actor.is_some() ==> actor.unwrap().value().may_pay(commit.key()) && actor.unwrap().instance_id() == old(backing).0.catalog(),
         ensures
             final(state).0 == old(state).0, final(state).1.1 == old(state).1.1, final(state).1.0.instance_id() == old(state).1.0.instance_id(),
             final(state).1.0.value().paid.get(commit.key()) == Some(paid),

@@ -147,7 +147,7 @@ impl FastHead {
             let ghost identity = (atomic.0.loc(), head_init.identity());
             let tracked roster = rosters.install(catalog, ordinal, identity.1, actors, chain.order);
             range_set_properties(0nat, capacity as nat);
-            let tracked initial_actors = InitialHeadActors::new(catalog, ordinal, identity.1, roster.0, roster.1, roster.2);
+            let tracked initial_actors = InitialHeadActors::new(catalog, ordinal, identity.1, roster.0, roster.1, roster.2, roster.3);
             let ghost initial_roster = initial_actors;
             let tracked initial;
             let tracked unused;

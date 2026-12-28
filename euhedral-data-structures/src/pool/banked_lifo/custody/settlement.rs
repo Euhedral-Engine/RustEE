@@ -51,6 +51,7 @@ impl BankedLifo {
             self.debt_settlement_input(id, held, amount, commit, old(vs)@),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
             sponsor.instance_id() == self.slot_actor_id() && sponsor.value().can_pay_debt(),
+            commit.is_some() ==> sponsor.value().may_pay(commit.unwrap().key()),
         ensures
             final(vs)@.contains(old(vs)@),
             id == FIRST_EPOCH ==> result@.0 == held,

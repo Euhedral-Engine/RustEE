@@ -25,7 +25,7 @@ use vstd::tokens::InstanceId;
 #[cfg(verus_keep_ghost)]
 use super::free_ids::FreeIds;
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::{AccountIdentity, CountDebit, RecordAccount};
+use super::trusted::backings::{AccountIdentity, CountDebit, FrontAllocation, RecordAccount};
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{
     BackingInvariant, BackingPred, BackingState, ChargeRole, RecordSupport, RootKey,
@@ -263,6 +263,7 @@ impl ReferenceCount {
             reference.1.0.value().region.first == held.birth,
             reference.1.0.instance_id() == self.id(), reference.1.0.value().count > 0,
             reference.1.0.value().publication == Some(held.publication.value()),
+            reference.1.0.value().birth_count == held.publication.value().initial_references(),
     {
         let tracked (_, (ledger, (_, _))) = reference;
         let publication = held.publication.value();
@@ -276,18 +277,41 @@ impl ReferenceCount {
     }
     /// Bind the installed claim to the account in the live count invariant.
     pub(super) proof fn identify(
-        tracked &self, tracked reference: &State, tracked backing: &BackingState,
-        tracked held: &ReferenceUnits, view: ThreadView, count: u64,
-    ) -> (tracked identity: AccountIdentity)
+        tracked &self, tracked reference: &State, tracked backing: &mut BackingState, head: nat, available: nat,
+        held: ReferenceUnits,
+    ) -> (tracked created: (AccountIdentity, FrontAllocation))
         requires self.wf(), RefPred::inv((self.key(), self.backing_id(), self.history_id(), self.slot_catalog(), self.epoch_ids()), *reference),
-            held.acquired(self, view, count), backing.0.id() == self.backing_id(),
+            BackingPred::moving_well(*old(backing), self.backing_id()),
+            reference.1.0.value().region.first == held.birth, reference.1.0.value().count > 0,
+            reference.1.0.value().publication == Some(held.publication.value()),
+            reference.1.0.value().birth_count == held.publication.value().initial_references(),
+            held.publication.value().initial_references() == available + 1,
         ensures
-            identity.instance_id() == self.backing_id(),
-            identity.value() == (held.publication.value().binding.occupation, (self.id(), held.birth)),
+            created.1.instance_id() == self.backing_id(),
+            !old(backing).1.1.1.1.0.value().moving.dom().contains(created.1.key()),
+            final(backing).1.1.1.1.0.value().moving == old(backing).1.1.1.1.0.value().moving.insert(created.1.key(), created.1.value()),
+            created.1.value().owes == super::trusted::root_records::has_predecessor(held.publication.value()),
+            created.1.key() == created.0.key(),
+            created.1.value() == final(backing).1.1.1.1.0.value().plans[created.0.key()],
+            created.1.value().allocation.publication == (self.id(), held.birth),
+            created.1.value().allocation.occupation == held.publication.value().binding.occupation,
+            created.0.instance_id() == self.backing_id(),
+            created.0.value().0 == held.publication.value().binding.occupation,
+            created.0.value().1 == (self.id(), held.birth),
+            final(backing).0 == old(backing).0,
+            BackingPred::moving_well(*final(backing), self.backing_id()),
+            created.0.key() == old(backing).1.1.1.1.0.value().next_plan,
+            final(backing).1.1.1.1.0.value().plans.dom().contains(created.0.key()),
+            final(backing).1.1.1.1.0.value().plans[created.0.key()].allocation.available == available,
+            final(backing).1.1.1.1.0.value().plans[created.0.key()].head == head,
     {
-        let tracked _ = self.live_record(reference, held, view, count);
         let tracked right = reference.1.1.1.1.tracked_borrow();
-        backing.0.identify_account(right.key(), right.value(), right)
+        BackingPred::project_rejected_census(*backing);
+        let tracked (Tracked(receipt), Tracked(front)) = backing.0.identify_account(right.key(), right.value(), head, available,
+            super::trusted::root_records::has_predecessor(held.publication.value()),
+            &mut backing.1.1.1.1.0, right);
+        BackingPred::seal_rejected_census(*backing);
+        (receipt, front)
     }
 
     pub(super) proof fn distinct_reservation(

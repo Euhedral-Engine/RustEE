@@ -26,13 +26,13 @@ use super::super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::debt_calls::{DebtCommitted, DebtInstall};
 #[cfg(verus_keep_ghost)]
-use super::super::super::trusted::refs_model::ReferenceUnits;
-#[cfg(verus_keep_ghost)]
 use super::super::super::trusted::refs_model::carries_raw;
+#[cfg(verus_keep_ghost)]
+use super::super::super::trusted::refs_model::{DebtAcknowledgment, ReferenceUnits};
 #[cfg(verus_keep_ghost)]
 use super::super::super::trusted::root_records::{
     CohortAction, CohortCas, CohortRecords, RootClosure, RootDependency, RootProposal,
-    candidate_key, debt_on_head, exact_debt, matches_admission, registered_epoch,
+    candidate_key, debt_on_head, exact_debt, has_predecessor, matches_admission, registered_epoch,
     registered_publication,
 };
 #[cfg(verus_keep_ghost)]
@@ -83,18 +83,23 @@ impl TaggedHead {
             Tracked(push_pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>, Tracked(actor_edit): Tracked<CohortActorEdit<'_>>,
             Tracked(proposal_loan): Tracked<Option<(&Inventory, CandidateLoan, &ReferenceCount)>>,
-            Tracked(clearing): Tracked<Option<SlotActor>>
+            Tracked(clearing): Tracked<Option<SlotActor>>, Tracked(winner): Tracked<Option<&DebtAcknowledgment>>
             -> evidence: Tracked<(CohortCas, Option<RootProposal>, Option<ReferenceUnits>, Option<RootEdit>,
                 Option<RootEffect>, Option<ReferenceUnits>, Option<DebtCommitted>, Ghost<Option<RawActorRight>>, CohortActorEffect, Option<CandidateLoan>, Option<RetiringRoot>)>
         requires
             self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
             backing.constant().1 == self.backing_id(), backing.namespace() != self.namespace(),
-            matches!(action, CohortAction::Admit | CohortAction::Drain) ==> backing.constant().2 == self.actor_registration().0,
+            backing.constant().2 == self.actor_registration().0,
+            debts.constant().2 == backing.constant().1,
+            matches!(action, CohortAction::Push | CohortAction::Clear | CohortAction::Remove)
+                && cohort_encoding(self.capacity()).record_id(previous.1) && has_predecessor(edit.observed.unwrap().value().publication.unwrap())
+                ==> winner.is_some() && winner.unwrap().matches(edit.observed.unwrap().value().identity.unwrap()),
             (debts.constant().0, debts.constant().1) == (self.record_registry(), self.debt_id()),
             debts.namespace() != self.namespace() && debts.namespace() != backing.namespace(),
             actor_edit.actor.is_none(),
             clearing.is_some() == (action == CohortAction::Clear),
-            clearing.is_some() ==> clearing.unwrap().instance_id() == backing.constant().2 && clearing.unwrap().value().can_pay_debt(),
+            clearing.is_some() ==> clearing.unwrap().instance_id() == backing.constant().2 && clearing.unwrap().clearable(self.actor_registration().1, previous.1,
+                edit.observed.unwrap().value().identity, old(vs)@),
             proposal_loan.is_some() == matches!(action, CohortAction::Push | CohortAction::Remove),
             proposal_loan.is_some() ==> {
                 let (inventory, candidate, count) = proposal_loan.unwrap();
@@ -114,7 +119,7 @@ impl TaggedHead {
                     slot.point.hist().value(slot.last)
                 } else { 0u32 },
                 if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None }, self.namespace(), backing.namespace()),
-            push_pin.is_some() ==> catalog.unwrap().id() == self.actor_registration().0
+            push_pin.is_some() ==> catalog.is_some() && catalog.unwrap().id() == self.actor_registration().0
                 && backing.constant().2 == catalog.unwrap().id(),
             edit.fresh.is_some() ==> edit.fresh.unwrap().covered(self.backing_id()),
             edit.ticket.is_some() ==> {
@@ -188,7 +193,7 @@ impl TaggedHead {
             evidence@.10.is_some() == (clearing.is_some() || (result.is_ok() && action == CohortAction::Remove)),
             evidence@.10.is_some() ==> {
                 let hold = evidence@.10.unwrap();
-                &&& hold.actor() == if action == CohortAction::Clear { clearing.unwrap() } else { proposal_loan.unwrap().1.actor() }
+                &&& if action == CohortAction::Clear { clearing.unwrap().after_clear(hold.actor()) } else { hold.actor() == proposal_loan.unwrap().1.actor() }
                 &&& hold.protects(self.backing_id(), evidence@.2, previous.0 as nat + 1)
             },
             result.is_ok() && proposal_loan.is_some() ==> CandidateLoan::installation_witness(
@@ -200,7 +205,15 @@ impl TaggedHead {
                 evidence@.0.before.get_timestamp(old(vs)@).unwrap() <= evidence@.0.event.load_timestamp,
             if result.is_ok() {
                 &&& evidence@.1.is_none() && evidence@.3.is_none() && evidence@.4.is_some() && evidence@.5.is_none()
-                &&& evidence@.8.for_transition(action, self.actor_registration().0, self.capacity(),
+                &&& evidence@.8.for_appointment(action, self.actor_registration().0, self.capacity(),
+                    self.actor_registration().1, evidence@.4.unwrap(), previous.0 as nat, actor_edit.access,
+                    evidence@.0.roots.unwrap().1.value().tip.0, {
+                        let current = evidence@.0.roots.unwrap().1;
+                        if next.0 == 0 && current.value().identity.is_some() {
+                            Some((current.value().identity.unwrap(), next.1, (current.key(), current.value().view)))
+                        } else { None }
+                    })
+                &&& action == CohortAction::Push ==> evidence@.8.for_transition(action, self.actor_registration().0, self.capacity(),
                     self.actor_registration().1, evidence@.4.unwrap(), previous.0 as nat, actor_edit.access,
                     evidence@.0.roots.unwrap().1.value().tip.0)
             } else {
@@ -456,6 +469,7 @@ impl TaggedHead {
                         let tracked (mut retired, draft, mut escrow) = self.record_roots.borrow().edit_root(&mut records, encoding, registry,
                             previous, next, action, proposal, tip, step.load_message_view, step.store_message_view, &mut registered);
                         let tracked mut committed = None;
+                        let tracked mut successor = None;
                         let tracked mut ready_actor = None;
                         if action == CohortAction::Push && previous.1 != encoding.empty_id() {
                             let tracked proposal = draft.tracked_unwrap();
@@ -482,6 +496,7 @@ impl TaggedHead {
                             }
                             records.value().preserve_debts_on_head(prior, receipt, encoding, key.10.1, key.13, key.15, key.9);
                             assert(records.value().snapshot(new, step.store_message_view).describes_debt(key.7));
+                            successor = Some((receipt.clone(), _link));
                             committed = Some(receipt);
                         }
                         if next.0 == 0 && next.1 != encoding.empty_id() {
@@ -519,14 +534,22 @@ impl TaggedHead {
                             before, &point, &mut held, preceding, previous, next, expected, new, step);
                         let raw_actor = if push_pin.is_some() { push_pin.unwrap().1.raw_actor() } else { None };
 
-                        let tracked (actors, actor_effect, hold) = settle_compared_actors(
+                        let tracked (storage, mut roster) = actors;
+                        let tracked occupancy = storage.recover(&mut roster, &mut registered, key.13);
+                        let tracked (changed_actors, actor_effect, hold) = settle_compared_actors(
                             proposal_loan, actor_edit, self.record_roots.borrow(), &held.1, &mut registered,
                             proposal_credit, candidate_count_credit, self, comparison, caller, vs@, action,
                             key, previous, next, tip.0, raw_actor, backing.constant(), backing.namespace(),
-                            effect, previous_chain, updated, actors, ready_actor, actor_credit, clearing, retired, escrow,
+                            effect, previous_chain, updated, (storage, roster), ready_actor, actor_credit, clearing, retired, escrow, occupancy, &effect, successor, winner,
                         );
+                        let tracked actors = changed_actors;
+                        actors.1.start_closure(point, encoding, next, step.load_timestamp + 1, vs@);
+                        if action == CohortAction::Push {
+                            actor_effect.project_appointment(action, key.16.0, key.2, key.16.1,
+                                effect, previous.0 as nat, actor_edit.access, tip.0, None);
+                        }
 
-                        assert(actors.1.value().unwrap().1.dom().len() == next.0);
+                        assert(actors.1.roster().unwrap().1.dom().len() == next.0);
                         evidence = (comparison, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect, None, hold);
                         contents = ((tagged, (point, held)), actors);
                         preserve_selector(key, previous_contents, contents);
@@ -535,7 +558,13 @@ impl TaggedHead {
                         let tracked failure = self.record_roots.borrow().read_message(step.load_timestamp, &records);
                         let tracked untouched = CohortActorEffect::unchanged(actor_edit);
                         let tracked retained_loan = if proposal_loan.is_some() { Some(proposal_loan.tracked_unwrap().1) } else { None };
-                        let tracked hold = if clearing.is_some() { Some(RetiringRoot::idle(clearing.tracked_unwrap())) } else { None };
+                        let tracked hold = if clearing.is_some() {
+                            let key = self.invariant@.constant();
+                            let last = last_of(before, key.8);
+                            let tracked restored = actors.0.missed_clear(&actors.1, clearing.tracked_unwrap(), before,
+                                cohort_encoding(key.2), previous.1, last, step.load_timestamp, caller, edit.observed.unwrap().value().identity);
+                            Some(RetiringRoot::idle(restored))
+                        } else { None };
                         evidence = (CohortCas { before, after: point, event: step, roots: None, failed: Some(failure), prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None, Ghost(None), untouched, retained_loan, hold);
                         contents = ((tagged, (point, ((chain, started), records))), actors);
                     }

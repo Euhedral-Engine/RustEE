@@ -66,6 +66,7 @@ pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
     pub tracked settled: Option<SettledBacking>,
     pub tracked comparison: Option<CohortCas>,
     pub ghost allocation: RecordAllocation,
+    pub ghost census: crate::pool::banked_lifo::tagged::census::CohortCensus,
     pub tracked missed_words: Option<Map<nat, WordObservation>>,
     pub ghost allocation_views: (ThreadView, ThreadView),
     pub ghost proposed: Option<(PublicationKey, RecordPublication)>,

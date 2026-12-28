@@ -58,6 +58,7 @@ impl BankedLifo {
                 &&& message.value().word == word && message.value().view == sample@.event.load_message_view
                 &&& stored.instance_id() == tagged.record_log_id() && stored.key() == message.key() + 1
                 &&& stored.value().word == word && stored.value().view == sample@.event.store_message_view
+                &&& id == self.encoding.empty_id() ==> stored.value().identity.is_none()
                 &&& stored.value().identity == message.value().identity && stored.value().publication == message.value().publication
                 &&& id != FIRST_EPOCH && id != self.encoding.empty_id() ==> {
                     &&& self.record_at(id) && stored.value().identity.is_some()
@@ -93,6 +94,7 @@ impl BankedLifo {
             self.encoding.same_word(pair, (available, id));
             if word == self.encoding.word(0, self.encoding.empty_id()) {
                 self.encoding.same_word((available, id), (0, self.encoding.empty_id()));
+                sampled.message.value().decode(self.encoding, self.free_records.start_id(), (available, id));
             }
             if id != FIRST_EPOCH && id != self.encoding.empty_id() {
                 assert(self.encoding.record_id(id));

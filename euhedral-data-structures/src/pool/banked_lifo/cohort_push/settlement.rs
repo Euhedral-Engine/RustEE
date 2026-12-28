@@ -12,11 +12,13 @@ use super::super::trusted::cohort_actors::CohortActorEdit;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::refs_model::ReferenceUnits;
+use super::super::trusted::refs_model::{DebtAcknowledgment, ReferenceUnits};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::rejected_records::covers_handoff;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{RootProposal, candidate_key, debt_on_head};
+use super::super::trusted::root_records::{
+    RootProposal, candidate_key, debt_on_head, has_predecessor,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::startup::BankedReady;
 #[cfg(verus_keep_ghost)]
@@ -51,9 +53,11 @@ impl BankedLifo {
             Tracked(pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>,
             Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>,
-            Tracked(ready): Tracked<&BankedReady>, Tracked(candidate_count): Tracked<&ReferenceCount>
+            Tracked(ready): Tracked<&BankedReady>, Tracked(candidate_count): Tracked<&ReferenceCount>, Tracked(winner): Tracked<Option<&DebtAcknowledgment>>
         -> settled: Tracked<PushSettlement>
         requires
+            pin.is_some() && has_predecessor(pin.unwrap().1.publication.value())
+                ==> winner.is_some() && winner.unwrap().matches((pin.unwrap().1.publication.instance_id(), pin.unwrap().1.birth)),
             self.push_comparison_input(head, expected, self.encoding.word(available, id), old(view)@,
                 link_ns, previous, (available, id), proposal, edit, pin, catalog, actors, loan),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
@@ -185,7 +189,7 @@ impl BankedLifo {
         }
         let pushed = {
             proof_with! { Tracked(&mut *view), Ghost(link_ns), Ghost(previous), Ghost((available, id)),
-            Tracked(proposal), Tracked(edit), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(loan), Tracked(candidate_count) => Tracked(compared) }
+            Tracked(proposal), Tracked(edit), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(loan), Tracked(candidate_count), Tracked(winner) => Tracked(compared) }
             self.claim_push(head, expected, next)
         };
         proof_decl! { let ghost compared_view = view@; }
