@@ -303,6 +303,14 @@ ticket wraps, and chunk resizes.
     its item untouched. A poll and drain then deliver the two publications
     in reservation order.
 - **Checked schedules and external callers.**
+  - The [two-producer caller](../../tests/unit/mpmc_consumer_client.rs)
+    fills a fresh growing queue from a vector of 64-bit values. One peer
+    offers one more item. After acquiring both producers' publications,
+    a drain takes exactly the vector with the peer's item inserted at
+    its winning position. The claim order distinguishes equal values.
+    An ordered handoff places the offer first or last. Without a handoff
+    the position follows from the successful reservations. The vector's
+    byte size leaves enough counter credit for these two calls.
   - [mp_live.rs](../../tests/unit/queues/core/mp_live.rs) checks generic
     `<T, S: SlotStorage<T>>` unbounded `offer`/`fill` growth with a peer
     observer, bounded refusal with suffix and capacity preservation, a paused

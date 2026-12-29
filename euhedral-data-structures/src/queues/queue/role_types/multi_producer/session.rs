@@ -1724,6 +1724,36 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         first.pos_tok = Some(tok1_back);
     }
 
+    /// A peer can reserve between parts of a fill. Its offer occupies
+    /// its own position even when the payloads compare equal.
+    pub proof fn offer_outside_fill(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked offer: &mut MpOfferReceipt<T, S>, item: T,
+        tracked fill: &MpFillReceipt<T, S>, input: Seq<T>,
+    )
+        requires
+            self.published_offer(old(offer), item),
+            forall |i: int| 0 <= i < input.len() ==>
+                #[trigger] self.published_fill_at(fill, i, input[i]),
+        ensures
+            *final(offer) == *old(offer),
+            forall |i: int| 0 <= i < input.len() ==>
+                #[trigger] fill.slot_position(i) != old(offer).slot_position(),
+        opens_invariants [self.namespace()]
+    {
+        if exists |i: int| 0 <= i < input.len()
+            && #[trigger] fill.slot_position(i) == offer.slot_position()
+        {
+            let i = choose |i: int| 0 <= i < input.len()
+                && #[trigger] fill.slot_position(i) == offer.slot_position();
+            assert(self.published_fill_at(fill, i, input[i]));
+            let tracked single = offer.pos_tok.tracked_take();
+            let tracked entry = fill.pos_toks.tracked_borrow(i);
+            distinct_pub_positions(self.shared.borrow(), credit, single, entry);
+            assert(false);
+        }
+    }
+
     /// Authenticates that any two offer receipts naming the same logical slot position agree on the published item.
     pub proof fn published_item_unique(
         tracked &self,

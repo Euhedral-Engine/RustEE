@@ -2198,6 +2198,329 @@ fn a_drain_acquires_each_publication_from_a_fill(batch: &mut Vec<u64>) {
     }
 }
 
+verus! {
+
+/// Removing the peer position leaves an increasing sequence. A batch
+/// with n positions inside the first n + 1 tickets must fill every gap.
+proof fn reservation_spacing(positions: Seq<int>, lo: int, hi: int)
+    requires
+        0 <= lo <= hi < positions.len(),
+        forall |i: int, j: int| 0 <= i < j < positions.len() ==>
+            #[trigger] positions[i] < #[trigger] positions[j],
+    ensures
+        positions[lo] + (hi - lo) <= positions[hi],
+    decreases hi - lo
+{
+    if lo < hi {
+        reservation_spacing(positions, lo, hi - 1);
+        assert(positions[hi - 1] < positions[hi]);
+    }
+}
+
+proof fn merge_peer_position(
+    fill: &crate::queues::MpFillReceipt<u64, crate::queues::TaggedSlot<u64>>,
+    n: nat, peer: int,
+)
+    requires
+        0 <= peer,
+        peer <= n && (n > 0 ==> fill.slot_position(n - 1) <= n),
+        forall |i: int| 0 <= i < n ==> (0 <= #[trigger] fill.slot_position(i) && fill.slot_position(i) != peer),
+        forall |i: int, j: int| 0 <= i < j < n ==>
+            #[trigger] fill.slot_position(i) < #[trigger] fill.slot_position(j),
+    ensures
+        forall |i: int| 0 <= i < n ==> {
+            &&& i <= #[trigger] fill.slot_position(i)
+            &&& (fill.slot_position(i) == if i < peer { i } else { i + 1 })
+        },
+{
+    let positions = Seq::new(n, |i: int| {
+        let p = fill.slot_position(i);
+        if p < peer { p } else { p - 1 }
+    });
+    assert forall |i: int, j: int| 0 <= i < j < n implies
+        #[trigger] positions[i] < #[trigger] positions[j] by {
+        assert(fill.slot_position(i) < fill.slot_position(j));
+    }
+    if n > 0 {
+        assert(0 <= positions[0]);
+        assert(positions[n - 1] < n);
+    }
+    assert forall |i: int| 0 <= i < n implies {
+        &&& i <= #[trigger] fill.slot_position(i)
+        &&& (fill.slot_position(i) == if i < peer { i } else { i + 1 })
+    } by {
+        reservation_spacing(positions, 0, i);
+        reservation_spacing(positions, i, n - 1);
+        assert(positions[i] == i);
+    }
+}
+
+} // verus!
+
+/// A peer offers before a fill, after it, or without a handoff between
+/// the two producers. Once the consumer acquires both publications it
+/// drains exactly the input with the peer at its winning position.
+#[verus_verify(spinoff_prover)]
+fn a_drain_places_a_peer_at_its_winning_position_in_a_fill(
+    batch: &mut Vec<u64>,
+    peer_item: u64,
+    peer_first: Option<bool>,
+) {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let producer = queue.producer();
+    let other = queue.producer();
+    let consumer = queue.consumer();
+    let bytes = core::mem::size_of_val(batch.as_slice());
+    proof_decl! {
+        assert(bytes == 8 * batch@.len());
+        queue.consumer_reservation(&consumer, initial.unwrap());
+        let tracked (session, mut budget, obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_producer(&queue, &other);
+        session.bind_consumer(&queue, &consumer);
+        let ghost fresh = view@;
+        let ghost input = batch@;
+        let tracked mut peer_view = view;
+        let tracked mut peer_credit = budget.split_for(&session, 2);
+        assert(2 * input.len() <= budget.remaining());
+        let tracked fill;
+        let tracked mut offer;
+    }
+    let (moved, accepted) = if peer_first == Some(true) {
+        let accepted = {
+            proof_with! {
+                Tracked(&session), Tracked(&obs), Tracked(&mut peer_credit), Tracked(&mut peer_view)
+                    => Tracked(offer)
+            }
+            other.offer(peer_item)
+        };
+        proof! {
+            view = peer_view;
+            ThreadView::contains_refl(view@);
+        }
+        let moved = {
+            proof_with! {
+                Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view),
+                Tracked(None) => Tracked(fill)
+            }
+            producer.fill(batch)
+        };
+        proof! { ThreadView::contains_trans(view@, peer_view@, fresh); }
+        (moved, accepted)
+    } else {
+        let moved = {
+            proof_with! {
+                Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view),
+                Tracked(None) => Tracked(fill)
+            }
+            producer.fill(batch)
+        };
+        proof! {
+            if peer_first == Some(false) {
+                peer_view = view;
+                ThreadView::contains_refl(view@);
+            }
+        }
+        let accepted = {
+            proof_with! {
+                Tracked(&session), Tracked(&obs), Tracked(&mut peer_credit), Tracked(&mut peer_view)
+                    => Tracked(offer)
+            }
+            other.offer(peer_item)
+        };
+        (moved, accepted)
+    };
+    proof_decl! {
+        assert(moved == input.len() && batch@.len() == 0 && accepted == Ok(()));
+        assert(moved < u64::MAX);
+        session.offer_outside_fill(create_open_invariant_credit(), &mut offer, peer_item, &fill, input);
+        let ghost peer = offer.slot_position();
+        let ghost filled = view@;
+        ThreadView::join_contains(filled, peer_view@);
+        view = view.join(peer_view);
+        ThreadView::contains_trans(view@, filled, fresh);
+        session.consumer_head_ready_monotonic(&head, fresh, view@);
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &offer, peer_item, view@,
+        );
+        assert(peer <= moved);
+        if moved > 0 {
+            session.fill_position_budget_bound(
+                create_open_invariant_credit(), &head, &budget, &fill, moved as nat, view@,
+            );
+            assert(fill.slot_position(moved as int - 1) <= moved);
+        }
+        merge_peer_position(&fill, moved as nat, peer);
+        if moved > 0 {
+            if peer_first == Some(true) {
+                session.fifo_order_offer_fill(
+                    create_open_invariant_credit(), &offer, peer_item, &fill, moved as nat,
+                );
+                assert(peer < fill.slot_position(0));
+            }
+            if peer_first == Some(false) {
+                session.fifo_order_fill_offer(
+                    create_open_invariant_credit(), &fill, moved as nat, &offer, peer_item,
+                );
+                assert(fill.slot_position(moved - 1) < peer);
+            }
+        }
+        assert(peer_first == Some(true) ==> peer == 0);
+        assert(peer_first == Some(false) ==> peer == input.len());
+        let tracked mut pubs = MpPublications::empty();
+        let ghost visible = view@;
+        session.visible_offer(&consumer, &offer, peer_item, visible);
+        pubs.include(create_open_invariant_credit(), &consumer, &offer, visible);
+    }
+    let mut i = 0usize;
+    #[verus_spec(
+        invariant
+            i <= moved,
+            view@ == visible,
+            visible.contains(fill.completed_at()),
+            pubs.visible(&consumer, peer, visible),
+            session.matches_consumer(&consumer),
+            moved == input.len(),
+            forall |k: int| 0 <= k < moved ==>
+                #[trigger] session.published_fill_at(&fill, k, input[k]),
+            forall |k: int| 0 <= k < i ==>
+                #[trigger] pubs.visible(&consumer, fill.slot_position(k), visible),
+        decreases moved - i
+    )]
+    while i < moved {
+        proof! {
+            let ghost before = pubs;
+            session.fill_publication(&fill, i as int, input[i as int]);
+            ThreadView::contains_trans(visible, fill.completed_at(), fill.publication_at(i as int));
+            pubs.include_fill(
+                create_open_invariant_credit(), &session, &consumer,
+                &fill, i as int, input[i as int], visible,
+            );
+            assert forall |k: int| 0 <= k <= i implies
+                #[trigger] pubs.visible(&consumer, fill.slot_position(k), visible) by {
+                if k < i {
+                    assert(before.visible(&consumer, fill.slot_position(k), visible));
+                } else {
+                    assert(k == i);
+                }
+            }
+        }
+        i += 1;
+    }
+    let limit = moved as u64 + 1;
+    proof_decl! {
+        let tracked deqs;
+        let ghost items;
+        let tracked next;
+        let tracked miss;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial), Tracked(Some(pubs))
+                => (_, Tracked(deqs), _, Ghost(items), Tracked(next), Tracked(miss))
+        }
+        consumer.drain(|_x: u64| {}, limit)
+    };
+    proof! {
+        assert(next.unwrap().published() == count);
+        if count < limit {
+            assert(miss.unwrap().position() == Some(count as int));
+            assert(!pubs.visible(&consumer, count as int, visible));
+            assert(count != peer);
+            assert forall |k: int| 0 <= k < moved implies
+                #[trigger] fill.slot_position(k) != count as int by {
+                assert(pubs.visible(&consumer, fill.slot_position(k), visible));
+            }
+            {
+                let k = if count < peer { count as int } else { count - 1 };
+                assert(0 <= k < moved);
+                assert(fill.slot_position(k) == count);
+                assert(false);
+            }
+        }
+        assert(count == limit && miss.is_none());
+        if peer < count {
+            let tracked received = deqs.tracked_borrow(peer);
+            session.bind_dequeue(&consumer, received);
+            session.dequeued_matches_offer(create_open_invariant_credit(), received, &offer, peer_item);
+            assert(items[peer] == peer_item && view@.contains(offer.completed_at()));
+        }
+    }
+    let mut j = 0usize;
+    #[verus_spec(
+        invariant
+            j <= moved,
+            moved == input.len(),
+            items.len() == count,
+            session.matches_consumer(&consumer),
+            forall |k: int| 0 <= k < moved ==>
+                #[trigger] session.published_fill_at(&fill, k, input[k]),
+            forall |k: int| 0 <= k < moved ==> k <= #[trigger] fill.slot_position(k),
+            forall |p: int| #[trigger] deqs.contains_key(p) <==> 0 <= p < count,
+            forall |p: int| 0 <= p < count ==> {
+                let d = #[trigger] deqs[p];
+                &&& d.matches_consumer(&consumer)
+                &&& d.position() == p
+                &&& d.item() == items[p]
+                &&& view@.contains(d.published_view())
+            },
+            forall |k: int| 0 <= k < j && #[trigger] fill.slot_position(k) < count ==> {
+                &&& items[fill.slot_position(k)] == input[k]
+                &&& view@.contains(fill.publication_at(k))
+            },
+        decreases moved - j
+    )]
+    while j < moved {
+        proof! {
+            let k = j as int;
+            let pos = fill.slot_position(k);
+            if pos < count {
+                let tracked deq = deqs.tracked_borrow(pos);
+                session.bind_dequeue(&consumer, deq);
+                session.dequeued_matches_fill_at(
+                    create_open_invariant_credit(), deq, &fill, k, input[k],
+                );
+                assert(items[pos] == input[k] && view@.contains(fill.publication_at(k)));
+            }
+        }
+        j += 1;
+    }
+    proof! {
+        assert forall |a: int, b: int| 0 <= a < b < moved && #[trigger] fill.slot_position(b) < count
+            implies {
+            &&& #[trigger] fill.slot_position(a) < fill.slot_position(b)
+            &&& items[fill.slot_position(a)] == input[a]
+            &&& items[fill.slot_position(b)] == input[b]
+        } by {};
+        {
+            assert(count == moved + 1 && items[peer] == peer_item);
+            assert forall |p: int| 0 <= p < count implies
+                #[trigger] items[p] == input.insert(peer, peer_item)[p] by {
+                if p != peer {
+                    let k = if p < peer { p } else { p - 1 };
+                    assert(0 <= k < moved);
+                    assert(fill.slot_position(k) == p);
+                    assert(items[p] == input[k]);
+                }
+            }
+            assert(items =~= input.insert(peer, peer_item));
+        }
+        assert(items == input.insert(peer, peer_item));
+    }
+}
+
 /// An overlapping consumer may win the item or hold the claim while we read.
 #[verus_verify(spinoff_prover)]
 fn shared_reads_account_for_the_claim_and_the_observed_position() {
