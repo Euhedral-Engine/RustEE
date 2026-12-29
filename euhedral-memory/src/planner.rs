@@ -471,30 +471,6 @@ impl Slot {
         self.state.load(Ordering::Acquire) & LIVE != 0
     }
 
-    /// Pins a live slot of generation `generation` (as a claim does): it cannot be recycled until unpinned.
-    fn pin(&self, generation: u64) -> bool {
-        let mut s = self.state.load(Ordering::Acquire);
-        loop {
-            if s & LIVE == 0 || self.generation.load(Ordering::Acquire) != generation {
-                return false;
-            }
-            match self
-                .state
-                .compare_exchange_weak(s, s + ONE, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    // A slot recycled and reopened between the check and the CAS is another owner: let it go.
-                    if self.generation.load(Ordering::Acquire) == generation {
-                        return true;
-                    }
-                    self.state.fetch_sub(ONE, Ordering::AcqRel);
-                    return false;
-                }
-                Err(now) => s = now,
-            }
-        }
-    }
-
     /// Drops a pin; true when the slot is now ended and unpinned (the caller recycles it, exactly once).
     fn unpin_raw(&self) -> bool {
         let before = self.state.fetch_sub(ONE, Ordering::AcqRel);
@@ -692,6 +668,36 @@ impl Planner {
         }
     }
 
+    /// Pins the live generation, or releases the temporary pin if the slot was reused.
+    fn pin(&self, owner: OwnerId) -> bool {
+        let slot = self.slot(owner);
+        let mut state = slot.state.load(Ordering::Acquire);
+        loop {
+            if state & LIVE == 0 || !slot.is(owner) {
+                return false;
+            }
+            #[cfg(test)]
+            self.hooks.on_before_pin_cas(owner);
+            match slot.state.compare_exchange(
+                state,
+                state + ONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    #[cfg(test)]
+                    self.hooks.on_after_pin_cas(owner);
+                    if slot.is(owner) {
+                        return true;
+                    }
+                    self.unpin(owner.slot);
+                    return false;
+                }
+                Err(now) => state = now,
+            }
+        }
+    }
+
     /// Accounts `bytes` already taken from the location to `owner` (pinning its slot), as a claim.
     fn make_claim(
         self: &Arc<Self>,
@@ -701,7 +707,7 @@ impl Planner {
         elastic: bool,
     ) -> Option<Claim> {
         let s = self.slot(owner);
-        if !s.pin(owner.generation) {
+        if !self.pin(owner) {
             return None;
         }
         let l = usize::from(location.0);
@@ -811,7 +817,10 @@ impl Planner {
             let s = &self.slots[index as usize];
             let generation = s.generation.load(Ordering::Acquire);
             // Pinned while its handler is read and cloned: the slot cannot be recycled (and its handler freed) meanwhile.
-            if !s.pin(generation) {
+            if !self.pin(OwnerId {
+                slot: index,
+                generation,
+            }) {
                 continue;
             }
             let take = has.min(left);
@@ -842,10 +851,7 @@ impl Planner {
                     queued = false;
                 }
             }
-            self.unpin(OwnerId {
-                slot: index,
-                generation,
-            });
+            self.unpin(index);
             if queued {
                 left -= take;
                 orders.push(order);
@@ -944,13 +950,15 @@ impl Planner {
     }
 
     fn end_single(&self, owner: OwnerId, report: &mut LeakReport) {
-        let s = self.slot(owner);
-        if !s.is(owner) {
+        if !self.pin(owner) {
             return;
         }
-        // Take the live bit; whoever drops the last claim (or we, if none) recycles the slot.
+        let s = self.slot(owner);
+        #[cfg(test)]
+        self.hooks.on_before_owner_retire(owner);
         let before = s.state.fetch_and(!LIVE, Ordering::AcqRel);
         if before & LIVE == 0 {
+            self.unpin(owner.slot);
             return;
         }
         for (l, held) in s.held.iter().enumerate().take(self.locations.len()) {
@@ -964,9 +972,7 @@ impl Planner {
                 });
             }
         }
-        if before == LIVE {
-            self.free_slot(owner.slot);
-        }
+        self.unpin(owner.slot);
     }
 
     fn end_tree_with_graph(
@@ -1040,9 +1046,9 @@ impl Planner {
         report
     }
 
-    fn unpin(&self, owner: OwnerId) {
-        if self.slot(owner).unpin_raw() {
-            self.free_slot(owner.slot);
+    fn unpin(&self, index: u32) {
+        if self.slots[index as usize].unpin_raw() {
+            self.free_slot(index);
         }
     }
 
@@ -1305,7 +1311,7 @@ impl Drop for Claim {
     fn drop(&mut self) {
         self.planner
             .release(self.owner, self.location, self.bytes, self.elastic);
-        self.planner.unpin(self.owner);
+        self.planner.unpin(self.owner.slot);
     }
 }
 
