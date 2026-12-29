@@ -124,15 +124,36 @@ fn a_poisoned_lock_gives_its_exclusive_owner_the_value() {
     let mut mutex = LifecycleMutex::new(7);
     let mut rw = LifecycleRwLock::new(8);
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _mutex_guard = mutex.lock();
-        let _write_guard = rw.write();
+        let mut mutex_guard = mutex.lock();
+        let mut write_guard = rw.write();
+        *mutex_guard += 1;
+        *write_guard += 1;
         panic!("poison both locks");
     }));
     assert!(unwound.is_err());
 
+    assert_eq!(*mutex.lock(), 8);
+    assert_eq!(*rw.read(), 9);
+    assert_eq!(*mutex.try_lock().expect("a poisoned mutex is free"), 8);
     *mutex.get_mut() += 10;
     *rw.get_mut() += 20;
 
-    assert_eq!(mutex.into_inner(), 17);
-    assert_eq!(rw.into_inner(), 28);
+    assert_eq!(mutex.into_inner(), 18);
+    assert_eq!(rw.into_inner(), 29);
+}
+
+#[test]
+fn reacquiring_a_lifecycle_lock_observes_the_last_write() {
+    let mut mutex = LifecycleMutex::new(0);
+    let mut rw = LifecycleRwLock::new(0);
+    *mutex.get_mut() = 73;
+    *rw.get_mut() = 73;
+
+    *mutex.lock() = 42;
+    *rw.write() = 43;
+
+    assert_eq!(*mutex.lock(), 42);
+    assert_eq!(*rw.read(), 43);
+    assert_eq!(mutex.into_inner(), 42);
+    assert_eq!(rw.into_inner(), 43);
 }

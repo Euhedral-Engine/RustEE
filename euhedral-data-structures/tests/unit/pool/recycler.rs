@@ -27,6 +27,15 @@ fn the_last_producer_refuses_with_the_original_item_after_owner_drop() {
         assert!(admitted.gate.accepts_return());
         let refusing = upgrade(&recycler.producer).expect("the owner is live");
         drop_owner();
+        let input = Box::new(Item {
+            dropped: rejected,
+            panics: false,
+        });
+        let address = std::ptr::from_ref(input.as_ref());
+        let input = recycler.try_recycle(input).unwrap_err();
+        assert_eq!(std::ptr::from_ref(input.as_ref()), address);
+        assert_eq!(rejected.get(), 0);
+
         for panics in [true, false] {
             let item = Box::new(Item {
                 dropped: stored,
@@ -38,11 +47,6 @@ fn the_last_producer_refuses_with_the_original_item_after_owner_drop() {
         assert_eq!(Arc::strong_count(&refusing), 1);
         assert_eq!(stored.get(), 0);
 
-        let input = Box::new(Item {
-            dropped: rejected,
-            panics: false,
-        });
-        let address = std::ptr::from_ref(input.as_ref());
         let returned = recycler
             .try_recycle_with_producer(refusing, input)
             .unwrap_err();

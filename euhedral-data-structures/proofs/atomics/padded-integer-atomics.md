@@ -43,5 +43,7 @@ proof receipts recording their actual native orderings, with witness types and
 spec predicates re-exported from [`atomics`](../../src/atomics/mod.rs) for
 external verified callers. The weak-memory model
 explains the acquire and release consequences of sequentially consistent
-operations. The [padding smoke tests](../../tests/padding.rs) exercise the
-plain Rust scalar and array entry points and cache-line alignment.
+operations. The [padding tests](../../tests/padding.rs) exercise the
+compiled scalar and array entry points and cache-line alignment.
+The [layout tests](../../tests/unit/atomics/padded_slots.rs) check
+oversized lengths without allocating a backing array.

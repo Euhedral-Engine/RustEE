@@ -129,3 +129,32 @@ fn a_destructor_unwind_releases_every_partition_claim() {
     assert!(consumer.clear());
     assert!(queue.is_empty());
 }
+
+#[test]
+fn an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper() {
+    let queue = PartitionedSpscQueue::<u64>::with_partitions(4, 4);
+    for held in 0..queue.partitions() {
+        let busy = queue.partition(held).unwrap();
+        let producer = busy.try_producer().expect("the producer starts free");
+        let consumer = busy.try_consumer().expect("the consumer starts free");
+        assert!(queue.try_producer().is_none());
+        assert!(queue.try_consumer().is_none());
+        assert!(busy.try_producer().is_none());
+        assert!(busy.try_consumer().is_none());
+        for index in 0..held {
+            let earlier = queue.partition(index).unwrap();
+            assert!(
+                earlier.try_producer().is_some(),
+                "producer {index} before {held}"
+            );
+            assert!(
+                earlier.try_consumer().is_some(),
+                "consumer {index} before {held}"
+            );
+        }
+        drop(producer);
+        drop(consumer);
+        assert!(queue.try_producer().is_some());
+        assert!(queue.try_consumer().is_some());
+    }
+}

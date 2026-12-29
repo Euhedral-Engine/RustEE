@@ -360,3 +360,38 @@ fn growing_pointer_queues_handle_repeated_peek_across_link_boundaries() {
         }
     }
 }
+
+#[test]
+fn dropping_a_wrapped_pointer_ring_releases_both_sides_once() {
+    use crate::queues::PointerSpscQueue;
+    use crate::queues::queue_utils::RingLayout;
+    use std::sync::atomic::AtomicUsize;
+
+    let (queue, mut producer, mut consumer) =
+        PointerSpscQueue::<AlignedItem>::bounded_with_handles(2);
+    let ring = RingLayout::new(queue.capacity() + 1);
+    for id in 0..ring.len() - 1 {
+        let item = AlignedItem::new(id as u64, Arc::new(AtomicUsize::new(0)));
+        assert!(producer.offer(item).is_ok());
+        drop(consumer.poll().expect("advance to the last slot"));
+    }
+
+    let counts = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    for (id, drops) in counts.iter().enumerate() {
+        assert!(
+            producer
+                .offer(AlignedItem::new(id as u64, drops.clone()))
+                .is_ok()
+        );
+    }
+    assert_eq!(consumer.peek().expect("last slot").id(), 0);
+    drop(consumer);
+    drop(producer);
+    for count in &counts {
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
+    drop(queue);
+    for count in &counts {
+        assert_eq!(count.load(Ordering::Acquire), 1);
+    }
+}

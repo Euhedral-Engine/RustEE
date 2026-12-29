@@ -808,3 +808,9 @@ fn tagged_slot_auto_traits_and_layout_match_unsafe_cell() {
     assert!(producer.offer(Cell::new(19)).is_ok());
     assert_eq!(consumer.poll().map(Cell::into_inner), Some(19));
 }
+
+#[test]
+#[should_panic(expected = "chunk size must be positive")]
+fn round_chunk_size_rejects_zero() {
+    euhedral_data_structures::queues::queue_utils::round_chunk_size(0);
+}

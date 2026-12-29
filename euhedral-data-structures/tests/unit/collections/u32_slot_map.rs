@@ -176,3 +176,24 @@ fn crud_full_domain_updates_at_capacity_and_refuses_when_full() {
     expected.insert(0, 123);
     assert_invariants(&map, &expected);
 }
+
+#[test]
+fn sequential_odd_and_even_keys_distribute_across_all_buckets() {
+    let map = U32SlotMap::with_max_entries(32).unwrap();
+    let cap = map.table_capacity();
+    assert_eq!(cap, 64);
+
+    for start in [1u32, 2u32] {
+        let mut hits = vec![0usize; cap];
+        for i in 0..2_048u32 {
+            let key = start + i * 2;
+            hits[map.bucket_index(key)] += 1;
+        }
+        for (bucket, &count) in hits.iter().enumerate() {
+            assert!(
+                count > 0,
+                "sequential keys starting at {start} never hit bucket {bucket}"
+            );
+        }
+    }
+}

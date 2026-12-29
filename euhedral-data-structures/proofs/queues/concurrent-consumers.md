@@ -87,10 +87,9 @@ Following a LINK changes chunks and retries the same logical position.
 `Core::sc_slot_select`, `Core::sc_slot_select_step`, and
 `Core::sc_advance_chunk_unified` prove the bounded two-iteration growing
 selection loop and successor handoff for both single-producer and
-multi-producer growing queues. The [native schedules](../../tests/unit/queues/chunk.rs)
-also exercise peek, poll, and drain crossing while the successor's first item is
-unpublished, and check that consumers stop at a gap even if a later item is
-ready. Both slot representations run with and without pooling.
+multi-producer growing queues. A link can be visible while the successor's
+first slot is still empty. In that case the consumer can retire the old
+chunk and leave its logical head in place.
 
 A single producer can publish its slots before
 committing the tail. A multi-producer claim advances the tail before the

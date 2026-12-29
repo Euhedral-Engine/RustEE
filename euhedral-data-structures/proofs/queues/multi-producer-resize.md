@@ -89,8 +89,8 @@ or exceeds the window, an unbounded producer may attempt to grow. The
 and `fill` checks the sampled tail with a strong AcqRel compare-and-exchange
 that sets its low bit. It does not recheck the head. Space may already
 exist or open before the successor is linked. The [source audit](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
-checks this decision. The [resize race test](../../tests/unit/queues/core.rs)
-drains the original chunk between the full observation and the freeze.
+checks this decision. A consumer can drain the original chunk between
+the full observation and the freeze.
 The checked access returns the exact read and write event on success.
 A later epoch renewal alone does not invalidate a successful freeze.
 The freeze checks the tail. Its proof needs the sampled epoch and tail

@@ -69,3 +69,9 @@ fn clear_leaves_the_queue_empty_and_reusable_when_a_destructor_unwinds() {
     assert!(queue.offer(Payload(false)).is_ok());
     assert!(queue.poll().is_some());
 }
+
+#[test]
+#[should_panic(expected = "capacity must be positive")]
+fn a_bounded_queue_rejects_zero_capacity() {
+    let _ = PlainQueue::<u32>::bounded(0);
+}

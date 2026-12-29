@@ -62,7 +62,8 @@ The checked constructors select one stripe when the query reports
 failure. Fixed storage, element traversal, and atomics allocate no
 additional memory in steady state.
 
-The [padding smoke tests](../../tests/padding.rs) exercise the compiled scalar,
-array, and striped-adder entry points. A deterministic TLS test in
+The [native tests](../../tests/padding.rs) check signed zero, subnormal
+addition, ties to even, overflow and an invalid sum. Invalid indices must
+panic before invoking the update callback. A deterministic TLS test in
 `tests/unit/atomics/thread_random.rs` checks both the recorded state change and
 the stream output and remains in CI's Miri coverage.

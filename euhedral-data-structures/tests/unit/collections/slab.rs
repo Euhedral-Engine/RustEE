@@ -48,3 +48,21 @@ fn dropping_a_partial_drain_leaves_reserved_slots_reusable_during_unwind() {
     assert_eq!(slab.capacity(), 3);
     assert_eq!(slab.insert(Payload(false)).ok(), Some(0));
 }
+
+#[test]
+fn a_panicking_constructor_leaves_the_same_vacancy_available() {
+    let mut slab = Slab::with_capacity(2);
+    let first = slab.insert(10).unwrap();
+    let second = slab.insert(20).unwrap();
+    assert_eq!(slab.remove(first), Some(10));
+
+    let failure = catch_unwind(AssertUnwindSafe(|| {
+        let _ = slab.insert_with(|index| std::panic::panic_any(index));
+    }))
+    .unwrap_err();
+
+    assert_eq!(failure.downcast_ref::<usize>(), Some(&first));
+    assert_eq!(slab.len(), 1);
+    assert_eq!(slab.get(second), Some(&20));
+    assert_eq!(slab.insert(30), Ok(first));
+}

@@ -32,5 +32,5 @@ identity, the vector storage operations, and Rust destructor dispatch during
 unwind. The pinned verifier handles by-value predicate calls. Verified closures
 with mutable-reference captures are outside that support. The
 [registration tests](../../tests/unit/sync/waiters/registrations.rs) exercise
-nested and peer registration cleanup during unwind; single-threaded Miri runs
-the nested-unwind cleanup case.
+nested and peer registration cleanup during unwind and re-registration
+after a nested wake. Miri runs the nested unwind case.
