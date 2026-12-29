@@ -758,7 +758,7 @@ impl BankedLifo {
     pub(in crate::pool) fn is_empty(&self, head: &LifoHead) -> bool {
         proof_decl! { let ghost invoked = vs@; let tracked observed; }
         let tagged = {
-            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(None) => Tracked(observed) }
+            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(&mut None), Tracked(None) => Tracked(observed) }
             head.fast.tagged.sample()
         };
         proof_decl! { let ghost sample_view = vs@; let ghost sampled = observed; }
@@ -778,7 +778,7 @@ impl BankedLifo {
         self.prepare_cohort(head, tagged);
         proof_decl! { let ghost before = vs@; let tracked evidence; }
         let word = {
-            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Tracked(None), Ghost(arbitrary()), Tracked(None), Tracked(None), Tracked(None) => Tracked(evidence) }
+            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Tracked(None), Ghost(arbitrary()), Tracked(None), Tracked(&mut None), Tracked(None) => Tracked(evidence) }
             head.fast.tagged.current()
         };
         let (available, _id) = self.encoding.unpack(word);

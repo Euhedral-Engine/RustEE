@@ -157,6 +157,15 @@ impl OrderObservation {
         Self { edits: self.edits, ..other }
     }
 
+    /// A miss samples the current available order without making an edit.
+    pub open spec fn observed_empty(self, next: Self, head: nat) -> bool {
+        &&& self.edits == next.edits
+        &&& self.revision <= self.checked <= next.revision == next.checked
+        &&& self.compatible(next)
+        &&& next.orders.dom().contains(head)
+        &&& next.orders[head].len() == 0
+    }
+
     /// A pop reserves one available entry. The physical tip can change
     /// before a cohort member removes it. A drain takes the whole suffix.
     pub open spec fn withdrawn(self, next: Self, head: nat, count: nat, author: nat) -> bool {
@@ -183,6 +192,17 @@ impl OrderObservation {
         &&& next.orders[head].len() == next.prior[head].len() + 1
         &&& next.orders[head].drop_first() == next.prior[head]
         &&& (next.orders[head][0] == slot) == (next.reserved_prefix == 0)
+    }
+}
+
+pub open spec fn latest_order(
+    joined: OrderObservation, rows: Map<nat, OrderObservation>, revision: nat,
+) -> OrderObservation {
+    if joined.revision == revision {
+        joined
+    } else {
+        let i = choose|i: nat| #[trigger] rows.dom().contains(i) && rows[i].revision == revision;
+        rows[i]
     }
 }
 
@@ -1021,6 +1041,30 @@ tokenized_state_machine! {
                 have last_seen >= [j => newer];
                 add last_seen += [i => observed.after(newer)];
             }
+        }
+
+        transition! {
+            sample_empty(head: nat, order: Seq<u32>, worker: nat, seen: OrderObservation) {
+                require order.len() == 0;
+                have orders >= [head => order];
+                remove last_seen -= [worker => seen];
+                birds_eye let r = pre.joined_order.unwrap().edits + edit_count(pre.last_seen, pre.group.unwrap().0);
+                birds_eye let latest = latest_order(pre.joined_order.unwrap(), pre.last_seen, r);
+                assert seen.observed_empty(seen.after(latest), head);
+                add last_seen += [worker => seen.after(latest)];
+            }
+        }
+
+        #[inductive(sample_empty)]
+        fn sample_empty_inductive(pre: Self, post: Self, head: nat, order: Seq<u32>, worker: nat, seen: OrderObservation) {
+            assert(pre.workers.dom().contains(worker));
+            assert(pre.group.is_some());
+            let v = seen.after(latest_order(pre.joined_order.unwrap(), pre.last_seen, pre.revision()));
+            assert(post.last_seen =~= pre.last_seen.insert(worker, v));
+            edit_changed(pre.last_seen, worker, v, pre.group.unwrap().0);
+            assert(post.revision() == pre.revision());
+            assert(post.last_seen.dom().contains(worker));
+            assert(post.last_seen[worker].revision == post.revision());
         }
 
         transition! {

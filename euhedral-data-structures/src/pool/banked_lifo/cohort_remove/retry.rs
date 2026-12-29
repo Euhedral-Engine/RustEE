@@ -52,8 +52,7 @@ impl BankedLifo {
                         self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                 },
                 None => {
-                    &&& *final(access) == *old(access)
-                    &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == 0
+                    &&& old(access).after_empty(*final(access), head.fast.tagged.actor_registration().1)
                     &&& outcome@.empty.unwrap().witnessed(self, head, old(view)@, final(view)@)
                 },
             },

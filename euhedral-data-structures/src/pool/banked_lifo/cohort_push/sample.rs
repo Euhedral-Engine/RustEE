@@ -92,7 +92,7 @@ impl BankedLifo {
         }
         let word = {
             proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(prior.0), Tracked(None),
-            Ghost(arbitrary()), Tracked(Some(source)), Tracked(None), Tracked(None) => Tracked(sampled) }
+            Ghost(arbitrary()), Tracked(Some(source)), Tracked(&mut None), Tracked(None) => Tracked(sampled) }
             head.fast.tagged.current()
         };
         let (available, id) = self.encoding.unpack(word);

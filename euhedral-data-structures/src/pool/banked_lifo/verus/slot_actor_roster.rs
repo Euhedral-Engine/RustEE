@@ -243,6 +243,33 @@ impl RosterAccess {
         self.instance.order_agrees(head, self.orders(), stored.value(), stored, self.orders.tracked_borrow());
     }
 
+    pub(in crate::pool) open spec fn after_empty(self, next: Self, head: nat) -> bool {
+        &&& self.same_mode(next)
+        &&& !self.scoped() ==> next == self
+        &&& self.private() ==> self.count(head) == 0
+        &&& self.scoped() ==> {
+            &&& self.changes() == next.changes()
+            &&& self.observation().observed_empty(next.observation(), head)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn sample_empty(
+        tracked &mut self, head: nat, tracked stored: &slot_actors::orders,
+    )
+        requires
+            old(self).valid(), old(self).scoped(),
+            stored.instance_id() == old(self).id(), stored.key() == head, stored.value().len() == 0,
+        ensures old(self).after_empty(*final(self), head),
+    {
+        let tracked mut taken = None;
+        tracked_swap(&mut taken, &mut self.seen);
+        let tracked seen = taken.tracked_unwrap();
+        let tracked (_, _, Tracked(next), _) = self.instance.sample_empty(
+            head, stored.value(), seen.key(), seen.value(), stored, seen,
+        );
+        self.seen = Some(next);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn inspect_order(
         tracked &mut self, head: nat, tracked stored: &slot_actors::orders,
     )
