@@ -9,8 +9,10 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use euhedral_core::frames::{FrameBox, FrameHeader};
-use euhedral_core::generics::{AbstractExecutor as _, FrameSink, LatticeSource};
+use euhedral_core::frames::{Failure, FrameBox, FrameHeader};
+use euhedral_core::generics::{
+    AbstractExecutor as _, FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal,
+};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink as _, QueueIngestSink};
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeStream};
@@ -1075,5 +1077,123 @@ fn a_killed_once_frame_is_called_with_false_once_when_an_executor_finishes_it() 
     assert_eq!(
         (ran.load(Ordering::Relaxed), not_ran.load(Ordering::Relaxed)),
         (0, 1)
+    );
+}
+
+/// Runs each frame the pool pushes, as a worker would, and records its routing hash.
+#[derive(Default)]
+struct Routes(Mutex<Vec<u64>>);
+
+impl Routes {
+    fn hashes(&self) -> Vec<u64> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl LatticeTerminal for Routes {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Routes {
+    fn push(&self, frame: FrameBox) {
+        let header = frame.header();
+        assert_ne!(
+            header.routing_hash(),
+            header.id_hash(),
+            "a continuation is unordered"
+        );
+        self.0.lock().unwrap().push(header.routing_hash());
+        DefaultExecutor::new().run(frame);
+    }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+/// A pool over the lanes `names` whose pushed frames go to a [`Routes`] receiver.
+fn routed(gpu: &Arc<FakeGpu>, names: &[&str]) -> (Pool, Arc<Routes>, Vec<FakeStream>) {
+    let (lanes, streams) = gpu.open_lanes(names, StreamOptions::default()).unwrap();
+    let pool = RetirePool::<FakeStream>::unattached(RetirePoolSpec::new(lanes)).unwrap();
+    let routes = Arc::new(Routes::default());
+    pool.clone().add_downstream(routes.clone());
+    (pool, routes, streams)
+}
+
+/// A continuation that returns its stream to `kept` instead of dropping it.
+fn hand_back(
+    kept: &Arc<Mutex<Option<FakeStream>>>,
+) -> impl FnOnce(FakeStream, RetireTicket, &Pool) + Send + 'static {
+    let kept = kept.clone();
+    move |stream, _ticket, _pool| *kept.lock().unwrap() = Some(stream)
+}
+
+#[test]
+fn continuations_of_two_streams_carry_different_routing_hashes() {
+    let gpu = FakeGpu::new();
+    let (pool, routes, mut streams) = routed(&gpu, &["a", "b"]);
+    let kept = Arc::new(Mutex::new(None));
+    let second = streams.remove(1);
+    retire_into(streams.remove(0), &pool, None, hand_back(&kept)).unwrap();
+    retire_into(second, &pool, None, hand_back(&kept)).unwrap();
+    gpu.run_until_idle();
+    pump(&pool);
+    let hashes = routes.hashes();
+    assert_eq!(hashes.len(), 2, "both retirements reach the worker");
+    assert_ne!(
+        hashes[0], hashes[1],
+        "independent streams must spread across workers"
+    );
+}
+
+#[test]
+fn consecutive_continuations_of_one_stream_carry_different_routing_hashes() {
+    let gpu = FakeGpu::new();
+    let (pool, routes, mut streams) = routed(&gpu, &["a"]);
+    let kept = Arc::new(Mutex::new(None));
+    retire_into(streams.remove(0), &pool, None, hand_back(&kept)).unwrap();
+    gpu.run_until_idle();
+    pump(&pool);
+    let stream = kept
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the first continuation returned its stream");
+    retire_into(stream, &pool, None, hand_back(&kept)).unwrap();
+    gpu.run_until_idle();
+    pump(&pool);
+    let hashes = routes.hashes();
+    assert_eq!(hashes.len(), 2, "both retirements reach the worker");
+    assert_ne!(
+        hashes[0], hashes[1],
+        "a stream's successive retirements must spread across workers"
+    );
+}
+
+#[test]
+fn dead_letters_of_stranded_continuations_stay_ordered() {
+    let gpu = FakeGpu::new();
+    let (pool, _lanes, mut streams) = rig(&gpu, &["a", "b"]);
+    let (queue, inbox) = sink_with_inbox();
+    let ordered = Arc::new(Mutex::new(Vec::new()));
+    let handle = DeadLetterHandle::new(queue.clone(), {
+        let ordered = ordered.clone();
+        move |frame, _reason: DeadLetterReason| {
+            ordered.lock().unwrap().push(frame.header().is_ordered());
+            drop(frame);
+        }
+    });
+    let seen = Seen::default();
+    retire_into(streams.remove(0), &pool, Some(&handle), record(&seen)).unwrap();
+    retire_into(streams.remove(0), &pool, Some(&handle), record(&seen)).unwrap();
+    pool.complete();
+    gpu.run_until_idle();
+    drop(pool);
+    assert_eq!(queue.size(), 2, "both stranded continuations are letters");
+    inbox::work(&queue, &inbox);
+    assert_eq!(
+        *ordered.lock().unwrap(),
+        [true, true],
+        "a dead letter keeps the ordered routing of the continuations it was made from"
     );
 }
