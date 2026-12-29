@@ -208,8 +208,8 @@ ticket wraps, and chunk resizes.
   [best-effort recycling](chunk-reuse.md).
 - **Renewing the counter window.** The
   [counter budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
-  keeps a shared floor below the tail and each producer's observed
-  head. The floor can advance after a single observer or a pair
+  keeps a shared floor at or below the tail and every producer's
+  observed head. The floor can advance after a single observer or a pair
   accounting for all observer shares acquires the new head. The
   advance restores that many units of credit. A producer can bring
   in a peer at the new floor, retire its share and recover the share
@@ -221,7 +221,8 @@ ticket wraps, and chunk resizes.
   prefix can span several intervals, with other producers between
   them. At publication the queue records the generation, position,
   item and publication view. Two equal items at different positions
-  remain distinct. The item at one position cannot change.
+  remain distinct. Each position identifies one published occurrence.
+  Shared state reachable through that item can still change.
   If the second call starts with the first call's completion visible,
   all positions accepted by the first precede every position accepted
   by the second. This holds for any two offers, two fills, or one of
@@ -231,9 +232,10 @@ ticket wraps, and chunk resizes.
   released head. Two consumers cannot remove the same occurrence.
   Each shared drain visits increasing positions. Another consumer
   can take items between its batches. A failed claim can report busy.
-  A consumer holding the exclusive claim across batches and observing
-  the entire published prefix drains it in position order up to the
-  requested limit. An observed gap ends the current drain.
+  A reserved consumer has exclusive permission to consume across
+  batches. It still releases the runtime claim after each batch.
+  If it observes the entire published prefix, it drains that prefix
+  in order up to the requested limit. An observed gap ends the drain.
 - **Chunk retention and pre-reopen resize split.** `LiveShared<T, S>` retains
   every prior generation in its generation map (`generations`) alongside the
   [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs),
