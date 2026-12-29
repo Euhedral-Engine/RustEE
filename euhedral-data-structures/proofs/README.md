@@ -1,15 +1,13 @@
 # Proofs for euhedral-data-structures
 
-[Verus](https://github.com/verus-lang/verus) verifies the release build across
-all five subsystems of `euhedral-data-structures`: atomics, collections, pools,
-queues, and synchronization. Every operational source file is labeled
-`// verus: proven`; the [file manifest](../verus-files.toml) lists every proven
-source and proof-client test file and pins a SHA-256 digest for each minimal
-trusted boundary that needs manual review. The only plain files in `src/` are
-non-operational formatting, test-only helpers, erased non-Verus type aliases,
-and module roots. The workspace
-[trust checks](../../docs/verus/trust-checks.md) enforce those labels and check
-which functions Verus verified.
+The [file manifest](../verus-files.toml) separates code checked by
+[Verus](https://github.com/verus-lang/verus) from trusted files whose
+contents require review. In a checked client the verifier checks the
+calls and the conclusions the client draws from their contracts. The
+[trust checks](../../docs/verus/trust-checks.md) check the file labels,
+digests and selected native call paths. The native object-pool adapters,
+standard lock operations and destructor dispatch are examples of
+operational code at this boundary.
 
 ## Atomics
 
@@ -47,6 +45,7 @@ which functions Verus verified.
 - [Multi-producer reservation and resize](queues/multi-producer-resize.md)
 - [Counter limits for multi-producer queues](queues/counter-limits.md)
 - [Vector prefix fill](queues/vector-prefix-fill.md)
+- [Transfer destinations](queues/transfer-destinations.md)
 - [PlainQueue](queues/plain-queue.md)
 - [Concurrent consumers](queues/concurrent-consumers.md)
 - [Partitioned queues](queues/partitioned-queues.md)
@@ -64,16 +63,14 @@ which functions Verus verified.
 
 ## Retained runtime and Miri coverage
 
-Regular Rust and Bazel CI exercise compiled entry points across all five
-subsystems, public API and auto-trait compatibility, allocation bounds, and
-end-to-end smoke paths. The Verus proofs replace the crate's former Loom models
-and duplicate concurrency, arithmetic, invariant, and state-machine tests.
-Single-threaded Miri shards remain for the unproven trusted boundaries:
-raw-pointer custody (`box_lease`, `PointerSlot`, `TakeAllStack`, `Mailbox`,
-`ClaimCell`, `CompletionHook`, `Owned`), `Drop` and unwind safety across
-collections, queues, pools, and synchronization wrappers, and allocation
-boundaries. The `ClosableCount` runtime tests continue to exercise Rust
-destructor dispatch.
+The native checks exercise public interfaces, auto-trait compatibility,
+allocation bounds and representative compiled operations. The
+[Miri selections](../../scripts/ci/miri-shards.json) exercise specific
+raw pointer, destruction and unwind paths. These include repeated peeks
+across a chunk link, a nested wait unwinding, cleanup of a rejected pool
+return and exclusive access after a poisoned lock. The allocation checks
+under Miri cover the indexed heap and size-class pool. Tests excluded
+by `cfg(not(miri))` run only in ordinary builds.
 
 ## Running the checks
 

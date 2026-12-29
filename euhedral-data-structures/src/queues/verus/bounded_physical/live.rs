@@ -18,7 +18,8 @@ use crate::queues::sp_access::verus::{HeadFloor, ProducerTickets};
 use crate::queues::verus::bounded_reuse_view::covers_head_message;
 use crate::queues::verus::bounded_spsc::{BoundedKey, Window};
 use crate::queues::verus::front_history::{
-    FrontMessage, FrontRead, classify_acquire, record_publication,
+    FrontMessage, FrontRead, classify_acquire, clear_visible_front, record_publication,
+    visible_front,
 };
 use crate::queues::verus::publication_registry::{
     ClaimedPublication, EmptyObservation, PublicationInstance, record_empty_published,
@@ -297,6 +298,7 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
         out.3 matches Some(claim) ==> {
             &&& Some(claim.registry()) == key.registry
             &&& claim.record().ticket == out.2@.ticket
+            &&& claim.ready(out.2@.publication.unwrap().message)
             &&& claim.record().message == out.2@.publication.unwrap()
             &&& claim.record().cell == out.2@.point.loc()
             &&& claim.record().payload == out.1.unwrap()
@@ -321,6 +323,12 @@ pub(in crate::queues) proof fn receive_live<R: Objective, E: Objective, V>(
     cell.0.get_timestamp_monotonic(reader@.seen, cell.1@.1);
     cell.0.get_timestamp_monotonic(before, cell.1@.1);
     classify_acquire(cell.0, before, after, cell.1@.0, key.vacancy, full, observed, read);
+    if read.timestamp != cell.1@.0 {
+        ThreadView::contains_trans(after, before, cell.1@.1);
+        visible_front(
+            cell.0, cell.1@.0, key.vacancy, full.unwrap(), cell.1@.1, after,
+        );
+    }
     let receipt = FrontRead {
         point: cell.0, ticket: reader@.ticket, index, word: observed,
         before, after, read, empty: cell.1@.0, current: full,
@@ -385,8 +393,10 @@ pub(in crate::queues) proof fn receive_live_spsc<R: Objective, E: Objective, V>(
             &&& Some(claim.registry()) == key.registry
             &&& claim.record().ticket == out.2@.ticket
             &&& claim.record().cell == out.2@.point.loc()
+            &&& claim.ready(out.2@.publication.unwrap().message)
             &&& if old(reader)@.republished {
-                (key.same_item)(claim.record().payload, out.1.unwrap())
+                &&& (key.same_item)(claim.record().payload, out.1.unwrap())
+                &&& out.2@.publication.unwrap().message.contains(claim.record().message.message)
             } else {
                 &&& claim.record().message == out.2@.publication.unwrap()
                 &&& claim.record().payload == out.1.unwrap()
@@ -420,6 +430,12 @@ pub(in crate::queues) proof fn receive_live_spsc<R: Objective, E: Objective, V>(
     cell.0.get_timestamp_monotonic(reader@.seen, cell.1@.1);
     cell.0.get_timestamp_monotonic(before, cell.1@.1);
     classify_acquire(cell.0, before, after, cell.1@.0, key.vacancy, full, observed, read);
+    if read.timestamp != cell.1@.0 {
+        ThreadView::contains_trans(after, before, cell.1@.1);
+        visible_front(
+            cell.0, cell.1@.0, key.vacancy, full.unwrap(), cell.1@.1, after,
+        );
+    }
     if read.timestamp == cell.1@.0 && was_repub {
         assert(parts.1.1.0@.contains_key(index));
         assert(full == Some(parts.1.1.0@[index].1));
@@ -455,7 +471,7 @@ pub(in crate::queues) proof fn receive_live_spsc<R: Objective, E: Objective, V>(
             assert(journal.1.contains_key(ticket));
             assert(prior_win.republished.is_none());
             let ghost msg = full.unwrap();
-            assert(journal.1[ticket].1@.message == msg);
+            assert(journal.1[ticket].1.0@.message == msg);
             if before.contains(msg.message) {
                 cell.0.get_timestamp_monotonic(before, msg.message);
                 assert(msg.stamp <= read.timestamp);
@@ -488,7 +504,9 @@ pub(in crate::queues) proof fn give_back_live_spsc<R: Objective, E: Objective, V
             &&& Some(claim.registry()) == key.registry
             &&& claim.record().ticket == ticket
             &&& claim.record().cell == key.window.cells[idx as int]
+            &&& claim.ready(full.message)
             &&& if was_republished {
+                &&& full.message.contains(claim.record().message.message)
                 &&& (key.same_item)(claim.record().payload, right)
                 &&& live.0.1.0[idx].0.get_timestamp(old(reader)@.seen) matches Some(s) && full.stamp <= s
             } else {
@@ -556,6 +574,7 @@ pub(in crate::queues) proof fn take_front_live_spsc<R: Objective, E: Objective, 
             let before = prior.0.1.0[i].0;
             let next = changed.0.1.0[i].0;
             &&& changed.0.1.0 == prior.0.1.0.insert(i, (next, prior.0.1.0[i].1))
+            &&& start.contains(before.hist().thread_view(old(reader)@.claim.unwrap().stamp))
             &&& store_relaxed(before, next, start, after, key.vacancy, clear.timestamp, clear.message_view)
             &&& sees_latest(next, after, clear.timestamp)
         }),
@@ -590,6 +609,10 @@ pub(in crate::queues) proof fn take_front_live_spsc<R: Objective, E: Objective, 
             assert(point.hist().get(stamp) == prior_point.hist().get(stamp));
         }
     };
+    let floor = prior.0.1.0[index].1@;
+    clear_visible_front(
+        prior_point, point, floor.0, key.vacancy, publication[index].1, floor.1, start, after, clear,
+    );
     window.take_claimed(key.window, &point, prior_point, key.vacancy, clear, after);
     cells.tracked_insert(index, (point, Ghost((clear.timestamp, after))));
     let ghost remaining = publication.remove(index);
@@ -725,6 +748,8 @@ pub(in crate::queues) proof fn republish_taken_live_spsc<R: Objective, E: Object
     requires
         LiveInterval::inv(key, prior), old(reader).id() == key.reader,
         old(reader)@.taken, !old(reader)@.parked,
+        old(reader)@.seen.contains(claim.record().message.message),
+        claim.ready(start),
         prior.0.1.1.1.0.0@ == old(reader)@,
         changed.1 == prior.1, changed.0.1.1.1.0.1 == prior.0.1.1.1.0.1, changed.0.0 == prior.0.0, changed.0.1.1 == prior.0.1.1,
         start.contains(old(reader)@.seen), after.contains(start),
@@ -749,6 +774,9 @@ pub(in crate::queues) proof fn republish_taken_live_spsc<R: Objective, E: Object
             ticket: old(reader)@.ticket - 1, taken: false, republished: true, seen: after, ..old(reader)@
         }),
 {
+    claim.ready_later(start, after);
+    ThreadView::contains_trans(after, start, old(reader)@.seen);
+    ThreadView::contains_trans(after, old(reader)@.seen, claim.record().message.message);
     live_parts_valid(key, prior);
     physical_parts_valid(key, prior.0);
     let tracked (parts, (writer, (parked, journal))) = changed;
@@ -767,6 +795,7 @@ pub(in crate::queues) proof fn republish_taken_live_spsc<R: Objective, E: Object
     prior_point.get_timestamp_monotonic(start, empty@.1);
     assert(sees_latest(prior_point, start, empty@.0));
     published_latest(prior_point, point, start, after, word, empty@.0, release);
+    prior_point.preserves_prefix(point, empty@.0, empty@.1, word, release.timestamp, release.message_view);
     record_publication(prior_point, point, empty@.0, key.vacancy, msg);
     assert forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp) implies {
         let v = point.hist().value(stamp);
@@ -900,6 +929,7 @@ pub(in crate::queues) proof fn finish_clear_live<R: Objective, E: Objective, V>(
             let next = changed.0.1.0[i].0;
             &&& changed.0.1.0 == prior.0.1.0.insert(i, (next, prior.0.1.0[i].1))
             &&& (key.vacant)(i, emptied, after)
+            &&& start.contains(before.hist().thread_view(old(reader)@.claim.unwrap().stamp))
             &&& store_relaxed(before, next, start, after, key.vacancy, clear.timestamp, clear.message_view)
             &&& sees_latest(next, after, clear.timestamp)
         }),

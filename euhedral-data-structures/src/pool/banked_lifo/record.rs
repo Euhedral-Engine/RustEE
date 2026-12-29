@@ -54,7 +54,7 @@ use super::trusted::record_fields::{
     EpochRead, FieldStamp, FieldWriter, FieldWrites, VacantRecord, newest_store,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::{DebtDraft, RootPublication};
+use super::trusted::refs_model::{DebtAcknowledgment, DebtDraft, RootPublication};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
     RecordLease, RefUnit, ReferenceUnits, ZeroReferenceCount, debt_covered, record_epoch_charge,
@@ -420,11 +420,13 @@ impl Record {
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>, Tracked(ready): Tracked<&IdStart::ready>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(bit): Tracked<IdLease>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
             Tracked(lifetime): Tracked<EpochLifetime>, Tracked(inline_charge): Tracked<Option<epoch_charges::slots>>, Tracked(backing): Tracked<&BackingInvariant>
             -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication, DebtDraft)>
         requires
+            rise.instance_id() == self.ref_count().slot_catalog().0, rise.count() == 1,
             self.wf(), available <= self.ref_count().slot_catalog().1,
             ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
             vacant.zero.bitmap_ready(),
@@ -443,7 +445,7 @@ impl Record {
             published@.2.value().view == final(vs)@,
             published@.3.instance_id() == published@.2.instance_id(),
             published@.3.key() == published@.2.key(),
-            published@.3.value() == published@.2.value(),
+            published@.3.value() == published@.2.value(), published@.3.paired(),
             published@.2.value().binding.matches(ids, id),
             published@.2.value().initial_references() == available as nat + 1,
             published@.2.value().binding.key == self.key(),
@@ -550,7 +552,7 @@ impl Record {
             lifetime.forward(initial, vs@);
             let tracked lease = RecordLease::from_claim(ids, id, bit, writer, ready.clone(), lifetime, vs@, inline_charge);
         }
-        proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(lease), Tracked(backing) => Tracked(units) }
+        proof_with! { Tracked(rise), Tracked(&mut *vs), Tracked(zero), Tracked(lease), Tracked(backing) => Tracked(units) }
         self.refs.publish(available as u64 + 1);
         proof_decl! {
             let ghost writes = FieldWrites { debt: (debt_write.0, debt_write.1), slot: (slot_write.0, slot_write.1), birth: (birth_write.0, birth_write.1), epoch: (epoch_write.0, epoch_write.1) };
@@ -620,7 +622,7 @@ impl Record {
     #[inline]
     #[verus_spec(value =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&RecordSupport>, Tracked(backing): Tracked<&BackingInvariant>,
-            Ghost(amount): Ghost<u64> -> outcome: Tracked<(Ghost<(AtomicPointsTo<u64>, LoadData)>, Option<DebtCalls::issued>)>
+            Ghost(amount): Ghost<u64> -> outcome: Tracked<(Ghost<(AtomicPointsTo<u64>, LoadData)>, Option<DebtCalls::issued>, Option<DebtAcknowledgment>)>
         requires
             self.wf(), access.snapshot().is_some(), access.for_registry(backing.constant().1),
             self.ref_count().backing_id() == backing.constant().1,
@@ -633,6 +635,7 @@ impl Record {
             load_relaxed(outcome@.0@.0, old(vs)@, final(vs)@, value, outcome@.0@.1.timestamp, outcome@.0@.1.message_view),
             {
                 let initial = access.snapshot().unwrap().publication.value().fields.debt;
+                &&& initial.point.hist().contains_timestamp(initial.last)
                 &&& initial.last <= outcome@.0@.1.timestamp
                 &&& if initial.last == outcome@.0@.1.timestamp {
                     value == initial.point.hist().value(initial.last)
@@ -641,6 +644,8 @@ impl Record {
                 }
             },
             outcome@.1.is_some() == (value != NO_DEBT as u64),
+            outcome@.2.is_some() == (outcome@.0@.1.timestamp > access.snapshot().unwrap().publication.value().fields.debt.last),
+            outcome@.2.is_some() ==> outcome@.2.unwrap().matches((self.ref_count().id(), access.snapshot().unwrap().birth)),
             outcome@.1.is_some() ==> {
                 let issued = outcome@.1.unwrap();
                 &&& issued.instance_id() == self.debt_source()
@@ -672,6 +677,8 @@ impl Record {
                             let latest = lease.fields();
                             fields.1.agree(lease.writer());
                             assert(latest.same_publication(publication.fields));
+                            assert(latest.debt.point.hist().contains_timestamp(latest.first_debt));
+                            assert(initial.point.hist().contains_timestamp(initial.last));
                             assert(point.hist().contains_timestamp(event.timestamp));
                             assert(point.hist().value(event.timestamp) == word);
                             initial.forward(publication.view, caller);
@@ -690,7 +697,12 @@ impl Record {
                             } else {
                                 None
                             };
-                            outcome = (Ghost((*point, event)), issued);
+                            let tracked acknowledgment = if event.timestamp > latest.first_debt {
+                                let tracked model = self.refs.proof_model();
+                                let tracked paid = model.observe_acknowledgment(held.birth, &reference.1.0);
+                                Some(DebtAcknowledgment { model: model.clone(), paid })
+                            } else { None };
+                            outcome = (Ghost((*point, event)), issued, acknowledgment);
                         }
                     });
                 });
@@ -884,15 +896,16 @@ impl Record {
             Tracked(custody): Tracked<&DebtInvariant>, Tracked(commit): Tracked<&DebtCommitted>,
             Tracked(actor): Tracked<Option<SlotActor>>
             -> exchanged: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                RefModel::exchanges, Option<PredecessorPayment>, RecordSupport, Option<SlotActor>)>
+                RefModel::exchanges, Option<PredecessorPayment>, RecordSupport, Option<SlotActor>, DebtAcknowledgment)>
         requires
             self.wf(), access.snapshot().is_some(), access.for_registry(backing.constant().1),
             self.ref_count().backing_id() == backing.constant().1,
             access.snapshot().unwrap().acquired(self.ref_count(), old(vs)@, amount),
             backing.namespace() != self.namespace() && backing.namespace() != self.ref_count().namespace(),
             backing.namespace() != custody.namespace(), backing.constant().1 == custody.constant().2,
+            commit.value().units.is_some() ==> actor.is_some(),
             actor.is_some() ==> actor.unwrap().instance_id() == backing.constant().2
-                && actor.unwrap().value().can_pay_debt(),
+                && actor.unwrap().value().may_pay(commit.key()),
             attempt.instance_id() == self.debt_source(),
             attempt.value().birth == access.snapshot().unwrap().birth, attempt.value().record == self.key(),
             attempt.value().value != NO_DEBT as u64,
@@ -919,6 +932,7 @@ impl Record {
             amount == 1 ==> exchanged@.3.snapshot().unwrap().raw_actor() == access.snapshot().unwrap().raw_actor(),
             exchanged@.3.member.is_some() == access.member.is_some(),
             exchanged@.3.member.is_some() ==> exchanged@.3.member.unwrap().key() == access.member.unwrap().key(),
+            exchanged@.5.matches(commit.key()),
             exchanged@.1.instance_id() == self.ref_count().id(),
             exchanged@.1.key() == attempt.key(),
             exchanged@.1.value() == (DebtResult { record: self.key(), birth: access.snapshot().unwrap().birth, value: previous, event: exchanged@.0@.2 }),
@@ -933,7 +947,8 @@ impl Record {
                 let key = units.publication.value().binding.key;
                 &&& payment.instance_id() == custody.constant().1 && payment.key() == commit.key()
                 &&& payment.owns_original() && units == commit.value().units.unwrap()
-                &&& payment.actor() == actor
+                &&& payment.actor() == actor && payment.actor().is_some()
+                &&& payment.actor().unwrap().instance_id() == backing.constant().2
                 &&& key.index as u64 == previous && key.registry == self.key().registry
                 &&& commit.value().install.previous_origin ==
                     Some(((units.publication.instance_id(), units.birth), units.publication.value()))
@@ -958,6 +973,7 @@ impl Record {
             let tracked predecessor;
             let tracked restored;
             let tracked available_actor;
+            let tracked acknowledgment;
         }
         let value = verus_exec_expr! {{
             let value;
@@ -991,7 +1007,7 @@ impl Record {
                 }
                 open_atomic_invariant!(custody.inner() => debts => {
                     open_atomic_invariant!(invariant.inner() => reference => {
-                    let tracked (counter, (mut ledger, (writes, rejected))) = reference;
+                    let tracked (counter, (mut ledger, (writes, (rejected, account)))) = reference;
                     let ghost caller = vs@;
                     let ghost publication = held.publication.value();
                     let ghost original_units = held.token.multiset();
@@ -1000,7 +1016,7 @@ impl Record {
                     proof {
                         DebtCustody::confirm(&debts, commit);
                         commit.value().facts(commit.key(), self.key().registry);
-                        self.refs.take_state_facts((counter, (ledger, (writes, rejected))));
+                        self.refs.take_state_facts((counter, (ledger, (writes, (rejected, account)))));
                         assert(original_units.count(unit) > 0);
                         model.live_refs(original_units, held.birth, &ledger, &held.token);
                         model.current_publication(held.birth, publication, &ledger, &held.publication);
@@ -1047,7 +1063,7 @@ impl Record {
                             if word != NO_DEBT as u64 {
                                 assert(event.load_timestamp == previous.first_debt);
                                 assert(before.hist().get(previous.first_debt) == first.point.hist().get(first.last));
-                                if debts.1.value().paid.dom().contains(commit.key()) {
+                                if debts.1.0.value().paid.dom().contains(commit.key()) {
                                     let tracked earlier = DebtCustody::payment(&debts, commit);
                                     model.predecessor_paid(earlier.key(), earlier.value(), &ledger, earlier);
                                     assert(false);
@@ -1069,7 +1085,9 @@ impl Record {
                         let tracked (Tracked(replacement), Tracked(receipt)) =
                             model.finish_debt(lease, unit, vs@, result, &mut ledger, removed, lease);
                         if value != NO_DEBT as u64 {
-                            let tracked (checkout, ready_actor) = DebtCustody::withdraw(&mut debts, &mut registered, commit, receipt.clone(), actor);
+                            let tracked (checkout, ready_actor, ticket) = DebtCustody::withdraw(&mut debts, &mut registered, commit, receipt.clone(), actor);
+                            let tracked paid = model.acknowledge(held.birth, receipt.key(), receipt.value(), &mut ledger, ticket, &receipt);
+                            acknowledgment = DebtAcknowledgment { model: model.clone(), paid };
                             available_actor = ready_actor;
                             if checkout.is_some() {
                                 let tracked held = checkout.tracked_borrow().borrow_units();
@@ -1078,6 +1096,9 @@ impl Record {
                             }
                             predecessor = checkout;
                         } else {
+                            assert(previous_lease.fields().debt.last > previous_lease.fields().first_debt);
+                            let tracked paid = model.observe_acknowledgment(held.birth, &ledger);
+                            acknowledgment = DebtAcknowledgment { model: model.clone(), paid };
                             predecessor = None;
                             available_actor = actor;
                         }
@@ -1088,8 +1109,8 @@ impl Record {
                         refresh_debt_reference(original_units, refreshed, unit, new_unit, held.birth, original_view, vs@);
                         assert(ledger.value().units.count(new_unit) > 0);
                         assert(debt_covered(debt, ledger.value().units, counter.hist().thread_view(ledger.value().region.last)));
-                        self.refs.put_state_facts((counter, (ledger, (writes, rejected))));
-                        reference = (counter, (ledger, (writes, rejected)));
+                        self.refs.put_state_facts((counter, (ledger, (writes, (rejected, account)))));
+                        reference = (counter, (ledger, (writes, (rejected, account))));
                     }
                     });
                 });
@@ -1109,7 +1130,7 @@ impl Record {
             });
             value
         }};
-        proof_with! { |= Tracked((Ghost(evidence), paid, predecessor, restored, available_actor)) }
+        proof_with! { |= Tracked((Ghost(evidence), paid, predecessor, restored, available_actor, acknowledgment)) }
         value
     }
 }

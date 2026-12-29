@@ -2,7 +2,7 @@
 //! Rust reference handoff and the caller's unsafe intrusive-node obligations.
 
 use super::head::Head;
-use super::types::{EpochUse, LinkLease, Offer};
+use super::types::{EpochUse, LinkLease, StackAccess};
 use super::{Link, Linked};
 use core::ptr::NonNull;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -12,57 +12,8 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::links::owns_link;
-use super::types::LinkBinding;
 
 verus! {
-
-#[cfg(verus_keep_ghost)]
-#[verifier::external_trait_specification]
-pub trait ExLinked: Sized {
-    type ExternalTraitSpecificationFor: Linked;
-}
-
-/// One push's right to reserve its link: the caller supplies one per `push` and `reserve` consumes
-/// it, so no lease is offered twice by one push.
-#[verifier::reject_recursive_types(N)]
-pub tracked struct FreshLink<N> {
-    ghost binding: LinkBinding<N>,
-}
-
-impl<N> FreshLink<N> {
-    pub closed spec fn binding(self) -> LinkBinding<N> {
-        self.binding
-    }
-
-    /// Mints one push reservation right for an exclusively owned link lease.
-    pub proof fn new(tracked lease: &LinkLease<N>) -> (tracked fresh: Self)
-        requires
-            owns_link(*lease),
-            lease.0@.node.addr() >= 4,
-        ensures
-            fresh.binding() == lease.0@,
-    {
-        Self { binding: lease.0@ }
-    }
-}
-
-/// Discharges `TakeAllStack::reopen`'s `unsafe` exclusive-quiescence precondition at `view`.
-#[inline(always)]
-#[verifier::external_body]
-pub(super) unsafe fn freeze_for_reopen<N>(
-    head: &Head<N>,
-    Tracked(view): Tracked<&ViewSeen>,
-) -> (reset: Tracked<super::types::Reset>)
-    requires head.wf(),
-    ensures
-        reset@.instance_id() == head.epoch_id(),
-        reset@.value().1 == view@,
-    opens_invariants [head.namespace()]
-    no_unwind
-{
-    let Tracked(reset) = head.begin_reopen(Tracked(view));
-    Tracked(reset.tracked_unwrap())
-}
 
 /// Enforces the four-byte node alignment requirement at compile time.
 #[inline(always)]
@@ -80,13 +31,13 @@ pub(super) fn assert_node_alignment<N>()
 }
 
 #[verifier::reject_recursive_types(N)]
-pub(super) struct Access<'a, N> {
+pub(super) struct Access<'a, N: Linked> {
     head: &'a Head<N>,
     #[allow(dead_code, reason = "epoch custody is erased")]
     epoch: Tracked<Option<EpochUse>>,
 }
 
-impl<'a, N> Access<'a, N> {
+impl<'a, N: Linked> Access<'a, N> {
     pub closed spec fn valid(&self) -> bool {
         self.epoch@.is_some()
     }
@@ -97,6 +48,26 @@ impl<'a, N> Access<'a, N> {
 
     pub closed spec fn ticket(&self) -> EpochUse {
         self.epoch@.unwrap()
+    }
+
+    pub closed spec fn access_id(&self) -> vstd::resource::Loc {
+        self.head.access_id()
+    }
+
+    #[inline(always)]
+    pub(super) fn finish(&mut self, Tracked(permit): Tracked<&mut StackAccess<'_>>)
+        requires
+            old(self).wf(), old(self).valid(),
+            old(permit).busy(old(self).access_id(), old(self).ticket().key(), Set::empty()),
+        ensures
+            final(self).wf(), !final(self).valid(),
+            final(permit).unchanged(*old(permit)),
+            final(permit).ready(old(self).access_id()),
+        opens_invariants [old(self).namespace()]
+        no_unwind
+    {
+        let tracked ticket = self.epoch.borrow_mut().tracked_take();
+        self.head.finish(Tracked(ticket), Tracked(permit));
     }
 
     pub closed spec fn namespace(&self) -> int {
@@ -126,23 +97,27 @@ impl<'a, N> Access<'a, N> {
     }
 }
 
-/// The live reference was acquired after initialization or an ordered reopen.
+/// Entering borrows the exact generation supplied by construction or checkout.
 #[inline(always)]
-#[verifier::external_body]
-pub(super) fn begin<N>(head: &Head<N>) -> ((access, seen): (Access<'_, N>, Tracked<ViewSeen>))
-    requires head.wf(),
+pub(super) fn begin<'a, N: Linked>(
+    head: &'a Head<N>, Tracked(permit): Tracked<&mut StackAccess<'_>>,
+) -> ((access, seen): (Access<'a, N>, Tracked<ViewSeen>))
+    requires head.wf(), old(permit).beginning(head.access_id()),
     ensures
         access.valid(),
         access.wf(),
         access.namespace() == head.namespace(),
+        access.access_id() == head.access_id(),
         access.ticket().instance_id() == head.epoch_id(),
+        access.ticket().value() == old(permit).publication(),
         seen@@.contains(access.ticket().value().publication_view),
+        final(permit).began(*old(permit), access.ticket().key()),
     opens_invariants [head.namespace()]
     no_unwind
 {
-    let Tracked(seen) = Tracked::<ViewSeen>::assume_new();
-    let epoch = head.begin_access(Tracked(&seen));
-    (Access { head, epoch }, Tracked(seen))
+    let (Tracked(ticket), seen) = head.begin_access(Tracked(permit));
+    proof { euhedral_weak_memory::thread_view::ThreadView::contains_refl(seen@@); }
+    (Access { head, epoch: Tracked(Some(ticket)) }, seen)
 }
 
 /// The lease keeps the node's link alive and identifies the same cell used by its push.
@@ -152,8 +127,12 @@ pub(super) fn begin<N>(head: &Head<N>) -> ((access, seen): (Access<'_, N>, Track
 pub(super) unsafe fn borrow_link<'a, N: Linked>(
     node: NonNull<N>,
     Tracked(lease): Tracked<&LinkLease<N>>,
+    Tracked(seen): Tracked<&ViewSeen>,
 ) -> (link: &'a Link<N>)
-    requires owns_link(*lease), lease.0@.node == node.as_ptr(),
+    requires
+        owns_link(*lease),
+        lease.0@.node == node.as_ptr(),
+        seen@.contains(lease.1.0.thread_view()),
     ensures link.id() == lease.0@.cell,
     opens_invariants any
 {
@@ -161,34 +140,9 @@ pub(super) unsafe fn borrow_link<'a, N: Linked>(
     unsafe { node.as_ref().link() }
 }
 
-/// The unsafe push contract gives the link no other owner; the right is spent by this reservation.
-#[inline(always)]
-#[verifier::external_body]
-pub(super) unsafe fn reserve<N>(
-    head: &Head<N>,
-    Tracked(epoch): Tracked<&EpochUse>,
-    Tracked(lease): Tracked<&LinkLease<N>>,
-    Tracked(fresh): Tracked<FreshLink<N>>,
-) -> (offer: Tracked<Offer>)
-    requires
-        fresh.binding() == lease.0@,
-        head.wf(),
-        epoch.instance_id() == head.epoch_id(),
-        owns_link(*lease),
-        lease.0@.node.addr() >= 4,
-    ensures
-        offer@.instance_id() == head.order_id(),
-        offer@.element() == (lease.0@.node.addr(), lease.0@.cell),
-    opens_invariants [head.namespace()]
-    no_unwind
-{
-    let Tracked(offer) = head.reserve(Ghost(lease.0@), Tracked(epoch));
-    Tracked(offer.tracked_unwrap())
-}
-
 } // verus!
 
-impl<N> Drop for Access<'_, N> {
+impl<N: Linked> Drop for Access<'_, N> {
     #[inline(always)]
     fn drop(&mut self) {
         self.close();

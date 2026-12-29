@@ -73,6 +73,29 @@ impl RoleRight {
         }
     }
 
+    /// A checkout resumes the writer that was parked by the release it actually read.
+    pub(super) closed spec fn resumed_writer(&self, flag: &RoleFlag, writer: Option<WriterLease>) -> bool {
+        self.read matches Some(read) && {
+            &&& read.instance_id() == flag.release_history()
+            &&& read.element().0 + 1 == self.stamp()
+            &&& read.element().1@.2 matches Some(end) ==> (writer matches Some(lease)
+                && lease.progress().writer()@.end == end)
+        }
+    }
+
+    pub(super) proof fn received_writer_release(
+        tracked &self, flag: &RoleFlag, writer: Option<WriterLease>, tracked release: &FlagReleased,
+    )
+        requires
+            self.resumed_writer(flag, writer),
+            release.history() == flag.release_history(),
+            release.store().timestamp + 1 == self.stamp(),
+            release.writer_end().is_some(),
+        ensures writer matches Some(lease) && lease.progress().writer()@.end == release.writer_end().unwrap(),
+    {
+        release.agrees(self.read.tracked_borrow());
+    }
+
     pub(super) proof fn received_release(
         tracked &self, flag: &RoleFlag, reader: Option<ReaderLease>, tracked release: &FlagReleased,
     )
@@ -520,6 +543,18 @@ impl RoleFlags {
             producer matches Some(e) ==> e.id() == old(self).producer_flag().enrollment_id() && e@.is_some(),
             consumer matches Some(e) ==> e.id() == old(self).consumer_flag().enrollment_id() && e@.is_some(),
         ensures
+            final(self).producer_flag().enrollment_id() == old(self).producer_flag().enrollment_id(),
+            final(self).consumer_flag().enrollment_id() == old(self).consumer_flag().enrollment_id(),
+            !final(self).producer_flag().ready(), !final(self).consumer_flag().ready(),
+            roles.0@.holds_writer_role() == producer.is_some(),
+            roles.1@.holds_reader_role() == consumer.is_some(),
+            roles.0@.flag() == old(self).producer_flag().id(),
+            roles.1@.flag() == old(self).consumer_flag().id(),
+            producer matches Some(e) ==> !roles.0@.locked() ==> Some(roles.0@.writer_id()) == e@,
+            consumer matches Some(e) ==> !roles.1@.locked() ==> {
+                &&& Some(roles.1@.reader_id()) == e@
+                &&& roles.1@.parking() == e.parking_id()
+            },
             withdrawn(old(self).producer_claim(), final(self).producer_claim(), producer, roles.0@),
             withdrawn(old(self).consumer_claim(), final(self).consumer_claim(), consumer, roles.1@),
             final(self).producer_flag().reader_head() == old(self).producer_flag().reader_head(),
@@ -580,6 +615,7 @@ impl RoleFlag {
             live.is_some() ==> !acquired,
             acquired ==> acquired_role.0@.unwrap().matches(self),
             acquired ==> acquired_role.0@.unwrap().checked_out(self, acquired_role.2@),
+            acquired ==> acquired_role.0@.unwrap().resumed_writer(self, acquired_role.3@),
             acquired ==> acquired_role.0@.unwrap().reader_id() == ReaderLease::reader_id(acquired_role.2@),
             acquired ==> acquired_role.0@.unwrap().writer_id() == WriterLease::writer_id(acquired_role.3@),
             acquired && receipt.is_some() ==> if self.writer_role() {
@@ -824,6 +860,8 @@ impl RoleFlag {
             released.0@.message_view == final(view)@,
             released.1@.flag() == self.id(), released.1@.store() == released.0@,
             released.1@.history() == self.release_history(),
+            writer matches Some(lease) ==> released.1@.writer_end() == Some(lease.progress().writer()@.end),
+            writer.is_none() ==> released.1@.writer_end().is_none(),
             released.1@.parked() == ReaderLease::returned_mark(reader),
             released.1@.spsc_progress() == match reader {
                 Some(lease) => {

@@ -33,6 +33,45 @@ parks the existing `ViewAt` owner in an objective invariant before
 the consumer activates it with an acquire. Its separate release
 receipt ties restoration to the exact original publication.
 
+## Ordering a compact peek
+
+A peek reads the pointer word in place. The
+[front history](../../src/queues/verus/front_history.rs) records the last
+vacancy and at most one later publication. The consumer has the vacancy
+view before its acquire. If the acquire reads the publication, it adds
+that release to the earlier messages. The history check is repeated for
+a retained front. While the returned reference is live, Rust keeps the
+loan of the word permission live. Clearing or overwriting that word
+requires the permission back.
+
+A relaxed clear records the consumer's complete view after the store.
+The [bounded slots](../../src/queues/verus/bounded_physical.rs) keep
+that view with the vacancy. A [growing chunk](../../src/queues/verus/growing_physical/life.rs)
+includes it in the reader's view. A LINK crossing acquires the marker,
+clears it and returns the histories of all vacant slots with the
+predecessor. A later checkout retains those histories. Disposal ends
+that chunk's use.
+
+For an unchanged handle, the same consumer keeps the view across
+calls. After a [single-role handoff](single-role-handles.md), a successful
+Acquire on the role flag observes the former consumer's Release. With
+[multiple consumers](concurrent-consumers.md), the next successful
+lock holder acquires the release of its predecessor. A failed claim
+permits no access to the front. During growth the consumer acquires
+the link before changing chunks.
+
+A [compact borrow](../../src/queues/chunk/compact_payload.rs) requires
+the consumer to cover the writer of every earlier entry in the slot's
+history. A release store publishes its writer's view. For a relaxed
+clear, the consumer retains its own view after the store. Each handoff
+must carry that view forward, including across chunk reuse. The
+[atomic model](../../../euhedral-weak-memory/PROOFS.md) records each
+writer's view independently of what its message publishes. The
+consumer keeps the slot on loan through the last use of the reference,
+including when a drain or transfer callback reads the front.
+
+## Storage dispatch
+
 The [slot storage trait](../../src/queues/chunk.rs) carries the verified
 slot-level contracts directly on `SlotStorage<T>`, backed by the sealed
 `SlotSpec<T>` and `SlotOps<T>` implementations for `TaggedSlot<T>` and

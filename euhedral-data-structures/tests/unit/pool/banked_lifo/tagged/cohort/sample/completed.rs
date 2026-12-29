@@ -44,7 +44,7 @@ pub(in crate::pool::banked_lifo) fn completed_member_remains_counted(head: &Tagg
     }
     let word = {
         proof_with! {
-            Tracked(vs), Tracked(ready), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(Some(source)), Tracked(None)
+            Tracked(vs), Tracked(ready), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(Some(source)), Tracked(&mut None), Tracked(None)
                 => Tracked(evidence)
         }
         head.current()

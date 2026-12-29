@@ -3,7 +3,9 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::sync::claim_cell::ReleaseOwner;
-use crate::sync::claim_cell::{FailedRead, RecordedSite, ReleaseSite, ReleasedMessage, Visit};
+use crate::sync::claim_cell::{
+    ClaimCursor, FailedRead, RecordedSite, ReleaseSite, ReleasedMessage, Visit,
+};
 use crate::sync::{ClaimCell, ClaimGuard};
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakBool;
@@ -35,16 +37,60 @@ use super::{FireInvariant, FirstClaim, IsThread, ProgressSeed};
 
 verus! {
 
+/// A registration can carry the slot's ordered cursor while publication is still exclusive.
+pub(super) type Access<'a, T> = (ViewSeen, Option<ClaimCursor<T>>, Option<&'a UnsharedMode>);
+
+/// Only construction holds the first position. The same swap transfers the right to share.
+pub(super) type FireAccess<T> = (Option<UnsharedMode>, Tracked<Option<SharedMode>>, Option<ClaimCursor<T>>);
+
+pub(super) open spec fn may_publish<T>(
+    fired: &FiredFlag, slot: &ClaimCell<T>, access: FireAccess<T>, view: ThreadView,
+) -> bool {
+    &&& slot.permits(access.2, view)
+    &&& access.1@.is_none()
+    &&& if access.0.is_some() {
+        access.0.unwrap().instance_id() == fired.ledger().id()
+    } else {
+        fired.wf() && access.2.is_none()
+    }
+}
+
+pub(super) open spec fn published_mode<T>(
+    fired: &FiredFlag, slot: &ClaimCell<T>, before: FireAccess<T>, after: FireAccess<T>, first: bool,
+) -> bool {
+    &&& after.0.is_none()
+    &&& after.1@.is_some() == before.0.is_some()
+    &&& before.0.is_some() ==> first && after.1@.unwrap().instance_id() == fired.ledger().id()
+    &&& after.2.is_some() == before.2.is_some()
+    &&& after.2.is_some() ==> after.2.unwrap().id() == slot.cursor_id()
+}
+
+pub(super) open spec fn permitted<T>(fired: &FiredFlag, slot: &ClaimCell<T>, access: Access<'_, T>) -> bool {
+    &&& slot.permits(access.1, access.0@)
+    &&& access.1.is_some() ==> access.2.is_some() && access.2.unwrap().instance_id() == fired.ledger().id()
+}
+
+pub(super) open spec fn writing<T>(
+    fired: &FiredFlag, slot: &ClaimCell<T>, access: Access<'_, T>, claim: nat,
+) -> bool {
+    &&& slot.returning(access.1, claim)
+    &&& access.1@.is_none() ==> slot.shared_access()
+    &&& access.1.is_some() ==> access.2.is_some() && access.2.unwrap().instance_id() == fired.ledger().id()
+}
+
+pub(super) open spec fn contents<T>(access: Access<'_, T>) -> T {
+    access.1.unwrap()@.unwrap().1.unwrap().0@
+}
+
 type RecheckResult = (
     bool, Ghost<Event>, Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>, Tracked<RecordedSite>,
     Tracked<Option<FirstClaim>>,
 );
+type FlagPublication = (
+    bool, Tracked<Publication>, Tracked<IsThread>, Tracked<FirstClaim>, Tracked<Option<SharedMode>>,
+);
 type FireAttempt<'a, T> = (
     bool, Option<ClaimGuard<'a, T>>, Tracked<Publication>, Ghost<Option<Event>>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<RecordedSite>,
-    Tracked<FirstClaim>,
-);
-type FirstFireAttempt<'a, T> = (
-    Option<ClaimGuard<'a, T>>, Tracked<Publication>, Ghost<Event>, Tracked<Option<FailedRead>>, Tracked<ViewSeen>, Tracked<Pending>, Tracked<RecordedSite>,
     Tracked<FirstClaim>,
 );
 type RetryResult<'a, T> = (
@@ -254,113 +300,25 @@ impl FiredFlag {
     }
 
     #[inline]
-    #[allow(dead_code, reason = "used by UnsharedHook in Verus builds")]
-    pub(super) fn publish_first(
-        &self,
-        local: &mut LocalOrder,
-        Tracked(view): Tracked<&mut ViewSeen>,
-        Tracked(ticket): Tracked<&Pending>,
-        Tracked(permit): Tracked<PublishPermit>,
-        Tracked(unshared): Tracked<UnsharedMode>,
-    ) -> ((publication, thread, claim, shared): (Tracked<Publication>, Tracked<IsThread>, Tracked<FirstClaim>, Tracked<SharedMode>))
-        requires
-            self.base_wf(),
-            self.ledger().owns(*ticket),
-            ticket.element().1 == Phase::Publishing,
-            permit.instance_id() == self.ledger().id(),
-            permit.element() == ticket.element().0,
-            unshared.instance_id() == self.ledger().id(),
-        ensures
-            shared@.instance_id() == self.ledger().id(),
-            claim@.instance_id() == self.ledger().id(),
-            claim@.value() == ticket.element().0,
-            publication@.instance_id() == self.ledger().id(),
-            publication@.key() == ticket.element().0,
-            self.advances_publication(publication@, old(view)@, final(view)@),
-            publication@.value().occurred(),
-            publication@.value().thread() == thread@@,
-            final(local).last() == Some(publication@.value()),
-            publication@.value().execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
-            old(local).last().is_some() && old(local).last().unwrap().thread() == publication@.value().thread()
-                ==> euhedral_weak_memory::atomic_weak::full_fence::sequenced_before(
-                    old(local).last().unwrap(), publication@.value(),
-                ),
-            publication@.value().kind() == (EventKind::Write {
-                location: self.loc(), timestamp: self.initial() + 1, seq_cst: true,
-            }),
-            self.timestamp(final(view)@).is_some(),
-            self.initial() + 1 <= self.timestamp(final(view)@).unwrap(),
-        opens_invariants [self.namespace()]
-        no_unwind
-    {
-        broadcast use group_view_history;
-        let tracked publication;
-        let thread;
-        let tracked claim;
-        let tracked shared;
-        open_atomic_invariant!(self.inv.borrow().inner() => state => {
-            let ghost before = state.0.hist();
-            proof {
-                if state.1.1.is_some() {
-                    self.tracked_ledger().unshared_excludes_first_claim(&unshared, state.1.1.tracked_borrow());
-                }
-                assert(state.1.1.is_none());
-                assert(state.1.0.is_some());
-                self.inv@.constant().0.get_timestamp_loc(state.0, view@);
-            }
-            let (_previous, Ghost(update), Ghost(written), witness) = self.atomic.swap_sc_event(
-                true, local, Tracked(view), Tracked(&mut state.0),
-            );
-            proof {
-                let ghost source = update.load_timestamp;
-                assert(before.get_value(source) == Some(_previous));
-                assert(before.get(source).is_some());
-                assert(before.contains_timestamp(source));
-                assert(source == self.initial());
-                assert(!_previous);
-                assert(!before.contains_timestamp(source + 1));
-                self.inv@.constant().0.get_timestamp_loc(state.0, view@);
-                let ghost after = state.0.hist();
-                assert forall|t: nat| #[trigger] after.contains_timestamp(t)
-                    implies self.initial() <= t by {
-                    if t != source + 1 {
-                        assert(before.contains_timestamp(t));
-                    }
-                }
-                assert forall|t: nat| #[trigger] after.get_value(t) == Some(false)
-                    implies t == self.initial() by {
-                    assert(t != source + 1);
-                    assert(before.get_value(t) == Some(false));
-                }
-                assert(after.contains_timestamp(self.initial() + 1));
-                let tracked (first, recorded, shared_mode) = self.tracked_ledger().record_first_publication(
-                    ticket, permit, written, state.1.0.tracked_unwrap(), unshared,
-                );
-                claim = first;
-                publication = recorded;
-                shared = shared_mode;
-                state.1 = (None, Some(first));
-            }
-            thread = witness;
-        });
-        (Tracked(publication), thread, Tracked(claim), Tracked(shared))
-    }
-
-    #[inline]
     pub(super) fn publish(
         &self,
         local: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(ticket): Tracked<&Pending>,
         Tracked(permit): Tracked<PublishPermit>,
-    ) -> ((already, publication, thread, claim): (bool, Tracked<Publication>, Tracked<IsThread>, Tracked<FirstClaim>))
+        Tracked(unshared): Tracked<Option<UnsharedMode>>,
+    ) -> ((already, publication, thread, claim, shared): FlagPublication)
         requires
-            self.wf(),
+            self.base_wf(),
+            if unshared.is_some() { unshared.unwrap().instance_id() == self.ledger().id() } else { self.wf() },
             self.ledger().owns(*ticket),
             ticket.element().1 == Phase::Publishing,
             permit.instance_id() == self.ledger().id(),
             permit.element() == ticket.element().0,
         ensures
+            final(view)@.contains(old(view)@),
+            shared@.is_some() == unshared.is_some(),
+            unshared.is_some() ==> !already && shared@.unwrap().instance_id() == self.ledger().id(),
             claim@.instance_id() == self.ledger().id(),
             (claim@.value() == ticket.element().0) == !already,
             publication@.instance_id() == self.ledger().id(),
@@ -391,9 +349,17 @@ impl FiredFlag {
         let tracked publication;
         let thread;
         let tracked claim;
+        let tracked shared;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
             let ghost before = state.0.hist();
-            proof { self.inv@.constant().0.get_timestamp_loc(state.0, view@); }
+            proof {
+                if unshared.is_some() && state.1.1.is_some() {
+                    self.tracked_ledger().unshared_excludes_first_claim(
+                        unshared.tracked_borrow(), state.1.1.tracked_borrow(),
+                    );
+                }
+                self.inv@.constant().0.get_timestamp_loc(state.0, view@);
+            }
             let (previous, Ghost(update), Ghost(written), witness) = self.atomic.swap_sc_event(
                 true, local, Tracked(view), Tracked(&mut state.0),
             );
@@ -428,9 +394,17 @@ impl FiredFlag {
                     assert(state.1.1.is_none());
                     assert(after.contains_timestamp(self.initial() + 1));
                 }
-                let tracked (first, recorded) = self.tracked_ledger().record_publication(
-                    ticket, permit, written, state.1.0, state.1.1,
-                );
+                let tracked (first, recorded) = if unshared.is_some() {
+                    assert(!previous);
+                    let tracked (won, entry, mode) = self.tracked_ledger().record_first_publication(
+                        ticket, permit, written, state.1.0.tracked_unwrap(), unshared.tracked_unwrap(),
+                    );
+                    shared = Some(mode);
+                    (won, entry)
+                } else {
+                    shared = None;
+                    self.tracked_ledger().record_publication(ticket, permit, written, state.1.0, state.1.1)
+                };
                 claim = first;
                 publication = recorded;
                 state.1 = (None, Some(first));
@@ -438,7 +412,7 @@ impl FiredFlag {
             already = previous;
             thread = witness;
         });
-        (already, Tracked(publication), thread, Tracked(claim))
+        (already, Tracked(publication), thread, Tracked(claim), Tracked(shared))
     }
 
     #[inline]
@@ -510,16 +484,23 @@ impl FiredFlag {
         Tracked(initial_view): Tracked<ViewSeen>,
         Tracked(site): Tracked<ReleaseSite>,
         visit: Tracked<&mut Visit>,
+        Tracked(cursor): Tracked<&mut Option<ClaimCursor<T>>>,
     ) -> ((fired, unlock, fence, read, witness, view, message, recorded, claim): RecheckResult)
         requires
             self.base_wf(),
             slot.active(),
+            slot.cell().returning(*old(cursor), slot.claim_timestamp()),
             slot.custody_matches(),
             slot.ready(initial_view@),
             slot.cell().valid(*slot.payload_value()),
             slot.cell().valid_site(ReleaseOwner::registration(site.site.element()), Some(site)),
             slot.cell().valid_release(*slot.payload_value(), Some(ReleaseOwner::registration(site.site.element()))),
         ensures
+            final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> {
+                &&& slot.cell().ready(final(cursor).unwrap(), view@@)
+                &&& final(cursor).unwrap()@.unwrap().1.unwrap().0@ == *slot.payload_value()
+            },
             claim@.is_some() == fired,
             fired ==> claim@.unwrap().instance_id() == self.ledger().id(),
             slot.cell().lends(final(visit@)@),
@@ -558,8 +539,8 @@ impl FiredFlag {
         let ghost cell = slot.cell();
         let ghost claim_view = slot.claim_view();
         let ghost owner = ReleaseOwner::registration(site.site.element());
-        let (unlock, fence, _fencing, Tracked(mut view), message, Tracked(recorded)) =
-            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost(owner), Tracked(Some(site)), visit);
+        let (unlock, fence, _fencing, Tracked(mut view), message, Tracked(recorded), _) =
+            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost(owner), Tracked(Some(site)), visit, Tracked(&mut *cursor));
         let ghost released_at = view@;
         proof {
             if self.timestamp(claim_view).is_some() {
@@ -571,6 +552,7 @@ impl FiredFlag {
         proof {
             _fencing.get().agrees(_rechecking.get());
             cell.timestamp_monotone(released_at, view@);
+            if cursor.is_some() { cell.preserve_ready(*cursor, released_at, view@); }
         }
         (fired, unlock, fence, read, _rechecking, Tracked(view), message, Tracked(recorded.tracked_unwrap()), Tracked(claim))
     }
@@ -582,13 +564,19 @@ impl FiredFlag {
         local: &mut LocalOrder,
         Tracked(call): Tracked<&mut Call>,
         Tracked(publisher): Tracked<&mut ViewSeen>,
+        Tracked(access): Tracked<&mut FireAccess<T>>,
     ) -> ((already, guard, publication, attempted, failed, final_view, ticket, recorded, claim): FireAttempt<'a, T>)
         requires
-            self.wf(),
-            slot.intact(),
+            self.base_wf(),
+            slot.intact(), may_publish(self, slot, *old(access), old(publisher)@),
             slot.occupant_owner() == Some(self.ledger().occupant_owner()),
             self.ledger().call_is(*old(call), CallState::idle()),
         ensures
+            published_mode(self, slot, *old(access), *final(access), !already),
+            old(access).2.is_some() ==> {
+                &&& guard.is_some()
+                &&& *guard.unwrap().payload_value() == old(access).2.unwrap()@.unwrap().1.unwrap().0@
+            },
             self.ledger().call_is(*final(call), CallState::busy(ticket@.element().0)),
             claim@.instance_id() == self.ledger().id(),
             (claim@.value() == ticket@.element().0) == !already,
@@ -638,8 +626,15 @@ impl FiredFlag {
         no_unwind
     {
         broadcast use group_view_history;
-        let (ticket, recorded, permit) = self.progress().begin_fire(Tracked(call));
-        let (already, publication, _publisher, claim) = self.publish(local, Tracked(&mut *publisher), Tracked(ticket.borrow()), permit);
+        let ghost before = publisher@;
+        let (ticket, recorded, permit) = self.progress().begin_fire(Tracked(call), Tracked(&access.0));
+        let tracked unshared = if access.0.is_some() { Some(access.0.tracked_take()) } else { None };
+        let (already, publication, _publisher, claim, Tracked(shared)) =
+            self.publish(local, Tracked(&mut *publisher), Tracked(ticket.borrow()), permit, Tracked(unshared));
+        proof {
+            *access.1.borrow_mut() = shared;
+            slot.preserve_ready(access.2, before, publisher@);
+        }
         let tracked mut view = *publisher;
         if already {
             return (already, None, publication, Ghost(None), Tracked(None), Tracked(view), ticket, recorded, claim);
@@ -648,7 +643,7 @@ impl FiredFlag {
         let ghost published_view = view@;
         let ghost entered = ticket;
         proof { self.ledger().visit_custody(entered, entered.visit); }
-        let (guard, _claim, _claimer, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit));
+        let (guard, _claim, _claimer, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit), Tracked(&mut access.2), Tracked(None));
         proof {
             self.ledger().visit_custody(entered, ticket.visit);
             _publisher.get().agrees(_claimer.get());
@@ -662,130 +657,45 @@ impl FiredFlag {
     }
 
     #[inline]
-    #[allow(dead_code, reason = "used by UnsharedHook in Verus builds")]
-    pub(super) fn publish_first_and_claim<'a, T>(
-        &mut self,
-        slot: &'a ClaimCell<T>,
-        local: &mut LocalOrder,
-        Tracked(call): Tracked<&mut Call>,
-        Tracked(publisher): Tracked<&mut ViewSeen>,
-        Tracked(unshared): Tracked<UnsharedMode>,
-    ) -> ((guard, publication, attempted, failed, final_view, ticket, recorded, claim): FirstFireAttempt<'a, T>)
-        requires
-            old(self).base_wf(),
-            slot.intact(),
-            slot.occupant_owner() == Some(old(self).ledger().occupant_owner()),
-            old(self).ledger().call_is(*old(call), CallState::idle()),
-            unshared.instance_id() == old(self).ledger().id(),
-        ensures
-            final(self).wf(),
-            final(self).loc() == old(self).loc(),
-            final(self).initial() == old(self).initial(),
-            final(self).namespace() == old(self).namespace(),
-            final(self).ledger().id() == old(self).ledger().id(),
-            final(self).ledger().key() == old(self).ledger().key(),
-            final(self).ledger().registry() == old(self).ledger().registry(),
-            final(self).ledger().occupant_owner() == old(self).ledger().occupant_owner(),
-            forall|view: ThreadView| #[trigger] final(self).timestamp(view) == old(self).timestamp(view),
-            final(self).ledger().call_is(*final(call), CallState::busy(ticket@.element().0)),
-            claim@.instance_id() == final(self).ledger().id(),
-            claim@.value() == ticket@.element().0,
-            publication@.instance_id() == final(self).ledger().id(),
-            publication@.key() == ticket@.element().0,
-            final(self).advances_publication(publication@, old(publisher)@, final(publisher)@),
-            final(self).ledger().owns(ticket@),
-            ticket@.callbacks().is_empty(),
-            ticket@.ran().is_empty(),
-            ticket@.visit@.is_some() == guard.is_none(),
-            recorded@.instance_id() == final(self).ledger().registry(),
-            recorded@.element() == (ticket@.element().0, None),
-            ticket@.element().1 == Phase::Claiming,
-            publication@.value().occurred(),
-            publication@.value().execution() == euhedral_weak_memory::atomic_weak::full_fence::execution(),
-            attempted@.occurred(),
-            attempted@.execution() == publication@.value().execution(),
-            publication@.value().kind() == (EventKind::Write {
-                location: final(self).loc(), timestamp: final(self).initial() + 1, seq_cst: true,
-            }),
-            sequenced_before(publication@.value(), attempted@),
-            guard.is_some() ==> {
-                &&& guard.unwrap().active()
-                &&& guard.unwrap().custody_matches()
-                &&& guard.unwrap().ready(final_view@@)
-                &&& guard.unwrap().cell() == slot
-                &&& slot.valid(*guard.unwrap().payload_value())
-                &&& final(self).timestamp(guard.unwrap().claim_view()).is_some()
-                &&& final(self).initial() < final(self).timestamp(guard.unwrap().claim_view()).unwrap()
-            },
-            guard.is_none() == failed@.is_some(),
-            failed@.is_some() ==> slot.witnesses_failure(failed@.unwrap(), attempted@),
-            guard.is_none() ==> match attempted@.kind() {
-                EventKind::FailedCas { location, .. } => location == slot.location(),
-                _ => false,
-            },
-        opens_invariants [old(self).namespace(), slot.namespace()]
-        no_unwind
-    {
-        broadcast use group_view_history;
-        let (ticket, recorded, permit) = self.progress().begin_first_fire(Tracked(call), Tracked(&unshared));
-        let (publication, _publisher, claim, shared) =
-            self.publish_first(local, Tracked(&mut *publisher), Tracked(ticket.borrow()), permit, Tracked(unshared));
-        self.install_shared(shared);
-        let tracked mut view = *publisher;
-        let Tracked(mut ticket) = self.progress().advance(ticket, Ghost(Phase::Claiming));
-        let ghost published_view = view@;
-        let ghost entered = ticket;
-        proof { self.ledger().visit_custody(entered, entered.visit); }
-        let (guard, _claim, _claimer, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit));
-        proof {
-            self.ledger().visit_custody(entered, ticket.visit);
-            _publisher.get().agrees(_claimer.get());
-            if guard.is_some() {
-                let acquired = guard.unwrap().claim_view();
-                assert(acquired.contains(published_view));
-                self.inv@.constant().0.get_timestamp_monotonic(acquired, published_view);
-            }
-        }
-        (guard, publication, _claim, failed, Tracked(view), Tracked(ticket), recorded, claim)
-    }
-
-    #[inline]
     pub(super) fn recheck_and_retry<'a, T>(
         &self,
         slot: &'a ClaimCell<T>,
         guard: ClaimGuard<'a, T>,
         local: &mut LocalOrder,
         Tracked(initial_view): Tracked<ViewSeen>,
-        Tracked(ticket): Tracked<Pending>,
-        site: Tracked<ReleaseSite>,
+        (ticket, site): (Tracked<Pending>, Tracked<ReleaseSite>),
+        Tracked(access): Tracked<&mut Access<'_, T>>,
     ) -> ((fired, claimed, unlock, fence, read, retry, failed, final_view, pending, message, recorded, fire_claim): RetryResult<'a, T>)
         requires
             self.base_wf(),
-            slot.intact(),
+            slot.intact(), writing(self, slot, *old(access), guard.claim_timestamp()),
             slot.occupant_owner() == Some(self.ledger().occupant_owner()),
             guard.active(),
             guard.custody_matches(),
             guard.ready(initial_view@),
             guard.cell() == slot,
             slot.valid(*guard.payload_value()),
-            site@.site.element() == ticket.element().0,
-            slot.valid_site(ReleaseOwner::registration(ticket.element().0), Some(site@)),
-            slot.valid_release(*guard.payload_value(), Some(ReleaseOwner::registration(ticket.element().0))),
-            self.ledger().owns(ticket),
-            ticket.element().1 == Phase::Rechecking,
+            site@.site.element() == ticket@.element().0,
+            slot.valid_site(ReleaseOwner::registration(ticket@.element().0), Some(site@)),
+            slot.valid_release(*guard.payload_value(), Some(ReleaseOwner::registration(ticket@.element().0))),
+            self.ledger().owns(ticket@),
+            ticket@.element().1 == Phase::Rechecking,
         ensures
+            permitted(self, slot, *final(access)),
+            final(access).1.is_some() == old(access).1.is_some(),
+            old(access).1.is_some() ==> !fired && contents(*final(access)) == *guard.payload_value(),
             fire_claim@.is_some() == fired,
             fired ==> fire_claim@.unwrap().instance_id() == self.ledger().id(),
             self.ledger().owns(pending@),
-            pending@.element().0 == ticket.element().0,
-            pending@.callbacks() == ticket.callbacks(),
-            pending@.ran() == ticket.ran(),
+            pending@.element().0 == ticket@.element().0,
+            pending@.callbacks() == ticket@.callbacks(),
+            pending@.ran() == ticket@.ran(),
             pending@.visit@.is_some() == claimed.is_none(),
             pending@.element().1 == if fired { Phase::Retrying } else { Phase::Rechecking },
             slot.witnesses_release(message@, unlock@),
-            message@.element().owner == ReleaseOwner::registration(ticket.element().0),
+            message@.element().owner == ReleaseOwner::registration(ticket@.element().0),
             Some(recorded@.instance_id()) == slot.registry(),
-            recorded@.element() == (ticket.element().0, Some(message@.element())),
+            recorded@.element() == (ticket@.element().0, Some(message@.element())),
             message@.element().acquired == (guard.claim_timestamp(), guard.claim_view()),
             unlock@.occurred(),
             fence@.occurred(),
@@ -843,12 +753,18 @@ impl FiredFlag {
                 self.timestamp_monotone(guard.claim_view(), initial_view@);
             }
         }
-        let tracked mut ticket = ticket;
+        let Tracked(mut ticket) = ticket;
         let ghost holding = ticket;
         let (fired, unlock, fence, read, _rechecking, Tracked(mut view), message, recorded, Tracked(fire_claim)) = self.recheck_after_releasing(
-            guard, local, Tracked(initial_view), site, Tracked(&mut ticket.visit),
+            guard, local, Tracked(initial_view), site, Tracked(&mut ticket.visit), Tracked(&mut access.1),
         );
-        proof { self.ledger().visit_custody(holding, ticket.visit); }
+        proof {
+            self.ledger().visit_custody(holding, ticket.visit);
+            access.0 = view;
+            if fired && access.1.is_some() {
+                self.tracked_ledger().unshared_excludes_first_claim(access.2.tracked_unwrap(), fire_claim.tracked_borrow());
+            }
+        }
         if !fired {
             return (fired, None, unlock, fence, read, Ghost(None), Tracked(None), Tracked(view), Tracked(ticket), message, recorded, Tracked(fire_claim));
         }
@@ -856,7 +772,7 @@ impl FiredFlag {
         let ghost retry_view = view@;
         let ghost entered = ticket;
         proof { self.ledger().visit_custody(entered, entered.visit); }
-        let (claimed, _attempt, _claiming, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit));
+        let (claimed, _attempt, _claiming, failed) = slot.try_claim_visiting(local, Tracked(&mut view), Tracked(&mut ticket.visit), Tracked(&mut None), Tracked(None));
         proof {
             self.ledger().visit_custody(entered, ticket.visit);
             _rechecking.get().agrees(_claiming.get());

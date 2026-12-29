@@ -24,9 +24,9 @@ use super::live::{
     StagedNext, active_gen_valid, all_gen_fixed_map, consumer_valid, cycle_valid,
     epoch_authorizes_next_claim, epoch_reuse_valid, gen_end, gen_entry_valid,
     gen_entry_valid_fields, gen_fixed_map, gen_frozen, gen_intervals_valid, head_carries_vacated,
-    live_inv, logs_valid, mp_entry_right_monotonic, mp_entry_right_valid, observer_valid,
-    phase_valid, pub_valid, tail_views_monotone, tail_views_monotone_at, tail_views_valid,
-    witness_id, words_valid,
+    initial_epoch_limit, live_inv, logs_valid, mp_entry_right_monotonic, mp_entry_right_valid,
+    observer_valid, phase_valid, pub_valid, tail_views_monotone, tail_views_monotone_at,
+    tail_views_valid, witness_id, words_valid,
 };
 use super::observations::{self, GenLog, StartBound, TailRead};
 use super::{MpEpochHistory, MpTailHistory, ResizeClaim, TailReservation, tail_reservation};
@@ -303,6 +303,7 @@ proof fn commit_claim_gen_entries<T, S: SlotStorage<T>>(
         life.loaned_word == old_life.loaned_word,
         life.key == old_life.key,
         life.instance == old_life.instance,
+        life.consumed == old_life.consumed,
         life.end == end_pos / 2,
         end_pos % 2 == 0,
         life.frozen.is_none(),
@@ -716,9 +717,13 @@ pub(in crate::queues) proof fn commit_claim<T, S: SlotStorage<T>>(
                         &&& !(l.state(p) is Claimed)
                         &&& (l.records.contains_key(p) ==> S::item(l.records[p].0) == it)
                         &&& (p == l.consumed ==> (l.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (l.state(p) is Loaned ==> (l.messages[slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (l.state(p) is Published ==> {
                             let full = l.with_link_word(eg.link_point@);
                             &&& full.messages[slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
+                            &&& (pv.contains(msg.message)
+                                || (p == l.consumed && l.floor.contains(msg.message)))
                             &&& (
                                 (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == l.consumed
@@ -866,6 +871,107 @@ proof fn ticket_slot_matches(position: i64, ticket: int, slots: nat)
     lemma_mod_multiples_vanish(multiples, ticket, s);
 }
 
+/// Renewing the cached limit leaves each ticket covered by the tail
+/// observation that already justified its reservation.
+#[verifier::spinoff_prover]
+proof fn renew_keeps_generations<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior_state: LiveState<T, S>, state: LiveState<T, S>,
+    next: i64, event: UpdateData, new_pos: int,
+)
+    requires
+        live_inv(key, prior_state),
+        state == (LiveState { epoch: state.epoch, epochs: state.epochs, auth: state.auth, ..prior_state }),
+        prior_state.epochs@.positions().contains_key(event.load_timestamp),
+        store_insert_history(prior_state.epoch, state.epoch, next, event.load_timestamp + 1, event.store_message_view),
+        state.epochs@.installed() == prior_state.epochs@.installed(),
+        state.epochs@.positions() == prior_state.epochs@.positions().insert(event.load_timestamp + 1, new_pos),
+    ensures
+        forall |gx: nat| #[trigger] state.generations.contains_key(gx) ==> gen_entry_valid(key, state, gx),
+{
+    reveal(live_inv);
+    let prior_epochs = prior_state.epochs@;
+    let prior_epoch = prior_state.epoch;
+    let epochs_after = state.epochs@;
+    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
+        reveal(gen_entry_valid_fields);
+        assert(prior_state.generations.contains_key(gx));
+        assert(gen_entry_valid(key, prior_state, gx));
+        let eg = GenEntry::from_parts(state.generations[gx]);
+        if eg.life.is_some() {
+            let l = Life::from_parts(eg.life.unwrap());
+            assert forall |p: int| #[trigger] l.marks.contains_key(p) && Some(p) != l.frozen implies {
+                &&& l.marks[p]@.granted.contains(eg.fixed@.key.initial)
+                &&& exists |t: nat| #[trigger] state.tails@.positions().contains_key(t)
+                    && 2 * (p + 1) <= state.tails@.positions()[t]
+                    && view_covers_tail(
+                        state.tails@, state.tail, epochs_after, state.epoch, key.words.window() as int,
+                        l.marks[p]@.granted, t,
+                    )
+            } by {
+                let t = choose |t: nat| #[trigger] state.tails@.positions().contains_key(t)
+                    && 2 * (p + 1) <= state.tails@.positions()[t]
+                    && view_covers_tail(
+                        state.tails@, state.tail, prior_epochs, prior_epoch, key.words.window() as int,
+                        l.marks[p]@.granted, t,
+                    );
+                view_covers_tail_after_epoch_renew(
+                    state.tails@, state.tail, prior_epochs, prior_epoch, epochs_after, state.epoch,
+                    key.words.window() as int, l.marks[p]@.granted, t,
+                    next, event.load_timestamp, event.store_message_view, new_pos,
+                );
+                assert(state.tails@.positions().contains_key(t));
+            };
+        }
+    };
+}
+
+/// The new epoch carries the exact head acquired by the renewing producer.
+/// Older epochs keep their original head witnesses when the CAS inserts in a gap.
+#[verifier::spinoff_prover]
+proof fn renewal_preserves_head_credit<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior: LiveState<T, S>, state: LiveState<T, S>,
+    before: ThreadView, event: UpdateData, next: i64, evidence: TicketEvidence,
+)
+    requires
+        epoch_reuse_valid(key, prior),
+        state.phase_auth@.epoch_reuse_floor == prior.phase_auth@.epoch_reuse_floor,
+        state.head == prior.head,
+        evidence.recorded(HeadRight::from_parts(state.head).word(), before),
+        HeadRight::from_parts(state.head).positions().contains_key(evidence.observation().stamp),
+        event.store_message_view.contains(before),
+        store_insert_history(prior.epoch, state.epoch, next, event.load_timestamp + 1, event.store_message_view),
+        state.epochs@.positions() == prior.epochs@.positions().insert(
+            event.load_timestamp + 1,
+            HeadRight::from_parts(state.head).positions()[evidence.observation().stamp] + key.words.window(),
+        ),
+        prior.epochs@.valid(prior.epoch),
+    ensures epoch_reuse_valid(key, state),
+{
+    let head = HeadRight::from_parts(state.head);
+    let write = event.load_timestamp + 1;
+    let h = evidence.observation().stamp;
+    prior.epochs@.positions_cover(prior.epoch);
+    assert forall |e: nat| #[trigger] state.epochs@.positions().contains_key(e) implies {
+        state.epochs@.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)
+        || exists |j: nat| #[trigger] head.positions().contains_key(j)
+            && state.epochs@.positions()[e] <= head.positions()[j] + key.words.window()
+            && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(j))
+            && seen_by(head.word(), state.epoch.hist().thread_view(e), j)
+    } by {
+        if e != write {
+            assert(prior.epochs@.positions().contains_key(e));
+            assert(state.epoch.hist().thread_view(e) == prior.epoch.hist().thread_view(e));
+        } else {
+            head.word().get_timestamp_monotonic(event.store_message_view, before);
+            assert(seen_by(head.word(), event.store_message_view, h));
+            assert(evidence.observation().message == head.word().hist().thread_view(h));
+            ThreadView::contains_trans(before, evidence.observation().seen, evidence.observation().message);
+            ThreadView::contains_trans(event.store_message_view, before, head.word().hist().thread_view(h));
+            assert(state.epoch.hist().thread_view(e) == event.store_message_view);
+        }
+    };
+}
+
 /// Commits a successful epoch renewal CAS inside `mp_renew_shared` (0 budget spent).
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn commit_renew<T, S: SlotStorage<T>>(
@@ -990,63 +1096,14 @@ pub(in crate::queues) proof fn commit_renew<T, S: SlotStorage<T>>(
             state.consumer_auth@.gen_cover_stamp, next, event.load_timestamp, event.store_message_view, new_pos,
         );
     };
-    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, *state, gx) by {
-        reveal(gen_entry_valid_fields);
-        assert(prior_state.generations.contains_key(gx));
-        assert(gen_entry_valid(key, prior_state, gx));
-        let eg = GenEntry::from_parts(state.generations[gx]);
-        if eg.life.is_some() {
-            let l = Life::from_parts(eg.life.unwrap());
-            assert forall |p: int| #[trigger] l.marks.contains_key(p) && Some(p) != l.frozen implies {
-                &&& l.marks[p]@.granted.contains(eg.fixed@.key.initial)
-                &&& exists |t: nat| #[trigger] state.tails@.positions().contains_key(t)
-                    && 2 * (p + 1) <= state.tails@.positions()[t]
-                    && view_covers_tail(
-                        state.tails@, state.tail, epochs_after, state.epoch, key.words.window() as int,
-                        l.marks[p]@.granted, t,
-                    )
-            } by {
-                let t = choose |t: nat| #[trigger] state.tails@.positions().contains_key(t)
-                    && 2 * (p + 1) <= state.tails@.positions()[t]
-                    && view_covers_tail(
-                        state.tails@, state.tail, prior_epochs, prior_epoch, key.words.window() as int,
-                        l.marks[p]@.granted, t,
-                    );
-                view_covers_tail_after_epoch_renew(
-                    state.tails@, state.tail, prior_epochs, prior_epoch, epochs_after, state.epoch,
-                    key.words.window() as int, l.marks[p]@.granted, t,
-                    next, event.load_timestamp, event.store_message_view, new_pos,
-                );
-                assert(state.tails@.positions().contains_key(t));
-            };
-        }
-    };
+    renew_keeps_generations(key, prior_state, *state, next, event, new_pos);
     assert(gen_intervals_valid(state.generations));
     assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()));
     assert(active_gen_valid(key, *state));
     assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations));
-    assert(epoch_reuse_valid(key, *state)) by {
-        assert forall |e: nat| #[trigger] epochs_after.positions().contains_key(e) implies {
-            epochs_after.positions()[e] <= state.phase_auth@.epoch_reuse_floor + 2 * (key.slots as int - 1)
-            || exists |h: nat| #[trigger] head.positions().contains_key(h)
-                && epochs_after.positions()[e] <= head.positions()[h] + key.words.window()
-                && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h))
-        } by {
-            if e != write_stamp {
-                assert(prior_epochs.positions().contains_key(e));
-                assert(epoch_reuse_valid(key, prior_state));
-                assert(state.epoch.hist().thread_view(e) == prior_epoch.hist().thread_view(e));
-            } else {
-                assert(head.positions().contains_key(h_stamp));
-                assert(head_read.1@.0.observation().message == head.word().hist().thread_view(h_stamp));
-                ThreadView::contains_trans(
-                    event.store_message_view,
-                    head_read.1@.0.observation().seen,
-                    head.word().hist().thread_view(h_stamp),
-                );
-            }
-        };
-    };
+    ThreadView::contains_trans(after, event.intermediate_thread_view, before);
+    ThreadView::contains_trans(event.store_message_view, after, before);
+    renewal_preserves_head_credit(key, prior_state, *state, before, event, next, head_read.1@.0);
     assert(logs_valid(key, *state));
     assert(cycle_valid(key, *state));
     assert(observer_valid(key, *state));
@@ -1109,7 +1166,9 @@ proof fn commit_freeze_gen_entries<T, S: SlotStorage<T>>(
         life.loaned_word == old_life.loaned_word,
         life.key == old_life.key,
         life.instance == old_life.instance,
+        life.consumed == old_life.consumed,
         life.frozen == Some(l / 2),
+        GenEntry::from_parts(state.generations[g_old]).fixed@.key.first < l / 2,
         forall |p: int| #[trigger] life.marks.contains_key(p) && p != l / 2 ==>
             old_life.marks.contains_key(p) && life.marks[p] == old_life.marks[p],
     ensures
@@ -1187,6 +1246,19 @@ proof fn commit_freeze_gen_entries<T, S: SlotStorage<T>>(
             let next_after = GenEntry::from_parts(state.generations[lh.next_gen]);
             assert(next_after.fixed == next_before.fixed);
             assert(next_after.consumer_start == next_before.consumer_start);
+            // Freezing adds the terminal mark strictly after the first grant.
+            if lh.next_gen == g_old {
+                let first = next_before.fixed@.key.first;
+                assert(first < l / 2);
+                assert(old_life.marks.contains_key(first));
+                assert(life.marks.contains_key(first)) by {
+                    let full = life.with_link_word(Some(link_point));
+                    assert(full.valid());
+                    assert(full.key.first == first);
+                    assert(first < full.end);
+                };
+                assert(life.marks[first] == old_life.marks[first]);
+            }
             let next_f = next_before.fixed@;
             assert(prior_tail.hist().contains_timestamp(next_f.born_tail_stamp));
             assert(next_f.born_tail_stamp != write_stamp);
@@ -1308,9 +1380,13 @@ proof fn commit_freeze_aux_inv<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
+                            &&& (pv.contains(msg.message)
+                                || (p == lx.consumed && lx.floor.contains(msg.message)))
                             &&& (
                                 (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
@@ -1501,6 +1577,7 @@ proof fn commit_freeze_words_and_phase<T, S: SlotStorage<T>>(
         state.phase_auth@.link_published.is_none(),
         state.phase_auth@.epoch_reuse_floor == 2 * meta.key.first,
     ensures
+        meta.key.first < l / 2,
         words_valid(key, state),
         phase_valid(key, state),
         consumer_valid(key, state),
@@ -1547,7 +1624,7 @@ proof fn commit_freeze_words_and_phase<T, S: SlotStorage<T>>(
             }
         };
     };
-    assert(phase_valid(key, state)) by {
+    assert(phase_valid(key, state) && meta.key.first < l / 2) by {
         state.epoch.get_timestamp_monotonic(store_view, seen);
         state.epoch.get_timestamp_monotonic(seen, before);
         assert(state.epoch.get_timestamp(store_view) matches Some(ef) && epoch_stamp <= ef);
@@ -2231,6 +2308,7 @@ pub(in crate::queues) proof fn commit_install<T, S: SlotStorage<T>>(
     assert(active_gen_valid(key, *state));
     assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations));
     assert(epoch_reuse_valid(key, *state)) by {
+        reveal(initial_epoch_limit);
         let head = HeadRight::from_parts(state.head);
         assert(prior_state.phase_auth@.epoch_reuse_floor <= l);
         assert forall |e: nat| #[trigger] epochs_after.positions().contains_key(e) implies {
@@ -2238,6 +2316,7 @@ pub(in crate::queues) proof fn commit_install<T, S: SlotStorage<T>>(
             || exists |h: nat| #[trigger] head.positions().contains_key(h)
                 && epochs_after.positions()[e] <= head.positions()[h] + key.words.window()
                 && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h))
+                && seen_by(head.word(), state.epoch.hist().thread_view(e), h)
         } by {
             if e != write.timestamp {
                 assert(prior_epochs.positions().contains_key(e));
@@ -2485,6 +2564,148 @@ pub(in crate::queues) proof fn open_mp_link_state<T, S: SlotStorage<T>>(
     (link_word, staged_link, Ghost(vacant_stamp), Ghost(succ_snap), rest)
 }
 
+/// An earlier link still leads to the same successor and the same first reservation.
+/// Only the last generation publishes a new link.
+#[verifier::spinoff_prover]
+proof fn link_keeps_earlier_entry<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, before: LiveState<T, S>, after: LiveState<T, S>, g: nat,
+)
+    requires
+        gen_entry_valid(key, before, g),
+        before.staged_next.is_none(),
+        after.tail == before.tail,
+        after.tails == before.tails,
+        after.epoch == before.epoch,
+        after.epochs == before.epochs,
+        after.ledger == before.ledger,
+        after.consumer_auth == before.consumer_auth,
+        before.generations.contains_key(g),
+        after.generations.contains_key(g),
+        after.generations[g] == before.generations[g],
+        forall |next: nat| #[trigger] before.generations.contains_key(next) ==> {
+            let prior = GenEntry::from_parts(before.generations[next]);
+            let current = GenEntry::from_parts(after.generations[next]);
+            &&& after.generations.contains_key(next)
+            &&& current.fixed == prior.fixed
+            &&& current.consumer_start == prior.consumer_start
+            &&& current.life == prior.life
+        },
+    ensures gen_entry_valid(key, after, g),
+{
+    reveal(gen_entry_valid_fields);
+    let entry = GenEntry::from_parts(before.generations[g]);
+    if entry.link_handoff.is_some() {
+        let next = FrozenLinkHandoff::from_parts(entry.link_handoff.unwrap()).next_gen;
+        assert(before.generations.contains_key(next));
+        assert(after.generations.contains_key(next));
+    }
+}
+
+/// Only the tip generation's LINK changes. Its payloads, intervals and recorded tails remain valid.
+#[verifier::spinoff_prover]
+proof fn preserve_link_history<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior_state: LiveState<T, S>, state: LiveState<T, S>, old_gen: nat,
+)
+    requires
+        live_inv(key, prior_state),
+        old_gen == prior_state.ledger@.generation_at(prior_state.tails@.tip()),
+        prior_state.staged_next.is_none(),
+        state.tail == prior_state.tail,
+        state.tails == prior_state.tails,
+        state.epoch == prior_state.epoch,
+        state.epochs == prior_state.epochs,
+        state.consumer_auth == prior_state.consumer_auth,
+        state.ledger == prior_state.ledger,
+        state.pub_table == prior_state.pub_table,
+        state.pub_slots_map == prior_state.pub_slots_map,
+        state.generations.dom() =~= prior_state.generations.dom(),
+        prior_state.generations.contains_key(old_gen),
+        forall |i: nat| i != old_gen && prior_state.generations.contains_key(i) ==>
+            #[trigger] state.generations[i] == prior_state.generations[i],
+        ({
+            let before = GenEntry::from_parts(prior_state.generations[old_gen]);
+            let after = GenEntry::from_parts(state.generations[old_gen]);
+            &&& after.consumer_start == before.consumer_start
+            &&& after.life == before.life
+            &&& after.retired == before.retired
+            &&& after.fixed == before.fixed
+            &&& after.link_point == before.link_point
+            &&& after.successor == before.successor
+        }),
+    ensures
+        forall |gx: nat| gx != old_gen && #[trigger] state.generations.contains_key(gx)
+            ==> gen_entry_valid(key, state, gx),
+        gen_intervals_valid(state.generations),
+        pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()),
+        tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations),
+{
+    reveal(live_inv);
+    assert forall |next: nat| #[trigger] prior_state.generations.contains_key(next) implies {
+        let prior = GenEntry::from_parts(prior_state.generations[next]);
+        let current = GenEntry::from_parts(state.generations[next]);
+        &&& state.generations.contains_key(next)
+        &&& current.fixed == prior.fixed
+        &&& current.consumer_start == prior.consumer_start
+        &&& current.life == prior.life
+    } by {
+        if next != old_gen {
+            assert(state.generations[next] == prior_state.generations[next]);
+        }
+    };
+    assert forall |gx: nat| gx != old_gen && #[trigger] state.generations.contains_key(gx)
+        implies gen_entry_valid(key, state, gx) by {
+        assert(prior_state.generations.contains_key(gx));
+        link_keeps_earlier_entry(key, prior_state, state, gx);
+    };
+    assert(gen_intervals_valid(state.generations)) by {
+        reveal(gen_intervals_valid);
+        assert forall |g1: nat, g2: nat|
+            #[trigger] state.generations.contains_key(g1)
+            && #[trigger] state.generations.contains_key(g2)
+            && g1 < g2 implies {
+            let e1 = GenEntry::from_parts(state.generations[g1]);
+            let f1 = e1.fixed@;
+            let f2 = GenEntry::from_parts(state.generations[g2]).fixed@;
+            &&& gen_frozen(e1) matches Some(fr)
+            &&& f1.key.first < fr <= f2.key.first
+            &&& gen_end(e1) == fr + 1
+            &&& (e1.link_handoff matches Some(lh1) ==> FrozenLinkHandoff::from_parts(lh1).next_gen <= g2)
+        } by {
+            assert(prior_state.generations.contains_key(g1) && prior_state.generations.contains_key(g2));
+            assert(g2 <= old_gen) by {
+                reveal(gen_entry_valid_fields);
+                assert(gen_entry_valid(key, prior_state, g2));
+            };
+            assert(g1 != old_gen);
+            assert(state.generations[g1] == prior_state.generations[g1]);
+            assert(gen_intervals_valid(prior_state.generations));
+        };
+    };
+    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
+        reveal(pub_valid);
+        assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
+    };
+    assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations)) by {
+        reveal(tail_views_valid);
+        assert(tail_views_valid(key, prior_state.tail, prior_state.tails@, prior_state.ledger@, prior_state.generations));
+        assert forall |s: nat| #[trigger] state.tails@.positions().contains_key(s)
+            && state.tail.hist().value(s) & RESIZING == 0 implies {
+            let gs = state.ledger@.generation_at(s);
+            let eg = GenEntry::from_parts(state.generations[gs]);
+            &&& state.ledger@.has_tail(s)
+            &&& state.generations.contains_key(gs)
+            &&& (gs == key.first_gen || state.tail.hist().thread_view(s).contains(eg.fixed@.key.initial))
+            &&& (gs == key.first_gen || eg.successor.is_none()
+                || (eg.successor.unwrap().get_timestamp(state.tail.hist().thread_view(s)) matches Some(f)
+                    && eg.fixed@.successor_empty <= f))
+        } by {
+            let gs = state.ledger@.generation_at(s);
+            assert(GenEntry::from_parts(state.generations[gs]).fixed == GenEntry::from_parts(prior_state.generations[gs]).fixed);
+            assert(GenEntry::from_parts(state.generations[gs]).successor == GenEntry::from_parts(prior_state.generations[gs]).successor);
+        };
+    };
+}
+
 /// Commits the atomic LINK Release store inside `Publisher::publish_mp_link`, installing
 /// `FrozenLinkHandoff` on `g_old` and staging `g_new` in `state.staged_next`.
 #[verifier::spinoff_prover]
@@ -2623,89 +2844,28 @@ pub(in crate::queues) proof fn commit_publish_mp_link<T, S: SlotStorage<T>>(
         assert(prior_state.generations.contains_key(c.gen_stamp));
         assert(c.gen_stamp <= old_gen);
     };
-    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
+    preserve_link_history(key, prior_state, state, old_gen);
+    assert(gen_entry_valid(key, state, old_gen)) by {
         reveal(gen_entry_valid_fields);
-        assert(prior_state.generations.contains_key(gx));
-        assert(gen_entry_valid(key, prior_state, gx));
-        if gx == old_gen {
-            let old_life = Life::from_parts(old_entry_before.life.unwrap());
-            let full_old = old_life.with_link_word(Some(link_point));
-            assert(full_old.valid());
-            full_old.key.index_is_mod(l / 2);
-            full_old.slot_words(full_old.key.index(l / 2));
-            assert(link_word.loc() == old_meta.key.cells[old_meta.key.index(l / 2) as int]);
-            assert(GenEntry::from_parts(state.generations[old_gen]) == old_entry);
-            assert(FrozenLinkHandoff::from_parts(old_entry.link_handoff.unwrap()) == lh);
-            assert(StagedNext::from_parts(state.staged_next.unwrap()) == sn);
-            assert(!state.generations.contains_key(new_gen));
-            assert(2 * (l / 2) == l);
-            assert(prior_state.tail.hist().value((tip - 1) as nat) & RESIZING == 0);
-            assert(meta_new.born_tail_stamp == tip + 1);
-            assert(store_insert_history(
-                link_point, link_word, publication.marker(), publication.receipt().timestamp, pub_msg,
-            ));
-        } else {
-            let e_gx = GenEntry::from_parts(state.generations[gx]);
-            assert(e_gx == GenEntry::from_parts(prior_state.generations[gx]));
-            if e_gx.link_handoff.is_some() {
-                let lh_gx = FrozenLinkHandoff::from_parts(e_gx.link_handoff.unwrap());
-                assert(prior_state.generations.contains_key(lh_gx.next_gen));
-                assert(state.generations.contains_key(lh_gx.next_gen));
-                assert(GenEntry::from_parts(state.generations[lh_gx.next_gen]).fixed
-                    == GenEntry::from_parts(prior_state.generations[lh_gx.next_gen]).fixed);
-                assert(GenEntry::from_parts(state.generations[lh_gx.next_gen]).consumer_start
-                    == GenEntry::from_parts(prior_state.generations[lh_gx.next_gen]).consumer_start);
-            }
-        }
-    };
-    assert(gen_intervals_valid(state.generations)) by {
-        reveal(gen_intervals_valid);
-        assert forall |g1: nat, g2: nat|
-            #[trigger] state.generations.contains_key(g1)
-            && #[trigger] state.generations.contains_key(g2)
-            && g1 < g2 implies {
-            let e1 = GenEntry::from_parts(state.generations[g1]);
-            let f1 = e1.fixed@;
-            let f2 = GenEntry::from_parts(state.generations[g2]).fixed@;
-            &&& gen_frozen(e1) matches Some(fr)
-            &&& f1.key.first < fr <= f2.key.first
-            &&& gen_end(e1) == fr + 1
-            &&& (e1.link_handoff matches Some(lh1) ==> FrozenLinkHandoff::from_parts(lh1).next_gen <= g2)
-        } by {
-            assert(prior_state.generations.contains_key(g1) && prior_state.generations.contains_key(g2));
-            assert(g2 <= old_gen) by {
-                reveal(gen_entry_valid_fields);
-                assert(gen_entry_valid(key, prior_state, g2));
-            };
-            assert(g1 != old_gen);
-            assert(state.generations[g1] == prior_state.generations[g1]);
-            assert(gen_intervals_valid(prior_state.generations));
-        };
-    };
-    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
-        reveal(pub_valid);
-        assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
+        assert(gen_entry_valid(key, prior_state, old_gen));
+        let old_life = Life::from_parts(old_entry_before.life.unwrap());
+        let full_old = old_life.with_link_word(Some(link_point));
+        assert(full_old.valid());
+        full_old.key.index_is_mod(l / 2);
+        full_old.slot_words(full_old.key.index(l / 2));
+        assert(link_word.loc() == old_meta.key.cells[old_meta.key.index(l / 2) as int]);
+        assert(GenEntry::from_parts(state.generations[old_gen]) == old_entry);
+        assert(FrozenLinkHandoff::from_parts(old_entry.link_handoff.unwrap()) == lh);
+        assert(StagedNext::from_parts(state.staged_next.unwrap()) == sn);
+        assert(!state.generations.contains_key(new_gen));
+        assert(2 * (l / 2) == l);
+        assert(prior_state.tail.hist().value((tip - 1) as nat) & RESIZING == 0);
+        assert(meta_new.born_tail_stamp == tip + 1);
+        assert(store_insert_history(
+            link_point, link_word, publication.marker(), publication.receipt().timestamp, pub_msg,
+        ));
     };
     assert(active_gen_valid(key, state));
-    assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations)) by {
-        reveal(tail_views_valid);
-        assert(tail_views_valid(key, prior_state.tail, prior_state.tails@, prior_state.ledger@, prior_state.generations));
-        assert forall |s: nat| #[trigger] state.tails@.positions().contains_key(s)
-            && state.tail.hist().value(s) & RESIZING == 0 implies {
-            let gs = state.ledger@.generation_at(s);
-            let eg = GenEntry::from_parts(state.generations[gs]);
-            &&& state.ledger@.has_tail(s)
-            &&& state.generations.contains_key(gs)
-            &&& (gs == key.first_gen || state.tail.hist().thread_view(s).contains(eg.fixed@.key.initial))
-            &&& (gs == key.first_gen || eg.successor.is_none()
-                || (eg.successor.unwrap().get_timestamp(state.tail.hist().thread_view(s)) matches Some(f)
-                    && eg.fixed@.successor_empty <= f))
-        } by {
-            let gs = state.ledger@.generation_at(s);
-            assert(GenEntry::from_parts(state.generations[gs]).fixed == GenEntry::from_parts(prior_state.generations[gs]).fixed);
-            assert(GenEntry::from_parts(state.generations[gs]).successor == GenEntry::from_parts(prior_state.generations[gs]).successor);
-        };
-    };
     assert(epoch_reuse_valid(key, state));
     assert(logs_valid(key, state));
     assert(cycle_valid(key, state));
@@ -2910,6 +3070,12 @@ proof fn commit_finish_gen_entry_old<T, S: SlotStorage<T>>(
         GenEntry::from_parts(state.generations[g_new]).fixed
             == StagedNext::from_parts(prior_state.staged_next.unwrap()).fixed,
         GenEntry::from_parts(state.generations[g_new]).fixed@.born_tail_stamp == write_stamp,
+        GenEntry::from_parts(state.generations[g_new]).life matches Some(lp) && {
+            let life = Life::from_parts(lp);
+            &&& life.marks.contains_key(l / 2)
+            &&& life.marks[l / 2]@.granted.contains(link_msg_view)
+        },
+        GenEntry::from_parts(state.generations[g_new]).fixed@.key.first == l / 2,
         GenEntry::from_parts(state.generations[g_new]).consumer_start
             == StagedNext::from_parts(prior_state.staged_next.unwrap()).consumer_start,
         state.staged_next.is_none(),
@@ -3144,6 +3310,7 @@ proof fn commit_finish_gen_entries<T, S: SlotStorage<T>>(
                 before, seen_view, store_view, installed_view, life_new, meta_new, succ_new, consumer_start_new,
             );
         } else {
+            ThreadView::contains_trans(seen_view, before, link_msg_view);
             commit_finish_gen_entry_old(
                 key, prior_state, state, gx, g_old, g_new, l, next_val, tail_stamp, write_stamp,
                 before, store_view, link_msg_view,
@@ -3264,9 +3431,13 @@ proof fn commit_finish_intervals_and_pub<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
+                            &&& (pv.contains(msg.message)
+                                || (p == lx.consumed && lx.floor.contains(msg.message)))
                             &&& (
                                 (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed
@@ -3381,6 +3552,7 @@ pub(in crate::queues) proof fn commit_finish<T, S: SlotStorage<T>>(
         observations::issued(out.1, key.tail_reads),
         out.1.1@.0.observation().seen == seen@,
         out.1.1@.1 == claim.sample().logical_tail + RESIZING,
+        observations::reopened(out.1),
         old(witness).is_some() ==> final(witness).unwrap()@ == final(state).snapshot(key),
 {
     reveal(live_inv);
@@ -3685,6 +3857,7 @@ pub(in crate::queues) proof fn commit_finish<T, S: SlotStorage<T>>(
     let tracked end_read = observations::register_word(
         &mut state.tail_reads, &state.tail_reads_inst, state.tail, progress.positions(), freeze_ev,
     );
+    observations::record_reopening(end_read, state.tail);
     assert(logs_valid(key, *state));
     assert(cycle_valid(key, *state));
     assert(observer_valid(key, *state));
@@ -3863,16 +4036,20 @@ pub(in crate::queues) proof fn commit_head_release<T, S: SlotStorage<T>>(
     assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations));
     assert(epoch_reuse_valid(key, *state)) by {
         assert forall |e: nat| #[trigger] state.epochs@.positions().contains_key(e) implies {
-            state.epochs@.positions()[e] <= state.phase_auth@.epoch_reuse_floor + 2 * (key.slots as int - 1)
+            state.epochs@.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)
             || exists |h: nat| #[trigger] head_after.positions().contains_key(h)
                 && state.epochs@.positions()[e] <= head_after.positions()[h] + key.words.window()
                 && state.epoch.hist().thread_view(e).contains(head_after.word().hist().thread_view(h))
+                && seen_by(head_after.word(), state.epoch.hist().thread_view(e), h)
         } by {
             assert(epoch_reuse_valid(key, prior_state));
-            if !(state.epochs@.positions()[e] <= state.phase_auth@.epoch_reuse_floor + 2 * (key.slots as int - 1)) {
+            if !(state.epochs@.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)) {
                 let h = choose |h: nat| #[trigger] prior_head.positions().contains_key(h)
                     && state.epochs@.positions()[e] <= prior_head.positions()[h] + key.words.window()
-                    && state.epoch.hist().thread_view(e).contains(prior_head.word().hist().thread_view(h));
+                    && state.epoch.hist().thread_view(e).contains(prior_head.word().hist().thread_view(h))
+                    && seen_by(prior_head.word(), state.epoch.hist().thread_view(e), h);
+                prior_head.word().get_timestamp_loc(head_after.word(), state.epoch.hist().thread_view(e));
+                assert(seen_by(head_after.word(), state.epoch.hist().thread_view(e), h));
                 assert(head_after.positions().contains_key(h));
                 assert(head_after.word().hist().thread_view(h) == prior_head.word().hist().thread_view(h));
             }
@@ -3965,9 +4142,13 @@ proof fn commit_lend_slot_pub_valid<T, S: SlotStorage<T>>(
                     &&& !(lx.state(p) is Claimed)
                     &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                     &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                    &&& (lx.state(p) is Loaned ==> (lx.messages[slot] matches Some(msg) && msg.message.contains(pv)))
                     &&& (lx.state(p) is Published ==> {
                         let full = lx.with_link_word(eg.link_point@);
                         &&& full.messages[slot] matches Some(msg)
+                        &&& msg.message.contains(pv)
+                        &&& (pv.contains(msg.message)
+                            || (p == lx.consumed && lx.floor.contains(msg.message)))
                         &&& (
                             (full.all_points()[slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                             || (p == lx.consumed
@@ -4208,6 +4389,198 @@ pub(in crate::queues) proof fn commit_lend_slot<T, S: SlotStorage<T>>(
     cov
 }
 
+/// A successful take removes one loan and leaves every other publication intact.
+pub(in crate::queues) open spec fn retires_loaned_slot<T, S: SlotStorage<T>>(
+    prior_state: LiveState<T, S>, state: LiveState<T, S>, g: nat,
+    before_life: LiveSlots<T, S>, after_life: LiveSlots<T, S>, cover_view: ThreadView,
+) -> bool {
+    let old_e = GenEntry::from_parts(prior_state.generations[g]);
+    let new_e = GenEntry::from_parts(state.generations[g]);
+    let lp = old_e.link_point@;
+    let slot = before_life.key.index(before_life.consumed);
+    &&& old_e.life.is_some()
+    &&& new_e.life.is_some()
+    &&& before_life == Life::from_parts(old_e.life.unwrap())
+    &&& after_life == Life::from_parts(new_e.life.unwrap())
+    &&& state == (LiveState { generations: state.generations, ..prior_state })
+    &&& state.generations =~= prior_state.generations.insert(g, (
+        (old_e.fixed, old_e.instance),
+        (((Some(after_life.spec_pack()), None), (old_e.link_point, old_e.link_word)),
+            (old_e.successor, (old_e.consumer_start, old_e.link_handoff))),
+    ))
+    &&& after_life.valid_with_link(lp)
+    &&& before_life.loaned_word.is_none()
+    &&& after_life.loaned_word.is_none()
+    &&& after_life.key == before_life.key
+    &&& after_life.instance == before_life.instance
+    &&& after_life.consumed == before_life.consumed + 1
+    &&& after_life.end == before_life.end
+    &&& after_life.frozen == before_life.frozen
+    &&& after_life.records == before_life.records
+    &&& after_life.vacated == before_life.vacated.insert(
+        slot,
+        crate::queues::verus::growing_physical::life::Vacated { ticket: before_life.consumed, seen: after_life.floor },
+    )
+    &&& after_life.marks.dom() == before_life.marks.dom()
+    &&& before_life.marks.contains_key(before_life.consumed)
+    &&& before_life.state(before_life.consumed) is Loaned
+    &&& cover_view.contains(before_life.marks[before_life.consumed]@.granted)
+    &&& Some(before_life.consumed) != before_life.frozen
+    &&& after_life.state(before_life.consumed) is Retired
+    &&& after_life.reader@.lent.is_none()
+    &&& after_life.marks[before_life.consumed].id() == before_life.marks[before_life.consumed].id()
+    &&& after_life.marks[before_life.consumed]@.granted == before_life.marks[before_life.consumed]@.granted
+    &&& forall |p: int| before_life.marks.contains_key(p) && p != before_life.consumed ==>
+        #[trigger] after_life.marks[p] == before_life.marks[p]
+    &&& forall |i: usize| i < before_life.key.slots() && i != slot ==>
+        #[trigger] after_life.with_link_word(lp).all_points()[i]
+            == before_life.with_link_word(lp).all_points()[i]
+        && after_life.with_link_word(lp).messages[i]
+            == before_life.with_link_word(lp).messages[i]
+}
+
+#[verifier::spinoff_prover]
+proof fn retire_loaned_slot_publications<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior_state: LiveState<T, S>, state: LiveState<T, S>, g: nat,
+    before_life: LiveSlots<T, S>, after_life: LiveSlots<T, S>, cover_view: ThreadView,
+)
+    requires
+        live_inv(key, prior_state),
+        prior_state.generations.contains_key(g), g == prior_state.consumer_auth@.gen_stamp,
+        retires_loaned_slot(prior_state, state, g, before_life, after_life, cover_view),
+    ensures
+        pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()),
+{
+    reveal(live_inv);
+    after_life.from_parts_spec_pack();
+    assert(state.generations.dom() =~= prior_state.generations.dom());
+    let old_e = GenEntry::from_parts(prior_state.generations[g]);
+    assert(before_life.key.slots() == old_e.fixed@.key.slots()) by {
+        reveal(gen_entry_valid_fields);
+        assert(gen_entry_valid(key, prior_state, g));
+    };
+    let pos = before_life.consumed;
+    let slot = before_life.key.index(pos);
+    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
+        reveal(pub_valid);
+        assert forall |p: int| #[trigger] state.pub_table@.contains_key(p) implies {
+            let (gp, mid, it, pv) = state.pub_table@[p];
+            &&& 0 <= p
+            &&& state.pub_slots_map.value().contains_key(p)
+            &&& state.pub_slots_map.value()[p] == (gp, mid)
+            &&& state.generations.contains_key(gp)
+            &&& ({
+                let eg = GenEntry::from_parts(state.generations[gp]);
+                let p_slot = eg.fixed@.key.index(p);
+                match (eg.life, eg.retired) {
+                    (Some(lp), None) => {
+                        let lx = Life::from_parts(lp);
+                        &&& eg.fixed@.key.first <= p < lx.end
+                        &&& (lx.frozen matches Some(fr) ==> p < fr)
+                        &&& lx.marks.contains_key(p)
+                        &&& lx.marks[p].id() == mid
+                        &&& pv.contains(lx.marks[p]@.granted)
+                        &&& !(lx.state(p) is Claimed)
+                        &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
+                        &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
+                        &&& (lx.state(p) is Published ==> {
+                            let full = lx.with_link_word(eg.link_point@);
+                            &&& full.messages[p_slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
+                            &&& (pv.contains(msg.message)
+                                || (p == lx.consumed && lx.floor.contains(msg.message)))
+                            &&& (
+                                (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
+                                || (p == lx.consumed
+                                    && (full.all_points()[p_slot].get_timestamp(lx.floor) matches Some(f)
+                                        && msg.stamp <= f))
+                            )
+                        })
+                    },
+                    (None, Some(rp)) => {
+                        let ret = RetiredLife::from_parts(rp);
+                        &&& eg.fixed@.key.first <= p < ret.frozen
+                        &&& ret.marks.contains_key(p)
+                        &&& ret.marks[p].id() == mid
+                        &&& pv.contains(ret.marks[p]@.granted)
+                    },
+                    _ => false,
+                }
+            })
+        } by {
+            assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
+            let (gp, _, _, _) = state.pub_table@[p];
+            if gp == g {
+                assert(before_life.marks.contains_key(p));
+                if p != pos {
+                    assert(after_life.marks[p] == before_life.marks[p]);
+                    if after_life.state(p) is Published {
+                        let lp = GenEntry::from_parts(state.generations[g]).link_point@;
+                        assert(before_life.valid_with_link(lp)) by {
+                            reveal(gen_entry_valid_fields);
+                            assert(gen_entry_valid(key, prior_state, g));
+                        };
+                        let full_before = before_life.with_link_word(lp);
+                        assert(full_before.valid());
+                        assert(full_before.live(p) && full_before.live(pos));
+                        let p_slot = before_life.key.index(p);
+                        before_life.key.index_is_mod(p);
+                        if p_slot == slot {
+                            full_before.key.same_slot_same_position(p, pos);
+                            assert(false);
+                        }
+                        assert(p_slot != slot);
+                        let full_after = after_life.with_link_word(lp);
+                        let old_msg = full_before.messages[p_slot].unwrap();
+                        let released = prior_state.pub_table@[p].3;
+                        assert(old_e.fixed@.key.index(p) == p_slot);
+                        assert(prior_state.pub_table@.contains_key(p));
+                        assert(before_life.state(p) is Published);
+                        assert(released.contains(old_msg.message));
+                        assert(full_after.all_points()[p_slot] == full_before.all_points()[p_slot]);
+                        assert(full_after.messages[p_slot] == full_before.messages[p_slot]);
+                        assert(full_before.all_points()[p_slot].get_timestamp(released) matches Some(f) && old_msg.stamp <= f);
+                    }
+                } else {
+                    assert(after_life.state(pos) is Retired);
+                }
+            }
+        };
+        assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies {
+            let eg = GenEntry::from_parts(state.generations[gx]);
+            eg.life matches Some(lp) ==> {
+                let lx = Life::from_parts(lp);
+                forall |p: int| #[trigger] lx.marks.contains_key(p)
+                    && !(lx.state(p) is Claimed)
+                    && Some(p) != lx.frozen
+                    ==> state.pub_table@.contains_key(p)
+            }
+        } by {
+            assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
+            assert(prior_state.generations.contains_key(gx));
+            if gx == g {
+                assert forall |p: int| #[trigger] after_life.marks.contains_key(p)
+                    && !(after_life.state(p) is Claimed)
+                    && Some(p) != after_life.frozen
+                    implies state.pub_table@.contains_key(p) by {
+                    assert(before_life.marks.contains_key(p));
+                    if p != pos {
+                        assert(after_life.marks[p] == before_life.marks[p]);
+                    } else {
+                        assert(before_life.valid_with_link(GenEntry::from_parts(prior_state.generations[g]).link_point@)) by {
+                            reveal(gen_entry_valid_fields);
+                            assert(gen_entry_valid(key, prior_state, g));
+                        };
+                        assert(!(before_life.state(pos) is Claimed));
+                    }
+                    assert(prior_state.pub_table@.contains_key(p));
+                };
+            }
+        };
+    };
+}
+
 /// Commits taking and retiring the consumer's loaned slot (`Loaned -> Taken -> Retired`) inside
 /// `mp_consume_slot_shared`, advancing `consumer_auth@.{gen_consumed, gen_vacated, gen_cover_*}`.
 #[verifier::spinoff_prover]
@@ -4228,51 +4601,7 @@ pub(in crate::queues) proof fn commit_retire_slot<T, S: SlotStorage<T>>(
         prior_state.generations.contains_key(g),
         old(state).generations.contains_key(g),
         g == prior_state.consumer_auth@.gen_stamp,
-        ({
-            let old_e = GenEntry::from_parts(prior_state.generations[g]);
-            let new_e = GenEntry::from_parts(old(state).generations[g]);
-            let lp = old_e.link_point@;
-            let slot = before_life.key.index(before_life.consumed);
-            &&& old_e.life.is_some()
-            &&& new_e.life.is_some()
-            &&& before_life == Life::from_parts(old_e.life.unwrap())
-            &&& after_life == Life::from_parts(new_e.life.unwrap())
-            &&& *old(state) == (LiveState { generations: old(state).generations, ..prior_state })
-            &&& old(state).generations =~= prior_state.generations.insert(g, (
-                (old_e.fixed, old_e.instance),
-                (((Some(after_life.spec_pack()), None), (old_e.link_point, old_e.link_word)),
-                    (old_e.successor, (old_e.consumer_start, old_e.link_handoff))),
-            ))
-            &&& after_life.valid_with_link(lp)
-            &&& before_life.loaned_word.is_none()
-            &&& after_life.loaned_word.is_none()
-            &&& after_life.key == before_life.key
-            &&& after_life.instance == before_life.instance
-            &&& after_life.consumed == before_life.consumed + 1
-            &&& after_life.end == before_life.end
-            &&& after_life.frozen == before_life.frozen
-            &&& after_life.records == before_life.records
-            &&& after_life.vacated == before_life.vacated.insert(
-                slot,
-                crate::queues::verus::growing_physical::life::Vacated { ticket: before_life.consumed, seen: after_life.floor },
-            )
-            &&& after_life.marks.dom() == before_life.marks.dom()
-            &&& before_life.marks.contains_key(before_life.consumed)
-            &&& before_life.state(before_life.consumed) is Loaned
-            &&& cover_view.contains(before_life.marks[before_life.consumed]@.granted)
-            &&& Some(before_life.consumed) != before_life.frozen
-            &&& after_life.state(before_life.consumed) is Retired
-            &&& after_life.reader@.lent.is_none()
-            &&& after_life.marks[before_life.consumed].id() == before_life.marks[before_life.consumed].id()
-            &&& after_life.marks[before_life.consumed]@.granted == before_life.marks[before_life.consumed]@.granted
-            &&& forall |p: int| before_life.marks.contains_key(p) && p != before_life.consumed ==>
-                #[trigger] after_life.marks[p] == before_life.marks[p]
-            &&& forall |i: usize| i < before_life.key.slots() && i != slot ==>
-                #[trigger] after_life.with_link_word(lp).all_points()[i]
-                    == before_life.with_link_word(lp).all_points()[i]
-                && after_life.with_link_word(lp).messages[i]
-                    == before_life.with_link_word(lp).messages[i]
-        }),
+        retires_loaned_slot(prior_state, *old(state), g, before_life, after_life, cover_view),
     ensures
         live_inv(key, *final(state)),
         final(consumer_tok).id() == key.consumer_id,
@@ -4281,6 +4610,16 @@ pub(in crate::queues) proof fn commit_retire_slot<T, S: SlotStorage<T>>(
         final(consumer_tok)@.head_view == old(consumer_tok)@.head_view,
         final(consumer_tok)@.gen_stamp == old(consumer_tok)@.gen_stamp,
         final(consumer_tok)@.gen_consumed == before_life.consumed + 1,
+        final(state).pub_table == prior_state.pub_table,
+        final(state).consumer_auth@.gen_consumed == prior_state.consumer_auth@.gen_consumed + 1,
+        prior_state.pub_table@[before_life.consumed].0 == g,
+        prior_state.pub_table@[before_life.consumed].1 == before_life.marks[before_life.consumed].id(),
+        before_life.reader@.lent matches Some(record) ==>
+            prior_state.pub_table@[before_life.consumed].2 == S::item(record.0),
+        super::fifo::removals(final(state).pub_table@, final(state).consumer_auth@.gen_consumed)
+            == super::fifo::removals(prior_state.pub_table@, prior_state.consumer_auth@.gen_consumed).push(
+                super::fifo::entry(prior_state.pub_table@, before_life.consumed),
+            ),
         final(consumer_tok)@.gen_vacated == after_life.vacated,
         final(consumer_tok)@.gen_cover_view == cover_view,
         !final(consumer_tok)@.word_loaned,
@@ -4288,9 +4627,12 @@ pub(in crate::queues) proof fn commit_retire_slot<T, S: SlotStorage<T>>(
 {
     reveal(live_inv);
     after_life.from_parts_spec_pack();
+    retire_loaned_slot_publications(key, prior_state, *state, g, before_life, after_life, cover_view);
     state.consumer_auth.agree(consumer_tok);
     let ghost prior_c = prior_state.consumer_auth@;
     let ghost pos = before_life.consumed;
+    super::live::retiring_publication(key, prior_state, g, before_life);
+    super::fifo::remove(prior_state.pub_table@, pos);
     let ghost slot = before_life.key.index(pos);
     assert((exists |t: nat| #[trigger] prior_state.tails@.positions().contains_key(t)
         && 2 * (pos + 1) <= prior_state.tails@.positions()[t]
@@ -4384,110 +4726,7 @@ pub(in crate::queues) proof fn commit_retire_slot<T, S: SlotStorage<T>>(
             assert(gen_intervals_valid(prior_state.generations));
         };
     };
-    assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by {
-        reveal(pub_valid);
-        assert forall |p: int| #[trigger] state.pub_table@.contains_key(p) implies {
-            let (gp, mid, it, pv) = state.pub_table@[p];
-            &&& 0 <= p
-            &&& state.pub_slots_map.value().contains_key(p)
-            &&& state.pub_slots_map.value()[p] == (gp, mid)
-            &&& state.generations.contains_key(gp)
-            &&& ({
-                let eg = GenEntry::from_parts(state.generations[gp]);
-                let p_slot = eg.fixed@.key.index(p);
-                match (eg.life, eg.retired) {
-                    (Some(lp), None) => {
-                        let lx = Life::from_parts(lp);
-                        &&& eg.fixed@.key.first <= p < lx.end
-                        &&& (lx.frozen matches Some(fr) ==> p < fr)
-                        &&& lx.marks.contains_key(p)
-                        &&& lx.marks[p].id() == mid
-                        &&& pv.contains(lx.marks[p]@.granted)
-                        &&& !(lx.state(p) is Claimed)
-                        &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
-                        &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
-                        &&& (lx.state(p) is Published ==> {
-                            let full = lx.with_link_word(eg.link_point@);
-                            &&& full.messages[p_slot] matches Some(msg)
-                            &&& (
-                                (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
-                                || (p == lx.consumed
-                                    && (full.all_points()[p_slot].get_timestamp(lx.floor) matches Some(f)
-                                        && msg.stamp <= f))
-                            )
-                        })
-                    },
-                    (None, Some(rp)) => {
-                        let ret = RetiredLife::from_parts(rp);
-                        &&& eg.fixed@.key.first <= p < ret.frozen
-                        &&& ret.marks.contains_key(p)
-                        &&& ret.marks[p].id() == mid
-                        &&& pv.contains(ret.marks[p]@.granted)
-                    },
-                    _ => false,
-                }
-            })
-        } by {
-            assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
-            let (gp, _, _, _) = state.pub_table@[p];
-            if gp == g {
-                assert(before_life.marks.contains_key(p));
-                if p != pos {
-                    assert(after_life.marks[p] == before_life.marks[p]);
-                    if after_life.state(p) is Published {
-                        let lp = GenEntry::from_parts(state.generations[g]).link_point@;
-                        assert(before_life.valid_with_link(lp)) by {
-                            reveal(gen_entry_valid_fields);
-                            assert(gen_entry_valid(key, prior_state, g));
-                        };
-                        let full_before = before_life.with_link_word(lp);
-                        assert(full_before.valid());
-                        assert(full_before.live(p) && full_before.live(pos));
-                        let p_slot = before_life.key.index(p);
-                        before_life.key.index_is_mod(p);
-                        if p_slot == slot {
-                            full_before.key.same_slot_same_position(p, pos);
-                            assert(false);
-                        }
-                        assert(p_slot != slot);
-                    }
-                } else {
-                    assert(after_life.state(pos) is Retired);
-                }
-            }
-        };
-        assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies {
-            let eg = GenEntry::from_parts(state.generations[gx]);
-            eg.life matches Some(lp) ==> {
-                let lx = Life::from_parts(lp);
-                forall |p: int| #[trigger] lx.marks.contains_key(p)
-                    && !(lx.state(p) is Claimed)
-                    && Some(p) != lx.frozen
-                    ==> state.pub_table@.contains_key(p)
-            }
-        } by {
-            assert(pub_valid(key, prior_state.generations, prior_state.pub_table@, prior_state.pub_slots_map.value()));
-            assert(prior_state.generations.contains_key(gx));
-            if gx == g {
-                assert forall |p: int| #[trigger] after_life.marks.contains_key(p)
-                    && !(after_life.state(p) is Claimed)
-                    && Some(p) != after_life.frozen
-                    implies state.pub_table@.contains_key(p) by {
-                    assert(before_life.marks.contains_key(p));
-                    if p != pos {
-                        assert(after_life.marks[p] == before_life.marks[p]);
-                    } else {
-                        assert(before_life.valid_with_link(GenEntry::from_parts(prior_state.generations[g]).link_point@)) by {
-                            reveal(gen_entry_valid_fields);
-                            assert(gen_entry_valid(key, prior_state, g));
-                        };
-                        assert(!(before_life.state(pos) is Claimed));
-                    }
-                    assert(prior_state.pub_table@.contains_key(p));
-                };
-            }
-        };
-    };
+
     assert(active_gen_valid(key, *state)) by {
         let active_g = state.ledger@.generation_at(state.tails@.tip());
         if state.tail.hist().value(state.tails@.tip()) & RESIZING == 0 && active_g == g {
@@ -4755,9 +4994,13 @@ proof fn commit_cross_link_intervals_and_pub<T, S: SlotStorage<T>>(
                         &&& !(lx.state(p) is Claimed)
                         &&& (lx.records.contains_key(p) ==> S::item(lx.records[p].0) == it)
                         &&& (p == lx.consumed ==> (lx.reader@.lent matches Some(lent_rec) ==> S::item(lent_rec.0) == it))
+                        &&& (lx.state(p) is Loaned ==> (lx.messages[p_slot] matches Some(msg) && msg.message.contains(pv)))
                         &&& (lx.state(p) is Published ==> {
                             let full = lx.with_link_word(eg.link_point@);
                             &&& full.messages[p_slot] matches Some(msg)
+                            &&& msg.message.contains(pv)
+                            &&& (pv.contains(msg.message)
+                                || (p == lx.consumed && lx.floor.contains(msg.message)))
                             &&& (
                                 (full.all_points()[p_slot].get_timestamp(pv) matches Some(f) && msg.stamp <= f)
                                 || (p == lx.consumed

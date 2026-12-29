@@ -2,8 +2,11 @@
 #![cfg(verus_keep_ghost)]
 //! Shared tagged chunk setup and access to its byte tag for the checked clients.
 
+use crate::queues::chunk::empty_slots::tagged_initialization_matches;
 use crate::queues::chunk::link_clear::{LinkWord, expose_tagged_link_words};
 use crate::queues::chunk::raw_owner::ChunkLease;
+use crate::queues::chunk::retirement::sealed::SlotRetirement;
+use crate::queues::chunk::retirement::verus::growing::tagged_packet;
 use crate::queues::chunk::retirement::verus::{Cell, Record, TaggedLife, tagged_key};
 use crate::queues::chunk::sealed::Sealed;
 use crate::queues::chunk::successor::verus::exchange::{Acquired, Exchange, Progress, claim_for};
@@ -163,10 +166,12 @@ pub(in crate::queues::chunk) proof fn begin_tagged_life(
         &&& crate::queues::verus::front_history::front_history(points[i], empty[i], key.empty, None)
         &&& crate::queues::verus::growing_physical::life::seen_at(points[i], key.initial, empty[i])
         &&& key.initial.contains(points[i].hist().thread_view(empty[i]))
+        &&& points[i].covers_writes(empty[i], key.initial)
     } by {
         project_initial_tag(slots_seq, initial, i);
         points[i].get_timestamp_monotonic(seen@, initial.1@);
         ThreadView::contains_trans(seen@, initial.1@, initial.0[i].2@.1);
+        points[i].covers_initial(empty[i], EMPTY, initial.0[i].2@.1, key.initial);
     }
     assert forall |i: usize, e: Cell<u64>, a: ThreadView, b: ThreadView|
         #[trigger] (key.vacant)(i, e, a) && #[trigger] b.contains(a)
@@ -177,6 +182,35 @@ pub(in crate::queues::chunk) proof fn begin_tagged_life(
     assert(key.sound());
     let tracked life = Life::begin(key, instance, ticket, reader_auth, vacant, points, empty);
     (life, reader, consumer)
+}
+
+/// Reuse the same startup and terminal operations as a growing chunk.
+/// Each empty pair is ready for the automatic in-place scan.
+pub(in crate::queues) proof fn fresh_pair(
+    tracked owner: ChunkLease<u64>, tracked start: TaggedInitialization<u64>,
+) -> (tracked out: (ChunkLease<u64>, (<TaggedSlot<u64> as SlotRetirement>::Terminal, ViewSeen)))
+    requires
+        owner.chunk_value().slot_values().len() == 2,
+        TaggedSlot::<u64>::slots_initialized(owner.chunk_value().slot_values(), start),
+    ensures
+        out.0 == owner,
+        TaggedSlot::<u64>::suffix(owner.chunk_value().slot_values(), out.1.0, 0, out.1.1@),
+        TaggedSlot::<u64>::items(out.1.0).dom().is_empty(),
+{
+    let slots = owner.chunk_value().slot_values();
+    tagged_initialization_matches(slots, start);
+    let tracked mut seen = start.1;
+    ThreadView::contains_refl(seen@);
+    let tracked (life, reader, share) = begin_tagged_life(slots, start, &mut seen, owner, 0);
+    life.reader.agree(&reader);
+    assert(life.hold() is Free);
+    assert(life.loaned_word.is_none());
+    assert forall |p: int| #[trigger] life.records.contains_key(p) implies false by {
+        assert(life.marks.contains_key(p));
+    };
+    assert(life.records.dom().is_empty());
+    let tracked (lease, packet) = tagged_packet(slots, life, None, share, seen);
+    (lease, (packet, seen))
 }
 }
 

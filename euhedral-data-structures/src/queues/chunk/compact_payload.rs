@@ -253,6 +253,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             store_insert_history(*old(point), *final(point), published@.raw(),
                 published@.stamp(), published@.required_view()),
             sees_latest(*final(point), final(view)@, published@.stamp()),
+            final(point).writer_view(published@.stamp()) == final(view)@,
             final(view)@ == published@.required_view(),
             final(view)@.contains(old(view)@),
         opens_invariants any
@@ -291,6 +292,11 @@ impl<T: CompactPointer> PointerSlot<T> {
         ()
     }
 
+    /// # Safety
+    ///
+    /// The consumer must acquire this publication and inherit earlier clears
+    /// through the consumer handoff. It must hold the word and the readable
+    /// lease until the reference expires, before allowing the next write.
     #[inline(always)]
     #[allow(
         clippy::needless_lifetimes,
@@ -301,13 +307,16 @@ impl<T: CompactPointer> PointerSlot<T> {
             Tracked(point): Tracked<&'a AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&'a ViewSeen>
         requires readable.matches(self, *point),
             sees_latest(*point, view@, readable.stamp()),
+            point.covers_writes(readable.stamp(), view@),
             view@.contains(readable.required_view()),
         ensures *value == readable.item(),
         opens_invariants none
         no_unwind
     )]
-    pub(super) fn peek_payload<'a>(&'a self) -> &'a T {
+    pub(super) unsafe fn peek_payload<'a>(&'a self) -> &'a T {
         proof! { readable.write.recorded_message(*point); }
+        // SAFETY: The caller supplies the ordered consumer handoff and
+        // publication. The word stays on loan for the returned borrow.
         let word = unsafe {
             proof_with! { Tracked(point), Tracked(view), Tracked(&readable.write) }
             self.ptr.borrow_word_for_peek()

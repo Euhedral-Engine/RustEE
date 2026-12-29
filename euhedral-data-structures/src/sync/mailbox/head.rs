@@ -54,8 +54,10 @@ pub tracked struct Completed {
     action: Ghost<Action>,
 }
 
-
-
+/// The caller that has not shared the mailbox can identify its current publication.
+pub type Cursor = GhostVar<Option<(nat, Option<Loc>)>>;
+pub(super) type Frontier = GhostVarAuth<Option<(nat, Option<Loc>)>>;
+type Access = (ViewSeen, Cursor);
 
 impl Ticket {
     pub closed spec fn owner(&self) -> InstanceId { self.owner@ }
@@ -83,6 +85,7 @@ pub(super) tracked struct DropReady<T> {
     point: AtomicPointsTo<*mut T>,
     slot: Option<ViewAt<SlotLease<T>>>,
     last: Observation,
+    frontier: Frontier,
 }
 
 
@@ -90,12 +93,21 @@ pub(super) tracked struct DropReady<T> {
 impl<T> DropReady<T> {
     pub closed spec fn loc(&self) -> CellId { self.point.loc() }
     pub closed spec fn last(&self) -> Observation { self.last }
+    pub closed spec fn cursor_id(&self) -> Loc { self.frontier.id() }
+
+    pub(super) proof fn matches(tracked &self, tracked cursor: &Cursor)
+        requires self.valid(), cursor.id() == self.cursor_id(), cursor@.is_some(),
+        ensures self.last().element() == cursor@.unwrap(),
+    {
+        self.frontier.agree(cursor);
+    }
 
     pub closed spec fn valid(&self) -> bool {
         let tip = self.last.element().0;
         let history = self.point.hist();
         let lease = if self.slot.is_some() { Some(self.slot.unwrap().value()) } else { None };
         &&& history.is_max_timestamp(tip)
+        &&& self.frontier@.is_some() ==> self.frontier@.unwrap() == self.last.element()
         &&& occupant(lease) == self.last.element().1
         &&& owns(lease, history.value(tip))
         &&& self.slot.is_some() ==> {
@@ -111,13 +123,14 @@ impl<T> DropReady<T> {
         requires owned_inv.constant().1 == history.id(),
         ensures
             ready.valid(),
+            ready.cursor_id() == owned_inv.constant().3,
             ready.loc() == owned_inv.constant().0,
             ready.last().instance_id() == history.id(),
         opens_invariants [owned_inv.namespace()]
     {
-        let tracked ((point, (tip, writes)), slot) = owned_inv.into_inner();
+        let tracked ((point, (tip, writes)), (slot, frontier)) = owned_inv.into_inner();
         let tracked last = history.observe(tip.value(), writes.value()[tip.value()], &writes);
-        DropReady { point, slot, last }
+        DropReady { point, slot, last, frontier }
     }
 
 }
@@ -129,6 +142,8 @@ pub(super) struct Head<T> {
     history: Tracked<History>,
     #[allow(dead_code, reason = "custody is erased")]
     invariant: Tracked<Option<SlotInvariant<T>>>,
+    #[allow(dead_code, reason = "construction or sharing supplies the erased writer right")]
+    access: Tracked<Option<Access>>,
 }
 
 impl<T> Head<T> {
@@ -139,6 +154,60 @@ impl<T> Head<T> {
         &&& self.invariant@.unwrap().constant().0 == self.atomic.loc()
         &&& self.invariant@.unwrap().constant().1 == self.history@.id()
         &&& self.invariant@.unwrap().constant().2@ == ptr::null_mut::<T>()
+    }
+
+    pub closed spec fn cursor_id(&self) -> Loc { self.invariant@.unwrap().constant().3 }
+
+    pub closed spec fn shared(&self) -> bool {
+        &&& self.access@.is_some()
+        &&& self.access@.unwrap().1.id() == self.cursor_id()
+        &&& self.access@.unwrap().1@.is_none()
+    }
+
+    pub open spec fn accepts(&self, cursor: Option<Cursor>) -> bool {
+        if cursor.is_some() {
+            cursor.unwrap().id() == self.cursor_id() && cursor.unwrap()@.is_some()
+        } else {
+            self.shared()
+        }
+    }
+
+    pub closed spec fn initial(&self) -> bool {
+        &&& self.access@.is_some()
+        &&& self.accepts(Some(self.access@.unwrap().1))
+        &&& self.access@.unwrap().1@.unwrap().1.is_none()
+        &&& self.sees(self.access@.unwrap().0@, self.access@.unwrap().1@.unwrap().0)
+    }
+
+    pub(super) proof fn take_initial(tracked &mut self) -> (tracked pair: Access)
+        requires old(self).wf(), old(self).initial(),
+        ensures
+            final(self).wf(), !final(self).initial(),
+            final(self).cursor_id() == old(self).cursor_id(),
+            final(self).history_id() == old(self).history_id(),
+            final(self).loc() == old(self).loc(),
+            final(self).namespace() == old(self).namespace(),
+            final(self).accepts(Some(pair.1)), pair.1@.unwrap().1.is_none(),
+            final(self).sees(pair.0@, pair.1@.unwrap().0),
+    {
+        self.access.borrow_mut().tracked_take()
+    }
+
+    pub(super) proof fn share(tracked &mut self, tracked credit: OpenInvariantCredit, tracked cursor: Cursor)
+        requires old(self).wf(), old(self).accepts(Some(cursor)),
+        ensures
+            final(self).wf(), final(self).shared(),
+            final(self).cursor_id() == old(self).cursor_id(),
+            final(self).history_id() == old(self).history_id(),
+            final(self).loc() == old(self).loc(),
+            final(self).namespace() == old(self).namespace(),
+        opens_invariants [old(self).namespace()]
+    {
+        let tracked mut right = cursor;
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().tracked_borrow().inner() => state => {
+            state.1.1.update(&mut right, None);
+        });
+        *self.access.borrow_mut() = Some((ViewSeen::new(), right));
     }
 
     pub closed spec fn loc(&self) -> CellId { self.atomic.loc() }
@@ -191,19 +260,26 @@ impl<T> Head<T> {
 
     #[inline]
     pub(super) const fn new(Ghost(namespace): Ghost<int>) -> ((head, view): EmptyHead<T>)
-        ensures head.wf(), head.namespace() == namespace,
+        ensures head.wf(), head.namespace() == namespace, head.initial(),
         opens_invariants none
         no_unwind
     {
         let empty = ptr::null_mut();
         let (atomic, Tracked(point), view, Ghost(initial)) = PAtomicWeakPtr::new(empty);
         let tracked (Tracked(history), Tracked(tip), Tracked(writes), _, _) = History::empty(initial);
+        let tracked (frontier, cursor) = Frontier::new(Some((initial, None)));
+        let ghost initial_point = point;
         let tracked invariant = euhedral_weak_memory::invariant::ObjectiveInvariant::new(
-            (point.loc(), history.id(), Ghost(empty)),
-            ((point, (tip, writes)), None),
+            (point.loc(), history.id(), Ghost(empty), frontier.id()),
+            ((point, (tip, writes)), (None, frontier)),
             namespace,
         );
-        (Self { atomic, history: Tracked(history), invariant: Tracked(Some(invariant)) }, view)
+        let head = Self {
+            atomic, history: Tracked(history), invariant: Tracked(Some(invariant)),
+            access: Tracked(Some((view.get(), cursor))),
+        };
+        proof { head.record_seen(initial_point, view@@, initial); }
+        (head, view)
     }
 
     #[inline]
@@ -213,12 +289,16 @@ impl<T> Head<T> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Ghost(floor): Ghost<Option<nat>>,
         Tracked(ticket): Tracked<Option<Ticket>>,
+        Tracked(cursor): Tracked<Option<&Cursor>>,
     ) -> ((pointer, observation, event, thread, done, pending): NativeRead<T>)
         requires
             self.wf(),
             floor.is_some() ==> self.sees(old(view)@, floor.unwrap()),
             ticket.is_some() ==> ticket.unwrap().owner() == self.history_id(),
+            cursor.is_some() ==> self.accepts(Some(*cursor.unwrap())),
         ensures
+            cursor.is_some() && self.sees(old(view)@, cursor.unwrap()@.unwrap().0)
+                ==> observation@.element() == cursor.unwrap()@.unwrap(),
             floor.is_some() ==> floor.unwrap() <= observation@.element().0,
             self.sees(final(view)@, observation@.element().0),
             observation@.instance_id() == self.history_id(),
@@ -242,6 +322,7 @@ impl<T> Head<T> {
     {
         let result;
         let tracked observed;
+        let ghost earlier = view@;
         let tracked done;
         let tracked pending;
         let ghost event;
@@ -250,6 +331,15 @@ impl<T> Head<T> {
             proof {
                 if floor.is_some() {
                     self.use_seen(state.0.0, view@, floor.unwrap());
+                }
+            }
+            proof {
+                if cursor.is_some() {
+                    let tracked current = cursor.tracked_unwrap();
+                    state.1.1.agree(current);
+                    if self.sees(view@, current@.unwrap().0) {
+                        self.use_seen(state.0.0, view@, current@.unwrap().0);
+                    }
                 }
             }
             let (value, Ghost(read), Ghost(receipt), Tracked(reader)) =
@@ -264,6 +354,9 @@ impl<T> Head<T> {
                 let writes = state.0.1.1.value();
                 assert(history.contains_timestamp(stamp));
                 assert(history.value(stamp) == result);
+                if cursor.is_some() && self.sees(earlier, cursor.unwrap()@.unwrap().0) {
+                    assert(stamp == state.0.1.0.value());
+                }
                 self.record_seen(state.0.0, view@, stamp);
                 observed = self.history.borrow().observe(stamp, writes[stamp], &state.0.1.1);
                 if result.addr() == 0 {
@@ -283,6 +376,7 @@ impl<T> Head<T> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments, reason = "the last argument is the erased writer permission")]
     pub(super) fn swap<const SC: bool>(
         &self,
         raw: *mut T,
@@ -291,15 +385,23 @@ impl<T> Head<T> {
         Tracked(view): Tracked<&mut ViewSeen>,
         Ghost(floor): Ghost<Option<nat>>,
         Tracked(ticket): Tracked<Ticket>,
+        Tracked(cursor): Tracked<&mut Option<Cursor>>,
     ) -> ((previous, removed, from, written, event, thread, done): NativeSwap<T>)
         requires
             self.wf(),
             ticket.owner() == self.history_id(),
+            self.accepts(*old(cursor)),
             owns(input, raw),
             input.is_some() ==> old(view)@.contains(input.unwrap().0.initialized_at()),
             floor.is_some() ==> self.sees(old(view)@, floor.unwrap()),
         ensures
             owns(removed@, previous),
+            self.accepts(*final(cursor)),
+            final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> {
+                &&& from@.element() == old(cursor).unwrap()@.unwrap()
+                &&& final(cursor).unwrap()@ == Some(written@.element())
+            },
             done@.ticket() == ticket,
             done@.action() == (Action::Swap { source: from@.element(), written: written@.element() }),
             removed@.is_some() ==> final(view)@.contains(removed@.unwrap().0.initialized_at()),
@@ -372,7 +474,12 @@ impl<T> Head<T> {
                 }
                 assert(source == tip);
                 assert(update.load_message_view == past.thread_view(tip));
-                let tracked outgoing = state.1;
+                if cursor.is_some() {
+                    state.1.1.agree(cursor.tracked_borrow());
+                } else {
+                    state.1.1.agree(&self.access.borrow().tracked_borrow().1);
+                }
+                let tracked outgoing = state.1.0;
                 removed = if outgoing.is_some() {
                     let tracked lease = outgoing.tracked_unwrap();
                     ThreadView::contains_trans(view@, update.load_message_view, lease.thread_view());
@@ -398,7 +505,10 @@ impl<T> Head<T> {
                         assert(past.contains_timestamp(stamp));
                     }
                 }
-                state.1 = prepared;
+                state.1.0 = prepared;
+                if cursor.is_some() {
+                    state.1.1.update(cursor.tracked_borrow_mut(), Some(installed.element()));
+                }
             }
         });
         (result, Tracked(removed), Tracked(retired), Tracked(installed), Ghost(event), Tracked(thread), Tracked(done))
@@ -472,6 +582,7 @@ impl<T> Head<T> {
             ready@.loc() == old(self).loc(),
             final(self).loc() == old(self).loc(),
             ready@.last().instance_id() == old(self).history_id(),
+            ready@.cursor_id() == old(self).cursor_id(),
         opens_invariants [old(self).namespace()]
         no_unwind
     {
@@ -493,7 +604,7 @@ impl<T> Head<T> {
         opens_invariants none
         no_unwind
     {
-        let tracked DropReady { point, slot, last } = ready;
+        let tracked DropReady { point, slot, last, frontier: _ } = ready;
         let ghost tip = last.element().0;
         let (pointer, Tracked(seen)) = self.atomic.read_for_drop(Tracked(point), Ghost(tip));
         let tracked owned;

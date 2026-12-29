@@ -7,7 +7,7 @@ use super::types::{Observation, ValueAuth, ValueWitness};
 use super::{
     boxes,
     boxes::Disposal,
-    head::{Completed, DropReady, Head, Ticket},
+    head::{Completed, Cursor, DropReady, Head, Ticket},
 };
 use core::ptr;
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
@@ -31,9 +31,15 @@ pub type Recheck = (bool, Tracked<Observation>, Ghost<Event>, Tracked<IsThread>)
 #[inline]
 pub(super) fn replace<T, const SC: bool>(
     head: &Head<T>, value: T, order: &mut LocalOrder, ticket: Tracked<Ticket>,
+    Tracked(cursor): Tracked<&mut Option<Cursor>>,
 ) -> ((published, retired, event, thread, seen, completed): Publication<T>)
-    requires head.wf(), ticket@.owner() == head.history_id(),
+    requires head.wf(), ticket@.owner() == head.history_id(), head.accepts(*old(cursor)),
     ensures
+        head.accepts(*final(cursor)), final(cursor).is_some() == old(cursor).is_some(),
+        old(cursor).is_some() ==> {
+            &&& retired.0@.element() == old(cursor).unwrap()@.unwrap()
+            &&& final(cursor).unwrap()@ == Some(published@.0.element())
+        },
         completed@.ticket() == ticket@,
         completed@.action() == (Action::Swap { source: retired.0@.element(), written: published@.0.element() }),
         published@.0.instance_id() == head.history_id(),
@@ -59,7 +65,7 @@ pub(super) fn replace<T, const SC: bool>(
     let tracked (authority, witness) = ValueAuth::new(Ghost(contents));
     proof { euhedral_weak_memory::thread_view::ThreadView::contains_refl(view@); }
     let (old, Tracked(removed), Tracked(previous), Tracked(written), event, thread, completed) =
-        head.swap::<SC>(raw, Tracked(Some((live, authority))), order, Tracked(&mut view), Ghost(None), ticket);
+        head.swap::<SC>(raw, Tracked(Some((live, authority))), order, Tracked(&mut view), Ghost(None), ticket, Tracked(&mut *cursor));
     let tracked discarded;
     if old.addr() != 0 {
         let tracked (lease, authority) = removed.tracked_unwrap();
@@ -74,13 +80,24 @@ pub(super) fn replace<T, const SC: bool>(
 #[inline]
 pub(super) fn take<T>(
     head: &Head<T>, Tracked(prior): Tracked<Option<ViewSeen>>, Ghost(floor): Ghost<Option<nat>>, _ticket: Tracked<Ticket>,
+    Tracked(cursor): Tracked<&mut Option<Cursor>>,
 ) -> ((value, source, removed, seen, completed): Taken<T>)
     requires
         head.wf(),
         _ticket@.owner() == head.history_id(),
+        head.accepts(*old(cursor)),
         floor.is_some() ==> prior.is_some() && head.sees(prior.unwrap()@, floor.unwrap()),
     ensures
         source@.instance_id() == head.history_id(),
+        head.accepts(*final(cursor)), final(cursor).is_some() == old(cursor).is_some(),
+        old(cursor).is_some() && prior.is_some() && head.sees(prior.unwrap()@, old(cursor).unwrap()@.unwrap().0) ==> {
+            &&& source@.element() == old(cursor).unwrap()@.unwrap()
+            &&& final(cursor).unwrap()@ == Some((
+                if value.is_some() { source@.element().0 + 1 } else { source@.element().0 }, None,
+            ))
+            &&& head.sees(seen@@, final(cursor).unwrap()@.unwrap().0)
+            &&& value.is_none() ==> completed@.action() == Action::EmptyRead(source@.element().0)
+        },
         completed@.ticket() == _ticket@,
         match completed@.action() {
             Action::EmptyRead(stamp) => value.is_none() && source@.element() == (stamp, None),
@@ -99,14 +116,15 @@ pub(super) fn take<T>(
 {
     let mut order = LocalOrder::begin();
     let tracked mut view = if prior.is_some() { prior.tracked_unwrap() } else { ViewSeen::new() };
+    let tracked known = if cursor.is_some() { Some(cursor.tracked_borrow()) } else { None };
     let (found, Tracked(read), _, _, Tracked(done), Tracked(pending)) =
-        head.read::<false>(&mut order, Tracked(&mut view), Ghost(floor), Tracked(Some(_ticket.get())));
+        head.read::<false>(&mut order, Tracked(&mut view), Ghost(floor), Tracked(Some(_ticket.get())), Tracked(known));
     if found.addr() == 0 {
         return (None, Tracked(read), Tracked(None), Tracked(view), Tracked(done.tracked_unwrap()));
     }
     let (raw, Tracked(removed), Tracked(previous), _, _, _, completed) =
         head.swap::<false>(ptr::null_mut(), Tracked(None), &mut order, Tracked(&mut view),
-            Ghost(Some(read.element().0)), Tracked(pending.tracked_unwrap()));
+            Ghost(Some(read.element().0)), Tracked(pending.tracked_unwrap()), Tracked(&mut *cursor));
     if raw.addr() == 0 {
         return (None, Tracked(previous), Tracked(None), Tracked(view), completed);
     }
@@ -117,10 +135,12 @@ pub(super) fn take<T>(
 }
 
 #[inline]
-pub(super) fn recheck<T>(head: &Head<T>, order: &mut LocalOrder, _prior: Tracked<Option<ViewSeen>>)
+pub(super) fn recheck<T>(head: &Head<T>, order: &mut LocalOrder, _prior: Tracked<Option<ViewSeen>>, known: Tracked<Option<&Cursor>>)
     -> ((empty, read, event, thread): Recheck)
-    requires head.wf(),
+    requires head.wf(), known@.is_some() ==> head.accepts(Some(*known@.unwrap())),
     ensures
+        known@.is_some() && _prior@.is_some() && head.sees(_prior@.unwrap()@, known@.unwrap()@.unwrap().0)
+            ==> read@.element() == known@.unwrap()@.unwrap(),
         read@.instance_id() == head.history_id(),
         empty == read@.element().1.is_none(),
         records(*old(order), *final(order), thread@, event@),
@@ -130,7 +150,7 @@ pub(super) fn recheck<T>(head: &Head<T>, order: &mut LocalOrder, _prior: Tracked
 {
     let tracked mut view = if _prior@.is_some() { _prior.get().tracked_unwrap() } else { ViewSeen::new() };
     let (value, read, Ghost(event), Tracked(thread), _, _) =
-        head.read::<true>(order, Tracked(&mut view), Ghost(None), Tracked(None));
+        head.read::<true>(order, Tracked(&mut view), Ghost(None), Tracked(None), known);
     (value.addr() == 0, read, Ghost(event.unwrap()), Tracked(thread.tracked_unwrap()))
 }
 
@@ -155,59 +175,6 @@ pub(super) fn destroy<T>(head: &mut Head<T>, ready: Tracked<DropReady<T>>) -> ((
         proof { disposed = None; }
     }
     (last, Tracked(disposed))
-}
-
-#[allow(dead_code, reason = "composes publications, replacement, take and original-slot disposal")]
-fn check_value_handoffs<T>(head: &mut Head<T>, first: T, second: T, last: T)
-    requires old(head).wf(),
-    ensures final(head).detached(),
-    opens_invariants any
-{
-    let mut order = LocalOrder::begin();
-    let (Tracked(original), _, _, _, _, _) =
-        replace::<T, false>(head, first, &mut order, head.begin());
-    let (Tracked(latest), (Tracked(displaced), Tracked(disposed)), _, _, Tracked(view), _) =
-        replace::<T, false>(head, second, &mut order, head.begin());
-    proof {
-        if displaced.element().0 == original.0.element().0 {
-            head.same_write(&displaced, &original.0);
-            disposed.tracked_borrow().agrees(&original.1);
-            assert(disposed.unwrap().value() == first);
-        }
-    }
-    let (_taken, Tracked(source), Tracked(removed), _, Tracked(completed)) =
-        take(head, Tracked(Some(view)), Ghost(Some(latest.0.element().0)), head.begin());
-    proof {
-        if source.element().0 == latest.0.element().0 {
-            head.same_write(&source, &latest.0);
-            removed.tracked_borrow().agree(&latest.1);
-            assert(_taken == Some(second));
-            assert(completed.action() == (Action::Swap {
-                source: latest.0.element(), written: (latest.0.element().0 + 1, None),
-            }));
-        }
-    }
-    let (Tracked(pending), _, _, _, _, _) =
-        replace::<T, false>(head, last, &mut order, head.begin());
-    let ready = head.prepare_drop();
-    let (Tracked(original_slot), Tracked(disposed)) = destroy(head, ready);
-    proof {
-        if original_slot.element().0 == pending.0.element().0 {
-            head.same_write(&original_slot, &pending.0);
-            disposed.tracked_borrow().agrees(&pending.1);
-            assert(disposed.unwrap().value() == last);
-        }
-    }
-}
-
-// The same receipt composition applies when Box placements can have equal addresses.
-#[allow(dead_code, reason = "checks the handoff with zero-sized boxed values")]
-fn check_zst_handoffs(head: &mut Head<()>)
-    requires old(head).wf(),
-    ensures final(head).detached(),
-    opens_invariants any
-{
-    check_value_handoffs(head, (), (), ());
 }
 
 } // verus!

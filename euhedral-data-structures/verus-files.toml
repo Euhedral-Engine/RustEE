@@ -48,7 +48,19 @@ proven = [
     "src/collections/verus/slab.rs",
     "src/collections/verus/u32_slot_map.rs",
     "src/pool/banked_lifo/banks.rs",
+    "src/pool/banked_lifo/banks/proof.rs",
+    "src/pool/banked_lifo/banks/proof/verus/counts.rs",
+    "src/pool/banked_lifo/banks/proof/verus/intervals.rs",
+    "src/pool/banked_lifo/banks/proof/verus/mod.rs",
+    "src/pool/banked_lifo/banks/proof/verus/readers.rs",
+    "src/pool/banked_lifo/banks/proof/verus/selectors.rs",
+    "src/pool/banked_lifo/banks/proof/verus/turns.rs",
     "src/pool/banked_lifo/cohort_admission.rs",
+    "src/pool/banked_lifo/cohort_admission/proof.rs",
+    "src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs",
+    "src/pool/banked_lifo/cohort_admission/proof/verus/mod.rs",
+    "src/pool/banked_lifo/cohort_admission/proof/verus/progress.rs",
+    "src/pool/banked_lifo/cohort_admission/proof/verus/system.rs",
     "src/pool/banked_lifo/cohort_clear.rs",
     "src/pool/banked_lifo/cohort_clear_admitted.rs",
     "src/pool/banked_lifo/cohort_clear_pinned.rs",
@@ -97,6 +109,7 @@ proven = [
     "src/pool/banked_lifo/dispatch/proof.rs",
     "src/pool/banked_lifo/dispatch/proof/verus/attachment.rs",
     "src/pool/banked_lifo/dispatch/proof/verus/mod.rs",
+    "src/pool/banked_lifo/dispatch/proof/verus/progress.rs",
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/epoch.rs",
     "src/pool/banked_lifo/epoch/cursor.rs",
@@ -124,8 +137,14 @@ proven = [
     "src/pool/banked_lifo/free_ids/word/proof/verus/candidate.rs",
     "src/pool/banked_lifo/free_ids/word/proof/verus/mod.rs",
     "src/pool/banked_lifo/gate.rs",
+    "src/pool/banked_lifo/gate/proof.rs",
+    "src/pool/banked_lifo/gate/proof/verus/mod.rs",
+    "src/pool/banked_lifo/gate/proof/verus/traffic.rs",
     "src/pool/banked_lifo/link.rs",
     "src/pool/banked_lifo/pin.rs",
+    "src/pool/banked_lifo/pin/proof.rs",
+    "src/pool/banked_lifo/pin/proof/verus.rs",
+    "src/pool/banked_lifo/pin/proof/verus/aggregate.rs",
     "src/pool/banked_lifo/record.rs",
     "src/pool/banked_lifo/record_allocate.rs",
     "src/pool/banked_lifo/references.rs",
@@ -218,6 +237,8 @@ proven = [
     "src/pool/size_class_pool/available_slots/bits.rs",
     "src/pool/size_class_pool/available_slots/credits.rs",
     "src/pool/size_class_pool/available_slots/credits/physical_word.rs",
+    "src/pool/size_class_pool/available_slots/credits/proof.rs",
+    "src/pool/size_class_pool/available_slots/credits/proof/verus/mod.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/history.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/model.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/reads.rs",
@@ -272,7 +293,13 @@ proven = [
     "src/queues/chunk/retirement.rs",
     "src/queues/chunk/retirement/packet.rs",
     "src/queues/chunk/retirement/slots.rs",
+    "src/queues/chunk/retirement/verus/bounded.rs",
+    "src/queues/chunk/retirement/verus/chain.rs",
+    "src/queues/chunk/retirement/verus/generation.rs",
+    "src/queues/chunk/retirement/verus/growing.rs",
     "src/queues/chunk/retirement/verus/mod.rs",
+    "src/queues/chunk/retirement/verus/single.rs",
+    "src/queues/chunk/retirement/verus/single_chain.rs",
     "src/queues/chunk/reuse.rs",
     "src/queues/chunk/ring.rs",
     "src/queues/chunk/slot_link.rs",
@@ -347,6 +374,7 @@ proven = [
     "src/queues/core/storage/mp_batch.rs",
     "src/queues/core/storage/mp_publish.rs",
     "src/queues/core/storage/mp_sample.rs",
+    "src/queues/core/storage/reclamation.rs",
     "src/queues/core_config.rs",
     "src/queues/partition_traversal.rs",
     "src/queues/partitioned.rs",
@@ -366,7 +394,9 @@ proven = [
     "src/queues/queue/construction.rs",
     "src/queues/queue/consumer_claims.rs",
     "src/queues/queue/mpmc.rs",
+    "src/queues/queue/mpmc/reads.rs",
     "src/queues/queue/role_types.rs",
+    "src/queues/queue/role_types/batch_state.rs",
     "src/queues/queue/role_types/bounded_consume.rs",
     "src/queues/queue/role_types/bounded_offer.rs",
     "src/queues/queue/role_types/bounded_peek.rs",
@@ -415,6 +445,7 @@ proven = [
     "src/queues/sp_access/verus/multi_producer/coherence.rs",
     "src/queues/sp_access/verus/multi_producer/custody.rs",
     "src/queues/sp_access/verus/multi_producer/cycle_budget.rs",
+    "src/queues/sp_access/verus/multi_producer/fifo.rs",
     "src/queues/sp_access/verus/multi_producer/head_boundary.rs",
     "src/queues/sp_access/verus/multi_producer/head_cover.rs",
     "src/queues/sp_access/verus/multi_producer/live.rs",
@@ -451,10 +482,12 @@ proven = [
     "src/queues/verus/chunk_history.rs",
     "src/queues/verus/chunk_reuse.rs",
     "src/queues/verus/chunk_window.rs",
+    "src/queues/verus/cleared.rs",
     "src/queues/verus/entry_markers.rs",
     "src/queues/verus/front_history.rs",
     "src/queues/verus/front_history/poll.rs",
     "src/queues/verus/growing_physical.rs",
+    "src/queues/verus/growing_physical/cleanup.rs",
     "src/queues/verus/growing_physical/consumer.rs",
     "src/queues/verus/growing_physical/life.rs",
     "src/queues/verus/growing_physical/loan.rs",
@@ -464,10 +497,12 @@ proven = [
     "src/queues/verus/growing_physical/shares.rs",
     "src/queues/verus/growing_physical/tickets.rs",
     "src/queues/verus/growing_spsc.rs",
+    "src/queues/verus/growing_spsc/cleanup.rs",
     "src/queues/verus/growing_spsc/consumer.rs",
     "src/queues/verus/growing_spsc/handoff.rs",
     "src/queues/verus/mod.rs",
     "src/queues/verus/ownership.rs",
+    "src/queues/verus/partitioned.rs",
     "src/queues/verus/producer_writer.rs",
     "src/queues/verus/publication_registry.rs",
     "src/queues/verus/queue_utils.rs",
@@ -508,17 +543,27 @@ proven = [
     "src/sync/take_all/verus/head_state.rs",
     "src/sync/take_all/verus/links.rs",
     "src/sync/take_all/verus/order.rs",
+    "src/sync/take_all/verus/permission.rs",
     "src/sync/waiters/attempt.rs",
+    "src/sync/waiters/exit.rs",
     "src/sync/waiters/registrations.rs",
     "src/sync/waiters/wait.rs",
+    "tests/unit/atomics/closable_count.rs",
+    "tests/unit/atomics/ordered_adders.rs",
+    "tests/unit/atomics/ordered_arrays.rs",
+    "tests/unit/atomics/ordered_words.rs",
+    "tests/unit/collections_client.rs",
     "tests/unit/mpmc_consumer_client.rs",
     "tests/unit/partitioned_queue_client.rs",
+    "tests/unit/plain_queue_client.rs",
     "tests/unit/pool/banked_lifo/cohort_detached/checkout.rs",
     "tests/unit/pool/banked_lifo/cohort_remove/attempt.rs",
     "tests/unit/pool/banked_lifo/custody/raw_release.rs",
+    "tests/unit/pool/banked_lifo/gate/first_reader.rs",
     "tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs",
     "tests/unit/pool/free_index_stack/dispatch.rs",
     "tests/unit/pool/free_index_stack/public_clients.rs",
+    "tests/unit/pool/object/public_clients.rs",
     "tests/unit/pool/size_class_pool/admission.rs",
     "tests/unit/pool/size_class_pool/public_clients.rs",
     "tests/unit/queue_checkout.rs",
@@ -561,15 +606,23 @@ proven = [
     "tests/unit/queues/core/mp_live.rs",
     "tests/unit/queues/core/multi_producer_epoch.rs",
     "tests/unit/queues/core/multi_producer_epoch/induction.rs",
+    "tests/unit/queues/core/pending.rs",
     "tests/unit/queues/core/raw_chunk_retirement.rs",
+    "tests/unit/queues/partitioned/clear.rs",
     "tests/unit/queues/spsc_producer.rs",
     "tests/unit/spsc_consumer_client.rs",
+    "tests/unit/sync/claim_cell/handoff.rs",
     "tests/unit/sync/completion_hook/publication.rs",
+    "tests/unit/sync/lifecycle/guards.rs",
+    "tests/unit/sync/mailbox/publication.rs",
+    "tests/unit/sync/owned/handoff.rs",
+    "tests/unit/sync/take_all/ownership.rs",
+    "tests/unit/sync/waiters/completion.rs",
 ]
 
 [trusted]
 "src/atomics/closable_count/trusted.rs" = "36db73a4f47cb5b27347fe95a439849595bd5501de5c35e2410d8d0897ddc762"
-"src/atomics/mod.rs" = "201fee43b60de7b151a990ebabbb75e31846d6a1946f7e2686c4bf2d27818727"
+"src/atomics/mod.rs" = "b7685ae269fbab568d355e7e766a221fe5aee49e012c19bb48661b99fe23f68e"
 "src/atomics/parallelism.rs" = "f96f4e5d560a5179fd48a38c2d00d526ed04fdb59a8c2085e1f52d5462d4f340"
 "src/atomics/thread_random/state.rs" = "6269805c59d311ca1fbbc5605737e3ed03d549b3710dbd4dbfa41333243a4576"
 "src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
@@ -582,38 +635,38 @@ proven = [
 "src/collections/verus/indexed_heap_std.rs" = "21142fb5fedb75bc61cb44dbb5752672a75a6bc4630c7902b66f00176393bb0c"
 "src/collections/verus/std_specs.rs" = "5c49bcb7ea9115ed7e9e74716548f2d80ff4be9971e23911a360ce82cf33e404"
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
-"src/lib.rs" = "59aa87dde97133529b0ed211a3b1dd8d5843221c8bde9e93fd8d7f1dc6c27a90"
+"src/lib.rs" = "b2c38064e4eeb363b4404a202023f54e8102deccca03f66dc0ec74a3acda139e"
 "src/pool/banked_lifo/gate/guard_drop.rs" = "d8d3819b3c1685f52a40e8417ad10b24236c037f2f666d509714d46975de31cc"
-"src/pool/banked_lifo/trusted.rs" = "194cf7fff1afe4db78f23d21fa681e278e1aa60cced0af7de4d5c669e9415198"
+"src/pool/banked_lifo/trusted.rs" = "9239857bca7d3e6456716bc49bbace94b6d8918078b8acc165d385f8414123bb"
 "src/pool/recycler/native.rs" = "531878b843776f5c79edddc605f4d53b1798ccb0c937dbe6acd2fb20c604da59"
 "src/pool/return_drop/native.rs" = "4ffedb14db7a6bcace2dfa2d1ededa1b3f586249276504b1e4d093cb555564d5"
-"src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
+"src/pool/size_class_pool/available_slots/credits/trusted.rs" = "1f07f16b655a9e12c1b5655f49f476ee389b4f881fbf8a350ded3cf6b24a0813"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/size_class_pool/drain_guard.rs" = "31a20e86b1924cd3181bbcde406c49197ed1cc92cc7c48719a0882103b9a7fd3"
-"src/pool/trusted.rs" = "b1a37b4658b1eae0f508df1d62f6a8fefc605b7223688835d149a0867000707e"
-"src/queues/chunk/boxed_storage.rs" = "35579d0a4d8b91e6bc88a84d4ec0ab9e081d34e6ce8b03f0cb845f47425c31f5"
+"src/pool/trusted.rs" = "3cfa4fda4cd14cc6a049ff28c8c3b55a9b155ab07f8d8454f0d73431f4df32bd"
+"src/queues/chunk/boxed_storage.rs" = "e58471c79ab7e7674e37fc0d21679e66468614d1664991538c9fd20418b8846b"
 "src/queues/chunk/compact_payload/native.rs" = "d3ced5b43549b170a601665c3b2a41a5c219bdddd966d8f071d382cf4f09e815"
 "src/queues/chunk/raw_owner/native.rs" = "3384068594c0b2fc0758dfef67532df4dd165d41b297def53ac80eb75bc74e38"
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
 "src/queues/chunk/trusted_drop.rs" = "313fa9a84a50581766f71e283887d33ffe8c9d80b57582f70f0898e755f01fa5"
-"src/queues/core/trusted_drop.rs" = "82089b67b38f42306c58877ea4b429609f89a05dfd9f6176e62aa8fa7240c749"
-"src/queues/mod.rs" = "404245d4b1feed3fb9d3cea0a0848d22c9a2f6828d5a0b0428d9f05f7b0fa286"
+"src/queues/core/trusted_drop.rs" = "9ac8cb025fa25dafea19d3cd20620dd1546428ff6f9ab1ca6a1a8d5f44d8df58"
+"src/queues/mod.rs" = "d7c58ae82482c937217a052922a34ace21ae66f80e04009d7d01c7d96e6fa077"
 "src/queues/plain_queue/std_glue.rs" = "17e98610711e5e87b4b746da200035f83bc7d79491417ee67655c3b5de3afea4"
-"src/queues/queue/consumer_claims/trusted.rs" = "af123df184a512ebde0d4776e74336985310c77c2fc0f53b9be5e8b82a081018"
+"src/queues/queue/consumer_claims/trusted.rs" = "4a42f40b145663683a85bba9306c48a5197c45e054dbab01d9c5a685950cc665"
 "src/queues/queue/role_types/role_drop.rs" = "1f9ab47ccf1328584dab6e17b2a6256a5917f260dce4e7589b74eafc11d7cb72"
 "src/queues/queue/sink/trait_def.rs" = "0ca08807ad4c9da31a2b8eab8fd9a794f5054f5ccda4eb15ef21200ede410b0e"
-"src/queues/sp_access/native/counter_limits.rs" = "f63cab803d514966bfe5af97096ee219e1fc02021f6d8e5fb499e9ec2e21ca92"
+"src/queues/sp_access/native/counter_limits.rs" = "53b8085084e32f54a4724825641d81567665293167db0e0f307fd119db050a3f"
 "src/queues/sp_access/verus/specifications.rs" = "7cf57efaf1e96ddf1e38cb352709227ac7dec20ab9c268d8a2af64f550df8b7f"
 "src/queues/vec_prefix/storage.rs" = "5546bac87be312e5c55355701fa9b4fb6a2c23ced8f54614301859a3d39a25c0"
-"src/sync/claim_cell.rs" = "5933a5ee36df65445d8d4ce6088693ddce301f0f562ef6e84d96061579e15aeb"
+"src/sync/claim_cell.rs" = "ec6c03d92eaa3f4cb99601da8d718739927ce39ad6d4fa2d24447070bd1f8595"
 "src/sync/completion_hook.rs" = "f77d69f46c322f3033f6c067d4745b6806e0db87a7892a10532a7ad0555b1471"
 "src/sync/lifecycle.rs" = "3649c28f555604e411d06833ca2868e48385145f913bd6886b97aee8fb6a10c9"
 "src/sync/lifecycle/verus/specifications.rs" = "3641a0ba1958b48aeef78fe3cc767f432e1236246f84e21198b7e03cb7015265"
-"src/sync/mailbox.rs" = "629f32edb683e0bf612b4a516a4b9f2a022e19f9b8189d15532b125cd99f0e21"
+"src/sync/mailbox.rs" = "af5daeaeb6f1941032534af59883f96e86ca11b58685b793fd0713fa707b7e72"
 "src/sync/mailbox/boxes.rs" = "aa60d99c9307d282e888d8eceb2a1e68a9fdfad9a7983d771a2dfcb52a7c2e0e"
-"src/sync/mod.rs" = "8cf3da7b84d3ad40fdb392c56baffe1181bb9f29cf90f3ced5eaadb94989547a"
+"src/sync/mod.rs" = "46b5b2399578ccc05f51edb09ee110314b6a1e2e9154a620d179b0868b81dd0f"
 "src/sync/owned/trusted.rs" = "3887d8165b84bc8ec8340ad32a777e558d07faae3b5dac825697d1c33699093f"
-"src/sync/take_all.rs" = "9329affd34c871e9068f959118063e60d81ca7423970f1a82ad7e904e6c2b9e9"
-"src/sync/take_all/raw.rs" = "cfb29a55ac9e385ef1d0442db73ca51f95157cfee80139f703fcfd8d91ca4b65"
-"src/sync/waiters.rs" = "86b844fa1f5418bd4e70afcaafc338b2e03165a63cd48ca70561f2ea9ef344b6"
+"src/sync/take_all.rs" = "40ca392e7aa77c81fe45312e8fd742f7fe17f1705b3139dd6b8cb2bc2718b483"
+"src/sync/take_all/raw.rs" = "d1dd418001bee912669a8d283b637755d74c20dddf19bc484b7de92fa07800ab"
+"src/sync/waiters.rs" = "ee3cfc8722fb6c14282cb64a383fda0780f4cd13cab7cb226f2b0b57320134c2"
 "src/sync/waiters/verus/specifications.rs" = "116865f4d595a9a2f03cccf0d02b68b88194f708cabdaad697510c7b0fae42ea"

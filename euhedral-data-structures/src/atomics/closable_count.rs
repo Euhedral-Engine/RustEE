@@ -9,6 +9,7 @@ use trusted::*;
 use vstd::open_atomic_invariant;
 use vstd::predicate::Predicate;
 use vstd::prelude::*;
+use vstd::resource::ghost_var::GhostVar;
 use vstd::tokens::InstanceId;
 
 mod trusted;
@@ -16,6 +17,11 @@ mod trusted;
 verus! {
 
 broadcast use group_view_history;
+
+/// A caller can retain a cursor to rule out intervening modifications.
+/// It records the latest timestamp, close bit and outstanding count.
+pub type CountCursor = GhostVar<Option<(nat, bool, nat)>>;
+
 
 /// The sign bit of the count: set once the count is closed.
 pub(crate) const CLOSED: i64 = i64::MIN;
@@ -27,6 +33,8 @@ pub struct ClosableCount {
     atomic: CachePadded<PAtomicWeakI64>,
     #[allow(dead_code, reason = "ghost field, read only by the proofs")]
     instance: Tracked<CountMachine::Instance>,
+    #[allow(dead_code, reason = "ghost cursor retained after sharing")]
+    shared: Tracked<Option<CountCursor>>,
     #[allow(dead_code, reason = "ghost field, read only by the proofs")]
     inv: Tracked<ObjectiveInvariant<K, V, Pred>>,
     #[allow(dead_code, reason = "ghost field, read only by the proofs")]
@@ -37,14 +45,70 @@ pub struct ClosableCount {
 
 impl ClosableCount {
     pub closed spec fn wf(&self) -> bool {
-        &&& self.inv@.constant().0 == padded_inner(self.atomic).loc()
-        &&& self.inv@.constant().1 == self.instance@.id()
+        &&& self.inv@.constant().0.0 == padded_inner(self.atomic).loc()
+        &&& self.inv@.constant().0.1 == self.instance@.id()
         &&& self.instance@.atomic().loc() == padded_inner(self.atomic).loc()
         &&& self.authority@.constant() == self.instance@.id()
         &&& self.issuer@.constant() == self.instance@.id()
         &&& self.inv@.namespace() != self.authority@.namespace()
         &&& self.inv@.namespace() != self.issuer@.namespace()
         &&& self.authority@.namespace() != self.issuer@.namespace()
+    }
+
+
+    pub closed spec fn shared(&self) -> bool {
+        &&& self.shared@.is_some()
+        &&& self.shared@.unwrap().id() == self.inv@.constant().1
+        &&& self.shared@.unwrap()@.is_none()
+    }
+
+    pub closed spec fn permits(&self, cursor: Option<CountCursor>, view: ThreadView) -> bool {
+        if let Some(current) = cursor {
+            &&& current.id() == self.inv@.constant().1
+            &&& current@.is_some()
+            &&& self.instance@.atomic().get_timestamp(view).is_some()
+            &&& current@.unwrap().0 <= self.instance@.atomic().get_timestamp(view).unwrap()
+        } else {
+            self.shared()
+        }
+    }
+
+    pub proof fn shared_access(&self, view: ThreadView)
+        requires self.shared(),
+        ensures self.permits(None, view),
+    {}
+
+    proof fn agree(tracked &self, tracked auth: &CountAuthority, tracked cursor: &Option<CountCursor>, view: ThreadView)
+        requires self.permits(*cursor, view), auth.id() == self.inv@.constant().1,
+        ensures
+            cursor.is_some() ==> auth@.is_some() && auth@ == cursor.unwrap()@,
+            cursor.is_none() ==> auth@.is_none(),
+    {
+        if cursor.is_some() {
+            auth.agree(cursor.tracked_borrow());
+        } else {
+            auth.agree(self.shared.borrow().tracked_borrow());
+        }
+    }
+
+    /// Allow concurrent updates after returning the unique cursor.
+    pub proof fn share(tracked &mut self, tracked credit: OpenInvariantCredit, tracked cursor: CountCursor, view: ThreadView)
+        requires old(self).wf(), old(self).permits(Some(cursor), view),
+        ensures
+            final(self).wf(), final(self).shared(),
+            final(self).id() == old(self).id(),
+            final(self).first() == old(self).first(),
+            final(self).count_ns() == old(self).count_ns(),
+            final(self).issuer_ns() == old(self).issuer_ns(),
+            final(self).authority_ns() == old(self).authority_ns(),
+            forall|v: ThreadView| #[trigger] final(self).permits(None, v),
+        opens_invariants [old(self).count_ns()]
+    {
+        let tracked mut right = cursor;
+        open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => state => {
+            state.1.update(&mut right, None);
+        });
+        *self.shared.borrow_mut() = Some(right);
     }
 
     /// The namespace of the count's invariant, the only one its methods other than `close`, `enter_right` and
@@ -69,7 +133,7 @@ impl ClosableCount {
 
     /// The first timestamp of the atomic's history, the one that holds the initial open count of zero.
     pub closed spec fn first(&self) -> nat {
-        self.inv@.constant().2
+        self.inv@.constant().0.2
     }
 
     /// A right to enter, for one call of `enter`: a call that cannot issue one cannot enter twice. Opening the
@@ -209,7 +273,7 @@ impl<'a> Leaving<'a> {
     }
 
     pub closed spec fn wf(&self) -> bool {
-        &&& self.count.wf()
+        &&& self.count.wf() && self.count.shared()
         &&& self.held.predicate() == HeldPred { id: self.count.id() }
         &&& self.held.namespace() != self.count.count_ns()
         &&& self.held.namespace() != self.count.authority_ns()
@@ -225,8 +289,8 @@ impl<'a> Leaving<'a> {
 impl ClosableCount {
     /// Creates an open count of zero.
     #[verus_spec(count =>
-        with Ghost(count_ns): Ghost<int>, Ghost(authority_ns): Ghost<int>, Ghost(issuer_ns): Ghost<int>
-            -> initial: Tracked<CountMachine::state_at>
+        with Ghost(count_ns): Ghost<int>, Ghost(authority_ns): Ghost<int>, Ghost(issuer_ns): Ghost<int>, Ghost(ordered): Ghost<bool>
+            -> initial: Tracked<(CountMachine::state_at, ViewSeen, Option<CountCursor>)>
         requires
             count_ns != authority_ns,
             count_ns != issuer_ns,
@@ -236,8 +300,11 @@ impl ClosableCount {
             count.count_ns() == count_ns,
             count.authority_ns() == authority_ns,
             count.issuer_ns() == issuer_ns,
-            initial@.instance_id() == count.id(),
-            initial@.element() == (count.first(), false, 0nat),
+            initial@.0.instance_id() == count.id(),
+            initial@.0.element() == (count.first(), false, 0nat),
+            initial@.2.is_some() == ordered, count.shared() == !ordered,
+            count.permits(initial@.2, initial@.1@),
+            ordered ==> initial@.2.unwrap()@ == Some((count.first(), false, 0nat)),
     )]
     pub fn new() -> Self {
         let (atomic, _pt, _vs, _t0) = PAtomicWeakI64::new(0);
@@ -261,7 +328,7 @@ impl ClosableCount {
                 _,
                 _,
             ) = CountMachine::Instance::initialize(t0, pt);
-            let ghost k: K = (atomic.loc(), instance.id(), t0);
+            let ghost k: HistoryKey = (atomic.loc(), instance.id(), t0);
         }
         proof! {
             assert forall|t: nat| #[trigger] pt.hist().contains_timestamp(t) <==> (t0 <= t && t <= t0) by {
@@ -279,9 +346,11 @@ impl ClosableCount {
             let tracked initial = instance.witness_state((t0, false, 0nat), &slog);
         }
         proof_decl! {
+            let tracked (current, cursor) = CountAuthority::new(if ordered { Some((t0, false, 0nat)) } else { None });
+            let tracked (shared, retained) = if ordered { (None, Some(cursor)) } else { (Some(cursor), None) };
             let tracked inv = ObjectiveInvariant::<K, V, Pred>::new(
-                k,
-                (pt, (closed, (count, (log, slog)))),
+                (k, current.id()),
+                ((pt, (closed, (count, (log, slog)))), current),
                 count_ns,
             );
             let tracked authority = ObjectiveInvariant::<InstanceId, CountMachine::authority, AuthorityPred>::new(
@@ -299,28 +368,39 @@ impl ClosableCount {
             ClosableCount {
                 atomic: CachePadded::new(atomic),
                 instance: Tracked(instance),
+                shared: Tracked(shared),
                 inv: Tracked(inv),
                 authority: Tracked(authority),
                 issuer: Tracked(issuer),
             }
         };
-        proof_with! { |= Tracked(initial) }
+        proof_decl! { let tracked start = (initial, _vs.get(), retained); }
+        proof_with! { |= Tracked(start) }
         count
     }
 
     /// Counts one entry in. `false` when the count is closed; that entry is not undone.
     #[verus_spec(entered =>
-        with Tracked(vs): Tracked<&mut ViewSeen>,
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(cursor): Tracked<&mut Option<CountCursor>>,
             Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
             Tracked(w): Tracked<Option<&CountMachine::closed_at>>,
             Tracked(right): Tracked<CountMachine::enter_rights>
             -> tokens: Tracked<(CountMachine::entries_multiset, CountMachine::joined)>
         requires
-            self.wf(),
+            self.wf(), self.permits(*old(cursor), old(vs)@),
             right.instance_id() == self.id(),
             right.count() == 1,
             seen is Some ==> w is Some && w->0.instance_id() == self.id() && w->0.element() == seen->0,
         ensures
+            self.permits(*final(cursor), final(vs)@),
+            final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> final(cursor).unwrap().id() == old(cursor).unwrap().id(),
+            old(cursor).is_some() ==> {
+                let prior = old(cursor).unwrap()@.unwrap();
+                &&& entered == !prior.1
+                &&& tokens@.1.element() == (prior.0 + 1, prior.1, prior.2 + 1)
+                &&& final(cursor).unwrap()@ == Some(tokens@.1.element())
+            },
             final(vs)@.contains(old(vs)@),
             tokens@.0.instance_id() == self.id(),
             tokens@.0.multiset() == Multiset::singleton((tokens@.1.element().0, final(vs)@)),
@@ -339,10 +419,21 @@ impl ClosableCount {
         let before: i64;
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (mut pt, (closed, (mut count, (log, mut slog)))) = g;
+            let tracked ((mut pt, (closed, (mut count, (log, mut slog)))), mut current) = g;
+            proof {
+                self.agree(&current, &*cursor, vs@);
+                self.instance@.atomic().get_timestamp_loc(pt, vs@);
+            }
             let ghost tm = choose|tm: nat|
                 contiguous(pt.hist(), self.first(), tm)
                     && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
+            proof {
+                if current@.is_some() {
+                    assert(pt.hist().contains_timestamp(tm));
+                    assert(pt.hist().contains_timestamp(current@.unwrap().0));
+                    assert(tm == current@.unwrap().0);
+                }
+            }
             let ghost old_pt = pt;
             let ghost old_slog = slog.value();
             proof { axiom_fewer_than_max_entries(&count); }
@@ -374,11 +465,17 @@ impl ClosableCount {
                 lemma_log_kept(old_pt, pt, log.value());
                 assert(pt.hist().value((tm + 1) as nat) == vstd::wrapping::i64_specs::wrapping_add(b, 1));
                 lemma_modify(
-                    self.inv@.constant(), old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
+                    self.inv@.constant().0, old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
                     up.store_message_view,
                 );
             }
-            proof { g = (pt, (closed, (count, (log, slog)))); }
+            proof {
+                if cursor.is_some() {
+                    current.update(cursor.tracked_borrow_mut(), Some((tm + 1, closed.value(), count.value())));
+                }
+                self.instance@.atomic().get_timestamp_loc(pt, vs@);
+                g = ((pt, (closed, (count, (log, slog)))), current);
+            }
         });
         proof_decl! { let tracked tokens = (entry.tracked_unwrap(), state.tracked_unwrap()); }
         proof_with! { |= Tracked(tokens) }
@@ -387,13 +484,22 @@ impl ClosableCount {
 
     /// Takes `entries` off the count: at most the entries in.
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<CountMachine::entries_multiset>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(cursor): Tracked<&mut Option<CountCursor>>, Tracked(held): Tracked<CountMachine::entries_multiset>
             -> receipt: Tracked<CountMachine::left>
         requires
-            self.wf(),
+            self.wf(), self.permits(*old(cursor), old(vs)@),
             held.instance_id() == self.id(),
             held.multiset().len() == entries,
         ensures
+            self.permits(*final(cursor), final(vs)@),
+            final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> final(cursor).unwrap().id() == old(cursor).unwrap().id(),
+            old(cursor).is_some() ==> {
+                let prior = old(cursor).unwrap()@.unwrap();
+                &&& prior.2 >= entries
+                &&& final(cursor).unwrap()@ == Some((if entries > 0 { prior.0 + 1 } else { prior.0 },
+                    prior.1, (prior.2 - entries) as nat))
+            },
             final(vs)@.contains(old(vs)@),
             receipt@.instance_id() == self.id(),
             receipt@.count() == entries,
@@ -415,10 +521,21 @@ impl ClosableCount {
             let before: i64;
             let atomic = padded_get(&self.atomic);
             open_atomic_invariant!(self.inv.borrow().inner() => g => {
-                let tracked (mut pt, (closed, (mut count, (log, mut slog)))) = g;
+                let tracked ((mut pt, (closed, (mut count, (log, mut slog)))), mut current) = g;
+                proof {
+                    self.agree(&current, &*cursor, vs@);
+                    self.instance@.atomic().get_timestamp_loc(pt, vs@);
+                }
                 let ghost tm = choose|tm: nat|
                     contiguous(pt.hist(), self.first(), tm)
                         && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
+                proof {
+                    if current@.is_some() {
+                        assert(pt.hist().contains_timestamp(tm));
+                        assert(pt.hist().contains_timestamp(current@.unwrap().0));
+                        assert(tm == current@.unwrap().0);
+                    }
+                }
                 let ghost old_pt = pt;
                 let ghost old_slog = slog.value();
                 proof { self.instance.borrow().count_covers(held.multiset(), &count, &held); }
@@ -442,11 +559,17 @@ impl ClosableCount {
                     lemma_log_kept(old_pt, pt, log.value());
                     assert(pt.hist().value((tm + 1) as nat) == vstd::wrapping::i64_specs::wrapping_sub(b, entries as i64));
                     lemma_modify(
-                        self.inv@.constant(), old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
+                        self.inv@.constant().0, old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
                         up.store_message_view,
                     );
                 }
-                proof { g = (pt, (closed, (count, (log, slog)))); }
+                proof {
+                    if cursor.is_some() {
+                        current.update(cursor.tracked_borrow_mut(), Some((tm + 1, closed.value(), count.value())));
+                    }
+                    self.instance@.atomic().get_timestamp_loc(pt, vs@);
+                    g = ((pt, (closed, (count, (log, slog)))), current);
+                }
             });
             check_left(before, entries);
         }
@@ -462,10 +585,18 @@ impl ClosableCount {
 
     /// Closes the count whatever has entered.
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen> -> witness: Tracked<CountMachine::closed_at>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(cursor): Tracked<&mut Option<CountCursor>> -> witness: Tracked<CountMachine::closed_at>
         requires
-            self.wf(),
+            self.wf(), self.permits(*old(cursor), old(vs)@),
         ensures
+            self.permits(*final(cursor), final(vs)@),
+            final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> final(cursor).unwrap().id() == old(cursor).unwrap().id(),
+            old(cursor).is_some() ==> {
+                let prior = old(cursor).unwrap()@.unwrap();
+                &&& final(cursor).unwrap()@ == Some((prior.0 + 1, true, prior.2))
+                &&& witness@.element().0 == prior.0 + 1
+            },
             final(vs)@.contains(old(vs)@),
             witness@.instance_id() == self.id(),
             final(vs)@ == witness@.element().1,
@@ -487,10 +618,21 @@ impl ClosableCount {
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.authority.borrow().inner() => authority => {
             open_atomic_invariant!(self.inv.borrow().inner() => g => {
-                let tracked (mut pt, (mut closed, (count, (mut log, mut slog)))) = g;
+                let tracked ((mut pt, (mut closed, (count, (mut log, mut slog)))), mut current) = g;
+                proof {
+                    self.agree(&current, &*cursor, vs@);
+                    self.instance@.atomic().get_timestamp_loc(pt, vs@);
+                }
                 let ghost tm = choose|tm: nat|
                     contiguous(pt.hist(), self.first(), tm)
                         && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
+                proof {
+                    if current@.is_some() {
+                        assert(pt.hist().contains_timestamp(tm));
+                        assert(pt.hist().contains_timestamp(current@.unwrap().0));
+                        assert(tm == current@.unwrap().0);
+                    }
+                }
                 let ghost old_pt = pt;
                 let ghost old_slog = slog.value();
                 #[allow(unused_variables, reason = "read by the proof only")]
@@ -512,11 +654,17 @@ impl ClosableCount {
                     witness = Some(w);
                     assert(log_ok(pt, log.value()));
                     lemma_modify(
-                        self.inv@.constant(), old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
+                        self.inv@.constant().0, old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
                         up.store_message_view,
                     );
                 }
-                proof { g = (pt, (closed, (count, (log, slog)))); }
+                proof {
+                    if cursor.is_some() {
+                        current.update(cursor.tracked_borrow_mut(), Some((tm + 1, closed.value(), count.value())));
+                    }
+                    self.instance@.atomic().get_timestamp_loc(pt, vs@);
+                    g = ((pt, (closed, (count, (log, slog)))), current);
+                }
             });
         });
         proof_decl! { let tracked witness = witness.tracked_unwrap(); }
@@ -526,7 +674,7 @@ impl ClosableCount {
 
     /// Closes the count if no entry is in; `false` when one is, or the count is already closed.
     #[verus_spec(closed =>
-        with Tracked(vs): Tracked<&mut ViewSeen>,
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(cursor): Tracked<&mut Option<CountCursor>>,
             Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
             Tracked(w): Tracked<Option<&CountMachine::closed_at>>,
             Tracked(held): Tracked<Option<&CountMachine::entries_multiset>>,
@@ -537,12 +685,21 @@ impl ClosableCount {
                 Option<CountMachine::closed_at>,
             )>
         requires
-            self.wf(),
+            self.wf(), self.permits(*old(cursor), old(vs)@),
             held is Some ==> held->0.instance_id() == self.id(),
             seen is Some ==> w is Some && w->0.instance_id() == self.id() && w->0.element() == seen->0,
             right.instance_id() == self.id(),
             right.count() == 1,
         ensures
+            self.permits(*final(cursor), final(vs)@),
+            final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> final(cursor).unwrap().id() == old(cursor).unwrap().id(),
+            old(cursor).is_some() ==> {
+                let prior = old(cursor).unwrap()@.unwrap();
+                &&& out@.0.element() == prior
+                &&& closed == (!prior.1 && prior.2 == 0)
+                &&& final(cursor).unwrap()@ == if closed { Some((prior.0 + 1, true, 0nat)) } else { Some(prior) }
+            },
             final(vs)@.contains(old(vs)@),
             out@.0.instance_id() == self.id(),
             closed <==> (!out@.0.element().1 && out@.0.element().2 == 0),
@@ -564,10 +721,21 @@ impl ClosableCount {
         let ok: Result<i64, i64>;
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (mut pt, (mut closed, (count, (mut log, mut slog)))) = g;
+            let tracked ((mut pt, (mut closed, (count, (mut log, mut slog)))), mut current) = g;
+            proof {
+                self.agree(&current, &*cursor, vs@);
+                self.instance@.atomic().get_timestamp_loc(pt, vs@);
+            }
             let ghost tm = choose|tm: nat|
                 contiguous(pt.hist(), self.first(), tm)
                     && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
+            proof {
+                if current@.is_some() {
+                    assert(pt.hist().contains_timestamp(tm));
+                    assert(pt.hist().contains_timestamp(current@.unwrap().0));
+                    assert(tm == current@.unwrap().0);
+                }
+            }
             let ghost old_pt = pt;
             let ghost old_slog = slog.value();
             proof {
@@ -607,7 +775,7 @@ impl ClosableCount {
                     witness = Some(nw);
                     assert(log_ok(pt, log.value()));
                     lemma_modify(
-                        self.inv@.constant(), old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
+                        self.inv@.constant().0, old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
                         up.store_message_view,
                     );
                 } else {
@@ -617,14 +785,26 @@ impl ClosableCount {
                     assert(old_pt.hist().contains_timestamp(lt));
                     assert(old_pt.hist().value(lt) == v);
                     assert(v != 0);
+                    if current@.is_some() {
+                        assert(lt == tm);
+                    }
                     let (c, n) = choose|c: bool, n: nat|
                         #[trigger] old_slog.contains((lt, c, n)) && old_pt.hist().value(lt) as int == encode(c, n)
                             && n <= MAX_COUNT;
+                    if current@.is_some() {
+                        lemma_encode_inj(c, n, closed.value(), count.value());
+                    }
                     let tracked st = self.instance.borrow().witness_state((lt, c, n), &slog);
                     state = Some(st);
                 }
             }
-            proof { g = (pt, (closed, (count, (log, slog)))); }
+            proof {
+                if cursor.is_some() && res.is_ok() {
+                    current.update(cursor.tracked_borrow_mut(), Some((tm + 1, closed.value(), count.value())));
+                }
+                self.instance@.atomic().get_timestamp_loc(pt, vs@);
+                g = ((pt, (closed, (count, (log, slog)))), current);
+            }
         });
         proof_decl! { let tracked out = (state.tracked_unwrap(), spent, witness); }
         proof_with! { |= Tracked(out) }
@@ -640,12 +820,12 @@ impl ClosableCount {
 
     /// Whether the count is closed.
     #[verus_spec(closed =>
-        with Tracked(vs): Tracked<&mut ViewSeen>,
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(cursor): Tracked<&mut Option<CountCursor>>,
             Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
             Tracked(w): Tracked<Option<&CountMachine::closed_at>>
             -> witness: Tracked<Option<CountMachine::closed_at>>
         requires
-            self.wf(),
+            self.wf(), self.permits(*old(cursor), old(vs)@),
             seen is Some ==> {
                 &&& w is Some
                 &&& w->0.instance_id() == self.id()
@@ -653,6 +833,11 @@ impl ClosableCount {
                 &&& old(vs)@.contains(seen.unwrap().1)
             },
         ensures
+            self.permits(*final(cursor), final(vs)@),
+            final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> final(cursor).unwrap().id() == old(cursor).unwrap().id(),
+            *final(cursor) == *old(cursor),
+            old(cursor).is_some() ==> closed == old(cursor).unwrap()@.unwrap().1,
             final(vs)@.contains(old(vs)@),
             seen is Some ==> closed,
             closed ==> witness@ is Some && witness@->0.instance_id() == self.id()
@@ -666,7 +851,11 @@ impl ClosableCount {
         let v: i64;
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (pt, (closed, (count, (mut log, slog)))) = g;
+            let tracked ((pt, (closed, (count, (mut log, slog)))), current) = g;
+            proof {
+                self.agree(&current, &*cursor, vs@);
+                self.instance@.atomic().get_timestamp_loc(pt, vs@);
+            }
             let ghost old_vs = vs@;
             proof {
                 if let Some(s) = seen {
@@ -681,6 +870,17 @@ impl ClosableCount {
             );
             v = x;
             proof {
+                if current@.is_some() {
+                    let frame = current@.unwrap();
+                    assert(pt.hist().contains_timestamp(ld.timestamp));
+                    assert(ld.timestamp == frame.0);
+                    let tm = choose|tm: nat|
+                        contiguous(pt.hist(), self.first(), tm)
+                            && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
+                    assert(pt.hist().contains_timestamp(tm));
+                    assert(tm == ld.timestamp);
+                    lemma_decode(closed.value(), count.value(), x);
+                }
                 if let Some(s) = seen {
                     assert(pt.hist().contains_timestamp(s.0));
                     assert(pt.hist().value(s.0) < 0);
@@ -692,7 +892,10 @@ impl ClosableCount {
                     out = Some(nw);
                 }
             }
-            proof { g = (pt, (closed, (count, (log, slog)))); }
+            proof {
+                self.instance@.atomic().get_timestamp_loc(pt, vs@);
+                g = ((pt, (closed, (count, (log, slog)))), current);
+            }
         });
         proof_with! { |= Tracked(out) }
         v < 0
@@ -700,13 +903,13 @@ impl ClosableCount {
 
     /// The entries not yet left, whether or not the count is closed.
     #[verus_spec(count =>
-        with Tracked(vs): Tracked<&mut ViewSeen>,
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(cursor): Tracked<&mut Option<CountCursor>>,
             Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
             Tracked(w): Tracked<Option<&CountMachine::closed_at>>,
             Tracked(held): Tracked<Option<&CountMachine::entries_multiset>>
             -> state: Tracked<(CountMachine::state_at, Option<CountMachine::closed_at>)>
         requires
-            self.wf(),
+            self.wf(), self.permits(*old(cursor), old(vs)@),
             seen is Some ==> {
                 &&& w is Some
                 &&& w->0.instance_id() == self.id()
@@ -716,6 +919,11 @@ impl ClosableCount {
             held is Some ==> held->0.instance_id() == self.id()
                 && forall|e: Entry| #[trigger] held->0.multiset().count(e) > 0 ==> old(vs)@.contains(e.1),
         ensures
+            self.permits(*final(cursor), final(vs)@),
+            final(cursor).is_some() == old(cursor).is_some(),
+            old(cursor).is_some() ==> final(cursor).unwrap().id() == old(cursor).unwrap().id(),
+            *final(cursor) == *old(cursor),
+            old(cursor).is_some() ==> state@.0.element() == old(cursor).unwrap()@.unwrap(),
             final(vs)@.contains(old(vs)@),
             state@.0.instance_id() == self.id(),
             count as nat == state@.0.element().2,
@@ -741,7 +949,11 @@ impl ClosableCount {
         let v: i64;
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (pt, (closed, (count, (mut log, slog)))) = g;
+            let tracked ((pt, (closed, (count, (mut log, slog)))), current) = g;
+            proof {
+                self.agree(&current, &*cursor, vs@);
+                self.instance@.atomic().get_timestamp_loc(pt, vs@);
+            }
             let ghost old_vs = vs@;
             proof {
                 if let Some(s) = seen {
@@ -756,12 +968,26 @@ impl ClosableCount {
             );
             v = x;
             proof {
+                if current@.is_some() {
+                    let frame = current@.unwrap();
+                    assert(pt.hist().contains_timestamp(ld.timestamp));
+                    assert(ld.timestamp == frame.0);
+                    let tm = choose|tm: nat|
+                        contiguous(pt.hist(), self.first(), tm)
+                            && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
+                    assert(pt.hist().contains_timestamp(tm));
+                    assert(tm == ld.timestamp);
+                    lemma_decode(closed.value(), count.value(), x);
+                }
                 assert(pt.hist().contains_timestamp(ld.timestamp));
                 assert(pt.hist().value(ld.timestamp) == x);
                 let (c, n) = choose|c: bool, n: nat|
                     #[trigger] slog.value().contains((ld.timestamp, c, n)) && pt.hist().value(ld.timestamp) as int == encode(c, n)
                         && n <= MAX_COUNT;
                 lemma_decode(c, n, x);
+                if current@.is_some() {
+                    lemma_encode_inj(c, n, closed.value(), count.value());
+                }
                 if let Some(s) = seen {
                     assert(pt.hist().contains_timestamp(s.0));
                     assert(pt.hist().value(s.0) < 0);
@@ -787,7 +1013,10 @@ impl ClosableCount {
                     out = Some(nw);
                 }
             }
-            proof { g = (pt, (closed, (count, (log, slog)))); }
+            proof {
+                self.instance@.atomic().get_timestamp_loc(pt, vs@);
+                g = ((pt, (closed, (count, (log, slog)))), current);
+            }
         });
         proof_decl! { let tracked state = (state.tracked_unwrap(), out); }
         proof_with! { |= Tracked(state) }
@@ -801,7 +1030,7 @@ impl<'a> Leaving<'a> {
     #[verus_spec(leaving =>
         with Ghost(held_ns): Ghost<int> -> handle: Tracked<LeavingHandle>
         requires
-            count.wf(),
+            count.wf(), count.shared(),
             held_ns != count.count_ns(),
             held_ns != count.authority_ns(),
             held_ns != count.issuer_ns(),
@@ -908,7 +1137,7 @@ impl<'a> Leaving<'a> {
         }
         let (n, _tokens) =
             verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
-        proof_with! { Tracked(vs), _tokens => Tracked(receipt) }
+        proof_with! { Tracked(vs), Tracked(&mut None), _tokens => Tracked(receipt) }
         self.count.leave(n);
         proof_with! { |= Tracked(receipt) }
         ()
@@ -955,11 +1184,10 @@ impl Default for ClosableCount {
             count.wf(),
             count.count_ns() == 0,
             count.authority_ns() == 1,
-            count.issuer_ns() == 2,
+            count.issuer_ns() == 2, count.shared(),
     )]
     fn default() -> Self {
-        proof_decl! { let tracked _initial: CountMachine::state_at; }
-        proof_with! { Ghost(0), Ghost(1), Ghost(2) => Tracked(_initial) }
+        proof_with! { Ghost(0), Ghost(1), Ghost(2), Ghost(false) => _ }
         Self::new()
     }
 }

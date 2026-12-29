@@ -17,6 +17,7 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
 use super::QueueWord;
+use super::shared_sample::{RefusalLimit, ReservationLimit};
 
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::{coherent, head_covered};
@@ -215,6 +216,66 @@ pub(in crate::queues) fn load_head_obs(
 {
     let (val, load) = word.0.load(Ordering::Acquire, Tracked(view), Tracked(pt));
     (val, load, Tracked::assume_new())
+}
+
+/// A live reservation or renewal consumes the observation for this
+/// comparison. A mismatch carries no counter-distance assumption.
+#[inline(always)]
+#[verifier::atomic]
+#[verifier::external_body]
+pub(in crate::queues) fn compare_in_window(
+    word: &QueueWord,
+    current: i64,
+    next: i64,
+    Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(point): Tracked<&mut AtomicPointsTo<i64>>,
+    Tracked(limit): Tracked<ReservationLimit>,
+) -> (out: (Result<i64, i64>, Ghost<UpdateData>))
+    requires
+        word.loc() == old(point).loc(),
+        limit.bound_to(*old(point), old(view)@, current),
+    ensures
+        out.1@.success_order == Ordering::AcqRel,
+        out.1@.failure_order == Some(Ordering::Relaxed),
+        out.1@.weak == Some(false),
+        match out.0 {
+            Ok(v) => {
+                &&& current == v
+                &&& update_success(
+                    *old(point), *final(point), old(view)@, final(view)@,
+                    current, next, Ordering::AcqRel, out.1@,
+                )
+                &&& limit.within_cycle(out.1@.load_timestamp)
+            },
+            Err(v) => {
+                &&& current != v
+                &&& update_fail(
+                    *old(point), *final(point), old(view)@, final(view)@,
+                    v, Ordering::Relaxed, out.1@,
+                )
+            },
+        },
+    opens_invariants none
+    no_unwind
+{
+    word.0.compare_exchange(
+        current, next, Ordering::AcqRel, Ordering::Relaxed,
+        Tracked(view), Tracked(point),
+    )
+}
+
+/// Apply the read-distance bound only at a bounded queue's full result.
+#[inline(always)]
+#[verifier::external_body]
+pub(in crate::queues) fn observed_full(
+    used: u64, window: i64, Tracked(limit): Tracked<RefusalLimit>,
+) -> (full: bool)
+    requires limit.bound_to(used, window), used >= window as u64,
+    ensures full == (used <= window as u64), full ==> limit.within_cycle(),
+    opens_invariants none
+    no_unwind
+{
+    used <= window as u64
 }
 
 /// Executes the dependent tail reservation CAS, consuming [`LiveTailObs`] by value.

@@ -29,9 +29,10 @@ use crate::queues::sp_access::verus::{
 };
 use crate::queues::verus::bounded_reuse_view::SlotRetirement;
 use crate::queues::verus::front_history::FrontMessage;
+use crate::queues::verus::growing_physical::life::seen_at;
 use crate::queues::verus::growing_physical::life::{Life, PosState};
 use crate::queues::verus::ownership::{
-    LedgerEvent, Occurrence, OwnsOccurrence, QueueEvent, QueueShared, Refusal, Reservation, Slot,
+    LedgerEvent, Occurrence, OwnsOccurrence, QueueEvent, QueueWrite, Refusal, Reservation, Slot,
     Window, prove_permission_absent,
 };
 use crate::queues::verus::sp_credit::{
@@ -50,6 +51,7 @@ use vstd::arithmetic::div_mod::lemma_fundamental_div_mod;
 use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
+use vstd::resource::ghost_var::GhostVarAuth;
 use vstd::wrapping::i64_specs::wrapping_add;
 
 verus! {
@@ -447,9 +449,46 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         (new_state, Ghost((tails, tail_pt, epochs, epoch_pt, head)))
     }
 
+    proof fn equal_modulo_epoch(tail_val: i64, tail_pos: int, epoch_pos: int)
+        requires represents(tail_val, tail_pos), represents(tail_val, epoch_pos),
+        ensures (epoch_pos - tail_pos) % TICKET_PERIOD == 0,
+    {
+        assert(((epoch_pos - tail_pos) % TICKET_PERIOD) == 0) by {
+            lemma_fundamental_div_mod(tail_pos - tail_val as int, TICKET_PERIOD);
+            lemma_fundamental_div_mod(epoch_pos - tail_val as int, TICKET_PERIOD);
+            let q1 = (tail_pos - tail_val as int) / TICKET_PERIOD;
+            let q2 = (epoch_pos - tail_val as int) / TICKET_PERIOD;
+            assert(epoch_pos - tail_pos == TICKET_PERIOD * (q2 - q1) + 0) by (nonlinear_arith)
+                requires
+                    tail_pos - tail_val as int == TICKET_PERIOD * q1,
+                    epoch_pos - tail_val as int == TICKET_PERIOD * q2;
+            lemma_fundamental_div_mod_converse_mod(epoch_pos - tail_pos, TICKET_PERIOD, q2 - q1, 0);
+        };
+    }
+
+    proof fn full_slot_counts(head: int, tail: int, epoch: int, capacity: int)
+        requires
+            0 <= head <= tail <= epoch,
+            head % 2 == 0, tail % 2 == 0, epoch % 2 == 0,
+            (epoch - tail) % TICKET_PERIOD == 0,
+            capacity * 2 <= tail - head,
+        ensures
+            head == 2 * ((head / 2) as nat),
+            tail == 2 * ((tail / 2) as nat),
+            epoch == 2 * ((epoch / 2) as nat),
+            ((head / 2) as nat) + capacity <= (tail / 2) as nat,
+            ((2 * ((epoch / 2) as nat) - 2 * ((tail / 2) as nat)) % TICKET_PERIOD) == 0,
+    {
+        lemma_fundamental_div_mod(head, 2);
+        lemma_fundamental_div_mod(tail, 2);
+        lemma_fundamental_div_mod(epoch, 2);
+    }
+
+    #[verifier::spinoff_prover]
     pub(in crate::queues) proof fn finish_bounded_full(
         tracked &self,
         tracked state: BoundedMpState<T, S>,
+        tracked writer: &QueueWrite,
         tracked tail_snap: &CounterSnap,
         tracked epoch_snap: &CounterSnap,
         tracked head_snap: &CounterSnap,
@@ -465,6 +504,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
     ) -> (tracked out: (BoundedMpState<T, S>, Ghost<Refusal<T>>))
         requires
             BoundedMpPred::inv(self.key(), state),
+            writer.id() == self.credential_id(),
             TailSample::valid_parts(*tail_snap, tail_ev, tail_at_load, self, tail_val, seen),
             EpochSample::valid_parts(*epoch_snap, epoch_ev, epoch_at_load, self, tail_val, seen),
             HeadObs::valid_parts(*head_snap, head_ev, head_at_load, self, head_val, seen),
@@ -474,6 +514,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         ensures
             BoundedMpPred::inv(self.key(), out.0),
             out.1@.observes(self.ledger_id(), self.queue_id(), self.capacity()),
+            writer.progress() matches Some(frontier) ==> frontier.tail == out.1@.at_check.tail(),
     {
         self.expose_fields();
         let ghost key = self.key();
@@ -490,8 +531,11 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         let ghost head = HeadRight::from_parts(words.1.1);
         let ghost life = Life::from_parts(life_state.0);
         let ghost rp = life_state.1.1@;
-        assert(0 <= rp.published <= life.consumed) by { reveal(life_inv); };
+        assert(0 <= rp.published <= life.consumed <= life.end) by { reveal(life_inv); };
         let ghost items = ledger_state.1.1.1@;
+        writer.observe(&ledger_state.1.0.0.1);
+        assert(full_window(key, life, items).tail() == life.end);
+        assert(writer.progress() matches Some(frontier) ==> frontier.tail == life.end);
 
         counter_log_authenticate(&mut tail_log, &self.tail_log, tail_snap, tail_pt, tails.positions(), None);
         counter_log_authenticate(&mut epoch_log, &self.epoch_log, epoch_snap, epoch_pt, epochs.positions(), Some(epoch_source));
@@ -501,18 +545,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         let ghost epoch_pos = epoch_snap.1@.pos;
         let ghost head_pos = head_snap.1@.pos;
 
-        assert(((epoch_pos - tail_pos) % TICKET_PERIOD) == 0) by {
-            lemma_fundamental_div_mod(tail_pos - tail_val as int, TICKET_PERIOD);
-            lemma_fundamental_div_mod(epoch_pos - tail_val as int, TICKET_PERIOD);
-            let q1 = (tail_pos - tail_val as int) / TICKET_PERIOD;
-            let q2 = (epoch_pos - tail_val as int) / TICKET_PERIOD;
-            assert(epoch_pos - tail_pos == TICKET_PERIOD * (q2 - q1) + 0) by (nonlinear_arith)
-                requires
-                    tail_pos - tail_val as int == TICKET_PERIOD * q1,
-                    epoch_pos - tail_val as int == TICKET_PERIOD * q2;
-            lemma_fundamental_div_mod_converse_mod(epoch_pos - tail_pos, TICKET_PERIOD, q2 - q1, 0);
-        };
-
+        Self::equal_modulo_epoch(tail_val, tail_pos, epoch_pos);
         assert(0 < key.window_width() <= i64::MAX);
         bounded_full_distance(tail_val, head_val, key.window_width() as i64, tail_pos, head_pos);
         assert(key.window_width() <= tail_pos - head_pos);
@@ -536,6 +569,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         let tracked ev = self.ledger.observe(&ledger_state.0.0);
         let tracked cert = QueueEvent::from_token(ev);
 
+        Self::full_slot_counts(head_pos, tail_pos, epoch_pos, key.capacity as int);
         let ghost refusal_val = Refusal {
             at_check: cur,
             head_read: (head_pos / 2) as nat,
@@ -1518,7 +1552,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         tail_ev: TicketEvidence,
         tail_at_load: AtomicPointsTo<i64>,
         tracked epoch_sample: &EpochSample,
-        tracked shared_cred: &QueueShared,
+        tracked writer: &mut QueueWrite,
         tracked owned: OwnsOccurrence<T>,
     ) -> (tracked out: (
         BoundedMpState<T, S>,
@@ -1536,7 +1570,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
                     ),
                 ),
             ),
-            shared_cred.id() == self.credential_id(),
+            old(writer).id() == self.credential_id(), old(writer).ready(),
             TailSample::valid_parts(*tail_snap, tail_ev, tail_at_load, self, tail_val, old_view),
             epoch_sample.valid(self, epoch_val, old_view),
             tail_snap.1@.pos <= epoch_sample.snap.1@.pos,
@@ -1551,20 +1585,22 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             !cas_ok ==> (tail_pt == old_tail_pt && new_view.contains(old_view)),
         ensures
             BoundedMpPred::inv(self.key(), out.0),
+            out.1 matches Some(claim) ==> old(writer).reserved(final(writer), claim.position),
+            !cas_ok ==> *final(writer) == *old(writer),
             cas_ok == out.1.is_some(),
             (!cas_ok) == out.2.is_some(),
             out.1 matches Some(claim) ==> {
                 &&& claim.valid(self, owned.occurrence().value, new_view)
                 &&& claim.occ == owned.occurrence()
+                &&& owned.precedes(self.ledger_id(), claim.position)
                 &&& claim.tail_word == tail_val
             },
             out.2 matches Some(returned) ==> returned == owned,
     {
         self.expose_fields();
-        shared_cred.id_is_instance();
         let ghost key = self.key();
         let tracked (
-            (((mut ledger_window, mut right_specs), (mut activated, (mut win_log, Ghost(mut items))))),
+            (((mut ledger_window, mut right_specs), (((mut activated, mut current), (Ghost(mut history), recorded)), (mut win_log, Ghost(mut items))))),
             ((mut tails, ((epoch_pt, Ghost(epochs)), head_parts)),
              ((mut tail_log, (mut epoch_log, head_log)), (Ghost(epoch_source), (Ghost(mut grant_tail), Ghost(tail_cover)))),
              (life_parts, (life_reader, consumer_auth))),
@@ -1575,7 +1611,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         expose_pred(
             key,
             (
-                ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
+                ((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (win_log, Ghost(items)))),
                 (
                     (old_words, ((tail_log, (epoch_log, head_log)), old_meta)),
                     (life_parts, (life_reader, consumer_auth)),
@@ -1675,6 +1711,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             let ghost before_win = full_window(key, life, items);
             let tracked occ_owned = owned_opt.tracked_take();
             let ghost occ = occ_owned.occurrence();
+            occ_owned.before_reservation(&self.ledger, &ledger_window);
             let tracked mut perm = occ_owned.into_permission();
             prove_permission_absent(&self.ledger, &ledger_window, &right_specs, &mut perm);
 
@@ -1688,10 +1725,25 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
                 reserved_win.identities_only(), perm_spec, &mut ledger_window, &mut right_specs, perm,
             );
             let tracked res_cert = QueueEvent::from_token(res_ev);
-            activated = Some(shared_cred.share_permission());
+            history.append(before_win, reserved_win, occ);
+            history = history.reserve(occ);
+            activated = Some(writer.share_permission());
+            writer.observe(&current);
+            writer.reserve(&mut current, p);
 
             let tracked (slot_right, vac_cell) = life.claim(new_view);
             items = items.insert(p, occ);
+            if let Some(frontier) = current.value() {
+                assert(frontier.pending);
+                assert forall|i: int| life.consumed <= i < life.end - (frontier.pending as int) implies {
+                    &&& !(#[trigger] life.state(i) is Claimed)
+                    &&& seen_at(life.points[key.life_key.index(i)], frontier.seen, life.stamp(i))
+                } by {
+                    assert(old_life.marks.contains_key(i));
+                    assert(!(old_life.state(i) is Claimed));
+                    assert(life.marks[i] == old_life.marks[i]);
+                }
+            }
             assert(full_window(key, life, items).slots =~= reserved_win.slots) by {
                 let fw = full_window(key, life, items);
                 assert(fw.slots.len() == reserved_win.slots.len());
@@ -1739,7 +1791,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             next_tails = tails;
         }
         let tracked new_state = (
-            ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
+            ((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (win_log, Ghost(items)))),
             (
                 (((tail_pt, Ghost(next_tails)), ((epoch_pt, Ghost(epochs)), head_parts)),
                  ((tail_log, (epoch_log, head_log)), (Ghost(epoch_source), (Ghost(grant_tail), Ghost(tail_cover))))),
@@ -1823,7 +1875,9 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         store: StoreData,
         start: ThreadView,
         after: ThreadView,
-    ) -> (tracked out: (BoundedMpState<T, S>, Ghost<Reservation<T>>))
+        tracked writer: &mut QueueWrite,
+        tracked view: ViewSeen,
+    ) -> (tracked out: (BoundedMpState<T, S>, Reservation<T>))
         requires
             before == Life::from_parts(before_parts),
             before.valid(),
@@ -1832,6 +1886,8 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             BoundedMpPred::inv(self.key(), (rest.0, (rest.1.0, (before_parts, rest.1.1)))),
             life.without_word(before, self.key().life_key.index(claim.position)),
             claim.valid(self, S::packed_item(parts), start),
+            old(writer).id() == self.credential_id(), old(writer).claimed(claim.position),
+            old(writer).visible(start), view@ == after,
             S::is_payload_word(word),
             store.order == Ordering::Release,
             store_release(
@@ -1845,14 +1901,16 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             store.message_view.contains(S::parts_thread_view(parts)),
         ensures
             BoundedMpPred::inv(self.key(), out.0),
-            out.1@.transfers(self.ledger_id(), self.queue_id(), self.capacity(), claim.occ),
+            out.1.transfers(self.ledger_id(), self.queue_id(), self.capacity(), claim.occ),
+            out.1.before.tail() == claim.position,
+            old(writer).published(final(writer), after),
     {
         self.expose_fields();
         let ghost key = self.key();
         expose_pred(key, (rest.0, (rest.1.0, (before_parts, rest.1.1))));
         reveal(life_inv);
         reveal(ledger_inv);
-        let tracked (((mut ledger_window, right_specs), (activated, (mut win_log, Ghost(items)))),
+        let tracked (((mut ledger_window, right_specs), (((activated, mut current), (Ghost(history), mut recorded)), (mut win_log, Ghost(items)))),
             (counters, readers)) = rest;
         let tracked ClaimProof {
             position, tail_word: _, slot_right, occ,
@@ -1891,9 +1949,12 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             slots: publishing_win.slots.update(offset, Slot { item: occ, published: true }),
             ..publishing_win
         };
-        let tracked pub_ev = self.ledger.publish(
-            published_win.identities_only(), offset, &mut ledger_window,
+        let tracked (auth, returned) = GhostVarAuth::new(occ);
+        let tracked (archive, archived) = GhostVarAuth::new(occ);
+        let tracked (Tracked(pub_ev), Tracked(ticket)) = self.ledger.publish(
+            published_win.identities_only(), offset, (auth.id(), archive.id()), &mut ledger_window,
         );
+        recorded.tracked_insert(position as nat, (ticket.clone(), (archive, Some(auth))));
         let tracked pub_cert = QueueEvent::from_token(pub_ev);
 
         assert(full_window(key, life, items).slots =~= published_win.slots) by {
@@ -1913,7 +1974,32 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
 
         window_log_advance(win_log, self.win_log, publishing_win, published_win);
 
-        let ghost res = Reservation {
+        writer.observe(&current);
+        if let Some(frontier) = writer.progress() {
+            ThreadView::contains_trans(after, start, frontier.seen);
+            assert forall|p: int| life.consumed <= p < life.end implies {
+                &&& !(#[trigger] life.state(p) is Claimed)
+                &&& seen_at(life.points[key.life_key.index(p)], after, life.stamp(p))
+            } by {
+                let point = life.points[key.life_key.index(p)];
+                if p != position {
+                    assert(!(before.state(p) is Claimed));
+                    assert(life.marks[p] == before.marks[p]);
+                    let prior = before.points[key.life_key.index(p)];
+                    assert(prior.loc() == point.loc());
+                    prior.get_timestamp_loc(point, frontier.seen);
+                    point.get_timestamp_monotonic(after, frontier.seen);
+                } else {
+                    assert(seen_at(point, after, store.timestamp));
+                }
+            }
+        }
+        writer.publish(&mut current, view);
+        history.install(publishing_win, published_win, offset);
+        let ghost history = history.publish(position as nat);
+        let tracked res = Reservation {
+            ledger: self.ledger.clone(),
+            accepted: (ticket, returned), archived, history,
             before: before_win,
             reserved: reserved_win,
             publishing: publishing_win,
@@ -1924,7 +2010,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         assert(res.transfers(self.ledger_id(), self.queue_id(), self.capacity(), occ));
 
         let tracked new_state: BoundedMpState<T, S> = (
-            ((ledger_window, right_specs), (activated, (win_log, Ghost(items)))),
+            ((ledger_window, right_specs), (((activated, current), (Ghost(history), recorded)), (win_log, Ghost(items)))),
             (counters, (life.pack(), readers)),
         );
         assert(life_inv(key, new_state.1.1)) by {
@@ -1949,7 +2035,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
             reveal(ledger_inv);
             assert(ledger_window.instance_id() == key.ledger.id());
             assert(right_specs.instance_id() == key.ledger.id());
-            assert(activated matches Some(tok) ==> tok.instance_id() == key.credential_instance && tok.element() == ());
+            assert(activated matches Some(tok) ==> tok.instance_id() == key.credential_instance);
             assert(activated.is_none() ==> life.consumed == 0 && life.end == 0);
             assert(life.end - life.consumed <= key.capacity);
             assert(full_window(key, life, items) == published_win);
@@ -2011,7 +2097,7 @@ impl<T, S: SlotStorage<T>> BoundedMpAccess<T, S> {
         };
         expose_pred(key, new_state);
         assert(BoundedMpPred::inv(key, new_state));
-        (new_state, Ghost(res))
+        (new_state, res)
     }
 }
 

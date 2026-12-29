@@ -153,6 +153,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             observations::issued(out.2@, shared.constant().tail_reads),
             out.2@.1@.0.observation().seen == final(view)@,
             out.2@.1@.1 == custody.claim.sample().logical_tail + RESIZING,
+            observations::reopened(out.2@),
         opens_invariants any
     )]
     pub(in crate::queues::core) unsafe fn mp_resize(

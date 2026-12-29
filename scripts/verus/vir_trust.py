@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks, in the VIR Verus wrote, that Verus checked every function of every proven file (docs/verus/trust-checks.md).
+"""Compare release VIR records with proven source definitions and check trust uses (docs/verus/trust-checks.md).
 
 `cargo verus focus --locked -p <package> -- --log vir --log-dir <dir>/<crate>` verifies one crate and writes its VIR,
 its code after macro expansion and name resolution as Verus checks it, to `<dir>/<crate>/crate.vir` (Verus names the
@@ -14,17 +14,16 @@ module of a proven file this fails on each use of a construct that makes Verus t
   own `HasResolved` assumptions about values moved out of, including guarded enum-field resolutions, are not counted);
 - `external_fn`: a function Verus compiles and does not verify, such as glue written outside `verus!`.
 
-What a macro writes is the macro's: in a proven file, the plain-named stub `#[verus_spec]` writes beside each
-verified `_VERUS_VERIFIED_<name>` function, everything `tokenized_state_machine!` writes in the machine's module (its
-token methods, which Verus trusts by design), and the `const _` that `objective_tokens!` writes are accepted. It also
-fails when a proven file that defines functions has none in the log (Verus did not see it), and it fails closed: every
-crate with a proven file and every workspace member whose manifest sets `[package.metadata.verus] verify = true` must
-have a separate log with an Exec or Proof function body from one of the crate's proven files. Imported declarations
-and spec bodies do not establish the logging crate's identity.
+An ordinary or mounted verification stub requires its own unique Exec or Proof twin. Machine-generated methods
+need a recognized invocation and expansion. A crate with proven files or a workspace member whose manifest sets
+`[package.metadata.verus] verify = true` must supply its own log with an Exec or Proof body from a proven file.
+The log records representation, while check_verified.py checks aggregate solver results.
 
 Usage: vir_trust.py <log dir>   (the directory that holds one directory per crate, named as the crate)
 """
 
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 import pathlib
 import posixpath
 import re
@@ -35,6 +34,7 @@ import tomllib
 # Scripts also run under python -I, which omits their directory from sys.path.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from macro_bindings import crate_externs, source_macro_calls  # noqa: E402
+from source_functions import source_functions
 from source_modules import IDENTIFIER, modules_of  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -161,8 +161,6 @@ SCOPED_ENUM_PAYLOAD = {
 }
 UNIT = ["Typ", "Datatype", ["Dt", "Tuple", "0"], [], []]
 
-FN = re.compile(r"\bfn\s+\w")
-
 
 def parse(text):
     """The log's top-level forms as nested lists of atoms."""
@@ -203,7 +201,7 @@ def field(form, key):
 
 def module_name(path):
     """`a::t%b::t%c` as `a::b::c`."""
-    return path.replace("t%", "")
+    return path.replace("::t%", "::")
 
 
 def spanned(item, kind):
@@ -432,8 +430,9 @@ def crate_uses(items, crate, by_item=None, audited_modules=()):
                 continue
             functions += 1
             module = field(function, ":owning_module")
-            if isinstance(module, str):
-                scoped.add(module_name(module))
+            if not isinstance(module, str):
+                continue  # The record check rejects a missing owner for proven functions.
+            scoped.add(module_name(module))
             if field(field(function, ":attrs") or [], ":is_external_body") == "true":
                 add(module, "external_body", item=within(path, module))
             if field(function, ":proxy") not in (None, "None"):
@@ -475,33 +474,35 @@ class ProvenFile:
     `objective_tokens!` and whether it defines a function."""
 
     def __init__(self, path, module, text, outer_rules=(), externs=(), *, requires_body=False):
-        code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
         self.path = path
         self.module = module
         self.requires_body = requires_body
-        self.machines, self.objective_modules = set(), set()
-        self.generic_machines = {}
+        self.machines, self.objective_modules = {}, set()
+        self.plain_machines = set()
         for owner, macro, prefix, span in source_macro_calls(text, module, outer_rules, externs):
             if macro == "tokenized_state_machine":
                 if len(prefix) == 2 and IDENTIFIER.fullmatch(prefix[0]):
                     name = f"{owner}::{prefix[0].removeprefix('r#')}"
-                    if prefix[1] == "{":
-                        self.machines.add(name)
-                    elif span is not None:
-                        self.generic_machines[name] = f"{path}:{span}"
+                    if span is not None:
+                        self.machines[name] = f"{path}:{span}"
+                        if prefix[1] == "{":
+                            self.plain_machines.add(name)
             elif macro == "objective_tokens":
                 self.objective_modules.add(owner)
-        self.defines_fn = FN.search(code) is not None
+        try:
+            self.functions = Counter(source_functions(text, module, self.machines))
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
 
-    def generic_machine_span(self, module, pattern):
+    def machine_span(self, module, pattern):
         """Only the machine itself emits checks. Two direct children also emit external token methods."""
         if pattern not in ("external_body", "assume"):
             return None
-        if module in self.generic_machines:
-            return self.generic_machines[module]
+        if module in self.machines:
+            return self.machines[module]
         parent, _, child = module.rpartition("::")
         if pattern == "external_body" and child in ("show", "take_step"):
-            return self.generic_machines.get(parent)
+            return self.machines.get(parent)
         return None
 
 
@@ -545,6 +546,82 @@ def read_proven(root):
 EXPANSION = re.compile(r'"([^"]+:\d+:\d+: \d+:\d+) \(#([1-9][0-9]*)\)"')
 
 
+@dataclass(frozen=True)
+class Span:
+    source: str
+    bounds: tuple
+    context: int
+
+
+def parse_span(text):
+    match = re.fullmatch(r'"([^"]+):([1-9]\d*):([1-9]\d*): ([1-9]\d*):([1-9]\d*) \(#(0|[1-9]\d*)\)"', text)
+    if not match:
+        return None
+    row, col, last_row, last_col, context = map(int, match.groups()[1:])
+    # Mounted files retain the relative #[path] spelling.
+    return Span(posixpath.normpath(match[1]), ((row, col), (last_row, last_col)), context)
+
+
+@dataclass(frozen=True)
+class Record:
+    source: str
+    path: str
+    owner: str | None
+    mode: str
+    body: Span | None
+    external: bool
+    signature: Span | None
+    inherited: str | None
+
+    @property
+    def has_body(self):
+        return self.body is not None
+
+    def matches(self, definition):
+        if not self.signature or self.owner != definition.module or self.mode != definition.mode:
+            return False
+        start, end = self.signature.bounds
+        return start <= definition.position < end and bool(self.signature.context) == (
+            definition.templated or definition.derived
+        )
+
+    def matches_twin(self, stub, definition):
+        if not self.signature or self.owner != stub.owner or self.mode != stub.mode:
+            return False
+        # With a split signature Verus spans the attribute, but the block keeps the stub's context.
+        if not definition.templated and self.signature.bounds == definition.attribute:
+            return self.signature.context != 0
+        return self.signature == stub.signature
+
+
+def executable_body(body):
+    """The pinned printer emits a typed block, sometimes coerced from the never type."""
+    match body:
+        case ["@@", str(span), [">", "NeverToAny", ["@@", inner, *rest]], ["Typ", "Decorate", *_]] if span == inner:
+            body = ["@@", inner, *rest]
+    match body:
+        case ["@@", str(span), [">", "Block", list(), _], ["Typ", str(), *_]]:
+            return parse_span(span)
+    return None
+
+
+def inherited_method(function, path, module):
+    """An inherited method has a synthetic name and refers to its trait's exact method."""
+    kind = field(function, ":kind")
+    if not isinstance(kind, list) or kind[:2] != ["FunctionKind", "TraitMethodImpl"]:
+        return None
+    method = fun_path(field(kind, ":inherit_body_from"))
+    if not method or method != fun_path(field(kind, ":method")):
+        return None
+    trait, _, name = method.rpartition("::")
+    implementation = field(kind, ":impl_path")
+    if (not isinstance(implementation, str) or not re.fullmatch(r"impl&%[0-9]+", last(implementation))
+            or trait != field(kind, ":trait_path") or implementation != f"{module}::{last(implementation)}"
+            or path != f"{module}::default%{last(implementation)}%%%{name}"):
+        return None
+    return module_name(method)
+
+
 def function_paths(items, crate):
     """Return crate paths, files, body records and the unique compiler expansions of generated functions."""
     paths, files = set(), set()
@@ -558,16 +635,17 @@ def function_paths(items, crate):
         if path is not None and path.startswith(crate + "::"):
             name = module_name(path)
             file = item[1].strip('"').split(":", 1)[0]
-            files.add(file)
-            # Verus retains the relative #[path] spelling in mounted source spans.
             source = posixpath.normpath(file)
+            files.add(source)
             mode = field(function, ":mode")
             body = field(function, ":body")
-            has_body = mode in ("Exec", "Proof") and isinstance(body, list) and bool(body)
+            external = field(field(function, ":attrs") or [], ":is_external_body") == "true"
+            block = executable_body(body) if mode in ("Exec", "Proof") and not external else None
             owning_module = field(function, ":owning_module")
             owner_name = module_name(owning_module) if isinstance(owning_module, str) else None
-            records.append((source, name, owner_name, mode, has_body))
-            # Only a unique function from a single compiler expansion can belong to a generic machine.
+            inherited = inherited_method(function, path, owning_module)
+            records.append(Record(source, name, owner_name, mode, block, external, parse_span(item[1]), inherited))
+            # Only a unique function from a single compiler expansion can belong to a machine.
             # Source-written proofs inside the invocation have their own spans.
             if name in paths:
                 expansions.pop(name, None)
@@ -589,15 +667,16 @@ def nearest_module(module, modules):
 
 
 def check_clients(files, records):
-    """Index each mounted function once, with its mode and body status."""
+    """Require mounted clients to supply a body and keep all records inside their exact module."""
     clients = {file.module: file for file in files if file.requires_body}
     if not clients:
-        return [], {}
+        return []
     sources = {file.path: file for file in clients.values()}
     problems = []
-    mounted = {}
+    mounted = set()
     with_bodies = set()
-    for source, path, owner_name, mode, has_body in records:
+    for record in records:
+        source, path, owner_name = record.source, record.path, record.owner
         module, _, _ = path.rpartition("::")
         # An unknown descendant must still answer to its nearest mounted client.
         file = sources.get(source) or clients.get(nearest_module(module, clients))
@@ -619,38 +698,160 @@ def check_clients(files, records):
         if path in mounted:
             problems.append(f"{file.path}: VIR function `{path}` appears more than once")
             continue
-        mounted[path] = (mode, has_body)
-        if has_body:
+        mounted.add(path)
+        if record.has_body:
             with_bodies.add(file.module)
     for file in clients.values():
         if file.module not in with_bodies:
             problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
-    return problems, mounted
+    return problems
 
 
-def owner(files, module, sourced):
-    """The proven file whose code `module` holds (the file of its nearest ancestor with a file of its own, so an inline
-    module is its file's), and whether it is a state machine's module the file declares; or (None, False)."""
-    modules = set(sourced) | {file.module for file in files}
-    ancestor = nearest_module(module, modules)
-    for file in files:
-        if file.module == ancestor:
-            machine = any(module == name or module.startswith(name + "::") for name in file.machines)
-            return file, machine
-    return None, False
+def check_definitions(file, records):
+    """Pair source definitions to their own VIR records, including each expansion of a method template."""
+    by_name = defaultdict(list)
+    by_path = {}
+    problems = []
+    for record in records:
+        if record.path in by_path:
+            problems.append(f"{file.path}: VIR function `{record.path}` appears more than once")
+        by_path[record.path] = record
+        parent, _, name = record.path.rpartition("::")
+        if re.search(r"::impl&%[0-9]+$", parent):
+            parent = parent.rpartition("::")[0] + "::impl"
+        by_name[parent, name].append(record)
+
+    covered = set()
+    defaults = set()
+    impl_contexts = {}
+    for definition, count in file.functions.items():
+        if definition.mode == "Spec":
+            continue
+        parent = definition.container
+        matches = [
+            r for r in by_name[parent, definition.name]
+            if r.matches(definition) and r.path not in covered
+        ]
+        if (definition.declaration or definition.derived) and not matches:
+            # Native trait declarations and compiler derives need not emit a function.
+            continue
+        if len(matches) != count:
+            problems.append(
+                f"{file.path}:{definition.position[0]}: expected {count} {definition.mode} "
+                f"record(s) for `{parent}::{definition.name}`, found {len(matches)}"
+            )
+            continue
+        if len({record.signature.context for record in matches}) != count:
+            problems.append(f"{file.path}: repeated expansion for `{parent}::{definition.name}`")
+        for record in matches:
+            context = record.signature.context
+            if definition.templated and definition.parent == "impl":
+                implementation = record.path.rpartition("::")[0]
+                if impl_contexts.setdefault(implementation, context) != context:
+                    problems.append(f"{file.path}: inconsistent expansion for `{implementation}`")
+            covered.add(record.path)
+            if definition.declaration:
+                if record.external or record.has_body:
+                    problems.append(f"{file.path}: expected a trait declaration for `{record.path}`")
+                continue
+            checked = record
+            if record.external:
+                twin = record.path.rpartition("::")[0] + "::" + STUB + definition.name
+                checked = by_path.get(twin)
+                if not checked or not checked.matches_twin(record, definition):
+                    problems.append(f"{file.path}: no matching verified twin for `{record.path}`")
+                    continue
+                covered.add(twin)
+            if not checked.has_body:
+                problems.append(f"{file.path}: no {record.mode} body for `{record.path}`")
+            elif checked.body != Span(file.path, definition.body, context):
+                problems.append(f"{file.path}: wrong {record.mode} body origin for `{record.path}`")
+            elif definition.parent not in ("", "impl"):
+                # A generated default points to the trait method's own signature or attribute.
+                for method in (record, checked):
+                    defaults.add((method.path, method.mode, method.signature))
+
+    for record in records:
+        if record.path in covered:
+            continue
+        if not record.external and (record.inherited, record.mode, record.signature) in defaults:
+            continue
+        if record.external or STUB in record.path or record.mode != "Spec":
+            problems.append(f"{file.path}: unresolved VIR function `{record.path}`")
+    return problems
 
 
-def accepted(file, module, pattern, item, functions, mounted):
-    """Whether a use of `pattern` by `item` in a proven file's own module is a macro's, as the docstring lists."""
-    if pattern == "external_body" and STUB not in item:
-        parent, _, name = item.rpartition("::")
-        twin = f"{parent}::{STUB}{name}" if parent else f"{STUB}{name}"
-        twin_path = f"{module}::{twin}"
-        if file.requires_body:
-            stub = mounted.get(f"{module}::{item}")
-            return stub is not None and mounted.get(twin_path) == (stub[0], True)
-        return twin_path in functions
-    return pattern == "external_fn" and item == "_" and module in file.objective_modules
+def check_proven(crate_files, sourced, items, crate, functions, files, records, generated):
+    """Check source ownership before applying any exemptions for generated code."""
+    problems = []
+    by_item = {}
+    modules = {file.module: file for file in crate_files}
+    sources = {file.path: file for file in crate_files}
+    boundaries = set(modules) | set(sourced)
+    crate_uses(items, crate, by_item, audited_modules=modules)
+    grouped = defaultdict(list)
+    invalid = set()
+    projections = Counter()
+    for record in records:
+        module = record.owner
+        parent = record.path.rpartition("::")[0]
+        file = sources.get(record.source) or modules.get(nearest_module(parent, boundaries))
+        if not file and module:
+            file = modules.get(nearest_module(module, boundaries))
+        if not file:
+            continue
+        # A default is spanned at the trait definition, which can be outside this module.
+        if not record.external:
+            if (record.mode == "Spec" and STUB not in record.path
+                    and (record.inherited or last(record.path).startswith("default%extension_impl%"))):
+                continue
+            if (record.inherited == "core::iter::traits::iterator::Iterator::size_hint"
+                    and record.source.endswith("/std_specs/iter.rs") and record.mode == "Exec"):
+                continue
+        if (not module or not record.path.startswith(module + "::") or file.path != record.source
+                or nearest_module(module, boundaries) != file.module):
+            problems.append(f"{file.path}: inconsistent source or owner for VIR function `{record.path}`")
+            invalid.add(file)
+            continue
+        span = file.machine_span(module, "external_body")
+        if (span and generated.get(record.path) == (module, span)
+                and re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", within(record.path, module))):
+            if record.mode == "Spec" and not record.external and module in file.plain_machines:
+                projection = re.fullmatch(r"impl&%0::arrow_\w+_([0-9]+)", within(record.path, module))
+                if projection:
+                    projections[module, f"impl&%0::arrow_{projection[1]}"] += 1
+            continue
+        grouped[file].append(record)
+    for (module, pattern), names in sorted(by_item.items()):
+        file = modules.get(nearest_module(module, boundaries))
+        if pattern not in UNCHECKED or file is None:
+            continue
+        span = file.machine_span(module, pattern)
+        for item in sorted(names):
+            origin = generated.get(f"{module}::{item}")
+            if span and origin == (module, span) and re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", item):
+                continue
+            if pattern == "external_fn":
+                if item == "_" and module in file.objective_modules:
+                    continue
+                # Unspanned positional projections share a field index across generated variants.
+                if (projections[module, item] >= 2 and names[item] == 1
+                        and f"{module}::{item}" not in functions):
+                    continue
+            if pattern == "external_body" and STUB not in item:
+                prefix, _, name = f"{module}::{item}".rpartition("::")
+                if f"{prefix}::{STUB}{name}" in functions:
+                    continue  # The source match below requires a unique verified twin.
+            invalid.add(file)
+            problems.append(f"{file.path}: `{item}` is `{pattern}`, which a proven file may not hold")
+    for file in crate_files:
+        if file in invalid:
+            continue
+        if file.path not in files and any(not f.declaration and not f.derived for f in file.functions):
+            problems.append(f"{file.path}: proven, but Verus checked none of its functions")
+        else:
+            problems.extend(check_definitions(file, grouped[file]))
+    return problems
 
 
 def check(logs, proven, crates=(), sourced=None):
@@ -671,37 +872,16 @@ def check(logs, proven, crates=(), sourced=None):
         crate_files = proven.get(crate, [])
         functions, files, records, generated = function_paths(items, crate)
         proven_paths = {file.path for file in crate_files}
-        if crate in crates and not any(has_body and source in proven_paths for source, _, _, _, has_body in records):
+        if crate in crates and not any(r.has_body and r.source in proven_paths for r in records):
             problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
-        client_problems, mounted = check_clients(crate_files, records)
+        client_problems = check_clients(crate_files, records)
         if not functions or client_problems:
             problems.extend(client_problems)
             continue
-        by_item = {}
-        crate_uses(items, crate, by_item, audited_modules=(file.module for file in crate_files))
-        for file in crate_files:
-            if file.requires_body:
-                continue
-            if file.defines_fn and file.path not in files:
-                problems.append(f"{file.path}: proven, but Verus checked none of its functions")
-            elif file.defines_fn and not any(path.startswith(file.module + "::") for path in functions):
-                problems.append(
-                    f"{file.path}: proven, but none of the log's functions is in its module `{file.module}`, so its "
-                    "code cannot be held to it"
-                )
-        for (module, pattern), names in sorted(by_item.items()):
-            file, machine = owner(crate_files, module, (sourced or {}).get(crate, ()))
-            if pattern not in UNCHECKED or file is None or machine:
-                continue
-            span = file.generic_machine_span(module, pattern)
-            for item in sorted(names):
-                origin = generated.get(f"{module}::{item}")
-                if span and origin == (module, span) and re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", item):
-                    continue
-                if not accepted(file, module, pattern, item, functions, mounted):
-                    problems.append(f"{file.path}: `{item}` is `{pattern}`, which a proven file may not hold")
+        problems.extend(check_proven(crate_files, (sourced or {}).get(crate, ()), items, crate,
+                                     functions, files, records, generated))
     return problems
 
 
@@ -734,7 +914,7 @@ def main(argv):
         print(f"FAIL {problem}")
     if not problems:
         files = sum(len(files) for files in proven.values())
-        print(f"ok: Verus checked every function of the {files} proven files in the VIR of {', '.join(sorted(logs))}")
+        print(f"ok: source and VIR checks passed for {files} proven files in {', '.join(sorted(logs))}")
     return 1 if problems else 0
 
 

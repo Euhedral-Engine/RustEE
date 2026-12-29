@@ -27,7 +27,7 @@ use super::trusted::LinkPublication;
 use super::trusted::SlotActor;
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::{
-    BackingPred, RecordSupport, ReleaseRight, SettledBacking, SettledRow, UnitRow,
+    BackingPred, RecordSupport, ReleaseRight, RetiringRoot, SettledBacking, SettledRow, UnitRow,
     same_record_units,
 };
 #[cfg(verus_keep_ghost)]
@@ -178,7 +178,7 @@ impl BankedLifo {
         let amount = available as u64 + 1;
         proof_decl! { let tracked released; }
         proof_with! {
-            Tracked(&mut *view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(retired.1)), Tracked(None), Tracked(None) => Tracked(released)
+            Tracked(&mut *view), Tracked(Some(retired.0)), Tracked(records), Tracked(epochs), Ghost(None), Tracked(Some(retired.1)), Tracked(None), Tracked(None), Tracked(None) => Tracked(released)
         }
         self.release_record(id, amount);
         proof_decl! {
@@ -212,7 +212,9 @@ impl BankedLifo {
 impl BankedLifo {
     #[inline]
     #[verus_spec(id =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(origin): Tracked<&RetainOrigin>, Ghost(head): Ghost<&LifoHead>,
             Ghost(link_ns): Ghost<int>, Ghost(tip): Ghost<LinkPublication>, Ghost(previous): Ghost<usize>,
             Tracked(source): Tracked<Option<(&ReferenceCount, &RecordSupport)>>, Tracked(actor): Tracked<SlotActor>,
@@ -221,6 +223,8 @@ impl BankedLifo {
                 Ghost<(u32, ThreadView, ThreadView, RecordAllocation, Option<FieldWrites>)>,
                 Option<Map<nat, WordObservation>>, Option<CandidateLoan>, Option<SlotActor>, Option<&'a ReferenceCount>)>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
+            old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
             head.uses(self, link_ns), self.record_allocation_shape(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
             self.free_records.inventory_namespace() != self.backing_namespace(),
@@ -247,6 +251,8 @@ impl BankedLifo {
                 &&& origin.record_namespace().unwrap() != self.free_epochs.inventory_namespace()
             },
         ensures
+            final(grant).instance_id() == self.slot_actor_id(),
+            final(grant).count() == if id.is_none() { 1nat } else { 0nat },
             final(view)@.contains(old(view)@), origin.seen(self.backing_id(), final(view)@),
             id.is_some() == receipt@.1.is_some(),
             id.is_some() == receipt@.2@.4.is_some(),
@@ -288,7 +294,7 @@ impl BankedLifo {
                     }
                     &&& budget.describes(candidate.value(), candidate.key(), self.backing_id(), available, final(view)@)
                     &&& draft.instance_id() == candidate.instance_id() && draft.key() == candidate.key()
-                    &&& draft.value() == candidate.value()
+                    &&& draft.paired() && draft.value() == candidate.value()
                     &&& writes.unwrap().current(fields)
                     &&& writes.unwrap().published(&record, allocated, final(view)@, next, available, epoch, NO_DEBT)
                 } else {
@@ -330,7 +336,7 @@ impl BankedLifo {
             let tracked attempt;
         }
         let id = {
-            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(floor), Tracked(actor) => Tracked(attempt) }
+            proof_with! { Tracked(&mut *grant), Tracked(&mut *view), Tracked(records), Tracked(floor), Tracked(actor) => Tracked(attempt) }
             self.try_allocate_record(available)
         };
         proof_decl! {
@@ -370,7 +376,7 @@ impl BankedLifo {
             let tracked epochs = ready.borrow_epochs();
             let tracked published;
         }
-        proof_with! { Tracked(view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit), Tracked(origin), Tracked(Some(epochs)) => Tracked(published) }
+        proof_with! { Tracked(rise), Tracked(view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit), Tracked(origin), Tracked(Some(epochs)) => Tracked(published) }
         self.write_record(proposed, next, epoch, available, NO_DEBT);
         proof_decl! {
             let tracked outcome = (seen, Some((published.2, published.0, published.3)),
@@ -387,13 +393,14 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(retired): Tracked<Option<ReferenceUnits>>, Tracked(operation): Tracked<Option<ReferenceUnits>>,
-            Ghost(actor): Ghost<Option<nat>>, Tracked(right): Tracked<Option<ReleaseRight>>
-            -> receipt: Tracked<(Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>, Option<RawActorRight>, Option<SettledBacking>)>
+            Ghost(actor): Ghost<Option<nat>>, Tracked(right): Tracked<Option<ReleaseRight>>, Tracked(sponsor): Tracked<RetiringRoot>
+            -> receipt: Tracked<(Ghost<(Option<RecordDecrement>, Option<(IdRelease, ThreadView)>)>, Option<RawActorRight>, Option<SettledBacking>, SlotActor)>
         requires
+            sponsor.protects(self.backing_id(), retired, available as nat + 1),
             right.is_some() ==> {
                 &&& right.unwrap().instance_id() == self.backing_id()
                 &&& right.unwrap().value().is_some() ==> {
-                    &&& retired.is_some() && operation == right.unwrap().value()
+                    &&& actor.is_none() && retired.is_some() && operation == right.unwrap().value()
                     &&& same_record_units(right.unwrap().value().unwrap(), retired.unwrap())
                 }
             },
@@ -413,6 +420,7 @@ impl BankedLifo {
                 &&& self.epoch_at(root.publication.value().epoch.index(), root.publication.value().epoch)
             },
         ensures
+            receipt@.3 == sponsor.actor(),
             final(view)@.contains(old(view)@),
             receipt@.0@.0.is_some() == retired.is_some(),
             receipt@.2.is_some() == right.is_some(),
@@ -461,7 +469,9 @@ impl BankedLifo {
                 if actor.is_some() {
                     carries_raw_join(ordinary, pinned, actor.unwrap());
                 }
+                let ghost original = root;
                 root.join(pin, count, view@, (available as u64 + 1) as u64, 1);
+                sponsor.joined(self.backing_id(), original, root, available as nat + 1);
                 Some(root)
             } else { None };
             let ghost completed = right;
@@ -469,9 +479,9 @@ impl BankedLifo {
             let tracked released;
         }
         let refs = available as u64 + 2;
-        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None), Tracked(None), Tracked(row) => Tracked(released) }
+        proof_with! { Tracked(view), Tracked(remaining), Tracked(records), Tracked(epochs), Ghost(actor), Tracked(None), Tracked(None), Tracked(row), Tracked(Some((sponsor, Ghost(available as nat + 1)))) => Tracked(released) }
         self.release_record(id, refs);
-        proof_decl! { let tracked returned = (released.0, released.1, SettledRow::into_completed(released.7, completed)); }
+        proof_decl! { let tracked returned = (released.0, released.1, SettledRow::into_completed(released.7, completed), released.8.tracked_unwrap()); }
         proof_with! { |= Tracked(returned) }
         ()
     }

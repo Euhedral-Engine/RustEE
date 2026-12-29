@@ -7,7 +7,7 @@ use super::life::{
 };
 use super::ring::one_ring_back_same_slot;
 use crate::queues::verus::front_history::{
-    FrontMessage, classify_acquire, front_history, record_retirement,
+    FrontMessage, classify_acquire, clear_visible_front, front_history, record_retirement,
 };
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
@@ -136,10 +136,12 @@ impl<R, E, V> Life<R, E, V> {
         self.shelved.tracked_insert(position, var);
         self.floor = after;
         assert forall |i: usize| i < self.key.slots() implies
-            after.contains(#[trigger] self.points[i].hist().thread_view(self.empties[i])) by {
+            after.contains(#[trigger] self.points[i].hist().thread_view(self.empties[i]))
+            && self.points[i].covers_writes(self.empties[i], after) by {
             old(self).slot_words(i);
             ThreadView::contains_trans(after, start, old(self).floor);
             ThreadView::contains_trans(after, old(self).floor, self.points[i].hist().thread_view(self.empties[i]));
+            self.points[i].covers_later(self.empties[i], old(self).floor, after);
         }
         self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Loaned, taken: None::<E>, lent: Some(record) });
         record
@@ -267,10 +269,12 @@ impl<R, E, V> Life<R, E, V> {
                 )
                 &&& super::life::seen_at(self.all_points()[i], self.floor, self.empties[i])
                 &&& self.floor.contains(self.all_points()[i].hist().thread_view(self.empties[i]))
+                &&& self.all_points()[i].covers_writes(self.empties[i], self.floor)
                 &&& self.floor.contains(self.vacated[i].seen)
             } by {
                 before.slot_words(i);
                 self.points[i].get_timestamp_monotonic(after, before.floor);
+                self.points[i].covers_later(self.empties[i], before.floor, after);
                 ThreadView::contains_trans(after, before.floor, before.points[i].hist().thread_view(before.empties[i]));
                 ThreadView::contains_trans(after, before.floor, before.vacated[i].seen);
             };
@@ -395,6 +399,12 @@ impl<R, E, V> Life<R, E, V> {
             }
         }
         record_retirement(before.points[slot], point, full.stamp, self.key.empty, clear);
+        ThreadView::contains_trans(start, self.floor, full.message);
+        clear_visible_front(
+            before.points[slot], point, self.empties[slot], self.key.empty, full,
+            self.floor, start, cleared, clear,
+        );
+        point.covers_later(clear.timestamp, cleared, after);
         let ghost old_floor = self.floor;
         let ghost old_points = before.points;
         let ghost slots = self.key.slots();
@@ -402,9 +412,11 @@ impl<R, E, V> Life<R, E, V> {
         assert(after.contains(start));
         ThreadView::contains_trans(after, start, old_floor);
         assert forall |i: usize| i < slots && i != slot implies seen_at(#[trigger] old_points[i], after, self.empties[i])
-            && after.contains(old_points[i].hist().thread_view(self.empties[i])) by {
+            && after.contains(old_points[i].hist().thread_view(self.empties[i]))
+            && old_points[i].covers_writes(self.empties[i], after) by {
             before.slot_words(i);
             old_points[i].get_timestamp_monotonic(after, old_floor);
+            old_points[i].covers_later(self.empties[i], old_floor, after);
             ThreadView::contains_trans(after, old_floor, old_points[i].hist().thread_view(self.empties[i]));
         }
         ThreadView::contains_trans(after, cleared, clear.message_view);
@@ -593,6 +605,8 @@ impl<R, E, V> Life<R, E, V> {
         before.points[slot].get_timestamp_monotonic(start, self.floor);
         assert(seen_at(before.points[slot], start, self.empties[slot]));
         release_into_empty(before.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
+        before.points[slot].preserves_prefix(point, self.empties[slot], self.floor,
+            word, store.timestamp, store.message_view);
         let ghost full = FrontMessage { stamp: store.timestamp, word, message: store.message_view };
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = self.shelved.tracked_remove(position);
@@ -605,7 +619,8 @@ impl<R, E, V> Life<R, E, V> {
         self.messages = self.messages.insert(slot, Some(full));
         self.floor = after;
         assert forall |i: usize| i < self.key.slots() implies
-            after.contains(#[trigger] self.points[i].hist().thread_view(self.empties[i])) by {
+            after.contains(#[trigger] self.points[i].hist().thread_view(self.empties[i]))
+            && self.points[i].covers_writes(self.empties[i], after) by {
             before.slot_words(i);
             ThreadView::contains_strict_contains(after, start);
             ThreadView::contains_trans(after, start, before.floor);
@@ -613,6 +628,7 @@ impl<R, E, V> Life<R, E, V> {
             if i == slot {
                 assert(self.points[slot].hist().get(self.empties[slot]) == before.points[slot].hist().get(self.empties[slot]));
             }
+            self.points[i].covers_later(self.empties[i], before.floor, after);
         }
         self.reader.update(reader, Reader { consumed: position, floor: after, hold: Hold::Free, taken: None::<E>, lent: None });
     }
@@ -648,6 +664,7 @@ impl<R, E, V> Life<R, E, V> {
             forall |i: usize| i < self.key.slots() ==> {
                 &&& (#[trigger] handoff.points[i]).loc() == self.key.cells[i as int]
                 &&& seen_at(handoff.points[i], after, handoff.empties[i])
+                &&& handoff.points[i].covers_writes(handoff.empties[i], after)
                 &&& front_history(handoff.points[i], handoff.empties[i],
                     self.key.empty, if i == self.key.index(self.consumed) { Some(handoff.message) } else { None })
             },
@@ -705,11 +722,13 @@ impl<R, E, V> Life<R, E, V> {
         assert forall |i: usize| i < slots implies {
             &&& (#[trigger] self.points[i]).loc() == self.key.cells[i as int]
             &&& seen_at(self.points[i], after, self.empties[i])
+            &&& self.points[i].covers_writes(self.empties[i], after)
             &&& front_history(self.points[i], self.empties[i],
                 self.key.empty, if i == slot { Some(self.message(position).unwrap()) } else { None })
         } by {
             self.slot_words(i);
             self.points[i].get_timestamp_monotonic(after, self.floor);
+            self.points[i].covers_later(self.empties[i], self.floor, after);
             if i != slot {
                 assert(self.vacant.contains_key(i));
                 assert(self.messages[i] is None);
@@ -917,10 +936,12 @@ impl<R, E, V> Life<R, E, V> {
         assert forall |i: usize| i < self.key.slots() implies
             seen_at(#[trigger] full_after.points[i], after, self.empties[i])
             && after.contains(full_after.points[i].hist().thread_view(self.empties[i]))
+            && full_after.points[i].covers_writes(self.empties[i], after)
             && after.contains(self.vacated[i].seen) by {
             full_before.slot_words(i);
             assert(full_after.points[i] == full_before.points[i]);
             full_before.points[i].get_timestamp_monotonic(after, old(self).floor);
+            full_before.points[i].covers_later(self.empties[i], old(self).floor, after);
             ThreadView::contains_trans(after, old(self).floor, full_before.points[i].hist().thread_view(self.empties[i]));
             ThreadView::contains_trans(after, old(self).floor, self.vacated[i].seen);
         };
@@ -1114,6 +1135,12 @@ impl<R, E, V> Life<R, E, V> {
                     };
                 };
                 record_retirement(full_before.points[slot], point, full.stamp, self.key.empty, clear);
+                ThreadView::contains_trans(start, self.floor, full.message);
+                clear_visible_front(
+                    full_before.points[slot], point, self.empties[slot], self.key.empty, full,
+                    self.floor, start, cleared, clear,
+                );
+                point.covers_later(clear.timestamp, cleared, after);
                 let ghost old_floor = self.floor;
                 let ghost slots = self.key.slots();
                 point.get_timestamp_monotonic(after, cleared);
@@ -1121,9 +1148,11 @@ impl<R, E, V> Life<R, E, V> {
                 ThreadView::contains_trans(after, start, old_floor);
                 assert forall |i: usize| i < slots && i != slot implies
                     seen_at(#[trigger] full_before.points[i], after, self.empties[i])
-                    && after.contains(full_before.points[i].hist().thread_view(self.empties[i])) by {
+                    && after.contains(full_before.points[i].hist().thread_view(self.empties[i]))
+                    && full_before.points[i].covers_writes(self.empties[i], after) by {
                     full_before.slot_words(i);
                     full_before.points[i].get_timestamp_monotonic(after, old_floor);
+                    full_before.points[i].covers_later(self.empties[i], old_floor, after);
                     ThreadView::contains_trans(after, old_floor, full_before.points[i].hist().thread_view(self.empties[i]));
                 };
                 ThreadView::contains_trans(after, cleared, clear.message_view);
@@ -2034,6 +2063,8 @@ impl<R, E, V> Life<R, E, V> {
                 full_before.points[slot].get_timestamp_monotonic(start, self.floor);
                 release_into_empty(full_before.points[slot], point, self.empties[slot],
                     self.key.empty, start, after, word, store);
+                full_before.points[slot].preserves_prefix(point, self.empties[slot], self.floor,
+                    word, store.timestamp, store.message_view);
                 let ghost full_msg = FrontMessage { stamp: store.timestamp, word, message: store.message_view };
                 let tracked mut auth = self.marks.tracked_remove(position);
                 let tracked mut var = self.shelved.tracked_remove(position);
@@ -2051,6 +2082,7 @@ impl<R, E, V> Life<R, E, V> {
                 assert forall |i: usize| i < self.key.slots() implies {
                     &&& seen_at(#[trigger] full_after.points[i], after, self.empties[i])
                     &&& after.contains(full_after.points[i].hist().thread_view(self.empties[i]))
+                    &&& full_after.points[i].covers_writes(self.empties[i], after)
                     &&& after.contains(self.vacated[i].seen)
                 } by {
                     full_before.slot_words(i);
@@ -2058,6 +2090,7 @@ impl<R, E, V> Life<R, E, V> {
                     ThreadView::contains_trans(after, start, before.floor);
                     ThreadView::contains_trans(after, before.floor, full_before.points[i].hist().thread_view(self.empties[i]));
                     ThreadView::contains_trans(after, before.floor, self.vacated[i].seen);
+                    full_after.points[i].covers_later(self.empties[i], before.floor, after);
                     if i == slot {
                         assert(point.hist().get(self.empties[slot]) == full_before.points[slot].hist().get(self.empties[slot]));
                         point.get_timestamp_loc(full_before.points[slot], before.floor);
@@ -2214,6 +2247,7 @@ impl<R, E, V> Life<R, E, V> {
                     &&& (#[trigger] out.1[i]).loc() == self.key.cells[i as int]
                     &&& seen_at(out.1[i], self.floor, out.2@[i])
                     &&& self.floor.contains(out.1[i].hist().thread_view(out.2@[i]))
+                    &&& out.1[i].covers_writes(out.2@[i], self.floor)
                     &&& front_history(out.1[i], out.2@[i], self.key.empty, None)
                 }
                 &&& out.3.valid(self.key.registry, self.key.first)
@@ -2260,6 +2294,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& (#[trigger] self.points[i]).loc() == self.key.cells[i as int]
             &&& seen_at(self.points[i], self.floor, self.empties[i])
             &&& self.floor.contains(self.points[i].hist().thread_view(self.empties[i]))
+            &&& self.points[i].covers_writes(self.empties[i], self.floor)
             &&& front_history(self.points[i], self.empties[i], self.key.empty, None)
         } by {
             full.slot_words(i);

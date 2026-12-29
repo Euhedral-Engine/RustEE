@@ -82,6 +82,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
         release.order == Ordering::Release, first.hist().is_max_timestamp(release.timestamp),
         first.get_timestamp(release.message_view) matches Some(stamp) && release.timestamp <= stamp,
         store_insert_history(before, first, message, release.timestamp, release.message_view),
+        first.writer_view(release.timestamp) == release.message_view,
         payload(message), message != vacancy,
         records(0, full, first, FrontMessage { stamp: release.timestamp, word: message, message: release.message_view }),
         vacant(1, empty, seen),
@@ -98,6 +99,9 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
     let tracked mut window = window;
     let ghost stamped = FrontMessage { stamp: release.timestamp, word: message, message: release.message_view };
     record_publication(before, first, empty_first.0, vacancy, stamped);
+    before.covers_initial(empty_first.0, vacancy, empty_first.1, empty_first.1);
+    before.preserves_prefix(first, empty_first.0, empty_first.1, message, release.timestamp, release.message_view);
+    second.0.covers_initial(second.1@.0, vacancy, second.1@.1, second.1@.1);
     let tracked _role = window.release_slot(key, full, &first, before, message, release, reservation);
     let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen, taken: false, republished: false, front_parked: false });
     let ghost physical = PhysicalKey {
@@ -178,7 +182,7 @@ fn compact_terminal_recovers_the_written_item_and_spare<T: CompactPointer>(value
             |_, _: (), _| true, window, reserved, original, before, (first_stamp, first_seen@),
             first, raw, receipt, (second, Ghost((second_stamp, second_seen@))), (), seen@,
         );
-        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None);
+        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None, |_| false);
         let tracked recovered = CompactPublication::unpack_recorded(
             slots, 0, result.tracked_unwrap(), full,
             FrontMessage { stamp: receipt.timestamp, word: raw, message: receipt.message_view },
@@ -187,7 +191,7 @@ fn compact_terminal_recovers_the_written_item_and_spare<T: CompactPointer>(value
         assert(recovered.raw() == raw);
         assert(recovered.stamp() == full_tip@);
         let tracked readable = recovered.access(&occupied, full, seen);
-        let tracked (_, empty, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None);
+        let tracked (_, empty, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None, |_| false);
         missing.tracked_unwrap_err();
     }
     {
@@ -251,7 +255,7 @@ fn tagged_terminal_recovers_the_written_item_and_uninitialized_spare(value: u64)
             window, reserved, original, before, (first_stamp, first_seen@),
             first, FULL, receipt, (second, Ghost((second_stamp, second_seen@))), empty, seen@,
         );
-        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None);
+        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None, |_| false);
         let tracked recovered = PublishedValue::unpack_recorded(
             slots, 0, result.tracked_unwrap(), full,
             FrontMessage { stamp: receipt.timestamp, word: FULL, message: receipt.message_view },
@@ -260,7 +264,7 @@ fn tagged_terminal_recovers_the_written_item_and_uninitialized_spare(value: u64)
         assert(recovered.receipt().timestamp == full_tip@);
         let tracked readable = recovered.access(&occupied, full, seen);
         let ghost floor = (rest.3@.1)(1);
-        let tracked (_, empty_tag, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None);
+        let tracked (_, empty_tag, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None, |_| false);
         let tracked reclaimed = take_tagged_vacancy(slots, 1, missing.tracked_unwrap_err(), floor, seen);
         assert(reclaimed == vacant);
     }

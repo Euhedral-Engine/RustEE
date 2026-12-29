@@ -8,8 +8,8 @@ use super::workspace::Source;
 /// The name of a crate's file list.
 pub(super) const FILE_LIST: &str = "verus-files.toml";
 
-/// The committed lists, by member. Read at compile time, so the Bazel build carries them beside the test; a crate
-/// that gains labelled files is added here.
+/// Bazel uses these includes to ship the inventory. The checker reads the
+/// files in the active checkout even when a different checkout built the test.
 pub(super) const COMMITTED: &[(&str, &str)] = &[
     (
         "euhedral-data-structures",

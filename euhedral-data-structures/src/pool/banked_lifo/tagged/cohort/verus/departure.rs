@@ -2,6 +2,7 @@
 //! Carries the cursor publication across a change of rooted epoch.
 
 use super::{cohort_record_history, observed_message};
+use crate::pool::banked_lifo::cohort_admission::progress::same_selector;
 use crate::pool::banked_lifo::trusted::EpochRegistration;
 use crate::pool::banked_lifo::trusted::root_records::{CohortMessage, cohort_roots};
 use crate::pool::trusted::history::contiguous;
@@ -30,6 +31,7 @@ pub(in crate::pool::banked_lifo::tagged) open spec fn follows_root(
 ) -> bool {
     let old = previous.rooted_epoch(inline);
     let new = next.rooted_epoch(inline);
+    &&& previous.word == next.word ==> same_selector(previous, next)
     &&& next.view.contains(previous.view)
     &&& old.is_some() && old != new ==> {
         &&& previous.closure.is_some() && previous.closure.unwrap().epoch == old.unwrap()

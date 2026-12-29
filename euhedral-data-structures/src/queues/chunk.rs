@@ -53,6 +53,11 @@ use front_selection::{
 };
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use link_clear::LinkWord;
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use retirement::verus::{
+    bounded as retirement_bounded, chain as retirement_chain, generation as retirement_generation,
+    single as retirement_single, single_chain as retirement_single_chain,
+};
 use reuse::ring_length;
 use ring::Ring;
 pub(in crate::queues) use slot_link::mp_consume;
@@ -276,7 +281,9 @@ pub trait SlotOps<T>:
 
     /// # Safety
     ///
-    /// The caller must have acquired the `FULL` publication and remain the sole consumer.
+    /// The caller must acquire the publication and remain the sole consumer.
+    /// For a compact slot every earlier write, including a previous consumer's
+    /// clear, must happen before this borrow. Reuse must follow its last use.
     #[allow(
         clippy::needless_lifetimes,
         reason = "the proof ties the readable permission and view to the shared borrow"
@@ -290,6 +297,7 @@ pub trait SlotOps<T>:
             Self::readable_matches(*readable, self, *tag),
             slot_sees_latest(*tag, view@, Self::readable_stamp(*readable)),
             view@.contains(Self::readable_view(*readable)),
+            tag.covers_writes(Self::readable_stamp(*readable), view@),
         ensures *result == Self::readable_item(*readable),
         opens_invariants none
         no_unwind;
@@ -892,8 +900,12 @@ impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {
             let tracked point = _tag.get();
             let tracked view = _view.get();
         }
-        proof_with! { Tracked(readable), Tracked(point), Tracked(view) }
-        self.peek_payload()
+        // SAFETY: The caller acquired this publication and inherited all
+        // earlier clears. The sole reader holds the word until the borrow ends.
+        unsafe {
+            proof_with! { Tracked(readable), Tracked(point), Tracked(view) }
+            self.peek_payload()
+        }
     }
 
     #[inline(always)]
@@ -1108,7 +1120,9 @@ pub trait SlotStorage<T>: sealed::Sealed + returned::Publisher<T> + SlotOps<T> +
     /// # Safety
     ///
     /// The caller must have acquired the `FULL` publication and must remain the sole
-    /// consumer for the lifetime of the returned reference.
+    /// consumer for the lifetime of the returned reference. For compact slots
+    /// the consumer handoff must also order every prior clear before the
+    /// borrow, and the next write must follow the last use of the reference.
     #[doc(hidden)]
     #[inline]
     #[allow(
@@ -1123,12 +1137,13 @@ pub trait SlotStorage<T>: sealed::Sealed + returned::Publisher<T> + SlotOps<T> +
             Self::readable_matches(*readable, self, *tag),
             slot_sees_latest(*tag, view@, Self::readable_stamp(*readable)),
             view@.contains(Self::readable_view(*readable)),
+            tag.covers_writes(Self::readable_stamp(*readable), view@),
         ensures *result == Self::readable_item(*readable),
         opens_invariants none
         no_unwind
     )]
     unsafe fn peek<'a>(&'a self) -> &'a T {
-        // SAFETY: The caller acquired the `FULL` publication and remains the sole consumer.
+        // SAFETY: The caller supplies the publication and the ordered consumer handoff.
         verus_exec_expr! { unsafe { self.peek_slot(Tracked(readable), Tracked(tag), Tracked(view)) } }
     }
 

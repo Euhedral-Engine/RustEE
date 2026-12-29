@@ -27,32 +27,60 @@ pub(in crate::queues) type TerminalParts<R, E, V> = (
 pub(in crate::queues) open spec fn terminal_valid<R, E, V>(
     key: PhysicalKey<R, E, V>, state: TerminalParts<R, E, V>, seen: ThreadView, held: Option<int>,
 ) -> bool {
+    scannable(key, state, seen, held, |_: V| false)
+}
+
+/// A final scan also accepts a visible link marker with the original vacant
+/// payload right. No marker can stand in for a pending item.
+pub(in crate::queues) open spec fn scannable<R, E, V>(
+    key: PhysicalKey<R, E, V>, state: TerminalParts<R, E, V>, seen: ThreadView, held: Option<int>,
+    link: spec_fn(V) -> bool,
+) -> bool {
+    forall |index: usize| #![trigger state.0[index]] state.0.contains_key(index) ==>
+        scannable_cell(key, state, seen, held, link, index)
+}
+
+pub(in crate::queues) open spec fn scannable_cell<R, E, V>(
+    key: PhysicalKey<R, E, V>, state: TerminalParts<R, E, V>, seen: ThreadView, held: Option<int>,
+    link: spec_fn(V) -> bool, index: usize,
+) -> bool {
     let (publication, vacancy_floor) = state.3@;
-    forall |index: usize| state.0.contains_key(index) ==> {
-        let (point, empty) = #[trigger] state.0[index];
-        &&& index < key.window.cells.len()
-        &&& point.loc() == key.window.cells[index as int]
-        &&& if publication.contains_key(index) {
-            let (ticket, full) = publication[index];
-            &&& key.index(ticket) == index
-            &&& point.hist().is_max_timestamp(full.stamp)
-            &&& point.hist().get(full.stamp) == Some((full.word, full.message))
-            &&& (key.payload)(full.word)
-            &&& full.word != key.vacancy
-            &&& seen.contains(full.message)
-            &&& held != Some(ticket) ==> {
-                &&& state.1.contains_key(ticket)
-                &&& state.1[ticket].1@ == full.stamp
-                &&& (key.records)(index, state.1[ticket].0, point, full)
-            }
-        } else {
-            &&& point.hist().is_max_timestamp(empty@.0)
-            &&& point.hist().get_value(empty@.0) == Some(key.vacancy)
-            &&& state.2.contains_key(index)
-            &&& (key.vacant)(index, state.2[index], vacancy_floor(index))
-            &&& seen.contains(vacancy_floor(index))
+    let (point, empty) = state.0[index];
+    &&& index < key.window.cells.len()
+    &&& point.loc() == key.window.cells[index as int]
+    &&& if publication.contains_key(index) {
+        let (ticket, full) = publication[index];
+        &&& key.index(ticket) == index
+        &&& point.hist().is_max_timestamp(full.stamp)
+        &&& point.hist().get(full.stamp) == Some((full.word, full.message))
+        &&& (key.payload)(full.word)
+        &&& full.word != key.vacancy
+        &&& seen.contains(full.message)
+        &&& held != Some(ticket) ==> {
+            &&& state.1.contains_key(ticket)
+            &&& state.1[ticket].1@ == full.stamp
+            &&& (key.records)(index, state.1[ticket].0, point, full)
         }
+    } else {
+        &&& point.hist().is_max_timestamp(empty@.0)
+        &&& point.hist().get_value(empty@.0) matches Some(word) && (
+            word == key.vacancy ||
+            (link(word) && !(key.payload)(word) && seen.contains(point.hist().thread_view(empty@.0)))
+        )
+        &&& state.2.contains_key(index)
+        &&& (key.vacant)(index, state.2[index], vacancy_floor(index))
+        &&& seen.contains(vacancy_floor(index))
     }
+}
+
+/// A bounded scan has no markers and satisfies the same scanner contract.
+pub(in crate::queues) proof fn scan_bounded<R, E, V>(
+    key: PhysicalKey<R, E, V>, state: TerminalParts<R, E, V>, seen: ThreadView, held: Option<int>,
+    link: spec_fn(V) -> bool,
+)
+    requires terminal_valid(key, state, seen, held),
+    ensures scannable(key, state, seen, held, link),
+{
 }
 
 /// The cell of the held ticket is among the terminal cells, and the reader's claim records exactly its word.
@@ -189,13 +217,13 @@ pub(in crate::queues) proof fn prepare_terminal_claimed<R: Objective, E: Objecti
 /// held ticket's.
 pub(in crate::queues) proof fn take_terminal<R, E, V>(
     key: PhysicalKey<R, E, V>, tracked state: TerminalParts<R, E, V>, index: usize, seen: ThreadView,
-    held: Option<int>,
+    held: Option<int>, link: spec_fn(V) -> bool,
 ) -> (tracked out: (TerminalParts<R, E, V>, AtomicPointsTo<V>, Ghost<nat>, Result<R, E>))
     requires
-        terminal_valid(key, state, seen, held), state.0.contains_key(index),
+        scannable(key, state, seen, held, link), state.0.contains_key(index),
         state.3@.0.contains_key(index) ==> held != Some(state.3@.0[index].0),
     ensures
-        terminal_valid(key, out.0, seen, held), out.0.0 == state.0.remove(index),
+        scannable(key, out.0, seen, held, link), out.0.0 == state.0.remove(index),
         out.0.3 == state.3, out.1 == state.0[index].0,
         out.1.hist().is_max_timestamp(out.2@),
         out.3 matches Ok(full) ==> {
@@ -212,7 +240,10 @@ pub(in crate::queues) proof fn take_terminal<R, E, V>(
             &&& !state.3@.0.contains_key(index)
             &&& out.2@ == state.0[index].1@.0
             &&& empty == state.2[index]
-            &&& out.1.hist().get_value(out.2@) == Some(key.vacancy)
+            &&& out.1.hist().get_value(out.2@) matches Some(word) && (
+                word == key.vacancy ||
+                (link(word) && !(key.payload)(word) && seen.contains(out.1.hist().thread_view(out.2@)))
+            )
             &&& out.0.1 == state.1
             &&& out.0.2 == state.2.remove(index)
             &&& (key.vacant)(index, empty, (state.3@.1)(index))
@@ -253,14 +284,14 @@ pub(in crate::queues) proof fn take_terminal<R, E, V>(
 /// has no exception left.
 pub(in crate::queues) proof fn take_held<R, E, V>(
     key: PhysicalKey<R, E, V>, tracked state: TerminalParts<R, E, V>, index: usize, seen: ThreadView,
-    held: int,
+    held: int, link: spec_fn(V) -> bool,
 ) -> (tracked out: (TerminalParts<R, E, V>, AtomicPointsTo<V>, Ghost<nat>))
     requires
-        terminal_valid(key, state, seen, Some(held)), state.0.contains_key(index),
+        scannable(key, state, seen, Some(held), link), state.0.contains_key(index),
         state.3@.0.contains_key(index), state.3@.0[index].0 == held,
         !state.1.contains_key(held),
     ensures
-        terminal_valid(key, out.0, seen, None), out.0.0 == state.0.remove(index),
+        scannable(key, out.0, seen, None, link), out.0.0 == state.0.remove(index),
         out.0.1 == state.1, out.0.2 == state.2, out.0.3 == state.3,
         out.1 == state.0[index].0,
         ({

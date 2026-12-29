@@ -21,6 +21,8 @@ pub use receipt::{FlagRefused, FlagReleased};
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 #[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
 use vstd::invariant::create_open_invariant_credit;
 use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
@@ -29,6 +31,8 @@ use vstd::prelude::*;
 use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
+#[cfg(verus_keep_ghost)]
+use vstd::shared::Shared;
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::ElementToken;
 use vstd::tokens::InstanceId;
@@ -45,9 +49,113 @@ pub open spec fn claim_namespace() -> int { 0 }
 
 type Latest = (nat, bool, ThreadView, Option<Loc>, Option<Loc>, Option<int>);
 pub(super) type Claim = GhostVar<Latest>;
+
+/// Borrowing a claimed flag holds that consumer's place through a competing attempt.
+pub type HeldClaim<'a> = Option<&'a Claim>;
+
 /// Shared checkout borrows the Queue's token. An exclusive caller may carry
 /// the free write in it from release through the next compare-exchange.
 pub type Checkout = GhostVar<Option<(nat, ThreadView)>>;
+
+/// The initial free write comes from construction. Every later free write
+/// carries the receipt produced by releasing the previous consumer claim.
+#[allow(dead_code, reason = "proof-only free write")]
+tracked enum IdleWrite {
+    Initial(ReleaseHistory, ReleaseObservation),
+    Released(FlagReleased),
+}
+
+impl IdleWrite {
+    spec fn records(self, history: InstanceId, stamp: nat) -> bool {
+        match self {
+            Self::Initial(log, entry) => {
+                &&& log.id() == history
+                &&& entry.instance_id() == history
+                &&& entry.element().0 == stamp
+                &&& entry.element().1@.1.is_some()
+            }
+            Self::Released(release) => {
+                &&& release.history() == history
+                &&& release.store().timestamp == stamp
+                &&& release.spsc_progress().is_some()
+            }
+        }
+    }
+
+    spec fn position(self) -> int {
+        match self {
+            Self::Initial(_, entry) => entry.element().1@.1.unwrap().0,
+            Self::Released(release) => release.spsc_progress().unwrap().0,
+        }
+    }
+
+    proof fn agrees(tracked &self, tracked read: &ReleaseObservation)
+        requires self.records(read.instance_id(), read.element().0),
+        ensures read.element().1@.1.is_some(), read.element().1@.1.unwrap().0 == self.position(),
+    {
+        match self {
+            Self::Initial(log, entry) => log.agrees(entry.element(), read.element(), entry, read),
+            Self::Released(release) => release.agrees(read),
+        }
+    }
+}
+
+/// The exclusive claim token and the head at its last free write.
+#[allow(dead_code, reason = "proof-only consumer checkout")]
+pub tracked struct McIdle {
+    tracked pass: Checkout,
+    tracked view: ViewSeen,
+    tracked write: IdleWrite,
+}
+
+impl McIdle {
+    pub(in crate::queues) closed spec fn valid(&self, id: Loc, history: InstanceId) -> bool {
+        &&& self.pass.id() == id
+        &&& self.pass@ matches Some((stamp, seen))
+        &&& seen == self.view@
+        &&& self.write.records(history, stamp)
+    }
+
+    /// The exclusive permission already carries the view of its free write.
+    pub closed spec fn seen(&self) -> ThreadView { self.view@ }
+
+    pub proof fn borrow_view(tracked &self) -> (tracked seen: ViewSeen)
+        ensures seen@ == self.seen(),
+    { self.view }
+
+    pub closed spec fn published(&self) -> int {
+        self.write.position()
+    }
+
+    pub(in crate::queues) proof fn after_release(
+        tracked pass: Checkout, tracked view: ViewSeen, tracked release: FlagReleased,
+    ) -> (tracked idle: Self)
+        requires
+            pass@ == Some((release.store().timestamp, view@)),
+            release.spsc_progress().is_some(),
+        ensures
+            idle.valid(pass.id(), release.history()),
+            idle.seen() == view@,
+            idle.published() == release.spsc_progress().unwrap().0,
+    {
+        Self { pass, view, write: IdleWrite::Released(release) }
+    }
+}
+
+type McStart = (
+    QueueClaim,
+    Tracked<Option<Checkout>>,
+    Tracked<Option<ReaderEnrollment>>,
+    Tracked<Option<McIdle>>,
+);
+
+pub(in crate::queues) type McClaimAttempt = (
+    bool,
+    Tracked<Option<ConsumerRight>>,
+    Tracked<Option<FlagRefused>>,
+    Tracked<Option<Checkout>>,
+);
+
 type ClaimAttempt = (
     bool, Tracked<Option<Claim>>, Ghost<(UpdateData, AtomicHistory<bool>)>,
     Tracked<Option<ReaderLease>>, Tracked<Option<WriterLease>>, Tracked<Option<FlagRefused>>,
@@ -96,7 +204,12 @@ impl InvariantPredicate<ClaimKey, State> for ClaimPredicate {
             &&& points.get_timestamp(views.value()[ts]) matches Some(t) && t >= ts
         }
         &&& tip.value().0 <= latest
-        &&& !locked ==> tip.value() == (latest, Ghost(reader_release_entry(reader)))
+        &&& !locked ==> {
+            let entry = tip.value().1@;
+            &&& tip.value().0 == latest
+            &&& (entry.0, entry.1) == reader_release_entry(reader)
+            &&& entry.2 matches Some(end) ==> (writer matches Some(parked) && parked.value().writer()@.end == end)
+        }
         &&& min_pub == match tip.value().1@.1 {
             Some((p, _, _)) => Some(p),
             None => None,
@@ -177,6 +290,11 @@ pub(super) closed spec fn belongs_to(right: ConsumerRight, id: Loc) -> bool {
     }
 }
 
+pub(in crate::queues) proof fn claim_identifies_reader(right: ConsumerRight, flag: Loc)
+    requires belongs_to(right, flag),
+    ensures right.0.id() == flag, right.0@.1,
+{}
+
 pub(in crate::queues) proof fn open_mc_reader(tracked right: ConsumerRight, id: Loc)
     -> (tracked out: (Claim, ViewSeen, PhysicalReader, Ghost<CellId>))
     requires
@@ -254,6 +372,10 @@ impl<'a> ConsumerLock<'a> {
         self.cell.namespace()
     }
 
+    pub(super) closed spec fn checkout_id(&self) -> Loc { self.cell.checkout_id() }
+
+    pub(super) closed spec fn reader_role(&self) -> bool { self.cell.reader_role() }
+
     pub(super) closed spec fn flag_cell(&self) -> CellId { self.cell.loc() }
 
     pub(super) closed spec fn release_history(&self) -> InstanceId { self.cell.release_history() }
@@ -267,6 +389,8 @@ impl<'a> ConsumerLock<'a> {
         requires old(self).active(),
         ensures
             Some(right@) == old(self).held_right(),
+            final(self).checkout_id() == old(self).checkout_id(),
+            final(self).reader_role() == old(self).reader_role(),
             belongs_to(right@, old(self).id()), final(self).flag_cell() == old(self).flag_cell(),
             final(self).id() == old(self).id(),
             final(self).namespace() == old(self).namespace(),
@@ -286,6 +410,8 @@ impl<'a> ConsumerLock<'a> {
         ensures
             final(self).active(),
             final(self).held_right() == Some(right),
+            final(self).checkout_id() == old(self).checkout_id(),
+            final(self).reader_role() == old(self).reader_role(),
             final(self).flag_cell() == old(self).flag_cell(),
             final(self).id() == old(self).id(),
             final(self).namespace() == old(self).namespace(),
@@ -304,11 +430,17 @@ impl<'a> ConsumerLock<'a> {
     pub(super) fn release_with_view(
         &mut self,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(exclusive): Tracked<&mut Option<Checkout>>,
     ) -> (released: Tracked<FlagReleased>)
         requires
+            *old(exclusive) matches Some(pass) ==> old(self).reader_role()
+                && pass.id() == old(self).checkout_id() && pass@.is_none(),
             old(self).active(),
             old(self).held_right() matches Some(right) && old(view)@ == right.1@,
         ensures
+            final(exclusive).is_some() == old(exclusive).is_some(),
+            *final(exclusive) matches Some(pass) ==> pass.id() == old(self).checkout_id()
+                && pass@ == Some((released@.store().timestamp, final(view)@)),
             !final(self).active(),
             final(view)@.contains(old(view)@),
             final(view)@ == released@.store().message_view,
@@ -316,6 +448,7 @@ impl<'a> ConsumerLock<'a> {
             released@.history() == old(self).release_history(),
             released@.monotonic() == old(self).monotonic_reader(),
             old(self).held_right() matches Some(right) ==> {
+                &&& released@.accounts_from(right.0@.5)
                 &&& released@.store().message_view.contains(right.1@)
                 &&& released@.spsc_progress() == match right.2 {
                     Some(lease) => Some((
@@ -333,7 +466,7 @@ impl<'a> ConsumerLock<'a> {
         proof { use_type_invariant(&*self); }
         let right = self.take_right();
         proof { use_type_invariant(&*self); }
-        self.cell.release_right_with_view(right, Tracked(view))
+        self.cell.release_right_with_view(right, Tracked(view), Tracked(exclusive))
     }
 
     #[inline(always)]
@@ -345,6 +478,7 @@ impl<'a> ConsumerLock<'a> {
             released@.history() == old(self).release_history(),
             released@.monotonic() == old(self).monotonic_reader(),
             old(self).held_right() matches Some(right) ==> {
+                &&& released@.accounts_from(right.0@.5)
                 &&& released@.store().message_view.contains(right.1@)
                 &&& released@.spsc_progress() == match right.2 {
                     Some(lease) => Some((
@@ -379,7 +513,7 @@ impl QueueClaim {
             &&& (self.reader_role() || self.writer_role())
             &&& self.key@.4.is_none()
             &&& ClaimPredicate::inv(self.key@, state)
-            &&& state.0.1.1.0.value().1@ == (None::<ParkingMark>, None::<(int, bool, bool)>)
+            &&& state.0.1.1.0.value().1@ == (None::<ParkingMark>, None::<(int, bool, bool)>, None::<int>)
             &&& !state.1.0.0@.1 && state.1.0.0@.3.is_none()
             &&& state.0.0.hist().is_singleton(state.1.0.0@.0, (false, state.1.0.0@.2))
         }
@@ -398,6 +532,53 @@ impl QueueClaim {
     }
 
     pub(super) closed spec fn checkout_id(&self) -> Loc { self.key@.7 }
+
+    /// A borrowed exclusive checkout keeps the reader parked at the position
+    /// authenticated by the latest free write.
+    pub(super) proof fn agree_idle_reader(
+        tracked &self, tracked idle: &McIdle, tracked receipt: &ReaderEnrollment,
+        tracked reader_auth: &GhostVarAuth<super::consumer_reader::ReaderProgress>,
+        tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.ready(), self.initial_reader_view().is_none(),
+            idle.valid(self.checkout_id(), self.release_history()),
+            receipt.id() == self.enrollment_id(), receipt.parking_id().is_none(),
+            receipt@ == Some(reader_auth.id()),
+        ensures
+            reader_auth@.at_published_head(),
+            reader_auth@.published == idle.published(),
+            idle.seen().contains(reader_auth@.seen),
+        opens_invariants [claim_namespace()]
+    {
+        use_type_invariant(self);
+        receipt.binding();
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().tracked_borrow().inner() => state => {
+            let tracked history = &state.0.1;
+            history.1.1.1.agree(&idle.pass);
+            state.1.1.1.0.0.agree(&receipt.token);
+            let tracked read = history.0.acquire(history.1.0.value(), &history.1.0);
+            idle.write.agrees(&read);
+            let tracked parked = state.1.1.0.tracked_borrow();
+            reader_auth.agree(&parked.1.0);
+        });
+    }
+
+    pub(super) proof fn share_consumption(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked idle: McIdle,
+    ) -> (tracked shared: Shared<Checkout>)
+        requires self.ready(), idle.valid(self.checkout_id(), self.release_history()),
+        ensures shared@.id() == self.checkout_id(), shared@@.is_none(),
+        opens_invariants [claim_namespace()]
+    {
+        use_type_invariant(self);
+        let tracked mut pass = idle.pass;
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().tracked_borrow().inner() => state => {
+            state.0.1.1.1.1.update(&mut pass, None);
+        });
+        Shared::new(pass)
+    }
 
     pub(super) closed spec fn release_history(&self) -> InstanceId { self.key@.6 }
 
@@ -460,7 +641,8 @@ impl QueueClaim {
         Ghost(reader_head): Ghost<Option<CellId>>,
         Tracked(init_seen): Tracked<ViewSeen>,
         Tracked(initial_reader): Tracked<Option<PhysicalReader>>,
-    ) -> ((claim, access, receipt): (Self, Tracked<Option<Checkout>>, Tracked<Option<ReaderEnrollment>>))
+        Ghost(reserve): Ghost<bool>,
+    ) -> ((claim, access, receipt, idle): McStart)
         requires
             reader_head.is_some() == initial_reader.is_some(),
             initial_reader matches Some(reader) ==> !reader@.parked && reader@.at_published_head()
@@ -472,7 +654,10 @@ impl QueueClaim {
             claim.ready(),
             claim.monotonic_reader() == initial_reader.is_some(),
             claim.initial_reader_view().is_none(),
-            access@.is_some() == reader_head.is_some(),
+            access@.is_some() == (reader_head.is_some() && !reserve),
+            idle@.is_some() == (reader_head.is_some() && reserve),
+            idle@ matches Some(token) ==> token.valid(claim.checkout_id(), claim.release_history())
+                && token.published() == initial_reader.unwrap()@.published,
             access@ matches Some(pass) ==> pass.id() == claim.checkout_id() && pass@.is_none(),
             receipt@.is_some() == initial_reader.is_some(),
             initial_reader matches Some(reader) ==> {
@@ -506,9 +691,10 @@ impl QueueClaim {
             None => (None::<ParkingMark>, None),
         };
         let ghost monotonic = initial_reader.is_some();
-        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) =
-            ReleaseHistory::initialize_with(monotonic, at, Ghost(init_entry));
-        let tracked (checkout, access_token) = GhostVarAuth::new(None);
+        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) =
+            ReleaseHistory::initialize_with(monotonic, at, Ghost((init_entry.0, init_entry.1, None::<int>)));
+        let tracked (checkout, access_token) =
+            GhostVarAuth::new(if reserve && initial_reader.is_some() { Some((at, view@)) } else { None });
         let ghost key = (
             native.loc(), authority.id(), reader_head, enrolled.id(),
             None, None, log.id(), checkout.id(), monotonic,
@@ -526,12 +712,22 @@ impl QueueClaim {
             assert(points.hist().get(at) == Some((false, view@)));
             assert(closed_free_messages(points.hist(), at));
         }
+        let tracked (access, next) = if reserve && access.is_some() {
+            (None, Some(McIdle {
+                pass: access.tracked_unwrap(),
+                view,
+                write: IdleWrite::Initial(log.clone(), log.acquire(tip.value(), &tip)),
+            }))
+        } else {
+            (access, None)
+        };
         let tracked state = ((points, (log, (tip, (views, checkout)))), ((authority, Some(token)), (parked, ((enrolled, pending), None))));
         let tracked invariant = Some(SharedClaim::new(key, state, claim_namespace()));
         (
             Self { native, invariant: Tracked(invariant), initial_free: Tracked(None), key: Ghost(key) },
             Tracked(access),
             Tracked(receipt),
+            Tracked(next),
         )
     }
 
@@ -566,7 +762,7 @@ impl QueueClaim {
             assert(closed_free_messages(points.hist(), at));
         }
         let tracked (enrolled, pending) = GhostVarAuth::new((None, None));
-        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) = ReleaseHistory::initialize(at);
+        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) = ReleaseHistory::initialize(at);
         let tracked (checkout, access) = GhostVarAuth::new(None);
         let ghost key = (native.loc(), authority.id(), reader_head, enrolled.id(), None, writer_head, log.id(), checkout.id(), false);
         let tracked state = ((points, (log, (tip, (views, checkout)))), ((authority, available), (None, ((enrolled, Some(pending)), None))));
@@ -612,7 +808,7 @@ impl QueueClaim {
             assert(closed_free_messages(points.hist(), at));
         }
         let tracked (enrolled, pending) = GhostVarAuth::new((None, None));
-        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) = ReleaseHistory::initialize(at);
+        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) = ReleaseHistory::initialize(at);
         let tracked (claim_checkout, claim_access) = GhostVarAuth::new(None);
         let ghost key = (native.loc(), authority.id(), reader_head, enrolled.id(), None, writer_head, log.id(), claim_checkout.id(), false);
         let tracked state = ((points, (log, (tip, (views, claim_checkout)))), ((authority, available), (None, ((enrolled, Some(pending)), None))));
@@ -672,8 +868,8 @@ impl QueueClaim {
                     None::<ParkingMark>,
                     Some((reader@.published, reader@.front_parked, reader@.front_parked || reader@.republished)),
                 );
-                let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) =
-                    ReleaseHistory::initialize_with(false, stamp, Ghost(init_entry));
+                let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) =
+                    ReleaseHistory::initialize_with(false, stamp, Ghost((init_entry.0, init_entry.1, None::<int>)));
                 authority.update(&mut claim, (stamp, false, written, id, None, Some(reader@.published)));
                 enrolled.update(&mut enrollment, (id, None));
                 let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, None, prior_key.5, log.id(), prior_key.7, false);
@@ -798,8 +994,8 @@ impl QueueClaim {
                     None::<ParkingMark>,
                     Some((reader@.published, reader@.front_parked, reader@.front_parked || reader@.republished)),
                 );
-                let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) =
-                    ReleaseHistory::initialize_with(false, stamp, Ghost(init_entry));
+                let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) =
+                    ReleaseHistory::initialize_with(false, stamp, Ghost((init_entry.0, init_entry.1, None::<int>)));
                 authority.update(&mut claim, (stamp, false, written, id, parking_id, Some(reader@.published)));
                 enrolled.update(&mut enrollment, (id, parking_id));
                 let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, Some((stamp, reader@.seen)), prior_key.5, log.id(), prior_key.7, false);
@@ -897,12 +1093,17 @@ impl QueueClaim {
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(shared): Tracked<Option<&Checkout>>,
         Tracked(receipt): Tracked<Option<&ReaderEnrollment>>,
+        Tracked(idle): Tracked<Option<McIdle>>,
         Tracked(prev_release): Tracked<Option<&FlagReleased>>,
+        Tracked(peer): Tracked<HeldClaim<'_>>,
     )
-        -> ((acquired, right, refused): (bool, Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>))
+        -> ((acquired, right, refused, exclusive): McClaimAttempt)
         requires
+            peer matches Some(other) ==> other.id() == self.id() && other@.1,
+            idle matches Some(token) ==> self.reader_role()
+                && token.valid(self.checkout_id(), self.release_history()),
             !self.writer_role(), self.ready(), self.initial_reader_view().is_none(),
-            self.reader_role() ==> (shared matches Some(pass)
+            self.reader_role() && idle.is_none() ==> (shared matches Some(pass)
                 && pass.id() == self.checkout_id() && pass@.is_none()),
             receipt matches Some(enrollment) ==> enrollment.id() == self.enrollment_id()
                 && enrollment.parking_id().is_none(),
@@ -914,9 +1115,20 @@ impl QueueClaim {
                 &&& old(view)@.contains(rel.store().message_view)
             },
         ensures
+            peer.is_some() ==> !acquired,
+            exclusive@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& acquired
+                &&& exclusive@.unwrap().id() == self.checkout_id()
+                &&& exclusive@.unwrap()@.is_none()
+                &&& right@.unwrap().2 matches Some(lease)
+                &&& lease.physical()@.published == token.published()
+            },
             final(view)@.contains(old(view)@),
             acquired == right@.is_some(),
             acquired ==> belongs_to(right@.unwrap(), self.id()) && right@.unwrap().1@ == final(view)@,
+            acquired ==> (right@.unwrap().2 matches Some(lease) ==>
+                right@.unwrap().0@.5 == Some(lease.physical()@.published)),
             acquired && !self.reader_role() ==> right@.unwrap().2.is_none(),
             acquired && receipt.is_some() ==> {
                 &&& right@.unwrap().0@.3 == receipt.unwrap()@
@@ -932,18 +1144,39 @@ impl QueueClaim {
                     )
                 )
             ),
-            !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()),
+            acquired == refused@.is_none(),
+            !acquired ==> (refused@ matches Some(refusal) && refusal.flag() == self.id() && refusal.cell() == self.loc()
+                && refusal.attempted(old(view)@, final(view)@)),
         opens_invariants [self.namespace()]
         no_unwind
     {
         proof { use_type_invariant(self); }
-        let tracked mut exclusive = None;
+        let ghost incoming = view@;
+        let tracked (witness, mut pass) = if idle.is_some() {
+            let tracked McIdle { pass, view: previous, write } = idle.tracked_unwrap();
+            *view = view.join(previous);
+            ThreadView::join_contains(incoming, previous@);
+            (Some(write), Some(pass))
+        } else {
+            (None, None)
+        };
+        let ghost joined = view@;
+        proof {
+            ThreadView::contains_refl(incoming);
+            if let Some(rel) = prev_release {
+                ThreadView::contains_trans(joined, incoming, rel.store().message_view);
+            }
+        }
         let (acquired, Tracked(claim), _, Tracked(reader), Tracked(_writer), Tracked(refused), Tracked(read)) =
             self.try_acquire_inner(
-                Tracked(&mut *view), Tracked(None), Tracked(receipt), Tracked(shared),
-                Tracked(&mut exclusive), Tracked(prev_release),
+                Tracked(&mut *view), Tracked(peer), Tracked(receipt), Tracked(shared),
+                Tracked(&mut pass), Tracked(prev_release),
             );
         proof {
+            ThreadView::contains_trans(view@, joined, incoming);
+            if witness.is_some() {
+                witness.tracked_borrow().agrees(read.tracked_borrow());
+            }
             if let Some(lease) = &reader {
                 assert(lease.parking_id().is_none());
                 assert(lease.valid_for_flag(self.id()));
@@ -966,7 +1199,7 @@ impl QueueClaim {
         } else {
             None
         };
-        (acquired, Tracked(right), Tracked(refused))
+        (acquired, Tracked(right), Tracked(refused), Tracked(pass))
     }
 
     #[inline(always)]
@@ -998,7 +1231,10 @@ impl QueueClaim {
         no_unwind
     {
         let tracked mut view = ViewSeen::new();
-        self.try_take_with_at(Tracked(&mut view), Tracked(shared), Tracked(receipt), Tracked(None))
+        let (acquired, right, refused, _) = self.try_take_with_at(
+            Tracked(&mut view), Tracked(shared), Tracked(receipt), Tracked(None), Tracked(None), Tracked(None),
+        );
+        (acquired, right, refused)
     }
 
     #[inline(always)]
@@ -1023,18 +1259,25 @@ impl QueueClaim {
         &self,
         Tracked(right): Tracked<ConsumerRight>,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(exclusive): Tracked<&mut Option<Checkout>>,
     ) -> (released: Tracked<FlagReleased>)
         requires
+            *old(exclusive) matches Some(pass) ==> self.reader_role()
+                && pass.id() == self.checkout_id() && pass@.is_none(),
             belongs_to(right, self.id()),
             self.ready(),
             !self.writer_role(),
             old(view)@ == right.1@,
         ensures
+            final(exclusive).is_some() == old(exclusive).is_some(),
+            *final(exclusive) matches Some(pass) ==> pass.id() == self.checkout_id()
+                && pass@ == Some((released@.store().timestamp, final(view)@)),
             final(view)@.contains(old(view)@),
             final(view)@ == released@.store().message_view,
             released@.flag() == self.id(), released@.cell() == self.loc(),
             released@.history() == self.release_history(),
             released@.monotonic() == self.monotonic_reader(),
+            released@.accounts_from(right.0@.5),
             released@.acquired() == right.0@.0,
             released@.store().timestamp > right.0@.0,
             released@.store().order == Ordering::Release,
@@ -1065,8 +1308,7 @@ impl QueueClaim {
         } else {
             None
         };
-        let tracked mut exclusive = None;
-        let (_, released) = self.release(Tracked(claim), Tracked(view), Tracked(reader), Tracked(None), Tracked(&mut exclusive));
+        let (_, released) = self.release(Tracked(claim), Tracked(view), Tracked(reader), Tracked(None), Tracked(exclusive));
         released
     }
 
@@ -1077,6 +1319,7 @@ impl QueueClaim {
             released@.flag() == self.id(), released@.cell() == self.loc(),
             released@.history() == self.release_history(),
             released@.monotonic() == self.monotonic_reader(),
+            released@.accounts_from(right.0@.5),
             released@.acquired() == right.0@.0,
             released@.store().timestamp > right.0@.0,
             released@.store().order == Ordering::Release,
@@ -1180,6 +1423,8 @@ impl QueueClaim {
             out.0 ==> (out.6@ matches Some(read) && {
                 &&& read.instance_id() == self.release_history()
                 &&& read.element().0 == out.2@.0.load_timestamp
+                &&& read.element().1@.2 matches Some(end) ==> (out.4@ matches Some(lease)
+                    && lease.progress().writer()@.end == end)
                 &&& read.element().1@.0 matches Some(mark) ==> (out.3@ matches Some(lease)
                     && lease.parking_receipt() matches Some(kept) && kept.mark() == Some(mark))
                 &&& read.element().1@.1 matches Some((ticket, held, ready)) ==> (out.3@ matches Some(lease) && {
@@ -1281,6 +1526,8 @@ impl QueueClaim {
                 &&& read.instance_id() == self.release_history()
                 &&& read.element().0 == out.2@.0.load_timestamp
                 &&& (out.3@.is_some() ==> read.element().1@.1.is_some())
+                &&& read.element().1@.2 matches Some(end) ==> (out.4@ matches Some(lease)
+                    && lease.progress().writer()@.end == end)
                 &&& read.element().1@.0 matches Some(mark) ==> (out.3@ matches Some(lease)
                     && lease.parking_receipt() matches Some(kept) && kept.mark() == Some(mark))
                 &&& read.element().1@.1 matches Some((ticket, held, ready)) ==> (out.3@ matches Some(lease) && {
@@ -1412,6 +1659,13 @@ impl QueueClaim {
                 } else {
                     assert(result == Err(true));
                     assert(before.get(update.load_timestamp) == Some((true, update.load_message_view)));
+                    // A free release covered by the incoming view can lose only to a later holder.
+                    assert forall |ts: nat| #[trigger] views.value().contains_key(ts)
+                        && view_before.contains(views.value()[ts]) implies ts < update.load_timestamp by {
+                        points_before.get_timestamp_monotonic(view_before, views.value()[ts]);
+                        assert(ts <= update.load_timestamp);
+                        assert(before.get(ts) == Some((false, views.value()[ts])));
+                    };
                     if exclusive.is_some() {
                         assert(update.load_timestamp >= latest);
                         assert(update.load_timestamp == latest);
@@ -1614,6 +1868,9 @@ impl QueueClaim {
             released.1@.acquired() == token@.0,
             released.1@.store() == released.0@, released.1@.history() == self.release_history(),
             released.1@.monotonic() == self.monotonic_reader(),
+            released.1@.accounts_from(token@.5),
+            writer matches Some(lease) ==> released.1@.writer_end() == Some(lease.progress().writer()@.end),
+            writer.is_none() ==> released.1@.writer_end().is_none(),
             released.1@.parked() == ReaderLease::returned_mark(reader),
             released.1@.spsc_progress() == match reader {
                 Some(lease) => {
@@ -1669,8 +1926,14 @@ impl QueueClaim {
             proof {
                 assert(latest < store.timestamp);
                 released = store;
+                let ghost prior = token@.5;
                 let ghost reader_id = token@.3;
-                let ghost release_entry = reader_release_entry(returned_reader);
+                let ghost reader_entry = reader_release_entry(returned_reader);
+                let ghost end = match &returned_writer {
+                    Some(parked) => Some(parked.value().writer()@.end),
+                    None => None,
+                };
+                let ghost release_entry = (reader_entry.0, reader_entry.1, end);
                 let ghost next_pub = match release_entry.1 {
                     Some((p, _, _)) => Some(p),
                     None => None,
@@ -1706,11 +1969,19 @@ impl QueueClaim {
                 if exclusive.is_some() {
                     checkout.update(exclusive.tracked_borrow_mut(), Some((store.timestamp, view@)));
                 }
+                let ghost positions = if log.monotonic() && next_pub.is_some() {
+                    let start = if prior.is_some() { prior.unwrap() } else { 0int };
+                    Set::<int>::range(start, next_pub.unwrap())
+                } else {
+                    Set::empty()
+                };
+                broadcast use vstd::set_lib::range_set_properties;
                 let tracked pub_pair = log.publish(
-                    (store.timestamp, Ghost(release_entry)), store.message_view, &mut tip, &mut views,
+                    (store.timestamp, Ghost(release_entry)), store.message_view, positions, &mut tip, &mut views,
                 );
                 let tracked entry = pub_pair.0.get();
                 let tracked view_tok = pub_pair.1.get();
+                let tracked passed = pub_pair.2.get();
                 assert forall |ts: nat| #[trigger] views.value().contains_key(ts) implies {
                     &&& points.hist().get(ts) == Some((false, views.value()[ts]))
                     &&& points.get_timestamp(views.value()[ts]) matches Some(t) && t >= ts
@@ -1722,7 +1993,7 @@ impl QueueClaim {
                         assert(before.get(ts) == Some((false, views.value()[ts])));
                     }
                 };
-                receipt = FlagReleased::mint(&authority, token@.3, latest, points_before, points, before_release, view@, store, &log, entry, view_tok);
+                receipt = FlagReleased::mint(&authority, token@.3, latest, points_before, points, before_release, view@, store, &log, entry, view_tok, passed, prior);
                 state = ((points, (log, (tip, (views, checkout)))), ((authority, Some(token)), (returned_reader, (enrollment, returned_writer))));
             }
         });
@@ -1738,11 +2009,14 @@ impl QueueClaim {
     with Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(shared): Tracked<Option<&Checkout>>,
         Tracked(receipt): Tracked<Option<&ReaderEnrollment>>,
+        Tracked(idle): Tracked<Option<McIdle>>,
         Tracked(prev_release): Tracked<Option<&FlagReleased>>
-        -> out: (Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>)
+        -> out: (Tracked<Option<ConsumerRight>>, Tracked<Option<FlagRefused>>, Tracked<Option<Checkout>>)
     requires
+        idle matches Some(token) ==> claim.reader_role()
+            && token.valid(claim.checkout_id(), claim.release_history()),
         !claim.writer_role(), claim.ready(), claim.initial_reader_view().is_none(),
-        claim.reader_role() ==> (shared matches Some(pass)
+        claim.reader_role() && idle.is_none() ==> (shared matches Some(pass)
             && pass.id() == claim.checkout_id() && pass@.is_none()),
         receipt matches Some(enrollment) ==> enrollment.id() == claim.enrollment_id()
             && enrollment.parking_id().is_none(),
@@ -1754,11 +2028,20 @@ impl QueueClaim {
             &&& old(view)@.contains(rel.store().message_view)
         },
     ensures
+        out.2@.is_some() == idle.is_some(),
+        idle matches Some(token) ==> {
+            &&& acquired
+            &&& out.2@.unwrap().id() == claim.checkout_id()
+            &&& out.2@.unwrap()@.is_none()
+            &&& out.0@.unwrap().2 matches Some(lease)
+            &&& lease.physical()@.published == token.published()
+        },
         final(view)@.contains(old(view)@),
         acquired == out.0@.is_some(),
         acquired ==> (out.0@ matches Some(right) && {
             &&& belongs_to(right, claim.id())
             &&& right.1@ == final(view)@
+            &&& (right.2 matches Some(lease) ==> right.0@.5 == Some(lease.physical()@.published))
             &&& !claim.reader_role() ==> right.2.is_none()
             &&& receipt.is_some() ==> {
                 &&& right.0@.3 == receipt.unwrap()@
@@ -1775,17 +2058,19 @@ impl QueueClaim {
                 )
             ))
         }),
+        acquired == out.1@.is_none(),
         !acquired ==> (out.1@ matches Some(refusal)
-            && refusal.flag() == claim.id() && refusal.cell() == claim.loc()),
+            && refusal.flag() == claim.id() && refusal.cell() == claim.loc()
+            && refusal.attempted(old(view)@, final(view)@)),
     opens_invariants [claim.namespace()]
     no_unwind
 )]
 pub(super) fn try_acquire_claim_at(claim: &QueueClaim) -> bool {
     proof! { use_type_invariant(claim); }
-    let (acquired, _right, _refused) = verus_exec_expr! {
-        claim.try_take_with_at(Tracked(view), Tracked(shared), Tracked(receipt), Tracked(prev_release))
+    let (acquired, _right, _refused, _exclusive) = verus_exec_expr! {
+        claim.try_take_with_at(Tracked(view), Tracked(shared), Tracked(receipt), Tracked(idle), Tracked(prev_release), Tracked(None))
     };
-    proof_with! { |= (_right, _refused) }
+    proof_with! { |= (_right, _refused, _exclusive) }
     acquired
 }
 
@@ -1803,6 +2088,8 @@ pub(super) fn try_acquire_claim_at(claim: &QueueClaim) -> bool {
         !guard.active(),
         guard.id() == claim.id(),
         guard.flag_cell() == claim.loc(),
+        guard.checkout_id() == claim.checkout_id(),
+        guard.reader_role() == claim.reader_role(),
         guard.namespace() == claim.namespace(),
         guard.release_history() == claim.release_history(),
         guard.monotonic_reader() == claim.monotonic_reader(),

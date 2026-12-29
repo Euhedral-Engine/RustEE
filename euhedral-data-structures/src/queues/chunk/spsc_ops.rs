@@ -960,6 +960,8 @@ pub(in crate::queues) trait SpscSlotSpec<T>: sealed::Sealed + returned::Payload<
             entry.claim.record().cell == entry.point.loc(),
             Self::item(entry.claim.record().payload) == Self::spsc_readable_item(entry.readable),
             (!entry.was_republished ==> entry.claim.record().message == entry.message),
+            entry.message.message.contains(entry.claim.record().message.message),
+            entry.claim.ready(entry.message.message),
             (Self::spsc_payload_word())(entry.message.word),
             entry.message.word != Self::link_vacancy(),
             front_history(entry.point, entry.empty_stamp, Self::link_vacancy(), Some(entry.message)),
@@ -1009,6 +1011,7 @@ pub(in crate::queues) trait SpscSlotSpec<T>: sealed::Sealed + returned::Payload<
                 &&& front_history(out.1[i], out.2@[i], Self::link_vacancy(), None)
                 &&& seen_at(out.1[i], out.3@, out.2@[i])
                 &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+                &&& out.1[i].covers_writes(out.2@[i], out.3@)
             };
 
     proof fn borrow_bounded_spsc<'a>(

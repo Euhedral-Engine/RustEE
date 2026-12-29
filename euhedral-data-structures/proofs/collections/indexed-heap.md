@@ -11,13 +11,16 @@ A heap starts with an empty slot range or the exact requested capacity.
 Explicit reservation grows that range, and cloning and clearing preserve
 it. Cloning relates each key to the source key at the same slot. The clone
 keeps heap order when cloning preserves key comparisons. The insertion proof uses the [vector capacity boundary](../../src/collections/vec_support.rs)
-to keep mutations within reserved storage. The proof assumes stable, lawful
-`Ord` and `PartialOrd` comparisons that return normally. Every operation requires
-`well_formed`, and one that reorders keys also requires `ordered`,
-`lawful_key_order` and the key type's `models_rust_comparisons`. No verified
-code calls the heap, so the caller supplies them for its key type. vstd has no
-ordering spec for `Reverse` or `Instant` keys, so a verified caller using
-either supplies `models_rust_comparisons` for it as an assumption.
+to keep mutations within reserved storage.
+
+Operations that reorder keys need a well-formed, ordered heap and stable,
+lawful comparisons that return normally. A [verified caller](../../tests/unit/collections_client.rs)
+derives the ordering laws from the standard comparison contracts for
+`u32`. It lowers a key, pops the new minimum, reuses the vacated slot,
+raises another key and checks the remaining minima in order. Other key
+types need their own `lawful_key_order` and `models_rust_comparisons`
+evidence. For `Reverse` and `Instant`, vstd supplies no ordering contract.
+
 The [heap ordering proof](../../src/collections/verus/indexed_heap.rs) checks the
 lookup table and order after each mutation. Rust tests exercise allocation
 reuse and the standard vector cleanup when a key destructor unwinds.

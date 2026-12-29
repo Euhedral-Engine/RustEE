@@ -155,6 +155,12 @@ const _: fn() = || {
                 ("euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs", "UnifiedActiveFront"),
                 ("euhedral-data-structures/src/queues/core/assembly/single_producer/state.rs", "CursorBody"),
                 ("euhedral-data-structures/src/queues/core/initial_chunk.rs", "InitialChunk"),
+                ("euhedral-data-structures/src/queues/consumer_claim.rs", "McIdle"),
+                ("euhedral-data-structures/src/queues/queue/role_types/batch_state.rs", "McBatchState"),
+                ("euhedral-data-structures/src/queues/sp_access/verus/consumer.rs", "IdleSize"),
+                ("euhedral-data-structures/src/queues/sp_access/verus/consumer.rs", "MpFillWindow"),
+                ("euhedral-data-structures/src/queues/verus/ownership.rs", "QueueRead"),
+                ("euhedral-data-structures/src/queues/verus/ownership.rs", "QueueWrite"),
                 ("euhedral-data-structures/src/queues/sp_access/verus/multi_producer/custody.rs", "ChunkGenerations"),
                 (
                     "euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live_consumer_transitions.rs",

@@ -14,7 +14,11 @@ use vstd::prelude::*;
 mod batch;
 mod construction;
 pub(super) mod consumer_claims;
+#[cfg(verus_keep_ghost)]
+pub use consumer_claims::ClearedPrefix;
 mod mpmc;
+#[cfg(verus_keep_ghost)]
+pub use mpmc::{MpPublications, MpRead};
 pub(super) mod role_types;
 pub(super) mod sink;
 mod spsc;

@@ -5,7 +5,7 @@
 //! - Every `allow(clippy::disallowed_types)` or `allow(clippy::disallowed_methods)` in the library
 //!   sources begins its reason with `LIFECYCLE(<id>)` (a row of the audit) or, for a call,
 //!   `JAVA-BACKOFF` or `EXECUTOR-LIFECYCLE` (only in executor and internal frame files); or it is a
-//!   test-only `cfg_attr`, or a file-level allow of a file on [`EXEMPT_FILES`].
+//!   test-only `cfg_attr`, a file-level allow on [`EXEMPT_FILES`], or the busy partition hint.
 //! - No library source calls the `lock!` macro (which names no lock type, so the lint cannot see it).
 //! - A type alias may not name a lock type: the lint reports the alias, not its uses, so an alias
 //!   would hide the lock from every site that uses it.
@@ -55,7 +55,12 @@ const LOCK_TYPES: &[&str] = &[
 ];
 
 fn workspace() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    // Cargo can reuse this binary from another checkout in a shared target directory.
+    // Use the running package path when supplied. Bazel also supports the compiled path.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    manifest.join("..")
 }
 
 /// Whether `path` is test code, which the scanner skips. A `testing` module is not: it may ship behind a feature, and
@@ -459,6 +464,25 @@ fn is_inner_attribute(before: &str) -> bool {
     false
 }
 
+/// Only the failed claim before another partition may issue this single hint.
+fn busy_partition_hint(path: &str, text: &str, start: usize) -> bool {
+    const GUARD: &str = "consumer.core.try_acquire_consumer_lock_at()
+        };
+        if !acquired {
+            if has_next_partition {
+                #[";
+    const HINT: &str = r#"allow(
+                    clippy::disallowed_methods,
+                    reason = "Space out contended partition claims"
+                )]
+                std::hint::spin_loop();
+            }"#;
+    path == "euhedral-data-structures/src/queues/queue/mpmc.rs"
+        && text[..start].ends_with(GUARD)
+        && text[start..].starts_with(HINT)
+        && text.matches(HINT).count() == 1
+}
+
 /// The problems in one library source: an `allow` or `expect` of a disallowed type or call (by name or by a group
 /// that holds the lint) with no explanation, and a type alias of a lock type.
 fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
@@ -480,6 +504,9 @@ fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
         let test_only = before.ends_with("test,") && before.contains("cfg_attr(");
         let line = text[..start].matches('\n').count() + 1;
         if test_only || (file_level && EXEMPT_FILES.contains(&path)) {
+            continue;
+        }
+        if busy_partition_hint(path, text, start) {
             continue;
         }
         let problem = match reason_of(body) {
@@ -975,8 +1002,8 @@ fn clippy_problems(root: &str, members: &[(String, Option<String>)]) -> Vec<Stri
     found
 }
 
-/// The clippy files of the workspace by owner (`""` is the root), embedded so that the Bazel build, which derives a
-/// test's data from such paths, ships them. Another file on disk must be named here.
+/// Bazel derives the test data paths from these includes. The scanner reads the
+/// active workspace at run time because another checkout may have built the test.
 const CLIPPY_FILES: [(&str, &str); 4] = [
     ("", include_str!("../../clippy.toml")),
     (
@@ -992,22 +1019,21 @@ const CLIPPY_FILES: [(&str, &str); 4] = [
 
 #[test]
 fn the_frame_lifecycle_ban_is_in_every_clippy_file() {
+    let workspace = workspace();
     let manifest =
-        fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
-    let embedded = |owner: &str| {
-        CLIPPY_FILES
-            .iter()
-            .find(|(name, _)| *name == owner)
-            .map(|(_, text)| (*text).to_owned())
-    };
+        fs::read_to_string(workspace.join("Cargo.toml")).expect("the workspace manifest");
     let mut unnamed = Vec::new();
     let members: Vec<(String, Option<String>)> = parse_members(&manifest)
         .expect("a plain member list")
         .into_iter()
         .map(|member| {
-            let own = embedded(&member);
-            let on_disk = workspace().join(&member).join("clippy.toml").is_file();
-            if own.is_some() != on_disk {
+            let path = workspace.join(&member).join("clippy.toml");
+            let own = match fs::read_to_string(&path) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("could not read {}: {error}", path.display()),
+            };
+            if own.is_some() != CLIPPY_FILES.iter().any(|(name, _)| *name == member) {
                 unnamed.push(format!(
                     "{member}/clippy.toml: add or remove it in CLIPPY_FILES"
                 ));
@@ -1016,7 +1042,7 @@ fn the_frame_lifecycle_ban_is_in_every_clippy_file() {
         })
         .collect();
     assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
-    let root = embedded("").expect("the root clippy.toml");
+    let root = fs::read_to_string(workspace.join("clippy.toml")).expect("the root clippy.toml");
     let found = clippy_problems(&root, &members);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }

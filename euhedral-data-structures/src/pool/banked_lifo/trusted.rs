@@ -159,6 +159,10 @@ pub(super) use rejected_records::RejectedRow;
 #[cfg(not(verus_keep_ghost))]
 pub(super) type RejectedRow = ();
 #[cfg(verus_keep_ghost)]
+pub(super) use backings::AccountRight;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type AccountRight = ();
+#[cfg(verus_keep_ghost)]
 pub(super) use refs_history::count_log::{Instance as CountLog, writes as CountWrites};
 #[cfg(not(verus_keep_ghost))]
 pub(super) type CountLog = ();
@@ -379,6 +383,16 @@ pub(in crate::pool) use slot_actors::{
 };
 #[cfg(not(verus_keep_ghost))]
 pub(super) type SlotActorCatalog = ();
+
+#[cfg(verus_keep_ghost)]
+pub(super) use slot_actors::RiseGrant;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type RiseGrant = ();
+
+#[cfg(verus_keep_ghost)]
+pub(super) use slot_actors::GateGrant;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type GateGrant = ();
 
 #[cfg(verus_keep_ghost)]
 pub(super) type ActorPermitMap = vstd::tokens::MapToken<vstd::prelude::nat, ActorPhase, SlotActor>;

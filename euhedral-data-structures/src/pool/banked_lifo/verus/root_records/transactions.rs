@@ -6,7 +6,9 @@ use super::{
 };
 use crate::pool::banked_lifo::encoding::{Encoding, FIRST_EPOCH};
 use crate::pool::banked_lifo::trusted::UniqueKeyValueToken;
-use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState, positive_units};
+use crate::pool::banked_lifo::trusted::backings::{
+    BackingPred, BackingState, DebtLink, positive_units,
+};
 use crate::pool::banked_lifo::trusted::debt_calls::{
     DebtCommitted, DebtCustody, DebtInstall, DebtInvariant,
 };
@@ -29,7 +31,7 @@ pub(in crate::pool::banked_lifo) proof fn commit_predecessor(
     tracked roots: &cohort_roots::Instance, tracked records: &mut cohort_roots::state,
     tracked draft: DebtDraft, tracked budget: Option<ReferenceUnits>,
     tracked pin: Option<ReferenceUnits>, install: DebtInstall,
-) -> (tracked receipt: DebtCommitted)
+) -> (tracked issued: (DebtCommitted, DebtLink))
     requires
         old(records).instance_id() == roots.id(),
         (debts.constant().0, debts.constant().1) == (draft.value().binding.key.registry, old(records).value().debt_registry),
@@ -42,7 +44,7 @@ pub(in crate::pool::banked_lifo) proof fn commit_predecessor(
         !old(records).value().debts.dom().contains((draft.instance_id(), draft.key())),
         forall|at: nat| #[trigger] old(records).value().messages.dom().contains(at) ==>
             old(records).value().messages[at].identity != Some((draft.instance_id(), draft.key())),
-        draft.value().binding.key.refs.1 == draft.instance_id(),
+        draft.paired(), draft.value().binding.key.refs.1 == draft.instance_id(),
         pin.is_some() == budget.is_some() && pin.is_some() == (install.previous != FIRST_EPOCH),
         pin.is_some() ==> {
             let origin = budget.unwrap();
@@ -56,11 +58,12 @@ pub(in crate::pool::banked_lifo) proof fn commit_predecessor(
         },
     ensures
         final(records).instance_id() == roots.id(),
-        receipt.key() == (draft.instance_id(), draft.key()), receipt.instance_id() == debts.constant().1,
-        receipt.value().installed(), receipt.value().candidate == draft.value(), receipt.value().install == install,
-        receipt.value().view == install.finished,
+        issued.1.instance_id() == debts.constant().2, issued.1.value() == debts.constant().1,
+        issued.0.key() == (draft.instance_id(), draft.key()), issued.0.instance_id() == debts.constant().1,
+        issued.0.value().installed(), issued.0.value().candidate == draft.value(), issued.0.value().install == install,
+        issued.0.value().view == install.finished,
         final(records).value() == (CohortRecords {
-            debts: old(records).value().debts.insert(receipt.key(), receipt), ..old(records).value()
+            debts: old(records).value().debts.insert(issued.0.key(), issued.0), ..old(records).value()
         }),
     opens_invariants [debts.namespace()]
 {
@@ -72,12 +75,14 @@ pub(in crate::pool::banked_lifo) proof fn commit_predecessor(
         budget = Some(prior);
     }
     let tracked receipt;
+    let tracked link;
     open_atomic_invariant_in_proof!(credit => debts.inner() => stored => {
+        link = stored.1.1.clone();
         receipt = DebtCustody::deposit(&mut stored, draft, budget, install);
     });
     let tracked saved = receipt.clone();
     roots.remember_debt(receipt, records, receipt);
-    saved
+    (saved, link)
 }
 
 impl cohort_roots::Instance {

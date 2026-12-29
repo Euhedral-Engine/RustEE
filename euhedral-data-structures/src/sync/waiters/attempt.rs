@@ -19,7 +19,7 @@ impl ConditionObservation {
         self.satisfied
     }
 
-    pub(super) closed spec fn revision(&self) -> nat {
+    pub closed spec fn revision(&self) -> nat {
         self.revision
     }
 }
@@ -70,6 +70,10 @@ pub(super) tracked struct RegisteredAttempt {
 }
 
 impl RegisteredAttempt {
+    pub(super) closed spec fn join(&self) -> JoinReceipt {
+        self.joined
+    }
+
     pub(super) closed spec fn owner(&self) -> Waiters {
         self.joined.owner()
     }
@@ -96,6 +100,7 @@ impl RegisteredAttempt {
 
     pub(super) proof fn from_join(tracked joined: JoinReceipt, index: nat, callback_revision: nat) -> (tracked result: Self)
         ensures
+            result.join() == joined,
             result.owner() == joined.owner(),
             result.entry() == joined.entry(),
             result.inserted() == joined.inserted(),
@@ -145,7 +150,9 @@ impl ParkPermission {
 
     pub(super) closed spec fn observed_guard(&self, guard: &WaiterGuard<'_>) -> bool {
         self.membership.is_some()
+            && self.membership.unwrap().precise()
             && self.membership.unwrap().owner() == *guard.waiters
+            && self.membership.unwrap().checked() == self.checked.registration().entry()
             && guard.registration.is_some()
             && self.membership.unwrap().checked() == guard.registration.unwrap().entry
     }
@@ -232,6 +239,7 @@ impl WaiterGuard<'_> {
     ) -> (out: (bool, Tracked<ParkPermission>))
         requires
             checked.registration().owner() == *self.waiters,
+            self.registration.is_some(), self.registration.unwrap().entry == checked.registration().entry(),
             Some(checked.registration().generation()) == self.generation(),
             checked.registration().index() == index,
             !checked.observation().satisfied(),

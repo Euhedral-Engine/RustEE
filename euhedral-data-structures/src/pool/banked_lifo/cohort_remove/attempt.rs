@@ -2,11 +2,15 @@
 //! One admission attempt and one retry step for cohort removal.
 
 #[cfg(verus_keep_ghost)]
+use super::super::cohort_admission::progress::Flights;
+#[cfg(verus_keep_ghost)]
 use super::super::dispatch::SlotCustody;
 #[cfg(verus_keep_ghost)]
 use super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
-use super::super::tagged::{cohort_encoding, tag};
+use super::super::pin::growth::{self, PopJournal};
+#[cfg(verus_keep_ghost)]
+use super::super::tagged::{TaggedHead, cohort_encoding, tag};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::active_chain::root_epoch;
 #[cfg(verus_keep_ghost)]
@@ -31,7 +35,7 @@ use super::super::trusted::{ActorPhase, BankedReady, RosterInvariant};
 use super::super::word::COHORT;
 use super::super::{BankedLifo, LifoHead};
 #[cfg(verus_keep_ghost)]
-use super::proof::{AdmitOutcome, CohortEmptySample, RetainedPop, RetryOutcome};
+use super::proof::{AdmitOutcome, CohortEmptySample, PopUpdate, RetainedPop, RetryOutcome};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
@@ -96,44 +100,67 @@ impl BankedLifo {
     #[verus_verify(rlimit(25))]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(step =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(cursor): Tracked<&mut super::super::trusted::slot_actors::RecordCounter>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(mark): Tracked<&MarkObservation>,
             Tracked(roster): Tracked<&RosterInvariant>, Ghost(link_ns): Ghost<int>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>, Tracked(pins): Tracked<&mut PopJournal>
             -> outcome: Tracked<AdmitOutcome<'a>>
         requires
+            old(cursor).valid(self.slot_actor_id()), old(cursor).used() == 0, old(cursor).visits() == 0,
+            old(pins).matches(self, old(pins).rows),
             self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
         ensures
+            final(cursor).valid(self.slot_actor_id()), final(cursor).index() == old(cursor).index(),
+            final(cursor).used() <= 1, step == AdmitStep::Retry ==> final(cursor).used() == 0,
+            final(cursor).visits() <= 1, step == AdmitStep::Retry ==> final(cursor).visits() == 0,
             final(view)@.contains(old(view)@),
             match step {
                 AdmitStep::Empty => {
-                    &&& *final(access) == *old(access)
-                    &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == 0
+                    &&& *final(pins) == *old(pins)
+                    &&& old(access).after_empty(*final(access), head.fast.tagged.actor_registration().1)
                     &&& outcome@.empty.is_some()
                     &&& outcome@.removed.is_none()
                     &&& outcome@.retained.is_none()
                     &&& outcome@.empty.unwrap().witnessed(self, head, old(view)@, final(view)@)
                 },
                 AdmitStep::Retry => {
+                    &&& *final(pins) == *old(pins)
+                    &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
+                    &&& outcome@.loss.is_some()
+                    &&& head.evidence_of_change(outcome@.loss.unwrap(), old(view)@, final(view)@)
                     &&& *final(access) == *old(access)
                     &&& outcome@.empty.is_none() && outcome@.removed.is_none() && outcome@.retained.is_none()
                 },
                 AdmitStep::Removed(slot) => {
+                    &&& outcome@.update.unwrap().winner(outcome@.trial, false)
+                    &&& outcome@.update.unwrap().capture() == (false, final(pins).rows)
+                    &&& final(pins).matches(self, old(pins).rows.push(outcome@.trial))
+                    &&& outcome@.candidate.is_some() && self.reserved_candidate(outcome@.candidate.unwrap())
+                    &&& outcome@.update.unwrap().comparison().is_some()
+                    &&& outcome@.admission_cas.is_some()
+                    &&& super::super::cohort_admission::proof::verus::system::successful(
+                        head.fast.tagged.record_log_id(), outcome@.admission_cas.unwrap())
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
-                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
-                        (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
+                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -1int)
                     &&& outcome@.empty.is_none()
                     &&& outcome@.removed.is_some()
+                    &&& outcome@.update.is_some()
+                    &&& outcome@.update.unwrap().witnessed(self, head, slot, outcome@.removed.unwrap(), old(view)@, final(view)@)
                     &&& outcome@.retained.is_none()
                     &&& self.holds_slot(slot, outcome@.removed.unwrap(), ActorPhase::Returning(slot), final(view)@)
                     &&& outcome@.removed.unwrap().0.attached_to(
                         self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                 },
                 AdmitStep::Retained(epoch_id) => {
+                    &&& final(pins).matches(self, old(pins).rows.push(outcome@.trial))
+                    &&& outcome@.candidate.is_some() ==> self.reserved_candidate(outcome@.candidate.unwrap())
+                    &&& outcome@.admission_cas.is_some()
+                    &&& super::super::cohort_admission::proof::verus::system::successful(
+                        head.fast.tagged.record_log_id(), outcome@.admission_cas.unwrap())
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0
-                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
-                        (old(access).count(head.fast.tagged.actor_registration().1) - 1) as nat)
+                    &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -1int)
                     &&& outcome@.empty.is_none()
                     &&& outcome@.removed.is_none()
                     &&& outcome@.retained.is_some()
@@ -155,33 +182,42 @@ impl BankedLifo {
             self.record_allocation_range(*ready);
             self.epoch_allocation_range(*ready);
             let ghost entered = view@;
+            let tracked mut probe = Some(access.take_out());
             let tracked initial;
         }
         let expected = {
-            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(Some(&*access)) => Tracked(initial) }
+            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(&mut probe), Tracked(None) => Tracked(initial) }
             head.fast.tagged.current()
         };
         let (available, id) = self.encoding.unpack(expected);
+        proof! {
+            reveal(TaggedHead::sampled_access);
+            assert(cohort_encoding(head.fast.tagged.capacity()).word(available, id) == expected);
+            access.put_back(probe.tracked_unwrap());
+        }
         if available == 0 {
             return {
                 proof_decl! {
                     assert(cohort_encoding(head.fast.tagged.capacity()).word(0, id) == expected);
                     let tracked empty = CohortEmptySample { sample: initial, id, entered, exited: view@ };
-                    let tracked outcome = AdmitOutcome { empty: Some(empty), removed: None, retained: None };
+                    let tracked outcome = AdmitOutcome { trial: (None, None), admission_cas: None, candidate: None, loss: None, empty: Some(empty), removed: None, update: None, retained: None };
                 }
                 proof_with! { |= Tracked(outcome) }
                 AdmitStep::Empty
             };
         }
         let claimed_word = self.encoding.pack(available - 1, id);
-        proof_decl! { let tracked admission; }
+        proof_decl! { let ghost checked = view@; let tracked admission; }
         let claimed = {
             proof_with! { Tracked(&mut *view), Ghost(link_ns), Ghost((available, id)), Tracked(roster), Tracked(access) => Tracked(admission) }
             self.claim_pop(head, expected, claimed_word)
         };
         if !claimed {
             return {
-                proof_decl! { let tracked outcome = AdmitOutcome { empty: None, removed: None, retained: None }; }
+                proof_decl! {
+                    let tracked loss = head.lost_admission(&initial, &admission.0, entered, checked, view@);
+                    let tracked outcome = AdmitOutcome { trial: (None, None), admission_cas: None, candidate: None, loss: Some(loss), empty: None, removed: None, update: None, retained: None };
+                }
                 proof_with! { |= Tracked(outcome) }
                 AdmitStep::Retry
             };
@@ -190,6 +226,7 @@ impl BankedLifo {
             let ghost claimed_at = view@;
             mark.element().1.preserve_links(entered, claimed_at);
             head.initial_epoch.forward_initial(entered, claimed_at);
+            let ghost admission_cas = Some((admission.0, checked, claimed_at));
             let tracked (cas, pop_opt, actors_opt, direct_opt) = admission;
             let tracked (_observed, following) = cas.roots.tracked_unwrap();
             let tracked prior_debt = cas.prior_debt;
@@ -275,6 +312,7 @@ impl BankedLifo {
                 });
             }
         }
+        proof_decl! { let ghost mut candidate = None; let ghost mut trial = (None, None); }
         if available == 1 {
             proof_decl! { let tracked cleared; }
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&following),
@@ -282,6 +320,7 @@ impl BankedLifo {
             self.clear_admitted_pop(head, claimed_word, id);
             proof_decl! {
                 let tracked ((ret_ticket, ret_handle), (ret_actor, ret_idle), _, _, _, _) = cleared;
+                pins.append(self, trial);
                 ticket = ret_ticket;
                 handle = ret_handle;
                 actor = ret_actor;
@@ -289,16 +328,28 @@ impl BankedLifo {
             }
         } else {
             proof_decl! {
+                let tracked observed = self.slot_actor_catalog().inspect().1.get();
+                let tracked (_, birth) = cursor.visit(self.slot_actor_catalog(), &observed);
+                let tracked mut grant = cursor.immediate(self.slot_actor_catalog());
                 let tracked counter = read_epoch.1;
                 ActorPhase::holds_own_member(key);
                 let tracked removal;
             }
             let removed = {
-                proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&following),
+                proof_with! { Tracked(birth), Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&following),
                 Tracked((ticket, handle)), Tracked(None), Tracked(counter), Tracked(commit),
-                Ghost(None), Tracked(actor), Ghost(link_ns) => Tracked(removal) }
+                Ghost(None), Tracked(actor), Tracked(roster), Ghost(link_ns), Tracked(None), Tracked(&mut *pins) => Tracked(removal) }
                 self.remove_pinned(head, claimed_word, available - 1, id, epoch_id)
             };
+            proof! {
+                trial = (removal.proposed, None);
+                pins.append(self, (removal.proposed, None));
+                if removal.allocation.claim.is_some() {
+                    candidate = Some((removal.allocation.claim.unwrap().revision, None,
+                        (actor.instance_id(), actor.key()), None));
+                    assert(self.reserved_candidate(candidate.unwrap()));
+                }
+            }
             if let Some(top) = removed {
                 proof_decl! {
                     let tracked credit = create_open_invariant_credit();
@@ -315,8 +366,11 @@ impl BankedLifo {
                     });
                 }
                 proof_decl! {
+                    let ghost update = PopUpdate::Root(removal.comparison.unwrap(),
+                        removal.compared.unwrap().0, removal.compared.unwrap().1, false, pins.rows);
+                    update.confirm(trial, false, following.value());
                     let tracked custody = (removal.owner.tracked_unwrap(), moved, idle);
-                    let tracked outcome = AdmitOutcome { empty: None, removed: Some(custody), retained: None };
+                    let tracked outcome = AdmitOutcome { trial, admission_cas, candidate, loss: None, empty: None, removed: Some(custody), update: Some(update), retained: None };
                 }
                 return {
                     proof_with! { |= Tracked(outcome) }
@@ -371,7 +425,7 @@ impl BankedLifo {
             let tracked released;
         }
         proof_with! { Tracked(&mut *view), Tracked(units_opt), Tracked(records), Tracked(epochs),
-        Ghost(None), Tracked(None), Tracked(None), Tracked(row_opt) => Tracked(released) }
+        Ghost(None), Tracked(None), Tracked(None), Tracked(row_opt), Tracked(None) => Tracked(released) }
         self.release_record(id, 1);
         proof_decl! {
             let tracked final_handle = if id != FIRST_EPOCH {
@@ -408,7 +462,7 @@ impl BankedLifo {
             assert(state.valid(self, head, epoch_id, view@));
         }
         proof_decl! {
-            let tracked outcome = AdmitOutcome { empty: None, removed: None, retained: Some(state) };
+            let tracked outcome = AdmitOutcome { trial, admission_cas, candidate, loss: None, empty: None, removed: None, update: None, retained: Some(state) };
         }
         proof_with! { |= Tracked(outcome) }
         AdmitStep::Retained(epoch_id)
@@ -418,18 +472,27 @@ impl BankedLifo {
     #[verus_verify(rlimit(35))]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(step =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(cursor): Tracked<&mut super::super::trusted::slot_actors::RecordCounter>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(mark): Tracked<&MarkObservation>,
             Tracked(roster): Tracked<&RosterInvariant>, Tracked(state): Tracked<RetainedPop<'a>>,
-            Ghost(link_ns): Ghost<int>
+            Ghost(link_ns): Ghost<int>, Tracked(prefix): Tracked<&Flights>, Tracked(pins): Tracked<&mut PopJournal>
             -> outcome: Tracked<RetryOutcome<'a>>
         requires
+            old(cursor).valid(self.slot_actor_id()), old(cursor).used() <= prefix.0.len() + 1,
+            old(cursor).visits() <= super::super::cohort_admission::progress::retries(*prefix) + 1,
+            old(pins).matches(self, old(pins).rows),
             self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
-            state.valid(self, head, epoch_id, old(view)@),
+            state.valid(self, head, epoch_id, old(view)@), self.ordered_prefix(head, *prefix),
         ensures
+            final(cursor).visits() == old(cursor).visits() + 1,
+            final(cursor).valid(self.slot_actor_id()), final(cursor).index() == old(cursor).index(),
             final(view)@.contains(old(view)@),
+            final(pins).matches(self, old(pins).rows.push(outcome@.trial)),
             match step {
                 RetryStep::Retry => {
+                    &&& outcome@.delay.is_some() && self.charged(head, *prefix, outcome@.delay.unwrap())
+                    &&& final(cursor).used() <= old(cursor).used() + if outcome@.delay.unwrap().0.is_some() { 1nat } else { 0nat }
                     &&& outcome@.removed.is_none()
                     &&& outcome@.retained.is_some()
                     &&& outcome@.retained.unwrap().valid(self, head, epoch_id, final(view)@)
@@ -441,7 +504,13 @@ impl BankedLifo {
                     &&& outcome@.retained.unwrap().cursor_visible(final(view)@)
                 },
                 RetryStep::Removed(slot) => {
+                    &&& outcome@.update.unwrap().winner(outcome@.trial, true)
+                    &&& outcome@.update.unwrap().capture() == (true, final(pins).rows)
+                    &&& outcome@.candidate.is_some() && self.reserved_candidate(outcome@.candidate.unwrap())
+                    &&& outcome@.update.unwrap().comparison().is_some()
                     &&& outcome@.removed.is_some()
+                    &&& outcome@.update.is_some()
+                    &&& outcome@.update.unwrap().witnessed(self, head, slot, outcome@.removed.unwrap(), old(view)@, final(view)@)
                     &&& outcome@.retained.is_none()
                     &&& self.holds_slot(slot, outcome@.removed.unwrap(), ActorPhase::Returning(slot), final(view)@)
                     &&& outcome@.removed.unwrap().0.attached_to(
@@ -463,12 +532,17 @@ impl BankedLifo {
             self.record_allocation_range(*ready);
             self.epoch_allocation_range(*ready);
             let ghost entered = view@;
+            let tracked (observed, pin_grant, birth) = self.retained_visit(
+                head, cursor, prefix, super::super::trusted::create_open_invariant_credit(),
+                super::super::trusted::create_open_invariant_credit(),
+            );
+            let tracked previous = self.previous_delay(head, prefix);
             let tracked RetainedPop { mut lifetime, pop, actors, direct, floor, epoch_cell } = state;
             let tracked (actor, idle) = actors;
             let tracked initial;
         }
         let expected = {
-            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(Some(&floor)), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(None) => Tracked(initial) }
+            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(Some(&floor)), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(&mut None), Tracked(previous.0) => Tracked(initial) }
             head.fast.tagged.current()
         };
         let (available, id) = self.encoding.unpack(expected);
@@ -478,10 +552,11 @@ impl BankedLifo {
                 initial.message.value().decode(self.encoding, self.free_records.start_id(), (0u32, self.encoding.empty_id()));
                 assert(initial.message.value().rooted_epoch(head.fast.tagged.inline_registration()).is_none());
                 assert(initial.departed.is_some());
-                lifetime.forward(entered, view@);
-                head.initial_epoch.forward_initial(entered, view@);
                 let tracked next = RetainedPop { lifetime, pop, actors: (actor, idle), direct, floor, epoch_cell };
-                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+                state.after_read(next, self, head, epoch_id, entered, view@);
+                let ghost trial = (None, None);
+                pins.append(self, trial);
+                let tracked outcome = RetryOutcome { trial, candidate: None, delay: None, removed: None, update: None, retained: Some(next) };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -498,16 +573,31 @@ impl BankedLifo {
             let tracked confirmed;
         }
         let pinned = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial),
-            Tracked(Some(&floor)), Tracked(&actor), Tracked(idle), Ghost(link_ns), Ghost(available) => Tracked(confirmed) }
+            proof_with! { Tracked(pin_grant), Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial),
+            Tracked(Some(&floor)), Tracked(&actor), Tracked(idle), Ghost(link_ns), Ghost(available), Tracked(&mut *pins) => Tracked(confirmed) }
             self.pin(head, expected, id)
         };
+        proof_decl! {
+            // The journal takes the physical pin. Its checked projection
+            // is returned separately through the retry outcome.
+            let ghost actual = pins.pending.1;
+            let ghost seen = growth::observation(id, confirmed.raw);
+        }
         if !pinned {
             proof_decl! {
-                lifetime.forward(entered, view@);
-                head.initial_epoch.forward_initial(entered, view@);
+                let tracked delay = if confirmed.zero.is_some() {
+                    let tracked zero = confirmed.zero.tracked_borrow();
+                    self.selector_delay(head, *prefix, &initial.stored, &zero.later, zero.root)
+                } else {
+                    let tracked read = confirmed.sample.tracked_borrow();
+                    let (before, after) = confirmed.sampled.unwrap();
+                    self.compare_delay(head, *prefix, &initial, &read.message, read.before, sampled_at, before, after, None)
+                };
                 let tracked next = RetainedPop { lifetime, pop, actors: (actor, confirmed.idle.tracked_unwrap()), direct, floor, epoch_cell };
-                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+                state.after_read(next, self, head, epoch_id, entered, view@);
+                let ghost trial = (None, seen);
+                pins.append(self, (None, actual));
+                let tracked outcome = RetryOutcome { trial, candidate: None, delay: Some(delay), removed: None, update: None, retained: Some(next) };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -516,6 +606,9 @@ impl BankedLifo {
         }
         proof_decl! {
             let ghost pinned_at = view@;
+            let ghost read = confirmed.sample.unwrap();
+            let ghost (entered_pin, returned_pin) = confirmed.sampled.unwrap();
+            initial.before_validation(read.before, sampled_at, entered_pin, returned_pin, read.message.key());
             let tracked CohortPin { mut pin, sample, sampled, idle: pin_idle, raw: pin_raw, released: pin_released, zero: pin_zero } = confirmed;
             let tracked mut raw_support_opt = if id != FIRST_EPOCH {
                 let tracked mut raw_pin = pin.tracked_unwrap();
@@ -572,15 +665,16 @@ impl BankedLifo {
                 let tracked released;
             }
             proof_with! { Tracked(&mut *view), Tracked(raw_units_opt), Tracked(records), Tracked(epochs),
-            Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
+            Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
             self.release_record(id, 1);
             proof_decl! {
                 let tracked returned_idle = if id == FIRST_EPOCH { pin_idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
                 floor_epoch.forward_cursor(after_epoch, view@);
-                lifetime.forward(entered, view@);
-                head.initial_epoch.forward_initial(entered, view@);
                 let tracked next = RetainedPop { lifetime, pop, actors: (actor, returned_idle), direct, floor, epoch_cell };
-                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+                state.after_read(next, self, head, epoch_id, entered, view@);
+                let ghost trial = (None, seen);
+                pins.append(self, (None, actual));
+                let tracked outcome = RetryOutcome { trial, candidate: None, delay: None, removed: None, update: None, retained: Some(next) };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -650,7 +744,9 @@ impl BankedLifo {
                 let tracked next = RetainedPop {
                     lifetime: ret_lifetime, pop: ret_pop, actors: cleared.actors, direct, floor, epoch_cell,
                 };
-                let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+                let ghost trial = (None, seen);
+                pins.append(self, (None, actual));
+                let tracked outcome = RetryOutcome { trial, candidate: None, delay: None, removed: None, update: None, retained: Some(next) };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -658,6 +754,7 @@ impl BankedLifo {
             };
         }
         proof_decl! {
+            let tracked (mut grant, epoch_grant) = cursor.pay(self.slot_actor_catalog(), &observed);
             let tracked commit = if sample_val.debt.is_some() { Some(sample_val.debt.tracked_borrow()) } else { None };
             let tracked counter = read_epoch.1;
             let ghost raw_actor = if id != FIRST_EPOCH { Some(actor.key()) } else { None };
@@ -666,13 +763,16 @@ impl BankedLifo {
             let tracked removal;
         }
         let removed = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&sample_val.message),
+            proof_with! { Tracked(birth), Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&sample_val.message),
             Tracked(pop), Tracked(raw_units_opt), Tracked(counter), Tracked(commit),
-            Ghost(raw_actor), Tracked(actor), Ghost(link_ns) => Tracked(removal) }
+            Ghost(raw_actor), Tracked(actor), Tracked(roster), Ghost(link_ns), Tracked(previous.1), Tracked(&mut *pins) => Tracked(removal) }
             self.remove_pinned(head, expected, available, id, epoch_id)
         };
+        proof! { cursor.settle(self.slot_actor_catalog(), grant, epoch_grant); }
         if let Some(top) = removed {
             proof_decl! {
+                let ghost candidate = Some((removal.allocation.claim.unwrap().revision, None,
+                    (actor.instance_id(), actor.key()), None));
                 let ghost removed_at = view@;
                 let tracked owner = removal.owner.tracked_unwrap();
                 let tracked direct_actor = removal.actor.tracked_unwrap();
@@ -703,7 +803,12 @@ impl BankedLifo {
                 let tracked returning = catalog.checkout(direct_actor.key(), key, top, direct_actor, right);
                 owner.point.get_timestamp_monotonic(view@, removed_at);
                 owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), removed_at, view@);
-                let tracked outcome = RetryOutcome { removed: Some((owner, returning, returned_idle)), retained: None };
+                let ghost trial = (removal.proposed, seen);
+                pins.append(self, (removal.proposed, actual));
+                let ghost update = PopUpdate::Root(removal.comparison.unwrap(),
+                    removal.compared.unwrap().0, removal.compared.unwrap().1, true, pins.rows);
+                update.confirm(trial, true, read.message.value());
+                let tracked outcome = RetryOutcome { trial, candidate, delay: None, removed: Some((owner, returning, returned_idle)), update: Some(update), retained: None };
             }
             return {
                 proof_with! { |= Tracked(outcome) }
@@ -712,6 +817,18 @@ impl BankedLifo {
         }
         proof_decl! {
             let ghost after_remove = view@;
+            let tracked delay = if removal.miss.is_some() {
+                self.scan_delay(head, *prefix, &sample_val.message, removal.miss.tracked_borrow(),
+                    initial.after, removal.census, removal.allocation.sweep.unwrap())
+            } else {
+                let tracked cas = removal.comparison.tracked_borrow();
+                let (before, after) = removal.compared.unwrap();
+                ThreadView::contains_trans(after_epoch, pinned_at, sampled_at);
+                ThreadView::contains_trans(before, after_epoch, sampled_at);
+                self.compare_delay(head, *prefix, &initial, cas.failed.tracked_borrow(),
+                    cas.before, sampled_at, before, after, Some((removal.allocation.claim.unwrap().revision, None,
+                        (actor.instance_id(), actor.key()), None)))
+            };
             let tracked (retry_pop, retry_units) = removal.retry.tracked_unwrap();
             let tracked retry_actor = removal.actor.tracked_unwrap();
             if id != FIRST_EPOCH {
@@ -727,7 +844,7 @@ impl BankedLifo {
             let tracked released;
         }
         proof_with! { Tracked(&mut *view), Tracked(retry_units), Tracked(records), Tracked(epochs),
-        Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
+        Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
         self.release_record(id, 1);
         proof_decl! {
             let tracked returned_idle = if id == FIRST_EPOCH { pin_idle.tracked_unwrap() } else { released.1.tracked_unwrap() };
@@ -736,7 +853,9 @@ impl BankedLifo {
             let tracked next = RetainedPop {
                 lifetime, pop: retry_pop, actors: (retry_actor, returned_idle), direct, floor, epoch_cell,
             };
-            let tracked outcome = RetryOutcome { removed: None, retained: Some(next) };
+            let ghost trial = (removal.proposed, seen);
+            pins.append(self, (removal.proposed, actual));
+            let tracked outcome = RetryOutcome { trial, candidate: None, delay: Some(delay), removed: None, update: None, retained: Some(next) };
         }
         proof_with! { |= Tracked(outcome) }
         RetryStep::Retry

@@ -47,6 +47,15 @@ leaves the history intact while that hidden view can grow. Shared borrows of the
 token assume that this bookkeeping can be serialized while exclusive mutation is
 excluded. The Rust reference and borrowing interpretation is a manual assumption.
 
+**Writer records.** The [atomic model](src/atomic_weak.rs) records the
+writing thread's post-operation view at each store and successful update.
+This is trusted bookkeeping. The initial singleton carries its initializer's
+view. Each insertion preserves the records for all existing timestamps,
+including timestamps later than the inserted one. A record describes
+the view at that write. It gives no thread a new permission. A release
+store publishes the recorded view. A relaxed store may publish less.
+An acquire load imports the message it observes.
+
 **Permission separation.** The local `AtomicPointsTo::disjoint` axiom adds
 `*final(self) == *old(self)` to the upstream location inequality. This
 trusted preservation rule lets a caller compare two exclusive permissions
@@ -83,6 +92,29 @@ that equal addresses belong to the same allocation.
 The history authority represents its value type through a proof-only marker.
 It can be shared with a native invariant even if that type is a raw pointer.
 Sharing the authority transfers no access to the pointee.
+
+A compact peek reads the pointer word through a plain shared reference.
+The [loan rule](src/atomic_weak/pointer/peek.rs) requires the history
+authority for the whole borrow. The consumer must cover the messages
+and the writers' views through the last publication. The native
+interpretation relies on those views ordering the earlier writes before
+the plain read. Holding the exclusive permission on loan prevents a
+verified writer from clearing the word while the reference remains live.
+
+The [reuse example](probes/cases/atomic_weak/pointer/ordered_pointer_reuse_PASS.rs)
+keeps the clearing thread's view through a later publication and borrow.
+A reader with [only the latest publication](probes/cases/atomic_weak/pointer/latest_publication_alone_FAIL.rs)
+can miss earlier writes. Even [all the messages](probes/cases/atomic_weak/pointer/clear_message_without_writer_FAIL.rs)
+can omit a relaxed writer's full view.
+[Acquiring the vacancy](probes/cases/atomic_weak/pointer/acquiring_vacancy_without_handoff_FAIL.rs)
+therefore cannot replace the consumer handoff. In a
+[two-owner example](probes/cases/atomic_weak/pointer/role_handoff_before_reuse_PASS.rs),
+the new owner starts with only the role flag's initial view. A successful
+Acquire comparison on that flag reads the previous owner's Release.
+This orders the prior clear before the new owner's refill and borrow.
+The [live loan case](probes/cases/atomic_weak/pointer/live_peek_excludes_word_reuse_FAIL.rs)
+requires the compiler to reject a clear before the last use of the reference.
+
 Exclusive teardown reads through the real `AtomicPtr::get_mut`, consumes that
 cell's history authority, and returns its last pointer and observed message
 view. Rust's exclusive handoff orders the earlier accesses before that read.
@@ -123,9 +155,13 @@ The event binding assumes a single RC11 execution supplies both the access
 histories and event receipts. A receipt's `CellId` identifies a live atomic
 allocation period. Its timestamp identifies the write or the exact
 reads-from source in that period. Timestamps within the same period strictly
-embed modification order. A successful compare-exchange uses the existing
-fresh successor timestamp for the write and the same reads-from source as
-its read half in the graph. As with ordinary atomics, the Rust-to-RC11
+embed modification order. In the split RC11 graph, the read of a swap or
+successful compare-exchange takes its source from the existing history.
+The immediately following write carries the successor timestamp and is
+the event named by the publication receipt. A failed comparison or a load
+has a read receipt only. The [timestamp proofs](proofs/rc11/FullFence.v)
+use these distinct receipt kinds to establish strict reads-before edges.
+As with ordinary atomics, the Rust-to-RC11
 binding and the target's implementation of the orderings need manual review.
 An ordinary acquire/release specification receipt gives its recorded
 ordering and history effect. Only the event wrappers certify an occurrence.

@@ -247,7 +247,7 @@ impl BankedLifo {
         }
         proof_with! {
             Tracked(&mut *vs), Tracked(units), Tracked(ready.borrow_records()), Tracked(ready.borrow_epochs()),
-            Ghost(None), Tracked(None), Tracked(None), Tracked(Some(UnitRow { release: Some(right), departing: None })) => Tracked(released)
+            Ghost(None), Tracked(None), Tracked(None), Tracked(Some(UnitRow { release: Some(right), departing: None })), Tracked(None) => Tracked(released)
         }
         self.release_record(id, available as u64);
         proof_decl! {

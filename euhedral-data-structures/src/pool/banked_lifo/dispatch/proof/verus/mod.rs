@@ -17,6 +17,7 @@ use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
 pub(in crate::pool) mod attachment;
+pub(in crate::pool) mod progress;
 
 verus! {
 
@@ -36,8 +37,9 @@ pub(in crate::pool::banked_lifo::dispatch) ghost struct CohortPublication<'a> {
 }
 
 /// The tagged selector either published the link or handed the same reservation
-/// to the cohort. Only the latter case has a retry history.
+/// to the cohort. Both cases retain their tagged retries.
 pub(in crate::pool) ghost struct Pushed<'a> {
+    pub(in crate::pool::banked_lifo::dispatch) route: crate::pool::banked_lifo::banks::turns::Trace,
     pub(in crate::pool::banked_lifo::dispatch) tagged: TaggedStep,
     pub(in crate::pool::banked_lifo::dispatch) checked: ThreadView,
     pub(in crate::pool::banked_lifo::dispatch) fallback: Option<CohortPublication<'a>>,
@@ -52,6 +54,7 @@ pub(in crate::pool::banked_lifo::dispatch) ghost struct CohortPopFallback {
 
 /// The tagged selector either resolved the pop directly or rolled over into the cohort.
 pub(in crate::pool) ghost struct Popped {
+    pub(in crate::pool::banked_lifo::dispatch) readers: crate::pool::banked_lifo::banks::counts::ReaderHistory,
     pub(in crate::pool::banked_lifo::dispatch) tagged: TaggedStep,
     pub(in crate::pool::banked_lifo::dispatch) checked: ThreadView,
     pub(in crate::pool::banked_lifo::dispatch) fallback: Option<CohortPopFallback>,
@@ -66,6 +69,7 @@ pub(in crate::pool::banked_lifo::dispatch) ghost struct CohortDetachFallback {
 
 /// The tagged selector either detached the stack directly or rolled over into the cohort.
 pub(in crate::pool) ghost struct Detached {
+    pub(in crate::pool::banked_lifo::dispatch) route: crate::pool::banked_lifo::banks::turns::Trace,
     pub(in crate::pool::banked_lifo::dispatch) tagged: TaggedStep,
     pub(in crate::pool::banked_lifo::dispatch) checked: ThreadView,
     pub(in crate::pool::banked_lifo::dispatch) fallback: Option<CohortDetachFallback>,

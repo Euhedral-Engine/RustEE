@@ -208,10 +208,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Some((tail, epoch, chunk)) => {
                     let s = sample@.unwrap();
                     &&& shared.constant().sample_ready(s, *obs, final(view)@)
+                    &&& s.has_tail_load() && s.has_epoch_load()
+                    &&& s.tail.1@.0.observation().seen.contains(old(view)@)
                     &&& tail == s.tail.1@.0.observation().ticket
                     &&& epoch == s.epoch.1@.0.observation().ticket
                     &&& chunk == s.chunk.1@.1
-                    &&& s.epoch.1@.1 - s.tail.1@.1 < crate::queues::verus::sp_credit::TICKET_PERIOD
                     &&& (after_tail matches Some(pr) ==> pr.1@.1 <= s.tail.1@.1)
                     &&& (witness.is_some() ==> {
                         let snap = witness.unwrap()@;
@@ -231,9 +232,15 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         no_unwind
     )]
     pub(in crate::queues) fn mp_sample(&self) -> Option<(i64, i64, *mut Chunk<T, S>)> {
-        proof_decl! { let tracked tail_read; let tracked epoch_read; let tracked chunk_read; }
+        proof_decl! {
+            let tracked tail_read;
+            let tracked epoch_read;
+            let tracked chunk_read;
+            let tracked tail_load;
+            let tracked epoch_load;
+        }
         let tail = {
-            proof_with! { Tracked(shared), Tracked(obs), Tracked(after_tail), Tracked(witness), Tracked(&mut *view) => Tracked(tail_read) }
+            proof_with! { Tracked(shared), Tracked(obs), Tracked(after_tail), Tracked(witness), Tracked(&mut *view) => (Tracked(tail_read), Tracked(tail_load)) }
             self.tail_word().mp_read_tail::<T, S>()
         };
         if tail & RESIZING != 0 {
@@ -244,7 +251,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         }
         proof_decl! { let ghost tail_seen = view@; }
         let epoch = {
-            proof_with! { Tracked(shared), Tracked(obs), Tracked(&tail_read), Tracked(witness), Tracked(&mut *view) => Tracked(epoch_read) }
+            proof_with! { Tracked(shared), Tracked(obs), Tracked(&tail_read), Tracked(witness), Tracked(&mut *view) => (Tracked(epoch_read), Tracked(epoch_load)) }
             self.epoch_word().mp_read_epoch::<T, S>()
         };
         proof_decl! {
@@ -273,7 +280,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 snap.chunk.get_timestamp_monotonic(sampled, old(view)@);
             }
         }
-        proof_with! { |= Tracked(Some(LiveSample { tail: tail_read, epoch: epoch_read, chunk: chunk_read })) }
+        proof_with! { |= Tracked(Some(LiveSample {
+            tail: tail_read, epoch: epoch_read, chunk: chunk_read,
+            tail_load: Some(tail_load), epoch_load: Some(epoch_load),
+        })) }
         Some((tail, epoch, chunk))
     }
 
@@ -293,9 +303,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             call_start_view.contains(shared.constant().base),
             shared.constant().observer_ready(*obs, old(view)@),
             shared.constant().sample_ready(sample, *obs, old(view)@),
+            sample.has_tail_load(),
             self.tail_counter().loc() == shared.constant().words.tail(),
             budget_id(*old(budget)) == shared.constant().cycle.id(),
-            budget_count(*old(budget)) >= wanted as nat,
+            budget_count(*old(budget)) >= wanted as nat
+                || !SINGLE && sample.epoch.1@.1 - sample.tail.1@.1 <= budget_count(*old(budget)) as int,
             chunk == sample.chunk.1@.1,
             tail == sample.tail.1@.0.observation().ticket,
             limit == sample.epoch.1@.0.observation().ticket,
@@ -314,6 +326,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Some((pointer, start, count)) => {
                     &&& pointer == chunk && start == tail
                     &&& 0 < count <= wanted && count % 2 == 0
+                    &&& count <= shared.constant().words.window()
+                    &&& !SINGLE ==> count <= sample.epoch.1@.1 - sample.tail.1@.1
                     &&& count == if SINGLE {
                         INCREMENT
                     } else if wanted < vstd::wrapping::i64_specs::wrapping_sub(limit, tail) {
@@ -378,6 +392,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Ghost(None)) }
                     None
                 };
+            }
+            proof_decl! {
+                if sample.epoch.1@.1 - sample.tail.1@.1 <= i64::MAX {
+                    crate::queues::verus::sp_credit::exact_ticket_distance(
+                        tail, limit, sample.tail.1@.1, sample.epoch.1@.1,
+                    );
+                }
             }
             mp_min_count(wanted, room)
         };

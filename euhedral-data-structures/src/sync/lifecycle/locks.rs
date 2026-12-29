@@ -13,14 +13,14 @@ use vstd::prelude::*;
 
 verus! {
 
-pub closed spec fn recovered<T>(result: LockResult<T>) -> T {
+pub open spec fn recovered<T>(result: LockResult<T>) -> T {
     match result {
         Ok(value) => value,
         Err(poisoned) => poisoned_value(poisoned),
     }
 }
 
-pub closed spec fn recovered_try<T>(result: Result<T, TryLockError<T>>) -> Option<T> {
+pub open spec fn recovered_try<T>(result: Result<T, TryLockError<T>>) -> Option<T> {
     match result {
         Ok(guard) => Some(guard),
         Err(TryLockError::Poisoned(poisoned)) => Some(poisoned_value(poisoned)),

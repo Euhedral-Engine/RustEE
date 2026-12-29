@@ -15,10 +15,10 @@ const ROLES: &str = "role_access.rs";
 const HANDLES: &str = "queue/role_types/handle_assembly.rs";
 
 // A helper anywhere in this module could construct a refusal from its private fields.
-const RECEIPT_SHA: &str = "e42b96bba0ee7f048ca2273636493eea67ade33cb1e806646a496a046ece3f85";
+const RECEIPT_SHA: &str = "a212705e742b6b98b49620bdb22e6aa37085cb0be3f4074583a3aa41585e9c9d";
 
 // Withdrawal opens the private flag invariant. As a sibling of receipt it can also see both mint methods.
-const TEARDOWN_SHA: &str = "64d6b33061180913846381151ea8dc6ddea0f620efecff511a69559310abe2e6";
+const TEARDOWN_SHA: &str = "0e276db68a74abc900ce3b07ac67df8cdaf4413e1cbcf152e4dfef12b12c0df4";
 
 const MOUNTS: &[(&str, &[&str])] = &[
     (
@@ -45,12 +45,12 @@ const METHODS: &[(&str, &str, &str)] = &[
     (
         CLAIM,
         "try_acquire",
-        "598d40fbbfe23b40df4e8bee642844941e36d7f25758b9db49de2c0aedd228eb",
+        "f59c11105f9dd7cc114c4b696072cb16187dea38674eea36dbc6949ef4a84c04",
     ),
     (
         CLAIM,
         "try_acquire_inner",
-        "44575cb7423d48cbe44b3b67535290316ca1c55101fe80d495a008d58a76bba4",
+        "44ffa559b01242ff07ce03a52ca7735f0b6cf4b3198d96e9162fd8c9f03edd34",
     ),
     (
         CLAIM,

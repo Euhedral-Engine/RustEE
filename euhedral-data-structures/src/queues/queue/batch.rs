@@ -5,7 +5,11 @@ use super::{Consumer, Producer, Queue, Role, Single, SlotStorage};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::role_types::{MpDequeue, MpHeadObservation, SpscDequeue, SpscEmptyFront};
+use super::role_types::{
+    MpDequeue, MpHeadObservation, MpOfferReceipt, SpscDequeue, SpscEmptyFront,
+};
+#[cfg(verus_keep_ghost)]
+use crate::queues::{IdleSize, SizeObservation};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
@@ -20,16 +24,27 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     /// chunk boundaries and when the batch ends.
     #[inline]
     #[verus_spec(size =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<Option<&IdleSize>>
+            -> sampled: Ghost<SizeObservation>
         requires
+            idle matches Some(bound) ==> self.size_ready(*bound, old(view)@),
             self.spsc_ready() || self.mp_ready(),
         ensures
             final(view)@.contains(old(view)@),
+            self.sampled_size(sampled@, old(view)@, final(view)@),
+            !sampled@.is_bounded() ==> sampled@.window() == 2 * (self.configured_ring_slots() as int - 1),
+            sampled@.is_bounded() == self.requested_bounded_capacity().is_some(),
+            self.requested_bounded_capacity() matches Some(cap) ==> sampled@.window() == 2 * cap as int,
+            idle matches Some(bound) ==> sampled@.positions(*bound),
+            idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
             size < (1u64 << 63),
+            size == sampled@.count(),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> size == bound.count(),
         opens_invariants any
         no_unwind
     )]
     pub fn size_long(&self) -> u64 {
+        proof_decl! { let ghost sample; self.expose_size(); self.bind_size_layout(); }
         proof! {
             self.bind_arc();
             if self.spsc_ready() {
@@ -38,26 +53,43 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
                 self.bind_mp_ready();
             }
         }
-        proof_with! { Tracked(view) }
-        self.core.size_long()
+        let size = {
+            proof_with! { Tracked(view), Tracked(idle) => Ghost(sample) }
+            self.core.size_long()
+        };
+        proof_with! { |= Ghost(sample) }
+        size
     }
 
     /// Reports whether the observed size is zero.
     #[inline]
     #[verus_spec(empty =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<Option<&IdleSize>>
+            -> sampled: Ghost<SizeObservation>
         requires
+            idle matches Some(bound) ==> self.size_ready(*bound, old(view)@),
             self.spsc_ready() || self.mp_ready(),
         ensures
             final(view)@.contains(old(view)@),
+            self.sampled_size(sampled@, old(view)@, final(view)@),
+            !sampled@.is_bounded() ==> sampled@.window() == 2 * (self.configured_ring_slots() as int - 1),
+            sampled@.is_bounded() == self.requested_bounded_capacity().is_some(),
+            self.requested_bounded_capacity() matches Some(cap) ==> sampled@.window() == 2 * cap as int,
+            idle matches Some(bound) ==> sampled@.positions(*bound),
+            idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
+            empty == (sampled@.count() == 0),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> sampled@.count() == bound.count(),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> empty == (bound.count() == 0),
         opens_invariants any
         no_unwind
     )]
     pub fn is_empty(&self) -> bool {
+        proof_decl! { let ghost sample; }
         let size = {
-            proof_with! { Tracked(view) }
+            proof_with! { Tracked(view), Tracked(idle) => Ghost(sample) }
             self.size_long()
         };
+        proof_with! { |= Ghost(sample) }
         size == 0
     }
 }
@@ -67,17 +99,27 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
     /// The queue's [size estimate and idle-size bounds](Queue::size_long).
     #[inline]
     #[verus_spec(size =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<Option<&IdleSize>>
+            -> sampled: Ghost<SizeObservation>
         requires
+            idle matches Some(bound) ==> self.size_ready(*bound, old(view)@),
             self.spsc_attached_at(old(view)@) || self.mp_ready(),
         ensures
             final(view)@.contains(old(view)@),
+            self.sampled_size(sampled@, old(view)@, final(view)@),
+            sampled@.is_bounded() == self.requested_bounded_capacity().is_some(),
+            self.requested_bounded_capacity() matches Some(cap) ==> sampled@.window() == 2 * cap as int,
+            idle matches Some(bound) ==> sampled@.positions(*bound),
+            idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
             self.spsc_attached_at(old(view)@) ==> self.spsc_attached_at(final(view)@),
             size < (1u64 << 63),
+            size == sampled@.count(),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> size == bound.count(),
         opens_invariants any
         no_unwind
     )]
     pub fn size_long(&self) -> u64 {
+        proof_decl! { let ghost sample; self.expose_size(); }
         proof_decl! {
             let ghost before = view@;
             let ghost was_spsc = self.spsc_attached_at(before);
@@ -89,7 +131,7 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
             }
         }
         let size = {
-            proof_with! { Tracked(&mut *view) }
+            proof_with! { Tracked(&mut *view), Tracked(idle) => Ghost(sample) }
             self.core.size_long()
         };
         proof! {
@@ -97,25 +139,37 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
                 self.spsc_attached_later(before, view@);
             }
         }
+        proof_with! { |= Ghost(sample) }
         size
     }
 
     #[inline]
     #[verus_spec(empty =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<Option<&IdleSize>>
+            -> sampled: Ghost<SizeObservation>
         requires
+            idle matches Some(bound) ==> self.size_ready(*bound, old(view)@),
             self.spsc_attached_at(old(view)@) || self.mp_ready(),
         ensures
             final(view)@.contains(old(view)@),
+            self.sampled_size(sampled@, old(view)@, final(view)@),
+            sampled@.is_bounded() == self.requested_bounded_capacity().is_some(),
+            self.requested_bounded_capacity() matches Some(cap) ==> sampled@.window() == 2 * cap as int,
+            idle matches Some(bound) ==> sampled@.positions(*bound),
+            idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
             self.spsc_attached_at(old(view)@) ==> self.spsc_attached_at(final(view)@),
+            empty == (sampled@.count() == 0),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> empty == (bound.count() == 0),
         opens_invariants any
         no_unwind
     )]
     pub fn is_empty(&self) -> bool {
+        proof_decl! { let ghost sample; }
         let size = {
-            proof_with! { Tracked(view) }
+            proof_with! { Tracked(view), Tracked(idle) => Ghost(sample) }
             self.size_long()
         };
+        proof_with! { |= Ghost(sample) }
         size == 0
     }
 }
@@ -125,18 +179,28 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
     /// The queue's [size estimate and idle-size bounds](Queue::size_long).
     #[inline]
     #[verus_spec(size =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<Option<&IdleSize>>
+            -> sampled: Ghost<SizeObservation>
         requires
+            idle matches Some(bound) ==> self.size_ready(*bound, old(view)@),
             self.spsc_attached_at(old(view)@) || self.mp_attached_at(old(view)@) || C::MULTI,
         ensures
             final(view)@.contains(old(view)@),
+            self.sampled_size(sampled@, old(view)@, final(view)@),
+            sampled@.is_bounded() == self.requested_bounded_capacity().is_some(),
+            self.requested_bounded_capacity() matches Some(cap) ==> sampled@.window() == 2 * cap as int,
+            idle matches Some(bound) ==> sampled@.positions(*bound),
+            idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
             self.spsc_attached_at(old(view)@) ==> self.spsc_attached_at(final(view)@),
             self.mp_attached_at(old(view)@) ==> self.mp_attached_at(final(view)@),
             size < (1u64 << 63),
+            size == sampled@.count(),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> size == bound.count(),
         opens_invariants any
         no_unwind
     )]
     pub fn size_long(&self) -> u64 {
+        proof_decl! { let ghost sample; self.expose_size(); }
         proof_decl! {
             let ghost before = view@;
             let ghost was_spsc = self.spsc_attached_at(before);
@@ -151,7 +215,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             }
         }
         let size = {
-            proof_with! { Tracked(&mut *view) }
+            proof_with! { Tracked(&mut *view), Tracked(idle) => Ghost(sample) }
             self.core.size_long()
         };
         proof! {
@@ -162,26 +226,38 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
                 self.mp_attached_later(before, view@);
             }
         }
+        proof_with! { |= Ghost(sample) }
         size
     }
 
     #[inline]
     #[verus_spec(empty =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<Option<&IdleSize>>
+            -> sampled: Ghost<SizeObservation>
         requires
+            idle matches Some(bound) ==> self.size_ready(*bound, old(view)@),
             self.spsc_attached_at(old(view)@) || self.mp_attached_at(old(view)@) || C::MULTI,
         ensures
             final(view)@.contains(old(view)@),
+            self.sampled_size(sampled@, old(view)@, final(view)@),
+            sampled@.is_bounded() == self.requested_bounded_capacity().is_some(),
+            self.requested_bounded_capacity() matches Some(cap) ==> sampled@.window() == 2 * cap as int,
+            idle matches Some(bound) ==> sampled@.positions(*bound),
+            idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
             self.spsc_attached_at(old(view)@) ==> self.spsc_attached_at(final(view)@),
             self.mp_attached_at(old(view)@) ==> self.mp_attached_at(final(view)@),
+            empty == (sampled@.count() == 0),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> empty == (bound.count() == 0),
         opens_invariants any
         no_unwind
     )]
     pub fn is_empty(&self) -> bool {
+        proof_decl! { let ghost sample; }
         let size = {
-            proof_with! { Tracked(view) }
+            proof_with! { Tracked(view), Tracked(idle) => Ghost(sample) }
             self.size_long()
         };
+        proof_with! { |= Ghost(sample) }
         size == 0
     }
 }
@@ -208,28 +284,40 @@ impl QueuedBatch {
 impl QueuedBatch {
     /// Samples the consumer's size estimate as the budget for this visit.
     #[verus_spec(batch =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<Option<&IdleSize>>
+            -> sampled: Ghost<SizeObservation>
         requires
+            idle matches Some(bound) ==> consumer.size_ready(*bound, old(view)@),
             consumer.spsc_attached_at(old(view)@) || consumer.mp_attached_at(old(view)@),
         ensures
             final(view)@.contains(old(view)@),
             consumer.spsc_attached_at(old(view)@) ==> consumer.spsc_attached_at(final(view)@),
             consumer.mp_attached_at(old(view)@) ==> consumer.mp_attached_at(final(view)@),
+            consumer.sampled_size(sampled@, old(view)@, final(view)@),
+            sampled@.is_bounded() == consumer.requested_bounded_capacity().is_some(),
+            consumer.requested_bounded_capacity() matches Some(cap) ==> sampled@.window() == 2 * cap as int,
+            idle matches Some(bound) ==> sampled@.positions(*bound),
+            idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
             batch.remaining() < (1u64 << 63),
+            batch.remaining() == sampled@.count(),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> batch.remaining() == bound.count(),
         opens_invariants any
         no_unwind
     )]
     pub fn of<T, S: SlotStorage<T>>(consumer: &Consumer<T, Single, S>) -> Self {
+        proof_decl! { let ghost sample; }
         let left = {
-            proof_with! { Tracked(view) }
+            proof_with! { Tracked(view), Tracked(idle) => Ghost(sample) }
             consumer.size_long()
         };
+        proof_with! { |= Ghost(sample) }
         Self { left }
     }
 
     /// Takes the next item within the budget. An unavailable front item spends the rest of the batch.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
             -> out: (
                 Tracked<Option<SpscDequeue<T, S>>>,
                 Tracked<Option<SpscEmptyFront>>,
@@ -238,7 +326,12 @@ impl QueuedBatch {
             )
         requires
             old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+            front matches Some(offer) ==> old(consumer).mp_attached_at(old(view)@)
+                && offer.visible_to(old(consumer), old(view)@),
         ensures
+            front matches Some(offer) ==> old(self).remaining() > 0
+                && offer.slot_position() == old(consumer).mp_consumed() ==>
+                result.is_some() && result == offer.item(),
             final(consumer).same_handle_as(old(consumer)),
             final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
             final(consumer).droppable(final(view)@),
@@ -353,11 +446,12 @@ impl QueuedBatch {
             }
             let item = {
                 proof_with! {
-                    Tracked(view) => (
+                    Tracked(view), Tracked(front) => (
                         Tracked(poll_receipt),
                         Tracked(poll_empty),
                         Tracked(poll_mp_deq),
                         Tracked(poll_mp_head),
+                        _,
                     )
                 }
                 consumer.poll()

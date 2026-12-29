@@ -286,6 +286,7 @@ pub(in crate::queues) closed spec fn compact_entry_vacant<T: CompactPointer>(
     &&& sees_latest(point, clear@.1, clear@.0)
     &&& view.contains(clear@.1)
     &&& clear@.1.contains(point.hist().thread_view(clear@.0))
+    &&& point.covers_writes(clear@.0, clear@.1)
 }
 
 pub(in crate::queues::chunk) proof fn prove_compact_entry_vacant<T: CompactPointer>(
@@ -299,6 +300,7 @@ pub(in crate::queues::chunk) proof fn prove_compact_entry_vacant<T: CompactPoint
         sees_latest(entry.0, entry.1@.1, entry.1@.0),
         view.contains(entry.1@.1),
         entry.1@.1.contains(entry.0.hist().thread_view(entry.1@.0)),
+        entry.0.covers_writes(entry.1@.0, entry.1@.1),
     ensures
         compact_entry_vacant(slot, entry, view),
 {}
@@ -324,6 +326,7 @@ pub(in crate::queues) proof fn initialized_compact_is_vacant<T: CompactPointer>(
         ThreadView::contains_refl(ready@.1);
         assert(point.hist().get_value(ready@.0) == Some(ptr::null_mut::<u8>()));
         assert(point.hist().thread_view(ready@.0) == ready@.1);
+        point.covers_initial(ready@.0, ptr::null_mut::<u8>(), ready@.1, ready@.1);
     };
 }
 
@@ -346,6 +349,7 @@ pub(in crate::queues::chunk) proof fn complete_compact_vacancy<T: CompactPointer
         tag.loc() == slots[index as int].ptr.loc(), tag.hist().get_value(stamp) == Some(ptr::null_mut::<u8>()),
         sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
         seen@.contains(tag.hist().thread_view(stamp)),
+        tag.covers_writes(stamp, seen@),
     ensures
         vacant_compact(slots, full), full.1@ == seen@,
 {
@@ -385,10 +389,12 @@ pub(in crate::queues::chunk) proof fn compact_slot_parts<T: CompactPointer>(
         parts.0.hist().is_max_timestamp(parts.1@), parts.0.get_timestamp(seen).is_some(),
         parts.1@ <= parts.0.get_timestamp(seen).unwrap(),
         seen.contains(parts.0.hist().thread_view(parts.1@)),
+        parts.0.covers_writes(parts.1@, seen),
 {
     let tracked (point, clear) = entry;
     ThreadView::contains_trans(seen, clear@.1, point.hist().thread_view(clear@.0));
     point.get_timestamp_monotonic(seen, clear@.1);
+    point.covers_later(clear@.0, clear@.1, seen);
     (point, Ghost(clear@.0))
 }
 
@@ -413,13 +419,7 @@ pub(in crate::queues::chunk) proof fn initial_compact_vacancies<T: CompactPointe
     requires initialized_compact(slots, initial.0, initial.1@),
     ensures vacant_compact(slots, initial),
 {
-    assert forall |i: usize| i < slots.len() implies {
-        let (point, ready) = #[trigger] initial.0[i];
-        point.hist().get_value(ready@.0) == Some(ptr::null_mut::<u8>())
-    } by {
-        let (point, ready) = initial.0[i];
-        assert(point.hist().is_singleton(ready@.0, (ptr::null_mut::<u8>(), ready@.1)));
-    };
+    initialized_compact_is_vacant(slots, initial);
 }
 
 pub(in crate::queues::chunk) proof fn project_compact_vacancy<T: CompactPointer>(
@@ -513,6 +513,7 @@ pub(in crate::queues::chunk) proof fn split_vacant_compact<T: CompactPointer>(
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], ptr::null_mut::<u8>(), None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], seen, out.2@[i])
             &&& seen.contains(out.1[i].hist().thread_view(out.2@[i]))
+            &&& out.1[i].covers_writes(out.2@[i], seen)
         },
 {
     let tracked (map, vac_view) = vacancy;
@@ -524,11 +525,13 @@ pub(in crate::queues::chunk) proof fn split_vacant_compact<T: CompactPointer>(
         &&& crate::queues::verus::front_history::front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
         &&& crate::queues::verus::growing_physical::life::seen_at(points[i], seen, empties[i])
         &&& seen.contains(points[i].hist().thread_view(empties[i]))
+        &&& points[i].covers_writes(empties[i], seen)
     } by {
         assert(compact_entry_vacant(slots[i as int], original[i], vac_v));
         ThreadView::contains_trans(seen, vac_v, original[i].1@.1);
         ThreadView::contains_trans(seen, original[i].1@.1, points[i].hist().thread_view(empties[i]));
         points[i].get_timestamp_monotonic(seen, original[i].1@.1);
+        points[i].covers_later(empties[i], original[i].1@.1, seen);
     };
     let tracked rights = compact_vacancies(slots.len() as usize);
     (rights, points, Ghost(empties))
@@ -659,6 +662,7 @@ pub(in crate::queues::chunk) proof fn compact_vacant_to_life_parts<T: CompactPoi
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], ptr::null_mut::<u8>(), None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
             &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
+            &&& out.1[i].covers_writes(out.2@[i], out.3@)
         },
 {
     let tracked (cells, slot_seen) = vacancy;
@@ -671,6 +675,7 @@ pub(in crate::queues::chunk) proof fn compact_vacant_to_life_parts<T: CompactPoi
         &&& crate::queues::verus::front_history::front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
         &&& crate::queues::verus::growing_physical::life::seen_at(points[i], ready@, empties[i])
         &&& ready@.contains(points[i].hist().thread_view(empties[i]))
+        &&& points[i].covers_writes(empties[i], ready@)
     } by {
         assert(orig.contains_key(i));
         assert(points[i] == orig[i].0);
@@ -678,6 +683,7 @@ pub(in crate::queues::chunk) proof fn compact_vacant_to_life_parts<T: CompactPoi
         ThreadView::contains_trans(ready@, slot_seen@, orig[i].1@.1);
         ThreadView::contains_trans(ready@, orig[i].1@.1, points[i].hist().thread_view(empties[i]));
         points[i].get_timestamp_monotonic(ready@, orig[i].1@.1);
+        points[i].covers_later(empties[i], orig[i].1@.1, ready@);
     };
     (vacancies, points, Ghost(empties), ready)
 }

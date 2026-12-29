@@ -9,7 +9,19 @@ pub mod atomic_double;
 mod atomic_long;
 mod binary64;
 pub mod closable_count;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/atomics/closable_count.rs"]
+mod count_history;
 mod formatting;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/atomics/ordered_adders.rs"]
+mod ordered_adders;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/atomics/ordered_arrays.rs"]
+mod ordered_arrays;
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/atomics/ordered_words.rs"]
+mod ordered_words;
 pub mod padded_atomic_double;
 pub mod padded_atomic_double_array;
 pub mod padded_atomic_long;
@@ -30,7 +42,10 @@ pub use atomic_double::{FloatAddWitness, FloatCallbackWitness};
 #[cfg(verus_keep_ghost)]
 pub use atomic_long::{
     AtomicLong, CallbackWitness, LoadWitness, RetryAttempt, StoreWitness, UpdateWitness,
+    WordCursors, WordKey,
 };
+#[cfg(verus_keep_ghost)]
+pub use closable_count::CountCursor;
 pub use closable_count::{ClosableCount, Leaving};
 pub use padded_atomic_double::PaddedAtomicDouble;
 #[cfg(verus_keep_ghost)]

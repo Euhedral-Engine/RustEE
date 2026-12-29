@@ -167,6 +167,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
         ensures
             handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
             handle.arc() == self.arc(), handle.carried() == custody, handle.carried_writer() == writer,
+            forall |t: int| #[trigger] handle.enqueued_ticket(t).is_none(),
             custody.is_none() && writer.is_none() ==> handle.shared_handle(),
             custody.is_some() ==> handle.release_bound(),
     )]
@@ -237,6 +238,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
             live matches Some(right) ==> right.matches(&self.arc().role_fields().producer_flag()),
         ensures
             result matches Some(handle) ==> handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
+            result matches Some(handle) ==> forall |t: int| #[trigger] handle.enqueued_ticket(t).is_none(),
+            result matches Some(handle) ==> handle.writer_at_checkout(),
             live.is_some() ==> result.is_none(),
             result.is_some() ==> refused@.is_none(),
             result.is_none() ==> (refused@ matches Some(refusal)
@@ -562,6 +565,7 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     #[verus_spec(handle => ensures
         handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
         handle.max_consume_batch_spec() == self.max_consume_batch_spec(),
+        self.shared_consumption() ==> handle.permits_shared(None),
         self.issued_consumer(&handle),
         handle.shared_handle(),
         self.spsc_ready() ==> handle.spsc_ready() && handle.spsc_registry() == self.spsc_registry(),
@@ -570,6 +574,8 @@ impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
     pub fn consumer(&self) -> Consumer<T, Multi, S> {
         let handle = self.issue_consumer();
         proof! {
+            multi_permits_shared_ownership();
+            self.issued_consumer_shared(&handle);
             if self.spsc_ready() {
                 handle.bind_spsc_ready_from_queue(self);
             }
@@ -646,13 +652,15 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
 
 #[verus_verify]
 impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
-    /// Takes the single producer if no live handle owns it.
+    /// Tries once to take the single producer. Returns `None` if the comparison observes a held role.
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Producer<T, Single, S>>>
         requires self.producer_checkout_ready(old(view)@),
             live matches Some(handle) ==> self.producer_here(handle),
         ensures
             result matches Some(handle) ==> handle.requested_bounded_capacity() == self.requested_bounded_capacity(),
+            result matches Some(handle) ==> forall |t: int| #[trigger] handle.enqueued_ticket(t).is_none(),
+            result matches Some(handle) ==> handle.writer_at_checkout(),
             live.is_some() ==> result.is_none(),
             result matches Some(handle) ==> self.producer_here(&handle)
                 && handle.can_release(final(view)@) && handle.can_use(final(view)@) && handle.carries_enrolled_writer(),
@@ -684,7 +692,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Single, C, S> {
 
 #[verus_verify]
 impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Single, S> {
-    /// Takes the single consumer if no live handle owns it.
+    /// Tries once to take the single consumer. Returns `None` if the comparison observes a held role.
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(live): Tracked<Option<&Consumer<T, Single, S>>>,
             Tracked(exclusive): Tracked<&mut Option<Checkout>> -> refused: Tracked<Option<FlagRefused>>

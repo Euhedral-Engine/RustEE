@@ -42,12 +42,19 @@ QUEUE_PROBE_SOURCES = {
 
 CORE_STORAGE_PROBE = "euhedral-data-structures/src/queues/mod.rs"
 CORE_STORAGE_TYPES = {
+    "euhedral_data_structures::queues::verus::ownership::QueueRead": "",
+    "euhedral_data_structures::queues::verus::ownership::QueueWrite": "",
     "euhedral_data_structures::queues::chunk::unified_consumer::proof_types::UnifiedBmpHeld":
         "<u64,crate::queues::chunk::TaggedSlot<u64>,crate::queues::chunk::Chunk<u64,crate::queues::chunk::TaggedSlot<u64>>>",
     "euhedral_data_structures::queues::chunk::unified_consumer::proof_types::UnifiedMpHeld":
         "<u64,crate::queues::chunk::TaggedSlot<u64>,crate::queues::chunk::Chunk<u64,crate::queues::chunk::TaggedSlot<u64>>>",
     "euhedral_data_structures::queues::chunk::unified_consumer::proof_types::UnifiedObserveOut":
         "<u64,crate::queues::chunk::TaggedSlot<u64>,crate::queues::chunk::Chunk<u64,crate::queues::chunk::TaggedSlot<u64>>>",
+    "euhedral_data_structures::queues::queue::role_types::batch_state::McBatchState":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::consumer_claim::McIdle": "",
+    "euhedral_data_structures::queues::sp_access::verus::consumer::IdleSize": "",
+    "euhedral_data_structures::queues::sp_access::verus::consumer::MpFillWindow": "",
     "euhedral_data_structures::queues::core::assembly::activation::BoundedStart":
         "<u64,crate::queues::chunk::TaggedSlot<u64>>",
     "euhedral_data_structures::queues::core::assembly::activation::GrowingDetached":

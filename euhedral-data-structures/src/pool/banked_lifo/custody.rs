@@ -84,7 +84,7 @@ use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 mod construction;
 mod retirement;
 #[cfg(verus_keep_ghost)]
-pub(super) use retirement::{DebtPaymentDone, DebtReleaseSeal};
+pub(super) use retirement::{DebtPaymentDone, DebtReleaseSeal, RootRetirement};
 mod revalidation;
 mod settlement;
 #[cfg(verus_keep_ghost)]
@@ -758,7 +758,7 @@ impl BankedLifo {
     pub(in crate::pool) fn is_empty(&self, head: &LifoHead) -> bool {
         proof_decl! { let ghost invoked = vs@; let tracked observed; }
         let tagged = {
-            proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(observed) }
+            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(&mut None), Tracked(None) => Tracked(observed) }
             head.fast.tagged.sample()
         };
         proof_decl! { let ghost sample_view = vs@; let ghost sampled = observed; }
@@ -778,7 +778,7 @@ impl BankedLifo {
         self.prepare_cohort(head, tagged);
         proof_decl! { let ghost before = vs@; let tracked evidence; }
         let word = {
-            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Tracked(None), Ghost(arbitrary()), Tracked(None), Tracked(None) => Tracked(evidence) }
+            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Tracked(None), Ghost(arbitrary()), Tracked(None), Tracked(&mut None), Tracked(None) => Tracked(evidence) }
             head.fast.tagged.current()
         };
         let (available, _id) = self.encoding.unpack(word);
@@ -1146,11 +1146,13 @@ impl BankedLifo {
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>,
             Tracked(ready): Tracked<&IdStart::ready>, Tracked(bit): Tracked<IdLease>,
             Tracked(origin): Tracked<&RetainOrigin>, Tracked(epochs): Tracked<Option<&IdStart::ready>>
             -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication, DebtDraft, &'a ReferenceCount)>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
             self.record_at(id), available <= self.capacity(), vacant.ready_at(self.records@[id as int].key(), old(vs)@),
             self.free_records.started(*ready), self.free_records.owns(id, bit),
             self.epoch_at(epoch, origin.identity()), origin.seen(self.backing_id(), old(vs)@),
@@ -1173,7 +1175,7 @@ impl BankedLifo {
             published@.2.value().view == final(vs)@,
             published@.3.instance_id() == published@.2.instance_id(),
             published@.3.key() == published@.2.key(),
-            published@.3.value() == published@.2.value(),
+            published@.3.value() == published@.2.value(), published@.3.paired(),
             published@.0.describes(published@.2.value(), published@.2.key(), self.backing_id(), available, final(vs)@),
             published@.2.value().epoch == origin.identity(),
             published@.2.value().epoch_reset == origin.reset(),
@@ -1221,7 +1223,7 @@ impl BankedLifo {
             let ghost retained = vs@;
             vacant.forward_fields(record.key(), entered, retained);
         }
-        proof_with! { Tracked(vs), Tracked(vacant), Tracked(ready), Tracked(bit), Ghost(&self.free_records), Ghost(id),
+        proof_with! { Tracked(rise), Tracked(vs), Tracked(vacant), Tracked(ready), Tracked(bit), Ghost(&self.free_records), Ghost(id),
         Tracked(lifetime), Tracked(inline_charge), Tracked(self.backing.borrow()) => Tracked(published) }
         record.write(slot, epoch, available, debt);
         proof! {

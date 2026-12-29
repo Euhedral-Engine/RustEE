@@ -20,6 +20,7 @@ use super::front_history::{FrontMessage, classify_acquire, front_history, record
 use super::growing_spsc::{
     GrowingSpscKey, GrowingSpscParts, SpscInterval, SpscKey, SpscOptInterval, SpscOptInv,
     SpscParts, growing_spsc_valid, spsc_bounded, spsc_growing, spsc_into_bounded,
+    spsc_into_growing,
 };
 use super::sp_credit::{published_latest, sees_latest};
 pub(in crate::queues) use crate::queues::consumer_reader::{
@@ -112,6 +113,7 @@ pub(in crate::queues) open spec fn cell_valid<R, E, V>(
     &&& index < key.window.cells.len()
     &&& point.loc() == key.window.cells[index as int]
     &&& reader.contains(empty@.1)
+    &&& point.covers_writes(empty@.0, empty@.1)
     &&& point.get_timestamp(empty@.1) matches Some(seen) && empty@.0 <= seen
     &&& front_history(point, empty@.0, key.vacancy, release)
     &&& only_payload_or_vacancy(key, point)
@@ -287,6 +289,18 @@ impl<R: Objective, E: Objective, V> PhysicalInvariant<R, E, V> {
     {
         use_type_invariant(self);
         &self.inv
+    }
+
+    /// A final owner can withdraw the whole growing ledger, including the parked reader's ticket.
+    pub(in crate::queues) proof fn into_growing(tracked self) -> (tracked value: GrowingSpscParts<R, E, V>)
+        requires !self.is_bounded(),
+        ensures growing_spsc_valid(self.growing_key(), value),
+        opens_invariants [self.namespace()]
+    {
+        use_type_invariant(&self);
+        let key = self.spsc_key();
+        let tracked state = self.inv.into_inner();
+        spsc_into_growing(state, key)
     }
 
     pub(in crate::queues) proof fn into_inner(tracked self) -> (tracked value: LiveParts<R, E, V>)
@@ -483,6 +497,7 @@ pub(in crate::queues) proof fn finish_clear<R: Objective, E: Objective, V>(
             parts.1.1.0@, parts.1.1.1.0.0@, parts.1.1.1.1),
         (key.vacant)(key.index(old(owner)@.ticket - 1), emptied, after),
         start.contains(old(owner)@.seen),
+        start.contains(prior.hist().thread_view(old(owner)@.claim.unwrap().stamp)),
         clear.order == Ordering::Relaxed,
         store_relaxed(prior, parts.1.0[key.index(old(owner)@.ticket - 1)].0, start, after,
             key.vacancy, clear.timestamp, clear.message_view),
@@ -529,6 +544,10 @@ pub(in crate::queues) proof fn finish_clear<R: Objective, E: Objective, V>(
             assert(point.hist().get(stamp) == prior.hist().get(stamp));
         }
     };
+    let floor = previous_cells[index].1@;
+    super::front_history::clear_visible_front(
+        prior, point, floor.0, key.vacancy, publication[index].1, floor.1, start, after, clear,
+    );
     window.clear_front(key.window, &point, prior, key.vacancy, clear, after);
     cells.tracked_insert(index, (point, Ghost((clear.timestamp, after))));
     let ghost remaining = publication.remove(index);
@@ -676,6 +695,7 @@ pub(in crate::queues) proof fn finish_release<R: Objective, E: Objective, V>(
     assert(cell_valid(key, index, old_cells[index], None, reader@.seen));
     let ghost full = FrontMessage { stamp: release.timestamp, word, message: release.message_view };
     published_latest(prior, point, start, after, word, empty@.0, release);
+    prior.preserves_prefix(point, empty@.0, empty@.1, word, release.timestamp, release.message_view);
     record_publication(prior, point, empty@.0, key.vacancy, full);
     assert forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp) implies {
         let value = point.hist().value(stamp);

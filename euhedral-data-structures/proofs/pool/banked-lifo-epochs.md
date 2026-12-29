@@ -91,7 +91,8 @@ recover that right to publish. A pop receives its ticket at admission so
 it can still pin records while retaining the epoch. Both forms of admitted pop
 checkout require the ticket. A drain receives none.
 
-Release verification covers the
-individual operations. The enclosing retry loops still need to deliver
-the direct lifetime and admitted actor to terminal checkout. Drain
-callback and guard cleanup also remain to be composed.
+The [pop loop](../../src/pool/banked_lifo/cohort_remove/retry.rs)
+carries the lifetime and admitted actor through retries and into
+terminal checkout. A detached pop takes its entry from the pending
+prefix. The [drain](size-class-pool.md) receives the suffix and its
+return rights. Unwinding across a callback relies on native cleanup.

@@ -8,7 +8,11 @@ use super::queue::{Consumer, Multi, Producer, Queue, Role, Single};
 use crate::atomics::thread_random;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::thread_random::RandomStep;
+#[cfg(verus_keep_ghost)]
+pub use crate::queues::verus::partitioned::{PartitionBatch, PartitionPeek, PartitionPoll};
 pub use drains::PartitionedConsumer;
+#[cfg(verus_keep_ghost)]
+pub use layout::sample_sum;
 pub use layout::{PartitionRefusal, PartitionedQueue};
 #[cfg(verus_keep_ghost)]
 pub use mp_access::{PartitionedMpAccess, PartitionedMpHeads};
@@ -28,6 +32,10 @@ mod mp_access;
 mod producers;
 mod targeted;
 mod trusted;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/unit/queues/partitioned/clear.rs"]
+mod clear;
 
 /// Single producer, single consumer.
 pub type PartitionedSpscQueue<T> = PartitionedQueue<T, Single, Single, TaggedSlot<T>>;
@@ -166,6 +174,8 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     fn clone_handle(&self) -> (cloned_handle: Self)
         ensures
             self.shares_consumers(&cloned_handle),
+            self.handles_ready() ==> cloned_handle.handles_ready(),
+            self.handles_ready() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
             self.checked_out() ==> cloned_handle.checked_out(),
             self.checked_out() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
     {
@@ -198,7 +208,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             self.expose_views();
             cloned_handle.expose_views();
             Multi::permits_shared_ownership();
-            if self.checked_out() {
+            if self.handles_ready() {
                 assert forall|i: int|
                     #![trigger cloned_handle.consumer_partitions()[i]]
                     #![trigger cloned_handle.acquired_views().dom().contains(i)]
@@ -266,6 +276,8 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedConsumer<T, Multi, S> {
     #[verus_spec(cloned_handle =>
         ensures
             self.shares_consumers(&cloned_handle),
+            self.handles_ready() ==> cloned_handle.handles_ready(),
+            self.handles_ready() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
             self.checked_out() ==> cloned_handle.checked_out(),
             self.checked_out() ==> cloned_handle.consumer_partitions() == self.consumer_partitions(),
     )]

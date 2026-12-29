@@ -1,7 +1,7 @@
 // verus: proven
 //! The slot ledger in the objective pairs accepted by a shared invariant.
 
-use super::life::{Life, LifeKey, Mark, Reader};
+use super::life::{Life, LifeKey, Mark, Reader, SlotRight};
 use super::tickets::{Ticket, TicketInstance, TicketNext};
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use vstd::invariant::InvariantPredicate;
@@ -67,6 +67,35 @@ impl<R, E, V> Life<R, E, V> {
         Self { next, tickets, reader, marks, shelved, records, links, vacant, points, ..snapshot@ }
     }
 
+    /// A grant that is still held names a claimed slot in this generation.
+    pub(in crate::queues) proof fn pending_in_parts(
+        tracked parts: &LifeParts<R, E, V>,
+        tracked instance: &TicketInstance,
+        tracked right: &SlotRight,
+        link: Option<AtomicPointsTo<V>>,
+    )
+        requires
+            Self::from_parts(*parts).valid_with_link(link),
+            Self::from_parts(*parts).instance == *instance,
+            right.ticket.instance_id() == instance.id(),
+        ensures ({
+            let life = Self::from_parts(*parts);
+            &&& life.key.first <= right.position < life.end
+            &&& life.marks.contains_key(right.position)
+            &&& life.state(right.position) is Claimed
+        }),
+    {
+        use_type_invariant(right);
+        let ghost p = right.position;
+        let ghost full = Self::from_parts(*parts).with_link_word(link);
+        assert(full.valid());
+        instance.in_range(right.ticket.element(), &parts.0.1.0, &right.ticket);
+        assert(full.tickets.contains_key(p));
+        let tracked ticket = parts.0.1.1.tracked_borrow(p);
+        instance.agrees(right.ticket.element(), ticket.element(), &right.ticket, ticket);
+        parts.1.0.1.0.tracked_borrow(p).agree(&right.mark);
+    }
+
     pub(in crate::queues) proof fn borrow_reader_parts(tracked parts: &LifeParts<R, E, V>)
         -> (tracked reader: &GhostVarAuth<Reader<R, E>>)
         ensures *reader == Self::from_parts(*parts).reader,
@@ -85,6 +114,17 @@ impl<R, E, V> Life<R, E, V> {
     pub(in crate::queues) proof fn from_parts_spec_pack(self)
         ensures Self::from_parts(self.spec_pack()) == self,
     {}
+
+    /// A repeat observation returns the original snapshot along with the
+    /// same linear permissions. Only the view used for the load can change.
+    pub(in crate::queues) proof fn repack_unchanged(tracked self, before: LifeParts<R, E, V>)
+        -> (tracked parts: LifeParts<R, E, V>)
+        requires self == Self::from_parts(before),
+        ensures parts == before,
+    {
+        ((Ghost(before.0.0@), (self.next, self.tickets)),
+            ((self.reader, (self.marks, self.shelved)), ((self.records, self.links), (self.vacant, self.points))))
+    }
 
     pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: LifeParts<R, E, V>)
         ensures parts == self.spec_pack(), Self::from_parts(parts) == self,

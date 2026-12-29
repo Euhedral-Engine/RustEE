@@ -38,6 +38,20 @@ It relies on review for Rust name resolution and macro expansion and on
 the existing weak-memory primitive for the atomic operation. It does not
 prove partition traversal or automatic destructor dispatch.
 
+Each [writer release](../../src/queues/queue/role_types/role_drop/release.rs)
+records the next unpublished ticket with that flag write. A successful
+[checkout](../../src/queues/queue/role_types/handle_assembly.rs) that
+reads that release resumes at exactly that ticket. If the incoming view
+covers a free release, a [failed checkout](../../src/queues/consumer_claim.rs)
+must have read a later held write. A competitor can win first.
+
+The [single-writer clients](../../tests/unit/queues/spsc_producer.rs)
+keep earlier publications through the handoff. Every successfully
+reissued writer starts beyond those publications, even when another
+producer held the role in between. In a direct handoff, two equal items
+from the earlier writer retain their order ahead of the next writer's
+item. A transfer that refuses the second item leaves it at the front.
+
 The outer queue has a separate erased permission for consumer checkout.
 Shared attempts borrow it. Exclusive access to the queue lets a caller
 take that permission while both handles still own their Arcs. The
@@ -123,7 +137,7 @@ and `PointerSlot<T>`). Constructor-rooted clients in
 `offer`, `fill`, chunk growth, refusal with the original item unchanged, bounded
 partial suffix preservation, cycle-budget replenishment from consumer head
 observations, `Sink<T>` transfer into `Producer<T, Multi, S>`, `release_claim`,
-and re-checkout through `try_producer`.
+and the returned handle when `try_producer` succeeds.
 
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved
@@ -151,7 +165,10 @@ handle ensure it across both bounded and growing queues and both `TaggedSlot<T>`
 (with `attach_spsc_from_queue` for deferred checkouts), single-producer `offer` and `fill`,
 and single-consumer `poll`, `peek`, `drain`, `drain_all`, `drain_while`, `clear`,
 `drain_to`, `drain_to_inspect`, `QueuedBatch::{of, next}`, `size_long`, and `is_empty`.
-Partitioned queue wrappers still await their own queue-level proof.
+[Partitioned checkout](partitioned-queues.md) proves that a refused
+checkout leaves every earlier handle droppable under its recorded view.
+The wrapper retains a view covering those acquisitions. Rust drops the
+vector and dispatches each handle's destructor on refusal.
 
 A consumer stays droppable under any later view that includes the original
 one (`droppable_later`). For both `TaggedSlot<T>` and `PointerSlot<T>` across
@@ -205,8 +222,12 @@ covering the returned reader's current progress. Bounded queues with a
 multi role accept any initial consumer view on their unattached startup
 path.
 
-Exclusive cleanup still needs to withdraw the parked reader from the adopted
-allocation and establish visibility of its terminal slot records.
+During [exclusive cleanup](automatic-cleanup.md) the owner can withdraw
+an enrolled reader and writer from the free flags. A retained front
+still counts as unread. The bounded scan recovers its claim from the
+shared cursor or the separate compact parking slot. A growing queue
+can keep the retained front in an earlier chunk. These checks require
+the last owner's view to cover both handoffs and the allocation.
 
 ## Handle composition
 
@@ -228,14 +249,25 @@ bounded and growing queues (`queues/queue/role_types/single_producer.rs`,
 `queues/core/assembly/single_consumer.rs`). Verified clients in
 [spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs) and crate-root
 [spsc_consumer_client.rs](../../tests/unit/spsc_consumer_client.rs) prove
-unconditional ordered FIFO `offer`/`fill`/`poll`/`peek`/`drain`/`drain_while`/
-`clear`/`drain_to`/`drain_to_inspect`/`QueuedBatch`/`size_long` contracts,
+FIFO order across `offer`, `fill`, `poll`, `peek`, `drain`, `drain_while` and
+`clear` under the publication and ownership conditions above,
 queue-to-queue `drain_to` item preservation through `Producer::borrow_enqueue`,
 custom `RefusingSink<T>` refusal rollback via the blanket `Sink<T>` impl, and
 `peek -> release -> try_consumer -> poll` handoff across all four bounded/growing
 and tagged/pointer variants.
 
-Multi-producer and multi-consumer composition is now verified across all four
+A [batch visit](../../src/queues/queue/batch.rs) takes its initial budget from
+the consumer's actual size sample. An idle witness gives the exact count on
+a bounded queue and within the documented [size range](sizing-and-indexing.md#idle-queue-size)
+on a growing queue. Concurrent size estimates can include reservations that
+have not published a value. Each successful `next` spends one unit. A missed
+front spends the rest. Zero budget leaves the consumer at the same position
+even when the next publication is visible. The
+[public client](../../tests/unit/mpmc_consumer_client.rs) samples two items,
+consumes one, publishes a third and leaves that third item for the next
+visit. It also samples an empty queue before a later publication.
+
+Multi-producer and multi-consumer composition covers all four
 queue roles (`SpscQueue`, `SpmcQueue`, `MpscQueue`, `MpmcQueue`, both `TaggedSlot<T>`
 and `PointerSlot<T>`, bounded and growing) in `queues/core.rs`, `queues/queue.rs`,
 `queues/queue/mpmc.rs`, `queues/queue/spsc.rs`, `queues/queue/batch.rs`,

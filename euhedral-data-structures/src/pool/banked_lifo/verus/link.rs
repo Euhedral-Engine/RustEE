@@ -113,6 +113,11 @@ pub ghost struct LinkPublication {
 }
 
 impl LinkOwner {
+    /// A slot reused for a later publication carries the new attachment's stamp.
+    pub(in crate::pool) open spec fn stamp(self) -> Option<nat> {
+        if self.payload.is_some() { Some(self.payload.unwrap().value().0) } else { None }
+    }
+
     pub(in crate::pool) open spec fn valid(self) -> bool {
         self.log.id() == self.write.instance_id() && self.publication().witnessed()
     }

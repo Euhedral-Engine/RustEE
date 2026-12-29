@@ -71,6 +71,9 @@ fn compact_clear_records_the_original_acquired_pointer<T: CompactPointer>(
     proof_decl! {
         tag.get_timestamp_monotonic(seen@, tag_seen@);
         ThreadView::contains_trans(seen@, before_stage, tag_seen@);
+        let ghost vacant = tag;
+        let ghost floor = seen@;
+        tag.covers_initial(empty, ptr::null_mut::<u8>(), tag_seen@, floor);
     }
     {
         proof_with! { Tracked(&mut tag), Tracked(&mut seen), Tracked(link_right), Tracked(&next),
@@ -100,6 +103,8 @@ fn compact_clear_records_the_original_acquired_pointer<T: CompactPointer>(
         assert(word == marker);
         assert(moved == original);
         let ghost before = seen@;
+        vacant.covers_publication(tag, empty, floor, marker, observed.timestamp,
+            observed.message_view, before);
     }
     let vacancy = verus_exec_expr! { unsafe {
         slot.clear_followed_link(Tracked(&mut tag), Tracked(&mut seen), Ghost(followed.link_receipt()))

@@ -194,6 +194,31 @@ proof fn relate_head_and_tail(head: u32, tail: Seq<u32>, whole: Seq<u32>)
 }
 
 impl OwnedChain {
+    pub(in crate::pool) open spec fn entries(self) -> Seq<(u32, Option<nat>)> {
+        Seq::new(self.order.len(), |i: int| {
+            let slot = self.order[i];
+            (slot, self.owners[slot as nat].stamp())
+        })
+    }
+
+    /// Retaining the same owners for a suffix preserves its entire sequence of
+    /// occurrences, even if an old publication had the same numeric slot.
+    pub(in crate::pool::banked_lifo) proof fn retains_tail(self, tail: Self)
+        requires
+            self.order.no_duplicates(), self.order.len() > 0,
+            tail.order == self.order.drop_first(),
+            tail.owners == self.owners.remove(self.order[0] as nat),
+        ensures tail.entries() == self.entries().drop_first(),
+    {
+        assert(tail.entries() =~= self.entries().drop_first()) by {
+            assert forall|i: int| 0 <= i < tail.order.len() implies
+                #[trigger] tail.entries()[i] == self.entries()[i + 1] by {
+                assert(tail.order[i] == self.order[i + 1]);
+                assert(self.order[0] != self.order[i + 1]);
+            }
+        }
+    }
+
     pub(in crate::pool) open spec fn attached(
         self, attachment: Option<InstanceId>, ordinal: nat, view: ThreadView,
     ) -> bool {
@@ -400,8 +425,11 @@ impl OwnedChain {
             match edit {
                 ChainEdit::Push(owner) => result.0.top_publication() == Some(owner.publication())
                     && result.0.order == seq![next] + self.order
+                    && result.0.entries() == seq![(next, owner.stamp())] + self.entries()
                     && result.0.owners == self.owners.insert(next as nat, owner),
                 ChainEdit::Pop(_, _) => result.0.order == self.order.drop_first()
+                    && result.0.entries() == self.entries().drop_first()
+                    && self.entries()[0] == (self.order[0], result.1.owner.unwrap().stamp())
                     && result.0.owners == self.owners.remove(self.order[0] as nat)
                     && result.1.owner == Some(self.owners[self.order[0] as nat])
                     && self.top_publication() == Some(result.1.owner.unwrap().publication()),
@@ -442,6 +470,7 @@ impl OwnedChain {
         ensures updated.valid(directory, view), updated.order == seq![slot] + self.order,
             updated.owners == self.owners.insert(slot as nat, owner),
             updated.top_publication() == Some(owner.publication()),
+            updated.entries() == seq![(slot, owner.stamp())] + self.entries(),
     {
         let tracked mut owners = self.owners;
         let tracked mut owner = owner;
@@ -473,7 +502,19 @@ impl OwnedChain {
                 assert(order[at] == self.order[at - 1]);
             }
         }
-        Self { owners, order }
+        let tracked next = Self { owners, order };
+        let expected = seq![(slot, owner.stamp())] + self.entries();
+        assert(next.entries() =~= expected) by {
+            assert forall|i: int| 0 <= i < order.len() implies
+                #[trigger] next.entries()[i] == expected[i] by {
+                if i > 0 {
+                    assert(order[i] == self.order[i - 1]);
+                    assert(order[i] != slot);
+                    assert(expected[i] == self.entries()[i - 1]);
+                }
+            }
+        }
+        next
     }
 
     pub(in crate::pool::banked_lifo) proof fn pop(
@@ -485,6 +526,8 @@ impl OwnedChain {
         ensures
             result.0.valid(directory, view),
             result.0.order == self.order.drop_first(),
+            result.0.entries() == self.entries().drop_first(),
+            self.entries()[0] == (self.order[0], result.1.stamp()),
             result.0.owners == self.owners.remove(self.order[0] as nat),
             owns_write(directory, self.order[0] as nat, result.1, view),
             result.1 == self.owners[self.order[0] as nat],
@@ -511,7 +554,9 @@ impl OwnedChain {
         } by {
             assert(order[at] == self.order[at + 1]);
         }
-        (Self { owners, order }, owner)
+        let tracked tail = Self { owners, order };
+        self.retains_tail(tail);
+        (tail, owner)
     }
 }
 

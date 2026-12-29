@@ -5,14 +5,25 @@ exclusive guard token. The token belongs to one flag and records the claim's
 write timestamp. A refusal carries no guard token. Its read can come from an
 older claimed modification.
 
-All public [`ClaimCell`](../../src/sync/claim_cell/guard.rs)
-operations (`new`, `default`, `try_claim`, `is_claimed`, `get_mut`, `into_inner`)
-and [`ClaimGuard`](../../src/sync/claim_cell/guard.rs) operations (`release_seq_cst`,
-`Deref`, `DerefMut`) are verified directly in `proven` code. A freshly constructed
-`UnsharedClaimCell` retains exclusive unshared mode until its owner either shares
-it into a `ClaimCell` or takes `claim_first`, proving that the first claim succeeds
-and observes the initial payload value. `is_claimed` returns a `FlagRead` receipt
-tying the observed Boolean to an entry in the flag's atomic history.
+A [new cell](../../src/sync/claim_cell/guard.rs) or its default retains the
+initial value for an ordered caller. The caller takes a linear cursor and
+view with `take_initial`. A free cursor identifies the exact flag write,
+payload and release view. The flag invariant holds the matching authority.
+With that view a failed read would have to identify a newer claimed write,
+which the cursor excludes. Success gives the recorded value and turns the
+cursor into a receipt for that claim. Explicit release returns a new free
+cursor with the guard's final value. A separate `UnsharedClaimCell` also
+supports sharing or a mandatory first claim. `is_claimed` returns a receipt
+for the observed flag history entry.
+
+Giving up the cursor with `share_access` enables concurrent claims. A caller
+carrying a previous release and its view can still identify the value on the
+immediately following successful claim. Failure or a later successful claim
+gives evidence for the intervening claim at the very next timestamp. The
+[handoff client](../../tests/unit/sync/claim_cell/handoff.rs) checks the
+identity of that middle claim as well as the immediate handoff. The client
+moves a guard to a helper. Rust synchronization for moves across threads is
+part of the native boundary.
 
 The free flag invariant holds the payload's permission at its release
 view. Acquiring the flag transfers that permission and its cell identity
@@ -41,6 +52,13 @@ guard reaches a releasing thread by Rust synchronization, including when
 that thread drops it. The reviewed boundary binds initialization, the
 native `UnsafeCell` references, and Rust destructor dispatch to the
 points-to permission and its lifetime.
+
+A free cursor and its view also let an exclusive owner take back the
+payload permission and suspend the flag invariant. Lending that permission
+again installs the current value and view as the new starting point. Earlier
+release receipts cannot establish the value across an exclusive edit. The
+public `get_mut` and `into_inner` wrappers call trusted native storage
+operations. Their contracts currently give no payload equality.
 
 The [weak-memory proof guide](../../../euhedral-weak-memory/PROOFS.md)
 describes the assumptions about actual atomic events, allocation identity,

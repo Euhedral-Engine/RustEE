@@ -93,6 +93,7 @@ impl<T, C: FnMut(T), S: FnMut(&T) -> bool> Callbacks<T, C, S> {
             final(self).delivered() == old(self).delivered(),
             final(self).deliveries() == old(self).deliveries(),
             final(self).consumer() == old(self).consumer(),
+            final(self).predicate() == old(self).predicate(),
             final(self).ready(),
             if old(self).has_predicate() {
                 &&& final(self).checked() == old(self).checked().push((old(self).predicate().unwrap(), *value, stopped, final(self).predicate().unwrap()))
@@ -113,6 +114,7 @@ impl<T, C: FnMut(T), S: FnMut(&T) -> bool> Callbacks<T, C, S> {
         requires old(self).ready(),
         ensures
             final(self).supplied() == old(self).supplied(),
+            final(self).consumer() == old(self).consumer(),
             final(self).predicate() == old(self).predicate(),
             final(self).has_predicate() == old(self).has_predicate(),
             final(self).ready(),

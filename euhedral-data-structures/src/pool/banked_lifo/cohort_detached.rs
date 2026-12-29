@@ -27,9 +27,9 @@ mod pop;
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-pub(super) use proof::InstalledSuffix;
-#[cfg(verus_keep_ghost)]
 use proof::SuffixUpdate;
+#[cfg(verus_keep_ghost)]
+pub(super) use proof::{CursorStep, InstalledSuffix};
 
 verus! {
 

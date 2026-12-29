@@ -5,12 +5,15 @@
 mod mp_live;
 
 use crate::collections::vec_support::allocated_capacity;
+use crate::queues::chunk::bounded_mp_types::QueueRead;
 use crate::queues::chunk::empty_slots::tagged_initialized_is_vacant;
 use crate::queues::chunk::raw_owner::DetachedChunk;
 use crate::queues::chunk::returned::{Payload, publication_id, stored};
 use crate::queues::chunk::{Chunk, SlotStorage, TaggedSlot};
 use crate::queues::core::Core;
-use crate::queues::queue_utils::{INCREMENT, RESIZING, mp_fill_wanted, rounded_power_of_two};
+use crate::queues::queue_utils::{
+    INCREMENT, MAX_SIZE, RESIZING, mp_fill_wanted, rounded_power_of_two,
+};
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     budget_count, budget_id, budget_split,
 };
@@ -33,6 +36,164 @@ verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
 }
 
+#[verus_verify(spinoff_prover)]
+fn a_cloned_bounded_consumer_can_clear_the_shared_pair() {
+    proof! {
+        Multi::permits_shared_ownership();
+        assert(4 < MAX_SIZE) by (compute);
+    }
+    let (consumer, _producer, _access, _fresh) = {
+        proof_with! { Ghost(false) => _ }
+        MpmcQueue::<u64>::bounded_mp_pair(4, verus_exec_expr!(Ghost(1int)))
+    };
+    let alias = consumer.clone();
+    proof_decl! {
+        assert(consumer.shared_handle() && alias == consumer);
+        assert(alias.permits_shared(None));
+        let tracked receipt;
+    }
+    let cleared = {
+        proof_with! { Tracked(None), Tracked(None), Tracked(None), Tracked(None) => (_, Tracked(receipt), _) }
+        alias.clear()
+    };
+    proof! {
+        receipt.expose(&alias, cleared);
+        if !cleared {
+            assert(receipt.refused_queue() == Some(alias.queue_id()));
+            assert(!receipt.releases().contains_key(0usize));
+            assert(!receipt.batches().contains_key(0usize));
+        }
+    }
+}
+
+/// The first consumer pauses after the claim, before reading the slot.
+/// Its clone must lose and the release leaves the publication for the next clear.
+#[verus_verify(spinoff_prover)]
+fn a_busy_clear_leaves_the_visible_item_for_the_next_consumer() {
+    proof_decl! {
+        crate::queues::Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(1 < MAX_SIZE) by (compute);
+        let tracked mut view;
+        let tracked initial;
+        let tracked offered;
+    }
+    let (_queue, mut producer, consumer) = {
+        proof_with! { Ghost(true) => (Tracked(view), _, _, Tracked(initial)) }
+        crate::queues::SpmcQueue::<u64>::bounded_with_handles(1)
+    };
+    let alias = consumer.clone();
+    let ok = {
+        proof_with! { Tracked(&mut view) => Tracked(offered) }
+        producer.offer(23u64)
+    };
+    proof_decl! {
+        assert(ok.is_ok());
+        assert(alias == consumer);
+        let ghost published = view@;
+        let tracked enq = offered.tracked_unwrap();
+    }
+    let taken = verus_exec_expr! {
+        consumer.try_take_claim(Tracked(None), Tracked(view), Tracked(initial), Tracked(None))
+    };
+    proof_decl! {
+        let tracked (acquired, Tracked(owner), _, Tracked(pass_in)) = taken;
+        let tracked mut pass = pass_in;
+        assert(acquired);
+        let tracked right = owner.tracked_unwrap();
+        let tracked loan = pass.tracked_borrow();
+        consumer.expose_consumption(Some(loan));
+        assert(alias.permits_shared(Some(loan)));
+        let tracked refused;
+    }
+    let during = {
+        proof_with! {
+            Tracked(Some(loan)), Tracked(None), Tracked(None), Tracked(Some(&right.0))
+                => (_, Tracked(refused), _)
+        }
+        alias.clear()
+    };
+    proof_decl! {
+        assert(!during);
+        refused.expose(&alias, during);
+        assert(refused.refused_queue() == Some(consumer.queue_id()));
+        assert(!refused.batches().contains_key(0usize));
+        assert(!refused.releases().contains_key(0usize));
+        let tracked mut released_at = right.1;
+        let ghost acquired_at = right.1@;
+    }
+    let release = verus_exec_expr! {
+        consumer.release_claim_right(Tracked(right), Tracked(&mut released_at), Tracked(&mut pass))
+    };
+    proof_decl! {
+        let tracked released = release.get();
+        assert(released.spsc_progress().unwrap().0 == 0);
+        let tracked idle = crate::queues::consumer_claim::McIdle::after_release(
+            pass.tracked_unwrap(), released_at, released,
+        );
+        consumer.expose_consumption(None);
+        assert(alias.reserved_consumption(idle));
+        let ghost start = released_at@;
+        ThreadView::contains_trans(start, acquired_at, published);
+        let tracked receipt;
+        let tracked next;
+    }
+    let after = {
+        proof_with! {
+            Tracked(None), Tracked(Some((idle, released_at))), Tracked(None), Tracked(None)
+                => (_, Tracked(receipt), Tracked(next))
+        }
+        alias.clear()
+    };
+    proof! {
+        assert(after);
+        receipt.expose(&alias, after);
+        let tracked prefix = receipt.batch(0usize);
+        assert(prefix.start == 0);
+        ThreadView::contains_trans(prefix.before, start, published);
+        prefix.cleared_visible_range(&alias, &producer, published, create_open_invariant_credit());
+        assert(prefix.count == 1 && prefix.end == 1);
+        let tracked item = prefix.single.tracked_borrow(0);
+        item.agrees_with(&enq);
+        assert(prefix.items[0] == 23u64 && prefix.after.contains(enq.published_view()));
+        assert(next.unwrap().0.published() == 1);
+    }
+}
+
+#[verus_verify(spinoff_prover)]
+fn a_reserved_bounded_poll_reaches_the_vacant_front() {
+    proof! {
+        Multi::permits_shared_ownership();
+        assert(4 < MAX_SIZE) by (compute);
+    }
+    proof_decl! { let tracked idle; }
+    let (consumer, _producer, access, fresh) = {
+        proof_with! { Ghost(true) => Tracked(idle) }
+        MpmcQueue::<u64>::bounded_mp_pair(4, verus_exec_expr!(Ghost(1int)))
+    };
+    proof_decl! { let tracked mut current = ViewSeen::new(); }
+    let result = verus_exec_expr! {
+        consumer.poll_bounded_tagged(
+            Tracked(access.borrow().borrow()), Tracked(QueueRead::Fresh(fresh.borrow())),
+            Tracked(None), Tracked(&mut current), Tracked(idle),
+        )
+    };
+    proof! {
+        let tracked (item, Ghost(observed), Tracked(owned), Ghost(empty), Tracked(next)) = result;
+        assert(item.is_none() && owned.is_none());
+        assert(observed.is_some() && empty.is_some());
+        assert(observed.unwrap().entered.head == 0);
+        assert(empty.unwrap().position == 0);
+        access.borrow().borrow().expose_key();
+        access@@.expose_front_index(0);
+        access@@.key().life_key.index_is_mod(0);
+        assert(empty.unwrap().slot_index == 0);
+        assert(access@@.witnesses_empty_front(empty.unwrap(), observed.unwrap().stopped));
+        assert(next.is_some() && next.unwrap().published() == 0);
+        assert(consumer.reserved_consumption(next.unwrap()));
+    }
+}
+
 #[verus_verify]
 fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fill: bool) {
     proof_decl! {
@@ -40,7 +201,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<u64, TaggedSlot<u64>>::new_growing(2, 0, false, false)
     };
     let core = &raw_core;
@@ -254,7 +415,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
     };
     let (current, exhausted, old_pointer) = exhausted_read.unwrap();
     let _head_val = {
-        proof_with! { Tracked(&shared), Tracked(&peer_obs), Tracked(&witness), Tracked(&mut resize_seen) => Tracked(head_read) }
+        proof_with! { Tracked(&shared), Tracked(&peer_obs), Tracked(&witness), Tracked(&mut resize_seen), Tracked(None) => (Tracked(head_read), _) }
         peer.head_word().mp_read_head::<u64, TaggedSlot<u64>>()
     };
     proof_decl! {
@@ -319,14 +480,15 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
     }
 }
 
-#[verus_verify]
+#[verus_verify(spinoff_prover)]
+#[verifier::rlimit(36)]
 fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffix(split: bool) {
     proof_decl! {
         crate::queues::verus::chunk_reuse::capacity_limit();
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<u64, TaggedSlot<u64>>::new_growing(4, 0, false, false)
     };
     let core = &raw_core;
@@ -411,70 +573,14 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
         assert(other_pointer == sampled);
     }
     let mut drain = VecPrefixDrain::new(&mut input);
-    if !split {
-        let wanted = mp_fill_wanted(drain.remaining());
-        proof_decl! {
-            assert(wanted == 10);
-            let tracked granted;
-            let tracked rejected;
-            let ghost claim_start = seen@;
-            let ghost stale_start = stale_seen@;
-        }
-        let reservation = {
-            proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness),
-            Tracked(left), Tracked(&mut seen), Ghost(claim_start) => (Tracked(granted), _, _, _) }
-            core.mp_try_claim::<false>(first, initial_limit, sampled, wanted)
-        };
-        let (chunk, tail, count) = reservation.unwrap();
-        let count = {
-            proof_with! { Ghost(5usize) }
-            crate::queues::queue_utils::mp_fill_count(count)
-        };
-        let stale = {
-            proof_with! { Tracked(&shared), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut witness),
-            Tracked(peer_sample), Tracked(&mut stale_seen), Ghost(stale_start) => (Tracked(rejected), _, _, _) }
-            peer.mp_try_claim::<false>(other_first, other_limit, other_pointer, wanted)
-        };
-        proof_decl! {
-            assert(stale.is_none() && rejected.is_none());
-            assert(count == 3 && tail == 0 && chunk == sampled);
-            let tracked rights = granted.tracked_unwrap();
-            let ghost mark0 = rights.4[0].0.right().mark.id();
-            let ghost mark1 = rights.4[1].0.right().mark.id();
-            let ghost mark2 = rights.4[2].0.right().mark.id();
-            assert(core.ring_layout().slots() == pow2(2));
-            let tracked receipts;
-        }
-        // SAFETY: All three positions belong to this producer in the sampled chunk.
-        unsafe {
-            proof_with! { Tracked(&shared), Tracked(rights), Tracked(&mut seen) => Tracked(receipts) }
-            core.mp_publish_batch(chunk, tail, &mut drain, count);
-        }
-        proof! {
-            assert(receipts.contains_key(0) && receipts.contains_key(1) && receipts.contains_key(2));
-            assert(!receipts.contains_key(3) && !receipts.contains_key(4));
-            assert(publication_id(receipts[0]) == (rights.0, rights.1@, 0int));
-            assert(publication_id(receipts[1]) == (rights.0, rights.1@, 1int));
-            assert(publication_id(receipts[2]) == (rights.0, rights.1@, 2int));
-            assert(stored(receipts[0], 0) == (mark0, 41u64));
-            assert(stored(receipts[1], 1) == (mark1, 41u64));
-            assert(stored(receipts[2], 2) == (mark2, 43u64));
-            assert(receipts[0] != receipts[1]);
-        }
-        let taken = drain.taken();
-        drain.close();
-        proof! {
-            assert(taken == 3);
-            assert(input@ =~= seq![41u64, 47u64]);
-            assert(allocated_capacity(input) == initial_cap);
-        }
-        return;
-    }
-
-    // Two consecutive reservations on the same VecPrefixDrain compose across cursor 0 -> 2 -> 3.
-    let wanted1 = mp_fill_wanted(2);
+    // Claim the whole available prefix or split it across the same drain at index two.
+    let wanted1 = if split {
+        mp_fill_wanted(2)
+    } else {
+        mp_fill_wanted(drain.remaining())
+    };
     proof_decl! {
-        assert(wanted1 == 4);
+        assert(wanted1 == if split { 4i64 } else { 10i64 });
         let tracked granted1;
         let tracked rejected;
         let ghost claim1_start = seen@;
@@ -497,28 +603,49 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
     };
     proof_decl! {
         assert(stale.is_none() && rejected.is_none());
-        assert(count1 == 2 && tail1 == 0 && chunk1 == sampled);
+        assert(count1 == if split { 2usize } else { 3usize });
+        assert(tail1 == 0 && chunk1 == sampled);
         let tracked rights1 = granted1.tracked_unwrap();
         let ghost mark0 = rights1.4[0].0.right().mark.id();
         let ghost mark1 = rights1.4[1].0.right().mark.id();
+        let ghost third = if split { mark0 } else { rights1.4[2].0.right().mark.id() };
         let ghost after_claim1 = seen@;
         assert(core.ring_layout().slots() == pow2(2));
         let tracked receipts1;
     }
-    // SAFETY: The first two positions belong to this producer in the sampled chunk.
+    // SAFETY: All positions in the first reservation belong to this producer in the sampled chunk.
     unsafe {
         proof_with! { Tracked(&shared), Tracked(rights1), Tracked(&mut seen) => Tracked(receipts1) }
         core.mp_publish_batch(chunk1, tail1, &mut drain, count1);
     }
     proof_decl! {
         assert(receipts1.contains_key(0) && receipts1.contains_key(1));
-        assert(!receipts1.contains_key(2) && !receipts1.contains_key(3) && !receipts1.contains_key(4));
+        assert(receipts1.contains_key(2) == !split);
+        assert(!receipts1.contains_key(3) && !receipts1.contains_key(4));
         assert(publication_id(receipts1[0]) == (rights1.0, rights1.1@, 0int));
         assert(publication_id(receipts1[1]) == (rights1.0, rights1.1@, 1int));
         assert(stored(receipts1[0], 0) == (mark0, 41u64));
         assert(stored(receipts1[1], 1) == (mark1, 41u64));
         assert(receipts1[0] != receipts1[1]);
         ThreadView::contains_trans(seen@, after_claim1, shared.constant().base);
+    }
+    if !split {
+        proof! {
+            assert(publication_id(receipts1[2]) == (rights1.0, rights1.1@, 2int));
+            assert(stored(receipts1[2], 2) == (third, 43u64));
+        }
+        let taken = drain.taken();
+        drain.close();
+        proof! {
+            assert(taken == 3);
+            assert(input@ =~= seq![41u64, 47u64]);
+            assert(allocated_capacity(input) == initial_cap);
+        }
+        return;
+    }
+
+    // The second reservation continues at the same vector's cursor.
+    proof_decl! {
         witness.unwrap()@.tail.get_timestamp_monotonic(seen@, after_claim1);
         assert(4i64 & RESIZING == 0) by (compute);
         assert(sees_latest(witness.unwrap()@.tail, seen@, witness.unwrap()@.tails.tip()));

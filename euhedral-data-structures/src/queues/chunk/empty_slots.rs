@@ -309,7 +309,8 @@ pub(in crate::queues) mod sealed {
                 parts.1.hist().get_value(parts.2@) == Some(Self::link_vacancy()),
                 parts.1.hist().is_max_timestamp(parts.2@), parts.1.get_timestamp(seen).is_some(),
                 parts.2@ <= parts.1.get_timestamp(seen).unwrap(),
-                seen.contains(parts.1.hist().thread_view(parts.2@));
+                seen.contains(parts.1.hist().thread_view(parts.2@)),
+                parts.1.covers_writes(parts.2@, seen);
 
         /// Clearing the link word of the one missing slot completes the vacancy of every slot.
         proof fn complete_vacancy(
@@ -326,6 +327,7 @@ pub(in crate::queues) mod sealed {
                 stamp <= tag.get_timestamp(seen@).unwrap(),
                 seen@.contains(Self::vacancy_view(rest)),
                 seen@.contains(tag.hist().thread_view(stamp)),
+                tag.covers_writes(stamp, seen@),
             ensures
                 Self::slots_vacant(slots, full),
                 Self::vacancy_view(full) == seen@;

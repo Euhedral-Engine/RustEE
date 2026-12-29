@@ -29,7 +29,7 @@ fn the_ordered_compact_handle_poll_returns_the_offered_value<T: CompactPointer>(
     proof! { assert(1 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked mut sending; let tracked receiving; let tracked start; }
     let (queue, mut producer, mut consumer) = {
-        proof_with! { => (Tracked(sending), Tracked(receiving), Tracked(start)) }
+        proof_with! { Ghost(false) => (Tracked(sending), Tracked(receiving), Tracked(start), _) }
         PointerSpscQueue::<T>::bounded_with_handles(1)
     };
     proof_decl! {

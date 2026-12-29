@@ -410,6 +410,8 @@ pub(in crate::pool) ghost struct WordMutation {
 
 /// The reservation is linked to the selector publication and unique bitmap modification step.
 pub tracked struct FreeIndexPush<'a> {
+    pub(in crate::pool) ghost progress: Option<crate::pool::banked_lifo::dispatch::progress::HeadChanges>,
+    pub(in crate::pool) tracked done: crate::pool::banked_lifo::dispatch::progress::InvocationRight,
     pub(in crate::pool) ghost bitmap: Option<WordMutation>,
     pub(in crate::pool) tracked step: Option<log::BitmapStep>,
     pub(in crate::pool) ghost checked: ThreadView,
@@ -417,8 +419,33 @@ pub tracked struct FreeIndexPush<'a> {
 }
 
 impl FreeIndexPush<'_> {
+    pub closed spec fn entry(self) -> nat { self.done.key() }
+
+    /// A read under the physical head guard after successful publication
+    /// and before this invocation recorded its response.
+    pub closed spec fn head(self) -> Option<crate::pool::banked_lifo::dispatch::progress::HeadChanges> {
+        self.progress
+    }
+
+    /// Cohort attempts that failed, selector edits, initial occupied
+    /// records and new claims in this call's observation intervals.
+    pub closed spec fn publication_delays(self) -> (nat, nat, nat, nat) {
+        if self.publication.is_some() {
+            crate::pool::banked_lifo::dispatch::publication_delays(self.publication.unwrap().1)
+        } else { (0, 0, 0, 0) }
+    }
+
+    pub(in crate::pool) proof fn identify_delays(self)
+        ensures
+            self.publication.is_some() ==> self.publication_delays() ==
+                crate::pool::banked_lifo::dispatch::publication_delays(self.publication.unwrap().1),
+            self.publication.is_none() ==> self.publication_delays() == (0nat, 0nat, 0nat, 0nat),
+    {
+    }
+
     pub(in crate::pool) proof fn project(self)
         ensures
+            self.head() == self.progress, self.entry() == self.done.key(),
             self.installed() == if self.publication.is_some() {
                 Some(installed_slot(self.publication.unwrap().1))
             } else { None },
@@ -507,6 +534,7 @@ impl FreeIndexPush<'_> {
 
 /// Receipt tying a winning stack pop to its unique checkout bit set in the bitmap.
 pub tracked struct FreeIndexPop {
+    pub(in crate::pool) tracked done: crate::pool::banked_lifo::dispatch::progress::InvocationRight,
     pub(in crate::pool) ghost popped: Popped,
     pub(in crate::pool) ghost custody: Option<SlotCustody>,
     pub(in crate::pool) ghost removed_at: ThreadView,
@@ -516,8 +544,18 @@ pub tracked struct FreeIndexPop {
 }
 
 impl FreeIndexPop {
+    /// A private empty checkout needs neither an admission retry nor a record proposal.
+    pub closed spec fn quiet(self) -> bool {
+        crate::pool::banked_lifo::dispatch::quiet_pop(self.popped)
+    }
+
+    pub(in crate::pool) proof fn project_quiet(self)
+        ensures self.quiet() == crate::pool::banked_lifo::dispatch::quiet_pop(self.popped),
+    {}
+
     pub(in crate::pool) proof fn project(self)
         ensures
+            self.quiet() == crate::pool::banked_lifo::dispatch::quiet_pop(self.popped),
             self.removed() == self.index,
             self.checked_out_before() == if self.bitmap.is_some() {
                 Some(set_bit(self.bitmap.unwrap().observed, self.bitmap.unwrap().bit))

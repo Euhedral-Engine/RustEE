@@ -38,7 +38,7 @@ use crate::queues::verus::bounded_physical::{
     read_has_no_other_state,
 };
 #[cfg(verus_keep_ghost)]
-use crate::queues::verus::front_history::{FrontRead, classify_acquire};
+use crate::queues::verus::front_history::{FrontRead, classify_acquire, visible_front};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::sees_latest;
 use core::ptr;
@@ -52,9 +52,9 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::invariant::pointer_publication::PeekWriteTransition;
 use vstd::invariant::InvariantPredicate;
 
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use euhedral_weak_memory::thread_view::{Objective, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
 use vstd::open_atomic_invariant;
@@ -332,6 +332,12 @@ impl ByteTag {
                 proof {
                     read_has_no_other_state(key, *point, before, view@, raw, load);
                     classify_acquire(*point, before, view@, vacancy@.0, key.vacancy, front, raw, load);
+                    if load.timestamp != vacancy@.0 {
+                        ThreadView::contains_trans(view@, before, vacancy@.1);
+                        visible_front(
+                            *point, vacancy@.0, key.vacancy, front.unwrap(), vacancy@.1, view@,
+                        );
+                    }
                     receipt = FrontRead {
                         point: *point, ticket: reader@.ticket, index, word: raw, before, after: view@,
                         read: load, empty: vacancy@.0, current: front,
@@ -388,6 +394,7 @@ impl PointerTag {
             self.loc() == point.loc(),
             publication.recorded_by(*point),
             point.hist().is_max_timestamp(publication.timestamp()),
+            point.covers_writes(publication.timestamp(), view@),
             point.get_timestamp(view@) matches Some(seen) && publication.timestamp() <= seen,
             view@.contains(publication.message_view()),
         ensures *result == point.hist().value(publication.timestamp()),
@@ -399,7 +406,7 @@ impl PointerTag {
         reason = "the proof ties the history borrow to the returned word"
     )]
     pub(super) unsafe fn borrow_word_for_peek<'a>(&'a self) -> &'a *mut u8 {
-        // SAFETY: The consumer synchronized with the publication and keeps the word stable.
+        // SAFETY: The caller orders prior writes before the borrow and future writes after it.
         verus_exec_expr! { unsafe { self.atomic.borrow_word_for_peek(Tracked(point), Tracked(view), Tracked(publication)) } }
     }
 
@@ -617,6 +624,12 @@ impl PointerTag {
                 proof {
                     read_has_no_other_state(key, *point, before, view@, raw, load);
                     classify_acquire(*point, before, view@, vacancy@.0, key.vacancy, front, raw, load);
+                    if load.timestamp != vacancy@.0 {
+                        ThreadView::contains_trans(view@, before, vacancy@.1);
+                        visible_front(
+                            *point, vacancy@.0, key.vacancy, front.unwrap(), vacancy@.1, view@,
+                        );
+                    }
                     receipt = FrontRead {
                         point: *point, ticket: reader@.ticket, index, word: raw, before, after: view@,
                         read: load, empty: vacancy@.0, current: front,

@@ -202,6 +202,9 @@ impl<T, S: SpscSlotSpec<T>> SpscTakenSlot<T, S> {
         &&& self.index as int == self.ticket % slots.len() as int
         &&& self.claim.registry() == registry
         &&& self.claim.record().ticket == self.ticket
+        &&& self.seen.contains(self.claim.record().message.message)
+        &&& self.claim.ready(view)
+        &&& reader@.seen.contains(self.claim.record().message.message)
         &&& self.claim.record().cell == slots[self.index as int].link_location()
         &&& (S::spsc_vacant(slots))(self.index, self.vacancy, self.seen)
         &&& view.contains(self.seen)
@@ -303,6 +306,7 @@ impl<S: FrontWord> SpscLinkObserved<S> {
             &&& (#[trigger] self.handoff.points[i]).loc() == slots[i as int].link_location()
             &&& seen_at(self.handoff.points[i], self.after, self.handoff.empties[i])
             &&& self.after.contains(self.handoff.points[i].hist().thread_view(self.handoff.empties[i]))
+            &&& self.handoff.points[i].covers_writes(self.handoff.empties[i], self.after)
             &&& front_history(
                 self.handoff.points[i], self.handoff.empties[i], S::link_vacancy(),
                 if i == self.old_idx { Some(self.handoff.message) } else { None },
@@ -760,6 +764,7 @@ pub(super) proof fn bounded_finish_clear_ctx<R: Objective, E: Objective, V>(
         after.contains(start),
         clear.order == Ordering::Relaxed,
         sees_latest(prior_point, start, prev_stamp),
+        start.contains(prior_point.hist().thread_view(old(reader)@.claim.unwrap().stamp)),
         store_relaxed(prior_point, point, start, after, key.vacancy, clear.timestamp, clear.message_view),
         (key.vacant)(key.index(old(reader)@.ticket - 1), emptied, after),
     ensures
@@ -798,6 +803,7 @@ pub(super) proof fn bounded_take_front_ctx<R: Objective, E: Objective, V>(
         after.contains(start),
         clear.order == Ordering::Relaxed,
         sees_latest(prior_point, start, prev_stamp),
+        start.contains(prior_point.hist().thread_view(old(reader)@.claim.unwrap().stamp)),
         store_relaxed(prior_point, point, start, after, key.vacancy, clear.timestamp, clear.message_view),
     ensures
         SpscInterval::inv(SpscKey::Bounded(key), out),
@@ -843,6 +849,8 @@ pub(in crate::queues::chunk) proof fn bounded_republish_front_ctx<R: Objective, 
             FrontMessage { stamp: release.timestamp, word, message: release.message_view }),
         Some(claim.registry()) == key.registry,
         claim.record().ticket == old(reader)@.ticket - 1,
+        old(reader)@.seen.contains(claim.record().message.message),
+        claim.ready(start),
         claim.record().cell == key.window.cells[key.index(old(reader)@.ticket - 1) as int],
         (key.same_item)(claim.record().payload, right),
     ensures
@@ -883,6 +891,7 @@ spec fn tagged_handoff_entry<T>(
     &&& seen_at(pts[i], seen, empties[i])
     &&& pts[i].hist().contains_timestamp(empties[i])
     &&& seen.contains(pts[i].hist().thread_view(empties[i]))
+    &&& pts[i].covers_writes(empties[i], seen)
     &&& front_history(pts[i], empties[i], EMPTY, None)
 }
 
@@ -966,6 +975,7 @@ pub(super) proof fn tagged_handoff_to_but<T>(
             &&& seen_at(handoff.points[i], handoff.consumer, handoff.empties[i])
             &&& handoff.points[i].hist().contains_timestamp(handoff.empties[i])
             &&& handoff.consumer.contains(handoff.points[i].hist().thread_view(handoff.empties[i]))
+            &&& handoff.points[i].covers_writes(handoff.empties[i], handoff.consumer)
             &&& front_history(
                 handoff.points[i], handoff.empties[i], EMPTY,
                 if i == link { Some(handoff.message) } else { None },
@@ -992,6 +1002,7 @@ pub(super) proof fn tagged_handoff_to_but<T>(
         super::super::tagged_allocation::tagged_vacancy_later(slots, i, rest[i], handoff.consumer, seen@);
         points[i].get_timestamp_monotonic(seen@, handoff.consumer);
         ThreadView::contains_trans(seen@, handoff.consumer, points[i].hist().thread_view(empties[i]));
+        points[i].covers_later(empties[i], handoff.consumer, seen@);
     };
     let tracked map = collect_tagged_handoff(slots, link, slots.len(), rest, points, empties, seen);
     let tracked init = assemble_tagged_but(slots, map, seen, link);
@@ -1022,6 +1033,7 @@ pub(super) proof fn tagged_mp_rest_to_but<T>(
             &&& (#[trigger] points[i]).loc() == slots[i as int].state.loc()
             &&& seen_at(points[i], floor, empties[i])
             &&& floor.contains(points[i].hist().thread_view(empties[i]))
+            &&& points[i].covers_writes(empties[i], floor)
             &&& front_history(points[i], empties[i], EMPTY, None)
         },
     ensures
@@ -1037,6 +1049,7 @@ pub(super) proof fn tagged_mp_rest_to_but<T>(
         super::super::tagged_allocation::tagged_vacancy_later(slots, i, rest[i], floor, seen@);
         points[i].get_timestamp_monotonic(seen@, floor);
         ThreadView::contains_trans(seen@, floor, points[i].hist().thread_view(empties[i]));
+        points[i].covers_later(empties[i], floor, seen@);
     };
     let tracked map = collect_tagged_handoff(slots, link, slots.len(), rest, points, empties, seen);
     assemble_tagged_but(slots, map, seen, link)
@@ -1056,6 +1069,7 @@ spec fn compact_handoff_entry<T: CompactPointer>(
     &&& seen_at(pts[i], seen, empties[i])
     &&& pts[i].hist().contains_timestamp(empties[i])
     &&& seen.contains(pts[i].hist().thread_view(empties[i]))
+    &&& pts[i].covers_writes(empties[i], seen)
     &&& front_history(pts[i], empties[i], ptr::null_mut::<u8>(), None)
 }
 
@@ -1126,6 +1140,7 @@ pub(super) proof fn compact_handoff_to_but<T: CompactPointer>(
             &&& seen_at(handoff.points[i], handoff.consumer, handoff.empties[i])
             &&& handoff.points[i].hist().contains_timestamp(handoff.empties[i])
             &&& handoff.consumer.contains(handoff.points[i].hist().thread_view(handoff.empties[i]))
+            &&& handoff.points[i].covers_writes(handoff.empties[i], handoff.consumer)
             &&& front_history(
                 handoff.points[i], handoff.empties[i], ptr::null_mut::<u8>(),
                 if i == link { Some(handoff.message) } else { None },
@@ -1148,6 +1163,7 @@ pub(super) proof fn compact_handoff_to_but<T: CompactPointer>(
         assert(points[i] == orig_pts[i]);
         points[i].get_timestamp_monotonic(seen@, handoff.consumer);
         ThreadView::contains_trans(seen@, handoff.consumer, points[i].hist().thread_view(empties[i]));
+        points[i].covers_later(empties[i], handoff.consumer, seen@);
     };
     let tracked map = collect_compact_handoff(slots, link, slots.len(), points, empties, seen);
     let tracked init = assemble_compact_but(slots, map, seen, link);
@@ -1173,6 +1189,7 @@ pub(super) proof fn compact_mp_rest_to_but<T: CompactPointer>(
             &&& (#[trigger] points[i]).loc() == slots[i as int].ptr.loc()
             &&& seen_at(points[i], floor, empties[i])
             &&& floor.contains(points[i].hist().thread_view(empties[i]))
+            &&& points[i].covers_writes(empties[i], floor)
             &&& front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
         },
     ensures
@@ -1186,6 +1203,7 @@ pub(super) proof fn compact_mp_rest_to_but<T: CompactPointer>(
         assert(empties.contains_key(i));
         points[i].get_timestamp_monotonic(seen@, floor);
         ThreadView::contains_trans(seen@, floor, points[i].hist().thread_view(empties[i]));
+        points[i].covers_later(empties[i], floor, seen@);
     };
     let tracked map = collect_compact_handoff(slots, link, slots.len(), points, empties, seen);
     assemble_compact_but(slots, map, seen, link)
@@ -1601,6 +1619,8 @@ pub(in crate::queues::chunk) proof fn close_spsc_take_poll<R: Objective, E: Obje
         after.contains(start),
         clear.order == Ordering::Relaxed,
         sees_latest(front_point, front_seen, prev_stamp),
+        prev_stamp == old(reader)@.claim.unwrap().stamp,
+        front_seen.contains(front_point.hist().thread_view(prev_stamp)),
         match skey {
             SpscKey::Bounded(bkey) => {
                 &&& ctx.growing.is_none()
@@ -1669,6 +1689,7 @@ pub(in crate::queues::chunk) proof fn close_spsc_take_poll<R: Objective, E: Obje
             SpscKey::Growing(_) => { assert(false); arbitrary() }
         };
         prior_point@.get_timestamp_monotonic(start, front_seen);
+        ThreadView::contains_trans(start, front_seen, front_point.hist().thread_view(prev_stamp));
         bounded_finish_clear_ctx(
             bkey, bctx, point, prior_point@, vac, clear, start, after, prev_stamp, reader,
         )
@@ -1712,6 +1733,8 @@ pub(in crate::queues::chunk) proof fn close_spsc_take_transfer<R: Objective, E: 
         after.contains(start),
         clear.order == Ordering::Relaxed,
         sees_latest(front_point, front_seen, prev_stamp),
+        prev_stamp == old(reader)@.claim.unwrap().stamp,
+        front_seen.contains(front_point.hist().thread_view(prev_stamp)),
         match skey {
             SpscKey::Bounded(bkey) => {
                 &&& ctx.growing.is_none()
@@ -1777,6 +1800,7 @@ pub(in crate::queues::chunk) proof fn close_spsc_take_transfer<R: Objective, E: 
             SpscKey::Growing(_) => { assert(false); arbitrary() }
         };
         prior_point@.get_timestamp_monotonic(start, front_seen);
+        ThreadView::contains_trans(start, front_seen, front_point.hist().thread_view(prev_stamp));
         let tracked spsc = bounded_take_front_ctx(
             bkey, bctx, point, prior_point@, clear, start, after, prev_stamp, reader,
         );

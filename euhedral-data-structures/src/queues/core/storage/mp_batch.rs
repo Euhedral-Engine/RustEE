@@ -73,8 +73,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         proof_decl! {
             publication(event, request, item, before, seen@);
             ThreadView::contains_refl(seen@);
-            assert(plan.published(i, event, seen@));
             ThreadView::contains_trans(seen@, before, plan.granted);
+            assert(plan.published(i, event, seen@));
             assert forall |k: int| #[trigger] events.contains_key(k) implies plan.published(k, events[k], seen@) by {
                 ThreadView::contains_trans(seen@, before, events[k].auth.0.1@.4);
             };
@@ -115,6 +115,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& authenticated::<T, S, Chunk<T, S>>(Some(shared.constant()), receipts@[i], batch.1@, p,
                     batch.4[p].0.right().mark.id(), old(drain).incoming()[i], receipts@[i].auth.0.1@.4)
                 &&& final(seen)@.contains(receipts@[i].auth.0.1@.4)
+                &&& receipts@[i].auth.0.1@.4.contains(old(seen)@)
             },
     )]
     pub(in crate::queues) unsafe fn mp_publish_batch<'a>(

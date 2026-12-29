@@ -2,6 +2,7 @@
 //! Verified bounded multi-producer queue boundary for the object pools.
 
 use crate::queues::{BoundedMpQueueAccess, Consumer, Multi, Producer, Queue, Role, Single};
+use crate::queues::{Checkout, McIdle, QueueWrite, Retired};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -12,7 +13,7 @@ use crate::collections::vec_support::allocated_capacity;
 #[cfg(verus_keep_ghost)]
 use crate::queues::consumer_claim_namespace;
 #[cfg(verus_keep_ghost)]
-use crate::queues::ownership::{QueueAuthority, Window};
+use crate::queues::ownership::{QueueAuthority, QueueEvent, QueueHistory, Window};
 #[cfg(verus_keep_ghost)]
 use crate::queues::pool_types::EmptyFrontRead;
 pub(super) use crate::queues::pool_types::{
@@ -20,6 +21,10 @@ pub(super) use crate::queues::pool_types::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::{MAX_SIZE, rounded_slots};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::resource::Loc;
 use vstd::tokens::InstanceId;
 
@@ -75,7 +80,17 @@ impl<T> QueueAccess<T> {
     }
 
     pub(super) closed spec fn matches_consumer<C: Role>(&self, consumer: &Consumer<T, C>) -> bool {
-        self.shared@@.matches_consumer(consumer)
+        self.shared@@.matches_consumer(consumer) && (C::MULTI || consumer.permits_shared(None))
+    }
+
+    pub(super) proof fn locate(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked sent: &Reservation<T>, item: Occurrence<T>,
+    ) -> (snapshot: (Window<T>, QueueEvent, QueueHistory<T>))
+        requires sent.transfers(self.ledger_id(), self.id(), self.capacity(), item),
+        ensures sent.located(snapshot, item),
+        opens_invariants [self.namespace()]
+    {
+        self.shared.borrow().borrow().locate(credit, sent, item)
     }
 
     pub(super) closed spec fn witnesses_empty_front(
@@ -143,50 +158,70 @@ pub ghost struct SharedClear<T> {
 }
 
 #[allow(clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
-type ObservedOffer<T> = (Result<(), T>, Ghost<OfferObservation<T>>, Tracked<Option<OwnsOccurrence<T>>>);
+type ObservedOffer<T> = (Result<(), T>, Ghost<OfferObservation<T>>, Tracked<Option<OwnsOccurrence<T>>>, Tracked<Option<Reservation<T>>>);
 #[allow(clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
-type ObservedPoll<T> = (Option<T>, Ghost<Option<ReadBatch<T>>>, Tracked<Option<OwnsOccurrence<T>>>);
+type ObservedPoll<T> = (Option<T>, Ghost<Option<ReadBatch<T>>>, Tracked<Option<OwnsOccurrence<T>>>, Tracked<Option<McIdle>>);
 #[allow(clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
-type ObservedClear<T> = (bool, Ghost<SharedClear<T>>, Ghost<Option<ReadBatch<T>>>);
+type ObservedClear<T> = (bool, Ghost<SharedClear<T>>, Ghost<Option<ReadBatch<T>>>, Tracked<Seq<Retired<T>>>);
 #[allow(clippy::type_complexity, reason = "ghost receipts erase from native Rust")]
 type BoundedRoles<T, C> = (Consumer<T, C>, Producer<T, Multi>, QueueAccess<T>, Tracked<QueueFresh>);
 
+} // verus!
+
 #[inline]
-pub(super) fn bounded_pair<T, C: Role>(capacity: usize, Ghost(namespace): Ghost<int>)
-    -> ((consumer, producer, access, fresh): BoundedRoles<T, C>)
-    requires 1 <= capacity <= MAX_CAPACITY, capacity == rounded_slots(capacity as u64),
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(reserve): Ghost<bool> -> issued: Tracked<Option<McIdle>>
+    requires 1 <= capacity <= MAX_CAPACITY, capacity == rounded_slots(capacity as u64), reserve ==> C::MULTI,
     ensures
-        consumer_id(consumer) == producer_id(producer),
-        access.id() == producer_id(producer),
-        access.capacity() == capacity,
-        access.namespace() == namespace,
-        access.matches_producer(&producer),
-        access.matches_consumer(&consumer),
-        fresh@.id() == access.credential(),
-{
-    proof {
+        consumer_id(out.0) == producer_id(out.1),
+        out.2.id() == producer_id(out.1),
+        out.2.capacity() == capacity,
+        out.2.namespace() == namespace@,
+        out.2.matches_producer(&out.1),
+        out.2.matches_consumer(&out.0),
+        out.3@.id() == out.2.credential(),
+        !C::MULTI ==> out.0.bounded_ticket() == 0,
+        out.0.permits_shared(None) == !reserve,
+        issued@.is_some() == reserve,
+        issued@ matches Some(idle) ==> out.0.reserved_consumption(idle) && idle.published() == 0,
+)]
+pub(super) fn bounded_pair<T, C: Role>(
+    capacity: usize,
+    namespace: Ghost<int>,
+) -> BoundedRoles<T, C> {
+    proof! {
         assert(MAX_CAPACITY < MAX_SIZE) by (compute);
     }
-    let (consumer, producer, shared, fresh) =
-        Queue::<T, Multi, C>::bounded_mp_pair(capacity, Ghost(namespace));
+    proof_decl! { let tracked idle; }
+    let (consumer, producer, shared, fresh) = {
+        proof_with! { Ghost(reserve) => Tracked(idle) }
+        Queue::<T, Multi, C>::bounded_mp_pair(capacity, namespace)
+    };
+    proof_with! { |= Tracked(idle) }
     (consumer, producer, QueueAccess { shared }, fresh)
 }
+
+verus! {
 
 #[inline]
 pub(super) fn offer<T>(
     producer: &Producer<T, Multi>,
     item: T,
     _access: &QueueAccess<T>,
-    Tracked(shared): Tracked<&QueueShared>,
+    Tracked(shared): Tracked<&mut QueueWrite>,
     Tracked(owned): Tracked<OwnsOccurrence<T>>,
-) -> ((result, observed, remaining): ObservedOffer<T>)
+) -> ((result, observed, remaining, accepted): ObservedOffer<T>)
     requires
         _access.matches_producer(producer),
         _access.id() == producer_id(*producer),
-        shared.id() == _access.credential(),
+        old(shared).id() == _access.credential(), old(shared).ready(),
         owned.occurrence().value == item,
     ensures
         observed@.producer == *producer,
+        accepted@ == observed@.transfer,
+        accepted@ matches Some(sent) ==> owned.precedes(_access.ledger_id(), sent.before.tail() as int),
+        old(shared).offered(final(shared), _access.capacity(), accepted@),
         observed@.ledger == _access.ledger_id(),
         observed@.accounts_for(_access.id(), _access.capacity(), owned.occurrence(), result),
         result.is_err() == remaining@.is_some(),
@@ -194,7 +229,7 @@ pub(super) fn offer<T>(
     opens_invariants [_access.namespace()]
     no_unwind
 {
-    let (result, Ghost(transfer), Ghost(refused), remaining) = producer.offer_bounded_tagged(
+    let (result, Tracked(transfer), Ghost(refused), remaining) = producer.offer_bounded_tagged(
         item, Tracked(_access.shared.borrow().borrow()), Tracked(shared), Tracked(owned),
     );
     let ghost observed = OfferObservation {
@@ -205,7 +240,7 @@ pub(super) fn offer<T>(
         transfer,
         refused,
     };
-    (result, Ghost(observed), remaining)
+    (result, Ghost(observed), remaining, Tracked(transfer))
 }
 
 #[inline]
@@ -230,6 +265,11 @@ pub(super) fn refill<T>(
         removed@.observes(_access.id(), _access.capacity(), limit as nat),
         final(buffer)@ == old(buffer)@ + removed@.items().map_values(|item: Occurrence<T>| item.value),
         owned@.map_values(|item: OwnsOccurrence<T>| item.occurrence()) == removed@.items(),
+        removed@.released(owned@),
+        removed@.entered.head == old(consumer).bounded_ticket(),
+        final(consumer).bounded_ticket() == old(consumer).bounded_ticket() + removed@.steps.len(),
+        removed@.steps.len() > 0 ==> read.within_tail(final(consumer).bounded_ticket()),
+        removed@.steps.len() < limit as nat ==> read.exhausted(final(consumer).bounded_ticket()),
         removed@.steps.len() < limit as nat ==> exists|empty_read: EmptyFrontRead<u8>|
             #[trigger] _access.witnesses_empty_front(empty_read, removed@.stopped),
     opens_invariants [_access.namespace()]
@@ -251,34 +291,48 @@ pub(super) fn poll<T>(
     consumer: &Consumer<T, Multi>,
     _access: &QueueAccess<T>,
     Tracked(read): Tracked<QueueRead<'_>>,
-) -> ((item, observed, owned): ObservedPoll<T>)
+    Tracked(extra): Tracked<Option<&Checkout>>,
+    Tracked(idle): Tracked<Option<McIdle>>,
+) -> ((item, observed, owned, next_idle): ObservedPoll<T>)
     requires
+        idle.is_none() ==> consumer.permits_shared(extra),
+        idle matches Some(token) ==> consumer.reserved_consumption(token),
         read.id() == _access.credential(),
         _access.matches_consumer(consumer),
         _access.id() == consumer_id(*consumer),
     ensures
         read is Fresh ==> item.is_none(),
+        next_idle@.is_some() == idle.is_some(),
+        idle matches Some(token) ==> observed@.is_some()
+            && consumer.reserved_consumption(next_idle@.unwrap())
+            && observed@.unwrap().entered.head == token.published()
+            && next_idle@.unwrap().published() == token.published() + observed@.unwrap().steps.len()
+            && (item.is_none() ==> read.exhausted(token.published()))
+            && (item.is_some() ==> read.within_tail(token.published() + 1)),
         observed@ matches Some(batch) ==> batch.ledger == _access.ledger_id(),
         observed@ is None ==> item is None,
         observed@ matches Some(batch) ==> batch.observes(_access.id(), _access.capacity(), 1)
             && batch.items().len() == item.is_some() as nat,
         owned@.is_some() == item.is_some(),
         item matches Some(value) ==> owned@.unwrap().occurrence().value == value
-            && observed@.unwrap().items()[0] == owned@.unwrap().occurrence(),
+            && observed@.unwrap().items()[0] == owned@.unwrap().occurrence()
+            && owned@.unwrap().removed_at(_access.ledger_id(), observed@.unwrap().steps[0].before.head),
         observed@ is Some && item is None ==> exists|empty_read: EmptyFrontRead<u8>|
             #[trigger] _access.witnesses_empty_front(empty_read, observed@.unwrap().stopped),
     opens_invariants [_access.namespace(), consumer_claim_namespace()]
     no_unwind
 {
-    let (item, observed, owned, Ghost(empty_read)) = consumer.poll_bounded_tagged(
-        Tracked(_access.shared.borrow().borrow()), Tracked(read),
+    let tracked mut current = ViewSeen::new();
+    let (item, observed, owned, Ghost(empty_read), next_idle) = consumer.poll_bounded_tagged(
+        Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(extra),
+        Tracked(&mut current), Tracked(idle),
     );
     proof {
         if let Some(witness) = empty_read {
             assert(_access.witnesses_empty_front(witness, observed@.unwrap().stopped));
         }
     }
-    (item, observed, owned)
+    (item, observed, owned, next_idle)
 }
 
 #[inline]
@@ -286,7 +340,7 @@ pub(super) fn clear_single<T>(
     consumer: &mut Consumer<T, Single>,
     _access: &QueueAccess<T>,
     Tracked(read): Tracked<QueueRead<'_>>,
-) -> (observed: Ghost<ReadBatch<T>>)
+) -> ((observed, retired): (Ghost<ReadBatch<T>>, Tracked<Seq<Retired<T>>>))
     requires
         read.id() == _access.credential(),
         _access.matches_consumer(old(consumer)),
@@ -297,17 +351,21 @@ pub(super) fn clear_single<T>(
         consumer_id(*final(consumer)) == consumer_id(*old(consumer)),
         _access.matches_consumer(final(consumer)),
         observed@.observes(_access.id(), _access.capacity(), observed@.steps.len() + 1),
+        observed@.disposed(retired@),
+        observed@.entered.head == old(consumer).bounded_ticket(),
+        final(consumer).bounded_ticket() == old(consumer).bounded_ticket() + observed@.steps.len(),
+        read.exhausted(final(consumer).bounded_ticket()),
         exists|empty_read: EmptyFrontRead<u8>|
             #[trigger] _access.witnesses_empty_front(empty_read, observed@.stopped),
     opens_invariants any
 {
-    let (observed, Ghost(empty_read)) = consumer.clear_bounded(
+    let (observed, Ghost(empty_read), retired) = consumer.clear_bounded(
         Tracked(_access.shared.borrow().borrow()), Tracked(read),
     );
     proof {
         assert(_access.witnesses_empty_front(empty_read, observed@.stopped));
     }
-    observed
+    (observed, retired)
 }
 
 #[inline]
@@ -315,8 +373,10 @@ pub(super) fn clear_shared_batch<T>(
     consumer: &Consumer<T, Multi>,
     _access: &QueueAccess<T>,
     Tracked(read): Tracked<QueueRead<'_>>,
-) -> ((cleared, observed, batch): ObservedClear<T>)
+    Tracked(extra): Tracked<Option<&Checkout>>,
+) -> ((cleared, observed, batch, retired): ObservedClear<T>)
     requires
+        consumer.permits_shared(extra),
         read.id() == _access.credential(),
         _access.matches_consumer(consumer),
         _access.id() == consumer_id(*consumer),
@@ -328,13 +388,15 @@ pub(super) fn clear_shared_batch<T>(
         cleared ==> observed@.discarded == seq![*consumer] && observed@.released == seq![*consumer],
         !cleared ==> observed@.discarded.len() == 0 && observed@.released.len() == 0,
         batch@.is_some() == cleared,
+        batch@ matches Some(trace) ==> trace.disposed(retired@),
+        !cleared ==> retired@.len() == 0,
         batch@ matches Some(read) ==> read.observes(_access.id(), _access.capacity(), read.steps.len() + 1),
         batch@ matches Some(read) ==> exists|empty_read: EmptyFrontRead<u8>|
             #[trigger] _access.witnesses_empty_front(empty_read, read.stopped),
     opens_invariants any
 {
-    let (cleared, batch, Ghost(empty_read)) = consumer.clear_bounded_single(
-        Tracked(_access.shared.borrow().borrow()), Tracked(read),
+    let (cleared, batch, Ghost(empty_read), retired) = consumer.clear_bounded_single(
+        Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(extra),
     );
     let ghost observed = SharedClear {
         queue: consumer_id(*consumer),
@@ -347,7 +409,7 @@ pub(super) fn clear_shared_batch<T>(
             assert(_access.witnesses_empty_front(witness, batch@.unwrap().stopped));
         }
     }
-    (cleared, Ghost(observed), batch)
+    (cleared, Ghost(observed), batch, retired)
 }
 
 } // verus!

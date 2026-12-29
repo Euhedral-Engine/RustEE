@@ -70,6 +70,7 @@ impl ByteTag {
             out.2@ matches Some(claim) ==> {
                 &&& Some(claim.registry()) == shared.constant().registry
                 &&& claim.record().ticket == out.1@.ticket
+                &&& claim.ready(out.1@.publication.unwrap().message)
                 &&& claim.record().message == out.1@.publication.unwrap()
                 &&& claim.record().cell == out.1@.point.loc()
                 &&& claim.record().payload == out.0@.unwrap()
@@ -171,6 +172,7 @@ impl PointerTag {
             out.2@ matches Some(claim) ==> {
                 &&& Some(claim.registry()) == shared.constant().registry
                 &&& claim.record().ticket == out.1@.ticket
+                &&& claim.ready(out.1@.publication.unwrap().message)
                 &&& claim.record().message == out.1@.publication.unwrap()
                 &&& claim.record().cell == out.1@.point.loc()
                 &&& claim.record().payload == out.0@.unwrap()

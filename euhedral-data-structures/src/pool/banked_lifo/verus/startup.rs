@@ -261,6 +261,7 @@ impl BankedLifo {
 
     pub(in crate::pool) proof fn slot_actor_catalog(tracked &self) -> (tracked catalog: &SlotActorCatalog)
         ensures catalog.id() == self.slot_actor_id(), catalog.capacity() == self.slot_actor_capacity(),
+            catalog.head_count() == self.slot_head_count(),
     {
         self.slot_actors.borrow()
     }
@@ -286,6 +287,7 @@ impl BankedLifo {
     pub(in crate::pool) closed spec fn epoch_storage_started(&self, ready: BankedReady) -> bool {
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == self.epochs@.len() < FIRST_EPOCH
         &&& self.free_epochs.anchor_budget().is_some()
+        &&& self.free_epochs.claim_catalog() == self.slot_actor_id()
         &&& (self.free_epochs.anchor_budget().unwrap().0, self.free_epochs.anchor_budget().unwrap().1)
             == (self.backing_budget(), self.epochs@.len() as int)
         &&& self.free_epochs.inventory_namespace() > self.backing_namespace()
@@ -317,6 +319,13 @@ impl BankedLifo {
         &&& ready.direct_charge_range() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
     }
 
+    pub(in crate::pool::banked_lifo) proof fn record_quota(&self, ready: BankedReady)
+        requires self.record_allocation_shape(), self.epoch_storage_started(ready),
+        ensures self.quota_layout(self.capacity()),
+    {
+        self.project_quota_layout(self.capacity());
+    }
+
     pub(in crate::pool::banked_lifo) proof fn storage_quota(&self, ready: BankedReady)
         requires self.storage_ready(ready),
         ensures self.quota_layout(self.capacity()),
@@ -326,13 +335,16 @@ impl BankedLifo {
 
     pub(in crate::pool::banked_lifo) proof fn push_source<'a>(
         tracked &'a self, head: &LifoHead, ready: BankedReady, tracked roster: &'a RosterInvariant,
-        tracked actor: &'a SlotActor, link_ns: int, view: ThreadView,
+        tracked actor: Option<&'a SlotActor>, link_ns: int, view: ThreadView,
     ) -> (tracked source: CensusSource<'a>)
         requires
-            head.uses(self, link_ns), head.record_operations_ready(self, ready), self.storage_ready(ready),
-            head.census_ready(self, *roster), actor.instance_id() == self.slot_actor_id(), actor.value().can_sponsor_record(),
+            head.uses(self, link_ns), head.record_operations_ready(self, ready), self.epoch_storage_started(ready),
+            self.owns_debt_registry(),
+            head.census_ready(self, *roster), actor.is_some() ==> actor.unwrap().instance_id() == self.slot_actor_id()
+                && actor.unwrap().value().can_sponsor_record(),
         ensures
-            source.authority_visible(view), source.candidate == Some(actor),
+            source.authority_visible(view), source.candidate == actor,
+            source.history.is_none(), source.floor.is_none(), source.previous_scan.is_none(), source.winner.is_none(), source.backing.namespace() == self.backing_namespace(),
             *source.records == self.free_records, *source.epochs == self.free_epochs,
             source.registered(self.free_records.start_id(), self.free_epochs.keys(), self.slot_actor_id(),
                 self.capacity(), head.cohort_namespace(), self.backing_id(), self.debt_id()),
@@ -343,8 +355,8 @@ impl BankedLifo {
         CensusSource {
             records: &self.free_records, epochs: &self.free_epochs, roster,
             backing: self.allocator_backing(), debts: self.allocator_debts(),
-            candidate: Some(actor), sponsor: None, survivor: None, history: None, completed: None,
-            holder: None, raw: None, rejected: None, proposal: None, payment: None,
+            candidate: actor, sponsor: None, survivor: None, history: None, floor: None, previous_scan: None, completed: None,
+            holder: None, raw: None, rejected: None, proposal: None, payment: None, winner: None,
         }
     }
 
@@ -472,6 +484,11 @@ impl BankedLifo {
         self.free_epochs.registered_key(id);
     }
 
+    pub(in crate::pool::banked_lifo) proof fn epoch_catalog(&self, ready: BankedReady)
+        requires self.epoch_storage_started(ready),
+        ensures self.free_epochs.claim_catalog() == self.slot_actor_id(), self.slot_actor_capacity() == self.capacity(),
+    {}
+
     pub(in crate::pool::banked_lifo) proof fn epoch_allocation_range(&self, ready: BankedReady)
         requires self.epoch_storage_started(ready),
         ensures self.free_epochs.wf(), self.free_epochs.started(ready.epoch_registration().0),
@@ -551,6 +568,7 @@ impl BankedLifo {
         &&& self.owns_debt_registry()
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
         &&& self.free_epochs.anchor_budget().is_some()
+        &&& self.free_epochs.claim_catalog() == self.slot_actor_id()
         &&& (self.free_epochs.anchor_budget().unwrap().0, self.free_epochs.anchor_budget().unwrap().1)
             == (initial.charges.instance_id(), epoch_count)
         &&& self.free_epochs.inventory_namespace() == epoch_inventory_namespace(record_ns, epoch_ns)
@@ -616,7 +634,7 @@ impl BankedLifo {
         &&& self.free_epochs.keys()[id as nat] == key
         &&& started.vacancy.ready_at(key, started.claimed)
         &&& started.revision.instance_id() == self.free_epochs.inventory_id()
-        &&& revision.valid() && started.revision.key() == revision.revision
+        &&& revision.valid() && revision.counted() && started.revision.key() == revision.revision
         &&& started.bit.occupation_id().birth == revision.revision
         &&& revision.changed_birth == Some(started.bit.occupation_id().birth)
         &&& revision.occupied.contains(id as nat) && revision.change.is_some()

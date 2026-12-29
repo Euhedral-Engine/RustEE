@@ -14,7 +14,6 @@ use vstd::prelude::*;
 use super::super::multi_producer::ResizeClaim;
 use super::TicketEvidence;
 use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents};
-use crate::queues::verus::ticket_period::same_position_before_recurrence;
 
 verus! {
 
@@ -216,8 +215,11 @@ impl MpEpochHistory {
     )
         requires
             old(self).valid(prior),
-            receipt.recorded(prior, seen), old(self).before_recurrence(receipt.observation().stamp),
-            old(self).positions()[receipt.observation().stamp] < position,
+            receipt.recorded(prior, seen),
+            old(self).positions().contains_key(event.load_timestamp),
+            // Insert immediately after the matched write, even if the sampled
+            // epoch was an earlier occurrence of the same counter value.
+            old(self).positions()[event.load_timestamp] < position,
             old(self).renewal_fits(prior, seen, receipt.observation().ticket, position),
             prior.hist().get_value(event.load_timestamp) == Some(receipt.observation().ticket),
             prior.get_timestamp(seen) matches Some(floor) && floor <= event.load_timestamp,
@@ -226,7 +228,6 @@ impl MpEpochHistory {
         ensures
             final(self).valid(after),
             old(self).positions().contains_key(event.load_timestamp),
-            old(self).positions()[event.load_timestamp] == old(self).positions()[receipt.observation().stamp],
             final(self).installed() == old(self).installed(),
             final(self).tip() == if old(self).tip() < event.load_timestamp + 1 {
                 event.load_timestamp + 1
@@ -241,13 +242,6 @@ impl MpEpochHistory {
         assert(prior.hist().contains_timestamp(read));
         assert(positions.contains_key(read));
         assert(observed.stamp <= read <= tip);
-        if observed.stamp < read {
-            if read < tip {
-                assert(positions[read] <= positions[tip]);
-            }
-            assert(0 <= positions[read] - positions[observed.stamp] < TICKET_PERIOD);
-            same_position_before_recurrence(observed.ticket, positions[observed.stamp], positions[read]);
-        }
         if self.installed <= read {
             if write <= tip {
                 assert(prior.hist().contains_timestamp(write));

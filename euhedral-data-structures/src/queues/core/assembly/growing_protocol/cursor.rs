@@ -171,6 +171,28 @@ impl<T, S: SlotStorage<T>> InvariantPredicate<CursorParkKey<T, S>, CursorParkSta
 pub(in crate::queues) type CursorParkInvariant<T, S> =
     ObjectiveInvariant<CursorParkKey<T, S>, CursorParkState<T, S>, CursorParkPred>;
 
+/// The writer supplies the exact idle token for the final active chunk.
+pub(in crate::queues) proof fn withdraw_producer<T, S: SlotStorage<T>>(
+    tracked park: CursorParkInvariant<T, S>,
+    tracked token: GhostVar<Option<(ThreadView, EntryCache)>>,
+    tracked seen: ViewSeen,
+) -> (tracked cursor: ProducerCursor<T, S>)
+    requires
+        token.id() == park.constant().park_token,
+        token@ matches Some((pv, _)) && seen@.contains(pv),
+    ensures cursor.valid_for(park.constant(), seen@),
+    opens_invariants [park.namespace()]
+{
+    let key = park.constant();
+    let tracked (auth, payload) = park.into_inner();
+    auth.agree(&token);
+    let tracked wrapped = payload.tracked_unwrap();
+    let pv = wrapped.thread_view();
+    let tracked cursor = wrapped.into_inner(seen);
+    cursor.valid_later(key, pv, seen@);
+    cursor
+}
+
 /// Creates the parked-cursor invariant from a pre-allocated park token authority.
 pub(in crate::queues) proof fn new_cursor_park_with_token<T, S: SlotStorage<T>>(
     head: CellId,

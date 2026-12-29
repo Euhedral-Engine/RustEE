@@ -25,26 +25,35 @@ mask for power-of-two lengths and the Euclidean remainder after signed
 callback or atomic mutation. Verified callers establish bounds and use
 nonempty arrays for raw mapping.
 
-Every integer physical slot starts at zero. The receipt of each load on a word or a slot
-holds the word's history, which records the initial value at the word's first timestamp. A load
-returns the initial value only when a caller shows that it read that timestamp, or that the
-history holds no other timestamp. A fill visits each logical
-element once in order, and a distinct padding namespace prevents the
-fill from writing padding. The slot methods borrow from fixed storage
-and the atomic operations themselves allocate no memory. A caller's
-callback can allocate or unwind. The separate owned-update operations
-perform a relaxed load followed by a release store and require a
-single writer for the slot.
+Every integer physical slot starts at zero. A shared word records the
+initial message in its history. A later read identifies the message
+actually observed. Another writer may have changed the word.
+
+For a sequence of operations with one owner, the constructor can instead
+issue an exclusive proof permission for each physical word. The atomic
+invariant ties its timestamp and value to the newest message. An operation
+must present that permission and a thread view covering its timestamp.
+A load can observe nothing earlier, and no later message exists. A store
+or successful exchange advances the permission. A failed exchange keeps
+it unchanged. These choices and permissions erase before execution.
+
+The [scalar caller](../../tests/unit/atomics/ordered_words.rs) derives
+the returned values after construction, release, a mismatched comparison,
+a successful replacement, and arithmetic across both signed endpoints.
+A [physical array caller](../../tests/unit/atomics/ordered_arrays.rs)
+writes a marker into padding, fills two logical elements, then increments
+one of them. It recovers the marker, the wrapped value, and the unchanged
+neighbor from the actual array. The fill trace covers one store per
+logical element in order. The prefix proof preserves permissions for
+padding and every logical element still to visit.
+
+The slot methods borrow fixed storage. Atomic operations allocate no
+memory themselves. A caller's callback can allocate or unwind. The owned
+updates use a relaxed load followed by a release store. Their native
+single-writer requirement remains the caller's responsibility.
 
 The proofs use the [weak-memory layer](../../../euhedral-weak-memory/PROOFS.md)
-and the proven [cache-padding wrapper](../../src/atomics/padding.rs)
-(`new`, `Deref`, `DerefMut`, `Default`, and `padded_inner`). The atomics return
-proof receipts recording their actual native orderings, with witness types and
-spec predicates re-exported from [`atomics`](../../src/atomics/mod.rs) for
-external verified callers. The weak-memory model
-explains the acquire and release consequences of sequentially consistent
-operations. The [scalar tests](../../tests/padded_atomic_long.rs) and
-[array tests](../../tests/padded_atomic_long_array.rs) exercise the plain Rust
-entry points and matching results. Tests for both arrays exercise writes
-to physical padding across fills, including signed zero and a NaN payload
-in the floating-point array.
+and [cache padding](../../src/atomics/padding.rs). Verified callers import
+the receipt types and predicates from [atomics](../../src/atomics/mod.rs).
+The receipts record native orderings. The memory model uses the acquire
+and release consequences of sequential consistency.

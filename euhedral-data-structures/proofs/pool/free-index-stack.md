@@ -67,20 +67,19 @@ census. The caller's view covers inline epoch initialization. Those
 rights remain available after a call.
 
 Each constructor also issues one [private access permission](../../src/pool/free_index_stack/verus/access.rs)
-paired with the head's private roster count. Each word invariant holds the
-matching token for that word's current bits, and the actor catalog tracks
-the private head count alongside parked actors. Checkout and return advance
-both tokens in lockstep so the head count plus the checked-out bit count
-equals the stack capacity throughout the private phase. In the private phase:
+paired with the head's ordered roster. A set bit holds the unique link
+permission for that index. The selector holds the links in the chain, so
+none of those indices can have a set bit. The private order contains each
+available index exactly once. Its length plus the number checked out
+equals the capacity.
 
-- A valid first push succeeds on an empty stack and fails on a full stack.
-- A first pop returns `None` on an empty stack or a zero-capacity stack, and
-  returns `Some(idx)` with `idx < capacity` on an initially full stack with
-  positive capacity or after a successful push, including indices across
-  word boundaries (`>= 64`).
-- Pushing a single index onto an empty stack causes the next pop to return
-  that exact index, setting its checkout bit and enabling reuse on the next
-  push while refusing an immediate duplicate push.
+- An initially full stack yields indices in ascending order starting with
+  zero. An empty stack, including one with zero capacity, yields `None`.
+- An in-range push succeeds exactly when the index is checked out. The
+  head update puts that index first and preserves the previous order
+  behind it. A refused push leaves the order unchanged.
+- A successful pop returns the first index, preserves the order of the
+  remaining indices, and makes the returned index available for reuse.
 
 The owner can surrender the private permission immediately or after
 private calls via `FreeIndexAccess::share`. This transitions both the bitmap
@@ -129,14 +128,29 @@ publication before push returns.
 [Checked clients](../../tests/unit/pool/free_index_stack/public_clients.rs)
 and [dispatch checks](../../tests/unit/pool/free_index_stack/dispatch.rs)
 start strictly from the public constructors with no private internal knowledge
-and verify private empty/full pop, cross-word-boundary push/pop/reuse,
-private-to-shared transition, shared intervening-checkout derivation from two
-distinct returns, derived duplicate refusal without assuming
+and verify the first pop from empty and full stacks, LIFO order across
+bitmap words,
+a fresh return followed by immediate duplicate refusal, successful checkout
+and reuse of that index, and the private-to-shared transition. The shared
+client makes an actual checkout attempt between its two returns and derives
+the intervening history witness when both returns succeed. Further checks
+cover duplicate refusal without assuming
 `no_checkout_between` (for both adjacent timestamps and intervening same-word
 operations on another index), and distinct checkout timestamps across shared
 pops.
 
-Remaining gaps: system-wide lock-free progress remains a separate obligation.
+The public push receipt projects its cohort retries, selector edits,
+initial occupied records and new claims. Each retry is covered by
+a selector edit, a possible return from the starting inventory or one
+of the two changes enabled by a new claim. A duplicate refusal has
+zero publication retries. The [system bound](banked-lifo-progress.md)
+relates cohort retries to returned banked operations given complete
+execution prefixes. The proof client checks a successful push and
+positive pop together. A clear omission flag implies the two-call
+bound. A set flag identifies an unmatched event in the checked retry
+prefixes or retained inventory snapshots. Other interference can go
+unflagged. Two private empty pops establish the bound with the flag
+clear. An individual producer can lose every race.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent

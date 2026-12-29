@@ -3,8 +3,9 @@
 
 use super::queue::role_types::single_requires_exclusive_ownership;
 use super::queue_utils::MAX_SIZE;
-use super::{CompactPointer, PointerSpscQueue, SpscQueue};
+use super::{CompactPointer, PointerSpscQueue, Producer, Single, SpscQueue, TaggedSlot};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
 #[verus_verify]
@@ -15,7 +16,7 @@ fn growing_spsc_handles_offer_and_fill_across_chunk_growth() {
         let tracked _birth;
     }
     let (queue, mut producer, _consumer) = {
-        proof_with! { => (Tracked(p_view), Tracked(_c_view), Tracked(_birth)) }
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(_c_view), Tracked(_birth), _) }
         SpscQueue::<u64>::new_with_handles(2)
     };
     proof! {
@@ -60,7 +61,10 @@ fn growing_spsc_handles_offer_and_fill_across_chunk_growth() {
     batch.push(42);
     batch.push(42);
     batch.push(99);
-    proof_decl! { let tracked fill_receipts; }
+    proof_decl! {
+        let ghost input = batch;
+        let tracked fill_receipts;
+    }
     let taken = {
         proof_with! { Tracked(&mut p_view) => Tracked(fill_receipts) }
         producer.fill(&mut batch)
@@ -68,6 +72,7 @@ fn growing_spsc_handles_offer_and_fill_across_chunk_growth() {
     proof! {
         assert(taken == 4);
         assert(batch@.len() == 0);
+        assert(Producer::<u64, Single, TaggedSlot<u64>>::preserves_capacity(input, batch));
         assert(producer.spsc_ticket() == 7);
         assert(fill_receipts.contains_key(0) && fill_receipts[0].ticket() == 3 && fill_receipts[0].item() == 10u64);
         assert(fill_receipts.contains_key(1) && fill_receipts[1].ticket() == 4 && fill_receipts[1].item() == 42u64);
@@ -86,7 +91,7 @@ fn pooled_growing_spsc_handles_fill_and_offer() {
         let tracked _birth;
     }
     let (queue, mut producer, _consumer) = {
-        proof_with! { => (Tracked(p_view), Tracked(_c_view), Tracked(_birth)) }
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(_c_view), Tracked(_birth), _) }
         SpscQueue::<u64>::with_pool_and_handles(4, 4)
     };
     proof! {
@@ -127,7 +132,7 @@ fn pooled_growing_spsc_handles_fill_and_offer() {
 fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
     proof_decl! { let tracked _birth; }
     let queue = {
-        proof_with! { => Tracked(_birth) }
+        proof_with! { Ghost(false) => (Tracked(_birth), _) }
         SpscQueue::<u64>::new(2)
     };
     proof_decl! {
@@ -138,6 +143,7 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
         proof_with! { Tracked(&mut view), Tracked(None) }
         queue.try_producer()
     };
+    proof_decl! { let tracked prior; let ghost prior_tail; let tracked handoff; }
     if first.is_some() {
         let mut producer = first.unwrap();
         proof_decl! {
@@ -152,7 +158,7 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
         let mut batch: Vec<u64> = Vec::new();
         batch.push(200);
         batch.push(200);
-        proof_decl! { let tracked r_batch; }
+        proof_decl! { let tracked mut r_batch; }
         let taken = {
             proof_with! { Tracked(&mut view) => Tracked(r_batch) }
             producer.fill(&mut batch)
@@ -164,6 +170,8 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
             assert(r_batch.contains_key(1) && r_batch[1].ticket() == t0 + 2 && r_batch[1].item() == 200u64);
             assert(producer.spsc_ticket() == t0 + 3);
             assert(producer.droppable(view@));
+            prior_tail = producer.spsc_ticket();
+            prior = Some(r_batch.tracked_remove(1));
         }
         // Release the producer handle (as Drop does) and re-acquire it from the same queue.
         proof_decl! { let ghost _rel_store; let tracked _rel_receipt; }
@@ -171,6 +179,12 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
             proof_with! { Tracked(&mut view) => (Ghost(_rel_store), Tracked(_rel_receipt)) }
             producer.release_claim();
         }
+        proof! {
+            assert(_rel_receipt.writer_end() == Some(prior_tail));
+            handoff = Some(_rel_receipt);
+        }
+    } else {
+        proof! { prior = None; prior_tail = 0int; handoff = None; }
     }
 
     let second = {
@@ -182,6 +196,19 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
         proof_decl! {
             producer.attach_spsc_from_queue(&queue, view@);
             let ghost t_next = producer.spsc_ticket();
+            let ghost direct = match &handoff {
+                Some(release) => producer.acquired_writer_from(release),
+                None => false,
+            };
+            if let Some(release) = &handoff {
+                producer.writer_handoff(release);
+                assert(direct ==> t_next == prior_tail);
+            }
+            if let Some(last) = &prior {
+                last.before_writer(&producer, create_open_invariant_credit(), view@);
+                assert(last.item() == 200u64 && last.ticket() == prior_tail - 1);
+                assert(t_next >= prior_tail);
+            }
             let tracked r_next;
         }
         let res = {
@@ -198,6 +225,9 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
         };
         proof! {
             assert(res == Ok(()) && r_next.unwrap().ticket() == t_next && r_next.unwrap().item() == 300u64);
+            assert(prior.is_some() ==> r_next.unwrap().ticket() >= prior_tail);
+            assert(direct ==> r_next.unwrap().ticket() == prior_tail);
+            assert(direct ==> more_receipts[1].ticket() == prior_tail + 2);
             assert(taken2 == 2 && more@.len() == 0);
             assert(more_receipts.contains_key(0) && more_receipts[0].ticket() == t_next + 1 && more_receipts[0].item() == 400u64);
             assert(more_receipts.contains_key(1) && more_receipts[1].ticket() == t_next + 2 && more_receipts[1].item() == 500u64);
@@ -214,8 +244,8 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         let tracked _c_view;
         let tracked _start;
     }
-    let (queue, mut producer, _consumer) = {
-        proof_with! { => (Tracked(p_view), Tracked(_c_view), Tracked(_start)) }
+    let (queue, mut producer, consumer) = {
+        proof_with! { Ghost(false) => (Tracked(p_view), Tracked(_c_view), Tracked(_start), _) }
         SpscQueue::<u64>::bounded_with_handles(3)
     };
     proof! {
@@ -225,22 +255,22 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         assert(producer.spsc_ticket() == 0);
     }
 
-    proof_decl! { let tracked r0; }
+    proof_decl! {
+        let tracked r0;
+        let ghost fresh = producer;
+    }
     let res0 = {
         proof_with! { Tracked(&mut p_view) => Tracked(r0) }
         producer.offer(a)
     };
     proof! {
-        match res0 {
-            Ok(()) => {
-                assert(r0.unwrap().registry() == queue.spsc_registry());
-                assert(r0.unwrap().ticket() == 0 && r0.unwrap().item() == a);
-                assert(producer.spsc_ticket() == 1);
-            }
-            Err(back) => {
-                assert(back == a && r0.is_none() && producer.spsc_ticket() == 0);
-            }
-        }
+        assert(res0.is_ok() && producer.full_observation().is_none());
+        assert(r0.unwrap().registry() == queue.spsc_registry());
+        assert(r0.unwrap().ticket() == 0 && r0.unwrap().item() == a);
+        assert(producer.spsc_ticket() == 1);
+        producer.same_handle_preserves_producer(&fresh, &queue);
+        producer.bounded_writer_storage(&fresh, p_view@);
+        assert(producer.same_bounded_storage(&fresh));
     }
 
     let mut vec: Vec<u64> = Vec::new();
@@ -250,7 +280,10 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
     vec.push(d);
     proof_decl! {
         let ghost before_fill_ticket = producer.spsc_ticket();
+        let ghost first = producer;
+        let ghost before_fill = p_view@;
         let ghost original = vec@;
+        let ghost input = vec;
         let tracked fill_receipts;
     }
     let taken = {
@@ -258,8 +291,15 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         producer.fill(&mut vec)
     };
     proof! {
-        assert(taken <= 4);
+        producer.same_handle_preserves_producer(&first, &queue);
+        producer.bounded_writer_storage(&first, p_view@);
+        assert(producer.same_bounded_storage(&first));
+        queue.bounded_spsc_window(&producer, &consumer, p_view@, _c_view@, create_open_invariant_credit());
+        assert(taken == 2);
+        assert(producer.full_observation() == Some((6int, 0int)));
+        assert(producer.observed_full(before_fill, p_view@));
         assert(vec@ == original.skip(taken as int));
+        assert(Producer::<u64, Single, TaggedSlot<u64>>::preserves_capacity(input, vec));
         assert(producer.spsc_ticket() == before_fill_ticket + taken as int);
         assert forall |i: int| 0 <= i < taken as int implies {
             &&& #[trigger] fill_receipts.contains_key(i)
@@ -267,6 +307,35 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
             &&& fill_receipts[i].ticket() == before_fill_ticket + i
             &&& fill_receipts[i].item() == original[i]
         } by {};
+    }
+
+    proof_decl! {
+        let ghost filled = producer;
+        let ghost before = p_view@;
+        let tracked refused;
+    }
+    let result = {
+        proof_with! { Tracked(&mut p_view) => Tracked(refused) }
+        producer.offer(d)
+    };
+    proof! {
+        producer.same_handle_preserves_producer(&filled, &queue);
+        producer.bounded_writer_storage(&filled, p_view@);
+        assert(producer.same_bounded_storage(&filled));
+        queue.bounded_spsc_window(&producer, &consumer, p_view@, _c_view@, create_open_invariant_credit());
+        assert(result == Err(d) && refused.is_none());
+        assert(producer.full_observation() == Some((6int, 0int)));
+        assert(producer.observed_full(before, p_view@));
+        assert(producer.spsc_ticket() == 3 && producer.requested_bounded_capacity() == Some(3u64));
+    }
+    let mut empty = Vec::<u64>::new();
+    let zero = {
+        proof_with! { Tracked(&mut p_view) => _ }
+        producer.fill(&mut empty)
+    };
+    proof! {
+        assert(zero == 0 && producer.full_observation().is_none());
+        assert(producer.spsc_ticket() == 3);
     }
 }
 
@@ -344,7 +413,7 @@ fn pointer_spsc_growing_and_bounded_offer_and_fill<T: CompactPointer>(
         let tracked _gbirth;
     }
     let (gqueue, mut gprod, _gcons) = {
-        proof_with! { => (Tracked(gp_view), Tracked(_gc_view), Tracked(_gbirth)) }
+        proof_with! { Ghost(false) => (Tracked(gp_view), Tracked(_gc_view), Tracked(_gbirth), _) }
         PointerSpscQueue::<T>::new_with_handles(2)
     };
     proof! {
@@ -382,7 +451,7 @@ fn pointer_spsc_growing_and_bounded_offer_and_fill<T: CompactPointer>(
         let tracked _bstart;
     }
     let (bqueue, mut bprod, _bcons) = {
-        proof_with! { => (Tracked(bp_view), Tracked(_bc_view), Tracked(_bstart)) }
+        proof_with! { Ghost(false) => (Tracked(bp_view), Tracked(_bc_view), Tracked(_bstart), _) }
         PointerSpscQueue::<T>::bounded_with_handles(2)
     };
     proof! {
@@ -432,7 +501,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         let tracked _gbirth;
     }
     let (mut gqueue, mut gprod, mut gcons) = {
-        proof_with! { => (Tracked(gp_view), Tracked(gc_view), Tracked(_gbirth)) }
+        proof_with! { Ghost(false) => (Tracked(gp_view), Tracked(gc_view), Tracked(_gbirth), _) }
         SpscQueue::<u64>::new_with_handles(2)
     };
     proof_decl! { let ghost ginit_cons = gcons; let tracked gr0; }
@@ -454,7 +523,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
     {
         proof_decl! { let tracked _pk; let tracked gemp; }
         let gpk = {
-            proof_with! { Tracked(&mut gc_view) => (Tracked(_pk), Tracked(gemp)) }
+            proof_with! { Tracked(&mut gc_view), Tracked(None) => (Tracked(_pk), Tracked(gemp), _) }
             gcons.peek()
         };
         proof! {
@@ -500,7 +569,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
     }
     proof_decl! { let tracked gd; let tracked _gd_emp; }
     let gpolled = {
-        proof_with! { Tracked(&mut gc_view) => (Tracked(gd), Tracked(_gd_emp), _, _) }
+        proof_with! { Tracked(&mut gc_view), Tracked(None) => (Tracked(gd), Tracked(_gd_emp), _, _, _) }
         c2.poll()
     };
     proof! {
@@ -517,7 +586,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         let tracked _pbirth;
     }
     let (mut pqueue, mut pprod, mut pcons) = {
-        proof_with! { => (Tracked(pp_view), Tracked(pc_view), Tracked(_pbirth)) }
+        proof_with! { Ghost(false) => (Tracked(pp_view), Tracked(pc_view), Tracked(_pbirth), _) }
         PointerSpscQueue::<T>::new_with_handles(2)
     };
     proof_decl! { let ghost pinit_cons = pcons; let tracked pr0; }
@@ -539,7 +608,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
     {
         proof_decl! { let tracked _pk; let tracked pemp; }
         let ppk = {
-            proof_with! { Tracked(&mut pc_view) => (Tracked(_pk), Tracked(pemp)) }
+            proof_with! { Tracked(&mut pc_view), Tracked(None) => (Tracked(_pk), Tracked(pemp), _) }
             pcons.peek()
         };
         proof! {
@@ -585,7 +654,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
     }
     proof_decl! { let tracked pd; let tracked _pd_emp; }
     let ppolled = {
-        proof_with! { Tracked(&mut pc_view) => (Tracked(pd), Tracked(_pd_emp), _, _) }
+        proof_with! { Tracked(&mut pc_view), Tracked(None) => (Tracked(pd), Tracked(_pd_emp), _, _, _) }
         c2.poll()
     };
     proof! {
@@ -603,7 +672,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         let tracked _bstart;
     }
     let (mut bqueue, mut bprod, mut bcons) = {
-        proof_with! { => (Tracked(bp_view), Tracked(bc_view), Tracked(_bstart)) }
+        proof_with! { Ghost(false) => (Tracked(bp_view), Tracked(bc_view), Tracked(_bstart), _) }
         SpscQueue::<u64>::bounded_with_handles(3)
     };
     proof_decl! { let ghost binit_cons = bcons; let tracked br0; }
@@ -627,7 +696,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         {
             proof_decl! { let tracked _pk; let tracked bemp; }
             let bpk = {
-                proof_with! { Tracked(&mut bc_view) => (Tracked(_pk), Tracked(bemp)) }
+                proof_with! { Tracked(&mut bc_view), Tracked(None) => (Tracked(_pk), Tracked(bemp), _) }
                 bcons.peek()
             };
             proof! {
@@ -673,7 +742,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         }
         proof_decl! { let tracked bd; let tracked _bd_emp; }
         let bpolled = {
-            proof_with! { Tracked(&mut bc_view) => (Tracked(bd), Tracked(_bd_emp), _, _) }
+            proof_with! { Tracked(&mut bc_view), Tracked(None) => (Tracked(bd), Tracked(_bd_emp), _, _, _) }
             c2.poll()
         };
         proof! {
@@ -691,7 +760,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         let tracked _bpstart;
     }
     let (mut bpqueue, mut bpprod, mut bpcons) = {
-        proof_with! { => (Tracked(bpp_view), Tracked(bpc_view), Tracked(_bpstart)) }
+        proof_with! { Ghost(false) => (Tracked(bpp_view), Tracked(bpc_view), Tracked(_bpstart), _) }
         PointerSpscQueue::<T>::bounded_with_handles(3)
     };
     proof_decl! { let ghost bpinit_cons = bpcons; let tracked bpr0; }
@@ -715,7 +784,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         {
             proof_decl! { let tracked _pk; let tracked bpemp; }
             let bppk = {
-                proof_with! { Tracked(&mut bpc_view) => (Tracked(_pk), Tracked(bpemp)) }
+                proof_with! { Tracked(&mut bpc_view), Tracked(None) => (Tracked(_pk), Tracked(bpemp), _) }
                 bpcons.peek()
             };
             proof! {
@@ -761,7 +830,7 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
         }
         proof_decl! { let tracked bpd; let tracked _bpd_emp; }
         let bppolled = {
-            proof_with! { Tracked(&mut bpc_view) => (Tracked(bpd), Tracked(_bpd_emp), _, _) }
+            proof_with! { Tracked(&mut bpc_view), Tracked(None) => (Tracked(bpd), Tracked(_bpd_emp), _, _, _) }
             c2.poll()
         };
         proof! {
@@ -769,6 +838,187 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
             bpd.tracked_unwrap().agrees_with(&bpe0);
             assert(bppolled == Some(y));
             assert(c2.droppable(bpc_view@));
+        }
+    }
+}
+
+/// Replacing the writer drops its local receipt map. The source slot still
+/// identifies the second of two equal occurrences after successive refusals.
+/// A direct successor's first offer follows them both.
+#[verus_verify(spinoff_prover)]
+fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value: u64, later: u64) {
+    proof_decl! {
+        single_requires_exclusive_ownership();
+        let tracked mut writer_view;
+        let tracked reader_view;
+    }
+    let (queue, mut writer, mut source) = {
+        proof_with! { Ghost(false) => (Tracked(writer_view), Tracked(reader_view), _, _) }
+        SpscQueue::<u64>::new_with_handles(2)
+    };
+    let mut values = Vec::new();
+    values.push(value);
+    values.push(value);
+    proof_decl! { let tracked offers; }
+    let offered = {
+        proof_with! { Tracked(&mut writer_view) => Tracked(offers) }
+        writer.fill(&mut values)
+    };
+    proof_decl! {
+        assert(offered == 2);
+        let ghost published = writer_view@;
+        let tracked release;
+    }
+    {
+        proof_with! { Tracked(&mut writer_view) => (_, Tracked(release)) }
+        writer.release_claim();
+    }
+    proof_decl! { let ghost released = writer_view@; }
+    let replacement = {
+        proof_with! { Tracked(&mut writer_view), Tracked(None) }
+        queue.try_producer()
+    };
+    proof_decl! { let ghost direct; let tracked appended; let ghost acquired = writer_view@; }
+    if replacement.is_some() {
+        let mut next = replacement.unwrap();
+        proof_decl! {
+            assert(release.writer_end() == Some(2int));
+            next.writer_handoff(&release);
+            direct = next.acquired_writer_from(&release);
+            assert(direct ==> next.spsc_ticket() == 2);
+            let tracked publication;
+            next.attach_spsc_from_queue(&queue, writer_view@);
+            assert(next.spsc_registry() == source.spsc_registry());
+            assert(next.enqueued_ticket(1).is_none());
+            offers.tracked_borrow(1).before_writer(&next, create_open_invariant_credit(), writer_view@);
+            assert(next.spsc_ticket() >= 2);
+        }
+        let accepted = {
+            proof_with! { Tracked(&mut writer_view) => Tracked(publication) }
+            next.offer(later)
+        };
+        proof! {
+            assert(accepted == Ok(()));
+            assert(publication.unwrap().ticket() >= 2);
+            assert(direct ==> publication.unwrap().ticket() == 2);
+            appended = publication;
+        }
+    } else {
+        proof! {
+            direct = false;
+            appended = None;
+            ThreadView::contains_refl(acquired);
+        }
+    }
+    let mut sink = crate::spsc_consumer_client::RefusingSink::<u64> {
+        max_accept: 1,
+        accepted: Vec::new(),
+        refusals: 0,
+    };
+    proof_decl! {
+        if let Some(ticket) = &appended {
+            assert(writer_view@.contains(ticket.published_view()));
+        }
+        let ghost sent = writer_view@;
+        ThreadView::contains_trans(sent, acquired, released);
+        ThreadView::join_contains(reader_view@, writer_view@);
+        let tracked mut view = reader_view.join(writer_view);
+        source.spsc_attached_later(reader_view@, view@);
+        ThreadView::contains_trans(view@, writer_view@, released);
+        ThreadView::contains_trans(view@, released, published);
+        ThreadView::contains_trans(view@, published, offers[0].published_view());
+        ThreadView::contains_trans(view@, published, offers[1].published_view());
+        let ghost entry = view@;
+        let ghost initial = sink;
+        let tracked claims;
+        let ghost trace;
+        let tracked empty;
+        let tracked retained;
+    }
+    let first = {
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None)
+        => (Tracked(claims), Ghost(trace), Tracked(empty), _, _, _, _, Tracked(retained)) }
+        source.drain_to(&mut sink, u64::MAX)
+    };
+    proof_decl! {
+        let ghost items = Seq::new(first as nat, |i: int| claims[i].item());
+        crate::spsc_consumer_client::refusing_sink_transfer_summary(initial, sink, items, trace);
+        if first == 0 {
+            assert(trace.refused.is_none());
+            empty.tracked_borrow().excludes_visible(offers.tracked_borrow(0), entry);
+            assert(false);
+        }
+        assert(first == 1);
+        if trace.refused.is_none() {
+            empty.tracked_borrow().excludes_visible(offers.tracked_borrow(1), entry);
+            assert(false);
+        }
+        claims.tracked_borrow(0).agrees_with(offers.tracked_borrow(0));
+        assert(claims[0].ticket() == 0);
+        assert(source.spsc_front_ready());
+        let tracked front = retained.tracked_unwrap();
+        front.agrees_with(offers.tracked_borrow(1));
+        assert(front.ticket() == 1 && front.item() == value);
+        assert(trace.refused.unwrap().1.contains(front.published_view()));
+        let ghost full = sink;
+        let ghost first_return = view@;
+        let tracked next_claims;
+        let ghost next_trace;
+        let ghost inspected;
+        let tracked again;
+    }
+    let second = {
+        proof_with! { Tracked(&mut view), Tracked(None), Tracked(None)
+        => (Tracked(next_claims), Ghost(next_trace), Ghost(inspected), _, _, _, _, _, Tracked(again)) }
+        source.drain_to_inspect(&mut sink, |_x: &u64| {}, u64::MAX)
+    };
+    proof_decl! {
+        let ghost items = Seq::new(second as nat, |i: int| next_claims[i].item());
+        crate::spsc_consumer_client::refusing_sink_transfer_summary(full, sink, items, next_trace);
+        assert(second == 0 && sink.refusals == 2);
+        assert(source.spsc_front_ready() && source.spsc_ticket() == 1);
+        assert(inspected.inspected.len() == 1);
+        let tracked deq;
+        let ghost retry = view@;
+    }
+    let popped = {
+        proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(deq), _, _, _, _) }
+        source.poll()
+    };
+    proof! {
+        let tracked claim = deq.tracked_unwrap();
+        assert(claim.ticket() == 1 && source.spsc_ticket() == 2);
+        front.agrees_with_dequeue(&claim);
+        again.tracked_borrow().agrees_with_dequeue(&claim);
+        assert(popped == Some(value));
+        assert(inspected.inspected[0].1 == value);
+        assert(next_trace.refused.unwrap().0 == value);
+        assert(next_trace.refused.unwrap().1.contains(front.published_view()));
+    }
+    proof_decl! {
+        let ghost before = view@;
+        ThreadView::contains_trans(before, retry, first_return);
+        ThreadView::contains_trans(before, first_return, entry);
+        ThreadView::contains_trans(before, entry, sent);
+        let tracked third;
+        let tracked stopped;
+    }
+    let item = {
+        proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(third), Tracked(stopped), _, _, _) }
+        source.poll()
+    };
+    proof! {
+        if direct {
+            let tracked ticket = appended.tracked_unwrap();
+            ThreadView::contains_trans(before, sent, ticket.published_view());
+            if item.is_none() {
+                stopped.tracked_unwrap().excludes_visible(&ticket, before);
+                assert(false);
+            }
+            let tracked last = third.tracked_unwrap();
+            last.agrees_with(&ticket);
+            assert(item == Some(later));
+            assert(last.ticket() == 2 && source.spsc_ticket() == 3);
         }
     }
 }

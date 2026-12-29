@@ -1,8 +1,8 @@
 // verus: proven
 //! Checked charge and member custody operations.
 
-use super::super::UniqueElementToken;
 use super::super::epoch_refs::epoch_refs;
+use super::super::id_model::OccupationId;
 use super::super::inventory::bitmap_inventory;
 use super::super::metadata::MetadataKey;
 use super::super::pending::{MemberIssue, MemberSpent, PendingModel};
@@ -10,14 +10,20 @@ use super::super::refs_model::{CleanBirth, ReferenceUnits, ref_model};
 use super::super::rejected_records::{
     RejectedKey, RejectedRecord, rejected_lanes_match, update_rejected_lanes,
 };
+use super::super::slot_actor_roster::registered_roster;
 use super::super::slot_actors::{
-    ActorPhase, DirectRight, RawActorRight, RawLane, SlotActor, SlotActorCatalog,
+    ActorPhase, DirectRight, HeadActors, HeadRoster, ParkedActors, RawActorRight, RawLane,
+    SlotActor, SlotActorCatalog, slot_actors,
 };
+use super::super::{UniqueElementToken, UniqueKeyValueToken};
+use super::RecordAccount;
 use super::{
     BackingKey, BackingLedger, BackingPred, BackingState, ChargeKey, ChargeRole, ChargeTicket,
-    CompletedBacking, MemberHandle, MemberId, MemberKey, MemberMode, MemberReceipt, MemberSupport,
-    MemberTicket, ReleaseRight, ReleasedBacking, RootHold, RootKey, SettledBacking, SettledRow,
-    UnitRow, accounts_for, positive_units, released_for, same_member_units,
+    CompletedBacking, CountDebit, DebitToken, DebtAcknowledgment, DebtCommitted, DebtLink,
+    FrontAllocation, MemberHandle, MemberId, MemberKey, MemberMode, MemberReceipt, MemberSupport,
+    MemberTicket, ReleaseRight, ReleasedBacking, Replacement, RootHold, RootKey, RootPlan,
+    SelectedRoot, SettledBacking, SettledRow, UnitRow, accounts_for, positive_units, released_for,
+    same_member_units,
 };
 use crate::pool::banked_lifo::references::MemberDecrement;
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -27,16 +33,454 @@ use vstd::tokens::InstanceId;
 
 verus! {
 
+impl super::AccountBook {
+    pub open spec fn closer(self, head: nat, id: nat) -> bool {
+        let ticket = self.selected[head].pledge.1;
+        self.selected.dom().contains(head) && ticket.is_some() && ticket.unwrap().value().actor == id
+    }
+
+    pub open spec fn closing_head(self, id: nat) -> nat {
+        choose|head: nat| self.closer(head, id)
+    }
+
+    pub open spec fn covers_head(
+        self, head: nat, catalog: InstanceId, capacity: u32, parked: Map<nat, nat>,
+        ledger: BackingLedger, enrolled: Map<nat, MemberKey>, raw: Map<nat, RawLane>,
+    ) -> bool {
+        let row = self.selected[head];
+        &&& row.bound(catalog, head)
+        &&& self.plans.get(row.serial) == Some(row.plan)
+        &&& if row.pledge.1.is_some() {
+            let role = row.pledge.1.unwrap().value();
+            let id = role.actor;
+            &&& self.closing_head(id) == head
+            &&& id < capacity && !parked.dom().contains(id) && !raw.dom().contains(id)
+            &&& enrolled.get(id) == Some(role.member)
+            &&& ledger.first_positions.dom().contains(id) ==> {
+                let first = ledger.first_positions[id];
+                first.permits() && first.actor.value() == ActorPhase::Closing(role)
+            }
+        } else {
+            exists|actor: nat| actor < capacity && #[trigger] parked.get(actor) == Some(head)
+        }
+    }
+
+    pub open spec fn sampled_roles(
+        self, catalog: InstanceId, capacity: u32, parked: Map<nat, nat>,
+        ledger: BackingLedger, enrolled: Map<nat, MemberKey>, raw: Map<nat, RawLane>,
+    ) -> bool {
+        &&& self.moving.is_empty()
+        &&& forall|member: MemberKey| #[trigger] ledger.assigned.dom().contains(member)
+            && ledger.unit_of(member).is_some() ==> same_member_units(ledger.assigned[member], ledger.unit_of(member).unwrap())
+        &&& forall|serial: nat| #[trigger] self.plans.dom().contains(serial) ==> self.traces(serial, ledger)
+        &&& forall|head: nat| #[trigger] self.selected.dom().contains(head)
+            ==> self.covers_head(head, catalog, capacity, parked, ledger, enrolled, raw)
+        &&& forall|id: nat| #[trigger] ledger.first_positions.dom().contains(id)
+            && ledger.first_positions[id].kind is Retiring ==> id < capacity && !parked.dom().contains(id)
+    }
+}
+
 impl BackingPred {
+    proof fn inspect_head(
+        tracked state: &BackingState, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors, head: nat,
+    )
+        requires
+            Self::well_formed(*state, state.0.id()), state.0.catalog() == catalog.id(),
+            parked.instance_id() == catalog.id(), state.1.1.1.1.0.value().selected.dom().contains(head),
+        ensures state.1.1.1.1.0.value().covers_head(
+            head, catalog.id(), catalog.capacity(), parked.value(), state.1.0.value(),
+            state.1.1.0.1.value(), state.1.1.1.0.value()),
+    {
+        let tracked census = &state.1.1.1.1.0;
+        let tracked pledge = state.0.inspect_roster(head, census);
+        let book = census.value();
+        if pledge.1.is_some() {
+            let tracked guard = pledge.1.tracked_borrow();
+            let role = guard.value();
+            let id = role.actor;
+            catalog.custodian_scope(role, parked, &state.1.1.0.1, guard, &state.1.1.1.0);
+            if state.1.0.value().first_positions.dom().contains(id) {
+                let tracked actor = state.0.borrow_first_actor(id, &state.1.0);
+                catalog.custodian_phase(role, actor.value(), actor, guard);
+            }
+            assert(book.closer(head, id));
+            assert(exists|h: nat| book.closer(h, id));
+            let h = book.closing_head(id);
+            if h != head {
+                let tracked other = state.0.inspect_roster(h, census);
+                let tracked right = other.1.tracked_borrow();
+                catalog.same_custodian(role, right.value(), guard, right);
+            }
+        } else {
+            state.0.roster_scope(census, catalog, parked, head);
+        }
+    }
+
+    /// Authenticate all selected rosters and retiring tickets during the
+    /// same read of the backing and actor maps.
+    pub(in crate::pool::banked_lifo) proof fn authenticate_roles(
+        tracked state: &BackingState, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
+    )
+        requires
+            Self::well_formed(*state, state.0.id()), state.0.catalog() == catalog.id(), parked.instance_id() == catalog.id(),
+        ensures state.1.1.1.1.0.value().sampled_roles(
+            catalog.id(), catalog.capacity(), parked.value(), state.1.0.value(),
+            state.1.1.0.1.value(), state.1.1.1.0.value()),
+    {
+        let book = state.1.1.1.1.0.value();
+        let ledger = state.1.0.value();
+        let enrolled = state.1.1.0.1.value();
+        let raw = state.1.1.1.0.value();
+        if !(forall|member: MemberKey| #[trigger] ledger.assigned.dom().contains(member)
+            && ledger.unit_of(member).is_some() ==> same_member_units(ledger.assigned[member], ledger.unit_of(member).unwrap())) {
+            let key = choose|key: MemberKey| #[trigger] ledger.assigned.dom().contains(key) && ledger.unit_of(key).is_some()
+                && !same_member_units(ledger.assigned[key], ledger.unit_of(key).unwrap());
+            state.0.assignment_at(key, &state.1.0, &state.1.1.1.1.0);
+            assert(false);
+        }
+        if !(forall|serial: nat| #[trigger] book.plans.dom().contains(serial) ==> book.traces(serial, ledger)) {
+            let serial = choose|serial: nat| #[trigger] book.plans.dom().contains(serial) && !book.traces(serial, ledger);
+            state.0.trace_allocation(serial, &state.1.0, &state.1.1.1.1.0);
+            assert(false);
+        }
+        if !(forall|head: nat| #[trigger] book.selected.dom().contains(head)
+            ==> book.covers_head(head, catalog.id(), catalog.capacity(), parked.value(), ledger, enrolled, raw)) {
+            let head = choose|head: nat| #[trigger] book.selected.dom().contains(head)
+                && !book.covers_head(head, catalog.id(), catalog.capacity(), parked.value(), ledger, enrolled, raw);
+            Self::inspect_head(state, catalog, parked, head);
+            assert(false);
+        }
+        let first = ledger.first_positions;
+        if !(forall|id: nat| #[trigger] first.dom().contains(id) && first[id].kind is Retiring
+                ==> id < catalog.capacity() && !parked.value().dom().contains(id)) {
+            let id = choose|id: nat| #[trigger] first.dom().contains(id) && first[id].kind is Retiring
+                && !(id < catalog.capacity() && !parked.value().dom().contains(id));
+            let tracked actor = state.0.borrow_first_actor(id, &state.1.0);
+            catalog.payer_unparked(id, actor.value(), actor, parked);
+            assert(false);
+        }
+    }
+}
+
+impl super::backings::Instance {
+    /// A removal retains the unused escrow. Conversion would require
+    /// consuming that same birth's right, even across reuse of the slot.
+    pub(in crate::pool::banked_lifo) proof fn unconverted(
+        tracked &self, tracked census: &super::backings::census, tracked right: &ref_model::escrow_rights,
+    )
+        requires census.instance_id() == self.id(),
+        ensures !census.value().conversions.dom().contains((right.instance_id(), right.key())),
+    {
+        let key = (right.instance_id(), right.key());
+        if census.value().conversions.dom().contains(key) {
+            let tracked prior = self.hold_conversion(key, census);
+            prior.0.unused_not_converted(key.1, right, &prior.1);
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn pledge_roster(
+        tracked &self, tracked census: &mut super::backings::census, tracked catalog: &SlotActorCatalog,
+        tracked mut roster: HeadActors, tracked right: &HeadRoster, selector: InstanceId,
+        tracked front: super::FrontAllocation, tracked mut custodian: Option<slot_actors::custodians>,
+        tracked closure: &slot_actors::closures,
+    ) -> (tracked lease: super::backings::keepers)
+        requires
+            old(census).instance_id() == self.id(), self.catalog() == catalog.id(),
+            registered_roster(*catalog, right.key(), selector, roster, *right),
+            front.instance_id() == self.id(),
+            closure.instance_id() == catalog.id(), closure.key() == right.key(),
+            closure.value() == if custodian.is_some() { Some(custodian.unwrap().value()) } else { None },
+            (SelectedRoot { serial: front.key(), plan: front.value(), pledge: (roster, custodian) }).bound(catalog.id(), right.key()),
+        ensures
+            lease.instance_id() == self.id(), lease.key() == right.key(),
+            lease.value() == (SelectedRoot { serial: front.key(), plan: front.value(), pledge: (roster, custodian) }),
+            final(census).instance_id() == self.id(),
+            final(census).value() == (super::AccountBook {
+                moving: old(census).value().moving.remove(front.key()),
+                selected: old(census).value().selected.insert(right.key(), lease.value()), ..old(census).value()
+            }),
+    {
+        let head = right.key();
+        if census.value().selected.dom().contains(head) {
+            let tracked other = self.inspect_roster(head, census);
+            if other.1.is_some() {
+                let tracked guard = other.1.tracked_borrow();
+                catalog.registered_closer(head, closure.value(), guard.value(), closure, guard);
+                let tracked mut repeat = custodian.tracked_unwrap();
+                repeat.unique(guard);
+                custodian = Some(repeat);
+            } else {
+                let id = other.0.dom().choose();
+                let tracked claimed = &other.0.tracked_borrow(id).0;
+                catalog.in_roster(id, head, right.value(), claimed, right);
+                let tracked (mut duplicate, _) = roster.tracked_remove(id);
+                duplicate.unique(claimed);
+            }
+            assert(false);
+        }
+        let tracked pledge = (roster, custodian);
+        let selected = SelectedRoot { serial: front.key(), plan: front.value(), pledge };
+        self.lend(head, selected, census, pledge, front)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn roster_scope(
+        tracked &self, tracked census: &super::backings::census, tracked catalog: &SlotActorCatalog,
+        tracked parked: &ParkedActors, head: nat,
+    )
+        requires
+            census.instance_id() == self.id(), self.catalog() == catalog.id(), parked.instance_id() == catalog.id(),
+            census.value().selected.dom().contains(head), census.value().selected[head].pledge.1.is_none(),
+        ensures
+            exists|id: nat| id < catalog.capacity() && #[trigger] parked.value().get(id) == Some(head),
+    {
+        let tracked pledge = self.inspect_roster(head, census);
+        let id = pledge.0.dom().choose();
+        let tracked claimed = &pledge.0.tracked_borrow(id).0;
+        catalog.available_at(id, head, claimed, parked);
+        catalog.actor_in_range(id, claimed.value(), claimed);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn register_account(
+        tracked &self, row: super::RecordAccount, tracked census: &mut super::backings::census,
+        tracked mut birth: ref_model::account_births,
+    ) -> (tracked issued: super::AccountRight)
+        requires
+            old(census).instance_id() == self.id(), row.count == row.initial && row.count > 0,
+            row.raw.is_empty(), !row.escrowed,
+            birth.instance_id() == row.publication.0 && birth.element() == row.publication.1,
+        ensures
+            issued.instance_id() == self.id(), issued.key() == old(census).value().next_account,
+            issued.value() == row, final(census).instance_id() == self.id(),
+            final(census).value() == (super::AccountBook {
+                next_account: issued.key() + 1, accounts: old(census).value().accounts.insert(issued.key(), row),
+                serials: old(census).value().serials.insert(row.publication, issued.key()),
+                originals: old(census).value().originals.insert(row.publication, birth),
+                paid: old(census).value().paid.insert(row.publication, super::PaidUnits::empty()), ..old(census).value()
+            }),
+    {
+        if census.value().serials.dom().contains(row.publication) {
+            let tracked prior = self.borrow_birth(row.publication, census);
+            birth.unique(prior);
+            assert(false);
+        }
+        self.issue_account(row, birth, census, birth)
+    }
+}
+
+/// Counts freeze when the last units leave. If the last decrement
+/// included a raw pin, the actor still owns that lane until its exact
+/// bitmap occupation has returned. Reuse can then install a new birth.
+pub ghost struct RawAccounts {
+    pub rows: Map<nat, RecordAccount>,
+    pub lanes: Map<nat, RawLane>,
+    pub returns: Map<Ghost<OccupationId>, bitmap_inventory::samples>,
+}
+
+impl RawAccounts {
+    pub open spec fn returned_before(self, slot: OccupationId) -> bool {
+        exists|key: Ghost<OccupationId>| #[trigger] self.returns.dom().contains(key) && key@ == slot
+    }
+
+    pub open spec fn active(self, id: nat, actor: nat) -> bool {
+        self.rows.dom().contains(id) && self.rows[id].raw.contains(actor)
+            && !self.returned_before(self.rows[id].occupation)
+    }
+
+    pub open spec fn witnessed(self, id: nat, actor: nat) -> bool {
+        &&& self.lanes.dom().contains(actor)
+        &&& self.lanes[actor].occupation == self.rows[id].occupation
+        &&& self.lanes[actor].origin == self.rows[id].publication
+    }
+
+    pub open spec fn supported(self) -> bool {
+        &&& forall|id: nat, actor: nat| #[trigger] self.active(id, actor) ==> self.witnessed(id, actor)
+        &&& forall|id: nat, other: nat, actor: nat|
+            #[trigger] self.active(id, actor) && #[trigger] self.active(other, actor) ==> id == other
+        &&& forall|key: Ghost<OccupationId>| #[trigger] self.returns.dom().contains(key)
+            ==> key@.returned_by(self.returns[key])
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn added_pin(self, next: Self, id: nat, actor: nat)
+        requires
+            self.supported(), self.returns == next.returns,
+            self.rows.remove(id) =~= next.rows.remove(id),
+            self.rows.dom().contains(id), next.rows.dom().contains(id),
+            self.rows[id].same_birth(next.rows[id]),
+            next.rows[id].raw =~= self.rows[id].raw.insert(actor),
+            !self.lanes.dom().contains(actor), next.witnessed(id, actor),
+            next.lanes =~= self.lanes.insert(actor, next.lanes[actor]),
+        ensures next.supported(),
+    {
+        assert forall|held: nat| #[trigger] next.active(id, held) implies next.witnessed(id, held)
+            && (self.active(id, held) || !self.lanes.dom().contains(held)) by {
+            if held != actor {
+                assert(self.active(id, held));
+                assert(self.witnessed(id, held));
+            }
+        }
+        self.updated(next, id);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn reduced(self, next: Self, id: nat, actor: Option<nat>)
+        requires
+            self.supported(), self.returns == next.returns,
+            self.rows.remove(id) =~= next.rows.remove(id),
+            self.rows.dom().contains(id), next.rows.dom().contains(id),
+            self.rows[id].same_birth(next.rows[id]),
+            if actor.is_some() {
+                let held = actor.unwrap();
+                &&& self.rows[id].raw.contains(held)
+                &&& self.witnessed(id, held)
+                &&& next.rows[id].raw =~= self.rows[id].raw.remove(held)
+                &&& next.lanes == self.lanes.remove(held)
+            } else {
+                self.rows[id].raw == next.rows[id].raw && self.lanes == next.lanes
+            },
+        ensures next.supported(),
+    {
+        assert forall|held: nat| #[trigger] next.active(id, held) implies next.witnessed(id, held)
+            && (self.active(id, held) || !self.lanes.dom().contains(held)) by {
+            assert(actor != Some(held));
+            assert(self.active(id, held));
+            assert(self.witnessed(id, held));
+        }
+        assert forall|held: nat| #[trigger] next.lanes.get(held) != self.lanes.get(held) implies
+            !self.lanes.dom().contains(held) || self.active(id, held)
+                || self.returned_before(self.lanes[held].occupation) by {
+            assert(actor == Some(held));
+            if !self.returned_before(self.rows[id].occupation) {
+                assert(self.active(id, held));
+            }
+        }
+        self.updated(next, id);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn updated(self, next: Self, id: nat)
+        requires
+            self.supported(), self.returns == next.returns,
+            self.rows.remove(id) =~= next.rows.remove(id),
+            forall|actor: nat| #[trigger] next.active(id, actor) ==> next.witnessed(id, actor)
+                && (self.active(id, actor) || !self.lanes.dom().contains(actor)),
+            forall|actor: nat| #[trigger] next.lanes.get(actor) != self.lanes.get(actor)
+                ==> !self.lanes.dom().contains(actor) || self.active(id, actor)
+                    || self.returned_before(self.lanes[actor].occupation),
+        ensures next.supported(),
+    {
+        assert forall|key: nat, actor: nat| #[trigger] next.active(key, actor) && key != id
+            implies self.active(key, actor) && !next.active(id, actor) && next.witnessed(key, actor) by {
+            assert(self.rows.remove(id).get(key) == next.rows.remove(id).get(key));
+            assert(self.active(key, actor));
+            assert(self.witnessed(key, actor));
+            assert(!self.active(id, actor));
+            assert(self.lanes.get(actor) == next.lanes.get(actor));
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn returned(
+        self, next: Self, actor: nat, key: Ghost<OccupationId>, sample: bitmap_inventory::samples,
+    )
+        requires
+            self.supported(), self.rows == next.rows, self.lanes.dom().contains(actor),
+            next.lanes == self.lanes.remove(actor), self.lanes[actor].occupation.returned_by(sample),
+            key@ == self.lanes[actor].occupation, next.returns == self.returns.insert(key, sample),
+        ensures next.supported(),
+    {
+        assert(next.returns.dom().contains(key));
+        assert(next.returned_before(key@));
+        assert forall|key: nat, held: nat| #[trigger] next.active(key, held)
+            implies self.active(key, held) && next.witnessed(key, held) by {
+            if self.returned_before(self.rows[key].occupation) {
+                let prior = choose|k: Ghost<OccupationId>| #[trigger] self.returns.dom().contains(k)
+                    && k@ == self.rows[key].occupation;
+                assert(next.returns.dom().contains(prior));
+                assert(false);
+            }
+            assert(self.active(key, held));
+            assert(self.witnessed(key, held));
+            assert(held != actor);
+        }
+    }
+}
+
+impl BackingPred {
+    pub open spec fn lane_accounts(state: BackingState) -> RawAccounts {
+        RawAccounts {
+            rows: state.1.1.1.1.0.value().accounts,
+            lanes: state.1.1.1.0.value(),
+            returns: state.1.1.1.1.1,
+        }
+    }
+
+    pub closed spec fn accounted_raw(accounts: RawAccounts) -> bool {
+        accounts.supported()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn raw_accounts(state: BackingState) -> (prior: RawAccounts)
+        requires Self::accounted_raw(Self::lane_accounts(state)),
+        ensures prior == Self::lane_accounts(state), prior.supported(),
+    {
+        Self::lane_accounts(state)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn restore_raw(state: BackingState)
+        requires Self::lane_accounts(state).supported(),
+        ensures Self::accounted_raw(Self::lane_accounts(state)),
+    {}
+}
+
+impl BackingPred {
+    pub(in crate::pool::banked_lifo) proof fn confirm_departure(
+        tracked state: &mut BackingState, plan: RootPlan, tracked receipt: Option<&DebtAcknowledgment>,
+    )
+        requires
+            Self::moving_well(*old(state), old(state).0.id()),
+            plan.owes ==> receipt.is_some() && receipt.unwrap().matches(plan.allocation.publication),
+        ensures
+            Self::moving_well(*final(state), old(state).0.id()),
+            final(state).0 == old(state).0, final(state).1.0 == old(state).1.0,
+            final(state).1.1.1.1.0.value().confirmed(plan),
+            final(state).1.1.1.1.0.value().moving == old(state).1.1.1.1.0.value().moving,
+    {
+        let key = plan.allocation.publication;
+        if plan.owes && !state.1.1.1.1.0.value().winners.dom().contains(key) {
+            Self::project_rejected_census(*state);
+            let tracked winner = receipt.tracked_unwrap();
+            let tracked paid = DebtAcknowledgment { model: winner.model.clone(), paid: winner.paid.clone() };
+            state.0.observe_winner(key, paid, &mut state.1.1.1.1.0, paid);
+            Self::seal_rejected_census(*state);
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn replace(
+        tracked state: &mut BackingState, tracked prior: FrontAllocation, tracked next: &FrontAllocation,
+        tracked link: &DebtLink, tracked commit: DebtCommitted,
+    )
+        requires
+            Self::moving_well(*old(state), old(state).0.id()),
+            prior.instance_id() == old(state).0.id(), next.instance_id() == old(state).0.id(), prior.key() != next.key(),
+            link.instance_id() == old(state).0.id(), link.value() == commit.instance_id(),
+            old(state).1.1.1.1.0.value().confirmed(prior.value()),
+            (Replacement { plan: prior.value(), successor: next.key(), commit }).bills(next.value()),
+        ensures
+            Self::moving_well(*final(state), old(state).0.id()),
+            final(state).0 == old(state).0, final(state).1.0 == old(state).1.0,
+            final(state).1.1.1.1.0.value().moving == old(state).1.1.1.1.0.value().moving.remove(prior.key()),
+    {
+        Self::project_rejected_census(*state);
+        let swap = Replacement { plan: prior.value(), successor: next.key(), commit };
+        state.0.replace_root(prior.key(), swap, next.value(), &mut state.1.1.1.1.0, commit, link, prior, next);
+        Self::seal_rejected_census(*state);
+    }
+
     pub open spec fn catalog_matches(state: BackingState) -> bool {
-        state.1.1.0.0.id() == state.0.catalog() && state.1.1.1.instance_id() == state.0.catalog()
+        state.1.1.0.0.id() == state.0.catalog() && state.1.1.1.0.instance_id() == state.0.catalog()
             && state.1.1.0.1.instance_id() == state.0.catalog()
     }
 
     pub open spec fn rejected_census(state: BackingState) ->
         (Map<RejectedKey, RejectedRecord>, Map<nat, RawLane>)
     {
-        (state.1.0.value().rejected, state.1.1.1.value())
+        (state.1.0.value().rejected, state.1.1.1.0.value())
     }
 
     pub closed spec fn accounts_rejected(state: BackingState) -> bool {
@@ -87,14 +531,47 @@ impl BackingPred {
 
     /// `base_formed` while the comparison in flight may have installed a member whose actors are not granted yet.
     pub open spec fn mid_base(state: BackingState, registry: InstanceId) -> bool {
+        Self::moving_base(state, registry) && state.1.1.1.1.0.value().moving.is_empty()
+    }
+
+    /// Between recovering the actual head and returning its successor,
+    /// the comparison owns any active allocations outside the roster.
+    pub open spec fn moving_base(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.0.instance_id() == registry
         &&& Self::catalog_matches(state) && Self::accounts_rejected(state)
+        &&& state.1.1.1.1.0.instance_id() == registry
+        &&& Self::accounted_raw(Self::lane_accounts(state))
         &&& state.1.0.value().editing.is_none()
         &&& forall|member: MemberKey| #[trigger] state.1.0.value().members.dom().contains(member) ==> {
             let support = state.1.0.value().members[member];
             support.direct.is_some() ==> support.direct.unwrap().instance_id() == registry
         }
         &&& Self::covered(state)
+    }
+
+    pub open spec fn moving_mid(state: BackingState, registry: InstanceId) -> bool {
+        &&& Self::moving_base(state, registry)
+        &&& state.1.0.value().released.dom().subset_of(state.1.0.value().spent.dom())
+    }
+
+    pub open spec fn moving_well(state: BackingState, registry: InstanceId) -> bool {
+        Self::moving_mid(state, registry) && state.1.0.value().entering.is_none()
+    }
+
+    pub open spec fn moving_inv(key: BackingKey, state: BackingState) -> bool {
+        &&& Self::moving_well(state, key.1)
+        &&& state.0.budget() == key.0
+        &&& state.0.catalog() == key.2
+    }
+
+    pub open spec fn carries(state: BackingState, active: Option<FrontAllocation>) -> bool {
+        let moving = state.1.1.1.1.0.value().moving;
+        if active.is_some() {
+            let front = active.unwrap();
+            moving.get(front.key()) == Some(front.value()) && moving.remove(front.key()).is_empty()
+        } else {
+            moving.is_empty()
+        }
     }
 
     pub open spec fn base_formed(state: BackingState, registry: InstanceId) -> bool {
@@ -181,7 +658,7 @@ impl BackingPred {
 
     pub(in crate::pool::banked_lifo) proof fn root_unit<'a>(tracked state: &'a BackingState, tracked hold: &RootHold)
         -> (tracked record: &'a ReferenceUnits)
-        requires Self::well_formed(*state, hold.instance_id()),
+        requires Self::moving_well(*state, hold.instance_id()),
         ensures
             hold.element().matches(*record), record.ordinary(),
             record.acquired_for(hold.element().record, hold.element().origin.view, 1),
@@ -368,6 +845,9 @@ impl BackingPred {
     ) -> (tracked member: MemberHandle)
         requires
             old(state).1.0.instance_id() == old(state).0.id(),
+            old(state).1.1.1.1.0.instance_id() == old(state).0.id(),
+            old(state).1.1.1.1.0.value().moving.is_empty(),
+            Self::accounted_raw(Self::lane_accounts(*old(state))),
             Self::catalog_matches(*old(state)), Self::accounts_rejected(*old(state)),
             old(state).1.0.value().editing == Some(key),
             old(state).1.0.value().entering.is_none(), Self::covered(*old(state)),
@@ -447,7 +927,7 @@ impl BackingPred {
         let ghost before = Self::rejected_census(*state);
         let ghost key = (clean.model.id(), clean.birth());
         let ghost lane = right.value().unwrap();
-        state.1.1.0.0.observed_raw_lane(right.key(), Some(lane), &right, &state.1.1.1);
+        state.1.1.0.0.observed_raw_lane(right.key(), Some(lane), &right, &state.1.1.1.0);
         if state.1.0.value().rejected.dom().contains(key) {
             state.0.live_rejection_has_origin(key, &state.1.0);
             let tracked rejected = state.0.borrow_rejection(key, &state.1.0);
@@ -455,7 +935,12 @@ impl BackingPred {
             clean.excludes_rejection(rejected);
         }
         let ghost actor = right.key();
-        let tracked idle = state.1.1.0.0.finish_raw_pin(actor, lane, right, &mut state.1.1.1);
+        let prior = Self::raw_accounts(*state);
+        let tracked idle = state.1.1.0.0.finish_raw_pin(actor, lane, right, &mut state.1.1.1.0);
+        let ghost slot = Ghost(lane.occupation);
+        state.1.1.1.1.1.tracked_insert(slot, returned.clone());
+        prior.returned(Self::lane_accounts(*state), actor, slot, *returned);
+        Self::restore_raw(*state);
         let ghost after = Self::rejected_census(*state);
         assert(before.1.get(actor) == Some(lane));
         assert(before.1[actor].origin == key);
@@ -474,7 +959,7 @@ impl BackingPred {
         ensures Self::rejected_census(*state).1.get(right.key()) == right.value(),
     {
         Self::project_rejected_census(*state);
-        state.1.1.0.0.observed_raw_lane(right.key(), right.value(), right, &state.1.1.1);
+        state.1.1.0.0.observed_raw_lane(right.key(), right.value(), right, &state.1.1.1.0);
     }
 
     /// Moves an enrolled actor whose member counts no unit out of the counted members.
@@ -488,7 +973,7 @@ impl BackingPred {
             Self::well_formed(*final(state), member.instance_id()), final(state).0 == old(state).0,
             direct.instance_id() == actor.instance_id() && direct.key() == actor.key(),
             direct.value() == ActorPhase::Direct(member.key()),
-            final(state).1.1.1.value() == old(state).1.1.1.value(),
+            final(state).1.1.1.0.value() == old(state).1.1.1.0.value(),
             final(state).1.1.0.1.value() == old(state).1.1.0.1.value().remove(actor.key()),
     {
         Self::project_rejected_census(*state);
@@ -588,6 +1073,8 @@ impl BackingPred {
             Self::well_formed(*old(state), right.instance_id()), right.instance_id() == old(state).0.id(),
             receipt.is_some() == right.value().is_some(),
             receipt.is_some() ==> accounts_for(receipt.unwrap(), right.key(), right.value().unwrap(), false),
+            receipt.is_some() && receipt.unwrap().1.is_none() ==>
+                old(state).1.1.1.1.0.value().covered(CountDebit::member_only(right.key(), right.value().unwrap())),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.instance_id() == old(state).0.id(), settled.element() == right.key(),
@@ -603,7 +1090,7 @@ impl BackingPred {
             evidence.tracked_insert(key, receipt.tracked_unwrap());
             assert(evidence.dom() =~= set![key]);
         }
-        state.0.settle(key, record, evidence, &mut state.1.0, right, evidence)
+        state.0.settle(key, record, evidence, &mut state.1.0, &state.1.1.1.1.0, right, evidence)
     }
 
     /// Settles the row whose unit was released: a completed row ends, a departing one counts nothing.
@@ -613,6 +1100,7 @@ impl BackingPred {
         requires
             Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
             row.unit().is_some(), accounts_for(receipt, row.key(), row.unit().unwrap(), row.departing.is_some()),
+            receipt.1.is_none() ==> old(state).1.1.1.1.0.value().covered(CountDebit::member_only(row.key(), row.unit().unwrap())),
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row), final(state).1.1.0.1.value() == old(state).1.1.0.1.value(),
@@ -629,23 +1117,27 @@ impl BackingPred {
                 MemberMode::Departing(unit, charge) => (unit, charge),
                 _ => proof_from_false(),
             };
-            let tracked direct = state.0.depart(member.key(), unit, charge, receipt, &mut state.1.0, member, receipt);
+            let tracked direct = state.0.depart(member.key(), unit, charge, receipt, &mut state.1.0, &state.1.1.1.1.0, member, receipt);
             SettledRow { settled: None, direct: Some(direct) }
         }
     }
 
     /// The count still has live units, so the release has no bitmap return.
     pub(in crate::pool::banked_lifo) proof fn settle_decremented(
-        tracked state: &mut BackingState, tracked row: UnitRow, tracked count: MemberDecrement,
+        tracked state: &mut BackingState, tracked row: UnitRow, tracked count: MemberDecrement, tracked debit: &DebitToken,
     ) -> (tracked settled: SettledRow)
         requires
             Self::well_formed(*old(state), row.registry()), row.registry() == old(state).0.id(), row.well_formed(),
             row.unit().is_some(), count.covers(row.key(), row.unit().unwrap(), row.departing.is_some()),
             count.decrement().zero.is_none(),
+            debit.instance_id() == row.registry(),
+            debit.element().member == CountDebit::member_only(row.key(), row.unit().unwrap()).member,
+            debit.element().publication == CountDebit::member_only(row.key(), row.unit().unwrap()).publication,
         ensures
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             settled.settles(row),
     {
+        state.0.recorded_debit(debit.element(), &state.1.1.1.1.0, debit);
         Self::settle_unit(state, row, (count, None))
     }
 
@@ -686,7 +1178,7 @@ impl BackingPred {
     /// A grant that only adds enrolled actors keeps every cover.
     pub(in crate::pool::banked_lifo) proof fn grant_keeps_cover(before: BackingState, after: BackingState, registry: InstanceId)
         requires
-            Self::mid_formed(before, registry),
+            Self::moving_mid(before, registry),
             after.0 == before.0, after.1.0 == before.1.0, after.1.1.1 == before.1.1.1,
             after.1.1.0.0 == before.1.1.0.0,
             after.1.1.0.1.instance_id() == before.1.1.0.1.instance_id(),
@@ -694,7 +1186,7 @@ impl BackingPred {
                 &&& after.1.1.0.1.value().dom().contains(actor)
                 &&& after.1.1.0.1.value()[actor] == before.1.1.0.1.value()[actor]
             },
-        ensures Self::mid_formed(after, registry),
+        ensures Self::moving_mid(after, registry),
     {
         let ledger = after.1.0.value();
         let enrolled = after.1.1.0.1.value();
@@ -730,6 +1222,31 @@ impl BackingPred {
         Self::seal_rejected_census(*state);
     }
 
+    pub(in crate::pool::banked_lifo) proof fn enroll_counted(
+        tracked state: &mut BackingState, tracked member: &MemberHandle, tracked front: super::FrontAllocation,
+    ) -> (tracked reduced: super::FrontAllocation)
+        requires
+            Self::moving_mid(*old(state), old(state).0.id()),
+            member.instance_id() == old(state).0.id(), member.value().record().is_some(),
+            old(state).1.0.value().entering == Some(member.key()),
+            Self::enrolled_under(old(state).1.1.0.1.value(), member.key()),
+            Self::carries(*old(state), Some(front)),
+            front.instance_id() == old(state).0.id(), front.value().allocation.available > 0,
+            front.value().grant_member(member.key()).assigns(member.key(), member.value().record().unwrap()),
+        ensures
+            Self::moving_well(*final(state), old(state).0.id()), final(state).0 == old(state).0,
+            final(state).1.0.value().entering.is_none(),
+            Self::carries(*final(state), Some(reduced)),
+            reduced.instance_id() == front.instance_id(), reduced.key() == front.key(),
+            reduced.value() == front.value().grant_member(member.key()),
+    {
+        Self::project_rejected_census(*state);
+        let tracked reduced = state.0.enroll_root(member.key(), member.value().record().unwrap(), front.key(),
+            front.value(), &mut state.1.0, &mut state.1.1.1.1.0, front, member);
+        Self::seal_rejected_census(*state);
+        reduced
+    }
+
     /// Sends an enrolled actor to its slot; only a settled member row lets it leave the census.
     pub(in crate::pool::banked_lifo) proof fn checkout_enrolled(
         tracked state: &mut BackingState, tracked catalog: &SlotActorCatalog, tracked actor: SlotActor,
@@ -746,7 +1263,7 @@ impl BackingPred {
             Self::well_formed(*final(state), old(state).0.id()), final(state).0 == old(state).0,
             returning.instance_id() == actor.instance_id() && returning.key() == actor.key(),
             returning.value() == ActorPhase::Returning(slot),
-            final(state).1.1.1.value() == old(state).1.1.1.value(),
+            final(state).1.1.1.0.value() == old(state).1.1.1.0.value(),
             final(state).1.1.0.1.value() == old(state).1.1.0.1.value().remove(actor.key()),
     {
         Self::project_rejected_census(*state);

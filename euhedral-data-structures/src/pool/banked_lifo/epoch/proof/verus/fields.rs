@@ -366,6 +366,7 @@ impl FieldsPred {
             output.1.is_some() ==> {
                 let chain = output.1.unwrap();
                 &&& top(chain.order) == word
+                &&& chain.order == drain.unwrap().0.order()
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, view)
@@ -513,6 +514,7 @@ impl FieldsPred {
             output.1.is_some() ==> {
                 let chain = output.1.unwrap();
                 &&& top(chain.order) == slot
+                &&& chain.order == drain.unwrap().0.order()
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, view)

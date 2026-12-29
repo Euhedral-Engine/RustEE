@@ -589,7 +589,7 @@ impl QueueWord {
         verus_exec_expr! {{
             open_atomic_invariant!(shared.objective().inner() => spsc => {
                 let tracked (tail_point, Ghost(tickets)) =
-                    borrow_spsc_size_tail(&spsc, shared.spsc_key());
+                    borrow_spsc_size_tail(&spsc, shared.spsc_key(), None);
                 let (raw, Ghost(read)) =
                     (self.0).load(Ordering::Acquire, Tracked(view), Tracked(tail_point));
                 value = raw;

@@ -94,6 +94,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
             held.point() == word.cell().0, held.message() == claim.record().message,
             held.ticket() == claim.record().ticket, held.describes_claim_record(),
     {
+        read.point.covers_later(readable.stamp(), read.after, view);
         Self { word, readable, claim, read }
     }
 
@@ -235,6 +236,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         &&& crate::queues::verus::sp_credit::sees_latest(self.word.cell().0, view, self.readable.stamp())
         &&& view.contains(self.readable.required_view())
         &&& view.contains(self.read.after)
+        &&& self.word.cell().0.covers_writes(self.readable.stamp(), view)
     }
 
     /// A later view of the same thread still sees the held front.
@@ -242,6 +244,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         requires self.visible(earlier), later.contains(earlier),
         ensures self.visible(later),
     {
+        self.word.cell().0.covers_later(self.readable.stamp(), earlier, later);
         broadcast use euhedral_weak_memory::thread_view::group_thread_view_axioms;
         broadcast use euhedral_weak_memory::atomic_weak::AtomicPointsTo::get_timestamp_monotonic;
     }
@@ -317,6 +320,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         &&& read.follows_vacancy_floor(seen)
         &&& read.point == point
         &&& (key.payload)(read.word)
+        &&& claim.ready(claim.record().message.message)
         &&& read.publication == Some(claim.record().message)
         &&& read.ticket == claim.record().ticket
         &&& physical::records(slots, index, claim.record().payload, read.point, read.publication.unwrap())
@@ -387,6 +391,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
             out.1.matches(slot, *out.0), out.1.item() == self.item(),
             crate::queues::verus::sp_credit::sees_latest(*out.0, view, out.1.stamp()),
             view.contains(out.1.required_view()),
+            out.0.covers_writes(out.1.stamp(), view),
             out.0.hist().is_max_timestamp(out.1.stamp()),
             out.0.hist().get(out.1.stamp()) == Some((out.1.raw(), out.1.required_view())),
     {
@@ -656,6 +661,8 @@ impl<T: CompactPointer> RestoredCompactFront<T> {
             slots[idx as int].bounded_word_is_tag();
         };
         assert(key.window.cells[idx as int] == slots[idx as int].ptr.loc());
+        read.point.covers_later(msg.stamp, read.after, view);
+        ThreadView::contains_refl(msg.message);
         physical::prove_compact_parked_front(
             slots, protocol.registry_id(), reader@.claim.unwrap(), view, entry,
         );

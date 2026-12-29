@@ -35,7 +35,44 @@ recycler cannot enter the offer path, the caller keeps the original
 occurrence. Checked
 `close` gives the caller a witness for the gate transition. A retained
 recycler with that witness refuses any new return with its original item.
-`SharedPool::new` states the capacity, namespace and queue credential of the new pool and returns the linear `QueueFresh` right tied to that credential. A poll with that right ensures `None`, and offers need `QueueShared`, which only consuming `QueueFresh` makes; `shared_fresh_factory_composition` proves the miss. So emptiness is carried by that right and discharged through the verified bounded multi-producer queue proof. Whether a producer exists is not evidenced: `upgrade` ensures only the `Some` case. Cloning a recycler preserves its producer identity, queue capacity, and gate.
+Cloning a recycler preserves its producer identity, queue capacity, and gate.
+
+## Following a return
+
+Every accepted return has a queue identity and an unbounded reservation
+position. The producer reserves the position before publishing the payload.
+A later position can publish first. A consumer must start at the current
+head and can remove only its published prefix. The proof receipt of a
+successful offer binds the position to both the occurrence and its
+value at publication. Two records created by that publication preserve
+the binding. One stays with the history and one follows the item.
+
+An observation through `locate` authenticates the publication in the
+history and places the position either below the current head or at
+the exact published slot in the live window. A position below the
+head has already passed to a consumer. In a single-owner pool that
+consumer may still hold the item in its buffer.
+
+Each removal advances the head once and creates one permission for the
+position it crossed. A refill keeps these permissions in buffer order.
+Checkout transfers the permission with the occurrence. Clear records the
+permissions and payloads it discarded, separating buffered items from
+the batch removed by that call. Under shared checkout each successful
+poll ties the item to the actual head it removed. Comparing a receipt
+with a checkout or disposal for the same position proves the exact
+occurrence and payload.
+Returning that occurrence again uses a new position, even if its contents
+have stayed the same.
+
+The constructor supplies a fresh credential. Keeping it proves an empty
+checkout. Sharing it permits overlapping writers. The caller can also
+choose a sole writer, which carries the publication observations from
+one call to the next. A shared pool can reserve the consumer at
+construction. Its idle credential records the head between calls and
+rules out a competing claimant. These two credentials make successful
+returns, checkout and exhaustion provable directly. Each can be handed
+off to unrestricted sharing. The usual shared calls still allow
+contention, refusal and a miss. All credentials and records are erased.
 
 The [boxed guard](../../src/pool/pooled.rs) keeps the occurrence selected
 by checkout or factory creation, along with the originating queue,
@@ -68,8 +105,8 @@ implementation (`src/queues/verus/bounded_mp/`,
 `src/queues/core/sc_consume.rs`, and
 `src/queues/queue/role_types/{mpmc_ops,spsc_drain}.rs`) and the shared
 [ownership model](../../src/queues/verus/ownership.rs). The checked `offer`
-boundary lives directly in `queue_boundary.rs`; `src/pool/recycler/native.rs`
-retains only the standard `WeakReturn` handle wrappers (`downgrade`,
+boundary lives directly in `queue_boundary.rs`. The
+[native recycler](../../src/pool/recycler/native.rs) retains only the standard `WeakReturn` handle wrappers (`downgrade`,
 `clone_weak`, `upgrade`). The protocol starts with an empty tracked window and
 a fresh right. A caller holding this right can prove a new pool uses its
 factory. Obtaining a weak recycler keeps the fresh right available. Sharing
@@ -124,7 +161,10 @@ The [object pool tests](../../tests/object_pool.rs) cover live handle
 handoff, contention, exact refusal, partial reset, and nested unwinding.
 The [owner-drop regression](../../tests/unit/pool/recycler.rs) keeps one
 admitted producer live while dropping the pool and verifies a subsequent
-refusal for both pool kinds. The [composition proofs](../../src/pool/verus/composition.rs)
+refusal for both pool kinds. The [public clients](../../tests/unit/pool/object/public_clients.rs) follow
+repeated equal values through checkout and clear, transfer a reserved
+consumer to ordinary sharing, and check detachment and explicit return
+of buffered boxes. The [composition proofs](../../src/pool/verus/composition.rs)
 check the release contracts for factory and buffered checkout, clear
 followed by checkout, close and intact refusal, and the boxed guard's
 return receipt. The [allocator test](../../tests/object_pool_alloc.rs)

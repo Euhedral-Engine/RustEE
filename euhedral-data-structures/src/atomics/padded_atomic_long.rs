@@ -23,6 +23,9 @@ use vstd::wrapping::i64_specs::wrapping_add;
 #[cfg(verus_keep_ghost)]
 use super::verus::word::{earlier_attempts_failed, read_from, retry_chain};
 
+#[cfg(verus_keep_ghost)]
+use super::atomic_long::{WordCursors, WordKey};
+
 verus! {
 
 broadcast use group_view_history;
@@ -33,6 +36,10 @@ pub struct PaddedAtomicLong {
 }
 
 impl PaddedAtomicLong {
+    pub closed spec fn key(&self) -> WordKey<i64> {
+        padded_inner(self.value).key()
+    }
+
     pub closed spec fn namespace(&self) -> int {
         padded_inner(self.value).namespace()
     }
@@ -57,11 +64,20 @@ impl PaddedAtomicLong {
 impl PaddedAtomicLong {
     /// Creates a 128-byte cache-padded i64 atomic initialized to `value`.
     #[verus_spec(atomic =>
-        with Ghost(namespace): Ghost<int>
-        ensures atomic.namespace() == namespace, atomic.initial_value() == value,
+        with Ghost(namespace): Ghost<int>, Ghost(ordered): Ghost<bool>
+            -> initial: Tracked<(ViewSeen, WordCursors<i64>)>
+        ensures
+            atomic.key().ordered() == ordered, atomic.key().index == 0,
+            atomic.key().ready(initial@.1, initial@.0@),
+            atomic.key().observed(initial@.1, value),
+            atomic.namespace() == namespace, atomic.initial_value() == value,
     )]
     pub fn new(value: i64) -> Self {
-        let inner = verus_exec_expr! { AtomicLong::new(value, Ghost(namespace)) };
+        let (inner, _view, _rights) = verus_exec_expr! {
+            AtomicLong::new(value, Ghost(namespace), Ghost(0), Ghost(ordered))
+        };
+        proof_decl! { let tracked initial = (_view.get(), _rights.get()); }
+        proof_with! { |= Tracked(initial) }
         Self {
             value: CachePadded::new(inner),
         }
@@ -69,8 +85,14 @@ impl PaddedAtomicLong {
 
     /// Loads the current value with `SeqCst` ordering.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<LoadWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            *final(cursors) == *old(cursors),
+            self.key().observed(*old(cursors), result),
             receipt@.0.loc() == self.location(),
             receipt@.0.hist().get_value(self.first_timestamp()) == Some(self.initial_value()),
             receipt@.1.order == Ordering::SeqCst,
@@ -81,7 +103,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn get(&self) -> i64 {
         let (result, _receipt) = verus_exec_expr! {
-            padded_get(&self.value).load(Ordering::SeqCst, Tracked(view))
+            padded_get(&self.value).load(Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -89,8 +111,14 @@ impl PaddedAtomicLong {
 
     /// Loads the current value with `Acquire` ordering.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<LoadWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            *final(cursors) == *old(cursors),
+            self.key().observed(*old(cursors), result),
             receipt@.0.loc() == self.location(),
             receipt@.0.hist().get_value(self.first_timestamp()) == Some(self.initial_value()),
             receipt@.1.order == Ordering::Acquire,
@@ -101,7 +129,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn get_acquire(&self) -> i64 {
         let (result, _receipt) = verus_exec_expr! {
-            padded_get(&self.value).load(Ordering::Acquire, Tracked(view))
+            padded_get(&self.value).load(Ordering::Acquire, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -109,8 +137,14 @@ impl PaddedAtomicLong {
 
     /// Loads the current value with `Relaxed` ordering.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<LoadWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            *final(cursors) == *old(cursors),
+            self.key().observed(*old(cursors), result),
             receipt@.0.loc() == self.location(),
             receipt@.0.hist().get_value(self.first_timestamp()) == Some(self.initial_value()),
             receipt@.1.order == Ordering::Relaxed,
@@ -121,7 +155,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn get_opaque(&self) -> i64 {
         let (result, _receipt) = verus_exec_expr! {
-            padded_get(&self.value).load(Ordering::Relaxed, Tracked(view))
+            padded_get(&self.value).load(Ordering::Relaxed, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -129,8 +163,14 @@ impl PaddedAtomicLong {
 
     /// Loads the current value with `Relaxed` ordering.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<LoadWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            *final(cursors) == *old(cursors),
+            self.key().observed(*old(cursors), result),
             receipt@.0.loc() == self.location(),
             receipt@.0.hist().get_value(self.first_timestamp()) == Some(self.initial_value()),
             receipt@.1.order == Ordering::Relaxed,
@@ -141,7 +181,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn get_plain(&self) -> i64 {
         let (result, _receipt) = verus_exec_expr! {
-            padded_get(&self.value).load(Ordering::Relaxed, Tracked(view))
+            padded_get(&self.value).load(Ordering::Relaxed, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -149,8 +189,13 @@ impl PaddedAtomicLong {
 
     /// Stores the value with `SeqCst` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<StoreWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value),
             receipt@.0.loc() == self.location(),
             receipt@.2.order == Ordering::SeqCst,
             store_release(receipt@.0, receipt@.1, old(view)@, final(view)@, value, receipt@.2.timestamp, receipt@.2.message_view),
@@ -164,7 +209,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn set(&self, value: i64) {
         let _receipt = verus_exec_expr! {
-            padded_get(&self.value).store(value, Ordering::SeqCst, Tracked(view))
+            padded_get(&self.value).store(value, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         ()
@@ -172,8 +217,13 @@ impl PaddedAtomicLong {
 
     /// Stores the value with `Release` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<StoreWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value),
             receipt@.0.loc() == self.location(),
             receipt@.2.order == Ordering::Release,
             store_release(receipt@.0, receipt@.1, old(view)@, final(view)@, value, receipt@.2.timestamp, receipt@.2.message_view),
@@ -187,7 +237,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn lazy_set(&self, value: i64) {
         proof_decl! { let ghost receipt; }
-        proof_with! { Tracked(view) => Ghost(receipt) }
+        proof_with! { Tracked(view), Tracked(cursors) => Ghost(receipt) }
         self.set_release(value);
         proof_with! { |= Ghost(receipt) }
         ()
@@ -195,8 +245,13 @@ impl PaddedAtomicLong {
 
     /// Stores the value with `Release` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<StoreWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value),
             receipt@.0.loc() == self.location(),
             receipt@.2.order == Ordering::Release,
             store_release(receipt@.0, receipt@.1, old(view)@, final(view)@, value, receipt@.2.timestamp, receipt@.2.message_view),
@@ -210,7 +265,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn set_release(&self, value: i64) {
         let _receipt = verus_exec_expr! {
-            padded_get(&self.value).store(value, Ordering::Release, Tracked(view))
+            padded_get(&self.value).store(value, Ordering::Release, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         ()
@@ -218,8 +273,13 @@ impl PaddedAtomicLong {
 
     /// Stores the value with `Relaxed` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<StoreWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value),
             receipt@.0.loc() == self.location(),
             receipt@.2.order == Ordering::Relaxed,
             store_relaxed(receipt@.0, receipt@.1, old(view)@, final(view)@, value, receipt@.2.timestamp, receipt@.2.message_view),
@@ -233,7 +293,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn set_opaque(&self, value: i64) {
         let _receipt = verus_exec_expr! {
-            padded_get(&self.value).store(value, Ordering::Relaxed, Tracked(view))
+            padded_get(&self.value).store(value, Ordering::Relaxed, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         ()
@@ -241,8 +301,13 @@ impl PaddedAtomicLong {
 
     /// Stores the value with `Relaxed` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<StoreWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value),
             receipt@.0.loc() == self.location(),
             receipt@.2.order == Ordering::Relaxed,
             store_relaxed(receipt@.0, receipt@.1, old(view)@, final(view)@, value, receipt@.2.timestamp, receipt@.2.message_view),
@@ -256,7 +321,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn set_plain(&self, value: i64) {
         let _receipt = verus_exec_expr! {
-            padded_get(&self.value).store(value, Ordering::Relaxed, Tracked(view))
+            padded_get(&self.value).store(value, Ordering::Relaxed, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         ()
@@ -264,8 +329,14 @@ impl PaddedAtomicLong {
 
     /// Swaps in a value with `SeqCst` ordering and returns the previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), result),
+            self.key().wrote(*old(cursors), *final(cursors), value),
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, result, value,
@@ -276,7 +347,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn get_and_set(&self, value: i64) -> i64 {
         let (result, _receipt) = verus_exec_expr! {
-            padded_get(&self.value).swap(value, Ordering::SeqCst, Tracked(view))
+            padded_get(&self.value).swap(value, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -284,8 +355,14 @@ impl PaddedAtomicLong {
 
     /// Adds with wrapping and `SeqCst` ordering, returning the previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), result),
+            self.key().wrote(*old(cursors), *final(cursors), wrapping_add(result, delta)),
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, result, wrapping_add(result, delta),
@@ -296,7 +373,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn get_and_add(&self, delta: i64) -> i64 {
         let (result, _receipt) = verus_exec_expr! {
-            padded_get(&self.value).fetch_add(delta, Ordering::SeqCst, Tracked(view))
+            padded_get(&self.value).fetch_add(delta, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -304,8 +381,14 @@ impl PaddedAtomicLong {
 
     /// Adds with wrapping and `Release` ordering, returning the previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), result),
+            self.key().wrote(*old(cursors), *final(cursors), wrapping_add(result, delta)),
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::Release,
             update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, result, wrapping_add(result, delta),
@@ -316,7 +399,7 @@ impl PaddedAtomicLong {
     #[inline]
     pub fn get_and_add_release(&self, delta: i64) -> i64 {
         let (result, _receipt) = verus_exec_expr! {
-            padded_get(&self.value).fetch_add(delta, Ordering::Release, Tracked(view))
+            padded_get(&self.value).fetch_add(delta, Ordering::Release, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -324,8 +407,14 @@ impl PaddedAtomicLong {
 
     /// Adds with wrapping and `SeqCst` ordering, returning the updated value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.0.hist().value(receipt@.2.load_timestamp)),
+            self.key().wrote(*old(cursors), *final(cursors), result),
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, receipt@.0.hist().value(receipt@.2.load_timestamp), result,
@@ -338,7 +427,7 @@ impl PaddedAtomicLong {
     pub fn add_and_get(&self, delta: i64) -> i64 {
         proof_decl! { let ghost receipt; }
         let previous = {
-            proof_with! { Tracked(view) => Ghost(receipt) }
+            proof_with! { Tracked(view), Tracked(cursors) => Ghost(receipt) }
             self.get_and_add(delta)
         };
         proof_with! { |= Ghost(receipt) }
@@ -347,8 +436,14 @@ impl PaddedAtomicLong {
 
     /// Applies a wrapping `SeqCst` increment and returns the previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), result),
+            self.key().wrote(*old(cursors), *final(cursors), wrapping_add(result, 1i64)),
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, result, wrapping_add(result, 1),
@@ -360,7 +455,7 @@ impl PaddedAtomicLong {
     pub fn get_and_increment(&self) -> i64 {
         proof_decl! { let ghost receipt; }
         let result = {
-            proof_with! { Tracked(view) => Ghost(receipt) }
+            proof_with! { Tracked(view), Tracked(cursors) => Ghost(receipt) }
             self.get_and_add(1)
         };
         proof_with! { |= Ghost(receipt) }
@@ -369,8 +464,14 @@ impl PaddedAtomicLong {
 
     /// Applies a wrapping `SeqCst` increment and returns the updated value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.0.hist().value(receipt@.2.load_timestamp)),
+            self.key().wrote(*old(cursors), *final(cursors), result),
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, receipt@.0.hist().value(receipt@.2.load_timestamp), result,
@@ -383,7 +484,7 @@ impl PaddedAtomicLong {
     pub fn increment_and_get(&self) -> i64 {
         proof_decl! { let ghost receipt; }
         let result = {
-            proof_with! { Tracked(view) => Ghost(receipt) }
+            proof_with! { Tracked(view), Tracked(cursors) => Ghost(receipt) }
             self.add_and_get(1)
         };
         proof_with! { |= Ghost(receipt) }
@@ -392,8 +493,14 @@ impl PaddedAtomicLong {
 
     /// Applies a wrapping `SeqCst` decrement and returns the previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), result),
+            self.key().wrote(*old(cursors), *final(cursors), wrapping_add(result, -1i64)),
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, result, wrapping_add(result, -1i64),
@@ -405,7 +512,7 @@ impl PaddedAtomicLong {
     pub fn get_and_decrement(&self) -> i64 {
         proof_decl! { let ghost receipt; }
         let result = {
-            proof_with! { Tracked(view) => Ghost(receipt) }
+            proof_with! { Tracked(view), Tracked(cursors) => Ghost(receipt) }
             self.get_and_add(-1)
         };
         proof_with! { |= Ghost(receipt) }
@@ -414,8 +521,14 @@ impl PaddedAtomicLong {
 
     /// Applies a wrapping `SeqCst` decrement and returns the updated value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.0.hist().value(receipt@.2.load_timestamp)),
+            self.key().wrote(*old(cursors), *final(cursors), result),
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, receipt@.0.hist().value(receipt@.2.load_timestamp), result,
@@ -428,7 +541,7 @@ impl PaddedAtomicLong {
     pub fn decrement_and_get(&self) -> i64 {
         proof_decl! { let ghost receipt; }
         let result = {
-            proof_with! { Tracked(view) => Ghost(receipt) }
+            proof_with! { Tracked(view), Tracked(cursors) => Ghost(receipt) }
             self.add_and_get(-1)
         };
         proof_with! { |= Ghost(receipt) }
@@ -437,8 +550,14 @@ impl PaddedAtomicLong {
 
     /// Replaces the current value exactly when it equals `expected` using `SeqCst` on both outcomes.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.0.hist().value(receipt@.2.load_timestamp)),
+            if result { self.key().wrote(*old(cursors), *final(cursors), next) } else { *final(cursors) == *old(cursors) },
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             receipt@.2.failure_order == Some(Ordering::SeqCst),
@@ -458,7 +577,7 @@ impl PaddedAtomicLong {
     pub fn compare_and_set(&self, expected: i64, next: i64) -> bool {
         let (outcome, _receipt) = verus_exec_expr! {
             padded_get(&self.value).compare_exchange::<false>(
-                expected, next, Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                expected, next, Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -474,8 +593,14 @@ impl PaddedAtomicLong {
 
     /// Attempts a weak `SeqCst` compare-and-exchange. A matching value can still fail spuriously.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.0.hist().value(receipt@.2.load_timestamp)),
+            if result { self.key().wrote(*old(cursors), *final(cursors), next) } else { *final(cursors) == *old(cursors) },
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             receipt@.2.failure_order == Some(Ordering::SeqCst),
@@ -495,7 +620,7 @@ impl PaddedAtomicLong {
     pub fn weak_compare_and_set(&self, expected: i64, next: i64) -> bool {
         let (outcome, _receipt) = verus_exec_expr! {
             padded_get(&self.value).compare_exchange::<true>(
-                expected, next, Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                expected, next, Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -511,8 +636,14 @@ impl PaddedAtomicLong {
 
     /// Returns the witnessed value, equal to `expected` exactly when the exchange succeeded.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<UpdateWitness<i64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), result),
+            if result == expected { self.key().wrote(*old(cursors), *final(cursors), next) } else { *final(cursors) == *old(cursors) },
             receipt@.0.loc() == self.location(),
             receipt@.2.success_order == Ordering::SeqCst,
             receipt@.2.failure_order == Some(Ordering::SeqCst),
@@ -532,7 +663,7 @@ impl PaddedAtomicLong {
     pub fn compare_and_exchange(&self, expected: i64, next: i64) -> i64 {
         let (outcome, _receipt) = verus_exec_expr! {
             padded_get(&self.value).compare_exchange::<false>(
-                expected, next, Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                expected, next, Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -542,9 +673,16 @@ impl PaddedAtomicLong {
     }
     /// Applies a callback with a `SeqCst` CAS loop, returning the previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
-        requires forall|observed: i64| #[trigger] call_requires(update, (observed,)),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<CallbackWitness<i64, F>>
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input,), output),
                 Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
@@ -577,7 +715,7 @@ impl PaddedAtomicLong {
     pub fn get_and_update<F: FnMut(i64) -> i64>(&self, update: F) -> i64 {
         let (result, _, _receipt) = verus_exec_expr! {
             padded_get(&self.value).transform::<true, F>(
-                update, Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                update, Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -586,9 +724,16 @@ impl PaddedAtomicLong {
 
     /// Applies a callback with a `SeqCst` CAS loop, returning the updated value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
-        requires forall|observed: i64| #[trigger] call_requires(update, (observed,)),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<CallbackWitness<i64, F>>
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input,), output),
                 Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
@@ -621,7 +766,7 @@ impl PaddedAtomicLong {
     pub fn update_and_get<F: FnMut(i64) -> i64>(&self, update: F) -> i64 {
         let (_, result, _receipt) = verus_exec_expr! {
             padded_get(&self.value).transform::<true, F>(
-                update, Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                update, Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -630,9 +775,16 @@ impl PaddedAtomicLong {
 
     /// Applies a callback with a `SeqCst` CAS loop, returning the previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
-        requires forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<CallbackWitness<i64, F>>
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input, value), output),
                 Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
@@ -665,7 +817,7 @@ impl PaddedAtomicLong {
     pub fn get_and_accumulate<F: FnMut(i64, i64) -> i64>(&self, value: i64, update: F) -> i64 {
         let (result, _, _receipt) = verus_exec_expr! {
             padded_get(&self.value).combine::<false, F>(
-                value, update, Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                value, update, Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -674,9 +826,16 @@ impl PaddedAtomicLong {
 
     /// Applies a callback with a `SeqCst` CAS loop, returning the updated value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
-        requires forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<i64>>
+            -> receipt: Ghost<CallbackWitness<i64, F>>
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input, value), output),
                 Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
@@ -709,7 +868,7 @@ impl PaddedAtomicLong {
     pub fn accumulate_and_get<F: FnMut(i64, i64) -> i64>(&self, value: i64, update: F) -> i64 {
         let (_, result, _receipt) = verus_exec_expr! {
             padded_get(&self.value).combine::<false, F>(
-                value, update, Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                value, update, Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -720,10 +879,11 @@ impl PaddedAtomicLong {
 #[verus_verify]
 impl Default for PaddedAtomicLong {
     #[verus_spec(atomic =>
-        ensures atomic.namespace() == 0, atomic.initial_value() == 0,
+        ensures !atomic.key().ordered(), atomic.namespace() == 0, atomic.initial_value() == 0,
     )]
     fn default() -> Self {
-        proof_with! { Ghost(0) }
+        proof_decl! { let tracked initial; }
+        proof_with! { Ghost(0), Ghost(false) => Tracked(initial) }
         Self::new(0)
     }
 }

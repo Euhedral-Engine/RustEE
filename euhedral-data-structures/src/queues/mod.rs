@@ -17,7 +17,8 @@ mod verus;
 #[cfg(verus_keep_ghost)]
 use verus::publication_registry::release_marks::{
     Instance as ReleaseHistory, latest as LatestRelease, observed as ReleaseObservation,
-    recorded_views as ReleaseViews, view_tokens as ReleaseViewToken,
+    passed as RemovedPosition, passed_set as RemovedPositions, recorded_views as ReleaseViews,
+    view_tokens as ReleaseViewToken,
 };
 #[cfg(not(verus_keep_ghost))]
 type ReleaseHistory = ();
@@ -29,6 +30,10 @@ type ReleaseObservation = ();
 type ReleaseViews = ();
 #[cfg(not(verus_keep_ghost))]
 type ReleaseViewToken = ();
+#[cfg(not(verus_keep_ghost))]
+type RemovedPosition = ();
+#[cfg(not(verus_keep_ghost))]
+type RemovedPositions = ();
 #[cfg(verus_keep_ghost)]
 use verus::producer_writer::{WriterLease, WriterState};
 #[cfg(not(verus_keep_ghost))]
@@ -52,7 +57,15 @@ pub(in crate::queues) type ErasedEmptyFront = std::marker::PhantomData<fn()>;
 #[cfg(verus_keep_ghost)]
 pub(crate) use verus::ownership;
 #[cfg(verus_keep_ghost)]
-pub use verus::ownership::{OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
+pub use verus::ownership::{
+    OwnsOccurrence, QueueFresh, QueueRead, QueueShared, QueueWrite, Retired,
+};
+#[cfg(not(verus_keep_ghost))]
+pub(crate) type QueueWrite = pool_types::QueueShared;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) type Retired<T> = std::marker::PhantomData<fn() -> T>;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use consumer_claim::{Checkout, McIdle};
 #[cfg(verus_keep_ghost)]
 pub(crate) type BoundedMpQueueAccess<T> =
     vstd::shared::Shared<verus::bounded_mp::BoundedMpAccess<T, TaggedSlot<T>>>;
@@ -66,6 +79,8 @@ pub(in crate::queues) mod erased_queue_types {
     pub(in crate::queues) use super::queue::role_types::{
         McBatchState as ErasedMcBatchState, RawMpSinkAttachment as MpSinkAttachment,
     };
+    pub(in crate::queues) use super::queue::sink::TransferBound;
+    pub(in crate::queues) use super::sp_access::verus::{IdleSize, SizeObservation};
     pub(in crate::queues) type ErasedRecyclerRing<T, S> =
         vstd::shared::Shared<super::verus::chunk_window::RingInvariant<super::chunk::Chunk<T, S>>>;
     pub(in crate::queues) type ErasedCoreMpProtocol<T, S> =
@@ -90,6 +105,7 @@ pub(in crate::queues) mod erased_queue_types {
         vstd::map::Map<vstd::prelude::int, super::queue::role_types::MpDequeue<T, S>>;
     pub(in crate::queues) type ErasedMpHeadObsOpt =
         Option<super::queue::role_types::MpHeadObservation>;
+    pub(in crate::queues) type ErasedMpMiss<T, S> = Option<super::queue::MpRead<T, S>>;
     pub(in crate::queues) type ErasedGrowingStart<T, S> =
         super::core::assembly::activation::GrowingStart<T, S>;
 }
@@ -99,7 +115,10 @@ pub(in crate::queues) mod erased_queue_types {
     use core::marker::PhantomData;
 
     pub(in crate::queues) type UnifiedActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
-    pub(in crate::queues) type ErasedMcBatchState = ();
+    pub(in crate::queues) type ErasedMcBatchState<T, S> = PhantomData<fn() -> (T, S)>;
+    pub(in crate::queues) type IdleSize<'a> = PhantomData<&'a ()>;
+    pub(in crate::queues) type SizeObservation = ();
+    pub(in crate::queues) type TransferBound<'a, T, S> = PhantomData<(&'a (), fn() -> (T, S))>;
     pub(in crate::queues) type MpSinkAttachment<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedRecyclerRing<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedCoreMpProtocol<T, S> = PhantomData<fn() -> (T, S)>;
@@ -112,13 +131,14 @@ pub(in crate::queues) mod erased_queue_types {
     pub(in crate::queues) type ErasedSpscDequeueMap<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedMpDequeueMap<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedMpHeadObsOpt = ();
+    pub(in crate::queues) type ErasedMpMiss<T, S> = PhantomData<fn() -> (T, S)>;
     pub(in crate::queues) type ErasedGrowingStart<T, S> = PhantomData<fn() -> (T, S)>;
 }
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 #[cfg(verus_keep_ghost)]
 pub use consumer_claim::{
-    Checkout, FlagRefused, FlagReleased, claim_namespace as consumer_claim_namespace,
+    Checkout, FlagRefused, FlagReleased, McIdle, claim_namespace as consumer_claim_namespace,
 };
 pub use partitioned::{
     Dispatch, DispatchHistory, PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue,
@@ -127,10 +147,28 @@ pub use partitioned::{
     PartitionedSpscQueue,
 };
 #[cfg(verus_keep_ghost)]
-pub use partitioned::{PartitionedMpAccess, PartitionedMpHeads};
+pub use partitioned::{
+    PartitionBatch, PartitionPeek, PartitionPoll, PartitionedMpAccess, PartitionedMpHeads,
+};
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type MpOfferReceipt<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type MpPublications<T> = std::marker::PhantomData<fn() -> T>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type PartitionBatch<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type PartitionPeek<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type PartitionPoll<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(verus_keep_ghost)]
+pub use self::verus::cleared::SingleClear;
 pub use plain_queue::PlainQueue;
 #[cfg(verus_keep_ghost)]
 pub use queue::consumer_claims::ClearReceipt;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::queues) type SingleClear<T, S> = std::marker::PhantomData<fn() -> (T, S)>;
+#[cfg(verus_keep_ghost)]
+pub use queue::{MpPublications, MpRead};
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/unit/queues/core/actual_arc_role_control.rs"]
 mod actual_arc_role_control;
@@ -156,14 +194,18 @@ mod mp_custody;
 mod raw_chunk_retirement;
 
 #[cfg(verus_keep_ghost)]
+pub use sp_access::verus::{IdleSize, MpFillWindow, SizeObservation};
+
+#[cfg(verus_keep_ghost)]
 pub use queue::role_types::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt, SpscConsumeTrace,
     SpscDequeue, SpscDrainTrace, SpscEmptyFront, SpscEnqueue, SpscInspectTrace, SpscPeek,
+    SpscRollback,
 };
 #[cfg(verus_keep_ghost)]
 pub use queue::sink::{
-    SinkPush, SinkSpec, TransferTrace, mp_producer_transfer_published_views,
+    SinkPush, SinkSpec, TransferBound, TransferTrace, mp_producer_transfer_published_views,
     mp_producer_transfer_publishes, plain_queue_transfer_appends, producer_transfer_advances,
     producer_transfer_published_views, sink_has_budget, sink_transferred, sink_transferred_from,
     vec_deque_transfer_appends, vec_transfer_appends,
@@ -199,6 +241,14 @@ const _: fn() = || {
         crate::queues::chunk::TaggedSlot<u64>,
         crate::queues::chunk::Chunk<u64, crate::queues::chunk::TaggedSlot<u64>>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::queue::role_types::batch_state::McBatchState<
+        u64,
+        crate::queues::chunk::TaggedSlot<u64>,
+    > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::consumer_claim::McIdle as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::sp_access::verus::consumer::IdleSize as AmbiguousIfObjective<_>>::check;
+    let _ =
+        <crate::queues::sp_access::verus::consumer::MpFillWindow as AmbiguousIfObjective<_>>::check;
     let _ = <crate::queues::core::assembly::activation::BoundedStart<
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
@@ -264,4 +314,6 @@ const _: fn() = || {
         u64,
         crate::queues::chunk::TaggedSlot<u64>,
     > as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::verus::ownership::QueueRead as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::queues::verus::ownership::QueueWrite as AmbiguousIfObjective<_>>::check;
 };

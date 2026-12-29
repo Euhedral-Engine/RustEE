@@ -20,8 +20,10 @@ use super::trusted::epoch_refs::EpochLifetime;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{EpochAccess, EpochReset};
 #[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::DebtAcknowledgment;
+#[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
-    ClearedRoot, CohortAction, CohortRecords, RootDependency, registered_epoch,
+    ClearedRoot, CohortAction, CohortRecords, RootDependency, has_predecessor, registered_epoch,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::MarkObservation;
@@ -66,10 +68,11 @@ impl BankedLifo {
         &&& head.fast.tagged.observes(stamp.element().1.word, *stamp, entered)
         &&& self.debt_settlement_input(id, held, amount, commit, entered)
         &&& sponsor.instance_id() == self.slot_actor_id()
-        &&& sponsor.value().can_pay_debt()
+        &&& sponsor.clearable(head.fast.tagged.actor_registration().1, id, observed.value().identity, entered)
+        &&& commit.is_some() ==> sponsor.value().may_pay(commit.unwrap().key())
         &&& if held.member.is_some() {
             let member = held.member.unwrap().key();
-            sponsor.value() == ActorPhase::for_member(member)
+            sponsor.value().enrolled_as(member)
         } else {
             &&& amount == 1 && sponsor.value().can_pin()
             &&& held.raw.is_some() ==> held.raw.unwrap().raw_actor() == Some(sponsor.key())
@@ -128,7 +131,7 @@ impl BankedLifo {
     ) -> bool {
         &&& finished.contains(entered)
         &&& id == FIRST_EPOCH ==> cleared.0 == held
-        &&& cleared.5 == sponsor
+        &&& sponsor.after_clear(cleared.5)
         &&& cleared.4.discharged().is_some()
             ==> cleared.4.discharged().unwrap().value().actor() == Some(sponsor)
         &&& cleared.0.snapshot().is_some() == held.snapshot().is_some()
@@ -203,9 +206,13 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(observed): Tracked<&CohortRoots::messages>, Tracked(adopted): Tracked<CohortRoots::adopted>,
-            Tracked(dependency): Tracked<Option<RootDependency<'_>>>, Ghost(link_ns): Ghost<int>
-            -> output: Tracked<ClearedRoot>
+            Tracked(dependency): Tracked<Option<RootDependency<'_>>>, Ghost(link_ns): Ghost<int>, Tracked(sponsor): Tracked<SlotActor>, Tracked(winner): Tracked<Option<&DebtAcknowledgment>>
+            -> output: Tracked<(ClearedRoot, SlotActor)>
         requires
+            sponsor.instance_id() == self.slot_actor_id(),
+            id != FIRST_EPOCH && has_predecessor(observed.value().publication.unwrap())
+                ==> winner.is_some() && winner.unwrap().matches(observed.value().identity.unwrap()),
+            sponsor.clearable(head.fast.tagged.actor_registration().1, id, observed.value().identity, old(vs)@),
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
             self.encoding.valid(0, id), id != self.encoding.empty_id(),
@@ -238,7 +245,7 @@ impl BankedLifo {
                 &&& observed.value().publication == Some(held.snapshot().unwrap().publication.value())
                 &&& observed.value().identity == Some((held.snapshot().unwrap().publication.instance_id(), held.snapshot().unwrap().birth))
             },
-        ensures output@.entered == old(vs)@, output@.witnessed(self, head, expected, id, observed.value(), final(vs)@),
+        ensures sponsor.after_clear(output@.1), output@.0.entered == old(vs)@, output@.0.witnessed(self, head, expected, id, observed.value(), final(vs)@),
         no_unwind
     )]
     #[allow(
@@ -276,13 +283,19 @@ impl BankedLifo {
         let exchanged = {
             proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(dependency), Tracked(None), Ghost((0u32, id)),
             Ghost((0u32, empty)), Ghost(CohortAction::Clear), Tracked(edit), Tracked(backing),
-            Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()), Tracked(None) => Tracked(receipt) }
+            Tracked(debts), Tracked(None), Tracked(None), Tracked(CohortActorEdit::unchanged()), Tracked(None), Tracked(Some(sponsor)), Tracked(winner) => Tracked(receipt) }
             head.fast.tagged.compare_cohort(expected, next)
         };
         proof_decl! {
             let ghost compared = vs@;
             let ghost mut released = None;
             let tracked mut vacancy_sample = None;
+            let tracked mut restored = None;
+            let tracked hold = receipt.10.tracked_unwrap();
+            let tracked retiring = if exchanged.is_ok() { Some((hold, Ghost(1nat))) } else {
+                restored = Some(hold.into_idle(self.backing_id(), 1));
+                None
+            };
         }
         if exchanged.is_ok() {
             proof_decl! {
@@ -297,17 +310,18 @@ impl BankedLifo {
                 }
                 let tracked returned;
             }
-            proof_with! { Tracked(vs), Tracked(units), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(None), Tracked(None)
+            proof_with! { Tracked(vs), Tracked(units), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(None), Tracked(None), Tracked(retiring)
             => Tracked(returned) }
             self.release_record(id, 1);
             proof! {
+                restored = returned.8;
                 if returned.0@.0.is_some() {
                     released = Some((returned.0@.0.unwrap(), returned.0@.1));
                     vacancy_sample = returned.2;
                 }
             }
         }
-        proof_decl! { let tracked output = ClearedRoot { cas: receipt.0, vacancy_sample, entered, compared, released }; }
+        proof_decl! { let tracked output = (ClearedRoot { cas: receipt.0, vacancy_sample, entered, compared, released }, restored.tracked_unwrap()); }
         proof_with! { |= Tracked(output) }
         ()
     }
@@ -478,9 +492,10 @@ impl BankedLifo {
             let ghost after_adoption = vs@;
             let tracked keep = adopted.0.clone();
             let tracked root;
+            let tracked winner = settlement.borrow_acknowledgment();
         }
         proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(observed), Tracked(adopted.0),
-        Tracked(dependency), Ghost(link_ns) => Tracked(root) }
+        Tracked(dependency), Ghost(link_ns), Tracked(returned_actor), Tracked(winner) => Tracked(root) }
         self.clear_published_root(head, expected, id);
         proof_decl! {
             if support.snapshot().is_some() {
@@ -503,7 +518,7 @@ impl BankedLifo {
                 implies selected.cursor_published(reader, vs@) by {
             }
 
-            let tracked cleared = (support, keep, root, Ghost(reset), settlement, returned_actor);
+            let tracked cleared = (support, keep, root.0, Ghost(reset), settlement, root.1);
         }
         proof_with! { |= Tracked(cleared) }
         ()

@@ -15,6 +15,7 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::super::banks::selectors;
 use super::super::encoding::Encoding;
 use super::super::gate::HeadIdentity;
 use super::super::tagged::{in_range, tag};
@@ -38,9 +39,11 @@ broadcast use group_view_history;
 pub(in crate::pool::banked_lifo) type Generations = ((Option<nat>, Option<nat>), (Option<nat>, Option<nat>));
 
 pub ghost struct HeadMark {
+    pub opening: super::gate_model::Opening,
     pub word: u64,
     pub generation: Option<nat>,
     pub revision: nat,
+    pub publication: Option<selectors::Publication>,
     pub retirement: Option<(u32, nat)>,
     pub successor: Option<LinkPublication>,
     pub cohort_view: Option<ThreadView>,
@@ -48,6 +51,7 @@ pub ghost struct HeadMark {
 
 impl HeadMark {
     pub(in crate::pool::banked_lifo) open spec fn carries_links(self, view: ThreadView) -> bool {
+        &&& super::gate_model::acquired(self.opening, view)
         &&& self.successor.is_some() ==> self.successor.unwrap().seen(view)
         &&& self.cohort_view.is_some() ==> view.contains(self.cohort_view.unwrap())
     }
@@ -56,6 +60,7 @@ impl HeadMark {
         requires self.carries_links(before), after.contains(before),
         ensures self.carries_links(after),
     {
+        super::gate_model::carry_opening(self.opening, before, after);
         if let Some(cohort) = self.cohort_view {
             ThreadView::contains_trans(after, before, cohort);
         }
@@ -163,7 +168,7 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
 }
 
 pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat, successor: Option<LinkPublication>) -> TagHistory {
-    let mark = HeadMark { word, generation: Some(0), revision: at, retirement: None, successor, cohort_view: None };
+    let mark = HeadMark { word, opening: None, generation: Some(0), revision: at, publication: None, retirement: None, successor, cohort_view: None };
     TagHistory {
         marks: Map::empty().insert(at, mark),
         issued: Map::empty().insert(active_key(mark), at),
@@ -531,6 +536,8 @@ impl HeadInit {
         &&& self.chain.valid(self.directory, self.point.hist().thread_view(self.time))
         &&& top(self.chain.order) == self.word as u32
         &&& self.chain.top_publication() == self.ledger.value().marks[self.time].successor
+        &&& self.ledger.value().marks[self.time].publication.is_none()
+        &&& self.ledger.value().marks[self.time].opening.is_none()
         &&& valid(self.ledger.value(), self.point.hist(), self.time, ((Some(0), None), (None, None)))
     }
 
@@ -642,6 +649,68 @@ impl AvailabilityObservation {
     }
 }
 
+/// Every selector write is a read-modify-write, including a current
+/// sample storing the same word. A current acquire therefore sees the
+/// publication that activated the selected bank.
+#[verifier::opaque]
+pub(in crate::pool::banked_lifo) open spec fn covers_updates(
+    history: AtomicHistory<u64>, view: ThreadView,
+) -> bool {
+    forall|i: nat| #[trigger] history.contains_timestamp(i) ==> view.contains(history.thread_view(i))
+}
+
+pub(in crate::pool::banked_lifo) proof fn first_update(history: AtomicHistory<u64>, at: nat)
+    requires crate::pool::trusted::history::contiguous(history, at, at),
+    ensures covers_updates(history, history.thread_view(at)),
+{
+    reveal(covers_updates);
+    ThreadView::contains_refl(history.thread_view(at));
+}
+
+pub(in crate::pool::banked_lifo) proof fn preserve_updates(
+    before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, step: UpdateData, word: u64,
+)
+    requires
+        covers_updates(before.hist(), before.hist().thread_view(step.load_timestamp)),
+        before.hist().thread_view(step.load_timestamp) == step.load_message_view,
+        step.store_message_view.contains_strict(step.load_message_view),
+        euhedral_weak_memory::atomic_weak::store_insert_history(
+            before, after, word, step.load_timestamp + 1, step.store_message_view),
+    ensures
+        covers_updates(after.hist(), after.hist().thread_view(step.load_timestamp + 1)),
+        covers_updates(before.hist(), step.store_message_view),
+{
+    reveal(covers_updates);
+    ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+    ThreadView::contains_refl(step.store_message_view);
+    let stored = step.load_timestamp + 1;
+    assert(after.hist().thread_view(stored) == step.store_message_view);
+    assert forall|i: nat| #[trigger] before.hist().contains_timestamp(i)
+        implies step.store_message_view.contains(before.hist().thread_view(i)) by {
+        ThreadView::contains_trans(step.store_message_view, step.load_message_view, before.hist().thread_view(i));
+    }
+    assert forall|i: nat| #[trigger] after.hist().contains_timestamp(i)
+        implies step.store_message_view.contains(after.hist().thread_view(i)) by {
+        if i != stored {
+            assert(before.hist().contains_timestamp(i));
+            assert(after.hist().thread_view(i) == before.hist().thread_view(i));
+        }
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn acquire_updates(
+    history: AtomicHistory<u64>, message: ThreadView, returned: ThreadView,
+)
+    requires covers_updates(history, message), returned.contains(message),
+    ensures covers_updates(history, returned),
+{
+    reveal(covers_updates);
+    assert forall|i: nat| #[trigger] history.contains_timestamp(i)
+        implies returned.contains(history.thread_view(i)) by {
+        ThreadView::contains_trans(returned, message, history.thread_view(i));
+    }
+}
+
 pub tracked struct LatestSample {
     pub(in crate::pool::banked_lifo) tracked stamp: MarkObservation,
     pub(in crate::pool::banked_lifo) ghost before: AtomicPointsTo<u64>,
@@ -724,6 +793,10 @@ impl TaggedMutation {
         &&& new.0 == old.0 + 1
         &&& old.1.revision <= old.0
         &&& new.1.revision == new.0
+        &&& selectors::authentic(new.1, loc)
+        &&& new.1.publication.is_some()
+        &&& new.1.publication.unwrap() == (new.1.publication.unwrap().0, self.before, self.after,
+            self.event, self.entered, self.exited)
         &&& self.before.hist().is_max_timestamp(old.0)
         &&& self.after.hist().is_max_timestamp(new.0)
         &&& update_success(self.before, self.after, self.entered, self.exited, old.1.word, new.1.word,

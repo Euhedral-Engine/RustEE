@@ -83,6 +83,22 @@ proof fn receipts_seen_after_return<const CLASSES: usize>(
 
 } // verus!
 
+/// One revision per delivery, including consecutive equal values.
+#[inline(always)]
+#[verus_verify]
+#[verus_spec(
+    with Tracked(delivered): Tracked<&mut Seq<u64>>
+    requires call_requires(*old(callback), (value,)),
+    ensures
+        *final(callback) == *old(callback),
+        call_ensures(*old(callback), (value,), ()),
+        *final(delivered) == old(delivered).push(value),
+)]
+fn deliver<F: FnMut(u64)>(callback: &mut F, value: u64) {
+    callback(value);
+    proof_decl! { delivered.tracked_push(value); }
+}
+
 #[verus_verify]
 impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Reads the value of a popped slot, then returns the slot, in that order.
@@ -245,7 +261,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         with Ghost(base): Ghost<int>, Ghost(class): Ghost<nat>, Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(chain): Tracked<PairChain>, Tracked(actors): Tracked<Map<nat, SlotActors>>,
             Tracked(rights): Tracked<ReturnRights>
-            -> out: Tracked<(Map<nat, SlotReturn>, ReturnRights)>
+            -> out: Tracked<(Map<nat, SlotReturn>, ReturnRights, Seq<u64>)>
         requires
             self.slots.well_formed(startup_bitmap_namespace(base)),
             self.walks_class(class, base),
@@ -258,6 +274,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             forall|v: u64| #[trigger] call_requires(f, (v,)),
         ensures
             *final(next) == EMPTY_INDEX,
+            out@.2 == chain_values(chain),
+            chain.order.len() == 0 ==> out@.1 == rights && out@.0.dom().is_empty(),
             out@.1.valid_for(self.credit_id()),
             out@.1.next_id() == rights.next_id() + chain.order.len(),
             out@.1.end_id() == rights.end_id(),
@@ -271,6 +289,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         proof_decl! {
             let tracked mut chain = chain;
             let tracked mut actors = actors;
+            let ghost issued = rights;
             let tracked mut rights = rights;
             let ghost order0 = chain.order;
             let ghost first = rights.next_id();
@@ -278,6 +297,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let ghost view0 = view@;
             let ghost values0 = chain_values(chain);
             let ghost f0 = f;
+            let tracked mut delivered = Seq::<u64>::tracked_empty();
             assert(values0.skip(0) =~= values0);
             ThreadView::contains_refl(view0);
             let tracked mut receipts = Map::<nat, SlotReturn>::tracked_empty();
@@ -294,12 +314,15 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 rights.valid_for(self.credit_id()),
                 rights.end_id() == end0,
                 first <= rights.next_id(),
+                first == rights.next_id() ==> rights == issued && receipts.dom().is_empty(),
                 rights.next_id() - first + chain.order.len() == order0.len(),
                 rights.next_id() + chain.order.len() <= rights.end_id(),
                 chain.order == order0.skip(rights.next_id() - first),
                 chain_values(chain) == values0.skip(rights.next_id() - first),
                 values0.len() == order0.len(),
                 f == f0,
+                delivered.len() == rights.next_id() - first,
+                forall|k: int| 0 <= k < delivered.len() ==> #[trigger] delivered[k] == values0[k],
                 forall|k: int| 0 <= k < rights.next_id() - first ==>
                     #[trigger] call_ensures(f0, (values0[k],), ()),
                 receipts_ready(order0, first, rights.next_id() - first, receipts, self.credit_id()),
@@ -328,6 +351,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 chain = rest;
                 actors = rest_actors;
                 rights = spent;
+                super::available_slots::traffic::before_delivery(returned.receipt);
                 receipts.tracked_insert(rights_before.next_id(), returned);
                 receipts_after_return(
                     order0, first, rights_before.next_id() - first, receipts_before, returned,
@@ -345,7 +369,10 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 );
             }
             proof_decl! { assert(*next == chain_top(chain.order)); }
-            f(value);
+            {
+                proof_with! { Tracked(&mut delivered) }
+                deliver(&mut f, value);
+            }
             proof_decl! {
                 assert(value == values_before[0]);
                 assert(value == values0[rights_before.next_id() - first]);
@@ -354,8 +381,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         }
         proof_decl! {
             assert(chain.order.len() == 0);
+            assert(delivered =~= values0);
         }
-        proof_with! { |= Tracked((receipts, rights)) }
+        proof_with! { |= Tracked((receipts, rights, delivered)) }
         ()
     }
 

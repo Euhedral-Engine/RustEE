@@ -66,6 +66,8 @@ pub(in crate::pool::banked_lifo) tracked struct CohortRemoval {
     pub tracked settled: Option<SettledBacking>,
     pub tracked comparison: Option<CohortCas>,
     pub ghost allocation: RecordAllocation,
+    pub tracked miss: Option<crate::pool::banked_lifo::trusted::quota::MissInterval>,
+    pub ghost census: crate::pool::banked_lifo::tagged::census::CohortCensus,
     pub tracked missed_words: Option<Map<nat, WordObservation>>,
     pub ghost allocation_views: (ThreadView, ThreadView),
     pub ghost proposed: Option<(PublicationKey, RecordPublication)>,
@@ -146,6 +148,10 @@ impl ClearedRoot {
             &&& {
                 let actual = self.cas.before.hist().value(self.cas.event.load_timestamp);
                 &&& actual != expected
+                &&& self.cas.failed.is_some()
+                &&& self.cas.failed.unwrap().instance_id() == head.fast.tagged.record_log_id()
+                &&& self.cas.failed.unwrap().key() == self.cas.event.load_timestamp
+                &&& self.cas.failed.unwrap().value().word == actual
                 &&& update_fail(self.cas.before, self.cas.after, self.entered, finished,
                     actual, Acquire, self.cas.event)
             }

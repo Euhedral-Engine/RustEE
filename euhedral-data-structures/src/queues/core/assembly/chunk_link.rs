@@ -70,6 +70,7 @@ pub(in crate::queues) proof fn slot_right<T, S: SlotStorage<T>>(
         built.0.vacant_at(chunk, index as int, built.1@),
         sees_latest(built.0.tag, seen, built.1@),
         seen.contains(built.0.tag.hist().thread_view(built.1@)),
+        built.0.tag.covers_writes(built.1@, seen),
 {
     let tracked (cell, tag, stamp) = S::slot_parts(chunk.slot_values(), index, slot, seen);
     (SlotRight { phantom: core::marker::PhantomData, cell, tag }, stamp)
@@ -158,6 +159,7 @@ impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {
             vacant < linked.1@.receipt().timestamp,
             linked.1@.receipt().message_view.contains(old(view)@),
             linked.1@.receipt().message_view == final(view)@,
+            linked.2@.writer_view(linked.1@.receipt().timestamp) == final(view)@,
             store_insert_history(shared.constant().prior, linked.2@, linked.1@.marker(),
                 linked.1@.receipt().timestamp, linked.1@.receipt().message_view),
         opens_invariants any

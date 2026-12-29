@@ -72,6 +72,14 @@ tokenized_state_machine! {
         }
 
         property! {
+            agrees(word: nat, bits: u64, known: Map<nat, u64>) {
+                have words >= [word => bits];
+                have private >= Some(known);
+                assert(known.dom().contains(word) && known[word] == bits);
+            }
+        }
+
+        property! {
             incompatible(known: Map<nat, u64>) {
                 have private >= Some(known);
                 have shared >= [() => ()];
@@ -159,7 +167,7 @@ impl FreeIndexAccess {
 
     pub(in crate::pool) closed spec fn bitmap_valid(self) -> bool {
         &&& self.bitmap_tokens_valid()
-        &&& self.roster.valid()
+        &&& self.roster.valid() && !self.roster.scoped()
         &&& self.roster.private() == self.private()
         &&& self.roster.head_count() == 1
     }
@@ -176,6 +184,29 @@ impl FreeIndexAccess {
         self.words().dom().contains(word) && set_bit(self.words()[word], idx & 63)
     }
 
+    /// Available indices in pop order, while the caller retains exclusive access.
+    pub closed spec fn order(self) -> Seq<u32> {
+        self.roster.order(0)
+    }
+
+    pub(in crate::pool) proof fn observe_bit(
+        tracked &self, idx: u32, tracked right: &WordRight,
+    )
+        requires
+            self.bitmap_valid(), self.private(), right.instance_id() == self.bitmap_id(),
+            right.key() == idx as nat / 64,
+        ensures self.checked_out(idx) == set_bit(right.value(), idx & 63),
+    {
+        self.instance.agrees(right.key(), right.value(), self.words(), right, self.private.tracked_borrow());
+    }
+
+    pub(in crate::pool) proof fn project_bitmap(self)
+        requires self.bitmap_valid(),
+        ensures
+            self.id() == (self.bitmap_id(), self.roster_id(), self.capacity()),
+            self.order() == self.roster_state().order(0),
+    {}
+
     /// Whether every in-range index is currently checked out.
     pub open spec fn all_checked_out(self, capacity: u32) -> bool
         recommends self.private(),
@@ -189,7 +220,9 @@ impl FreeIndexAccess {
 
     pub(in crate::pool) closed spec fn balanced(self) -> bool {
         &&& self.words().dom() == Set::<nat>::range(0, word_count(self.capacity as nat))
+        &&& self.order().len() == self.roster.count(0)
         &&& self.roster.count(0) + self.checked_out_set().len() == self.capacity as nat
+        &&& forall|idx: u32| idx < self.capacity ==> !self.checked_out(idx) == #[trigger] self.order().contains(idx)
     }
 
     pub closed spec fn valid(self) -> bool {
@@ -211,6 +244,7 @@ impl FreeIndexAccess {
             self.bitmap_valid(),
             self.id() == (self.bitmap_id(), self.roster_id(), self.capacity()),
             self.private() ==> self.balanced(),
+            self.order() == self.roster_state().order(0),
     {}
 
     pub(in crate::pool) proof fn start(
@@ -223,6 +257,8 @@ impl FreeIndexAccess {
             private.unwrap().value() == initial_words(capacity as nat, full),
             roster.valid(), roster.private(), roster.head_count() == 1,
             roster.count(0) == if full { capacity as nat } else { 0nat },
+            roster.order(0).len() == roster.count(0),
+            forall|i: int| 0 <= i < roster.order(0).len() ==> #[trigger] roster.order(0)[i] == i,
         ensures
             access.valid(), access.private(),
             access.words() == private.unwrap().value(),
@@ -237,6 +273,11 @@ impl FreeIndexAccess {
         assert forall|idx: u32| idx < capacity implies #[trigger] access.checked_out(idx) == !full by {
             access.initial_index(capacity as nat, full, idx);
         };
+        assert forall|idx: u32| idx < capacity implies !access.checked_out(idx) == #[trigger] access.order().contains(idx) by {
+            if full {
+                assert(access.order()[idx as int] == idx);
+            }
+        }
         if full {
             assert(access.checked_out_set() =~= Set::empty());
         } else {
@@ -280,7 +321,7 @@ impl FreeIndexAccess {
         requires old(self).bitmap_valid(),
         ensures
             out == old(self).roster_state(),
-            out.valid(), out.id() == old(self).roster_id(),
+            out.valid(), !out.scoped(), out.id() == old(self).roster_id(),
             out.head_count() == 1, out.private() == old(self).private(),
             final(self).bitmap_tokens_valid(),
             final(self).bitmap_tokens() == old(self).bitmap_tokens(),
@@ -299,7 +340,7 @@ impl FreeIndexAccess {
         requires
             old(self).bitmap_tokens_valid(),
             old(self).roster_state().head_count() == 1,
-            value.valid(), value.id() == old(self).roster_id(),
+            value.valid(), !value.scoped(), value.id() == old(self).roster_id(),
             value.head_count() == 1, value.private() == old(self).private(),
         ensures
             final(self).bitmap_valid(),
@@ -357,11 +398,15 @@ impl FreeIndexAccess {
 
     pub open spec fn starts(self, id: (InstanceId, InstanceId, u32), capacity: u32, full: bool) -> bool {
         &&& self.valid() && self.id() == id && self.private()
+        &&& self.order().len() == if full { capacity as nat } else { 0nat }
+        &&& forall|i: int| 0 <= i < self.order().len() ==> #[trigger] self.order()[i] == i
         &&& forall|idx: u32| idx < capacity ==> #[trigger] self.checked_out(idx) == !full
     }
 
     pub open spec fn after_return(self, next: Self, idx: u32, capacity: u32, accepted: bool) -> bool {
         &&& next.valid() && next.id() == self.id() && next.private() == self.private()
+        &&& self.private() && accepted ==> next.order().len() > 0 && next.order()[0] == idx
+        &&& self.private() ==> next.order() == if accepted { seq![idx] + self.order() } else { self.order() }
         &&& idx >= capacity ==> !accepted && next == self
         &&& self.private() && idx < capacity ==> {
             &&& accepted == self.checked_out(idx) && !next.checked_out(idx)
@@ -372,6 +417,8 @@ impl FreeIndexAccess {
     pub open spec fn after_checkout(self, next: Self, idx: u32, capacity: u32) -> bool {
         &&& next.valid() && next.id() == self.id() && next.private() == self.private()
         &&& self.private() ==> {
+            &&& self.order().len() > 0 && self.order()[0] == idx
+            &&& self.order() == seq![idx] + next.order()
             &&& !self.checked_out(idx) && next.checked_out(idx)
             &&& forall|other: u32| other < capacity && other != idx ==> #[trigger] next.checked_out(other) == self.checked_out(other)
         }
@@ -408,7 +455,13 @@ impl FreeIndexAccess {
             if accepted {
                 &&& next.bitmap_tokens() == mid.bitmap_tokens()
                 &&& next.id() == self.id()
-                &&& self.roster_state().advanced(next.roster_state(), 0, self.roster_state().count(0) + 1)
+                &&& self.roster_state().advanced(next.roster_state(), 0, 1int)
+                &&& self.private() ==> {
+                    let first = next.order()[0];
+                    &&& next.order().no_duplicates()
+                    &&& first < self.capacity()
+                    &&& !next.checked_out(first)
+                }
             } else {
                 next == mid
             },
@@ -422,6 +475,28 @@ impl FreeIndexAccess {
             subset_len_le(self.checked_out_set(), full_range);
             assert forall|k: u32| k < self.capacity() implies #[trigger] next.checked_out(k) == mid.checked_out(k) by {}
             if accepted {
+                let first = next.order()[0];
+                if first != idx {
+                    assert(!self.checked_out(first));
+                    assert(self.order().contains(first));
+                    let i = choose|i: int| 0 <= i < self.order().len() && self.order()[i] == first;
+                    assert(next.order()[i + 1] == first);
+                    assert(false);
+                }
+                assert(next.order() =~= seq![idx] + self.order());
+                assert forall|k: u32| k < self.capacity() implies !next.checked_out(k) == #[trigger] next.order().contains(k) by {
+                    assert(next.order().contains(k) == (k == idx || self.order().contains(k))) by {
+                        if next.order().contains(k) {
+                            let i = choose|i: int| 0 <= i < next.order().len() && next.order()[i] == k;
+                            if i > 0 {
+                                assert(self.order()[i - 1] == k);
+                            }
+                        } else if self.order().contains(k) {
+                            let i = choose|i: int| 0 <= i < self.order().len() && self.order()[i] == k;
+                            assert(next.order()[i + 1] == k);
+                        }
+                    }
+                }
                 assert(self.checked_out_set().contains(idx as nat));
                 assert forall|k: nat| #[trigger] next.checked_out_set().contains(k)
                     <==> self.checked_out_set().remove(idx as nat).contains(k) by {
@@ -436,6 +511,11 @@ impl FreeIndexAccess {
             } else {
                 assert(!self.checked_out_set().contains(idx as nat));
                 assert(next.checked_out_set() =~= self.checked_out_set());
+                assert(next.order() == self.order());
+                assert forall|k: u32| k < self.capacity() implies !next.checked_out(k) == #[trigger] next.order().contains(k) by {
+                    assert(next.checked_out(k) == self.checked_out(k));
+                    assert(!self.checked_out(k) == self.order().contains(k));
+                }
             }
             assert(next.balanced());
         } else if idx >= self.capacity() {
@@ -451,8 +531,9 @@ impl FreeIndexAccess {
             mid.bitmap_tokens() == self.bitmap_tokens(),
             mid.id() == self.id(),
             self.private() ==> self.roster_state().count(0) > 0,
-            self.roster_state().advanced(mid.roster_state(), 0, (self.roster_state().count(0) - 1) as nat),
+            self.roster_state().advanced(mid.roster_state(), 0, -1int),
             mid.bitmap_after_checkout(next, idx, self.capacity()),
+            self.private() ==> !next.order().contains(idx),
         ensures
             self.after_checkout(next, idx, self.capacity()),
     {
@@ -461,6 +542,24 @@ impl FreeIndexAccess {
             range_set_properties(0, self.capacity() as nat);
             assert(self.checked_out_set().subset_of(full_range));
             subset_len_le(self.checked_out_set(), full_range);
+            assert(self.order().contains(idx));
+            let pos = choose|pos: int| 0 <= pos < self.order().len() && self.order()[pos] == idx;
+            if pos != 0 {
+                assert(next.order()[pos - 1] == idx);
+                assert(false);
+            }
+            assert(self.order() =~= seq![idx] + next.order());
+            assert forall|k: u32| k < self.capacity() implies !next.checked_out(k) == #[trigger] next.order().contains(k) by {
+                if k != idx {
+                    if self.order().contains(k) {
+                        let i = choose|i: int| 0 <= i < self.order().len() && self.order()[i] == k;
+                        assert(next.order()[i - 1] == k);
+                    } else if next.order().contains(k) {
+                        let i = choose|i: int| 0 <= i < next.order().len() && next.order()[i] == k;
+                        assert(self.order()[i + 1] == k);
+                    }
+                }
+            }
             assert(!self.checked_out_set().contains(idx as nat));
             assert(next.checked_out_set() =~= self.checked_out_set().insert(idx as nat));
             assert(next.checked_out_set().len() == self.checked_out_set().len() + 1);
@@ -474,7 +573,7 @@ impl FreeIndexAccess {
             self.private(),
             self.roster_state().count(0) == 0,
         ensures
-            self.all_checked_out(self.capacity()),
+            self.all_checked_out(self.capacity()), self.order().len() == 0,
     {
         let full_range = Set::<nat>::range(0, self.capacity() as nat);
         range_set_properties(0, self.capacity() as nat);

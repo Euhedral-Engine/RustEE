@@ -43,6 +43,7 @@ fn a_tagged_slot_republishes_the_sink_return<T>(
     };
     proof_decl! {
         let tracked (vacancy, mut view) = ViewAt::new_incl(cell, initial);
+        point.covers_initial(stamp, EMPTY, initial@, view@);
         let tracked (tickets, next) = empty_tickets(0);
         let tracked (auth, mut reader) = GhostVarAuth::new(Reader {
             consumed: 0, hold: Hold::Free, floor: view@,
@@ -204,6 +205,7 @@ fn a_compact_slot_republishes_the_sink_return<T: CompactPointer>(
     };
     proof_decl! {
         let tracked mut view = initial;
+        point.covers_initial(stamp, ptr::null_mut::<u8>(), initial@, view@);
         let tracked (tickets, next) = empty_tickets(0);
         let tracked (auth, mut reader) = GhostVarAuth::new(Reader {
             consumed: 0, hold: Hold::Free, floor: view@,

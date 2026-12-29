@@ -110,8 +110,16 @@ proof fn finish_handoff(
         },
     ensures
         cohort_valid(key, (point, output.0)),
+        // Cursor ownership moves to the epoch. The record and publication
+        // charged to this class head in the actor census stay the same.
+        output.0.1.value().root == held.1.value().root,
+        output.0.1.value().publication() == held.1.value().publication(),
+        output.0.0.1 == held.0.1,
         output.0.1.value().inline_tip == held.1.value().inline_tip,
+        output.0.0.0.value().unwrap().available_order() == held.0.0.value().unwrap().available_order(),
         output.0.0.0.value().unwrap().unreserved() == held.0.0.value().unwrap().unreserved(),
+        output.0.0.0.value().unwrap().order().len() <= held.0.0.value().unwrap().order().len(),
+        output.0.1.value().closure == held.1.value().closure,
         FieldsPred::inv(field_key, output.1),
         output.1.0.0 == fields.0.0,
         FieldsPred::writer(output.1) == FieldsPred::writer(fields),
@@ -170,6 +178,7 @@ proof fn finish_handoff(
         let tracked updated = RootChain { dormant: None, active: None, detached: Some((closure.epoch, closure.tip)) };
         custody.put(updated, &mut holder, updated);
         assert(updated.unreserved() == rooted.unreserved());
+        assert(updated.available_order() =~= rooted.available_order());
         assert(chain_at_word(key, updated, records.value(), class_word, root_view));
         assert(records.value() == (CohortRecords { adoptions: records.value().adoptions, ..prior_records }));
         let last = last_of(point, key.8);

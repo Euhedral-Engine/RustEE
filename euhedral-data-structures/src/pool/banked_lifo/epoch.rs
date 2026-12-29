@@ -360,7 +360,7 @@ impl Epoch {
     #[verus_spec(result =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(bitmap_ns): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Tracked(initial): Tracked<ViewSeen>,
             Tracked(startup): Tracked<IdStart::Instance>, Tracked(permit): Tracked<IdStart::unstarted>,
-            Ghost(inventory_ns): Ghost<int>
+            Ghost(inventory_ns): Ghost<int>, Ghost(catalog): Ghost<InstanceId>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
         requires ns != refs_ns, permit.instance_id() == startup.id(), inventory_ns != bitmap_ns,
         ensures
@@ -371,6 +371,7 @@ impl Epoch {
                 &&& epochs@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
                 &&& ids.anchor_budget().is_some()
+                &&& ids.claim_catalog() == catalog
                 &&& (ids.anchor_budget().unwrap().0, ids.anchor_budget().unwrap().1) == (budget, count as int)
                 &&& ids.inventory_namespace() == inventory_ns
                 &&& directory(epochs@, ids.keys(), ns, refs_ns, budget, count as int, backing)
@@ -452,7 +453,7 @@ impl Epoch {
         proof_decl! { let tracked installed; }
         let ids = {
             proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes),
-            Tracked(startup), Tracked(permit), Ghost(inventory_ns), Ghost(Some((budget, count as int))), Ghost(None) => Tracked(installed) }
+            Tracked(startup), Tracked(permit), Ghost(inventory_ns), Ghost(Some((budget, count as int, catalog))), Ghost(None) => Tracked(installed) }
             FreeIds::new(count)
         };
         if ids.is_err() {

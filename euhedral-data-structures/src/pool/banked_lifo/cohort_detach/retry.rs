@@ -37,17 +37,19 @@ impl BankedLifo {
             old(access).valid(), old(access).id() == self.slot_actor_id(),
         ensures
             final(view)@.contains(old(view)@),
+            head.has_admission(outcome@.admissions, first != END),
             outcome@.empty.is_some() == (first == END),
             outcome@.chain.is_some() == (first != END),
             outcome@.actors.is_some() == (first != END),
             if first == END {
-                &&& *final(access) == *old(access)
-                &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == 0
+                &&& old(access).after_empty(*final(access), head.fast.tagged.actor_registration().1)
                 &&& outcome@.empty.unwrap().witnessed(self, head, old(view)@, final(view)@)
             } else {
                 let chain = outcome@.chain.unwrap();
+                &&& old(access).private() ==> old(access).order(head.fast.tagged.actor_registration().1) == chain.order
+                &&& old(access).scoped() ==> final(access).observation().prior[head.fast.tagged.actor_registration().1] == chain.order
                 &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == chain.order.len()
-                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 0nat)
+                &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, -(chain.order.len() as int))
                 &&& chain.order.len() > 0
                 &&& chain.order.len() <= self.capacity()
                 &&& top(chain.order) == first
@@ -59,10 +61,16 @@ impl BankedLifo {
     )]
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
     pub(in crate::pool::banked_lifo) fn detach_cohort(&self, head: &LifoHead) -> u32 {
-        proof_decl! { let ghost entered = view@; }
+        proof_decl! {
+            let ghost entered = view@;
+            let tracked mut losses = Map::tracked_empty();
+            let ghost mut observed = Map::empty();
+        }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 entered == old(view)@,
+                head.awaiting_admission(losses, view@),
+                super::super::cohort_admission::recorded_losses(losses, observed),
                 view@.contains(entered),
                 self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, view@),
                 *access == *old(access),
@@ -82,7 +90,10 @@ impl BankedLifo {
                 DetachStep::Empty => {
                     return {
                         proof_decl! {
-                            let tracked outcome = CohortDetach { empty: attempt.empty, chain: None, actors: None };
+                            let tracked outcome = CohortDetach {
+                                admissions: (losses, observed, before, None),
+                                empty: attempt.empty, chain: None, actors: None,
+                            };
                         }
                         proof_with! { |= Tracked(outcome) }
                         END
@@ -90,6 +101,9 @@ impl BankedLifo {
                 }
                 DetachStep::Retry => {
                     proof! {
+                        head.project_cohort(self, link_ns);
+                        observed = head.append_loss(&mut losses, attempt.loss.tracked_unwrap(), before, view@,
+                            super::super::trusted::create_open_invariant_credit());
                         self.carry_cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, before, view@);
                     }
                 }
@@ -97,6 +111,7 @@ impl BankedLifo {
                     return {
                         proof_decl! {
                             let tracked outcome = CohortDetach {
+                                admissions: (losses, observed, before, attempt.admission_cas),
                                 empty: None, chain: attempt.chain, actors: attempt.actors,
                             };
                         }

@@ -12,11 +12,13 @@ use super::super::trusted::cohort_actors::CohortActorEdit;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::refs_model::ReferenceUnits;
+use super::super::trusted::refs_model::{DebtAcknowledgment, ReferenceUnits};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::rejected_records::covers_handoff;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::root_records::{RootProposal, candidate_key, debt_on_head};
+use super::super::trusted::root_records::{
+    RootProposal, candidate_key, debt_on_head, has_predecessor,
+};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::startup::BankedReady;
 #[cfg(verus_keep_ghost)]
@@ -51,9 +53,11 @@ impl BankedLifo {
             Tracked(pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>,
             Tracked(catalog): Tracked<Option<&SlotActorCatalog>>,
             Tracked(actors): Tracked<CohortActorEdit<'_>>, Tracked(loan): Tracked<CandidateLoan>,
-            Tracked(ready): Tracked<&BankedReady>, Tracked(candidate_count): Tracked<&ReferenceCount>
+            Tracked(ready): Tracked<&BankedReady>, Tracked(candidate_count): Tracked<&ReferenceCount>, Tracked(winner): Tracked<Option<&DebtAcknowledgment>>
         -> settled: Tracked<PushSettlement>
         requires
+            pin.is_some() && has_predecessor(pin.unwrap().1.publication.value())
+                ==> winner.is_some() && winner.unwrap().matches((pin.unwrap().1.publication.instance_id(), pin.unwrap().1.birth)),
             self.push_comparison_input(head, expected, self.encoding.word(available, id), old(view)@,
                 link_ns, previous, (available, id), proposal, edit, pin, catalog, actors, loan),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
@@ -66,6 +70,7 @@ impl BankedLifo {
             self.epoch_at(proposal.0.value().epoch.index(), proposal.0.value().epoch),
         ensures
             final(view)@.contains(settled@.compared) && settled@.compared.contains(old(view)@),
+            settled@.counted(self),
             settled@.comparison.roots.is_some() == pushed,
             settled@.comparison.failed.is_some() == !pushed,
             settled@.comparison.before.loc() == head.fast.tagged.cohort_loc(),
@@ -95,9 +100,11 @@ impl BankedLifo {
                 &&& settled@.retry.is_none() && settled@.raw.is_none()
                 &&& settled@.idle.is_none() && settled@.actor.is_none()
                 &&& settled@.access.is_some()
+                &&& actors.access.unwrap().installed(settled@.access.unwrap(),
+                    head.fast.tagged.actor_registration().1, settled@.comparison.roots.unwrap().1.value().tip.0)
                 &&& actors.access.unwrap().advanced(settled@.access.unwrap(),
                     head.fast.tagged.actor_registration().1,
-                    actors.access.unwrap().count(head.fast.tagged.actor_registration().1) + 1)
+                    1int)
                 &&& settled@.revision.is_none() && settled@.retainer.is_none() && settled@.handoff.is_none()
                 &&& settled@.debt.is_some() == (previous.1 != self.encoding.empty_id())
                 &&& settled@.comparison.roots.unwrap().0.value().describes(self.encoding, self.free_records.start_id(), previous)
@@ -173,24 +180,27 @@ impl BankedLifo {
             head.project_cohort(self, link_ns);
             head.project_record_operations(self, *ready);
             self.record_startup_namespaces(*ready, id);
+            self.project_record_at(id);
+            reveal(PushSettlement::counted);
         }
         let next = self.encoding.pack(available, id);
         proof_decl! {
             let ghost entered = view@;
+            let ghost published = proposal.1.published;
             let ghost original = loan;
             let ghost source = pin;
             let tracked compared;
         }
         let pushed = {
             proof_with! { Tracked(&mut *view), Ghost(link_ns), Ghost(previous), Ghost((available, id)),
-            Tracked(proposal), Tracked(edit), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(loan), Tracked(candidate_count) => Tracked(compared) }
+            Tracked(proposal), Tracked(edit), Tracked(pin), Tracked(catalog), Tracked(actors), Tracked(loan), Tracked(candidate_count), Tracked(winner) => Tracked(compared) }
             self.claim_push(head, expected, next)
         };
         proof_decl! { let ghost compared_view = view@; }
         if pushed {
             proof_decl! {
                 let tracked settled = PushSettlement {
-                    comparison: compared.0, compared: compared_view, retry: None, raw: None, idle: None, actor: None,
+                    published, comparison: compared.0, compared: compared_view, retry: None, raw: None, idle: None, actor: None,
                     access: compared.5.access,
                     debt: compared.4, release: None, revision: None, retainer: None, handoff: None,
                 };
@@ -212,7 +222,7 @@ impl BankedLifo {
                     compared.3.unwrap().forward(source.unwrap().0, entered, view@, 1);
                 }
                 let tracked settled = PushSettlement {
-                    comparison: compared.0, compared: compared_view, retry: compared.2, raw: compared.3,
+                    published, comparison: compared.0, compared: compared_view, retry: compared.2, raw: compared.3,
                     idle: compared.5.idle, actor: Some(released.4), access: compared.5.access, debt: None, release: Some(released.0@),
                     revision: released.1, retainer: released.2@, handoff: released.3,
                 };

@@ -76,6 +76,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
         slot.vacant_at(prior.chunk_value(), core.slot_index(head), vacant),
         sees_latest(slot.tag, old(view)@, vacant),
         sees_latest(slot.tag, old(cview)@, vacant),
+        slot.tag.covers_writes(vacant, old(cview)@),
         old(view)@.contains(slot.tag.hist().thread_view(vacant)),
         TaggedSlot::<u64>::slots_vacant_but(prior.chunk_value().slot_values(), rest, core.slot_index(head) as usize),
         old(cview)@.contains(TaggedSlot::<u64>::vacancy_view(rest)),
@@ -168,6 +169,10 @@ unsafe fn the_allocated_and_linked_chunk_is_advanced(
             let tracked own_entry = retire(&marker, released_claim, entered, cview@, credits.2);
             agree(shared, &writer, &reader);
             assert(publication == published && tag == written);
+            shared.constant().prior.covers_publication(
+                tag, vacant, before_read, publication.marker(), link_read.timestamp,
+                publication.receipt().message_view, cview@,
+            );
         }
         // SAFETY: The sole consumer owns the cursor and the predecessor, whose slot at `head` acquired LINK.
         unsafe {

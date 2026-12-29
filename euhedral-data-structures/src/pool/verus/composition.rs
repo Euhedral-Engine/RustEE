@@ -5,19 +5,20 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 use vstd::resource::ghost_var::GhostVar;
 
-use super::super::object::{CheckoutReceipt, FactoryReceipt};
+use super::super::object::{CheckoutReceipt, FactoryReceipt, SharedDisposal, SingleDisposal};
 use super::super::pooled::BoxReturn;
-use super::super::queue_boundary::SharedClear;
 use super::super::recycler::ReturnReceipt;
 use super::super::{DEFAULT_CAPACITY, PoolRecycler, Pooled, SharedPool, SinglePool};
-use crate::queues::ownership::{Occurrence, ReadBatch};
-use crate::queues::{OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
+use crate::queues::ownership::Occurrence;
+use crate::queues::{McIdle, OwnsOccurrence, QueueFresh, QueueRead, QueueShared};
 
 verus! {
 
 type View<'a> = Tracked<&'a mut ViewSeen>;
 type Checkout = (Option<u64>, Tracked<CheckoutReceipt<u64>>);
 type Factory<T> = (T, Tracked<FactoryReceipt<T>>);
+type SharedCheckout = (Option<u64>, Tracked<(CheckoutReceipt<u64>, Option<McIdle>)>);
+type SharedFactory<T> = (T, Tracked<(FactoryReceipt<T>, Option<McIdle>)>);
 type Return<T> = (Result<(), T>, Tracked<ReturnReceipt<T>>);
 type Boxed = Box<u64>;
 
@@ -37,7 +38,7 @@ proof fn occupied_guard_can_recycle(guard: Pooled<u64>, view: View<'_>)
 proof fn boxed_offer_receipt(
     guard: Pooled<u64>,
     view: View<'_>,
-    outcome: (bool, Ghost<BoxReturn<u64>>),
+    outcome: (bool, Tracked<BoxReturn<u64>>),
 )
     requires
         guard.boxed().is_some(),
@@ -63,6 +64,8 @@ proof fn automatic_boxed_offer_receipt(
             &&& after.return_recycler() == before.return_recycler()
             &&& after.reset_callback() == before.reset_callback()
             &&& outcome.1@.is_some()
+            &&& outcome.1@.unwrap().1.accepted matches Some(sent) ==>
+                before.custody_token().unwrap().precedes(before.return_recycler().ledger_id(), sent.before.tail() as int)
         } by {
             let (returned, receipt) = outcome.1@.unwrap();
             offer_evidence(before, returned, receipt, true);
@@ -80,6 +83,11 @@ proof fn offer_evidence(
         receipt.matches(guard.boxed().unwrap(), guard.occurrence_id().unwrap(), &guard, returned, automatic),
 {
     let recycler = guard.return_recycler();
+    assert(receipt.accepted.is_some() == returned);
+    assert(receipt.accepted matches Some(sent) ==> sent.transfers(
+        recycler.ledger_id(), recycler.return_queue(), recycler.return_capacity(),
+        Occurrence { id: receipt.occurrence, value: receipt.reset_box },
+    ));
     assert(receipt.reset.input == *guard.boxed().unwrap());
     assert(receipt.reset.callback == guard.reset_callback());
     assert(receipt.offer_observation() matches Some(observed) ==> {
@@ -137,7 +145,7 @@ proof fn single_clear_then_checkout(
     created: (SinglePool<u64>, Tracked<QueueFresh>),
     clearing: &&mut SinglePool<u64>,
     taking: &&mut SinglePool<u64>,
-    cleared: ((), Ghost<(Seq<Occurrence<u64>>, ReadBatch<u64>)>),
+    cleared: ((), Tracked<SingleDisposal<u64>>),
 )
     requires
         call_ensures(SinglePool::<u64>::_VERUS_VERIFIED_new, (namespace,), created),
@@ -152,8 +160,8 @@ proof fn single_clear_then_checkout(
     let before = mut_ref_current(*clearing);
     let cleared_pool = mut_ref_current(*taking);
     assert(call_requires(SinglePool::<u64>::_VERUS_VERIFIED_take, (*taking, read)));
-    assert(cleared.1@.0 == before.buffered_occurrences());
-    assert(cleared.1@.1.ledger == before.ledger_id());
+    assert(cleared.1@.buffered == before.buffered_occurrences());
+    assert(cleared.1@.batch.ledger == before.ledger_id());
     assert(cleared_pool.queue_id() == before.queue_id());
     assert(cleared_pool.gate_id() == before.gate_id());
     assert(cleared_pool.namespace() == before.namespace());
@@ -179,15 +187,15 @@ proof fn shared_clear_reports_the_actual_claim(
     let pool = created.0;
     let tracked credential = created.1.get().share();
     let read = Tracked(QueueRead::Shared(&credential));
-    assert(call_requires(SharedPool::<u64>::_VERUS_VERIFIED_clear, (&pool, read)));
-    assert forall|result: (bool, Ghost<(SharedClear<u64>, Option<ReadBatch<u64>>)>)|
-        #[trigger] call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_clear, (&pool, read), result)
+    assert(call_requires(SharedPool::<u64>::_VERUS_VERIFIED_clear, (&pool, read, Tracked(None))));
+    assert forall|result: (bool, Tracked<SharedDisposal<u64>>)|
+        #[trigger] call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_clear, (&pool, read, Tracked(None)), result)
         implies {
             let (cleared, summary) = (result.0, result.1@);
-            let claim = summary.0;
+            let claim = summary.claims;
             &&& claim.queue == pool.queue_id()
             &&& claim.attempts.len() == 1 && claim.attempts[0].1 == cleared
-            &&& summary.1.is_some() == cleared
+            &&& summary.batch.is_some() == cleared
             &&& (cleared ==> claim.discarded == seq![claim.attempts[0].0] && claim.released == seq![claim.attempts[0].0])
             &&& (!cleared ==> claim.discarded.len() == 0 && claim.released.len() == 0)
         } by { }
@@ -260,13 +268,13 @@ proof fn shared_fresh_factory_composition(
     constructors_are_callable::<u64>(namespace);
     let pool = created.0;
     let read = Tracked(QueueRead::Fresh(&created.1@));
-    assert(call_requires(SharedPool::<u64>::_VERUS_VERIFIED_get_or_create, (&pool, u64::default, read)));
-    assert forall|result: Factory<u64>|
-        #[trigger] call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_get_or_create, (&pool, u64::default, read), result)
+    assert(call_requires(SharedPool::<u64>::_VERUS_VERIFIED_get_or_create, (&pool, u64::default, read, Tracked(None), Tracked(None))));
+    assert forall|result: SharedFactory<u64>|
+        #[trigger] call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_get_or_create, (&pool, u64::default, read, Tracked(None), Tracked(None)), result)
         implies {
-            &&& result.1@.matches(pool.queue_id(), DEFAULT_CAPACITY, pool.gate_id(), result.0)
-            &&& result.1@.checkout.shared(pool.queue_id(), DEFAULT_CAPACITY)
-            &&& result.1@.hit.is_none() && result.0 == 0
+            &&& result.1@.0.matches(pool.queue_id(), DEFAULT_CAPACITY, pool.gate_id(), result.0)
+            &&& result.1@.0.checkout.shared(pool.queue_id(), DEFAULT_CAPACITY)
+            &&& result.1@.0.hit.is_none() && result.0 == 0
         } by { }
 }
 
@@ -292,23 +300,23 @@ proof fn shared_checkout_and_recycler_can_hold_authority_together(
     let owned = Tracked(owned);
 
     assert(call_requires(SharedPool::<u64>::recycler, (&pool,)));
-    assert(call_requires(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, reader)));
-    assert(call_requires(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, second_reader)));
+    assert(call_requires(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, reader, Tracked(None), Tracked(None))));
+    assert(call_requires(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, second_reader, Tracked(None), Tracked(None))));
     assert(call_requires(PoolRecycler::<u64>::_VERUS_VERIFIED_try_recycle,
         (&recycler, 7u64, view, closed, writer, owned)));
     assert forall|offered: Return<u64>|
         #[trigger] call_ensures(PoolRecycler::<u64>::_VERUS_VERIFIED_try_recycle,
             (&recycler, 7u64, view, closed, writer, owned), offered)
         implies offered.1@.preserves(owned@, offered.0) by { }
-    assert forall|taken: Checkout|
-        #[trigger] call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, reader), taken)
+    assert forall|taken: SharedCheckout|
+        #[trigger] call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, reader, Tracked(None), Tracked(None)), taken)
         implies {
-            &&& taken.1@.on_ledger(recycler.ledger_id())
-            &&& taken.1@.matches(pool.queue_id(), pool.queue_bound(), pool.gate_id(), taken.0)
+            &&& taken.1@.0.on_ledger(recycler.ledger_id())
+            &&& taken.1@.0.matches(pool.queue_id(), pool.queue_bound(), pool.gate_id(), taken.0)
         } by { }
-    assert forall|taken: Checkout|
-        #[trigger] call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, second_reader), taken)
-        implies taken.1@.matches(pool.queue_id(), pool.queue_bound(), pool.gate_id(), taken.0) by { }
+    assert forall|taken: SharedCheckout|
+        #[trigger] call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, second_reader, Tracked(None), Tracked(None)), taken)
+        implies taken.1@.0.matches(pool.queue_id(), pool.queue_bound(), pool.gate_id(), taken.0) by { }
 }
 
 /// The returned receipts carry linear ownership even when the values are equal.
@@ -317,16 +325,18 @@ proof fn shared_readers_keep_distinct_equal_valued_items(
     pool: SharedPool<u64>,
     first_reader: &QueueShared,
     second_reader: &QueueShared,
-    tracked first: Checkout,
-    tracked second: Checkout,
+    tracked first: SharedCheckout,
+    tracked second: SharedCheckout,
 )
     requires
-        call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, Tracked(QueueRead::Shared(first_reader))), first),
-        call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, Tracked(QueueRead::Shared(second_reader))), second),
+        call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, Tracked(QueueRead::Shared(first_reader)), Tracked(None), Tracked(None)), first),
+        call_ensures(SharedPool::<u64>::_VERUS_VERIFIED_take, (&pool, Tracked(QueueRead::Shared(second_reader)), Tracked(None), Tracked(None)), second),
 {
     if first.0.is_some() && first.0 == second.0 {
-        let tracked mut first_owned = first.1.get().item.tracked_unwrap();
-        let tracked mut second_owned = second.1.get().item.tracked_unwrap();
+        let tracked mut first_owned = first.1.get().0.item.tracked_unwrap();
+        let tracked mut second_owned = second.1.get().0.item.tracked_unwrap();
+        first_owned.distinct_position(&second_owned, pool.ledger_id());
+        assert(first_owned.position() != second_owned.position());
         first_owned.distinct(&mut second_owned);
         assert(first_owned.occurrence().id != second_owned.occurrence().id);
     }
@@ -374,7 +384,7 @@ proof fn shared_factory_then_close_preserves_recycler(
     created: (SharedPool<Boxed>, Tracked<QueueFresh>),
     recycler: PoolRecycler<Boxed>,
     retained: PoolRecycler<Boxed>,
-    got: Factory<Boxed>,
+    got: SharedFactory<Boxed>,
     close_view: View<'_>,
     return_view: View<'_>,
     item: Boxed,
@@ -384,19 +394,19 @@ proof fn shared_factory_then_close_preserves_recycler(
         call_ensures(SharedPool::<Boxed>::recycler, (&created.0,), recycler),
         call_ensures(PoolRecycler::<Boxed>::clone, (&recycler,), retained),
         call_ensures(SharedPool::<Boxed>::_VERUS_VERIFIED_get_or_create,
-            (&created.0, Boxed::default, Tracked(QueueRead::Fresh(&created.1@))), got),
+            (&created.0, Boxed::default, Tracked(QueueRead::Fresh(&created.1@)), Tracked(None), Tracked(None)), got),
 {
     constructors_are_callable::<Boxed>(namespace);
     let pool = created.0;
     let read = Tracked(QueueRead::Fresh(&created.1@));
     assert(call_requires(SharedPool::<Boxed>::recycler, (&pool,)));
     assert(call_requires(PoolRecycler::<Boxed>::clone, (&recycler,)));
-    assert(call_requires(SharedPool::<Boxed>::_VERUS_VERIFIED_get_or_create, (&pool, Boxed::default, read)));
+    assert(call_requires(SharedPool::<Boxed>::_VERUS_VERIFIED_get_or_create, (&pool, Boxed::default, read, Tracked(None), Tracked(None))));
     assert(retained.return_producer() == recycler.return_producer());
     assert(retained.return_queue() == pool.queue_id());
     assert(retained.return_capacity() == pool.queue_bound());
     assert(retained.ledger_id() == pool.ledger_id());
-    assert(got.1@.hit.is_none());
+    assert(got.1@.0.hit.is_none());
     assert(call_ensures(Boxed::default, (), got.0));
     assert(call_requires(SharedPool::<Boxed>::_VERUS_VERIFIED_close, (pool, close_view)));
     assert forall|closed: ((), Tracked<GhostVar<bool>>)|

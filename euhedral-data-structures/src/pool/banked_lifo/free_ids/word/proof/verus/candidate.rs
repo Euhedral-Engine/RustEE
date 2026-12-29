@@ -4,11 +4,12 @@
 use crate::pool::banked_lifo::free_ids::FreeIds;
 use crate::pool::banked_lifo::tagged::TaggedHead;
 use crate::pool::banked_lifo::trusted::SlotActor;
-use crate::pool::banked_lifo::trusted::backings::{BackingPred, BackingState};
+use crate::pool::banked_lifo::trusted::backings::{AccountIdentity, BackingPred, BackingState};
 use crate::pool::banked_lifo::trusted::id_model::{IdLease, IdRelease, OccupationId};
 use crate::pool::banked_lifo::trusted::inventory::{Inventory, bitmap_inventory};
 use crate::pool::banked_lifo::trusted::proposal_custody::SponsoredProposal;
 use crate::pool::banked_lifo::trusted::root_records::CohortCas;
+use crate::pool::banked_lifo::trusted::slot_actors::PaidActor;
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -58,9 +59,9 @@ impl CandidateLoan {
         actor.value().can_sponsor_record()
     }
 
-    pub(in crate::pool::banked_lifo::free_ids) open spec fn sponsor_origin(actor: Option<SlotActor>) -> Option<(InstanceId, nat)> {
+    pub(in crate::pool::banked_lifo::free_ids) open spec fn sponsor_origin(actor: Option<PaidActor>) -> Option<(InstanceId, nat)> {
         if actor.is_some() {
-            let sponsor = actor.unwrap();
+            let sponsor = actor.unwrap().0;
             Some((sponsor.instance_id(), sponsor.key()))
         } else { None }
     }
@@ -130,23 +131,29 @@ impl CandidateLoan {
 
     pub(in crate::pool::banked_lifo) proof fn installed(
         tracked self, tracked inventory: &Inventory, tracked credit: OpenInvariantCredit, tracked backing: &mut BackingState,
-        tracked live: &bitmap_inventory::census, head: &TaggedHead, cas: CohortCas,
+        tracked live: &bitmap_inventory::census, tracked identity: AccountIdentity, head: &TaggedHead, cas: CohortCas,
         entered: ThreadView, returned: ThreadView,
     ) -> (tracked actor: SlotActor)
         requires
+            identity.instance_id() == old(backing).0.id(),
+            identity.value().0 == self.occupation(),
+            cas.roots.is_some() && cas.roots.unwrap().1.value().identity == Some(identity.value().1),
             inventory.valid(), self.belongs_to(inventory.id(), inventory.proposal_registry()),
-            BackingPred::well_formed(*old(backing), inventory.proposal_registry().unwrap().1),
+            BackingPred::moving_well(*old(backing), inventory.proposal_registry().unwrap().1),
             (live.instance_id(), live.key(), live.value()) == (
                 self.occupation().inventory, self.occupation().index, self.occupation().birth,
             ),
             Self::installed_occupation(self.occupation(), head, cas, entered, returned),
         ensures
+            final(backing).1.1.1.1.0.value().moving == old(backing).1.1.1.1.0.value().moving,
+            actor.instance_id() == old(backing).0.catalog(), actor.value().can_pay_debt(),
+            actor.value().can_sponsor_record(),
             actor == self.actor(),
-            BackingPred::well_formed(*final(backing), inventory.proposal_registry().unwrap().1), final(backing).0 == old(backing).0,
+            BackingPred::moving_well(*final(backing), inventory.proposal_registry().unwrap().1), final(backing).0 == old(backing).0,
             Self::installation_witness(self.occupation(), head, cas, entered, returned),
         opens_invariants [inventory.namespace()]
     {
-        inventory.install_proposal(credit, backing, self.proposal, live, head, cas, entered, returned)
+        inventory.install_proposal(credit, backing, self.proposal, live, identity, head, cas, entered, returned)
     }
 
     pub(in crate::pool::banked_lifo) proof fn transferred(
