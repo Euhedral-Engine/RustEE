@@ -311,14 +311,16 @@ impl FreeIndexStack {
         progress::account_startup(self.lifo, padded_inner(self.head), constructor_namespaces(namespace).links);
     }
 
-    /// Failed bank-zero entries and evidence against a stable one-call interval.
+    /// Failed bank-zero comparisons in this checkout and whether the
+    /// returned evidence includes a change or an unmatched increment.
     pub closed spec fn reader_delays(&self, checkout: FreeIndexPop) -> (nat, bool) {
         progress::initial_losses(padded_inner(self.head), checkout.popped)
     }
 
-    /// None identifies a selector mismatch by entry ordinal. Some(true)
-    /// identifies a closed count and Some(false) an unreported reader
-    /// increment by gate timestamp.
+    /// None identifies a selector mismatch anywhere in the completed
+    /// checkout by entry ordinal. It can follow the last failed comparison.
+    /// Some(true) identifies a closed count and Some(false) an unreported
+    /// reader increment by gate timestamp, both through the last failure.
     pub closed spec fn reader_interference(&self, checkout: FreeIndexPop, kind: Option<bool>, at: nat) -> bool {
         progress::reader_event(padded_inner(self.head), checkout.popped, kind, at)
     }

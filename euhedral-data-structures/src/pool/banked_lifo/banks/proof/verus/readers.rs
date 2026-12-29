@@ -61,6 +61,20 @@ impl FastHead {
         entered(entry, self.banks[0].loc()) || entered(entry, self.banks[1].loc())
     }
 
+    pub(in crate::pool::banked_lifo) proof fn empty_prefix(self)
+        ensures self.reader_prefix(Seq::empty()),
+    {
+        reveal(FastHead::reader_prefix);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn order_readers(self, row: Readers)
+        requires self.readers(row),
+        ensures ordered(row),
+    {
+        reveal(FastHead::reader_prefix);
+    }
+
+    #[verifier::opaque]
     pub(in crate::pool::banked_lifo) open spec fn reader_prefix(self, prefix: Prefix) -> bool {
         forall|i: int| 0 <= i < prefix.len() ==> {
             let (entry, first, last) = #[trigger] prefix[i];
@@ -87,6 +101,7 @@ impl FastHead {
             self.reader_prefix(next), minimum(next) == last.0,
             observed(self.tagged.loc(), view, minimum(next)),
     {
+        reveal(FastHead::reader_prefix);
         let old = row.0;
         let low = (first.element().0, first.element().1.word);
         let next = old.push((row.1.unwrap(), low, last));

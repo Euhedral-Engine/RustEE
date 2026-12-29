@@ -24,6 +24,8 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 use super::CLOSED;
 #[cfg(verus_keep_ghost)]
+use super::banks::counts::Ledger;
+#[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::CountObservation;
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{FrozenObservation, ReadGuard};
@@ -340,10 +342,14 @@ impl BankGate {
     #[inline]
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(previous): Tracked<&CountObservation>,
-            Tracked(start): Tracked<Option<GateModel::startup>>
+            Tracked(start): Tracked<Option<GateModel::startup>>, Tracked(held): Tracked<Option<&ReaderLease>>,
+            Tracked(ledger): Tracked<&mut Ledger>
             -> refusal: Tracked<(Option<GateRefusal>, Option<CountObservation>, Ghost<Option<traffic::Entry>>)>
         requires self.wf(), expected < MAX_READERS, previous.count() == expected,
-            start.is_some() == self.reserved(), start.is_some() ==> self.first_reader(start.unwrap()) && expected == 0,
+            old(ledger).rows.len() == 2, self.head_identity().2 < 2,
+            (start.is_some() || held.is_some()) == self.reserved(),
+            start.is_some() ==> self.first_reader(start.unwrap()) && expected == 0 && held.is_none(),
+            held.is_some() ==> held.unwrap().instance_id() == self.id() && expected == 0,
             previous.witnessed(self.count_id(), self.loc()), previous.view == old(vs)@,
         ensures
             final(vs)@.contains(old(vs)@),
@@ -355,6 +361,8 @@ impl BankGate {
                 &&& after.hist().value(self.first()) == 0 && after.hist().value(self.first() + 1) == 1
                 &&& before.hist().get(self.first()) == after.hist().get(self.first())
             },
+            out.is_ok() ==> *final(ledger) == *old(ledger),
+            held.is_some() ==> out == Err(1u64) && refusal@.1.unwrap().at() == self.first() + 1,
             out.is_ok() == refusal@.0.is_none(),
             out.is_ok() == refusal@.2@.is_some(),
             out.is_ok() ==> traffic::entered(refusal@.2@.unwrap(), self.loc()),
@@ -372,6 +380,7 @@ impl BankGate {
                 &&& next.point.hist().get(previous.at()) == Some((previous.count(), previous.message()))
                 &&& next.at() == refusal@.0.unwrap().event.load_timestamp
                 &&& next.point == refusal@.0.unwrap().before
+                &&& old(ledger).after(self.head_identity().2 as int, (*previous, next, refusal@.0.unwrap()), *final(ledger))
             },
             out.is_ok() ==> out->Ok_0.wf()
                 && out->Ok_0.bank_id() == self.head_identity().2
@@ -400,6 +409,15 @@ impl BankGate {
                 );
                 result = out;
                 proof {
+                    if held.is_some() {
+                        let tracked token = held.tracked_unwrap();
+                        self.instance.borrow().live_reader(token.element(), &state, token);
+                        assert(state.value().count == 1);
+                        assert(last == first + 1);
+                        assert(prior.hist().contains_timestamp(step.load_timestamp));
+                        assert(out == Err(1u64));
+                        assert(step.load_timestamp == first + 1);
+                    }
                     if start.is_some() {
                         let tracked mut ticket = start.tracked_unwrap();
                         self.instance.borrow().before_first_reader(&state, &ticket);
@@ -417,6 +435,7 @@ impl BankGate {
                         contiguous_is_max(prior.hist(), first, last);
                         contiguous_is_max(pt.hist(), first, last + 1);
                         entry = Some((prior, pt, step, invoked, vs@));
+                        assert(traffic::entered(entry.unwrap(), self.loc())) by { reveal(traffic::entered); }
                         let floor = state.value().floor;
                         carries_floor(step, floor);
                         if let Some(view) = floor {
@@ -444,10 +463,12 @@ impl BankGate {
                         let tracked receipt = log.observe(step.load_timestamp, result->Err_0, step.load_message_view, &writes);
                         let tracked next_read = CountObservation { receipt, point: prior, view: vs@ };
                         previous.advances_on_change(&next_read, &log, invoked);
-                        observation = Some(next_read);
-                        refusal = Some(GateRefusal {
+                        let tracked lost = GateRefusal {
                             word: result->Err_0, before: prior, event: step, entered: invoked, exited: vs@,
-                        });
+                        };
+                        ledger.record(self.head_identity().2 as int, (*previous, next_read, lost));
+                        observation = Some(next_read);
+                        refusal = Some(lost);
                     }
                     content = (pt, (state, (retired, (log, writes))));
                 }

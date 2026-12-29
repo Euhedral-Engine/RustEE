@@ -174,10 +174,13 @@ The conclusion depends on the complete physical history above.
 
 A [guarded pop](../../src/pool/banked_lifo/banks.rs) chooses a bank from
 a tagged word and compares the reader count with the value it just
-read. Each failed comparison reads a different value at a strictly
-later gate timestamp. This order continues across attempts that
-revisit the same bank. Both successful and failed comparisons can
-occur before a call is suspended.
+read. Each failed strong comparison reads a different value at a
+strictly later gate timestamp. The gate increments its own per-bank
+failure count and records the compared and observed values, the
+physical receipt and the memory orders. The returned trace must
+match this record at every position. This order continues across
+attempts that revisit the same bank. Both successful and failed
+comparisons can occur before a call is suspended.
 
 Consider one continuous opening of a bank beginning at gate timestamp
 `p`. Bank zero opens at construction. For a later opening, the
@@ -220,10 +223,17 @@ without a matching entry. A bound that holds can still coexist
 with one of these events. For one free-index checkout, bank zero's
 constructor opening and cutoff zero, the
 [public projection](../../src/pool/free_index_stack.rs) gives a
-bound of two or identifies such an event. It counts the invocation
-as pending at the comparison. The general argument requires covering
-all entrants, including suspended ones, when excluding omissions.
-It does not establish that a selector eventually stops changing.
+bound of two or identifies such an event. The comparison uses a
+single occupied slot with no return yet. A closed count or unmatched
+increment lies at or before the last failed gate comparison. A selector
+mismatch can occur anywhere in the completed checkout, including
+after that comparison. At a pending comparison only entries and
+mismatches already observed are available to the proof.
+
+Excluding omissions in the general argument requires covering all
+entrants, including suspended ones.
+The count bound does not establish that a selector eventually stops
+changing.
 
 ## Other retry paths
 

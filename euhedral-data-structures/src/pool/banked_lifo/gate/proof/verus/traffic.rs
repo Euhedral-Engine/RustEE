@@ -20,6 +20,7 @@ pub(in crate::pool::banked_lifo) type Entry = (
     AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, ThreadView, ThreadView,
 );
 
+#[verifier::opaque]
 pub(in crate::pool::banked_lifo) open spec fn entered(entry: Entry, loc: CellId) -> bool {
     let (before, after, update, invoked, returned) = entry;
     let at = update.load_timestamp;

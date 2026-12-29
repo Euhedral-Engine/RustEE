@@ -810,13 +810,15 @@ impl BankedLifo {
             head.project_actor_ordinal();
             head.project_links(self, link_ns);
             head.project_cohort_namespace();
+            let tracked mut ledger = super::banks::counts::Ledger::new();
             let tracked issued;
         }
         let result = {
-            proof_with! { Tracked(view), Ghost(link_ns), Tracked(authority), Tracked(access) => Tracked(issued) }
+            proof_with! { Tracked(view), Ghost(link_ns), Tracked(authority), Tracked(access), Tracked(&mut ledger) => Tracked(issued) }
             head.fast.pop_tagged(self.links.as_slice())
         };
         proof_decl! {
+            assert(ledger.explains(issued.4@.losses));
             let tracked (mutation, returned) = if issued.0.is_some() {
                 let tracked pop = issued.0.tracked_unwrap();
                 let tracked (actor, idle) = issued.3.tracked_unwrap();

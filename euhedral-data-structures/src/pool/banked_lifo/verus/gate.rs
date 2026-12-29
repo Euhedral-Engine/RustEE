@@ -459,6 +459,9 @@ pub(in crate::pool::banked_lifo) tracked struct GateRefusal {
 
 impl GateRefusal {
     pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        &&& self.event.weak == Some(false)
+        &&& self.event.success_order == Ordering::AcqRel
+        &&& self.event.failure_order == Some(Ordering::Acquire)
         &&& self.before.loc() == loc
         &&& update_fail(self.before, self.before, self.entered, self.exited, self.word, Ordering::Acquire,
             self.event)
