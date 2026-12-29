@@ -652,6 +652,28 @@ impl FreeIndexStack {
         progress::visits(checkout.popped)
     }
 
+    /// One bank's failed comparisons and the catalog sampled at the
+    /// last failure. Each bank has its own observation.
+    pub closed spec fn gate_read(&self, checkout: FreeIndexPop, bank: int) -> (nat, Option<TransferCounts>) {
+        progress::gate_read(checkout.popped, bank)
+    }
+
+    pub proof fn account_gate(
+        &self, namespace: int, result: Option<u32>, invoked: ThreadView, returned: ThreadView, checkout: FreeIndexPop, bank: int,
+    )
+        requires self.wf(namespace), self.popped(result, invoked, returned, checkout), 0 <= bank < 2,
+        ensures ({
+            let (losses, payment) = self.gate_read(checkout, bank);
+            &&& bank == 0 ==> losses == self.reader_delays(checkout).0
+            &&& payment.is_some() == (losses > 0)
+            &&& payment.is_some() ==> payment.unwrap().bounded()
+                && losses <= TransferCounts::gate_bound(self.slots(), payment.unwrap().entered)
+        }),
+    {
+        progress::account_gate(self.lifo, padded_inner(self.head), constructor_namespaces(namespace).links,
+            checkout.popped, result, checkout.custody, invoked, checkout.removed_at, bank);
+    }
+
     /// Failed bank-zero comparisons in this checkout and whether the
     /// returned evidence includes a change or an unmatched increment.
     pub closed spec fn reader_delays(&self, checkout: FreeIndexPop) -> (nat, bool) {

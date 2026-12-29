@@ -61,7 +61,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             paid.0.value() == invocation.value().authorized(idx),
             self.slots.checked_out(idx, paid.1, view),
             paid.1.lease == claimed.lease, paid.1.link == claimed.link,
-            paid.2.valid(invocation.instance_id()), paid.2.index() == invocation.key(), paid.2.used() == 0, paid.2.visits() == 0,
+            paid.2.valid(invocation.instance_id()), paid.2.index() == invocation.key(), paid.2.used() == 0, paid.2.visits() == 0, paid.2.fresh_gate(),
     {
         let tracked SlotCheckout { lease, link, actors } = claimed;
         let tracked (launched, actor, counter) = invocation.authorize_push(self.lifo.slot_actor_catalog(), actors.actor, idx);
@@ -366,7 +366,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.ready(max_entries, base, old(view)@, *startup),
             self.slots.checked_out(idx, checkout, old(view)@),
             active.instance_id() == self.slot_actor_id(), active.value().result.is_none(),
-            counter.valid(self.slot_actor_id()), counter.index() == active.key(), counter.used() == 0, counter.visits() == 0,
+            counter.valid(self.slot_actor_id()), counter.index() == active.key(), counter.used() == 0, counter.visits() == 0, counter.fresh_gate(),
             active.value().banked, active.value().slot == Some(idx),
             old(access).valid(),
             old(access).vault_id() == self.vault_id(),
@@ -729,7 +729,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             };
         };
         proof_decl! {
-            let tracked (launched, _) = invocation.launch(calls);
+            let tracked (launched, mut counter) = invocation.launch(calls);
+            let tracked ticket = counter.take_gate(calls.id());
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
@@ -745,7 +746,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             proof_with! {
                 Tracked(&mut *view), Ghost(class_link_namespace(base)),
                 Ghost(startup.head_view(class as nat)), Tracked(startup.borrow_banked()),
-                Tracked(startup.borrow_actor_census()), Tracked(&mut roster_access) => Tracked(detached)
+                Tracked(startup.borrow_actor_census()), Tracked(&mut roster_access), Tracked(ticket) => Tracked(detached)
             }
             self.lifo.detach(head)
         };

@@ -5,8 +5,11 @@
 use super::selectors::{self, Edits, History, changes};
 use crate::pool::banked_lifo::cohort_admission::proof::verus::system::outstanding;
 use crate::pool::banked_lifo::fast::FastHead;
+use crate::pool::banked_lifo::tagged::TaggedHead;
 use crate::pool::banked_lifo::trusted::gate_model::{BankSwitch, HeadLoss, SwitchAttempt};
-use crate::pool::banked_lifo::trusted::slot_actors::TransferCounts;
+use crate::pool::banked_lifo::trusted::slot_actors::{
+    GateCursor, GateGrant, SlotActorCatalog, TransferCounts,
+};
 use crate::pool::banked_lifo::trusted::tags::LatestSample;
 use crate::pool::banked_lifo::trusted::tags::MarkObservation;
 use crate::pool::banked_lifo::trusted::tags::{self, HeadMark, TagHistory};
@@ -290,21 +293,54 @@ pub(in crate::pool::banked_lifo) type Trace = (Switches, Seq<Miss>);
 /// Keep the selector operations separate from the route assembled by
 /// each caller. A completed inner loop must extend this exact prefix.
 pub(in crate::pool::banked_lifo) tracked struct Counter {
+    pub(in crate::pool::banked_lifo) tracked cursor: Option<GateCursor>,
     pub ghost switches: Switches,
     pub ghost misses: Seq<Miss>,
 }
 
 impl Counter {
-    pub(in crate::pool::banked_lifo) proof fn new() -> (tracked out: Self)
-        ensures out.switches.len() == 0, out.misses.len() == 0,
-    {
-        Counter { switches: Seq::empty(), misses: Seq::empty() }
+    pub(in crate::pool::banked_lifo) closed spec fn visits(self) -> nat {
+        self.cursor.unwrap().value()
     }
+
+    pub(in crate::pool::banked_lifo) closed spec fn source(self) -> Option<InstanceId> {
+        if self.cursor.is_some() { Some(self.cursor.unwrap().instance_id()) } else { None }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn new(tracked cursor: GateCursor) -> (tracked out: Self)
+        ensures
+            out.switches.len() == 0, out.misses.len() == 0, out.visits() == cursor.value(),
+            out.source() == Some(cursor.instance_id()),
+    {
+        Counter { cursor: Some(cursor), switches: Seq::empty(), misses: Seq::empty() }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn enter(
+        tracked &mut self, tracked head: &TaggedHead, tracked mark: &MarkObservation,
+        tracked credit: vstd::invariant::OpenInvariantCredit,
+    ) -> (tracked pair: (GateGrant, SlotActorCatalog))
+        requires old(self).source() == Some(head.actor_registration().0), old(self).visits() <= rank(mark.element().1),
+            head.wf(), mark.instance_id() == head.history_id(),
+        ensures
+            final(self).source() == Some(head.actor_registration().0), final(self).visits() == old(self).visits() + 1,
+            final(self).switches == old(self).switches, final(self).misses == old(self).misses,
+            pair.0.count() == 2, pair.0.instance_id() == head.actor_registration().0,
+            pair.1.id() == head.actor_registration().0, pair.1.capacity() == head.capacity(),
+        opens_invariants [head.namespace()]
+    {
+        let tracked (cursor, grant, catalog, Ghost(read)) = head.passage(mark, self.cursor.tracked_take(), credit);
+        assert(cursor.value() <= 4 * (head.capacity() as nat + read.entered) + 2);
+        self.cursor = Some(cursor);
+        (grant, catalog)
+    }
+
 
     pub(in crate::pool::banked_lifo) proof fn helped(
         tracked &mut self, from: u64, direct: bool, invoked: ThreadView, returned: ThreadView, switch: BankSwitch,
     )
         ensures
+            final(self).visits() == old(self).visits(),
+            final(self).source() == old(self).source(),
             final(self).switches == old(self).switches.push(SwitchAttempt { from, direct, invoked, returned, switch }),
             final(self).misses == old(self).misses,
     {
@@ -317,6 +353,8 @@ impl Counter {
     )
         ensures
             final(self).switches == old(self).switches,
+            final(self).visits() == old(self).visits(),
+            final(self).source() == old(self).source(),
             final(self).misses == old(self).misses.push((prior, reached, loss, sample)),
     {
         self.misses = self.misses.push((prior, reached, loss, sample));

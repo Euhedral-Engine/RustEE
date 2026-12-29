@@ -1,12 +1,99 @@
 // verus: proven
 #![cfg(verus_keep_ghost)]
-//! Checked public clients for FreeIndexStack starting strictly from public constructors.
+//! Checked public clients for fresh and externally shared FreeIndexStack instances.
 
 use crate::pool::free_index_stack::{
-    FreeIndexPush, FreeIndexStack, InterveningCheckout, TransferCounts, WordOp,
+    FreeIndexAccess, FreeIndexPush, FreeIndexStack, FreeIndexStackInitial, InterveningCheckout,
+    TransferCounts, WordOp,
 };
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
+
+/// Other rights can be in use during either operation. Each bound
+/// uses the catalog read at its own last failed comparison.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(namespace): Ghost<int>, Tracked(initial): Tracked<ViewSeen>,
+        Tracked(startup): Tracked<&FreeIndexStackInitial>, Tracked(permission): Tracked<FreeIndexAccess>,
+        Ghost(row): Ghost<nat>, Ghost(bank): Ghost<int>
+    requires
+        stack.wf(namespace), stack.slots() == 70,
+        stack.push_ready(namespace, *startup, initial@),
+        permission.valid(), permission.id() == startup.access_id(), !permission.private(),
+        0 <= bank < 2,
+)]
+pub(super) fn shared_pin_and_reader_interference(
+    stack: &FreeIndexStack,
+    idx: u32,
+) -> (bool, Option<u32>) {
+    proof_decl! {
+        let tracked mut view = initial;
+        let tracked mut access = permission;
+        let ghost before = view@;
+        let tracked accepted;
+    }
+    let published = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(startup) => Tracked(accepted) }
+        stack.push(idx)
+    };
+    proof! {
+        if published {
+            stack.account_pin(namespace, idx, before, view@, accepted, row);
+            let (_, losses) = stack.pin_losses(accepted, row);
+            if losses > 0 {
+                let payment = stack.pin_read(accepted, row);
+                assert(payment.is_some());
+                let calls = payment.unwrap();
+                assert(losses <= TransferCounts::pin_bound(70, calls.entered));
+                assert(TransferCounts::pin_bound(70, 5) == 5826260) by (compute);
+                if calls.unfinished <= 2 && losses > 5826260 {
+                    calls.pin_returns(70, 2, 3);
+                    assert(calls.returned > 3);
+                }
+            }
+        }
+    }
+    proof_decl! {
+        let ghost entered = view@;
+        let tracked checkout;
+    }
+    let popped = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(startup) => Tracked(checkout) }
+        stack.pop()
+    };
+    proof! {
+        stack.account_pop_pin(namespace, popped, entered, view@, checkout, row);
+        let (_, comparisons) = stack.pop_pin_losses(checkout, row);
+        if comparisons > 0 {
+            let payment = stack.pop_pin_read(checkout, row);
+            assert(payment.is_some());
+            assert(comparisons <= TransferCounts::pin_bound(70, payment.unwrap().entered));
+        }
+        stack.account_gate(namespace, popped, entered, view@, checkout, 0);
+        let (failed, payment) = stack.gate_read(checkout, 0);
+        let (lost, _) = stack.reader_delays(checkout);
+        assert(failed == lost);
+        let event = stack.account_reader_delays(namespace, popped, entered, view@, checkout);
+        if lost > 2 {
+            assert(event.is_some());
+            assert(stack.reader_interference(checkout, event.unwrap().0, event.unwrap().1));
+        }
+        assert(TransferCounts::gate_bound(70, 5) == 6041) by (compute);
+        if failed > 6041 {
+            assert(payment.is_some());
+            let calls = payment.unwrap();
+            if calls.unfinished <= 2 {
+                calls.gate_returns(70, 2, 3);
+                assert(calls.returned > 3);
+            }
+        }
+        stack.account_gate(namespace, popped, entered, view@, checkout, bank);
+        let (refusals, payment) = stack.gate_read(checkout, bank);
+        assert(refusals > 0 ==> payment.is_some()
+            && refusals <= TransferCounts::gate_bound(70, payment.unwrap().entered));
+    }
+    (published, popped)
+}
 
 /// Returns across bitmap words preserve LIFO order through reuse and duplicate refusal.
 #[verus_verify]
@@ -46,6 +133,8 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(no_pin.is_none() && stack.pop_pin_losses(pop_empty_receipt, 0) == (0nat, 0nat));
         let event = stack.account_reader_delays(namespace, first_pop, entered, view@, pop_empty_receipt);
         let (lost, outside) = stack.reader_delays(pop_empty_receipt);
+        stack.account_gate(namespace, first_pop, entered, view@, pop_empty_receipt, 0);
+        assert(stack.gate_read(pop_empty_receipt, 0).0 == lost);
         let (visits, retries, tagged) = stack.reader_visits(pop_empty_receipt);
         let gap = stack.count_reader(first_pop, entered, view@, pop_empty_receipt);
         let (switches, closed, changes) = stack.reader_rank(pop_empty_receipt);
@@ -59,10 +148,6 @@ pub(super) fn private_empty_word_boundary_reuse()
             assert(event.unwrap().1 < retries);
         }
         assert(event.is_some() == outside);
-        if lost > 2 {
-            assert(event.is_some());
-            assert(stack.reader_interference(pop_empty_receipt, event.unwrap().0, event.unwrap().1));
-        }
     }
     proof_decl! {
         let ghost after = view@;
@@ -109,17 +194,6 @@ pub(super) fn private_empty_word_boundary_reuse()
         let (proposals, losses) = stack.pin_losses(accepted, 0);
         assert(proposals == if stack.selector_change(accepted).5 { accepted.publication_delays().0 + 1 } else { 0nat });
         assert(losses <= 73 * proposals || gain.is_some());
-        if losses > 0 {
-            let payment = stack.pin_read(accepted, 0);
-            assert(payment.is_some());
-            let calls = payment.unwrap();
-            assert(losses <= TransferCounts::pin_bound(70, calls.entered));
-            assert(TransferCounts::pin_bound(70, 5) == 5826260) by (compute);
-            if calls.unfinished <= 2 && losses > 5826260 {
-                calls.pin_returns(70, 2, 3);
-                assert(calls.returned > 3);
-            }
-        }
         if gain.is_some() {
             assert(stack.outside_growth(accepted, 0, gain.unwrap()));
         }
@@ -198,13 +272,9 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(second_pop.is_some());
         let popped_idx = second_pop.unwrap();
         assert(popped_idx == 65);
+        stack.account_gate(namespace, second_pop, pop_start, view@, pop_hit_receipt, 1);
         let gain = stack.account_pop_pin(namespace, second_pop, pop_start, view@, pop_hit_receipt, 1);
         let (proposals, comparisons) = stack.pop_pin_losses(pop_hit_receipt, 1);
-        if comparisons > 0 {
-            let payment = stack.pop_pin_read(pop_hit_receipt, 1);
-            assert(payment.is_some());
-            assert(comparisons <= TransferCounts::pin_bound(70, payment.unwrap().entered));
-        }
         assert(proposals == 0 <==> stack.reader_visits(pop_hit_receipt).2);
         assert(comparisons <= 73 * proposals || gain.is_some());
         if gain.is_some() { assert(stack.outside_pop_growth(pop_hit_receipt, 1, gain.unwrap())); }

@@ -10,6 +10,7 @@ use crate::pool::banked_lifo::trusted::gate_model::{
     GateRefusal, HeadLoss, SwitchAttempt, all_settled, within_call,
 };
 use crate::pool::banked_lifo::trusted::refs_history::CountObservation;
+use crate::pool::banked_lifo::trusted::slot_actors::TransferCounts;
 use crate::pool::banked_lifo::trusted::tags::{LatestSample, MarkObservation, covers_updates};
 use crate::pool::banked_lifo::word::{CLOSED, FROZEN};
 use crate::pool::trusted::history::last_of;
@@ -268,6 +269,8 @@ impl FastHead {
         &&& point.hist().value(gate.first()) == gate.origin().hist().value(gate.first())
         &&& point.hist().get(prior.at()) == Some((prior.count(), prior.message()))
         &&& prior.point.get_timestamp(view).is_some() ==> prior.point.get_timestamp(view).unwrap() <= prior.at()
+        &&& loss.payment.is_some() && loss.payment.unwrap().bounded()
+        &&& later.at() <= gate.first() + TransferCounts::gate_bound(self.capacity(), loss.payment.unwrap().entered)
         &&& loss.during(gate.loc(), prior.view, later.view)
         &&& later.at() == loss.event.load_timestamp && point == loss.before
         &&& prior.count() != later.count() && later.count() == loss.word
@@ -293,6 +296,24 @@ impl FastHead {
 
     pub(in crate::pool::banked_lifo) open spec fn failures(self, logs: Failures) -> bool {
         logs.len() == 2 && self.ordered_counts(0, logs[0]) && self.ordered_counts(1, logs[1])
+    }
+
+    /// Across all reader episodes of one pop, ordered failed comparisons
+    /// on the same gate need distinct physical edits on that gate.
+    pub(in crate::pool::banked_lifo) proof fn budget(self, bank: int, logs: Failures)
+        requires 0 <= bank < 2, self.failures(logs),
+        ensures ({
+            let row = logs[bank];
+            let payment = row.last().2.payment;
+            row.len() > 0 ==> payment.is_some() && payment.unwrap().bounded()
+                && row.len() <= TransferCounts::gate_bound(self.capacity(), payment.unwrap().entered)
+        }),
+    {
+        reveal(FastHead::ordered_counts);
+        reveal(FastHead::probe);
+        assert(bank == 0 || bank == 1);
+        let row = logs[bank];
+        if row.len() > 0 { assert(self.probe(bank, row.last())); }
     }
 
     pub(in crate::pool::banked_lifo) proof fn resume_counts(

@@ -63,6 +63,8 @@ impl FastHead {
         &&& self.banks[0].wf()
         &&& self.banks[1].wf()
         &&& !self.banks[0].reserved() && !self.banks[1].reserved()
+        &&& self.banks[0].catalog() == Some((self.tagged.actor_registration().0, self.capacity()))
+        &&& self.banks[1].catalog() == Some((self.tagged.actor_registration().0, self.capacity()))
         &&& self.tagged.banks() == (self.banks[0].id(), self.banks[1].id())
         &&& forall|bank: int| 0 <= bank < 2 ==>
             (#[trigger] self.banks[bank].head_identity()) == (self.tagged.loc(), self.tagged.history_id(), bank as u32)
@@ -157,11 +159,11 @@ impl FastHead {
             let tracked unused;
         }
         let zero = {
-            proof_with! { Ghost(ns.1), Ghost((identity.0, identity.1, 0u32)), Ghost(false) => Tracked(initial) }
+            proof_with! { Ghost(ns.1), Ghost((identity.0, identity.1, 0u32)), Ghost(false), Ghost(Some((catalog.id(), capacity))) => Tracked(initial) }
             BankGate::new(false)
         };
         let one = {
-            proof_with! { Ghost(ns.2), Ghost((identity.0, identity.1, 1u32)), Ghost(false) => Tracked(unused) }
+            proof_with! { Ghost(ns.2), Ghost((identity.0, identity.1, 1u32)), Ghost(false), Ghost(Some((catalog.id(), capacity))) => Tracked(unused) }
             BankGate::new(true)
         };
         proof_decl! {
@@ -224,8 +226,10 @@ impl FastHead {
     }
 
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(earlier): Tracked<&MarkObservation> -> switch: Tracked<BankSwitch>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(earlier): Tracked<&MarkObservation>,
+            Tracked(credit): Tracked<super::trusted::GateGrant> -> switch: Tracked<BankSwitch>
         requires self.wf(), tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
+            credit.instance_id() == self.tagged.actor_registration().0, credit.count() == 2,
             self.tagged.selected(frozen, *earlier, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -243,9 +247,10 @@ impl FastHead {
         reason = "the receipt is attached to the tail expression"
     )]
     pub(super) fn change_bank(&self, frozen: u64) {
+        proof_decl! { let tracked mut second_fee = credit; let tracked first_fee = second_fee.split(1); }
         proof_decl! { let ghost invoked = vs@; let tracked first; let tracked second; let tracked fallback; }
         let claimed = {
-            proof_with! { Tracked(&mut *vs), Tracked(earlier) => Tracked(first) }
+            proof_with! { Tracked(&mut *vs), Tracked(earlier), Tracked(first_fee) => Tracked(first) }
             self.activate_bank(frozen, 0)
         };
         if claimed {
@@ -256,7 +261,7 @@ impl FastHead {
         }
         proof_decl! { let ghost middle = vs@; self.tagged.carry_selection(frozen, *earlier, invoked, middle); }
         let claimed = {
-            proof_with! { Tracked(&mut *vs), Tracked(earlier) => Tracked(second) }
+            proof_with! { Tracked(&mut *vs), Tracked(earlier), Tracked(second_fee) => Tracked(second) }
             self.activate_bank(frozen, 1)
         };
         if claimed {
@@ -301,8 +306,10 @@ impl FastHead {
 
     #[inline]
     #[verus_spec(claimed =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(earlier): Tracked<&MarkObservation> -> switch: Tracked<BankSwitch>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(earlier): Tracked<&MarkObservation>,
+            Tracked(credit): Tracked<super::trusted::GateGrant> -> switch: Tracked<BankSwitch>
         requires self.wf(), bank < 2, tag(frozen) == FROZEN, in_range(frozen, self.capacity()),
+            credit.instance_id() == self.tagged.actor_registration().0, credit.count() == 1,
             self.tagged.selected(frozen, *earlier, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -328,7 +335,7 @@ impl FastHead {
         let gate = &self.banks[bank];
         proof_decl! { let tracked outcome; let ghost invoked = vs@; }
         let opened = {
-            proof_with! { Tracked(&mut *vs) => Tracked(outcome) }
+            proof_with! { Tracked(&mut *vs), Tracked(credit) => Tracked(outcome) }
             gate.try_reopen()
         };
         let Ok(_) = opened else {

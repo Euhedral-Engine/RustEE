@@ -71,12 +71,16 @@ impl FastHead {
             Tracked(counter): Tracked<&mut turns::Counter>
             -> receipt: Tracked<(MarkObservation, Ghost<Seq<SwitchAttempt>>, Ghost<readers::Readers>, Ghost<counts::Failures>)>
         requires
+            old(counter).source() == Some(self.tagged.actor_registration().0),
+            old(counter).visits() == old(counter).switches.len() + prior.len() + old(ledger).closed,
             old(counter).switches.len() + prior.len() + old(ledger).closed <= turns::floor(previous),
             previous.is_some() ==> self.tagged.selected(previous.unwrap().element().1.word, previous.unwrap(), old(vs)@),
             old(ledger).explains(earlier), old(ledger).covers((prior, None)),
             self.failures(earlier), counts::seen(earlier, old(vs)@),
             self.wf(), self.reader_prefix(prior), readers::observed(self.tagged.loc(), old(vs)@, readers::minimum(prior)),
         ensures
+            final(counter).source() == Some(self.tagged.actor_registration().0),
+            final(counter).visits() == final(counter).switches.len() + final(ledger).visits + final(ledger).closed,
             final(counter).switches == old(counter).switches + receipt@.1@,
             final(counter).misses == old(counter).misses,
             turns::floor(previous) + receipt@.1@.len() + receipt@.2@.0.len() + final(ledger).closed
@@ -130,6 +134,8 @@ impl FastHead {
                 self.tagged.selected(expected, selector, selector_view),
                 self.reader_prefix(prefix), prior.is_prefix_of(prefix), counts::retained_prefix(earlier, losses),
                 readers::minimum(prefix) <= selector.element().0,
+                counter.source() == Some(self.tagged.actor_registration().0),
+                counter.visits() == counter.switches.len() + prefix.len() + ledger.closed,
                 counter.switches == old(counter).switches + attempts, counter.misses == old(counter).misses,
                 helps == attempts.len(),
                 old(counter).switches.len() + prior.len() + old(ledger).closed <= turns::floor(previous),
@@ -151,10 +157,13 @@ impl FastHead {
                     Err(expected)
                 };
             }
+            proof_decl! {
+                let tracked (mut fees, catalog) = counter.enter(&self.tagged, &selector, create_open_invariant_credit());
+            }
             if current_tag == FROZEN {
                 proof! { self.tagged.carry_selection(expected, selector, selector_view, vs@); }
                 proof_decl! { let tracked switch; let ghost from = expected; let ghost called = vs@; }
-                proof_with! { Tracked(&mut *vs), Tracked(&selector) => Tracked(switch) }
+                proof_with! { Tracked(&mut *vs), Tracked(&selector), Tracked(fees) => Tracked(switch) }
                 self.change_bank(expected);
                 proof! {
                     counter.helped(from, false, called, vs@, switch);
@@ -188,6 +197,7 @@ impl FastHead {
                 gate.load()
             };
             proof_decl! {
+                let tracked mut fee = fees.split(1);
                 let ghost first = observed.at();
                 let ghost mut failures = 0nat;
                 self.resume_counts(bank as int, losses, read_from, observed);
@@ -215,6 +225,10 @@ impl FastHead {
                     self.tagged.selected(expected, selector, selector_view),
                     self.reader_prefix(prefix), prior.is_prefix_of(prefix), counts::retained_prefix(earlier, losses),
                     readers::minimum(prefix) <= selector.element().0,
+                    counter.source() == Some(self.tagged.actor_registration().0),
+                    counter.visits() == counter.switches.len() + prefix.len() + ledger.closed + 1,
+                    catalog.id() == self.tagged.actor_registration().0, catalog.capacity() == self.capacity(),
+                    fee.instance_id() == catalog.id(), fee.count() == 1,
                     counter.switches == old(counter).switches + attempts, counter.misses == old(counter).misses,
                     helps == attempts.len(),
                     old(counter).switches.len() + prior.len() + old(ledger).closed <= turns::floor(previous),
@@ -287,7 +301,8 @@ impl FastHead {
                 }
                 proof_decl! { let tracked refusal; let ghost before_ledger = *ledger; }
                 let attempt = {
-                    proof_with! { Tracked(&mut *vs), Tracked(&observed), Tracked(None), Tracked(None), Tracked(&mut *ledger) => Tracked(refusal) }
+                    proof_with! { Tracked(&mut *vs), Tracked(&observed), Tracked(None), Tracked(None), Tracked(&mut *ledger),
+                    Tracked(Some(&catalog)), Tracked(Some(fee)) => Tracked(refusal) }
                     gate.try_enter(state)
                 };
                 match attempt {
@@ -362,6 +377,8 @@ impl FastHead {
                             }
                             losses = self.record_loss(bank as int, losses, event, earlier,
                                 before_ledger, *ledger, (prefix, None), attempts);
+                            fee = refusal.3.tracked_unwrap();
+                            self.budget(bank as int, losses);
                             observed = later;
                             failures = failures + 1;
                         }
@@ -377,7 +394,8 @@ impl FastHead {
             Tracked(access): Tracked<&mut RosterAccess>, Tracked(ledger): Tracked<&mut counts::Ledger>,
             Tracked(counter): Tracked<&mut turns::Counter>
             -> outcome: Tracked<(Option<TaggedPop>, Option<LatestSample>, Option<MarkObservation>, Option<SlotActors>, Ghost<counts::ReaderHistory>)>
-        requires old(counter).switches.len() == 0, old(counter).misses.len() == 0,
+        requires old(counter).source() == Some(self.tagged.actor_registration().0), old(counter).visits() == 0,
+            old(counter).switches.len() == 0, old(counter).misses.len() == 0,
             old(ledger).closed == 0, old(ledger).explains(counts::empty()), old(ledger).covers((Seq::empty(), None)),
             self.wf(), self.uses_roster(*authority),
             old(access).valid(), old(access).id() == self.tagged.actor_registration().0,
@@ -469,6 +487,8 @@ impl FastHead {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 self.switches(switches, initial, vs@),
+                counter.source() == Some(self.tagged.actor_registration().0),
+                counter.visits() == counter.switches.len() + prefix.len() + ledger.closed,
                 counter.switches == switches, counter.misses.len() == 0,
                 switches.len() + prefix.len() + ledger.closed <= turns::floor(cursor),
                 cursor.is_some() ==> self.tagged.selected(cursor.unwrap().element().1.word, cursor.unwrap(), vs@),
@@ -689,9 +709,13 @@ impl FastHead {
             Tracked(counter): Tracked<&mut turns::Counter>
             -> receipt: Tracked<(MarkObservation, Ghost<Seq<SwitchAttempt>>)>
         requires self.wf(),
+            old(counter).source() == Some(self.tagged.actor_registration().0),
+            old(counter).visits() == old(counter).switches.len() + old(counter).misses.len(),
             old(counter).switches.len() + old(counter).misses.len() <= turns::floor(earlier),
             earlier.is_some() ==> self.tagged.selected(earlier.unwrap().element().1.word, earlier.unwrap(), old(vs)@),
         ensures
+            final(counter).source() == Some(self.tagged.actor_registration().0),
+            final(counter).visits() == final(counter).switches.len() + final(counter).misses.len() + if out.is_ok() { 1nat } else { 0nat },
             final(counter).switches == old(counter).switches + receipt@.1@,
             final(counter).misses == old(counter).misses,
             final(vs)@.contains(old(vs)@),
@@ -727,6 +751,8 @@ impl FastHead {
             invariant
                 self.wf(),
                 initial == old(vs)@,
+                counter.source() == Some(self.tagged.actor_registration().0),
+                counter.visits() == counter.switches.len() + counter.misses.len(),
                 vs@.contains(initial),
                 all_settled(attempts, self.tagged.loc(), self.tagged.history_id(), self.banks[0].loc(), self.banks[1].loc()),
                 within_call(attempts, initial, vs@),
@@ -750,6 +776,7 @@ impl FastHead {
                     Err(word)
                 };
             }
+            proof_decl! { let tracked (fees, _) = counter.enter(&self.tagged, &selector, create_open_invariant_credit()); }
             if tag != FROZEN {
                 return {
                     proof_with! { |= Tracked((selector, Ghost(attempts))) }
@@ -757,7 +784,7 @@ impl FastHead {
                 };
             }
             proof_decl! { let tracked switch; let ghost from = word; let ghost called = vs@; }
-            proof_with! { Tracked(&mut *vs), Tracked(&selector) => Tracked(switch) }
+            proof_with! { Tracked(&mut *vs), Tracked(&selector), Tracked(fees) => Tracked(switch) }
             self.change_bank(word);
             proof! {
                 counter.helped(from, false, called, vs@, switch);
@@ -780,7 +807,8 @@ impl FastHead {
             Tracked(input_actors): Tracked<SlotActors>, Tracked(access): Tracked<&mut RosterAccess>,
             Tracked(counter): Tracked<&mut turns::Counter>
             -> returned: Tracked<(Option<LinkOwner>, Option<MarkObservation>, Option<TaggedMutation>, Option<SlotActors>, Ghost<turns::Trace>)>
-        requires old(counter).switches.len() == 0, old(counter).misses.len() == 0,
+        requires old(counter).source() == Some(self.tagged.actor_registration().0), old(counter).visits() == 0,
+            old(counter).switches.len() == 0, old(counter).misses.len() == 0,
             self.wf(), self.uses_roster(*authority),
             old(access).valid(), old(access).id() == self.tagged.actor_registration().0,
             reserved(self.tagged.actor_registration().0, slot, input_actors),
@@ -844,6 +872,7 @@ impl FastHead {
                 access.valid(), access.id() == self.tagged.actor_registration().0,
                 reserved(self.tagged.actor_registration().0, slot, actors),
                 self.path(route, initial, vs@, turns::floor(cursor)),
+                counter.source() == Some(self.tagged.actor_registration().0), counter.visits() == counter.switches.len() + counter.misses.len(),
                 retries == route.1.len(), counter.switches == route.0, counter.misses == route.1,
                 cursor.is_some() ==> self.tagged.selected(cursor.unwrap().element().1.word, cursor.unwrap(), vs@),
                 initial == old(vs)@,
@@ -948,7 +977,8 @@ impl FastHead {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(authority): Tracked<&RosterInvariant>, Tracked(access): Tracked<&mut RosterAccess>,
             Tracked(counter): Tracked<&mut turns::Counter>
             -> outcome: Tracked<(Option<OwnedChain>, Option<LatestSample>, Option<MarkObservation>, Option<TaggedMutation>, Option<HeadActors>, Ghost<turns::Trace>)>
-        requires old(counter).switches.len() == 0, old(counter).misses.len() == 0, self.wf(), self.uses_roster(*authority),
+        requires old(counter).source() == Some(self.tagged.actor_registration().0), old(counter).visits() == 0,
+            old(counter).switches.len() == 0, old(counter).misses.len() == 0, self.wf(), self.uses_roster(*authority),
             old(access).valid(), old(access).id() == self.tagged.actor_registration().0,
         ensures
             (final(counter).switches, final(counter).misses) == outcome@.5@,
@@ -1021,6 +1051,7 @@ impl FastHead {
             invariant self.wf(), self.uses_roster(*authority), *access == *old(access),
                 access.valid(), access.id() == self.tagged.actor_registration().0,
                 self.path(route, initial, vs@, turns::floor(cursor)),
+                counter.source() == Some(self.tagged.actor_registration().0), counter.visits() == counter.switches.len() + counter.misses.len(),
                 retries == route.1.len(), counter.switches == route.0, counter.misses == route.1,
                 cursor.is_some() ==> self.tagged.selected(cursor.unwrap().element().1.word, cursor.unwrap(), vs@),
                 initial == old(vs)@, vs@.contains(initial),

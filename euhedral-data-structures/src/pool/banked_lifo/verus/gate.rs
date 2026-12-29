@@ -506,6 +506,7 @@ impl Closure {
 
 /// The word a refused entry or reopen read from the gate's history.
 pub(in crate::pool::banked_lifo) tracked struct GateRefusal {
+    pub ghost payment: Option<super::slot_actors::TransferCounts>,
     pub ghost word: u64,
     pub ghost before: AtomicPointsTo<u64>,
     pub ghost event: UpdateData,
