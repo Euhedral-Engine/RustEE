@@ -113,7 +113,7 @@ pub(in crate::queues) open spec fn cell_valid<R, E, V>(
     &&& index < key.window.cells.len()
     &&& point.loc() == key.window.cells[index as int]
     &&& reader.contains(empty@.1)
-    &&& point.covers_messages(empty@.0, empty@.1)
+    &&& point.covers_writes(empty@.0, empty@.1)
     &&& point.get_timestamp(empty@.1) matches Some(seen) && empty@.0 <= seen
     &&& front_history(point, empty@.0, key.vacancy, release)
     &&& only_payload_or_vacancy(key, point)

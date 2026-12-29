@@ -331,7 +331,7 @@ impl PAtomicWeakPtr<u8> {
             self.loc() == point.loc(),
             publication.recorded_by(*point),
             point.hist().is_max_timestamp(publication.timestamp()),
-            point.covers_messages(publication.timestamp(), view@),
+            point.covers_writes(publication.timestamp(), view@),
             point.get_timestamp(view@) matches Some(seen) && publication.timestamp() <= seen,
             view@.contains(publication.message_view()),
         ensures *word == point.hist().value(publication.timestamp()),

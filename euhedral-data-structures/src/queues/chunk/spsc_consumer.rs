@@ -199,7 +199,7 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> + SlotSpec<T> 
             word_loan matches Some(wpt) ==> wpt == point,
             Self::spsc_needs_word_loan() ==> sees_latest(point, view, msg.stamp),
             Self::spsc_needs_word_loan() ==> view.contains(msg.message),
-            Self::spsc_needs_word_loan() ==> point.covers_messages(msg.stamp, view),
+            Self::spsc_needs_word_loan() ==> point.covers_writes(msg.stamp, view),
         ensures
             Self::front_readable_valid(slot, readable, word_loan, view),
             Self::spsc_readable_item(readable) == item;
@@ -267,7 +267,7 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> + SlotSpec<T> 
                 &&& (#[trigger] points[i]).loc() == slots[i as int].link_location()
                 &&& seen_at(points[i], floor, empties[i])
                 &&& floor.contains(points[i].hist().thread_view(empties[i]))
-                &&& points[i].covers_messages(empties[i], floor)
+                &&& points[i].covers_writes(empties[i], floor)
                 &&& front_history(points[i], empties[i], Self::link_vacancy(), None)
             },
         ensures
@@ -374,7 +374,7 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> + SlotSpec<T> 
                 &&& (#[trigger] handoff.points[i]).loc() == slots[i as int].link_location()
                 &&& seen_at(handoff.points[i], handoff.consumer, handoff.empties[i])
                 &&& handoff.consumer.contains(handoff.points[i].hist().thread_view(handoff.empties[i]))
-                &&& handoff.points[i].covers_messages(handoff.empties[i], handoff.consumer)
+                &&& handoff.points[i].covers_writes(handoff.empties[i], handoff.consumer)
                 &&& front_history(
                     handoff.points[i], handoff.empties[i], Self::link_vacancy(),
                     if i == index { Some(handoff.message) } else { None },
@@ -417,7 +417,7 @@ pub(in crate::queues) trait SpscConsumerProof<T>: SpscSlotSpec<T> + SlotSpec<T> 
             ),
             sees_latest(entry.point, pv, entry.message.stamp),
             pv.contains(entry.message.message),
-            Self::spsc_needs_word_loan() ==> entry.point.covers_messages(entry.message.stamp, pv);
+            Self::spsc_needs_word_loan() ==> entry.point.covers_writes(entry.message.stamp, pv);
 
     /// Resumes a legacy marked `ParkingReceipt` (bounded `PointerSlot`) into a unified `SpscHeldFront`.
     proof fn resume_legacy_parking_spsc(
@@ -1899,7 +1899,7 @@ impl<T: CompactPointer> SpscConsumerProof<T> for PointerSlot<T> {
         &&& word_loan matches Some(pt)
         &&& readable.matches(slot, pt)
         &&& sees_latest(pt, view, readable.stamp())
-        &&& pt.covers_messages(readable.stamp(), view)
+        &&& pt.covers_writes(readable.stamp(), view)
         &&& view.contains(readable.required_view())
     }
 
@@ -2107,7 +2107,7 @@ pub(in crate::queues::chunk) proof fn expose_compact_front_readable<T: CompactPo
             word_loan matches Some(pt)
             && readable.matches(slot, pt)
             && sees_latest(pt, view, readable.stamp())
-            && pt.covers_messages(readable.stamp(), view)
+            && pt.covers_writes(readable.stamp(), view)
             && view.contains(readable.required_view())
         ),
 {}

@@ -1991,7 +1991,7 @@ pub(in crate::queues) proof fn growing_read_link<R: Objective, E: Objective, V>(
             &&& (#[trigger] out.1.points[i]).loc() == before_rl.key.cells[i as int]
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1.points[i], after, out.1.empties[i])
             &&& after.contains(out.1.points[i].hist().thread_view(out.1.empties[i]))
-            &&& out.1.points[i].covers_messages(out.1.empties[i], after)
+            &&& out.1.points[i].covers_writes(out.1.empties[i], after)
             &&& crate::queues::verus::front_history::front_history(
                 out.1.points[i], out.1.empties[i], key.vacancy,
                 if i == before_rl.key.index(old(reader)@.ticket) { Some(out.1.message) } else { None },

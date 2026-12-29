@@ -313,7 +313,7 @@ pub(in crate::queues) closed spec fn tagged_entry_vacant<T>(
     &&& sees_latest(point, clear@.1, clear@.0)
     &&& view.contains(clear@.1)
     &&& clear@.1.contains(point.hist().thread_view(clear@.0))
-    &&& point.covers_messages(clear@.0, clear@.1)
+    &&& point.covers_writes(clear@.0, clear@.1)
 }
 
 pub(in crate::queues::chunk) proof fn prove_tagged_entry_vacant<T>(
@@ -329,7 +329,7 @@ pub(in crate::queues::chunk) proof fn prove_tagged_entry_vacant<T>(
         sees_latest(entry.1, entry.2@.1, entry.2@.0),
         view.contains(entry.2@.1),
         entry.2@.1.contains(entry.1.hist().thread_view(entry.2@.0)),
-        entry.1.covers_messages(entry.2@.0, entry.2@.1),
+        entry.1.covers_writes(entry.2@.0, entry.2@.1),
     ensures
         tagged_entry_vacant(slot, entry, view),
 {}
@@ -398,7 +398,7 @@ pub(in crate::queues::chunk) proof fn add_tagged_vacancy<T>(
         tag.loc() == slots[index as int].state.loc(), tag.hist().get_value(stamp) == Some(EMPTY),
         sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
         seen@.contains(tag.hist().thread_view(stamp)),
-        tag.covers_messages(stamp, seen@),
+        tag.covers_writes(stamp, seen@),
     ensures
         vacant_tagged_except(slots, more, |i: usize| excluded(i) && i != index),
         more.1@ == seen@,
@@ -439,7 +439,7 @@ pub(in crate::queues::chunk) proof fn complete_tagged_vacancy<T>(
         tag.loc() == slots[index as int].state.loc(), tag.hist().get_value(stamp) == Some(EMPTY),
         sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
         seen@.contains(tag.hist().thread_view(stamp)),
-        tag.covers_messages(stamp, seen@),
+        tag.covers_writes(stamp, seen@),
     ensures
         vacant_tagged(slots, full), full.1@ == seen@,
 {
@@ -481,7 +481,7 @@ pub(in crate::queues::chunk) proof fn tagged_slot_parts<T>(
         parts.1.hist().is_max_timestamp(parts.2@), parts.1.get_timestamp(seen).is_some(),
         parts.2@ <= parts.1.get_timestamp(seen).unwrap(),
         seen.contains(parts.1.hist().thread_view(parts.2@)),
-        parts.1.covers_messages(parts.2@, seen),
+        parts.1.covers_writes(parts.2@, seen),
 {
     let tracked (payload, point, clear) = entry;
     ThreadView::contains_trans(seen, clear@.1, point.hist().thread_view(clear@.0));
@@ -689,7 +689,7 @@ pub(in crate::queues::chunk) proof fn split_vacant_tagged<T>(
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], EMPTY, None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], final(seen)@, out.2@[i])
             &&& final(seen)@.contains(out.1[i].hist().thread_view(out.2@[i]))
-            &&& out.1[i].covers_messages(out.2@[i], final(seen)@)
+            &&& out.1[i].covers_writes(out.2@[i], final(seen)@)
         },
 {
     let tracked (map, vac_view) = vacancy;
@@ -706,7 +706,7 @@ pub(in crate::queues::chunk) proof fn split_vacant_tagged<T>(
         &&& crate::queues::verus::front_history::front_history(points[i], empties[i], EMPTY, None)
         &&& crate::queues::verus::growing_physical::life::seen_at(points[i], seen@, empties[i])
         &&& seen@.contains(points[i].hist().thread_view(empties[i]))
-        &&& points[i].covers_messages(empties[i], seen@)
+        &&& points[i].covers_writes(empties[i], seen@)
     } by {
         assert(tagged_entry_vacant(slots[i as int], original[i], vac_v));
         match_tagged_vacancy(slots, i, values[i], seen@);
@@ -872,7 +872,7 @@ pub(in crate::queues::chunk) proof fn tagged_vacant_to_life_parts<T>(
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], EMPTY, None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
             &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
-            &&& out.1[i].covers_messages(out.2@[i], out.3@)
+            &&& out.1[i].covers_writes(out.2@[i], out.3@)
         },
 {
     let tracked (raw, slot_seen) = vacancy;
@@ -890,7 +890,7 @@ pub(in crate::queues::chunk) proof fn tagged_vacant_to_life_parts<T>(
         &&& crate::queues::verus::front_history::front_history(points[i], empties[i], EMPTY, None)
         &&& crate::queues::verus::growing_physical::life::seen_at(points[i], ready@, empties[i])
         &&& ready@.contains(points[i].hist().thread_view(empties[i]))
-        &&& points[i].covers_messages(empties[i], ready@)
+        &&& points[i].covers_writes(empties[i], ready@)
     } by {
         assert(orig.contains_key(i));
         assert(points[i] == orig[i].1);

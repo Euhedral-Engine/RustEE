@@ -48,6 +48,11 @@ proven = [
     "src/collections/verus/slab.rs",
     "src/collections/verus/u32_slot_map.rs",
     "src/pool/banked_lifo/banks.rs",
+    "src/pool/banked_lifo/banks/proof.rs",
+    "src/pool/banked_lifo/banks/proof/verus/counts.rs",
+    "src/pool/banked_lifo/banks/proof/verus/mod.rs",
+    "src/pool/banked_lifo/banks/proof/verus/readers.rs",
+    "src/pool/banked_lifo/banks/proof/verus/selectors.rs",
     "src/pool/banked_lifo/cohort_admission.rs",
     "src/pool/banked_lifo/cohort_admission/proof.rs",
     "src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs",
@@ -130,6 +135,9 @@ proven = [
     "src/pool/banked_lifo/free_ids/word/proof/verus/candidate.rs",
     "src/pool/banked_lifo/free_ids/word/proof/verus/mod.rs",
     "src/pool/banked_lifo/gate.rs",
+    "src/pool/banked_lifo/gate/proof.rs",
+    "src/pool/banked_lifo/gate/proof/verus/mod.rs",
+    "src/pool/banked_lifo/gate/proof/verus/traffic.rs",
     "src/pool/banked_lifo/link.rs",
     "src/pool/banked_lifo/pin.rs",
     "src/pool/banked_lifo/record.rs",
@@ -543,6 +551,7 @@ proven = [
     "tests/unit/pool/banked_lifo/cohort_detached/checkout.rs",
     "tests/unit/pool/banked_lifo/cohort_remove/attempt.rs",
     "tests/unit/pool/banked_lifo/custody/raw_release.rs",
+    "tests/unit/pool/banked_lifo/gate/first_reader.rs",
     "tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs",
     "tests/unit/pool/free_index_stack/dispatch.rs",
     "tests/unit/pool/free_index_stack/public_clients.rs",
@@ -633,7 +642,7 @@ proven = [
 "src/queues/chunk/tagged_payload/drop.rs" = "3779275add87b4949773b0458685aa8dfe01520ced6a598c75730d1b9c16633c"
 "src/queues/chunk/trusted_drop.rs" = "313fa9a84a50581766f71e283887d33ffe8c9d80b57582f70f0898e755f01fa5"
 "src/queues/core/trusted_drop.rs" = "9ac8cb025fa25dafea19d3cd20620dd1546428ff6f9ab1ca6a1a8d5f44d8df58"
-"src/queues/mod.rs" = "73fbe058fec04e0f804d29dedc5e3468ca6fc9dac86dfa8ed568f9a62aeb1a6f"
+"src/queues/mod.rs" = "a55557b0ba8d396be8ec6c7d777cc426c8d856ada4c67484d4ad7d92677b8166"
 "src/queues/plain_queue/std_glue.rs" = "17e98610711e5e87b4b746da200035f83bc7d79491417ee67655c3b5de3afea4"
 "src/queues/queue/consumer_claims/trusted.rs" = "4a42f40b145663683a85bba9306c48a5197c45e054dbab01d9c5a685950cc665"
 "src/queues/queue/role_types/role_drop.rs" = "1f9ab47ccf1328584dab6e17b2a6256a5917f260dce4e7589b74eafc11d7cb72"

@@ -24,6 +24,7 @@ use euhedral_weak_memory::atomic_weak::AtomicHistory;
 verus! {
 
 pub ghost struct GateState {
+    pub pristine: bool,
     pub closed: bool,
     pub generation: nat,
     pub floor: Option<ThreadView>,
@@ -66,6 +67,13 @@ gate_model {
         pub activation: Option<(nat, bool)>,
         #[sharding(persistent_set)]
         pub published: Set<nat>,
+        #[sharding(variable)]
+        pub startup: bool,
+    }
+
+    #[invariant]
+    pub fn one_initial_reader(&self) -> bool {
+        self.startup == self.state.pristine
     }
 
     #[invariant]
@@ -119,11 +127,27 @@ gate_model {
     }
 
     init! {
-        initialize(closed: bool) {
-            init state = GateState { closed, generation: 0, count: 0, floor: None, retired: None, previous_retirement: None, sealed_point: None };
+        initialize(closed: bool, reserve: bool) {
+            init startup = reserve;
+            init state = GateState { pristine: reserve, closed, generation: 0, count: 0, floor: None, retired: None, previous_retirement: None, sealed_point: None };
             init readers = Multiset::empty();
             init activation = if closed { None } else { Some((0nat, false)) };
             init published = Set::empty();
+        }
+    }
+
+    property! {
+        before_first_reader() {
+            require(pre.startup);
+            assert(pre.state.pristine);
+        }
+    }
+
+    transition! {
+        begin() {
+            require(pre.startup);
+            update startup = false;
+            update state = GateState { pristine: false, ..pre.state };
         }
     }
 
@@ -164,6 +188,7 @@ gate_model {
             require(pre.state.closed && pre.state.count == 0);
             add activation += Some((generation + 1, false));
             update state = GateState {
+                pristine: pre.state.pristine,
                 closed: false,
                 generation: pre.state.generation + 1,
                 count: 0,
@@ -224,6 +249,13 @@ gate_model {
     }
 
     property! {
+        closing_permit(permit: (nat, bool)) {
+            have activation >= Some(permit);
+            assert(!pre.state.closed && pre.state.generation == permit.0);
+        }
+    }
+
+    property! {
         active_permit(generation: nat) {
             have activation >= Some((generation, true));
             assert(!pre.state.closed && pre.state.generation == generation);
@@ -239,9 +271,12 @@ gate_model {
     }
 
     #[inductive(initialize)]
-    fn initialize_inductive(post: Self, closed: bool) {
+    fn initialize_inductive(post: Self, closed: bool, reserve: bool) {
         broadcast use group_multiset_axioms;
     }
+
+    #[inductive(begin)]
+    fn begin_inductive(pre: Self, post: Self) {}
 
     #[inductive(enter)]
     fn enter_inductive(pre: Self, post: Self, admission: (nat, Option<nat>)) {
@@ -278,6 +313,7 @@ gate_model {
 }}
 
 euhedral_weak_memory::objective_tokens!(gate_model {
+    startup,
     state,
     activation,
     published
@@ -423,6 +459,9 @@ pub(in crate::pool::banked_lifo) tracked struct GateRefusal {
 
 impl GateRefusal {
     pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        &&& self.event.weak == Some(false)
+        &&& self.event.success_order == Ordering::AcqRel
+        &&& self.event.failure_order == Some(Ordering::Acquire)
         &&& self.before.loc() == loc
         &&& update_fail(self.before, self.before, self.entered, self.exited, self.word, Ordering::Acquire,
             self.event)
@@ -452,7 +491,23 @@ pub(in crate::pool::banked_lifo) tracked struct HeadLoss {
 }
 
 impl HeadLoss {
+    /// A failed comparison reports the word it read. Both selector
+    /// observations belong to the same unmodified physical history.
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn observed(
+        self, loc: CellId, first: (nat, u64), last: (nat, u64),
+    ) -> bool {
+        &&& self.during(loc, self.entered, self.exited)
+        &&& last == (self.event.load_timestamp, self.actual)
+        &&& first.0 < last.0 && first.1 != last.1
+        &&& self.before.hist().contains_timestamp(first.0)
+        &&& self.before.hist().value(first.0) == first.1
+        &&& self.before.hist().get(last.0) == Some((last.1, self.event.load_message_view))
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        &&& self.event.weak == Some(false)
+        &&& self.event.success_order == Ordering::AcqRel && self.event.failure_order == Some(Ordering::Acquire)
         &&& self.before.loc() == loc
         &&& self.after.loc() == loc
         &&& update_fail(self.before, self.after, self.entered, self.exited, self.actual, Ordering::Acquire,

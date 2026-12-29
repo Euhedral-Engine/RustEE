@@ -2,6 +2,8 @@
 //! Physical tagged selector observations and guarded mutations.
 
 #[cfg(verus_keep_ghost)]
+use super::super::banks::selectors;
+#[cfg(verus_keep_ghost)]
 use super::super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, publication_in, top};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::create_open_invariant_credit;
@@ -56,6 +58,17 @@ impl TaggedHead {
             && (#[trigger] point.get_timestamp(view)).is_some()
             && stamp.element().0 <= point.get_timestamp(view).unwrap()
     }
+
+    pub(in crate::pool::banked_lifo) proof fn selected_stamp(
+        &self, word: u64, stamp: MarkObservation, view: ThreadView,
+    )
+        requires self.selected(word, stamp, view),
+        ensures
+            stamp.instance_id() == self.history_id(), stamp.element().1.word == word,
+            exists|point: AtomicPointsTo<u64>| point.loc() == self.loc()
+                && (#[trigger] point.get_timestamp(view)).is_some()
+                && stamp.element().0 <= point.get_timestamp(view).unwrap(),
+    {}
 
     proof fn remember_selection(
         &self, stamp: MarkObservation, point: AtomicPointsTo<u64>, view: ThreadView,
@@ -383,8 +396,10 @@ impl TaggedHead {
             &&& receipt@.1.instance_id() == self.history_id()
             &&& receipt@.1.element().0 == observation@.1.timestamp
             &&& self.selected(word, receipt@.1, final(vs)@)
+            &&& earlier.is_some() ==> earlier.unwrap().element().0 <= observation@.1.timestamp
             &&& earlier.is_some() && earlier.unwrap().element().1.word != word ==>
                 earlier.unwrap().element().0 < observation@.1.timestamp
+            &&& selectors::authentic(mark, self.loc())
             &&& mark.word == word
             &&& mark.revision <= observation@.1.timestamp
             &&& mark.generation.is_some() == (tag(word) < FROZEN)
@@ -416,10 +431,15 @@ impl TaggedHead {
                     point = *pt;
                     sample = event;
                     let mark = ledger.value().marks[event.timestamp];
+                    selectors::recall(ledger.value(), self.loc(), event.timestamp);
                     mark.preserve_links(event.message_view, vs@);
                     stamp = self.stamp_log.borrow().observe(event.timestamp, mark, ledger);
                     self.remember_selection(stamp, *pt, vs@);
                     if let Some(previous) = earlier {
+                        let floor = choose|p: AtomicPointsTo<u64>| p.loc() == self.loc()
+                            && (#[trigger] p.get_timestamp(before)).is_some()
+                            && previous.element().0 <= p.get_timestamp(before).unwrap();
+                        floor.get_timestamp_loc(*pt, before);
                         if previous.element().1.word != word {
                             let last = last_of(*pt, self.invariant@.constant().1);
                             self.later_selection(previous, ledger, *pt, before, vs@, event.timestamp, last, recent);
@@ -484,11 +504,14 @@ impl TaggedHead {
                     let last = last_of(before, first);
                     assert(word | 0u64 == word) by (bit_vector);
                     advance(before, pt, first, last, word, word, step);
+                    selectors::append(before, pt, first, last);
                     tags::preserve_updates(before, pt, step, word);
                     tags::acquire_updates(before.hist(), step.store_message_view, vs@);
                     last_is_unique(pt, first, last + 1);
                     let previous = ledger.value();
                     let mark = previous.marks[last];
+                    selectors::recall(previous, self.loc(), last);
+                    selectors::remember(previous, self.loc(), last + 1, mark, false);
                     let known = generations(design.1);
                     ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
                     mark.preserve_links(step.load_message_view, step.store_message_view);
@@ -611,6 +634,8 @@ impl TaggedHead {
                     &&& receipt@.5.single == actor_edit.incoming && receipt@.5.batch.is_none()
                     &&& receipt@.5.access == actor_edit.access
                     &&& actual != expected
+                    &&& observation@.2.weak == Some(false)
+                    &&& observation@.2.success_order == Ordering::AcqRel && observation@.2.failure_order == Some(Ordering::Acquire)
                     &&& earlier.element().0 < observation@.2.load_timestamp
                     &&& observation@.0.hist().contains_timestamp(earlier.element().0)
                     &&& observation@.0.hist().value(earlier.element().0) == expected
@@ -660,6 +685,7 @@ impl TaggedHead {
                                 &ledger, before, last, generations(recent));
                         }
                         advance(before, pt, first, last, expected, new, step);
+                        selectors::append(before, pt, first, last);
                         tags::preserve_updates(before, pt, step, new);
                         last_is_unique(pt, first, last + 1);
                         let old_known = generations(recent);
@@ -702,6 +728,7 @@ impl TaggedHead {
                             word: new,
                             generation: if tag(new) < FROZEN { Some(permit.unwrap().value().0) } else { None },
                             revision: last + 1,
+                            publication: Some((first, before, pt, step, caller, vs@)),
                             successor,
                             cohort_view: if tag(new) == COHORT { Some(step.store_message_view) } else { None },
                             retirement: if tag(new) == FROZEN {
@@ -711,6 +738,8 @@ impl TaggedHead {
                             },
                         };
                         ThreadView::contains_refl(step.store_message_view);
+                        selectors::certify(mark, first, before, pt, step, caller, vs@);
+                        selectors::remember(previous, self.loc(), last + 1, mark, true);
                         let known = generations(recent);
                         tags::new_stamp(previous, before.hist(), last, old_known, mark, known);
                         tags::append_valid(previous, before.hist(), last, old_known, mark, step.store_message_view, known, true);

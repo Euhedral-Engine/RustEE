@@ -113,6 +113,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochReset obj
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/segments.rs EpochSegments objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs SuffixWalk objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs SuffixWitness objective
+euhedral-data-structures/src/pool/banked_lifo/banks/proof/verus/counts.rs Ledger objective
+euhedral-data-structures/src/pool/banked_lifo/banks/proof/verus/counts.rs ReaderHistory objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs BankSwitch objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Closure objective
@@ -504,6 +506,7 @@ euhedral-data-structures/src/queues/verus/publication_registry.rs EmptyObservati
 euhedral-data-structures/src/queues/verus/publication_registry.rs EnqueuedPublication objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs Publication objective
 euhedral-data-structures/src/queues/verus/publication_registry.rs RetainedPublication objective
+euhedral-data-structures/src/queues/verus/partitioned.rs PartitionBatch objective
 euhedral-data-structures/src/queues/verus/partitioned.rs PartitionPeek objective
 euhedral-data-structures/src/queues/verus/partitioned.rs PartitionPoll objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs SpscRefusal objective

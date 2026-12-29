@@ -2,6 +2,8 @@
 //! Shared tagged-head state and construction.
 
 #[cfg(verus_keep_ghost)]
+use super::banks::selectors;
+#[cfg(verus_keep_ghost)]
 use super::dispatch::{OrderObservation, RosterAccess, slot_attachment};
 #[cfg(verus_keep_ghost)]
 use super::encoding::Encoding;
@@ -145,6 +147,8 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         let last = last_of(pt, key.1);
         &&& pt.loc() == key.0
         &&& contiguous(history, key.1, last)
+        &&& selectors::physical(history, key.1, last)
+        &&& selectors::issued(ledger.value(), key.0)
         &&& tags::covers_updates(history, history.thread_view(last))
         &&& ledger.instance_id() == key.4
         &&& stored.instance_id() == key.6
@@ -542,6 +546,7 @@ impl TaggedHead {
     pub(super) open spec fn observes(&self, word: u64, stamp: MarkObservation, view: ThreadView) -> bool {
         &&& stamp.instance_id() == self.history_id()
         &&& stamp.element().1.word == word
+        &&& selectors::authentic(stamp.element().1, self.loc())
         &&& stamp.element().1.carries_links(view)
         &&& stamp.element().1.cohort_view.is_some() == (tag(word) == COHORT)
         &&& publication_in(self.directory(), word as u32, stamp.element().1.successor)
@@ -652,6 +657,8 @@ impl TaggedHead {
                     <==> time <= at <= time by {}
                 last_is_unique(pt, time, time);
                 tags::first_update(pt.hist(), time);
+                selectors::initial(pt.hist(), time);
+                selectors::start(ledger.value(), pt.loc(), time);
                 assert(contiguous(cohort_point.hist(), cohort_first, cohort_first));
                 last_is_unique(cohort_point, cohort_first, cohort_first);
                 chain.publish_top(directory, pt.hist().thread_view(time));

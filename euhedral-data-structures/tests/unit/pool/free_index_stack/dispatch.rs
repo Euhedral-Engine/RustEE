@@ -138,7 +138,7 @@ pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64>
         Err(word) => {
             proof_decl! { let tracked prepared; }
             proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links),
-            Tracked(popped), Ghost(None) => Tracked(prepared) }
+            Tracked((popped.0, popped.1)), Ghost(None) => Tracked(prepared) }
             stack.lifo.start_cohort(head, word);
             proof_decl! { let tracked receipt = (prepared.0, Ghost(view@), Ghost(None), Some(prepared.2)); }
             proof_with! { |= Tracked(receipt) }

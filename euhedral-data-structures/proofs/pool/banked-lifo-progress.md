@@ -71,26 +71,32 @@ reservation and scan history. While that push waits for an epoch,
 each scan prefix is checked with one occupied execution slot and no
 completed calls. This includes the point just after the epoch claim.
 
-A missing event in the observed histories has a physical position.
-It is either a change to a nonempty selector with no matching initial
-transition or successful comparison, or a valid bitmap claim with no
-matching candidate in the same inventory and revision. The
-[dispatch proof](../../src/pool/banked_lifo/dispatch/proof/verus/progress.rs)
-projects returned operations, including empty results. Two private
-empty checkouts from a fresh free-index stack have no such omissions.
-The pair proof reserves separate slots until both calls return, so
-its count also works for overlapping invocations. With two entries
-the formula below gives `L(2) = 1500`. A publication and a positive
-checkout have this bound unless the pair observed a physical event
-that neither receipt covers. In that case the caller obtains the
-selector timestamp, record birth or epoch birth.
+The omission flag checks two kinds of events. For each admission or
+attempt prefix it checks changes to nonvacant selector destinations
+through the last recorded loss, excluding initialization. A prefix
+with no losses contributes no selector checks. For the flag to stay clear,
+each change must match a successful comparison. In the retained allocator snapshots
+the flag checks all valid record and epoch births, including claims
+that have since been released. An unmatched birth also sets the flag. The candidate
+must use the same inventory at that revision.
 
-The execution argument supplies all actual invocations, their entry
-and return chronology, and their receipts at the chosen cutoff.
-Verus checks the slot constraints and the bound for the supplied
-history. A caller-selected subset cannot show that every invocation
-was included. An omitted caller whose events are never observed can
-be invisible to the subset. No scheduler trace is inferred from
+The [dispatch proof](../../src/pool/banked_lifo/dispatch/proof/verus/progress.rs)
+projects returned operations, including empty results. The pair proof
+reserves separate slots until both calls return, so its count also
+works for overlapping invocations. With two entries the formula below
+gives `L(2) = 1500`. Two private empty checkouts from a fresh free-index
+stack establish the bound with the flag clear. For a publication and
+a positive checkout, a clear flag implies the bound. A set flag gives
+the caller an unmatched selector timestamp, record birth or epoch
+birth. The bound may still hold in that case.
+
+A clear flag does not rule out interference. For example, a winning
+comparison can observe another caller's admission after the last
+loss or without losing a comparison at all. The execution argument
+supplies all actual invocations, their entry and return chronology
+and their complete receipts at the cutoff. Verus checks the slot
+constraints and the bound for that history. A caller-selected subset
+cannot establish completeness. No scheduler trace is inferred from
 a Rust execution.
 
 ## Physical sources of retry
@@ -164,10 +170,114 @@ require more than `d` completions. With finitely many completions and
 bounded width, an infinite sequence of those retries is impossible.
 The conclusion depends on the complete physical history above.
 
+## Tagged selector changes
+
+The [selector history](../../src/pool/banked_lifo/banks/proof/verus/selectors.rs)
+counts adjacent words with different values. An acquiring sample of
+the same value adds no change. An edit from an active bank either
+publishes another active word or freezes the head. A helper can
+leave a frozen head by activating a bank or by installing permanent
+fallback. Saturation can go directly from active to fallback. No
+further change follows fallback.
+
+Assign the head a potential of one while active, two while frozen
+and zero in fallback. Every change plus the increase in potential
+costs at most two per active edit and zero per helper transition.
+The bound over an interval starting with potential `p` is therefore
+`2 * (W + d) + p`, provided the invocation rows cover its active
+edits. Each row names at most one successful edit. Its selector,
+timestamp, comparison metadata and both messages must match the
+physical change. For an incomplete list the proof identifies the
+position of an actual unreported edit, even if the bound still holds.
+
+An accepted [free-index push](../../src/pool/free_index_stack.rs)
+exposes one such physical step. A tagged push identifies its own
+edit inside the call. A cohort push identifies the switch to
+permanent fallback seen on handoff. That switch may predate the
+call. The checked interval for this client is just the identified
+step. Its history contains one change and no unreported active edit.
+The general bound uses the supplied history and rows. Applying it
+to all retries also requires linking their observations to that
+history in order.
+
+## Reader traffic after a stable selector observation
+
+A [guarded pop](../../src/pool/banked_lifo/banks.rs) chooses a bank from
+a tagged word and compares the reader count with the value it just
+read. Each failed strong comparison reads a different value at a
+strictly later gate timestamp. The gate increments its own per-bank
+failure count and records the compared and observed values, the
+physical receipt and the memory orders. The returned trace must
+match this record at every position. This order continues across
+attempts that revisit the same bank. Both successful and failed
+comparisons can occur before a call is suspended.
+
+Consider one continuous opening of a bank beginning at gate timestamp
+`p`. Bank zero opens at construction. For a later opening, the
+[activation witness](../../src/pool/banked_lifo/banks/proof/verus/counts.rs)
+includes the actual reopening from `CLOSED` to zero and the successful
+selector update for that bank. If the caller's acquire sample includes
+that installation for the selected generation, the count it reads
+cannot predate `p`. The initial selector load may be historical. A
+count comparison that still sees an older message can spend a
+position in the prefix before `p`. On a closed bank only existing
+readers can decrement the count until another physical reopening.
+
+Take a proposed selector cutoff timestamp `c`. The
+[reader entries](../../src/pool/banked_lifo/banks/proof/verus/readers.rs)
+of each pop include one entry for every failed validation, followed
+by at most one entry still under validation or used to finish. The gate
+records the physical increment at each successful comparison and
+counts that visit independently. A validation failure moves that same
+entry into the prefix with the observed selector pair. Each pending
+count failure and each returned report checks the complete ordered
+prefix against the gate ledger. A completed tagged pop has one last
+entry. A handoff to the cohort has none. A failed validation observes
+two different selector words at increasing timestamps. After a lost
+removal comparison, the reader keeps the earlier selector and the
+word the comparison read, including the tag and slot. Both belong
+to the same selector history. The next pair starts no earlier than
+the preceding pair ended. Unless a pair
+starts at or after `c`, there are at most `c + 1` entries per
+invocation. Same-word selector samples do not justify a retry.
+
+At any count observation `t` in the opening, the
+[gate history](../../src/pool/banked_lifo/gate/proof/verus/traffic.rs)
+gives `t - p + readers(t) = 2 * entries`. A stalled reader remains
+in the count. Match each increment to its physical bank, timestamp
+and messages in an invocation's row. With width `W` and `d` returns
+the number of available positions is at most `(W + d) * (c + 1)`.
+For a gate constructed at timestamp `f`, the number of failed count
+comparisons by any one pop through this observation is at most
+
+```
+p - f + 2 * (W + d) * (c + 1).
+```
+
+This bound holds for the reported rows and the proposed opening
+unless the history shows a closed count between `p` and `t`, a
+validation mismatch starting at or after `c`, or an increment
+without a matching entry. A bound that holds can still coexist
+with one of these events. For one free-index checkout, bank zero's
+constructor opening and cutoff zero, the
+[public projection](../../src/pool/free_index_stack.rs) gives a
+bound of two or identifies such an event. The comparison uses a
+single occupied slot with no return yet. A closed count or unmatched
+increment lies at or before the last failed gate comparison. A selector
+mismatch can occur anywhere in the completed checkout, including
+after that comparison. At a pending comparison only entries and
+mismatches already observed are available to the proof.
+
+Excluding omissions in the general argument requires covering all
+entrants, including suspended ones.
+The count bound does not establish that a selector eventually stops
+changing.
+
 ## Other retry paths
 
-The remaining loops have local bounds or interference witnesses. They use actual loads and strong comparisons. A historical read
-can consume part of a finite prefix even after interference ends.
+The remaining loops have local bounds or interference witnesses.
+A historical read can consume part of a finite prefix even after
+interference ends.
 
 * [Tagged heads](../../src/pool/banked_lifo/banks.rs) use
   `guard_current` to acquire a bank reader and `current_tagged` to choose
@@ -179,25 +289,16 @@ can consume part of a finite prefix even after interference ends.
   A lost comparison witnesses a strictly later timestamp and a
   different value at that timestamp. A bank closure follows retirement
   or a lost attempt to activate a bank.
-  A failed reader-count comparison advances the physical count
-  observation. The initial selector load can be historical. Each
-  outer retry then takes a current acquire sample. A closed gate seen
-  from that sample cannot predate the opening that published the active
-  bank. In an execution history containing that publication, the
-  acquired floor rules out a closed observation during an open suffix.
-  A mismatching refreshed head similarly requires a later change.
 * `push_tagged`, `pop_tagged` and `detach_tagged` leave on a successful
   change or hand off to the cohort. A missed comparison reads a
   different word. An empty observation is confirmed by a current
   sample. A changed confirmation identifies a later write in the
-  same history. With finitely many successful stack edits there are finitely many tag exhaustions,
-  freezes and bank activations. A suspended reader can prevent reuse
-  of a bank. The fallback does not wait for that reader. Once the
-  selector stops changing, the active gate stays open. With bounded
-  width and no further completions each caller can enter that bank
-  once more. Each must then leave, pause, complete its own operation
-  or witness a new selector change. Thus reader traffic alone cannot
-  keep the count comparisons failing forever.
+  same history. The selector bound counts
+  changes across freezes and activations. Its use for all retries
+  still needs coverage of the corresponding observation intervals.
+  A suspended reader can prevent reuse of a bank. The fallback
+  does not wait for that reader. The reader count bound applies
+  during a continuous opening when the selector stays stable.
 * [Pinning](../../src/pool/banked_lifo/pin.rs) retries a failed
   `try_pin_record` comparison. Each failure consumes a strictly later
   count observation. Once the count stops changing, only finitely many

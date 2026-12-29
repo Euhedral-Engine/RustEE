@@ -188,8 +188,10 @@ predicate element (including the stopped element held at the front via
 front item. Because the pinned Verus toolchain does not support closures capturing a
 mutable reference, Verus clients that accumulate into a `Vec<T>` or `VecDeque<T>`
 use `Consumer::drain_to` directly (which proves exact FIFO append), while
-`drain*` and `drain_to_inspect` verify callback invocation and `stop` predicates
-through `call_ensures` traces.
+`drain*` and `drain_to_inspect` record the callback postconditions on the
+reported inputs and results. These `call_ensures` facts alone cannot rule out
+an extra call whose result is discarded. The [partitioned drains](partitioned-queues.md)
+exercise the shared slot operation with a stateful predicate.
 
 On sink refusal during `sc_transfer`, the refused item is republished into the
 front slot, `QueueWord::sc_restore` restores the consumer's head cursor, and

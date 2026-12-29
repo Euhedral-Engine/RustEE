@@ -43,8 +43,35 @@ the budget it received, and the count it returned. The callback trace
 starts with the supplied callbacks and passes the resulting callback
 state to the next partition. The wrappers require the supplied callback
 preconditions before invoking a concurrent drain. Calls without a predicate
-select the underlying drain operation with no stop. All twelve per-partition
-dispatch bridges in
+select the underlying drain operation with no stop.
+
+The [batch proof](../../src/queues/verus/partitioned.rs) ties each delivery
+to a distinct dequeue. For each reported item, `call_ensures` holds for the
+consumer callback and, when supplied, a predicate result of `false`. A
+reported stop requires a predicate result of `true` on the retained item.
+The callback history records one handoff per partition visit. Neither a
+handoff nor `call_ensures` counts individual invocations. In particular,
+an extra predicate call whose result is ignored could satisfy the same
+postconditions.
+
+Both routes use [the same slot operation](../../src/queues/core/assembly/single_consumer.rs).
+It evaluates the predicate once on the borrowed front. A match leaves
+the item for the next operation. Otherwise it removes the item, advances
+the head and calls the consumer once with the removed value. The
+[stateful test](../../tests/partitioned_queues.rs) shares one predicate
+between a targeted drain and a scan. It checks the order of every test,
+both delivered sequences and the front left by the final match.
+
+A scan indexes each batch by its actual partition, even after wrapping.
+Each visit begins with the view returned by the previous visit. A single
+consumer first joins the caller's view with its checkout view. The final
+view covers every delivery and leaves a stopped item visible for the
+next operation on that reader. A shared consumer can lose a later claim
+after delivering a prefix. With exclusive checkout, each visited position
+advances by exactly its batch count and every unvisited right stays intact.
+A scan with a zero limit visits no partitions.
+
+All twelve per-partition dispatch bridges in
 [the verified dispatch bridge](../../src/queues/partitioned/trusted.rs)
 (`queue_size`, `queue_is_empty`, `offer_single`, `offer_multi`, `poll_single`,
 `poll_multi`, `peek_single`, `peek_multi`, `peek_multi_once`, `drain_single`,
@@ -71,10 +98,19 @@ Each drain visit consumes only the available FIFO prefix of that partition.
 An unpublished front item, a matching stop item, or a busy multi-consumer
 role can end the visit and leave budget for later partitions.
 
-A [targeted drain](../../src/queues/partitioned/targeted.rs) records the actual
-consumer, requested budget, and callback arguments sent to that consumer.
-Poll, peek, clear, and targeted drain calls refuse an absent partition before
-dispatch.
+A [targeted drain](../../src/queues/partitioned/targeted.rs) records the
+selected consumer, budget and callback arguments. Its
+[batch](../../src/queues/verus/partitioned.rs) ties each callback value to
+the ticket or reservation removed and the publication that became visible.
+A short batch records a vacant front, a refused claim or the actual item
+that matched the predicate. That item stays at the front for a single
+consumer. A shared consumer needs uninterrupted checkout to keep another
+consumer from taking it. An exclusive checkout advances only by the number
+removed. A zero budget still records the selected visit. The single reader
+keeps its ticket or reservation, front readiness and any held item. Checkout
+can expose a previously parked item. It can also extend the reader's view
+without testing or delivering an item. Poll, peek, clear and targeted drain
+calls refuse an absent partition before dispatch.
 
 A successful single-producer offer advances just the selected writer.
 The next offer there uses the next ticket in the same publication registry.

@@ -253,6 +253,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             store_insert_history(*old(point), *final(point), published@.raw(),
                 published@.stamp(), published@.required_view()),
             sees_latest(*final(point), final(view)@, published@.stamp()),
+            final(point).writer_view(published@.stamp()) == final(view)@,
             final(view)@ == published@.required_view(),
             final(view)@.contains(old(view)@),
         opens_invariants any
@@ -306,7 +307,7 @@ impl<T: CompactPointer> PointerSlot<T> {
             Tracked(point): Tracked<&'a AtomicPointsTo<*mut u8>>, Tracked(view): Tracked<&'a ViewSeen>
         requires readable.matches(self, *point),
             sees_latest(*point, view@, readable.stamp()),
-            point.covers_messages(readable.stamp(), view@),
+            point.covers_writes(readable.stamp(), view@),
             view@.contains(readable.required_view()),
         ensures *value == readable.item(),
         opens_invariants none

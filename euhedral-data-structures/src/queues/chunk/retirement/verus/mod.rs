@@ -73,7 +73,7 @@ spec fn ready<T>(
     &&& tags[i].hist().get_value(stamps[i]) == Some(EMPTY)
     &&& sees_latest(tags[i], seen, stamps[i])
     &&& seen.contains(tags[i].hist().thread_view(stamps[i]))
-    &&& tags[i].covers_messages(stamps[i], seen)
+    &&& tags[i].covers_writes(stamps[i], seen)
 }
 
 /// Join each retired payload with its own EMPTY history, leaving the LINK cell out.
@@ -140,7 +140,7 @@ pub(in crate::queues::chunk) proof fn read_tagged_link<T>(
         out.2.loc() == slots[life.key.index(life.consumed) as int].link_location(),
         TaggedSlot::<T>::link_vacancy() == EMPTY,
         sees_latest(out.2, seen@, acquired.receipt().timestamp),
-        out.2.covers_messages(acquired.receipt().timestamp, seen@),
+        out.2.covers_writes(acquired.receipt().timestamp, seen@),
         TaggedSlot::<T>::slots_vacant_but(slots, out.0, life.key.index(life.consumed)),
         TaggedSlot::<T>::vacancy_view(out.0) == seen@,
         TaggedSlot::<T>::link_cell_vacant(slots, life.key.index(life.consumed), out.1),

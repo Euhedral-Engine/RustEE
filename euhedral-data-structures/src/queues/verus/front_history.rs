@@ -81,7 +81,7 @@ impl<V> FrontRead<V> {
             &&& self.empty < self.read.timestamp
             &&& self.read.timestamp == full.stamp &&& self.read.message_view == full.message
             &&& after.contains(full.message)
-            &&& self.point.covers_messages(full.stamp, after)
+            &&& self.point.covers_writes(full.stamp, after)
         }
     }
 }
@@ -120,6 +120,7 @@ pub(in crate::queues) open spec fn front_history<V>(
             &&& empty < full.stamp
             &&& point.hist().is_max_timestamp(full.stamp)
             &&& point.hist().get(full.stamp) == Some((full.word, full.message))
+            &&& point.writer_view(full.stamp) == full.message
             &&& point.get_timestamp(full.message) matches Some(s) && full.stamp <= s
             &&& forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp)
                 && empty < stamp ==> stamp == full.stamp
@@ -134,9 +135,9 @@ pub(in crate::queues) proof fn visible_front<V>(
 )
     requires
         front_history(point, empty, vacancy, Some(message)),
-        point.covers_messages(empty, floor),
+        point.covers_writes(empty, floor),
         seen.contains(floor), seen.contains(message.message),
-    ensures point.covers_messages(message.stamp, seen),
+    ensures point.covers_writes(message.stamp, seen),
 {
     point.covers_next(empty, floor, message.stamp, seen);
 }
@@ -148,12 +149,12 @@ pub(in crate::queues) proof fn clear_visible_front<V>(
 )
     requires
         front_history(prior, empty, vacancy, Some(message)),
-        prior.covers_messages(empty, floor),
+        prior.covers_writes(empty, floor),
         start.contains(floor), start.contains(message.message),
         store_relaxed(
             prior, next, start, after, vacancy, clear.timestamp, clear.message_view),
         next.hist().is_max_timestamp(clear.timestamp),
-    ensures next.covers_messages(clear.timestamp, after),
+    ensures next.covers_writes(clear.timestamp, after),
 {
     visible_front(prior, empty, vacancy, message, floor, start);
     assert(next.hist().contains_timestamp(message.stamp));
@@ -231,6 +232,7 @@ pub(in crate::queues) proof fn record_publication<V>(
     requires
         front_history(prior, empty, vacancy, None),
         store_insert_history(prior, after, full.word, full.stamp, full.message),
+        after.writer_view(full.stamp) == full.message,
         after.hist().is_max_timestamp(full.stamp),
         after.get_timestamp(full.message) matches Some(s) && full.stamp <= s,
     ensures front_history(after, empty, vacancy, Some(full)),

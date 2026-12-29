@@ -39,7 +39,7 @@ broadcast use group_view_history;
         acquired.acquired_from(publication, old(seen)@),
         publication.recorded_by(*old(tag)), publication.marker() == LINK,
         sees_latest(*old(tag), old(seen)@, publication.receipt().timestamp),
-        old(tag).covers_messages(publication.receipt().timestamp, old(seen)@),
+        old(tag).covers_writes(publication.receipt().timestamp, old(seen)@),
     ensures
         successor == staged.custody().pointer(),
         traversal.0@ == staged.custody(),
@@ -49,7 +49,7 @@ broadcast use group_view_history;
         final(tag).loc() == old(tag).loc(), traversal.1@.order == Ordering::Relaxed,
         final(tag).hist().get_value(traversal.1@.timestamp) == Some(EMPTY),
         final(tag).hist().is_max_timestamp(traversal.1@.timestamp),
-        final(tag).covers_messages(traversal.1@.timestamp, final(seen)@),
+        final(tag).covers_writes(traversal.1@.timestamp, final(seen)@),
         final(seen)@.contains(final(tag).hist().thread_view(traversal.1@.timestamp)),
         final(tag).get_timestamp(final(seen)@) matches Some(latest) && traversal.1@.timestamp <= latest,
         final(next).loc() == old(next).loc(), traversal.2@.order == Ordering::Relaxed,

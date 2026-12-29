@@ -236,7 +236,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
         &&& crate::queues::verus::sp_credit::sees_latest(self.word.cell().0, view, self.readable.stamp())
         &&& view.contains(self.readable.required_view())
         &&& view.contains(self.read.after)
-        &&& self.word.cell().0.covers_messages(self.readable.stamp(), view)
+        &&& self.word.cell().0.covers_writes(self.readable.stamp(), view)
     }
 
     /// A later view of the same thread still sees the held front.
@@ -391,7 +391,7 @@ impl<T: CompactPointer> HeldCompactFront<T> {
             out.1.matches(slot, *out.0), out.1.item() == self.item(),
             crate::queues::verus::sp_credit::sees_latest(*out.0, view, out.1.stamp()),
             view.contains(out.1.required_view()),
-            out.0.covers_messages(out.1.stamp(), view),
+            out.0.covers_writes(out.1.stamp(), view),
             out.0.hist().is_max_timestamp(out.1.stamp()),
             out.0.hist().get(out.1.stamp()) == Some((out.1.raw(), out.1.required_view())),
     {
