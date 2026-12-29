@@ -143,15 +143,18 @@ below the frozen tail. Observations of that write or a later head write
 receive the install, provided each later head writer keeps the previous
 publication view. At the boundary, a consumer that has seen the current
 vacancy can still read EMPTY after the producer releases LINK. It keeps
-the staged successor and its current head cursor in that case. A single
-Acquire of LINK authorizes the move. The [traversal check](../../tests/unit/queues/chunk/multi_producer_head/traversal.rs)
-uses the matched LINK Acquire to follow the exact successor, clears both
-predecessor words, and calls the same
-[head update](../../src/queues/core/storage/boundary.rs) as the queue.
-That update stores the new head pointer and then releases the boundary
-head. The [entry operation](../../src/queues/core/storage/boundary.rs)
-uses the matching boundary and successor allocation. It reads the
-marker and leaves a marker that is already set unchanged. A single
+the staged successor and its current head cursor in that case. An Acquire that sees LINK authorizes the move.
+
+The [consumer transition](../../src/queues/sp_access/verus/multi_producer/live_consumer_transitions.rs)
+takes the successor recorded by the link and retires the predecessor.
+It keeps the same item position and records the tail write immediately
+before the freeze. The successor can still be staged. The
+[consumer handoff](../../src/queues/core/assembly/growing_handoff.rs)
+clears the old link and successor pointer, writes the successor cursor,
+releases the boundary head and publishes entry into the successor.
+The [separate traversal check](../../tests/unit/queues/chunk/multi_producer_head/traversal.rs)
+illustrates the matching Acquire and the order of the boundary writes.
+A single
 producer needs the consumer's entry Release to renew credit in that
 successor. It can [grow again](single-producer-credit.md) before entry.
 In the [checked entry schedule](../../tests/unit/queues/chunk/growing_boundary.rs)
@@ -159,9 +162,8 @@ the consumer returns the predecessor before the producer updates its
 chunk cursor. The [old-slot check](../../tests/unit/queues/chunk/multi_producer_head/pre_crossing.rs)
 shows why a current-generation EMPTY or LINK at the frozen boundary
 prevents a FULL observation from advancing past it. A head publication
-after taking an earlier item preserves the bound. The full queue still
-needs to retain these rights and the boundary evidence across consumer
-changes. The [head observer](../../tests/unit/queues/chunk/multi_producer_head.rs)
+after taking an earlier item preserves the bound.
+The [head observer](../../tests/unit/queues/chunk/multi_producer_head.rs)
 uses the native head Acquire to recover the corresponding install view.
 
 The [delayed publication](../../tests/unit/queues/core/pending.rs)
@@ -192,16 +194,19 @@ ticket wraps, and chunk resizes.
   write sits at most one window above the latest tail write, and every tail
   write above a frozen resize boundary has seen that resize's epoch install
   (`installs_seen`, `tip_sees_install`).
-  The [head cover](../../src/queues/sp_access/verus/multi_producer/head_cover.rs)
-  maintains `head_covered`: the message view of every head write contains the
-  view of an unfrozen tail write whose logical position is at least the head's.
-  This justifies both delayed renewal distance (`renewal_distance`) and
-  fit below later installs (`renewal_fits_from_head`), as well as the three
-  `head_append_keeps` cases: unchanged head position, advancing after a `FULL`
-  slot observation, and crossing a frozen boundary `LINK` via the unfrozen
-  tail write `t_unfrozen` recorded in
-  [boundary.rs](../../src/queues/core/storage/boundary.rs) and
-  [growing_handoff.rs](../../src/queues/core/assembly/growing_handoff.rs).
+  The [live head proof](../../src/queues/sp_access/verus/multi_producer/head_cover.rs)
+  relates every published head to an unfrozen tail at or beyond it.
+  The head's message has seen the timestamp of that tail write or
+  a later one. It has also seen enough epoch credit for that tail
+  and the required epoch installations. This is the condition checked
+  by `head_covered_live`. It does not require the head to carry every
+  fact known to the tail writer.
+  The [renewal](../../src/queues/sp_access/native/live_ops.rs) uses
+  `renewal_distance_live` and `renewal_fits_from_head_live` together
+  with the counter limits to justify the distance and the new credit.
+  At a [head release](../../src/queues/sp_access/verus/multi_producer/live_transitions.rs),
+  `head_live_append_keeps` extends the history using the covering
+  timestamp carried by the consumer.
   The [core caller](../../tests/unit/queues/core/mp_live.rs) takes a
   published item, crosses a link and publishes the new head through
   [the slot operation](../../src/queues/chunk/slot_link/mp_consume.rs),
@@ -246,17 +251,19 @@ ticket wraps, and chunk resizes.
   batches. It still releases the runtime claim after each batch.
   If it observes the entire published prefix, it drains that prefix
   in order up to the requested limit. An observed gap ends the drain.
-- **Chunk retention and pre-reopen resize split.** `LiveShared<T, S>` retains
-  every prior generation in its generation map (`generations`) alongside the
-  [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs),
-  and enforces `tail_is_frozen <==> take.is_none()`. In
-  [mp_resize.rs](../../src/queues/core/assembly/mp_resize.rs),
-  `Growing::mp_resize` allocates the successor chunk, stages its pointer,
-  installs the new epoch, publishes `LINK`, splits the new generation's
-  `LiveSlots` from `VacantChunk` BEFORE `mp_finish_shared`, claims the
-  resizer's own one-item `LiveBatch` at the successor's first slot, restores
-  recycler `take` custody, and deposits `FrozenLinkHandoff` and
-  `ViewAt<ConsumerGenStart>` in the shared invariant for the consumer.
+- **Chunk retention and handoff.** The shared
+  [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs)
+  keeps earlier generations and their outstanding reservations.
+  Freezing the tail gives the resizer exclusive use of the recycler's
+  take endpoint. The [resize](../../src/queues/core/assembly/mp_resize.rs)
+  prepares the successor, installs its epoch and separates the first
+  consumer's entry permission from the live slots before publishing
+  `LINK`. Publication makes the handoff available to the consumer.
+  The consumer can cross while the tail is still frozen. Reopening
+  reserves the first slot for the resizer and restores the recycler
+  endpoint. The [transition](../../src/queues/sp_access/verus/multi_producer/live_transitions.rs)
+  accounts for both possibilities at that point. The entry permission
+  may still be waiting or the consumer may already hold it.
 - **Checked reservation, offer, and fill.** The native multi-producer entry
   points live in
   [mp_reserve.rs](../../src/queues/core/assembly/mp_reserve.rs)
