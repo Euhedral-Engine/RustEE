@@ -168,8 +168,10 @@ uses the native head Acquire to recover the corresponding install view.
 
 The [delayed publication](../../tests/unit/queues/core/pending.rs)
 starts with 7 in a two-slot chunk. One producer reserves position 1
-in the successor and pauses. A peer publishes 22 at position 2. After
-taking 7, the consumer sees no item on peek or poll and drains zero.
+in the successor and pauses. A peer publishes 22 at position 2.
+A poll takes 7. A drain with room for all three also takes only 7 and
+publishes the head at position 1. In either case the next peek and
+poll see no item and another drain takes zero.
 Its logical head stays at 1. Once the first producer publishes 11 and
 hands off its view, peek borrows that publication in the reserved
 generation. Drain removes it and delivers 11 then 22. These results

@@ -241,7 +241,7 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
 /// The first producer in the successor pauses while a later item is
 /// published. Following the link cannot consume either ticket early.
 #[verus_verify(spinoff_prover)]
-fn a_delayed_successor_preserves_the_head_across_a_link() {
+fn a_delayed_successor_preserves_the_head_across_a_link(drain_first: bool) {
     use crate::queues::sp_access::verus::multi_producer::live::authenticate_pub_unique;
     use crate::queues::{MpscQueue, Single};
 
@@ -393,12 +393,50 @@ fn a_delayed_successor_preserves_the_head_across_a_link() {
         session.visible_offer(&consumer, &front, 7u64, sent);
         let ghost held = consumer;
     }
-    let seed = {
-        proof_with! { Tracked(&mut view), Tracked(Some(&front)) => (_, _, _, _, _) }
-        consumer.poll()
-    };
+    if drain_first {
+        proof_decl! {
+            let tracked prefix;
+            let tracked released;
+            let tracked stopped;
+            let ghost visits;
+        }
+        let count = {
+            proof_with! {
+                Tracked(&mut view), Tracked(None)
+                => (_, Ghost(visits), _, Tracked(prefix), Tracked(released), Tracked(stopped))
+            }
+            consumer.drain(|_x: u64| {}, 3)
+        };
+        proof! {
+            session.bind_same_consumer(&held, &consumer);
+            assert(count > 0);
+            if count > 1 {
+                let tracked skipped = prefix.tracked_borrow(1);
+                session.bind_dequeue(&consumer, skipped);
+                session.expose_dequeued_publication(skipped);
+                pending_position(
+                    shared, create_open_invariant_credit(), batch.4.tracked_borrow(1),
+                    Some(&skipped.receipt),
+                );
+                assert(false);
+            }
+            let tracked delivered = prefix.tracked_borrow(0);
+            session.bind_dequeue(&consumer, delivered);
+            session.dequeued_matches_offer(create_open_invariant_credit(), delivered, &front, 7u64);
+            assert(count == 1 && visits.deliveries.len() == 1);
+            assert(visits.deliveries[0].1 == 7u64);
+            assert(stopped.unwrap().position() == Some(1int));
+            assert(released.unwrap().position() == 2);
+        }
+    } else {
+        let seed = {
+            proof_with! { Tracked(&mut view), Tracked(Some(&front)) => (_, _, _, _, _) }
+            consumer.poll()
+        };
+        proof! { assert(seed == Some(7u64)); }
+    }
     proof_decl! {
-        assert(seed == Some(7u64) && consumer.mp_consumed() == 1);
+        assert(consumer.mp_consumed() == 1);
         session.bind_same_consumer(&held, &consumer);
         session.expose_consumer_publications(&consumer);
         session.visible_offer(&consumer, &second, 22u64, view@);
