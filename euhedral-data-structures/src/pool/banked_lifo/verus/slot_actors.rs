@@ -177,6 +177,7 @@ impl OrderObservation {
         &&& self.revision < next.revision
         &&& next.author == author
         &&& self.revision + 1 == next.revision ==> next.prior == self.orders
+        &&& next.prior.dom().contains(head)
         &&& !next.prior[head].contains(slot)
         &&& next.orders == next.prior.insert(head, next.orders[head])
         &&& next.orders[head].len() == next.prior[head].len() + 1
